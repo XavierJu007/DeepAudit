@@ -184,10 +184,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
           )}
 
           {activeTheme === "nixie" && (
-            <div
-              className="mb-6 inline-flex items-center gap-2 rounded-[var(--radius-pill)] border bg-surface-sunken/80 px-3.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-primary"
-              style={{ borderColor: "hsl(var(--nixie-brass) / 0.55)" }}
-            >
+            <div className="mb-6 flex items-center justify-center gap-2.5 font-mono text-[11px] font-medium uppercase tracking-[0.2em] text-primary">
               <span
                 aria-hidden="true"
                 className="size-1.5 rounded-full"
@@ -220,8 +217,8 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
                   className="pointer-events-none"
                 />
                 <div className="absolute inset-0 flex items-center justify-center">
-                  <div className="rounded-xl border border-primary/40 bg-card/85 p-2.5 shadow-sm">
-                    <ShadowLensLogo size={72} />
+                  <div className="rounded-full bg-card/70 p-2 backdrop-blur-[1px]">
+                    <ShadowLensLogo size={68} />
                   </div>
                 </div>
               </div>
@@ -258,7 +255,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
                 <span>6-Phase Adversarial Engine</span>
               </div>
             ) : (
-              <div className="mt-3 inline-flex items-center gap-2 rounded-[var(--radius-pill)] border border-border/80 bg-surface-sunken/80 px-3 py-1 font-mono text-[11px] text-muted-foreground">
+              <div className="mt-3 inline-flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-brand-secondary" />
                 <span>v{version}</span>
                 <span aria-hidden="true" className="text-border">·</span>

@@ -96,7 +96,7 @@ export class ErrorBoundary extends Component<Props, State> {
       // 默认错误UI
       return (
         <div className="flex min-h-screen items-center justify-center bg-background p-4">
-          <div className="w-full max-w-md space-y-6 rounded-lg border bg-card p-6 shadow-lg">
+          <div className="w-full max-w-lg space-y-6 rounded-lg border bg-card p-6 shadow-lg">
             <div className="flex items-center gap-3">
               <div className="rounded-full bg-destructive/10 p-3">
                 <AlertTriangle className="h-6 w-6 text-destructive" />
@@ -139,7 +139,7 @@ export class ErrorBoundary extends Component<Props, State> {
               </div>
             )}
 
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button onClick={this.handleReset} variant="outline" className="flex-1">
                 <RefreshCw className="mr-2 h-4 w-4" />
                 {i18n.t("common:retry")}

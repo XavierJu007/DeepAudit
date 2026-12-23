@@ -148,14 +148,15 @@ export default function Account() {
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
-      <div className="relative z-10 grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Profile Card */}
-        <div className="cyber-card p-0">
-          <div className="cyber-card-header">
-            <User className="w-5 h-5 text-primary" />
-            <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("auth:profile")}</h3>
-          </div>
-          <div className="p-6 text-center">
+      <div className="relative z-10 max-w-5xl space-y-8">
+        <header className="flex items-center gap-2.5 border-b border-border/60 pb-4 max-md:pl-14">
+          <User className="w-5 h-5 text-primary" />
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">{translate("auth:profile")}</h1>
+        </header>
+
+        <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-8">
+          {/* Profile Summary */}
+          <aside className="flex flex-col items-center text-center lg:border-r lg:border-border/60 lg:pr-8">
             <div className="relative inline-block mb-4">
               <Avatar className="w-24 h-24 border-2 border-primary/30">
                 <AvatarImage src={profile?.avatar_url} />
@@ -167,27 +168,27 @@ export default function Account() {
                 <div className="w-2 h-2 bg-foreground rounded-full animate-pulse" />
               </div>
             </div>
-            <h4 className="text-lg font-bold text-foreground uppercase mb-1">
+            <h2 className="text-lg font-semibold text-foreground break-words">
               {profile?.full_name || translate("auth:nameNotSet")}
-            </h4>
-            <p className="text-muted-foreground text-sm">{profile?.email}</p>
+            </h2>
+            <p className="text-muted-foreground text-sm break-all">{profile?.email}</p>
 
-            <div className="mt-6 pt-6 border-t border-border space-y-3 text-left">
-              <div className="flex items-center gap-3 text-sm">
-                <Shield className="w-4 h-4 text-violet-700 dark:text-violet-400" />
+            <div className="w-full mt-6 pt-6 border-t border-border/60 space-y-3 text-left">
+              <div className="flex items-center gap-2.5 text-sm">
+                <Shield className="w-4 h-4 shrink-0 text-violet-700 dark:text-violet-400" />
                 <span className="text-muted-foreground">{translate("auth:role")}</span>
-                <span className="text-violet-700 dark:text-violet-400 font-bold uppercase">
+                <span className="text-violet-700 dark:text-violet-400 font-semibold uppercase">
                   {isAdmin ? translate("auth:administrator") : translate("auth:member")}
                 </span>
               </div>
-              <div className="flex items-center gap-3 text-sm">
-                <Calendar className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+              <div className="flex items-center gap-2.5 text-sm">
+                <Calendar className="w-4 h-4 shrink-0 text-sky-600 dark:text-sky-400" />
                 <span className="text-muted-foreground">{translate("auth:registered")}</span>
-                <span className="text-foreground font-mono">{formatDate(profile?.created_at)}</span>
+                <span className="text-foreground font-mono text-xs">{formatDate(profile?.created_at)}</span>
               </div>
             </div>
 
-            <div className="mt-6 pt-6 border-t border-border space-y-2">
+            <div className="w-full mt-6 pt-6 border-t border-border/60 space-y-2">
               <Button
                 variant="outline"
                 onClick={handleSwitchAccount}
@@ -205,18 +206,16 @@ export default function Account() {
                 {translate("auth:signOut")}
               </Button>
             </div>
-          </div>
-        </div>
+          </aside>
 
-        {/* Edit Form */}
-        <div className="lg:col-span-2 cyber-card p-0">
-          <div className="cyber-card-header">
-            <Terminal className="w-5 h-5 text-primary" />
-            <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("common:profileDetails")}</h3>
-          </div>
-          <div className="p-6 space-y-6">
+          {/* Edit Form */}
+          <section className="min-w-0 space-y-6">
+            <div className="flex items-center gap-2 border-b border-border/60 pb-3">
+              <Terminal className="w-4 h-4 text-primary" />
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-foreground">{translate("common:profileDetails")}</h2>
+            </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-2">
+              <div className="min-w-0 space-y-2">
                 <Label htmlFor="email" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">
                   <Mail className="w-3 h-3" /> {translate("auth:email")}
                 </Label>
@@ -228,7 +227,7 @@ export default function Account() {
                 />
                 <p className="text-xs text-muted-foreground">{translate("auth:emailAddressCannotBeChanged")}</p>
               </div>
-              <div className="space-y-2">
+              <div className="min-w-0 space-y-2">
                 <Label htmlFor="full_name" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">
                   <User className="w-3 h-3" /> {translate("auth:name")}
                 </Label>
@@ -240,7 +239,7 @@ export default function Account() {
                   className="cyber-input"
                 />
               </div>
-              <div className="space-y-2">
+              <div className="min-w-0 space-y-2">
                 <Label htmlFor="phone" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">
                   <Phone className="w-3 h-3" /> {translate("auth:phoneNumber")}
                 </Label>
@@ -254,13 +253,13 @@ export default function Account() {
               </div>
             </div>
 
-            <div className="pt-6 border-t border-border">
-              <h3 className="section-title text-sm mb-4 flex items-center gap-2">
+            <div className="pt-6 border-t border-border/60">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-4 flex items-center gap-2">
                 <GitBranch className="w-4 h-4" />
                 {translate("auth:codeHostingAccounts")}
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-2">
                   <Label htmlFor="github" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">
                     <GitBranch className="w-3 h-3" /> {translate("auth:githubUsername")}
                   </Label>
@@ -272,7 +271,7 @@ export default function Account() {
                     className="cyber-input"
                   />
                 </div>
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-2">
                   <Label htmlFor="gitlab" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">
                     <GitBranch className="w-3 h-3" /> {translate("auth:gitlabUsername")}
                   </Label>
@@ -287,7 +286,7 @@ export default function Account() {
               </div>
             </div>
 
-            <div className="flex justify-end pt-4">
+            <div className="flex justify-end pt-2">
               <Button onClick={handleSave} disabled={saving} className="cyber-btn-primary h-10">
                 {saving ? (
                   <>
@@ -302,61 +301,60 @@ export default function Account() {
                 )}
               </Button>
             </div>
-          </div>
+          </section>
         </div>
 
         {/* Password Change */}
-        <div className="lg:col-span-3 cyber-card p-0">
-          <div className="cyber-card-header">
-            <KeyRound className="w-5 h-5 text-amber-600 dark:text-amber-400" />
-            <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("auth:changePassword")}</h3>
+        <section className="border-t border-b border-border/60 py-8 space-y-5">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-foreground">{translate("auth:changePassword")}</h2>
           </div>
-          <div className="p-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="new_password" className="text-xs font-bold text-muted-foreground uppercase">{translate("auth:newPassword")}</Label>
-                <Input
-                  id="new_password"
-                  type="password"
-                  value={passwordForm.new_password}
-                  onChange={(e) => setPasswordForm({ ...passwordForm, new_password: e.target.value })}
-                  placeholder={translate("auth:enterNewPassword")}
-                  className="cyber-input"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="confirm_password" className="text-xs font-bold text-muted-foreground uppercase">{translate("auth:confirmPassword")}</Label>
-                <Input
-                  id="confirm_password"
-                  type="password"
-                  value={passwordForm.confirm_password}
-                  onChange={(e) => setPasswordForm({ ...passwordForm, confirm_password: e.target.value })}
-                  placeholder={translate("auth:reEnterNewPassword")}
-                  className="cyber-input"
-                />
-              </div>
-              <div className="flex items-end">
-                <Button
-                  onClick={handleChangePassword}
-                  disabled={changingPassword}
-                  className="cyber-btn-outline h-10"
-                >
-                  {changingPassword ? (
-                    <>
-                      <div className="loading-spinner w-4 h-4 mr-2" />
-                      {translate("auth:updating")}
-                    </>
-                  ) : (
-                    <>
-                      <KeyRound className="w-4 h-4 mr-2" />
-                      {translate("auth:updatePassword")}
-                    </>
-                  )}
-                </Button>
-              </div>
+          <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-4 items-end">
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="new_password" className="text-xs font-bold text-muted-foreground uppercase">{translate("auth:newPassword")}</Label>
+              <Input
+                id="new_password"
+                type="password"
+                value={passwordForm.new_password}
+                onChange={(e) => setPasswordForm({ ...passwordForm, new_password: e.target.value })}
+                placeholder={translate("auth:enterNewPassword")}
+                className="cyber-input"
+              />
+            </div>
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="confirm_password" className="text-xs font-bold text-muted-foreground uppercase">{translate("auth:confirmPassword")}</Label>
+              <Input
+                id="confirm_password"
+                type="password"
+                value={passwordForm.confirm_password}
+                onChange={(e) => setPasswordForm({ ...passwordForm, confirm_password: e.target.value })}
+                placeholder={translate("auth:reEnterNewPassword")}
+                className="cyber-input"
+              />
+            </div>
+            <div className="flex items-end">
+              <Button
+                variant="outline"
+                onClick={handleChangePassword}
+                disabled={changingPassword}
+                className="cyber-btn-outline h-10 shrink-0"
+              >
+                {changingPassword ? (
+                  <>
+                    <div className="loading-spinner w-4 h-4 mr-2" />
+                    {translate("auth:updating")}
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="w-4 h-4 mr-2" />
+                    {translate("auth:updatePassword")}
+                  </>
+                )}
+              </Button>
             </div>
           </div>
-        </div>
+        </section>
       </div>
 
       {/* Logout Confirmation Dialog */}

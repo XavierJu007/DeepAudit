@@ -5,7 +5,6 @@ import { ChevronLeft, ChevronRight, KeyRound, Pencil, Plus, Power, ShieldCheck, 
 import { toast } from "sonner";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -49,14 +48,14 @@ function UserSummary({ version }: { version: number }) {
     return () => { active = false; };
   }, [version]);
 
-  return <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+  return <div className="grid grid-cols-1 divide-y divide-border/60 border-b border-border/60 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
     {[
       { label: "auth:totalUsers", icon: Users, color: "text-primary" },
       { label: "auth:admins", icon: ShieldCheck, color: "text-violet-700 dark:text-violet-400" },
       { label: "auth:disabledUsers", icon: UserRoundX, color: "text-destructive" },
     ].map(({ label, icon: Icon, color }, index) => (
-      <div key={label} className="cyber-card flex items-center gap-3 p-4">
-        <Icon className={`size-5 ${color}`} />
+      <div key={label} className="flex items-center gap-3 py-4 sm:px-6 sm:first:pl-0 sm:last:pr-0">
+        <Icon className={`size-5 shrink-0 ${color}`} />
         <span className="text-sm text-muted-foreground">{t(label)}</span>
         <span className="ml-auto text-2xl font-bold tabular-nums">{totals[index] ?? "—"}</span>
       </div>
@@ -128,8 +127,8 @@ export function UserManagement() {
   const dialogProps = { busy, close, save };
   return <>
     <UserSummary version={version} />
-    <section className="cyber-card p-0">
-      <div className="cyber-card-header flex-wrap">
+    <section className="min-w-0 space-y-4">
+      <div className="flex flex-wrap items-center gap-3 border-b border-border/60 pb-4">
         <Input type="search" className="cyber-input min-w-48 flex-1" placeholder={t("auth:searchUsers")}
           aria-label={t("auth:searchUsers")} value={query} onChange={e => { setQuery(e.target.value); setPage(1); }} />
         <div className="w-44 max-sm:flex-1">
@@ -143,26 +142,26 @@ export function UserManagement() {
             <SelectItem value="disabled">{t("auth:disabled")}</SelectItem>
           </SelectContent>
         </Select>
-        <Button className="cyber-btn-primary" onClick={() => setAction({ kind: "create" })}>
+        <Button className="cyber-btn-primary shrink-0" onClick={() => setAction({ kind: "create" })}>
           <Plus />{t("auth:createUser")}
         </Button>
       </div>
       {failed ? <div role="alert" className="flex items-center justify-center gap-3 p-6">
         {t("auth:usersLoadFailed")}<Button variant="outline" onClick={reload}>{t("common:retry")}</Button>
-      </div> : !result?.users.length ? <p role="status" className="p-8 text-center text-muted-foreground">
+      </div> : !result?.users?.length ? <p role="status" className="p-8 text-center text-muted-foreground">
         {result ? t("auth:noUsers") : t("common:loading")}
       </p> : <div className="overflow-x-auto">
         <table className="w-full text-left text-sm">
-          <thead className="text-xs uppercase tracking-wider text-muted-foreground">
+          <thead className="border-b border-border/60 text-xs uppercase tracking-wider text-muted-foreground">
             <tr>{["auth:user", "auth:userRole", "common:uiStatus", "common:created", "auth:actions"].map(key =>
-              <th scope="col" className="whitespace-nowrap px-4 py-3 last:text-right" key={key}>{t(key)}</th>)}</tr>
+              <th scope="col" className="whitespace-nowrap px-4 py-3 first:pl-0 last:pr-0 last:text-right" key={key}>{t(key)}</th>)}</tr>
           </thead>
-          <tbody className="divide-y divide-border border-t border-border">
+          <tbody className="divide-y divide-border/60">
             {result.users.map(target => {
               const self = target.id === user?.id;
               const name = target.full_name || target.email;
               return <tr key={target.id} className="hover:bg-muted/40 motion-safe:transition-colors">
-                <td className="px-4 py-3"><div className="flex items-center gap-3">
+                <td className="px-4 py-3 first:pl-0"><div className="flex items-center gap-3">
                   <Avatar className="size-9">
                     <AvatarImage src={target.avatar_url} alt="" />
                     <AvatarFallback className="bg-primary/10 text-primary">{name?.charAt(0).toUpperCase()}</AvatarFallback>
@@ -173,10 +172,20 @@ export function UserManagement() {
                     {target.phone && <div className="text-xs text-muted-foreground">{target.phone}</div>}
                   </div>
                 </div></td>
-                <td className="px-4"><Badge className={target.role === "admin" ? "cyber-badge-primary" : "cyber-badge-muted"}>{t(roles[target.role])}</Badge></td>
-                <td className="px-4"><Badge className={target.is_active ? "cyber-badge-success" : "cyber-badge-danger"}>{t(target.is_active ? "auth:active" : "auth:disabled")}</Badge></td>
-                <td className="whitespace-nowrap px-4 text-muted-foreground">{new Date(target.created_at).toLocaleDateString(uiLocale())}</td>
-                <td className="px-4"><div className="flex justify-end gap-1">
+                <td className="whitespace-nowrap px-4 py-3">
+                  <span className="inline-flex items-center gap-2 text-sm">
+                    <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${target.role === "admin" ? "bg-primary" : "bg-muted-foreground/50"}`} />
+                    <span className={target.role === "admin" ? "font-medium text-foreground" : "text-muted-foreground"}>{t(roles[target.role])}</span>
+                  </span>
+                </td>
+                <td className="whitespace-nowrap px-4 py-3">
+                  <span className="inline-flex items-center gap-2 text-sm">
+                    <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${target.is_active ? "bg-emerald-500" : "bg-destructive"}`} />
+                    <span className={target.is_active ? "text-emerald-700 dark:text-emerald-400" : "text-destructive"}>{t(target.is_active ? "auth:active" : "auth:disabled")}</span>
+                  </span>
+                </td>
+                <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{new Date(target.created_at).toLocaleDateString(uiLocale())}</td>
+                <td className="px-4 py-3 last:pr-0"><div className="flex justify-end gap-1">
                   {([
                     ["edit", Pencil, "auth:editUser"],
                     ["password", KeyRound, "auth:resetPassword"],
@@ -195,7 +204,7 @@ export function UserManagement() {
           </tbody>
         </table>
       </div>}
-      {totalPages > 1 && <nav aria-label={t("common:uiPagination")} className="flex items-center justify-end gap-3 border-t border-border p-3 text-sm">
+      {totalPages > 1 && <nav aria-label={t("common:uiPagination")} className="flex items-center justify-end gap-3 border-t border-border/60 pt-4 text-sm">
         <Button variant="outline" size="icon" aria-label={t("common:uiPrevious")} disabled={page === 1} onClick={() => setPage(page - 1)}><ChevronLeft /></Button>
         {t("projects:pageIndicator", { page, totalPages })}
         <Button variant="outline" size="icon" aria-label={t("common:uiNext")} disabled={page === totalPages} onClick={() => setPage(page + 1)}><ChevronRight /></Button>

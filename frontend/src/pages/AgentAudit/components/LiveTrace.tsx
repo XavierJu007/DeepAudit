@@ -78,30 +78,30 @@ function TraceToolbar({ taskId, connection, view, total, active, agent, onAgent,
       setExporting(false);
     }
   }
-  return <div className="audit-trace-controls flex min-w-0 items-center gap-2 whitespace-nowrap font-mono text-[11px]">
-    <span role="status" className={cn("inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-2 py-0.5 text-muted-foreground",
-      connection === "live" && "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-      (connection === "retrying" || connection === "error") && "border-severity-medium/35 bg-severity-medium/10 text-severity-medium")}>
+  return <div className="audit-trace-controls flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 font-mono text-[11px]">
+    <span role="status" className={cn("inline-flex shrink-0 items-center gap-1.5 text-muted-foreground",
+      connection === "live" && "text-emerald-700 dark:text-emerald-300",
+      (connection === "retrying" || connection === "error") && "text-severity-medium")}>
       <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />{connections[connection]}
     </span>
-    <span className="rounded border border-border bg-surface-sunken px-1.5 py-0.5 tabular-nums text-muted-foreground">{agent && active ? `${view.entries.length} / ` : ""}{total} {translate("agent:records")}</span>
-    {active && <>
-      <FilterSelect aria-label={translate("agent:filterByAgent")} value={agent} onChange={e => onAgent(e.target.value)} className="ml-auto h-7 w-28 max-w-[9rem] shrink overflow-hidden text-ellipsis px-1.5 text-[11px]">
+    <span className="shrink-0 tabular-nums text-muted-foreground">{agent && active ? `${view.entries.length} / ` : ""}{total} {translate("agent:records")}</span>
+    {active && <div className="ml-auto flex flex-wrap items-center gap-2">
+      <FilterSelect aria-label={translate("agent:filterByAgent")} value={agent} onChange={e => onAgent(e.target.value)} className="h-7 w-auto min-w-[7rem] max-w-[11rem] px-2 text-[11px]">
         <option value="">{translate("agent:allAgents")}</option>
         {Array.from(view.agents, ([id, name]) => <option key={id} value={id}>{name}</option>)}
         {agent && !view.agents.has(agent) && <option value={agent}>{formatTitle(agent)}</option>}
       </FilterSelect>
       <button type="button" aria-pressed={autoScroll} onClick={onAutoScroll} title={translate("agent:autoScroll")} aria-label={translate("agent:autoScroll")}
-        className={cn("inline-flex h-7 shrink-0 items-center gap-1 rounded border border-border px-1.5 text-muted-foreground transition-colors",
+        className={cn("inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-border px-2 text-muted-foreground transition-colors hover:text-foreground",
           autoScroll && "border-primary/40 bg-primary/10 text-primary")}>
-        <ArrowDown className="size-3" /><span className="audit-auto-label">{translate("agent:autoScroll")}</span>
+        <ArrowDown className="size-3 shrink-0" /><span>{translate("agent:autoScroll")}</span>
       </button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild disabled={exporting}>
           <Button type="button" variant="outline" size="sm" aria-label={translate("agent:exportLog")} aria-busy={exporting}
-            title={translate("agent:exportLog")} className="h-7 shrink-0 gap-1 px-1.5 text-[11px] font-normal [&_svg]:size-3.5">
+            title={translate("agent:exportLog")} className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-[11px] font-normal [&_svg]:size-3.5">
             {exporting ? <Loader2 className="motion-safe:animate-spin" /> : <Download />}
-            <span className="audit-export-label">{translate("agent:exportLog")}</span>
+            <span>{translate("agent:exportLog")}</span>
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-28">
@@ -109,7 +109,7 @@ function TraceToolbar({ taskId, connection, view, total, active, agent, onAgent,
           <DropdownMenuItem className="px-2 py-1.5 text-xs" onSelect={() => download("markdown")}>Markdown</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-    </>}
+    </div>}
   </div>;
 }
 
@@ -130,8 +130,10 @@ export function TraceSection({ active, tree, children, ...props }: TraceProps & 
   const state = typeof snapshot === "number" ? null : snapshot;
   const view = useTraceView(state?.positions ?? noPositions, active ? tree : noTree, props.agent);
   return <>
-    <div className="audit-toolbar flex shrink-0 items-center justify-between gap-x-2 border-b border-border bg-card px-4">
+    <div className="audit-toolbar shrink-0 border-b border-border bg-card px-4">
       {children}
+    </div>
+    <div className="shrink-0 border-b border-border bg-card px-4 py-1.5">
       <TraceToolbar taskId={props.task.id} connection={props.trace.connection} view={view} total={typeof snapshot === "number" ? snapshot : snapshot.positions.length}
         active={active} agent={props.agent} onAgent={props.onAgent} autoScroll={autoScroll} onAutoScroll={() => setAutoScroll(value => !value)} />
     </div>

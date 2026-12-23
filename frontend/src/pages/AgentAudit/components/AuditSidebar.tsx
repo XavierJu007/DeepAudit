@@ -70,22 +70,28 @@ export function AuditSidebar({ audit, agent, onAgent, tab, onTab }: {
   const slicesById = useMemo(() => new Map(audit.slices.data?.map(slice => [slice.id, slice])), [audit.slices.data]);
   const showSlice = audit.v2 ? (id: string) => { setSliceId(id); onTab("slices"); } : undefined;
   const node = agent ? findAgentInTree(audit.treeNodes, agent) : null;
-  const title = agent ? translate("agent:agentDetails") : tab === "slices" ? translate("agent:auditSlices") : translate("agent:agentExecutionTree");
   const content = "custom-scrollbar min-h-0 min-w-0 overflow-y-auto p-3";
-  const trigger = "h-6 flex-none gap-1 rounded px-1.5 py-0 text-[10px] normal-case tracking-normal";
+  const trigger = "h-11 flex-none gap-1.5 rounded-none border-0 border-b-2 border-transparent bg-transparent px-0.5 py-0 text-xs font-medium normal-case tracking-normal text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none [&_svg]:size-3.5";
   return <Tabs value={tab} onValueChange={onTab} className="min-h-0 flex-1 gap-0 overflow-hidden border-b border-border">
-    <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3.5">
-      <div className="flex min-w-0 items-center gap-1.5">
-        <Bot className="size-4 shrink-0 text-primary" /><h2 className="truncate font-mono text-xs font-bold">{title}</h2>
-        {!agent && <span className="rounded border border-primary/30 bg-primary/10 px-1.5 font-mono text-[10px] text-primary">
-          {tab === "slices" ? audit.slices.data?.length ?? "—" : audit.tree.data?.total_agents ?? "—"}
-        </span>}
-      </div>
-      {agent ? <button type="button" onClick={() => onAgent("")} className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-xs text-primary hover:bg-primary/10"><ArrowLeft className="size-3" />{translate("agent:back")}</button>
-        : audit.v2 && <TabsList aria-label={translate("agent:navigationMode")} className="h-auto shrink-0 gap-0 rounded-md bg-surface-sunken p-0.5">
-          <TabsTrigger value="tree" aria-label={translate("agent:agentExecutionTree")} className={trigger}><GitFork className="size-3" />{translate("agent:executionTree")}</TabsTrigger>
-          <TabsTrigger value="slices" aria-label={translate("agent:auditSlices")} className={trigger}><Layers3 className="size-3" />{translate("agent:slices")}</TabsTrigger>
-        </TabsList>}
+    <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3.5">
+      {agent ? <>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Bot className="size-4 shrink-0 text-primary" /><h2 className="truncate font-mono text-xs font-bold">{translate("agent:agentDetails")}</h2>
+        </div>
+        <button type="button" onClick={() => onAgent("")} className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-1 text-xs text-primary hover:bg-primary/10"><ArrowLeft className="size-3" />{translate("agent:back")}</button>
+      </> : audit.v2 ? <TabsList aria-label={translate("agent:navigationMode")} className="h-auto w-full flex-wrap items-center justify-start gap-x-5 gap-y-0 rounded-none border-0 bg-transparent p-0">
+        <TabsTrigger value="tree" aria-label={translate("agent:agentExecutionTree")} className={trigger}>
+          <GitFork className="size-3.5 shrink-0" /><span>{translate("agent:executionTree")}</span>
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{audit.tree.data?.total_agents ?? "—"}</span>
+        </TabsTrigger>
+        <TabsTrigger value="slices" aria-label={translate("agent:auditSlices")} className={trigger}>
+          <Layers3 className="size-3.5 shrink-0" /><span>{translate("agent:slices")}</span>
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{audit.slices.data?.length ?? "—"}</span>
+        </TabsTrigger>
+      </TabsList> : <div className="flex min-w-0 items-center gap-1.5">
+        <Bot className="size-4 shrink-0 text-primary" /><h2 className="truncate font-mono text-xs font-bold">{translate("agent:agentExecutionTree")}</h2>
+        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{audit.tree.data?.total_agents ?? "—"}</span>
+      </div>}
     </div>
     {agent ? <div className={content}>
       <AgentDetailPanel agentId={agent} node={node} slice={node?.slice_id ? slicesById.get(node.slice_id) : undefined} onSlice={showSlice} />

@@ -223,73 +223,6 @@
     border: 1px solid transparent;
   }
 
-  .cyber-badge-primary {
-    background: hsl(var(--primary) / 0.14);
-    color: hsl(var(--primary));
-    border-color: hsl(var(--primary) / 0.35);
-  }
-
-  .cyber-badge-success {
-    background: hsl(var(--success) / 0.14);
-    color: hsl(var(--success));
-    border-color: hsl(var(--success) / 0.35);
-  }
-
-  .cyber-badge-warning {
-    background: hsl(var(--warning) / 0.14);
-    color: hsl(var(--warning));
-    border-color: hsl(var(--warning) / 0.35);
-  }
-
-  .cyber-badge-danger {
-    background: hsl(var(--destructive) / 0.14);
-    color: hsl(var(--destructive));
-    border-color: hsl(var(--destructive) / 0.35);
-  }
-
-  .cyber-badge-info {
-    background: hsl(var(--brand-secondary) / 0.14);
-    color: hsl(var(--brand-secondary));
-    border-color: hsl(var(--brand-secondary) / 0.35);
-  }
-
-  .cyber-badge-muted {
-    background: hsl(var(--muted-foreground) / 0.14);
-    color: hsl(var(--muted-foreground));
-    border-color: hsl(var(--border));
-  }
-
-  /* ============ Severity Badges ============ */
-  .severity-critical {
-    background: hsl(var(--severity-critical) / 0.14);
-    color: hsl(var(--severity-critical));
-    border: 1px solid hsl(var(--severity-critical) / 0.38);
-  }
-
-  .severity-high {
-    background: hsl(var(--severity-high) / 0.14);
-    color: hsl(var(--severity-high));
-    border: 1px solid hsl(var(--severity-high) / 0.38);
-  }
-
-  .severity-medium {
-    background: hsl(var(--severity-medium) / 0.14);
-    color: hsl(var(--severity-medium));
-    border: 1px solid hsl(var(--severity-medium) / 0.38);
-  }
-
-  .severity-low {
-    background: hsl(var(--severity-low) / 0.14);
-    color: hsl(var(--severity-low));
-    border: 1px solid hsl(var(--severity-low) / 0.38);
-  }
-
-  .severity-info {
-    background: hsl(var(--severity-info) / 0.14);
-    color: hsl(var(--severity-info));
-    border: 1px solid hsl(var(--severity-info) / 0.35);
-  }
-
   /* ============ Status Indicators ============ */
   .status-dot {
     width: 0.5rem;
@@ -877,5 +810,76 @@
 
   .animated-underline:hover::after {
     width: 100%;
+  }
+}
+
+/* Placed in @layer utilities so tinted variants override Badge's default
+ * variant utilities (bg-primary / text-primary-foreground / border-transparent)
+ * in Tailwind 3.4's emitted cascade order. */
+@layer utilities {
+  .cyber-badge-primary {
+    background: hsl(var(--primary) / 0.14);
+    color: hsl(var(--primary));
+    border-color: hsl(var(--primary) / 0.35);
+  }
+
+  .cyber-badge-success {
+    background: hsl(var(--success) / 0.14);
+    color: hsl(var(--success));
+    border-color: hsl(var(--success) / 0.35);
+  }
+
+  .cyber-badge-warning {
+    background: hsl(var(--warning) / 0.14);
+    color: hsl(var(--warning));
+    border-color: hsl(var(--warning) / 0.35);
+  }
+
+  .cyber-badge-danger {
+    background: hsl(var(--destructive) / 0.14);
+    color: hsl(var(--destructive));
+    border-color: hsl(var(--destructive) / 0.35);
+  }
+
+  .cyber-badge-info {
+    background: hsl(var(--brand-secondary) / 0.14);
+    color: hsl(var(--brand-secondary));
+    border-color: hsl(var(--brand-secondary) / 0.35);
+  }
+
+  .cyber-badge-muted {
+    background: hsl(var(--muted-foreground) / 0.14);
+    color: hsl(var(--muted-foreground));
+    border-color: hsl(var(--border));
+  }
+
+  .severity-critical {
+    background: hsl(var(--severity-critical) / 0.14);
+    color: hsl(var(--severity-critical));
+    border: 1px solid hsl(var(--severity-critical) / 0.38);
+  }
+
+  .severity-high {
+    background: hsl(var(--severity-high) / 0.14);
+    color: hsl(var(--severity-high));
+    border: 1px solid hsl(var(--severity-high) / 0.38);
+  }
+
+  .severity-medium {
+    background: hsl(var(--severity-medium) / 0.14);
+    color: hsl(var(--severity-medium));
+    border: 1px solid hsl(var(--severity-medium) / 0.38);
+  }
+
+  .severity-low {
+    background: hsl(var(--severity-low) / 0.14);
+    color: hsl(var(--severity-low));
+    border: 1px solid hsl(var(--severity-low) / 0.38);
+  }
+
+  .severity-info {
+    background: hsl(var(--severity-info) / 0.14);
+    color: hsl(var(--severity-info));
+    border: 1px solid hsl(var(--severity-info) / 0.35);
   }
 }

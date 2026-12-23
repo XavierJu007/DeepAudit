@@ -51,8 +51,8 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
     if (typeof task.provenance.masking_enabled === "boolean") provenanceItems.push(task.provenance.masking_enabled ? "masked" : "unmasked");
   }
   const hasProvenance = Boolean(task.commit_sha || task.diff_base || provenanceItems.length);
-  return <section aria-label={translate("common:auditProgress")} className="custom-scrollbar shrink-0 divide-y divide-border/50 bg-card px-3.5 py-2 leading-tight lg:max-h-[42%] lg:overflow-y-auto">
-    <div className="flex items-center gap-2.5 pb-3">
+  return <section aria-label={translate("common:auditProgress")} className="custom-scrollbar shrink-0 divide-y divide-border/50 bg-card px-3.5 py-1.5 leading-tight lg:max-h-[54%] lg:overflow-y-auto">
+    <div className="flex items-center gap-2.5 pb-2">
       <div role="progressbar" aria-label={translate("agent:taskProgress")} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} className="relative grid size-11 shrink-0 place-items-center">
         <svg aria-hidden="true" viewBox="0 0 44 44" className="absolute inset-0 size-full -rotate-90 fill-none stroke-[4]">
           <circle cx="22" cy="22" r="18" className="stroke-border" />
@@ -82,7 +82,7 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
         </>}
       </div>
     </div>
-    <div className="grid grid-cols-2 gap-x-4 gap-y-3 py-3">
+    <div className="grid grid-cols-2 gap-x-4 gap-y-2 py-2">
       {v2 && <>
         <Metric icon={<Layers3 size={12} />} label={translate("agent:sliceCoverage")} value={percent(task.slices_completed, task.slices_total)}>{task.slices_completed} / {task.slices_total}</Metric>
         <Metric icon={<ListChecks size={12} />} label={translate("agent:sastSignalTriageRate")} value={percent(task.signals_triaged, task.signals_total)}>{task.signals_triaged} / {task.signals_total}</Metric>
@@ -93,7 +93,7 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
       <Metric icon={<Clock3 size={12} />} label={translate("agent:elapsedTime")} foot={v2 && task.estimated_cost_usd != null ? translate("agent:estimatedCost", { value1: task.estimated_cost_usd.toFixed(3) }) : undefined}>{elapsedTime(task, now)}</Metric>
     </div>
     {hasProvenance && (
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-2.5 text-[10px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-2 text-[10px] text-muted-foreground">
         <span className="font-semibold text-foreground">{translate("agent:provenance", { defaultValue: "Provenance" })}</span>
         {task.commit_sha && (
           <span title={task.commit_sha} className="inline-flex items-center gap-1 font-mono text-foreground">
@@ -108,14 +108,14 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
           </span>
         )}
         {provenanceItems.length > 0 && (
-          <span className="truncate font-mono">
+          <span className="break-words font-mono">
             {(task.commit_sha || task.diff_base) && <span aria-hidden="true" className="mr-2 text-muted-foreground">·</span>}
             {provenanceItems.join(" · ")}
           </span>
         )}
       </div>
     )}
-    <button type="button" onClick={onFindings} aria-label={translate("agent:viewVulnerabilitiesAndEvidenceChainsBySeverity")} className="block w-[calc(100%+1rem)] -mx-2 space-y-1.5 rounded-md px-2 pb-1 pt-2.5 text-left font-mono transition-colors hover:bg-surface-hover/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+    <button type="button" onClick={onFindings} aria-label={translate("agent:viewVulnerabilitiesAndEvidenceChainsBySeverity")} className="block w-[calc(100%+1rem)] -mx-2 space-y-1.5 rounded-md px-2 pb-1 pt-2 text-left font-mono transition-colors hover:bg-surface-hover/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       <span className="flex items-center justify-between gap-1 text-[11px]">
         <strong>{translate("agent:findings")} {task.findings_count}</strong>
         <span className="text-muted-foreground">{v2 ? translate("agent:confirmed") : translate("agent:verifiedInLegacyAudit")} {confirmed ?? task.verified_count}</span>

@@ -8,14 +8,12 @@ import i18n from "@/i18n";
 import { useState, useEffect } from 'react';
 import { useAuth } from '@/shared/context/AuthContext';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import { toast } from 'sonner';
 import {
   Plus,
@@ -53,18 +51,18 @@ import {
 } from '@/shared/api/rules';
 
 const CATEGORIES = [
-  { value: 'security', get label() { return i18n.t("rulesPrompts:security"); }, icon: Shield, color: 'text-rose-400', bg: 'bg-rose-500/20' },
-  { value: 'bug', label: 'Bug', icon: Bug, color: 'text-orange-400', bg: 'bg-orange-500/20' },
-  { value: 'performance', get label() { return i18n.t("common:performance"); }, icon: Zap, color: 'text-amber-400', bg: 'bg-amber-500/20' },
-  { value: 'style', get label() { return i18n.t("common:codeStyle"); }, icon: Code, color: 'text-sky-400', bg: 'bg-sky-500/20' },
-  { value: 'maintainability', get label() { return i18n.t("common:maintainability"); }, icon: Settings, color: 'text-violet-400', bg: 'bg-violet-500/20' },
+  { value: 'security', get label() { return i18n.t("rulesPrompts:security"); }, icon: Shield, color: 'text-rose-600 dark:text-rose-400' },
+  { value: 'bug', label: 'Bug', icon: Bug, color: 'text-orange-600 dark:text-orange-400' },
+  { value: 'performance', get label() { return i18n.t("common:performance"); }, icon: Zap, color: 'text-amber-600 dark:text-amber-400' },
+  { value: 'style', get label() { return i18n.t("common:codeStyle"); }, icon: Code, color: 'text-sky-600 dark:text-sky-400' },
+  { value: 'maintainability', get label() { return i18n.t("common:maintainability"); }, icon: Settings, color: 'text-violet-600 dark:text-violet-400' },
 ];
 
 const SEVERITIES = [
-  { value: 'critical', get label() { return i18n.t("common:critical"); }, color: 'severity-critical' },
-  { value: 'high', get label() { return i18n.t("common:high"); }, color: 'severity-high' },
-  { value: 'medium', get label() { return i18n.t("rulesPrompts:medium"); }, color: 'severity-medium' },
-  { value: 'low', get label() { return i18n.t("common:low"); }, color: 'severity-low' },
+  { value: 'critical', get label() { return i18n.t("common:critical"); }, text: 'text-rose-700 dark:text-rose-400', dot: 'bg-rose-500' },
+  { value: 'high', get label() { return i18n.t("common:high"); }, text: 'text-orange-700 dark:text-orange-400', dot: 'bg-orange-500' },
+  { value: 'medium', get label() { return i18n.t("rulesPrompts:medium"); }, text: 'text-amber-700 dark:text-amber-400', dot: 'bg-amber-500' },
+  { value: 'low', get label() { return i18n.t("common:low"); }, text: 'text-sky-700 dark:text-sky-400', dot: 'bg-sky-500' },
 ];
 
 const LANGUAGES = [
@@ -250,128 +248,126 @@ export default function AuditRules() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
+    <div className="space-y-6 p-6 lg:px-8 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
-      {/* Stats Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 relative z-10">
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:totalRuleSets")}</p>
-              <p className="stat-value text-primary">{ruleSets.length}</p>
-            </div>
-            <div className="stat-icon text-primary">
-              <Shield className="w-6 h-6" />
-            </div>
-          </div>
+      {/* Header & Actions */}
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-border/60">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Terminal className="w-5 h-5 text-primary shrink-0" />
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">{translate("rulesPrompts:auditRuleManagement")}</h1>
         </div>
-
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:systemRuleSets")}</p>
-              <p className="stat-value text-sky-400">{ruleSets.filter(r => r.is_system).length}</p>
-            </div>
-            <div className="stat-icon text-sky-400">
-              <Settings className="w-6 h-6" />
-            </div>
-          </div>
-        </div>
-
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:totalRules")}</p>
-              <p className="stat-value text-emerald-400">{ruleSets.reduce((acc, r) => acc + r.rules_count, 0)}</p>
-            </div>
-            <div className="stat-icon text-emerald-400">
-              <CheckCircle className="w-6 h-6" />
-            </div>
-          </div>
-        </div>
-
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:enabledRules")}</p>
-              <p className="stat-value text-amber-400">{ruleSets.reduce((acc, r) => acc + r.enabled_rules_count, 0)}</p>
-            </div>
-            <div className="stat-icon text-amber-400">
-              <Activity className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Button variant="outline" onClick={() => setShowImportDialog(true)} className="cyber-btn-outline h-9">
+            <Upload className="w-4 h-4 mr-2" />
+            {translate("rulesPrompts:importRuleSet")}
+          </Button>
+          <Button onClick={() => setShowCreateDialog(true)} className="cyber-btn-primary h-9">
+            <Plus className="w-4 h-4 mr-2" />
+            {translate("rulesPrompts:newRuleSet")}
+          </Button>
         </div>
       </div>
 
-      {/* Action Bar */}
-      <div className="cyber-card p-0 relative z-10">
-        <div className="cyber-card-header">
-          <Terminal className="w-5 h-5 text-primary" />
-          <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("rulesPrompts:auditRuleManagement")}</h3>
-          <div className="ml-auto flex gap-2">
-            <Button variant="outline" onClick={() => setShowImportDialog(true)} className="cyber-btn-outline h-9">
-              <Upload className="w-4 h-4 mr-2" />
-              {translate("rulesPrompts:importRuleSet")}
-            </Button>
-            <Button onClick={() => setShowCreateDialog(true)} className="cyber-btn-primary h-9">
-              <Plus className="w-4 h-4 mr-2" />
-              {translate("rulesPrompts:newRuleSet")}
-            </Button>
+      {/* Stats Summary */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-y-4 md:gap-y-0 md:divide-x md:divide-border/50 border-b border-border/60 pb-5 relative z-10">
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Shield className="w-3.5 h-3.5 text-primary shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:totalRuleSets")}</p>
           </div>
+          <p className="stat-value tabular-nums text-primary mt-1">{ruleSets.length}</p>
+        </div>
+
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Settings className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:systemRuleSets")}</p>
+          </div>
+          <p className="stat-value tabular-nums text-sky-700 dark:text-sky-400 mt-1">{ruleSets.filter(r => r.is_system).length}</p>
+        </div>
+
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <CheckCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:totalRules")}</p>
+          </div>
+          <p className="stat-value tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">{ruleSets.reduce((acc, r) => acc + r.rules_count, 0)}</p>
+        </div>
+
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:enabledRules")}</p>
+          </div>
+          <p className="stat-value tabular-nums text-amber-700 dark:text-amber-400 mt-1">{ruleSets.reduce((acc, r) => acc + r.enabled_rules_count, 0)}</p>
         </div>
       </div>
 
       {/* Rule Sets List */}
-      <div className="space-y-4 relative z-10">
+      <div className="divide-y divide-border/60 relative z-10">
         {ruleSets.length === 0 ? (
-          <div className="cyber-card p-16">
-            <div className="empty-state">
-              <Shield className="empty-state-icon" />
-              <p className="empty-state-title">{translate("rulesPrompts:noRuleSetsYet")}</p>
-              <p className="empty-state-description">{translate("rulesPrompts:selectNewRuleSetToDefineCustomAuditRules")}</p>
-              <Button className="cyber-btn-primary h-12 px-8 mt-6" onClick={() => setShowCreateDialog(true)}>
-                <Plus className="w-5 h-5 mr-2" />
-                {translate("rulesPrompts:createRuleSet")}
-              </Button>
-            </div>
+          <div className="py-16 text-center">
+            <Shield className="w-12 h-12 text-muted-foreground/70 mx-auto mb-4" />
+            <p className="text-lg font-semibold text-foreground">{translate("rulesPrompts:noRuleSetsYet")}</p>
+            <p className="text-sm text-muted-foreground mt-1">{translate("rulesPrompts:selectNewRuleSetToDefineCustomAuditRules")}</p>
+            <Button className="cyber-btn-primary h-10 px-6 mt-6" onClick={() => setShowCreateDialog(true)}>
+              <Plus className="w-4 h-4 mr-2" />
+              {translate("rulesPrompts:createRuleSet")}
+            </Button>
           </div>
         ) : (
           ruleSets.map(ruleSet => (
-            <div key={ruleSet.id} className={`cyber-card p-0 ${!ruleSet.is_active ? 'opacity-60' : ''}`}>
+            <section key={ruleSet.id} className={!ruleSet.is_active ? 'opacity-60' : ''}>
               {/* Rule Set Header */}
-              <div className="p-6 border-b border-border">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-4 cursor-pointer" onClick={() => toggleExpand(ruleSet.id)}>
-                    <div className="w-10 h-10 bg-muted border border-border flex items-center justify-center rounded">
-                      {expandedSets.has(ruleSet.id) ? <ChevronDown className="w-5 h-5 text-muted-foreground" /> : <ChevronRight className="w-5 h-5 text-muted-foreground" />}
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-lg text-foreground uppercase flex items-center gap-2">
-                        {ruleSet.name}
-                        {ruleSet.is_system && <Badge className="cyber-badge-info">{translate("common:system")}</Badge>}
-                        {ruleSet.is_default && <Badge className="cyber-badge-success">{translate("rulesPrompts:default")}</Badge>}
-                      </h3>
-                      <p className="text-sm text-muted-foreground">{ruleSet.description}</p>
-                    </div>
+              <div className="py-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0 flex-1 cursor-pointer" onClick={() => toggleExpand(ruleSet.id)}>
+                  <span className="mt-1 shrink-0 text-muted-foreground">
+                    {expandedSets.has(ruleSet.id) ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="font-semibold text-base text-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <span className="break-words">{ruleSet.name}</span>
+                      {ruleSet.is_system && (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                          {translate("common:system")}
+                        </span>
+                      )}
+                      {ruleSet.is_default && (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                          {translate("rulesPrompts:default")}
+                        </span>
+                      )}
+                    </h3>
+                    {ruleSet.description && (
+                      <p className="text-sm text-muted-foreground mt-0.5">{ruleSet.description}</p>
+                    )}
                   </div>
+                </div>
 
-                  <div className="flex items-center gap-3">
-                    <Badge className="cyber-badge-muted">{LANGUAGES.find(l => l.value === ruleSet.language)?.label}</Badge>
-                    <Badge className="cyber-badge-muted">{RULE_TYPES.find(t => t.value === ruleSet.rule_type)?.label}</Badge>
-                    <span className="text-sm font-mono text-muted-foreground px-3 py-1 bg-muted border border-border rounded">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-muted-foreground tabular-nums">
+                    <span>{LANGUAGES.find(l => l.value === ruleSet.language)?.label}</span>
+                    <span aria-hidden="true" className="text-border">·</span>
+                    <span>{RULE_TYPES.find(t => t.value === ruleSet.rule_type)?.label}</span>
+                    <span aria-hidden="true" className="text-border">·</span>
+                    <span className="text-foreground/80">
                       {ruleSet.enabled_rules_count}/{ruleSet.rules_count} {translate("rulesPrompts:enable")}
                     </span>
-                    <Button variant="ghost" size="icon" onClick={() => handleExport(ruleSet)} className="cyber-btn-ghost h-9 w-9">
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Button variant="ghost" size="icon" onClick={() => handleExport(ruleSet)} className="h-8 w-8 text-muted-foreground hover:text-foreground">
                       <Download className="w-4 h-4" />
                     </Button>
                     {!ruleSet.is_system && (
                       <>
-                        <Button variant="ghost" size="icon" onClick={() => openEditRuleSetDialog(ruleSet)} className="cyber-btn-ghost h-9 w-9">
+                        <Button variant="ghost" size="icon" onClick={() => openEditRuleSetDialog(ruleSet)} className="h-8 w-8 text-muted-foreground hover:text-foreground">
                           <Edit className="w-4 h-4" />
                         </Button>
-                        <Button variant="ghost" size="icon" onClick={() => handleDeleteRuleSet(ruleSet.id)} className="h-9 w-9 hover:bg-rose-500/20 hover:text-rose-400">
+                        <Button variant="ghost" size="icon" onClick={() => handleDeleteRuleSet(ruleSet.id)} className="h-8 w-8 text-muted-foreground hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400">
                           <Trash2 className="w-4 h-4" />
                         </Button>
                       </>
@@ -382,58 +378,55 @@ export default function AuditRules() {
 
               {/* Rules List */}
               {expandedSets.has(ruleSet.id) && (
-                <div className="p-6">
+                <div className="pl-7 pb-5 space-y-3 border-t border-border/40 pt-4">
                   {!ruleSet.is_system && (
-                    <Button variant="outline" size="sm" onClick={() => openAddRuleDialog(ruleSet)} className="mb-4 cyber-btn-outline h-8">
-                      <Plus className="w-4 h-4 mr-2" />
+                    <Button variant="outline" size="sm" onClick={() => openAddRuleDialog(ruleSet)} className="cyber-btn-outline h-8">
+                      <Plus className="w-3.5 h-3.5 mr-1.5" />
                       {translate("rulesPrompts:addRule")}
                     </Button>
                   )}
-                  <ScrollArea className="h-[400px]">
-                    <div className="space-y-3">
-                      {ruleSet.rules.map(rule => {
-                        const categoryInfo = getCategoryInfo(rule.category);
-                        const severityInfo = getSeverityInfo(rule.severity);
-                        const CategoryIcon = categoryInfo.icon;
-                        return (
-                          <div key={rule.id} className={`cyber-card p-4 hover:border-border transition-all ${!rule.enabled ? 'opacity-50' : ''}`}>
-                            <div className="flex items-start justify-between">
-                              <div className="flex items-start gap-4">
-                                <div className={`w-10 h-10 ${categoryInfo.bg} border border-border flex items-center justify-center rounded`}>
-                                  <CategoryIcon className={`w-5 h-5 ${categoryInfo.color}`} />
-                                </div>
-                                <div>
-                                  <div className="flex items-center gap-2 mb-1">
-                                    <span className="font-mono text-xs bg-muted text-primary px-2 py-0.5 rounded">{rule.rule_code}</span>
-                                    <span className="font-bold uppercase text-foreground">{rule.name}</span>
-                                    <Badge className={severityInfo.color}>{severityInfo.label}</Badge>
-                                  </div>
-                                  {rule.description && <p className="text-sm text-muted-foreground mb-2">{rule.description}</p>}
-                                  {rule.reference_url && (
-                                    <a href={rule.reference_url} target="_blank" rel="noopener noreferrer" className="text-sm text-primary hover:underline flex items-center gap-1">
-                                      {translate("rulesPrompts:references")} <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                  )}
-                                </div>
+                  <div className="max-h-[420px] overflow-y-auto divide-y divide-border/50 pr-1">
+                    {ruleSet.rules.map(rule => {
+                      const categoryInfo = getCategoryInfo(rule.category);
+                      const severityInfo = getSeverityInfo(rule.severity);
+                      const CategoryIcon = categoryInfo.icon;
+                      return (
+                        <div key={rule.id} className={`py-3.5 first:pt-1 flex flex-wrap items-start justify-between gap-3 transition-colors hover:bg-surface-hover/25 -mx-2 px-2 rounded-md ${!rule.enabled ? 'opacity-50' : ''}`}>
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                            <CategoryIcon className={`w-4 h-4 mt-0.5 shrink-0 ${categoryInfo.color}`} />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mb-0.5">
+                                <span className="font-mono text-xs text-primary">{rule.rule_code}</span>
+                                <span className="font-medium text-sm text-foreground">{rule.name}</span>
+                                <span className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${severityInfo.text}`}>
+                                  <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${severityInfo.dot}`} />
+                                  {severityInfo.label}
+                                </span>
                               </div>
-                              <div className="flex items-center gap-2">
-                                <Switch aria-label={rule.name} disabled={ruleSet.is_system && !isAdmin} checked={rule.enabled} onCheckedChange={() => handleToggleRule(ruleSet.id, rule.id)} />
-                                {!ruleSet.is_system && (
-                                  <>
-                                    <Button variant="ghost" size="icon" onClick={() => openEditRuleDialog(ruleSet, rule)} className="cyber-btn-ghost h-8 w-8"><Edit className="w-4 h-4" /></Button>
-                                    <Button variant="ghost" size="icon" onClick={() => handleDeleteRule(ruleSet.id, rule.id)} className="h-8 w-8 hover:bg-rose-500/20 hover:text-rose-400"><Trash2 className="w-4 h-4" /></Button>
-                                  </>
-                                )}
-                              </div>
+                              {rule.description && <p className="text-xs text-muted-foreground leading-relaxed">{rule.description}</p>}
+                              {rule.reference_url && (
+                                <a href={rule.reference_url} target="_blank" rel="noopener noreferrer" className="text-xs text-primary hover:underline inline-flex items-center gap-1 mt-1">
+                                  {translate("rulesPrompts:references")} <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </ScrollArea>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <Switch aria-label={rule.name} disabled={ruleSet.is_system && !isAdmin} checked={rule.enabled} onCheckedChange={() => handleToggleRule(ruleSet.id, rule.id)} />
+                            {!ruleSet.is_system && (
+                              <>
+                                <Button variant="ghost" size="icon" onClick={() => openEditRuleDialog(ruleSet, rule)} className="h-8 w-8 text-muted-foreground hover:text-foreground"><Edit className="w-4 h-4" /></Button>
+                                <Button variant="ghost" size="icon" onClick={() => handleDeleteRule(ruleSet.id, rule.id)} className="h-8 w-8 text-muted-foreground hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400"><Trash2 className="w-4 h-4" /></Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
-            </div>
+            </section>
           ))
         )}
       </div>

@@ -8,7 +8,6 @@ import i18n from "@/i18n";
 import { useAuth } from "@/shared/context/AuthContext";
 import { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -212,164 +211,148 @@ export default function PromptManager() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
+    <div className="space-y-6 p-6 lg:px-8 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
-      {/* Stats Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 relative z-10">
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:totalTemplates")}</p>
-              <p className="stat-value text-primary">{templates.length}</p>
-            </div>
-            <div className="stat-icon text-primary">
-              <FileText className="w-6 h-6" />
-            </div>
+      {/* Header & Actions */}
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-border/60">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Terminal className="w-5 h-5 text-primary shrink-0" />
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">{translate("rulesPrompts:promptTemplates")}</h1>
+        </div>
+        <Button onClick={() => { resetForm(); setShowCreateDialog(true); }} className="cyber-btn-primary h-9 shrink-0">
+          <Plus className="w-4 h-4 mr-2" />
+          {translate("rulesPrompts:newTemplate")}
+        </Button>
+      </div>
+
+      {/* Stats Summary */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-y-4 md:gap-y-0 md:divide-x md:divide-border/50 border-b border-border/60 pb-5 relative z-10">
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <FileText className="w-3.5 h-3.5 text-primary shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:totalTemplates")}</p>
           </div>
+          <p className="stat-value tabular-nums text-primary mt-1">{templates.length}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:systemTemplates")}</p>
-              <p className="stat-value text-sky-600 dark:text-sky-400">{templates.filter(t => t.is_system).length}</p>
-            </div>
-            <div className="stat-icon text-sky-600 dark:text-sky-400">
-              <Shield className="w-6 h-6" />
-            </div>
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Shield className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:systemTemplates")}</p>
           </div>
+          <p className="stat-value tabular-nums text-sky-700 dark:text-sky-400 mt-1">{templates.filter(t => t.is_system).length}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:customTemplates")}</p>
-              <p className="stat-value text-emerald-600 dark:text-emerald-400">{templates.filter(t => !t.is_system).length}</p>
-            </div>
-            <div className="stat-icon text-emerald-600 dark:text-emerald-400">
-              <Sparkles className="w-6 h-6" />
-            </div>
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:customTemplates")}</p>
           </div>
+          <p className="stat-value tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">{templates.filter(t => !t.is_system).length}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("rulesPrompts:enabled")}</p>
-              <p className="stat-value text-amber-600 dark:text-amber-400">{templates.filter(t => t.is_active).length}</p>
-            </div>
-            <div className="stat-icon text-amber-600 dark:text-amber-400">
-              <Activity className="w-6 h-6" />
-            </div>
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <p className="stat-label">{translate("rulesPrompts:enabled")}</p>
           </div>
+          <p className="stat-value tabular-nums text-amber-700 dark:text-amber-400 mt-1">{templates.filter(t => t.is_active).length}</p>
         </div>
       </div>
 
-      {/* Action Bar */}
-      <div className="cyber-card p-0 relative z-10">
-        <div className="cyber-card-header">
-          <Terminal className="w-5 h-5 text-primary" />
-          <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("rulesPrompts:promptTemplates")}</h3>
-          <div className="ml-auto">
-            <Button onClick={() => { resetForm(); setShowCreateDialog(true); }} className="cyber-btn-primary h-9">
-              <Plus className="w-4 h-4 mr-2" />
-              {translate("rulesPrompts:newTemplate")}
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      {/* Templates Grid */}
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 relative z-10">
+      {/* Templates List */}
+      <div className="divide-y divide-border/60 relative z-10">
         {templates.length === 0 ? (
-          <div className="col-span-full cyber-card p-16">
-            <div className="empty-state">
-              <FileText className="empty-state-icon" />
-              <p className="empty-state-title">{translate("rulesPrompts:noPromptTemplatesYet")}</p>
-              <p className="empty-state-description">{translate("rulesPrompts:selectNewTemplateToCreateACustomPrompt")}</p>
-              <Button className="cyber-btn-primary h-12 px-8 mt-6" onClick={() => { resetForm(); setShowCreateDialog(true); }}>
-                <Plus className="w-5 h-5 mr-2" />
-                {translate("rulesPrompts:createTemplate")}
-              </Button>
-            </div>
+          <div className="py-16 text-center">
+            <FileText className="w-12 h-12 text-muted-foreground/70 mx-auto mb-4" />
+            <p className="text-lg font-semibold text-foreground">{translate("rulesPrompts:noPromptTemplatesYet")}</p>
+            <p className="text-sm text-muted-foreground mt-1">{translate("rulesPrompts:selectNewTemplateToCreateACustomPrompt")}</p>
+            <Button className="cyber-btn-primary h-10 px-6 mt-6" onClick={() => { resetForm(); setShowCreateDialog(true); }}>
+              <Plus className="w-4 h-4 mr-2" />
+              {translate("rulesPrompts:createTemplate")}
+            </Button>
           </div>
         ) : (
           templates.map(template => {
             const TemplateIcon = getTemplateIcon(template.template_type);
             return (
-              <div key={template.id} className={`cyber-card p-0 ${!template.is_active ? 'opacity-60' : ''}`}>
-                {/* Template Header */}
-                <div className="p-5 border-b border-border">
-                  <div className="flex items-start justify-between mb-3">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 bg-muted border border-border flex items-center justify-center rounded">
-                        <TemplateIcon className="w-5 h-5 text-muted-foreground" />
+              <div key={template.id} className={`py-5 -mx-2 px-2 rounded-md transition-colors hover:bg-surface-hover/25 ${!template.is_active ? 'opacity-60' : ''}`}>
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <TemplateIcon className="w-4 h-4 mt-1 shrink-0 text-muted-foreground" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <h3 className="font-semibold text-base text-foreground break-words">{template.name}</h3>
+                        {template.is_system && (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                            {translate("common:system")}
+                          </span>
+                        )}
+                        {template.is_default && (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                            {translate("rulesPrompts:default")}
+                          </span>
+                        )}
+                        <span className="text-xs font-mono text-muted-foreground whitespace-nowrap">
+                          {TEMPLATE_TYPES.find(t => t.value === template.template_type)?.label}
+                        </span>
                       </div>
-                      <div>
-                        <h3 className="font-bold text-base text-foreground uppercase">{template.name}</h3>
-                        <p className="text-xs text-muted-foreground line-clamp-1">{template.description}</p>
-                      </div>
+                      {template.description && (
+                        <p className="text-sm text-muted-foreground mt-0.5 line-clamp-2">{template.description}</p>
+                      )}
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {template.is_system && <Badge className="cyber-badge-info">{translate("common:system")}</Badge>}
-                    {template.is_default && <Badge className="cyber-badge-success">{translate("rulesPrompts:default")}</Badge>}
-                    <Badge className="cyber-badge-muted">{TEMPLATE_TYPES.find(t => t.value === template.template_type)?.label}</Badge>
+
+                  <div className="flex flex-wrap items-center gap-1 shrink-0">
                     {isAdmin && template.is_system && (
-                      <Switch className="ml-auto" checked={template.is_active} disabled={updating}
+                      <Switch className="mr-2" checked={template.is_active} disabled={updating}
                         aria-label={translate("rulesPrompts:toggleTemplate", { name: template.name })}
                         onCheckedChange={() => changeSystemSetting(template, "toggle")} />
+                    )}
+                    <Button variant="ghost" size="sm" onClick={() => openViewDialog(template)} className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                      <FileText className="w-3.5 h-3.5 mr-1" />
+                      {translate("rulesPrompts:view")}
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => openTestDialog(template)} className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                      <Play className="w-3.5 h-3.5 mr-1" />
+                      {translate("common:test")}
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => copyToClipboard(template.content_zh || template.content_en || '')} className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                      <Copy className="w-3.5 h-3.5 mr-1" />
+                      {translate("common:copy")}
+                    </Button>
+                    {isAdmin && !template.is_default && (
+                      <Button variant="ghost" size="sm" disabled={updating || !template.is_active}
+                        className="h-8 px-2 text-muted-foreground hover:text-foreground" onClick={() => changeSystemSetting(template, "default")}>
+                        {translate("rulesPrompts:setDefault")}
+                      </Button>
+                    )}
+                    {!template.is_system && (
+                      <>
+                        <Button variant="ghost" size="icon" onClick={() => openEditDialog(template)} className="h-8 w-8 text-muted-foreground hover:text-foreground">
+                          <Edit className="w-4 h-4" />
+                        </Button>
+                        <Button variant="ghost" size="icon" onClick={() => handleDelete(template.id)} className="h-8 w-8 text-muted-foreground hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400">
+                          <Trash2 className="w-4 h-4" />
+                        </Button>
+                      </>
                     )}
                   </div>
                 </div>
 
                 {/* Template Content Preview */}
-                <div className="p-4">
-                  <div
-                    className="cyber-bg-elevated p-3 border border-border font-mono mb-4 cursor-pointer hover:border-primary/40 transition-colors rounded"
-                    onClick={() => openViewDialog(template)}
-                    title={translate("rulesPrompts:clickToViewFullContent")}
-                  >
-                    <p className="text-xs leading-relaxed text-foreground line-clamp-3 break-words">
-                      {template.content_zh || template.content_en || translate("rulesPrompts:noContent")}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <div className="flex gap-1">
-                      <Button variant="ghost" size="sm" onClick={() => openViewDialog(template)} className="cyber-btn-ghost h-8 px-2">
-                        <FileText className="w-4 h-4 mr-1" />
-                        {translate("rulesPrompts:view")}
-                      </Button>
-                      <Button variant="ghost" size="sm" onClick={() => openTestDialog(template)} className="cyber-btn-ghost h-8 px-2">
-                        <Play className="w-4 h-4 mr-1" />
-                        {translate("common:test")}
-                      </Button>
-                      <Button variant="ghost" size="sm" onClick={() => copyToClipboard(template.content_zh || template.content_en || '')} className="cyber-btn-ghost h-8 px-2">
-                        <Copy className="w-4 h-4 mr-1" />
-                        {translate("common:copy")}
-                      </Button>
-                    </div>
-                    <div className="flex gap-1">
-                      {isAdmin && !template.is_default && (
-                        <Button variant="ghost" size="sm" disabled={updating || !template.is_active}
-                          className="cyber-btn-ghost h-8 px-2" onClick={() => changeSystemSetting(template, "default")}>
-                          {translate("rulesPrompts:setDefault")}
-                        </Button>
-                      )}
-                      {!template.is_system && (
-                        <>
-                          <Button variant="ghost" size="icon" onClick={() => openEditDialog(template)} className="cyber-btn-ghost h-8 w-8">
-                            <Edit className="w-4 h-4" />
-                          </Button>
-                          <Button variant="ghost" size="icon" onClick={() => handleDelete(template.id)} className="h-8 w-8 hover:bg-rose-500/20 hover:text-rose-400">
-                            <Trash2 className="w-4 h-4" />
-                          </Button>
-                        </>
-                      )}
-                    </div>
-                  </div>
+                <div
+                  className="mt-3 ml-7 pl-3.5 border-l-2 border-border hover:border-primary/60 cursor-pointer transition-colors"
+                  onClick={() => openViewDialog(template)}
+                  title={translate("rulesPrompts:clickToViewFullContent")}
+                >
+                  <p className="font-mono text-xs leading-relaxed text-muted-foreground hover:text-foreground line-clamp-2 break-words transition-colors">
+                    {template.content_zh || template.content_en || translate("rulesPrompts:noContent")}
+                  </p>
                 </div>
               </div>
             );
@@ -413,11 +396,11 @@ export default function PromptManager() {
               <Input value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder={translate("rulesPrompts:describeThePurposeOfThisTemplate")} className="cyber-input" />
             </div>
             <Tabs defaultValue="zh" className="w-full">
-              <TabsList className="grid w-full grid-cols-2 bg-muted border border-border p-1 h-auto gap-1 rounded">
-                <TabsTrigger value="zh" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2 text-muted-foreground transition-all rounded-sm text-xs">
+              <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border/60 bg-transparent p-0 h-auto rounded-none">
+                <TabsTrigger value="zh" className="flex-none -mb-px h-auto rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 pb-2 pt-1 text-xs font-medium uppercase text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none">
                   {translate("rulesPrompts:chinesePrompt")}
                 </TabsTrigger>
-                <TabsTrigger value="en" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2 text-muted-foreground transition-all rounded-sm text-xs">
+                <TabsTrigger value="en" className="flex-none -mb-px h-auto rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 pb-2 pt-1 text-xs font-medium uppercase text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none">
                   {translate("rulesPrompts:englishPrompt")}
                 </TabsTrigger>
               </TabsList>
@@ -507,9 +490,9 @@ export default function PromptManager() {
                           <Check className="w-5 h-5" />
                           <span className="uppercase text-sm">{translate("rulesPrompts:analysisComplete")}</span>
                         </div>
-                        <Badge className="cyber-badge-muted font-mono">
+                        <span className="text-xs font-mono tabular-nums text-muted-foreground">
                           {testResult.execution_time}s
-                        </Badge>
+                        </span>
                       </div>
 
                       {/* Quality Score */}
@@ -530,38 +513,46 @@ export default function PromptManager() {
                       {/* Issues List */}
                       <ScrollArea className="flex-1 p-3">
                         {testResult.result?.issues?.length > 0 ? (
-                          <div className="space-y-3">
-                            <div className="flex items-center justify-between mb-2">
+                          <div className="divide-y divide-border/50">
+                            <div className="flex items-center justify-between pb-2">
                               <span className="text-xs font-bold uppercase text-muted-foreground">{translate("common:issuesFound")}</span>
-                              <Badge className="cyber-badge-danger">
+                              <span className="text-xs font-mono font-medium text-rose-700 dark:text-rose-400">
                                 {testResult.result.issues.length} {translate("common:items")}
-                              </Badge>
+                              </span>
                             </div>
-                            {testResult.result.issues.map((issue: any, idx: number) => (
-                              <div key={idx} className="cyber-card p-0 overflow-hidden">
-                                <div className={`px-3 py-2 border-b border-border flex items-center justify-between ${issue.severity === 'critical' ? 'bg-rose-500/20 text-rose-700 dark:text-rose-400' :
-                                  issue.severity === 'high' ? 'bg-orange-500/20 text-orange-700 dark:text-orange-400' :
-                                    issue.severity === 'medium' ? 'bg-amber-500/20 text-amber-700 dark:text-amber-400' : 'bg-sky-500/20 text-sky-700 dark:text-sky-400'
-                                  }`}>
-                                  <span className="font-bold text-xs uppercase">{issue.severity}</span>
-                                  {issue.line && <span className="text-xs opacity-80">{translate("common:lines")} {issue.line}</span>}
-                                </div>
-                                <div className="p-3">
-                                  <h4 className="font-bold text-sm mb-1 text-foreground">{issue.title}</h4>
+                            {testResult.result.issues.map((issue: any, idx: number) => {
+                              const sevTone =
+                                issue.severity === 'critical'
+                                  ? { text: 'text-rose-700 dark:text-rose-400', dot: 'bg-rose-500' }
+                                  : issue.severity === 'high'
+                                    ? { text: 'text-orange-700 dark:text-orange-400', dot: 'bg-orange-500' }
+                                    : issue.severity === 'medium'
+                                      ? { text: 'text-amber-700 dark:text-amber-400', dot: 'bg-amber-500' }
+                                      : { text: 'text-sky-700 dark:text-sky-400', dot: 'bg-sky-500' };
+                              return (
+                                <div key={idx} className="py-3 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className={`inline-flex items-center gap-1.5 font-medium text-xs uppercase ${sevTone.text}`}>
+                                      <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${sevTone.dot}`} />
+                                      {issue.severity}
+                                    </span>
+                                    {issue.line && <span className="text-xs font-mono tabular-nums text-muted-foreground">{translate("common:lines")} {issue.line}</span>}
+                                  </div>
+                                  <h4 className="font-semibold text-sm text-foreground">{issue.title}</h4>
                                   {issue.description && (
                                     <p className="text-xs text-muted-foreground leading-relaxed">{issue.description}</p>
                                   )}
                                   {issue.suggestion && (
-                                    <div className="mt-2 p-2 bg-sky-500/10 border-l-2 border-sky-500 rounded-r">
+                                    <div className="mt-1.5 pl-2.5 border-l-2 border-sky-500/70">
                                       <p className="text-xs text-sky-700 dark:text-sky-300">
-                                        <span className="font-bold">{translate("rulesPrompts:suggestion")} </span>
+                                        <span className="font-semibold">{translate("rulesPrompts:suggestion")} </span>
                                         {issue.suggestion}
                                       </p>
                                     </div>
                                   )}
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         ) : (
                           <div className="text-center py-8">
@@ -583,9 +574,9 @@ export default function PromptManager() {
                           <span className="uppercase text-sm">{translate("rulesPrompts:testFailed")}</span>
                         </div>
                         {testResult.execution_time && (
-                          <Badge className="cyber-badge-muted font-mono">
+                          <span className="text-xs font-mono tabular-nums text-muted-foreground">
                             {testResult.execution_time}s
-                          </Badge>
+                          </span>
                         )}
                       </div>
                       {/* Error Details */}
@@ -633,23 +624,41 @@ export default function PromptManager() {
             </DialogTitle>
           </DialogHeader>
           <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-4">
-            <div className="flex flex-wrap gap-2 mb-4">
-              {viewTemplate?.is_system && <Badge className="cyber-badge-info">{translate("rulesPrompts:systemTemplates")}</Badge>}
-              {viewTemplate?.is_default && <Badge className="cyber-badge-success">{translate("rulesPrompts:default")}</Badge>}
-              <Badge className="cyber-badge-muted">{TEMPLATE_TYPES.find(t => t.value === viewTemplate?.template_type)?.label}</Badge>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 mb-2">
+              {viewTemplate?.is_system && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                  {translate("rulesPrompts:systemTemplates")}
+                </span>
+              )}
+              {viewTemplate?.is_default && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  {translate("rulesPrompts:default")}
+                </span>
+              )}
+              <span className="text-xs font-mono text-muted-foreground">
+                {TEMPLATE_TYPES.find(t => t.value === viewTemplate?.template_type)?.label}
+              </span>
               {viewTemplate?.is_active ? (
-                <Badge className="cyber-badge-success">{translate("rulesPrompts:enabled")}</Badge>
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  {translate("rulesPrompts:enabled")}
+                </span>
               ) : (
-                <Badge className="cyber-badge-muted">{translate("rulesPrompts:disabled")}</Badge>
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
+                  {translate("rulesPrompts:disabled")}
+                </span>
               )}
             </div>
 
             <Tabs defaultValue="zh" className="w-full">
-              <TabsList className="grid w-full grid-cols-2 bg-muted border border-border p-1 h-auto gap-1 rounded">
-                <TabsTrigger value="zh" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2 text-muted-foreground transition-all rounded-sm text-xs">
+              <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border/60 bg-transparent p-0 h-auto rounded-none">
+                <TabsTrigger value="zh" className="flex-none -mb-px h-auto rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 pb-2 pt-1 text-xs font-medium uppercase text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none">
                   {translate("rulesPrompts:chinesePrompt")}
                 </TabsTrigger>
-                <TabsTrigger value="en" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2 text-muted-foreground transition-all rounded-sm text-xs">
+                <TabsTrigger value="en" className="flex-none -mb-px h-auto rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 pb-2 pt-1 text-xs font-medium uppercase text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none">
                   {translate("rulesPrompts:englishPrompt")}
                 </TabsTrigger>
               </TabsList>

@@ -863,7 +863,7 @@ export default function Dashboard() {
                   <Link
                     key={project.id}
                     to={`/projects/${project.id}`}
-                    className="block rounded-md px-3.5 py-3 -mx-3.5 transition-colors hover:bg-surface-hover/60 group"
+                    className="block rounded-md px-2 py-2.5 -mx-2 transition-colors hover:bg-surface-hover/60 group"
                   >
                     <div className="flex items-start justify-between gap-2 mb-2">
                       <h4 className="text-sm font-semibold text-foreground group-hover:text-primary transition-colors min-w-0 flex-1 line-clamp-2 break-words leading-snug" title={project.name}>

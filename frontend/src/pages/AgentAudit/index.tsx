@@ -101,12 +101,12 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
             className="audit-main min-h-0 min-w-0 flex-1 gap-0 border-border lg:overflow-hidden lg:border-r">
             <TraceSection active={tab === "trace"} trace={audit.trace} tree={audit.treeNodes} findingsById={findingsById}
               task={task} running={audit.running} agent={agent} onAgent={selectAgent} onFinding={selectFinding}>
-              <div className="audit-tab-strip custom-scrollbar min-w-0 overflow-x-auto py-1">
-                <TabsList aria-label={translate("agent:auditWorkbench")} className="h-auto min-w-max gap-0.5 rounded-lg bg-surface-sunken p-0.5">
+              <div className="audit-tab-strip min-w-0">
+                <TabsList aria-label={translate("agent:auditWorkbench")} className="h-auto w-full flex-wrap items-center justify-start gap-x-4 gap-y-0 rounded-none border-0 bg-transparent p-0">
                   {panels.map(({ key, label, icon: Icon, count }) => <TabsTrigger key={key} value={key} aria-label={label}
-                    className="h-7 flex-none gap-1 rounded-md px-1.5 py-0 text-[11px] tracking-normal data-[state=active]:bg-primary/10 data-[state=active]:text-primary">
-                    <Icon className="audit-tab-icon size-3.5" />{label}
-                    {count != null && <span className={key === "findings" ? "rounded bg-severity-critical/15 px-1 text-severity-critical" : "rounded bg-muted px-1 text-muted-foreground"}>{count}</span>}
+                    className="h-10 flex-none gap-1.5 rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 py-0 text-xs font-medium tracking-normal text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none [&_svg]:size-3.5">
+                    <Icon className="size-3.5 shrink-0" /><span>{label}</span>
+                    {count != null && <span className={key === "findings" ? "font-mono text-[11px] tabular-nums text-severity-critical" : "font-mono text-[11px] tabular-nums text-muted-foreground"}>{count}</span>}
                   </TabsTrigger>)}
                 </TabsList>
               </div>

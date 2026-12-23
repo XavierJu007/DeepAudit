@@ -9,7 +9,6 @@ import { useMemo, useState, useEffect } from "react";
 import { useParams, Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -25,7 +24,7 @@ import {
   CheckCircle,
   Clock,
   XCircle,
-  FileText,
+  Code,
   Upload,
   GitBranch,
   Terminal
@@ -51,7 +50,7 @@ import { getProjectCapabilities } from "@/shared/utils/permissions";
 import { ProjectMembersTab } from "@/pages/project-detail/components/ProjectMembersTab";
 import { ProjectIssuesTab } from "@/pages/project-detail/components/ProjectIssuesTab";
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
-import { ProjectStatsCards, type ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
+import type { ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
 
 export default function ProjectDetail() {
   const { t: translate } = useTranslation();
@@ -500,18 +499,22 @@ export default function ProjectDetail() {
   };
 
   const getStatusBadge = (status: string) => {
-    switch (status) {
-      case 'completed':
-        return <Badge className="cyber-badge-success">{translate("common:complete")}</Badge>;
-      case 'running':
-        return <Badge className="cyber-badge-info">{translate("common:running")}</Badge>;
-      case 'failed':
-        return <Badge className="cyber-badge-danger">{translate("common:failed")}</Badge>;
-      case 'cancelled':
-        return <Badge className="cyber-badge-muted">{translate("common:cancelled")}</Badge>;
-      default:
-        return <Badge className="cyber-badge-muted">{translate("common:waiting")}</Badge>;
-    }
+    const config =
+      status === 'completed'
+        ? { text: 'text-emerald-700 dark:text-emerald-400', dot: 'bg-emerald-500', label: translate("common:complete") }
+        : status === 'running'
+          ? { text: 'text-sky-700 dark:text-sky-400', dot: 'bg-sky-500', label: translate("common:running") }
+          : status === 'failed'
+            ? { text: 'text-rose-700 dark:text-rose-400', dot: 'bg-rose-500', label: translate("common:failed") }
+            : status === 'cancelled'
+              ? { text: 'text-muted-foreground', dot: 'bg-muted-foreground/60', label: translate("common:cancelled") }
+              : { text: 'text-muted-foreground', dot: 'bg-muted-foreground/60', label: translate("common:waiting") };
+    return (
+      <span className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${config.text}`}>
+        <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${config.dot}`} />
+        {config.label}
+      </span>
+    );
   };
 
   const getStatusIcon = (status: string) => {
@@ -565,7 +568,7 @@ export default function ProjectDetail() {
   if (!project) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="cyber-card p-8 text-center">
+        <div className="p-8 text-center">
           <AlertTriangle className="w-16 h-16 text-rose-600 dark:text-rose-400 mx-auto mb-4" />
           <h2 className="text-2xl font-bold text-foreground mb-2 uppercase">{translate("projects:projectNotFound")}</h2>
           <p className="text-muted-foreground mb-4 font-mono">{translate("projects:checkTheProjectId")}</p>
@@ -581,27 +584,28 @@ export default function ProjectDetail() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
+    <div className="space-y-6 p-6 lg:px-8 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
       {/* 顶部操作栏 */}
       <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center space-x-4">
-          <Link to="/projects">
-            <Button variant="outline" size="sm" className="cyber-btn-ghost h-10 w-10 p-0 flex items-center justify-center">
-              <ArrowLeft className="w-5 h-5" />
+        <div className="flex items-center gap-3 min-w-0">
+          <Link to="/projects" className="shrink-0">
+            <Button variant="outline" size="sm" className="cyber-btn-ghost h-9 w-9 p-0 flex items-center justify-center">
+              <ArrowLeft className="w-4 h-4" />
             </Button>
           </Link>
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-bold text-foreground uppercase tracking-wider">{project.name}</h1>
-            <Badge className={`${project.is_active ? 'cyber-badge-success' : 'cyber-badge-muted'}`}>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <h1 className="text-2xl font-bold text-foreground tracking-tight break-words">{project.name}</h1>
+            <span className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${project.is_active ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'}`}>
+              <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${project.is_active ? 'bg-emerald-500' : 'bg-muted-foreground/60'}`} />
               {project.is_active ? translate("common:activeStatus") : translate("common:pausedStatus")}
-            </Badge>
+            </span>
           </div>
         </div>
 
-        <div className="flex items-center space-x-3">
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
           {caps.can_scan && (
             <Button onClick={handleRunAudit} className="cyber-btn-primary">
               <Shield className="w-4 h-4 mr-2" />
@@ -617,13 +621,45 @@ export default function ProjectDetail() {
         </div>
       </div>
 
-      {/* 统计卡片 */}
-      <ProjectStatsCards stats={combinedStats} />
+      {/* 统计指标 */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-y-4 md:gap-y-0 md:divide-x md:divide-border/50 border-b border-border/60 pb-5 pt-2 relative z-10">
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+            <p className="stat-label">{translate("common:auditTasks")}</p>
+          </div>
+          <p className="stat-value tabular-nums mt-1">{combinedStats.totalTasks}</p>
+        </div>
+
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <CheckCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <p className="stat-label">{translate("common:completed")}</p>
+          </div>
+          <p className="stat-value tabular-nums mt-1">{combinedStats.completedTasks}</p>
+        </div>
+
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <p className="stat-label">{translate("common:issuesFound")}</p>
+          </div>
+          <p className="stat-value tabular-nums mt-1">{combinedStats.totalIssues}</p>
+        </div>
+
+        <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
+          <div className="flex items-center gap-1.5">
+            <Code className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
+            <p className="stat-label">{translate("common:averageQualityScore")}</p>
+          </div>
+          <p className="stat-value tabular-nums mt-1">{combinedStats.avgQualityScore.toFixed(1)}</p>
+        </div>
+      </div>
 
       {/* 主要内容 */}
       <Tabs value={activeTab} onValueChange={tab => tab === "settings" ? handleOpenSettings() : setActiveTab(tab)} className="w-full relative z-10">
         <div className="overflow-x-auto">
-          <TabsList className={`grid w-full min-w-max ${caps.can_edit ? "grid-cols-5" : "grid-cols-4"} bg-muted border border-border p-1 h-auto gap-1 rounded-lg`}>
+          <TabsList className={`grid w-full min-w-max ${caps.can_edit ? "grid-cols-5" : "grid-cols-4"} bg-transparent border-0 border-b border-border/60 p-0 h-auto gap-2 rounded-none`}>
             {[
               ["overview", "common:projectOverview"],
               ["tasks", "common:auditTasks"],
@@ -631,7 +667,11 @@ export default function ProjectDetail() {
               ["members", "projects:members"],
               ...(caps.can_edit ? [["settings", "projects:projectSettings"]] : []),
             ].map(([value, label]) => (
-              <TabsTrigger key={value} value={value} className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2 text-muted-foreground motion-reduce:transition-none rounded text-sm">
+              <TabsTrigger
+                key={value}
+                value={value}
+                className="h-auto rounded-none border-0 border-b-2 border-transparent -mb-px px-3 pb-2.5 pt-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-nowrap"
+              >
                 {translate(label)}
               </TabsTrigger>
             ))}
@@ -639,130 +679,127 @@ export default function ProjectDetail() {
         </div>
 
         <TabsContent value="overview" className="data-[state=active]:flex flex-col gap-6 mt-6">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-0">
             {/* 项目信息 */}
-            <div className="cyber-card p-4">
-              <div className="section-header">
-                <Terminal className="w-5 h-5 text-primary" />
-                <h3 className="section-title">{translate("common:projectInformation")}</h3>
+            <section className="min-w-0 lg:pr-8 space-y-4">
+              <div className="flex items-center gap-2 pb-3 border-b border-border/60">
+                <Terminal className="w-4 h-4 text-primary shrink-0" />
+                <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("common:projectInformation")}</h3>
               </div>
-              <div className="space-y-4">
-                <div className="space-y-3">
-                  {project.repository_url && (
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm text-muted-foreground uppercase">{translate("projects:repositoryUrl")}</span>
-                      <a
-                        href={project.repository_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-sm text-primary hover:underline flex items-center font-bold"
-                      >
-                        {translate("projects:viewRepository")}
-                        <ExternalLink className="w-3 h-3 ml-1" />
-                      </a>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm text-muted-foreground uppercase">{translate("common:projectType")}</span>
-                    <Badge className={`${isRepositoryProject(project) ? 'cyber-badge-info' : 'cyber-badge-warning'}`}>
-                      {getSourceTypeLabel(project.source_type)}
-                    </Badge>
+              <div className="divide-y divide-border/50">
+                {project.repository_url && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
+                    <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("projects:repositoryUrl")}</span>
+                    <a
+                      href={project.repository_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-sm text-primary hover:underline flex items-center font-medium"
+                    >
+                      {translate("projects:viewRepository")}
+                      <ExternalLink className="w-3 h-3 ml-1" />
+                    </a>
                   </div>
+                )}
 
-                  {isRepositoryProject(project) && (
-                    <>
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm text-muted-foreground uppercase">{translate("common:repositoryPlatform")}</span>
-                        <Badge className="cyber-badge-muted">
-                          {getRepositoryPlatformLabel(project.repository_type)}
-                        </Badge>
-                      </div>
-
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm text-muted-foreground uppercase">{translate("common:defaultBranch")}</span>
-                        <span className="text-sm font-bold text-foreground bg-muted px-2 py-0.5 rounded border border-border">{project.default_branch}</span>
-                      </div>
-                    </>
-                  )}
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm text-muted-foreground uppercase">{translate("common:created")}</span>
-                    <span className="text-sm text-foreground">{formatDate(project.created_at)}</span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm text-muted-foreground uppercase">{translate("projects:owner")}</span>
-                    <span className="text-sm text-foreground">{project.owner?.full_name || project.owner?.email || translate("common:unknown")}</span>
-                  </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("common:projectType")}</span>
+                  <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${isRepositoryProject(project) ? 'text-sky-700 dark:text-sky-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                    <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${isRepositoryProject(project) ? 'bg-sky-500' : 'bg-amber-500'}`} />
+                    {getSourceTypeLabel(project.source_type)}
+                  </span>
                 </div>
 
-                {project.programming_languages && (
-                  <div className="pt-4 border-t border-border">
-                    <h4 className="text-sm font-bold mb-2 uppercase text-muted-foreground">{translate("projects:supportedLanguages")}</h4>
-                    <div className="flex flex-wrap gap-2">
-                      {JSON.parse(project.programming_languages).map((lang: string) => (
-                        <Badge key={lang} className="cyber-badge-primary">
+                {isRepositoryProject(project) && (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                      <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("common:repositoryPlatform")}</span>
+                      <span className="text-xs font-mono font-medium text-foreground">
+                        {getRepositoryPlatformLabel(project.repository_type)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                      <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("common:defaultBranch")}</span>
+                      <span className="text-xs font-mono font-medium text-foreground">{project.default_branch}</span>
+                    </div>
+                  </>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("common:created")}</span>
+                  <span className="text-sm tabular-nums text-foreground">{formatDate(project.created_at)}</span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("projects:owner")}</span>
+                  <span className="text-sm text-foreground">{project.owner?.full_name || project.owner?.email || translate("common:unknown")}</span>
+                </div>
+              </div>
+
+              {project.programming_languages && (() => {
+                const languages: string[] = JSON.parse(project.programming_languages);
+                if (languages.length === 0) return null;
+                return (
+                  <div className="pt-4 border-t border-border/60">
+                    <h4 className="text-xs font-medium mb-2 uppercase tracking-wider text-muted-foreground">{translate("projects:supportedLanguages")}</h4>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs font-mono font-semibold">
+                      {languages.map((lang: string) => (
+                        <span key={lang} className="text-primary">
                           {lang}
-                        </Badge>
+                        </span>
                       ))}
                     </div>
                   </div>
-                )}
-              </div>
-            </div>
+                );
+              })()}
+            </section>
 
             {/* 最近活动 */}
-            <div className="cyber-card p-4">
-              <div className="section-header">
-                <Clock className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
-                <h3 className="section-title">{translate("projects:recentActivity")}</h3>
+            <section className="min-w-0 lg:border-l lg:border-border/60 lg:pl-8 space-y-4">
+              <div className="flex items-center gap-2 pb-3 border-b border-border/60">
+                <Clock className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("projects:recentActivity")}</h3>
               </div>
               <div>
                 {unifiedTasks.length > 0 ? (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-border/50">
                     {unifiedTasks.slice(0, 5).map((t) => (
                       <Link
                         key={`${t.kind}:${t.task.id}`}
                         to={t.kind === 'audit' ? `/tasks/${t.task.id}` : `/agent-audit/${t.task.id}`}
-                        className="flex items-center justify-between p-3 bg-muted/50 rounded-lg hover:bg-muted transition-all group"
+                        className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 -mx-2 px-2 rounded-md hover:bg-surface-hover/30 transition-colors group"
                       >
-                        <div className="flex items-center space-x-3">
-                          <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${t.task.status === 'completed' ? 'bg-emerald-500/20' :
-                            t.task.status === 'running' ? 'bg-sky-500/20' :
-                              t.task.status === 'failed' ? 'bg-rose-500/20' :
-                                'bg-muted'
-                            }`}>
-                            {getStatusIcon(t.task.status)}
-                          </div>
-                          <div>
-                            <p className="text-sm font-bold text-foreground group-hover:text-primary transition-colors uppercase">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="shrink-0">{getStatusIcon(t.task.status)}</span>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-foreground group-hover:text-primary transition-colors truncate">
                               {t.kind === 'audit'
                                 ? ((t.task as AuditTask).task_type === 'repository' ? translate("common:auditTasks") : translate("common:instantAnalysis"))
                                 : translate("common:agentAuditMode")}
                             </p>
-                            <p className="text-xs text-muted-foreground font-mono">
+                            <p className="text-xs text-muted-foreground font-mono tabular-nums">
                               {formatDate(t.task.created_at)}
                             </p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <Badge className={t.kind === 'agent' ? 'cyber-badge-info' : 'cyber-badge-muted'}>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className={`text-[11px] font-mono font-medium uppercase tracking-wider ${t.kind === 'agent' ? 'text-sky-700 dark:text-sky-400' : 'text-muted-foreground'}`}>
                             {t.kind === 'agent' ? 'AGENT' : 'AUDIT'}
-                          </Badge>
+                          </span>
                           {getStatusBadge(t.task.status)}
                         </div>
                       </Link>
                     ))}
                   </div>
                 ) : (
-                  <div className="empty-state">
-                    <Activity className="empty-state-icon" />
-                    <p className="empty-state-description">{translate("common:noActivityYet")}</p>
+                  <div className="py-12 text-center">
+                    <Activity className="w-10 h-10 text-muted-foreground/70 mx-auto mb-3" />
+                    <p className="text-sm text-muted-foreground">{translate("common:noActivityYet")}</p>
                   </div>
                 )}
               </div>
-            </div>
+            </section>
           </div>
         </TabsContent>
 
@@ -793,10 +830,10 @@ export default function ProjectDetail() {
         </TabsContent>
 
         {caps.can_edit && <TabsContent value="settings" className="data-[state=active]:flex flex-col gap-6 mt-6">
-          <div className="cyber-card p-6">
-            <div className="section-header">
-              <Edit className="w-5 h-5 text-primary" />
-              <h3 className="section-title">{translate("projects:editProjectSettings")}</h3>
+          <div className="max-w-3xl space-y-6">
+            <div className="flex items-center gap-2 pb-3 border-b border-border/60">
+              <Edit className="w-4 h-4 text-primary shrink-0" />
+              <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("projects:editProjectSettings")}</h3>
             </div>
 
             <div className="flex flex-col gap-6">
@@ -881,12 +918,12 @@ export default function ProjectDetail() {
 
               {/* ZIP项目提示 */}
               {editForm.source_type === 'zip' && (
-                <div className="border-t border-border pt-4">
-                  <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded">
+                <div className="border-t border-border/60 pt-4">
+                  <div className="border-l-2 border-amber-500/70 bg-amber-500/5 px-4 py-3">
                     <div className="flex items-start space-x-3">
-                      <Upload className="w-5 h-5 text-amber-700 dark:text-amber-400 mt-0.5" />
+                      <Upload className="w-4 h-4 text-amber-700 dark:text-amber-400 mt-0.5 shrink-0" />
                       <div className="text-sm font-mono">
-                        <p className="font-bold text-amber-800 dark:text-amber-300 mb-1 uppercase">{translate("projects:zipProject")}</p>
+                        <p className="font-semibold text-amber-800 dark:text-amber-300 mb-1 uppercase">{translate("projects:zipProject")}</p>
                         <p className="text-amber-700 dark:text-amber-400/90 text-xs">
                           {translate("projects:thisProjectWasCreatedFromAZipFileUpload")}
                         </p>

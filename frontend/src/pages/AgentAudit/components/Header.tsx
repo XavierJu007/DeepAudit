@@ -22,7 +22,7 @@ export function Header({ task, isRunning, canCancel, isCancelling, onCancel, can
       <Link to="/audit-tasks" aria-label={translate("agent:backToAuditTasks")} title={translate("agent:backToAuditTasks")} className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground">
         <ArrowLeft className="size-4" />
       </Link>
-      <div className="flex shrink-0 items-center gap-2 border-r border-border pr-2.5">
+      <div className="flex shrink-0 items-center gap-2 border-r border-border pr-2.5 md:hidden">
         <span aria-label="ShadowLens" className="relative inline-flex items-center justify-center rounded-lg border border-primary/30 bg-primary/10 p-1.5 text-primary">
           <ShadowLensLogo variant="micro" size={18} />
           {isRunning && <span className="absolute -right-1 -top-1 size-2 rounded-full bg-emerald-500"><span className="absolute inset-0 rounded-full bg-emerald-500 motion-safe:animate-ping" /></span>}
@@ -33,10 +33,10 @@ export function Header({ task, isRunning, canCancel, isCancelling, onCancel, can
         </span>
       </div>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 lg:flex-nowrap">
-        <span className="rounded border border-border bg-surface-sunken px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-muted-foreground">TASK</span>
+        <span className="shrink-0 font-mono text-[10px] font-medium tracking-wider text-muted-foreground">TASK</span>
         <h1 className="min-w-0 truncate font-mono text-sm font-semibold" title={name}>{name}</h1>
         <StatusBadge status={task.status} size="sm" />
-        <span className="shrink-0 text-[11px] text-muted-foreground">{v2
+        <span className="hidden shrink-0 text-[11px] text-muted-foreground 2xl:inline">{v2
           ? `${engineLabel} / ${task.target_files?.length ? translate("agent:targetedDeepScanFiles", { length: task.target_files.length }) : translate("agent:fullRepositoryDeepScan")}`
           : translate("agent:legacyV1RecordReadOnly")}</span>
       </div>
@@ -50,8 +50,8 @@ export function Header({ task, isRunning, canCancel, isCancelling, onCancel, can
         className={`${control} border-severity-critical/35 bg-severity-critical/10 text-severity-critical hover:bg-severity-critical/20`}>
         {isCancelling ? <Loader2 className="motion-safe:animate-spin" /> : <Square />}{translate("agent:stopTask")}
       </Button>}
-      <Button size="sm" variant="outline" onClick={onExport} className={`${control} border-brand-secondary/35 bg-brand-secondary/10 text-brand-secondary hover:bg-brand-secondary/20`}>
-        <Download />{translate("common:exportReport")}
+      <Button size="sm" variant="outline" onClick={onExport} className={`${control} border-border bg-transparent text-foreground hover:bg-surface-hover`}>
+        <Download className="text-muted-foreground" />{translate("common:exportReport")}
       </Button>
       <Button size="sm" onClick={onNewAudit} className={`${control} bg-primary text-primary-foreground hover:bg-primary/90`}><Plus />{translate("agent:newAudit")}</Button>
     </div>

@@ -7,11 +7,11 @@ import { uiLocale } from "@/i18n";
 import { useTranslation } from "react-i18next";
 import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import {
   Search,
+  Folder,
   GitBranch,
   Calendar,
   Users,
@@ -98,13 +98,11 @@ export default function RecycleBin() {
     project.description?.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  const getRepositoryIcon = (type?: string) => {
-    switch (type) {
-      case 'github': return '🐙';
-      case 'gitlab': return '🦊';
-      default: return '📁';
-    }
-  };
+  const renderProjectIcon = (project: Project) => (
+    isRepositoryProject(project)
+      ? <GitBranch className="w-4 h-4 shrink-0 text-primary" />
+      : <Folder className="w-4 h-4 shrink-0 text-muted-foreground" />
+  );
 
   const formatDate = (dateString: string) => {
     return new Date(dateString).toLocaleDateString(uiLocale());
@@ -126,130 +124,127 @@ export default function RecycleBin() {
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
-      {/* Search Bar */}
-      <div className="cyber-card p-0 relative z-10">
-        <div className="cyber-card-header">
-          <Trash2 className="w-5 h-5 text-rose-700 dark:text-rose-400" />
-          <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("common:recycleBin")}</h3>
-          <Badge className="ml-2 cyber-badge-muted">{deletedProjects.length} {translate("dashboard:projects")}</Badge>
-        </div>
-        <div className="p-4">
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-muted-foreground w-4 h-4" />
+      <div className="relative z-10 max-w-6xl space-y-6">
+        {/* Header & Search */}
+        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border/60 pb-4 max-md:pl-14">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Trash2 className="w-5 h-5 shrink-0 text-rose-700 dark:text-rose-400" />
+            <h1 className="text-xl font-semibold tracking-tight text-foreground">{translate("common:recycleBin")}</h1>
+            <span className="ml-1 inline-flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/50" />
+              {deletedProjects.length} {translate("dashboard:projects")}
+            </span>
+          </div>
+          <div className="relative w-full sm:w-72">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground w-4 h-4" />
             <Input
               placeholder={translate("dashboard:searchDeletedProjects")}
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              className="!pl-10 cyber-input h-10"
+              className="!pl-9 cyber-input h-9"
             />
           </div>
-        </div>
-      </div>
+        </header>
 
-      {/* Projects Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 relative z-10">
+        {/* Deleted Projects List */}
         {filteredProjects.length > 0 ? (
-          filteredProjects.map((project) => (
-            <div key={project.id} className="cyber-card p-0 hover:border-border transition-all group">
-              {/* Project Header */}
-              <div className="p-4 border-b border-border bg-muted/50">
-                <div className="flex items-start justify-between">
-                  <div className="flex items-center space-x-3">
-                    <div className="w-10 h-10 bg-muted border border-border flex items-center justify-center text-lg rounded">
-                      {getRepositoryIcon(project.repository_type)}
-                    </div>
-                    <div>
-                      <h3 className="text-base font-bold uppercase text-foreground truncate max-w-[150px] group-hover:text-primary transition-colors">
+          <div className="divide-y divide-border/60 border-b border-border/60">
+            {filteredProjects.map((project) => {
+              const languages: string[] = project.programming_languages ? JSON.parse(project.programming_languages) : [];
+              const isRepo = isRepositoryProject(project);
+              return (
+                <article
+                  key={project.id}
+                  className="flex flex-col gap-4 py-5 transition-colors hover:bg-muted/30 -mx-3 px-3 rounded-md lg:flex-row lg:items-start lg:justify-between"
+                >
+                  <div className="min-w-0 flex-1 space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      {renderProjectIcon(project)}
+                      <h3 className="min-w-0 break-words text-base font-semibold text-foreground">
                         {project.name}
                       </h3>
-                      {project.description && (
-                        <p className="text-xs text-muted-foreground mt-1 line-clamp-1">
-                          {project.description}
-                        </p>
+                      <span className="inline-flex items-center gap-1.5 text-xs text-rose-700 dark:text-rose-400">
+                        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                        {translate("dashboard:deleted")}
+                      </span>
+                      <span className={`inline-flex items-center gap-1.5 text-xs font-mono ${isRepo ? 'text-sky-700 dark:text-sky-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                        <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${isRepo ? 'bg-sky-500' : 'bg-amber-500'}`} />
+                        {getSourceTypeBadge(project.source_type)}
+                      </span>
+                    </div>
+
+                    {project.description && (
+                      <p className="text-sm text-muted-foreground break-words">
+                        {project.description}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-muted-foreground">
+                      {isRepo && project.repository_url && (
+                        <a
+                          href={project.repository_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-w-0 items-center gap-1.5 hover:text-primary transition-colors"
+                        >
+                          <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                          <span className="break-all">{project.repository_url.replace('https://', '')}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
                       )}
+                      <span className="inline-flex items-center gap-1.5">
+                        <Calendar className="w-3.5 h-3.5 shrink-0" />
+                        {translate("dashboard:deletedOn")} {formatDate(project.updated_at)}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 shrink-0" />
+                        {project.owner?.full_name || translate("common:unknown")}
+                      </span>
                     </div>
-                  </div>
-                  <div className="flex flex-col items-end gap-1">
-                    <Badge className="cyber-badge-danger">{translate("dashboard:deleted")}</Badge>
-                    <Badge className={`${isRepositoryProject(project) ? 'cyber-badge-info' : 'cyber-badge-warning'}`}>
-                      {getSourceTypeBadge(project.source_type)}
-                    </Badge>
-                  </div>
-                </div>
-              </div>
 
-              <div className="p-4 space-y-4">
-                {/* Project Info */}
-                <div className="space-y-3">
-                  {isRepositoryProject(project) && project.repository_url && (
-                    <div className="flex items-center text-xs text-muted-foreground">
-                      <GitBranch className="w-4 h-4 mr-2 flex-shrink-0 text-muted-foreground" />
-                      <a
-                        href={project.repository_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="hover:text-primary transition-colors flex items-center truncate"
-                      >
-                        <span className="truncate">{project.repository_url.replace('https://', '')}</span>
-                        <ExternalLink className="w-3 h-3 ml-1 flex-shrink-0" />
-                      </a>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <div className="flex items-center">
-                      <Calendar className="w-4 h-4 mr-2 text-muted-foreground" />
-                      {translate("dashboard:deletedOn")} {formatDate(project.updated_at)}
-                    </div>
-                    <div className="flex items-center">
-                      <Users className="w-4 h-4 mr-2 text-muted-foreground" />
-                      {project.owner?.full_name || translate("common:unknown")}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Programming Languages */}
-                {project.programming_languages && (
-                  <div className="flex flex-wrap gap-2">
-                    {JSON.parse(project.programming_languages).slice(0, 4).map((lang: string) => (
-                      <Badge key={lang} className="cyber-badge-muted text-xs">
-                        {lang}
-                      </Badge>
-                    ))}
-                    {JSON.parse(project.programming_languages).length > 4 && (
-                      <Badge className="cyber-badge-muted text-xs">
-                        +{JSON.parse(project.programming_languages).length - 4}
-                      </Badge>
+                    {languages.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs text-muted-foreground">
+                        {languages.slice(0, 4).map((lang) => (
+                          <span key={lang} className="rounded-sm bg-muted/60 px-1.5 py-0.5">
+                            {lang}
+                          </span>
+                        ))}
+                        {languages.length > 4 && (
+                          <span className="rounded-sm bg-muted/60 px-1.5 py-0.5">
+                            +{languages.length - 4}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
 
-                {/* Action Buttons */}
-                <div className="flex gap-2 pt-3 border-t border-border">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="flex-1 h-9 cyber-btn-outline text-emerald-700 dark:text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/10 hover:border-emerald-500/50"
-                    onClick={() => handleRestoreClick(project)}
-                  >
-                    <RotateCcw className="w-4 h-4 mr-2" />
-                    {translate("common:restore")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="flex-1 h-9 cyber-btn-outline text-rose-700 dark:text-rose-400 border-rose-500/30 hover:bg-rose-500/10 hover:border-rose-500/50"
-                    onClick={() => handlePermanentDeleteClick(project)}
-                  >
-                    <Trash2 className="w-4 h-4 mr-2" />
-                    {translate("dashboard:permanentlyDelete")}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          ))
+                  {/* Action Buttons */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 lg:justify-end">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-9 cyber-btn-outline text-emerald-700 dark:text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/10 hover:border-emerald-500/50"
+                      onClick={() => handleRestoreClick(project)}
+                    >
+                      <RotateCcw className="w-4 h-4 mr-1.5" />
+                      {translate("common:restore")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-9 cyber-btn-outline text-rose-700 dark:text-rose-400 border-rose-500/30 hover:bg-rose-500/10 hover:border-rose-500/50"
+                      onClick={() => handlePermanentDeleteClick(project)}
+                    >
+                      <Trash2 className="w-4 h-4 mr-1.5" />
+                      {translate("dashboard:permanentlyDelete")}
+                    </Button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         ) : (
-          <div className="col-span-full cyber-card p-16">
+          <div className="py-16 text-center">
             <div className="empty-state">
               <Inbox className="empty-state-icon" />
               <p className="empty-state-title">
@@ -266,7 +261,7 @@ export default function RecycleBin() {
       {/* Restore Dialog */}
       <AlertDialog open={showRestoreDialog} onOpenChange={setShowRestoreDialog}>
         <AlertDialogContent className="p-0 cyber-dialog max-w-md !fixed">
-          <AlertDialogHeader className="cyber-card-header">
+          <AlertDialogHeader className="p-4 border-b border-border flex flex-row items-center gap-2">
             <RotateCcw className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
             <AlertDialogTitle className="text-lg font-bold uppercase tracking-wider text-foreground">
               {translate("dashboard:restoreProject")}
