@@ -26,16 +26,6 @@ import {
 } from "@/shared/config/themes";
 import { playThemeSfx } from "@/shared/audio/themeSfx";
 
-const THEME_SIGNATURE_BADGES: Record<
-  ThemeName,
-  { key: string; fallback: string }
-> = {
-  nixie: { key: "common:themeBadgeNixie", fallback: "TUBE CLOCK" },
-  tactical: { key: "common:themeBadgeTactical", fallback: "RADAR HUD" },
-  arcade: { key: "common:themeBadgeArcade", fallback: "8-BIT SFX" },
-  daylight: { key: "common:themeBadgeDaylight", fallback: "SWISS DOT" },
-};
-
 interface ThemeToggleProps {
   collapsed?: boolean;
   iconsOnly?: boolean;
@@ -95,16 +85,12 @@ function ThemeDropdownMenuContent({
       <div className="space-y-0.5">
         {THEMES.map((themeId) => {
           const meta = THEME_META[themeId];
-          const badge = THEME_SIGNATURE_BADGES[themeId];
           const isActive = activeTheme === themeId;
           const label = translate(meta.labelKey, {
             defaultValue: meta.fallbackLabel,
           });
           const desc = translate(meta.descKey, {
             defaultValue: meta.fallbackDesc,
-          });
-          const badgeLabel = translate(badge.key, {
-            defaultValue: badge.fallback,
           });
 
           return (
@@ -120,20 +106,8 @@ function ThemeDropdownMenuContent({
             >
               <ThemeSwatches swatches={meta.swatches} />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="truncate text-sm font-medium text-foreground leading-tight">
-                    {label}
-                  </span>
-                  <span
-                    className={cn(
-                      "shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-medium uppercase leading-none tracking-wider",
-                      isActive
-                        ? "border-primary/40 bg-primary/10 text-primary"
-                        : "border-border bg-surface-sunken text-muted-foreground"
-                    )}
-                  >
-                    {badgeLabel}
-                  </span>
+                <div className="truncate text-sm font-medium text-foreground leading-tight">
+                  {label}
                 </div>
                 <div className="truncate text-xs text-muted-foreground leading-tight mt-0.5">
                   {desc}
@@ -269,8 +243,8 @@ export function ThemeToggleCompact({ className }: { className?: string }) {
         <button
           type="button"
           className={cn(
-            "inline-flex h-9 items-center gap-2 rounded-md border border-border bg-card/85 backdrop-blur-sm px-2.5 text-xs font-medium text-foreground transition-colors",
-            "hover:border-border-strong hover:bg-surface-hover",
+            "inline-flex h-9 items-center gap-2 rounded-md border border-transparent bg-transparent px-2.5 text-xs font-medium text-foreground transition-colors",
+            "hover:border-border/60 hover:bg-surface-hover/80",
             className
           )}
           aria-label={`${appearanceLabel}: ${activeLabel}`}

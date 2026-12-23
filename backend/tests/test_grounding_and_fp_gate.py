@@ -7,8 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
-
 from app.services.audit_engine.blackboard import (
     AuditBlackboard,
     CandidateFinding,
@@ -20,8 +18,10 @@ from app.services.audit_engine.grounding import (
     CrossFileContext,
     DefenseRef,
     RepoSymbolIndex,
+    anchor_finding_in_memory,
     anchor_finding_to_disk,
     build_cross_file_context,
+    build_cross_file_context_in_memory,
     ensure_remediation_and_diff,
     evaluate_balanced_fp_gate,
     expand_diff_with_callers,
@@ -32,6 +32,7 @@ from app.services.audit_engine.tools.submissions import (
     FindingInput,
     SubmitArtifactTool,
 )
+from pydantic import ValidationError
 
 
 def _write(root: Path, rel: str, content: str) -> Path:
@@ -175,6 +176,57 @@ class TestAnchorFindingToDisk:
         assert symlink_res.code_context is None
 
 
+class TestAnchorFindingInMemory:
+    def test_exact_drifted_and_hallucinated_snippets(self):
+        src = _sample_python_file()
+
+        exact = anchor_finding_in_memory(
+            "app/db.py",
+            src,
+            11,
+            12,
+            code_snippet=(
+                "    sql = f'SELECT * FROM users WHERE name = {user_input}'\n"
+                "    return conn.execute(sql)"
+            ),
+        )
+        assert exact.grounding_status == "grounded"
+        assert (exact.line_start, exact.line_end) == (11, 12)
+        exact_ctx = json.loads(exact.code_context or "{}")
+        assert exact_ctx["start_line"] == 6
+        assert exact_ctx["end_line"] == 17
+        assert exact_ctx["highlight_start"] == 11
+
+        drifted = anchor_finding_in_memory(
+            "app/db.py",
+            src,
+            3,
+            4,
+            code_snippet="sql = f'SELECT * FROM users WHERE name = {user_input}'",
+        )
+        assert drifted.grounding_status == "reanchored"
+        assert (drifted.line_start, drifted.line_end) == (11, 11)
+        assert drifted.anchor_note == "reanchored_from_3_4_to_11_11"
+        drifted_ctx = json.loads(drifted.code_context or "{}")
+        assert (drifted_ctx["start_line"], drifted_ctx["end_line"]) == (6, 16)
+        assert (drifted_ctx["highlight_start"], drifted_ctx["highlight_end"]) == (11, 11)
+
+        hallucinated = anchor_finding_in_memory(
+            "app/db.py",
+            src,
+            5,
+            5,
+            code_snippet="os.system(nonexistent_fabricated_variable)",
+        )
+        assert hallucinated.grounding_status == "ungrounded"
+        assert hallucinated.code_context is None
+        assert hallucinated.anchor_note == "snippet_not_found"
+
+        empty = anchor_finding_in_memory("app/empty.py", "", 1, 1, code_snippet="x = 1")
+        assert empty.grounding_status == "ungrounded"
+        assert empty.anchor_note == "empty_file"
+
+
 class TestCrossFileContextAndDiffExpansion:
     def test_route_entrypoint_defense_and_test_classification(self, tmp_path: Path):
         _write(
@@ -239,6 +291,68 @@ class TestCrossFileContextAndDiffExpansion:
         assert "app/routes.py" in expanded
         assert "app/security.py" in expanded
         assert "app/unrelated.py" not in expanded
+
+    def test_from_file_map_and_incremental_add_file_without_duplicate_defenses(self):
+        security_src = "def require_auth(user):\n    return get_current_user(user)\n"
+        service_src = (
+            "from app.security import require_auth\n"
+            "\n"
+            "def execute_report_query(name):\n"
+            "    return f'SELECT {name}'\n"
+        )
+        routes_src = (
+            "from fastapi import APIRouter\n"
+            "from app.service import execute_report_query\n"
+            "router = APIRouter()\n"
+            "\n"
+            "@router.get('/reports')\n"
+            "def report_endpoint(name: str):\n"
+            "    return execute_report_query(name)\n"
+        )
+
+        # Full in-memory map (SSH / Gitblit shape).
+        map_index = RepoSymbolIndex.from_file_map(
+            {
+                "app/security.py": security_src,
+                "app/service.py": service_src,
+                "app/routes.py": routes_src,
+            }
+        )
+        map_ctx = build_cross_file_context_in_memory("app/service.py", service_src, index=map_index)
+        assert map_ctx.has_external_entrypoint_caller is True
+        assert any(c.file_path == "app/routes.py" and c.is_entrypoint for c in map_ctx.callers)
+        assert any(d.file_path == "app/security.py" and d.kind == "auth" for d in map_ctx.defenses)
+
+        # Incremental API-fetched shape: add callee first, then caller, then security module.
+        inc_index = RepoSymbolIndex.from_file_map({})
+        inc_index.add_file("app/service.py", service_src)
+        inc_index.add_file("app/routes.py", routes_src)
+        inc_index.add_file("app/security.py", security_src)
+        defense_count_before = len(inc_index.defenses)
+        stem_count_before = len(inc_index._by_stem["security"])
+        sym_count_before = len(inc_index.symbol_to_files["require_auth"])
+        ref_count_before = len(inc_index.token_refs["execute_report_query"])
+
+        # Re-adding an already indexed file (with unnormalized prefix) must be a no-op.
+        inc_index.add_file("./app/security.py", security_src)
+        inc_index.add_file("/workspace/app/routes.py", routes_src)
+        assert len(inc_index.defenses) == defense_count_before
+        assert len(inc_index._by_stem["security"]) == stem_count_before
+        assert len(inc_index.symbol_to_files["require_auth"]) == sym_count_before
+        assert len(inc_index.token_refs["execute_report_query"]) == ref_count_before
+
+        inc_ctx = build_cross_file_context_in_memory("app/service.py", service_src, index=inc_index)
+        assert inc_ctx.has_external_entrypoint_caller is True
+        assert any(c.file_path == "app/routes.py" and c.is_entrypoint for c in inc_ctx.callers)
+        assert any(d.file_path == "app/security.py" and d.kind == "auth" for d in inc_ctx.defenses)
+
+        # Reverse order: caller added before callee still resolves cross-file caller.
+        rev_index = RepoSymbolIndex.from_file_map({})
+        rev_index.add_file("app/routes.py", routes_src)
+        rev_index.add_file("app/service.py", service_src)
+        rev_ctx = build_cross_file_context_in_memory("app/service.py", service_src, index=rev_index)
+        assert rev_ctx.has_external_entrypoint_caller is True
+        assert any(c.file_path == "app/routes.py" and c.is_entrypoint for c in rev_ctx.callers)
 
 
 class TestBalancedFPGate:

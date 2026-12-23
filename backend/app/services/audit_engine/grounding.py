@@ -190,7 +190,18 @@ _GENERIC_SYMBOLS = frozenset(
     }
 )
 _TEST_OR_DEAD_DIRS = frozenset(
-    {"tests", "test", "__tests__", "fixtures", "fixture", "examples", "example", "mocks", "__mocks__", "specs"}
+    {
+        "tests",
+        "test",
+        "__tests__",
+        "fixtures",
+        "fixture",
+        "examples",
+        "example",
+        "mocks",
+        "__mocks__",
+        "specs",
+    }
 )
 _TEST_FILE_RE = re.compile(
     r"(?:^test_[^/]+\.\w+$|[^/]+_test\.\w+$|[^/]+\.(?:spec|test)\.\w+$|[^/]+(?:Tests?|Spec)\.\w+$)",
@@ -217,7 +228,9 @@ _ENTRYPOINT_LINE_RE = re.compile(
     """,
     re.X,
 )
-_NEXT_ROUTE_FILE_RE = re.compile(r"(?:^|/)(?:app/(?:.*/)?route\.[cm]?[jt]sx?$|pages/api/.*\.[cm]?[jt]sx?$)")
+_NEXT_ROUTE_FILE_RE = re.compile(
+    r"(?:^|/)(?:app/(?:.*/)?route\.[cm]?[jt]sx?$|pages/api/.*\.[cm]?[jt]sx?$)"
+)
 _ENTRYPOINT_PATH_RE = re.compile(
     r"(?:^|/)(?:routes?|controllers?|handlers?|views?|endpoints?|api)(?:/|$)|(?:^|/)urls\.py$|(?:^|/)config/routes\.rb$|(?:^|/)index\.php$",
     re.I,
@@ -304,7 +317,9 @@ _PHP_DEF_RE = re.compile(
     r"^\s*(?:(?:public|private|protected|static|abstract|final)\s+)*function\s+&?\s*([A-Za-z_]\w*)\s*\("
     r"|^\s*(?:(?:abstract|final)\s+)?(?:class|interface|trait)\s+([A-Za-z_]\w*)\b"
 )
-_RB_DEF_RE = re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[?!]?)|^\s*(?:class|module)\s+([A-Za-z_]\w*)\b")
+_RB_DEF_RE = re.compile(
+    r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[?!]?)|^\s*(?:class|module)\s+([A-Za-z_]\w*)\b"
+)
 _C_DEF_RE = re.compile(
     r"^\s*(?:class|struct)\s+([A-Za-z_]\w*)\b"
     r"|^\s*(?:[\w:*&<>]+\s+)+([A-Za-z_]\w*)\s*\([^;]*\)\s*\{"
@@ -313,7 +328,9 @@ _C_DEF_RE = re.compile(
 _PY_IMPORT_RE = re.compile(r"^\s*(?:from\s+([.\w]+)\s+import\s+|import\s+([\w.,\s]+))")
 _JS_IMPORT_RE = re.compile(r"""(?:from\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\))""")
 _GO_IMPORT_RE = re.compile(r"""^\s*(?:\w+\s+)?"([^"]+)"\s*$""")
-_PHP_IMPORT_RE = re.compile(r"""(?:require(?:_once)?|include(?:_once)?)\s*\(?\s*['"]([^'"]+)['"]|^\s*use\s+([\\\w]+);""")
+_PHP_IMPORT_RE = re.compile(
+    r"""(?:require(?:_once)?|include(?:_once)?)\s*\(?\s*['"]([^'"]+)['"]|^\s*use\s+([\\\w]+);"""
+)
 _JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+);")
 _RB_IMPORT_RE = re.compile(r"""^\s*require(?:_relative)?\s*\(?\s*['"]([^'"]+)['"]""")
 _C_IMPORT_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
@@ -444,7 +461,13 @@ def _is_test_or_dead_path(rel_path: str) -> bool:
     return bool(_TEST_FILE_RE.search(norm.name))
 
 
-def _resolve_safe_path(project_root: Path, file_path: str) -> tuple[Path | None, str | None, str | None]:
+def _normalize_rel_path(rel_path: str) -> str:
+    return rel_path.replace("\\", "/").removeprefix("/workspace/").lstrip("./")
+
+
+def _resolve_safe_path(
+    project_root: Path, file_path: str
+) -> tuple[Path | None, str | None, str | None]:
     raw = (file_path or "").strip()
     if not raw or "\x00" in raw:
         return None, None, "missing_file_path"
@@ -554,56 +577,24 @@ class GroundingResult:
     anchor_note: str | None = None
 
 
-def anchor_finding_to_disk(
-    project_root: Path,
+def anchor_finding_in_memory(
     file_path: str,
+    source_text: str,
     line_start: int | None,
     line_end: int | None = None,
     code_snippet: str | None = None,
+    *,
     symbol_name: str | None = None,
     context_lines: int = 5,
 ) -> GroundingResult:
-    """Anchor a finding location/snippet to disk lines with ±context_lines payload."""
+    """Anchor a finding location/snippet to in-memory source lines with ±context_lines payload."""
     from .blackboard.hard_gate import _is_config_file, _match_snippet
 
-    resolved, rel, err = _resolve_safe_path(project_root, file_path)
-    if err or resolved is None or rel is None:
-        return GroundingResult(
-            file_path=file_path,
-            line_start=line_start,
-            line_end=line_end,
-            code_snippet=code_snippet,
-            code_context=None,
-            grounding_status="ungrounded",
-            anchor_note=err or "file_missing",
-        )
-    try:
-        raw = resolved.read_bytes()
-    except OSError:
-        return GroundingResult(
-            file_path=rel,
-            line_start=line_start,
-            line_end=line_end,
-            code_snippet=code_snippet,
-            code_context=None,
-            grounding_status="ungrounded",
-            anchor_note="read_error",
-        )
-    if b"\x00" in raw[:8192]:
-        return GroundingResult(
-            file_path=rel,
-            line_start=line_start,
-            line_end=line_end,
-            code_snippet=code_snippet,
-            code_context=None,
-            grounding_status="ungrounded",
-            anchor_note="binary_file",
-        )
-    text = raw.decode("utf-8-sig", errors="replace")
-    lines = _split_lines(text)
+    normalized_text = (source_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = _split_lines(normalized_text)
     if not lines:
         return GroundingResult(
-            file_path=rel,
+            file_path=file_path,
             line_start=line_start,
             line_end=line_end,
             code_snippet=code_snippet,
@@ -612,12 +603,14 @@ def anchor_finding_to_disk(
             anchor_note="empty_file",
         )
 
+    virtual_path = Path(file_path.replace("\\", "/"))
     total = len(lines)
     start = line_start
     end = start if line_end is None else line_end
     range_valid = start is not None and end is not None and 1 <= start <= end <= total
     snippet_clean = (code_snippet or "").strip()
-    is_config = _is_config_file(resolved)
+    is_config = _is_config_file(virtual_path)
+    suffix = virtual_path.suffix.lower()
 
     def _result(
         m_start: int,
@@ -626,7 +619,7 @@ def anchor_finding_to_disk(
         note: str | None = None,
     ) -> GroundingResult:
         return GroundingResult(
-            file_path=rel,
+            file_path=file_path,
             line_start=m_start,
             line_end=m_end,
             code_snippet="\n".join(lines[m_start - 1 : m_end]),
@@ -636,7 +629,7 @@ def anchor_finding_to_disk(
         )
 
     if snippet_clean:
-        source = _build_hard_gate_source(resolved, text, lines)
+        source = _build_hard_gate_source(virtual_path, normalized_text, lines)
         # 1. Exact range check first.
         if range_valid and start is not None and end is not None:
             matched = _match_snippet(code_snippet or "", source, start - 1, end)
@@ -701,12 +694,14 @@ def anchor_finding_to_disk(
 
         # 4. Fallback to symbol_name when snippet fails.
         if symbol_name:
-            sym_line = _find_symbol_line(lines, symbol_name, resolved.suffix.lower(), preferred_line=start)
+            sym_line = _find_symbol_line(lines, symbol_name, suffix, preferred_line=start)
             if sym_line is not None:
-                return _result(sym_line, sym_line, "reanchored", f"reanchored_by_symbol:{symbol_name}")
+                return _result(
+                    sym_line, sym_line, "reanchored", f"reanchored_by_symbol:{symbol_name}"
+                )
 
         return GroundingResult(
-            file_path=rel,
+            file_path=file_path,
             line_start=line_start,
             line_end=line_end,
             code_snippet=code_snippet,
@@ -721,9 +716,7 @@ def anchor_finding_to_disk(
             bare = _bare_symbol(symbol_name)
             range_text = "\n".join(lines[start - 1 : end])
             if bare and not re.search(rf"\b{re.escape(bare)}\b", range_text):
-                sym_line = _find_symbol_line(
-                    lines, symbol_name, resolved.suffix.lower(), preferred_line=start
-                )
+                sym_line = _find_symbol_line(lines, symbol_name, suffix, preferred_line=start)
                 if sym_line is not None:
                     return _result(
                         sym_line, sym_line, "reanchored", f"reanchored_by_symbol:{symbol_name}"
@@ -731,18 +724,73 @@ def anchor_finding_to_disk(
         return _result(start, end, "grounded")
 
     if symbol_name:
-        sym_line = _find_symbol_line(lines, symbol_name, resolved.suffix.lower(), preferred_line=start)
+        sym_line = _find_symbol_line(lines, symbol_name, suffix, preferred_line=start)
         if sym_line is not None:
             return _result(sym_line, sym_line, "reanchored", f"reanchored_by_symbol:{symbol_name}")
 
     return GroundingResult(
-        file_path=rel,
+        file_path=file_path,
         line_start=line_start,
         line_end=line_end,
         code_snippet=code_snippet,
         code_context=None,
         grounding_status="ungrounded",
         anchor_note="missing_line_and_snippet" if start is None else "line_out_of_range",
+    )
+
+
+def anchor_finding_to_disk(
+    project_root: Path,
+    file_path: str,
+    line_start: int | None,
+    line_end: int | None = None,
+    code_snippet: str | None = None,
+    symbol_name: str | None = None,
+    context_lines: int = 5,
+) -> GroundingResult:
+    """Anchor a finding location/snippet to disk lines with ±context_lines payload."""
+    resolved, rel, err = _resolve_safe_path(project_root, file_path)
+    if err or resolved is None or rel is None:
+        return GroundingResult(
+            file_path=file_path,
+            line_start=line_start,
+            line_end=line_end,
+            code_snippet=code_snippet,
+            code_context=None,
+            grounding_status="ungrounded",
+            anchor_note=err or "file_missing",
+        )
+    try:
+        raw = resolved.read_bytes()
+    except OSError:
+        return GroundingResult(
+            file_path=rel,
+            line_start=line_start,
+            line_end=line_end,
+            code_snippet=code_snippet,
+            code_context=None,
+            grounding_status="ungrounded",
+            anchor_note="read_error",
+        )
+    if b"\x00" in raw[:8192]:
+        return GroundingResult(
+            file_path=rel,
+            line_start=line_start,
+            line_end=line_end,
+            code_snippet=code_snippet,
+            code_context=None,
+            grounding_status="ungrounded",
+            anchor_note="binary_file",
+        )
+    text = raw.decode("utf-8-sig", errors="replace")
+    return anchor_finding_in_memory(
+        rel,
+        text,
+        line_start,
+        line_end,
+        code_snippet=code_snippet,
+        symbol_name=symbol_name,
+        context_lines=context_lines,
     )
 
 
@@ -777,7 +825,9 @@ class CrossFileContext:
             return ""
         sections: list[str] = [f"### Cross-file context for `{self.file_path}`"]
         if self.is_test_or_dead_file:
-            sections.append("- File classification: TEST / FIXTURE / MOCK / EXAMPLE (likely non-production)")
+            sections.append(
+                "- File classification: TEST / FIXTURE / MOCK / EXAMPLE (likely non-production)"
+            )
         sections.append(
             f"- External entrypoint caller found: {'yes' if self.has_external_entrypoint_caller else 'no'}"
         )
@@ -933,7 +983,11 @@ def _line_is_entrypoint(indexed: _IndexedFile, line_no: int) -> bool:
         return True
     # Scan up to 25 lines upward for an enclosing route decorator / handler registration.
     lo = max(0, idx - 25)
-    indent = len(indexed.lines[idx]) - len(indexed.lines[idx].lstrip()) if 0 <= idx < len(indexed.lines) else 0
+    indent = (
+        len(indexed.lines[idx]) - len(indexed.lines[idx].lstrip())
+        if 0 <= idx < len(indexed.lines)
+        else 0
+    )
     for back in range(idx - 1, lo - 1, -1):
         text = indexed.lines[back]
         stripped = text.strip()
@@ -960,12 +1014,14 @@ class RepoSymbolIndex:
 
     def __init__(
         self,
-        project_root: Path,
+        project_root: Path | None = None,
         *,
         max_file_bytes: int = _MAX_FILE_BYTES,
         max_refs_per_token: int = 40,
     ):
-        self.project_root = Path(project_root).resolve(strict=False)
+        self.project_root: Path | None = (
+            Path(project_root).resolve(strict=False) if project_root is not None else None
+        )
         self.max_file_bytes = max_file_bytes
         self.max_refs_per_token = max_refs_per_token
         self.files: dict[str, _IndexedFile] = {}
@@ -975,11 +1031,112 @@ class RepoSymbolIndex:
         self._built = False
         self._by_stem: dict[str, list[str]] = defaultdict(list)
 
+    def _defined_symbols(self) -> set[str]:
+        return {
+            sym
+            for sym in self.symbol_to_files
+            if len(sym) >= 3 and sym.lower() not in _GENERIC_SYMBOLS
+        }
+
+    def _index_source(self, rel: str, text: str) -> bool:
+        norm_rel = _normalize_rel_path(rel)
+        if not norm_rel or norm_rel in self.files:
+            return False
+        suffix = PurePosixPath(norm_rel).suffix.lower()
+        if suffix not in _SUPPORTED_SUFFIXES:
+            return False
+        if "\x00" in text[:8192]:
+            return False
+        if len(text) > self.max_file_bytes or len(text.encode("utf-8")) > self.max_file_bytes:
+            return False
+        lines = _split_lines(text)
+        symbols, symbol_lines = _extract_symbols(lines, suffix)
+        imports = _extract_imports(lines, suffix)
+        file_defenses = _extract_defenses(norm_rel, lines, suffix)
+        is_test = _is_test_or_dead_path(norm_rel)
+        has_ep = bool(_NEXT_ROUTE_FILE_RE.search(norm_rel)) or any(
+            _ENTRYPOINT_LINE_RE.search(line) for line in lines if not _is_comment_line(line, suffix)
+        )
+        indexed = _IndexedFile(
+            rel_path=norm_rel,
+            suffix=suffix,
+            lines=lines,
+            symbols=symbols,
+            symbol_lines=symbol_lines,
+            imports=imports,
+            defenses=file_defenses,
+            is_test=is_test,
+            has_entrypoint_marker=has_ep,
+        )
+        self.files[norm_rel] = indexed
+        self._by_stem[PurePosixPath(norm_rel).stem].append(norm_rel)
+        self.defenses.extend(file_defenses)
+        for sym in symbols:
+            self.symbol_to_files[sym].append(norm_rel)
+        return True
+
+    def _index_file_tokens(self, rel: str, indexed: _IndexedFile, target_symbols: set[str]) -> None:
+        if not target_symbols:
+            return
+        for line_no, line in enumerate(indexed.lines, start=1):
+            if _is_comment_line(line, indexed.suffix):
+                continue
+            seen_on_line: set[str] = set()
+            for token in _IDENT_RE.findall(line):
+                if token in seen_on_line or token not in target_symbols:
+                    continue
+                seen_on_line.add(token)
+                bucket = self.token_refs[token]
+                if len(bucket) < self.max_refs_per_token:
+                    bucket.append((rel, line_no))
+
+    def _rebuild_token_refs(self) -> None:
+        self.token_refs = defaultdict(list)
+        defined_symbols = self._defined_symbols()
+        if not defined_symbols:
+            return
+        for rel, indexed in self.files.items():
+            self._index_file_tokens(rel, indexed, defined_symbols)
+
+    @classmethod
+    def from_file_map(
+        cls,
+        files: dict[str, str],
+        *,
+        max_file_bytes: int = _MAX_FILE_BYTES,
+        max_refs_per_token: int = 40,
+    ) -> RepoSymbolIndex:
+        """Build an in-memory symbol index directly from a mapping of relative paths to source text."""
+        index = cls(None, max_file_bytes=max_file_bytes, max_refs_per_token=max_refs_per_token)
+        index._built = True
+        for path in sorted(files):
+            index._index_source(path, files[path])
+        index._rebuild_token_refs()
+        return index
+
+    def add_file(self, rel_path: str, source_text: str) -> None:
+        """Incrementally add one source file and refresh token references without full rescan."""
+        self._built = True
+        norm_rel = _normalize_rel_path(rel_path)
+        if not norm_rel or norm_rel in self.files:
+            return
+        prev_defined = self._defined_symbols()
+        if not self._index_source(norm_rel, source_text):
+            return
+        added = self.files[norm_rel]
+        all_defined = self._defined_symbols()
+        new_symbols = all_defined - prev_defined
+        self._index_file_tokens(norm_rel, added, all_defined)
+        if new_symbols:
+            for other_rel, other_indexed in self.files.items():
+                if other_rel != norm_rel:
+                    self._index_file_tokens(other_rel, other_indexed, new_symbols)
+
     def build(self) -> RepoSymbolIndex:
         if self._built:
             return self
         self._built = True
-        if not self.project_root.is_dir():
+        if self.project_root is None or not self.project_root.is_dir():
             return self
         for dirpath, dirnames, filenames in os.walk(self.project_root):
             dirnames[:] = sorted(d for d in dirnames if d not in _EXCLUDED_DIRS)
@@ -1004,52 +1161,8 @@ class RepoSymbolIndex:
                     continue
                 rel = path.relative_to(self.project_root).as_posix()
                 text = raw.decode("utf-8-sig", errors="replace")
-                lines = _split_lines(text)
-                symbols, symbol_lines = _extract_symbols(lines, suffix)
-                imports = _extract_imports(lines, suffix)
-                file_defenses = _extract_defenses(rel, lines, suffix)
-                is_test = _is_test_or_dead_path(rel)
-                has_ep = bool(_NEXT_ROUTE_FILE_RE.search(rel)) or any(
-                    _ENTRYPOINT_LINE_RE.search(line)
-                    for line in lines
-                    if not _is_comment_line(line, suffix)
-                )
-                indexed = _IndexedFile(
-                    rel_path=rel,
-                    suffix=suffix,
-                    lines=lines,
-                    symbols=symbols,
-                    symbol_lines=symbol_lines,
-                    imports=imports,
-                    defenses=file_defenses,
-                    is_test=is_test,
-                    has_entrypoint_marker=has_ep,
-                )
-                self.files[rel] = indexed
-                self._by_stem[Path(rel).stem].append(rel)
-                self.defenses.extend(file_defenses)
-                for sym in symbols:
-                    self.symbol_to_files[sym].append(rel)
-        # Second pass: index identifier references only for symbols actually defined in the repo.
-        defined_symbols = {
-            sym
-            for sym in self.symbol_to_files
-            if len(sym) >= 3 and sym.lower() not in _GENERIC_SYMBOLS
-        }
-        if not defined_symbols:
-            return self
-        for rel, indexed in self.files.items():
-            for line_no, line in enumerate(indexed.lines, start=1):
-                if _is_comment_line(line, indexed.suffix):
-                    continue
-                seen_on_line: set[str] = set()
-                for token in _IDENT_RE.findall(line):
-                    if token in seen_on_line or token not in defined_symbols:
-                        continue
-                    seen_on_line.add(token)
-                    bucket = self.token_refs[token]
-                    if len(bucket) < self.max_refs_per_token:
-                        bucket.append((rel, line_no))
+                self._index_source(rel, text)
+        self._rebuild_token_refs()
         return self
 
     def resolve_local_import(self, importer_rel: str, spec: str) -> list[str]:
@@ -1079,7 +1192,21 @@ class RepoSymbolIndex:
             if norm in self.files:
                 matches.append(norm)
                 continue
-            for ext in (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".java", ".php", ".rb", ".cs", ".h", ".hpp"):
+            for ext in (
+                ".py",
+                ".ts",
+                ".tsx",
+                ".js",
+                ".jsx",
+                ".mjs",
+                ".go",
+                ".java",
+                ".php",
+                ".rb",
+                ".cs",
+                ".h",
+                ".hpp",
+            ):
                 with_ext = norm + ext
                 if with_ext in self.files:
                     matches.append(with_ext)
@@ -1104,7 +1231,7 @@ class RepoSymbolIndex:
         max_defenses: int = 6,
     ) -> CrossFileContext:
         self.build()
-        norm_rel = rel_path.replace("\\", "/").removeprefix("/workspace/").lstrip("./")
+        norm_rel = _normalize_rel_path(rel_path)
         indexed = self.files.get(norm_rel)
         suffix = PurePosixPath(norm_rel).suffix.lower()
         if source_text is not None:
@@ -1135,7 +1262,11 @@ class RepoSymbolIndex:
                 if target_file is None:
                     continue
                 # Skip the definition line of an unrelated symbol with the same name only when it's not an import/call.
-                line_text = target_file.lines[ref_line - 1].strip()[:200] if 0 < ref_line <= len(target_file.lines) else ""
+                line_text = (
+                    target_file.lines[ref_line - 1].strip()[:200]
+                    if 0 < ref_line <= len(target_file.lines)
+                    else ""
+                )
                 is_ep = _line_is_entrypoint(target_file, ref_line)
                 key = (ref_file, ref_line)
                 if key not in raw_hits:
@@ -1201,6 +1332,23 @@ class RepoSymbolIndex:
         )
 
 
+def build_cross_file_context_in_memory(
+    file_path: str,
+    source_text: str,
+    *,
+    index: RepoSymbolIndex,
+    max_callers: int = 6,
+    max_defenses: int = 6,
+) -> CrossFileContext:
+    """Build cross-file caller and defense context from an in-memory RepoSymbolIndex."""
+    return index.lookup_file_context(
+        file_path,
+        source_text,
+        max_callers=max_callers,
+        max_defenses=max_defenses,
+    )
+
+
 def build_cross_file_context(
     project_root: Path,
     file_path: str,
@@ -1212,11 +1360,7 @@ def build_cross_file_context(
 ) -> CrossFileContext:
     """Build cross-file caller and defense context for a file, optionally reusing RepoSymbolIndex."""
     resolved, rel, err = _resolve_safe_path(project_root, file_path)
-    norm_rel = (
-        rel
-        if rel is not None and err is None
-        else file_path.replace("\\", "/").removeprefix("/workspace/").lstrip("./")
-    )
+    norm_rel = rel if rel is not None and err is None else _normalize_rel_path(file_path)
     active_index = index if index is not None else RepoSymbolIndex(project_root)
     active_index.build()
     if err == "path_outside_root" or resolved is None and err == "invalid_project_root":
@@ -1328,7 +1472,11 @@ def evaluate_balanced_fp_gate(
     notes: list[str] = []
 
     is_test_or_dead = bool(is_security and cross_file_ctx and cross_file_ctx.is_test_or_dead_file)
-    if reachability == "unreachable_or_guarded" or critic_verdict == "rejected_fp" or is_test_or_dead:
+    if (
+        reachability == "unreachable_or_guarded"
+        or critic_verdict == "rejected_fp"
+        or is_test_or_dead
+    ):
         if is_test_or_dead:
             notes.append(f"security finding is located in test/dead/fixture path ({file_path})")
             marker = f"{file_path}:1 classified as test/dead/fixture path"
@@ -1434,7 +1582,9 @@ def ensure_remediation_and_diff(
     vulnerability_type: str | None = None,
 ) -> tuple[str, str]:
     """Guarantee non-empty (remediation_text, unified_diff) per Decision D3."""
-    rel = (file_path or "unknown").replace("\\", "/").removeprefix("/workspace/").lstrip("./") or "unknown"
+    rel = (file_path or "unknown").replace("\\", "/").removeprefix("/workspace/").lstrip(
+        "./"
+    ) or "unknown"
     start = max(1, line_start or 1)
     default_guidance, default_todo = _pick_remediation_template(vulnerability_type)
     remediation_text = suggestion.strip() if suggestion and suggestion.strip() else default_guidance
@@ -1447,7 +1597,9 @@ def ensure_remediation_and_diff(
         if "@@ " in raw_fix:
             return remediation_text, f"--- a/{rel}\n+++ b/{rel}\n{raw_fix}"
 
-        old_lines = _split_lines(vulnerable_snippet or "") if (vulnerable_snippet or "").strip() else []
+        old_lines = (
+            _split_lines(vulnerable_snippet or "") if (vulnerable_snippet or "").strip() else []
+        )
         new_lines = _split_lines(raw_fix)
         diff_lines = list(
             difflib.unified_diff(
@@ -1464,7 +1616,11 @@ def ensure_remediation_and_diff(
     # Synthesize a contextual unified diff anchored to the vulnerable snippet lines.
     suffix = PurePosixPath(rel).suffix.lower()
     old_lines = _split_lines(vulnerable_snippet or "") if (vulnerable_snippet or "").strip() else []
-    label = f"{default_todo} ({vulnerability_type.strip()})" if vulnerability_type and vulnerability_type.strip() else default_todo
+    label = (
+        f"{default_todo} ({vulnerability_type.strip()})"
+        if vulnerability_type and vulnerability_type.strip()
+        else default_todo
+    )
     if old_lines:
         indent_match = re.match(r"^\s*", old_lines[0])
         indent = indent_match.group(0) if indent_match else ""
@@ -1501,8 +1657,10 @@ __all__ = [
     "FPDecision",
     "GroundingResult",
     "RepoSymbolIndex",
+    "anchor_finding_in_memory",
     "anchor_finding_to_disk",
     "build_cross_file_context",
+    "build_cross_file_context_in_memory",
     "ensure_remediation_and_diff",
     "evaluate_balanced_fp_gate",
     "expand_diff_with_callers",

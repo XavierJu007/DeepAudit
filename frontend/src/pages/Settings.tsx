@@ -28,19 +28,19 @@ export default function SettingsPage() {
 
       {/* Main Content Tabs */}
       <Tabs defaultValue="config" className="w-full relative z-10">
-        <TabsList className="grid w-full grid-cols-2 bg-muted border border-border p-1 h-auto gap-1 rounded-lg mb-6">
+        <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border bg-transparent p-0 h-auto rounded-none mb-6">
           <TabsTrigger
             value="config"
-            className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase h-auto min-h-11 py-2 text-muted-foreground motion-reduce:transition-none whitespace-normal rounded text-sm flex items-center gap-2"
+            className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
           >
-            <Settings className="w-4 h-4" />
+            <Settings className="w-3.5 h-3.5" />
             {translate("system:modelAndRepository")}
           </TabsTrigger>
           <TabsTrigger
             value="data"
-            className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase h-auto min-h-11 py-2 text-muted-foreground motion-reduce:transition-none whitespace-normal rounded text-sm flex items-center gap-2"
+            className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
           >
-            <Database className="w-4 h-4" />
+            <Database className="w-3.5 h-3.5" />
             {translate("system:personalData")}
           </TabsTrigger>
         </TabsList>

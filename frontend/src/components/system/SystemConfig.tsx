@@ -417,18 +417,18 @@ export function SystemConfig() {
       </div>
 
       <Tabs defaultValue="llm" className="w-full">
-        <TabsList className="grid w-full grid-cols-2 sm:grid-cols-4 bg-muted border border-border p-1 h-auto gap-1 rounded-lg mb-6">
-          <TabsTrigger value="llm" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
-            <Zap className="w-3 h-3" /> {translate("system:llmSettings")}
+        <TabsList className="flex w-full items-center justify-start gap-6 overflow-x-auto border-0 border-b border-border bg-transparent p-0 h-auto rounded-none mb-6">
+          <TabsTrigger value="llm" className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none transition-colors flex items-center gap-2">
+            <Zap className="w-3.5 h-3.5" /> {translate("system:llmSettings")}
           </TabsTrigger>
-          <TabsTrigger value="analysis" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
-            <Settings className="w-3 h-3" /> {translate("system:analysisParameters")}
+          <TabsTrigger value="analysis" className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none transition-colors flex items-center gap-2">
+            <Settings className="w-3.5 h-3.5" /> {translate("system:analysisParameters")}
           </TabsTrigger>
-          <TabsTrigger value="git" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
-            <Globe className="w-3 h-3" /> {translate("system:gitIntegration")}
+          <TabsTrigger value="git" className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none transition-colors flex items-center gap-2">
+            <Globe className="w-3.5 h-3.5" /> {translate("system:gitIntegration")}
           </TabsTrigger>
-          <TabsTrigger value="masking" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
-            <Shield className="w-3 h-3" /> {translate("system:dataMasking")}
+          <TabsTrigger value="masking" className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none transition-colors flex items-center gap-2">
+            <Shield className="w-3.5 h-3.5" /> {translate("system:dataMasking")}
           </TabsTrigger>
         </TabsList>
 
@@ -1173,6 +1173,7 @@ export function SystemConfig() {
                       className="cyber-input font-mono text-xs"
                     />
                     <Button
+                      variant="outline"
                       onClick={handleTestSSHKey}
                       disabled={testingKey}
                       className="cyber-btn-outline whitespace-nowrap"

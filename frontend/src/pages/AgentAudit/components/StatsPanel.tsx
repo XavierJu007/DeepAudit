@@ -5,7 +5,6 @@ import type { AgentFinding, AgentTask } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { auditTokens, elapsedTime, findingGroup, isV2Task, percent, phases } from "../workbench";
 import { isTaskRunning } from "../utils";
-import { SEVERITY_COLORS } from "../constants";
 
 function Metric({ label, icon, children, foot, value }: {
   label: string; icon: ReactNode; children: ReactNode; foot?: ReactNode; value?: number | null;
@@ -39,10 +38,10 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
   const progress = Math.min(100, Math.max(0, Math.round(task.progress_percentage || 0)));
   const confirmed = findings?.filter(item => findingGroup(item, !v2) === "confirmed").length;
   const severities = [
-    { key: "critical", label: "CRIT", count: task.critical_count, color: "bg-severity-critical" },
-    { key: "high", label: "HIGH", count: task.high_count, color: "bg-severity-high" },
-    { key: "medium", label: "MED", count: task.medium_count, color: "bg-severity-medium" },
-    { key: "low", label: "LOW", count: task.low_count, color: "bg-severity-low" },
+    { key: "critical", label: "CRIT", count: task.critical_count, color: "bg-severity-critical", text: "text-severity-critical" },
+    { key: "high", label: "HIGH", count: task.high_count, color: "bg-severity-high", text: "text-severity-high" },
+    { key: "medium", label: "MED", count: task.medium_count, color: "bg-severity-medium", text: "text-severity-medium" },
+    { key: "low", label: "LOW", count: task.low_count, color: "bg-severity-low", text: "text-severity-low" },
   ];
   const provenanceItems: string[] = [];
   if (task.provenance) {
@@ -64,7 +63,7 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline justify-between gap-1">
           <span className="truncate text-xs font-semibold">{phases[index]?.[1] || task.current_phase || translate("common:auditProgress")}</span>
-          {task.security_score != null && <span className="inline-flex shrink-0 items-center gap-1 rounded border border-primary/30 bg-primary/10 px-1.5 text-[10px] text-primary">
+          {task.security_score != null && <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-medium text-primary tabular-nums">
             <ShieldCheck className="size-3" />{translate("common:securityScore")} {task.security_score}
           </span>}
         </div>
@@ -94,21 +93,25 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
       <Metric icon={<Clock3 size={12} />} label={translate("agent:elapsedTime")} foot={v2 && task.estimated_cost_usd != null ? translate("agent:estimatedCost", { value1: task.estimated_cost_usd.toFixed(3) }) : undefined}>{elapsedTime(task, now)}</Metric>
     </div>
     {hasProvenance && (
-      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-[10px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-[10px] text-muted-foreground">
         <span className="font-semibold text-foreground">{translate("agent:provenance", { defaultValue: "Provenance" })}</span>
         {task.commit_sha && (
-          <span title={task.commit_sha} className="inline-flex items-center gap-1 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-foreground">
+          <span title={task.commit_sha} className="inline-flex items-center gap-1 font-mono text-foreground">
             <GitCommitHorizontal className="size-2.5 text-primary" />
             {task.commit_sha.slice(0, 8)}
           </span>
         )}
         {task.diff_base && (
-          <span className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-primary">
+          <span className="font-mono text-primary">
+            {task.commit_sha && <span aria-hidden="true" className="mr-2 text-muted-foreground">·</span>}
             {translate("agent:diffBase", { defaultValue: "Diff base" })}: {task.diff_base}
           </span>
         )}
         {provenanceItems.length > 0 && (
-          <span className="truncate font-mono">{provenanceItems.join(" · ")}</span>
+          <span className="truncate font-mono">
+            {(task.commit_sha || task.diff_base) && <span aria-hidden="true" className="mr-2 text-muted-foreground">·</span>}
+            {provenanceItems.join(" · ")}
+          </span>
         )}
       </div>
     )}
@@ -121,8 +124,11 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
       <span aria-hidden="true" className="flex h-1 overflow-hidden rounded-full bg-muted">
         {severities.filter(s => s.count > 0).map(s => <span key={s.key} className={s.color} style={{ flex: s.count }} />)}
       </span>
-      <span className="flex gap-1 text-[10px] font-semibold tabular-nums">{severities.map(s =>
-        <span key={s.key} className={cn("flex-1 rounded px-1 py-0.5 text-center", SEVERITY_COLORS[s.key])}>{s.label} {s.count}</span>)}</span>
+      <span className="flex items-center justify-between text-[10px] font-semibold tabular-nums">{severities.map(s =>
+        <span key={s.key} className={cn("inline-flex items-center gap-1", s.text)}>
+          <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", s.color)} />
+          {s.label} {s.count}
+        </span>)}</span>
     </button>
   </section>;
 }

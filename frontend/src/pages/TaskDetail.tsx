@@ -8,7 +8,6 @@ import { useTranslation } from "react-i18next";
 import { useState, useEffect, useMemo } from "react";
 import { useParams, Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -72,13 +71,28 @@ function AuditGroundingPill({ status }: { status?: string | null }) {
   const { t: translate } = useTranslation();
   const normalized = status?.toLowerCase();
   if (normalized === "grounded") {
-    return <Badge className="border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">{translate("audit:diskAnchored", { defaultValue: "Disk Anchored" })}</Badge>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+        {translate("audit:diskAnchored", { defaultValue: "Disk Anchored" })}
+      </span>
+    );
   }
   if (normalized === "reanchored") {
-    return <Badge className="border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-medium">{translate("audit:reanchored", { defaultValue: "Re-anchored" })}</Badge>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+        {translate("audit:reanchored", { defaultValue: "Re-anchored" })}
+      </span>
+    );
   }
   if (normalized === "ungrounded") {
-    return <Badge className="border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300 text-[11px] font-medium">{translate("audit:needsVerification", { defaultValue: "Needs Verification" })}</Badge>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+        {translate("audit:needsVerification", { defaultValue: "Needs Verification" })}
+      </span>
+    );
   }
   return null;
 }
@@ -93,19 +107,19 @@ const issueTypeLabels = {
 
 const severityTabs = [
   {
-    severity: "critical", activeClass: "data-[state=active]:bg-rose-500 data-[state=active]:text-foreground",
+    severity: "critical", activeClass: "data-[state=active]:border-rose-500 data-[state=active]:text-rose-700 dark:data-[state=active]:text-rose-400",
     emptyTitle: "audit:noCriticalIssuesFound", emptyDetail: "audit:theCodePassedCriticalSeverityChecks",
   },
   {
-    severity: "high", activeClass: "data-[state=active]:bg-orange-500 data-[state=active]:text-foreground",
+    severity: "high", activeClass: "data-[state=active]:border-orange-500 data-[state=active]:text-orange-700 dark:data-[state=active]:text-orange-400",
     emptyTitle: "audit:noHighPriorityIssuesFound", emptyDetail: "audit:theCodePassedHighPriorityChecks",
   },
   {
-    severity: "medium", activeClass: "data-[state=active]:bg-amber-500 data-[state=active]:text-background",
+    severity: "medium", activeClass: "data-[state=active]:border-amber-500 data-[state=active]:text-amber-700 dark:data-[state=active]:text-amber-400",
     emptyTitle: "audit:noMediumPriorityIssuesFound", emptyDetail: "audit:theCodePassedMediumPriorityChecks",
   },
   {
-    severity: "low", activeClass: "data-[state=active]:bg-sky-500 data-[state=active]:text-foreground",
+    severity: "low", activeClass: "data-[state=active]:border-sky-500 data-[state=active]:text-sky-700 dark:data-[state=active]:text-sky-400",
     emptyTitle: "audit:noLowPriorityIssuesFound", emptyDetail: "audit:theCodePassedLowPriorityChecks",
   },
 ] as const;
@@ -139,13 +153,12 @@ function IssuesList({ taskId, issues, onStatusChange }: {
     setSeverity("all");
   }
 
-  const getSeverityClasses = (severity: string) => {
+  const getSeverityIndicator = (severity: string) => {
     switch (severity) {
-      case 'critical': return 'severity-critical';
-      case 'high': return 'severity-high';
-      case 'medium': return 'severity-medium';
-      case 'low': return 'severity-low';
-      default: return 'severity-info';
+      case 'critical': return { dot: 'bg-severity-critical', text: 'text-severity-critical', label: translate("common:critical") };
+      case 'high': return { dot: 'bg-severity-high', text: 'text-severity-high', label: translate("common:high") };
+      case 'medium': return { dot: 'bg-severity-medium', text: 'text-severity-medium', label: translate("common:medium") };
+      default: return { dot: 'bg-severity-low', text: 'text-severity-low', label: translate("common:low") };
     }
   };
 
@@ -175,7 +188,7 @@ function IssuesList({ taskId, issues, onStatusChange }: {
             <h4 className="font-bold text-base text-foreground mb-1 group-hover:text-primary transition-colors uppercase">{issue.title || issue.message}</h4>
             <div className="flex items-center space-x-1 text-xs text-muted-foreground font-mono">
               <FileText className="w-3 h-3" />
-              <span className="bg-muted px-2 py-0.5 rounded border border-border">{issue.file_path}</span>
+              <span className="text-xs font-mono text-muted-foreground">{issue.file_path}</span>
             </div>
             {issue.line_number && (
               <div className="flex items-center space-x-1 text-xs text-muted-foreground mt-1 font-mono">
@@ -193,12 +206,16 @@ function IssuesList({ taskId, issues, onStatusChange }: {
           {!(issue.code_context || issue.code_snippet) && <AuditGroundingPill status={issue.grounding_status} />}
           {onStatusChange ? (
             <IssueStatusMenu status={issue.status} options={TASK_ISSUE_STATUSES} onChange={value => onStatusChange(issue, value)} />
-          ) : <Badge className="cyber-badge-muted">{issueStatusLabel(issue.status)}</Badge>}
-          <Badge className={`${getSeverityClasses(issue.severity)} font-bold uppercase px-2 py-1 rounded text-xs`}>
-            {issue.severity === 'critical' ? translate("common:critical") :
-              issue.severity === 'high' ? translate("common:high") :
-                issue.severity === 'medium' ? translate("common:medium") : translate("common:low")}
-          </Badge>
+          ) : <span className="inline-flex items-center text-xs font-medium text-muted-foreground">{issueStatusLabel(issue.status)}</span>}
+          {(() => {
+            const sev = getSeverityIndicator(issue.severity);
+            return (
+              <span className={`inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide ${sev.text}`}>
+                <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${sev.dot}`} />
+                {sev.label}
+              </span>
+            );
+          })()}
         </div>
       </div>
 
@@ -220,9 +237,9 @@ function IssuesList({ taskId, issues, onStatusChange }: {
             <ShieldAlert className="size-3.5 text-amber-600 dark:text-amber-400" />
             <span>{translate("audit:counterEvidence", { defaultValue: "Counter-Evidence" })}</span>
           </div>
-          <ul className="flex flex-wrap gap-1.5">
+          <ul className="border-l-2 border-amber-500/60 pl-3 space-y-1 text-xs text-amber-800 dark:text-amber-200">
             {issue.counter_evidence.map((entry, idx) => (
-              <li key={idx} className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200">
+              <li key={idx}>
                 {entry}
               </li>
             ))}
@@ -387,11 +404,11 @@ function IssuesList({ taskId, issues, onStatusChange }: {
           <Button type="button" variant="ghost" size="sm" onClick={clearFilters}>{translate("agent:clearFilters")}</Button>
         </>}
       </div>
-      <TabsList className="grid w-full grid-cols-5 bg-muted border border-border p-1 h-auto gap-1 rounded">
-        <TabsTrigger value="all" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2 text-muted-foreground transition-all rounded-sm text-xs">
+      <TabsList className="flex w-full items-center justify-start gap-1 border-0 border-b border-border bg-transparent p-0 rounded-none h-auto overflow-x-auto">
+        <TabsTrigger value="all" className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none transition-colors">
           {translate("audit:allIssuesTab")}{matchingIssues.length})
         </TabsTrigger>
-        {tabs.map(tab => <TabsTrigger key={tab.severity} value={tab.severity} className={`${tab.activeClass} font-mono font-bold uppercase py-2 text-muted-foreground transition-all rounded-sm text-xs`}>
+        {tabs.map(tab => <TabsTrigger key={tab.severity} value={tab.severity} className={`flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none transition-colors ${tab.activeClass}`}>
           {translate(`audit:${tab.severity}`)}{tab.issues.length})
         </TabsTrigger>)}
       </TabsList>
@@ -539,15 +556,40 @@ export default function TaskDetail() {
   const getStatusBadge = (status: string) => {
     switch (status) {
       case 'completed':
-        return <Badge className="cyber-badge-success">{translate("common:complete")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            {translate("common:complete")}
+          </span>
+        );
       case 'running':
-        return <Badge className="cyber-badge-info">{translate("common:running")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
+            {translate("common:running")}
+          </span>
+        );
       case 'failed':
-        return <Badge className="cyber-badge-danger">{translate("common:failed")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+            {translate("common:failed")}
+          </span>
+        );
       case 'cancelled':
-        return <Badge className="cyber-badge-muted">{translate("common:cancelled")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
+            {translate("common:cancelled")}
+          </span>
+        );
       default:
-        return <Badge className="cyber-badge-muted">{translate("common:waiting")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
+            {translate("common:waiting")}
+          </span>
+        );
     }
   };
 
@@ -703,7 +745,7 @@ export default function TaskDetail() {
             <div className="flex items-center gap-1.5">
               <GitCommitHorizontal className="size-3.5 text-primary" />
               <span className="text-muted-foreground">{translate("audit:commitSha", { defaultValue: "Commit" })}:</span>
-              <code title={task.commit_sha} className="rounded border border-border bg-surface-sunken px-1.5 py-0.5 font-mono text-foreground">
+              <code title={task.commit_sha} className="font-mono text-foreground">
                 {task.commit_sha.slice(0, 8)}
               </code>
             </div>
@@ -712,9 +754,9 @@ export default function TaskDetail() {
             <div className="flex items-center gap-1.5">
               <GitBranch className="size-3.5 text-primary" />
               <span className="text-muted-foreground">{translate("audit:diffBase", { defaultValue: "Diff base" })}:</span>
-              <Badge variant="outline" className="border-primary/35 bg-primary/10 font-mono text-[11px] text-primary">
+              <span className="font-mono text-primary">
                 {task.diff_base}
-              </Badge>
+              </span>
             </div>
           )}
           {(task.tokens_used ?? 0) > 0 && (
@@ -784,11 +826,11 @@ export default function TaskDetail() {
               {task.exclude_patterns && (
                 <div>
                   <p className="text-xs font-bold text-muted-foreground uppercase mb-2">{translate("audit:exclusionPatterns")}</p>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap gap-x-3 gap-y-1">
                     {JSON.parse(task.exclude_patterns).map((pattern: string) => (
-                      <Badge key={pattern} className="cyber-badge-muted">
+                      <span key={pattern} className="font-mono text-xs text-muted-foreground">
                         {pattern}
-                      </Badge>
+                      </span>
                     ))}
                   </div>
                 </div>
@@ -855,11 +897,11 @@ export default function TaskDetail() {
                   {task.project.programming_languages && (
                     <div>
                       <p className="text-xs font-bold text-muted-foreground uppercase mb-2">{translate("common:programmingLanguage")}</p>
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
                         {JSON.parse(task.project.programming_languages).map((lang: string) => (
-                          <Badge key={lang} className="cyber-badge-primary">
+                          <span key={lang} className="text-xs font-medium text-primary">
                             {lang}
-                          </Badge>
+                          </span>
                         ))}
                       </div>
                     </div>

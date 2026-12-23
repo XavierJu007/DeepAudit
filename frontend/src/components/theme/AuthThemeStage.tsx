@@ -54,7 +54,7 @@ const OBSIDIAN_FINDINGS = [
     location: "db/queries.py:42",
     severity: "Critical",
     severityClass: "bg-severity-critical",
-    badgeClass: "border-severity-critical/30 bg-severity-critical/10 text-severity-critical",
+    severityTextClass: "text-severity-critical",
     status: "Grounded",
     hunk: "@@ -40,3 +40,3 @@",
     removed: `-  cursor.execute(f"SELECT * FROM users WHERE id = {uid}")`,
@@ -70,7 +70,7 @@ const OBSIDIAN_FINDINGS = [
     location: "api/webhook.py:118",
     severity: "High",
     severityClass: "bg-severity-high",
-    badgeClass: "border-severity-high/30 bg-severity-high/10 text-severity-high",
+    severityTextClass: "text-severity-high",
     status: "Re-anchored",
     hunk: "@@ -116,3 +116,3 @@",
     removed: `-  return httpx.get(payload.callback_url)`,
@@ -86,7 +86,7 @@ const OBSIDIAN_FINDINGS = [
     location: "core/export.py:77",
     severity: "Medium",
     severityClass: "bg-warning",
-    badgeClass: "border-warning/30 bg-warning/10 text-warning",
+    severityTextClass: "text-warning",
     status: "Needs review",
     hunk: "@@ -75,3 +75,3 @@",
     removed: `-  target = EXPORT_DIR / req.filename`,
@@ -389,9 +389,6 @@ function ObsidianAuthStage({ className }: { className?: string }) {
               })}
             </span>
           </div>
-          <kbd className="shrink-0 rounded-[4px] border border-border-strong/60 bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground shadow-[inset_0_-1px_0_rgb(0_0_0_/_0.45)]">
-            ⌘K
-          </kbd>
         </div>
 
         <h2 className="mt-2.5 bg-gradient-to-b from-white via-[#E6E9F0] to-[#8C95A6] bg-clip-text text-[26px] font-semibold leading-[1.12] tracking-[-0.035em] text-transparent sm:text-[30px]">
@@ -662,7 +659,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
                 <span className="hidden font-mono text-[10px] tabular-nums text-muted-foreground sm:inline">
                   {finding.location}
                 </span>
-                <span className={cn("rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium", finding.badgeClass)}>
+                <span className={cn("text-[11px] font-medium", finding.severityTextClass)}>
                   {finding.severity}
                 </span>
               </div>
@@ -679,7 +676,8 @@ function ObsidianAuthStage({ className }: { className?: string }) {
             <span aria-hidden="true" className="text-border-strong">·</span>
             <span className="tabular-nums">{activeFinding.hunk}</span>
           </div>
-          <span className="shrink-0 rounded-[4px] border border-primary/35 bg-primary/10 px-2 py-0.5 font-mono text-[10px] font-medium text-primary">
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-medium text-primary">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
             {activeFinding.status}
           </span>
         </div>
@@ -708,7 +706,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
           <span aria-hidden="true" className="hidden h-3 w-px bg-border sm:inline" />
           <span className="hidden sm:inline">Disk-anchored</span>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded-[4px] border border-border bg-surface-raised px-2 py-0.5 font-mono text-[10px] tabular-nums text-foreground">
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] tabular-nums text-muted-foreground">
           <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
           0.3s
         </span>
@@ -858,7 +856,7 @@ function NixieAuthStage({ className }: { className?: string }) {
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
-          <span className="rounded-sm border border-[hsl(var(--nixie-brass)/0.5)] bg-surface-sunken/90 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums tracking-[0.12em] text-[hsl(var(--nixie-brass))]">
+          <span className="font-mono text-[10px] font-medium tabular-nums tracking-[0.12em] text-[hsl(var(--nixie-brass))]">
             SL-IN18 // REV 04
           </span>
           <span className="font-mono text-[9px] tabular-nums tracking-[0.12em] text-muted-foreground">
@@ -1303,7 +1301,7 @@ function DaylightAuthStage({ className }: { className?: string }) {
             <span aria-hidden="true" className="text-border-strong">·</span>
             <span className="text-muted-foreground">{activeItem.cwe}</span>
           </div>
-          <span className="inline-flex items-center gap-1.5 rounded-[3px] border border-primary/40 bg-card px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-primary">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-primary">
             <span aria-hidden="true" className="h-1.5 w-1.5 bg-primary" />
             {activeItem.stamp}
           </span>

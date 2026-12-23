@@ -81,17 +81,20 @@ export function AnchoredCodeBlock({
     normalizedGrounding === "grounded"
       ? {
           label: t(`${namespace}:diskAnchored`, { defaultValue: "Disk Anchored" }),
-          className: "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+          textClass: "text-emerald-700 dark:text-emerald-300",
+          dotClass: "bg-emerald-500",
         }
       : normalizedGrounding === "reanchored"
         ? {
             label: t(`${namespace}:reanchored`, { defaultValue: "Re-anchored" }),
-            className: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+            textClass: "text-amber-700 dark:text-amber-300",
+            dotClass: "bg-amber-500",
           }
         : normalizedGrounding === "ungrounded"
           ? {
               label: t(`${namespace}:needsVerification`, { defaultValue: "Needs Verification" }),
-              className: "border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+              textClass: "text-slate-600 dark:text-slate-300",
+              dotClass: "bg-slate-400",
             }
           : null;
 
@@ -121,7 +124,8 @@ export function AnchoredCodeBlock({
         </button>
         <div className="flex items-center gap-2">
           {groundingBadge && (
-            <span className={cn("inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium", groundingBadge.className)}>
+            <span className={cn("inline-flex items-center gap-1.5 text-[11px] font-medium", groundingBadge.textClass)}>
+              <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", groundingBadge.dotClass)} />
               {groundingBadge.label}
             </span>
           )}

@@ -54,66 +54,6 @@ function CardRegistrationMarks() {
   );
 }
 
-function AuthThemeBadge({ theme }: { theme: ThemeName }) {
-  const { t: translate } = useTranslation();
-
-  if (theme === "tactical") {
-    return (
-      <div className="mb-4 inline-flex items-center gap-2 rounded-[4px] border border-border bg-surface-sunken/85 px-2.5 py-1 font-mono text-[10px] tracking-[0.16em] text-muted-foreground">
-        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
-        <span>
-          {translate("common:tacticalAuthLinkReady", {
-            defaultValue: "AUTH // SESSION",
-          })}
-        </span>
-      </div>
-    );
-  }
-
-  if (theme === "arcade") {
-    return (
-      <div className="mb-4 inline-flex items-center gap-2 border-2 border-primary/60 bg-card/90 px-3 py-1 font-display text-[11px] font-semibold uppercase tracking-wider text-brand-secondary shadow-[2px_2px_0_rgb(7_4_17_/_0.88)]">
-        <span>
-          {translate("common:arcadeInsertCoin", {
-            defaultValue: "INSERT COIN · PLAYER 1",
-          })}
-        </span>
-        <span
-          aria-hidden="true"
-          className="sl-arcade-blink inline-block h-3 w-1.5 bg-primary"
-        />
-      </div>
-    );
-  }
-
-  if (theme === "daylight") {
-    const rawIndex = translate("common:daylightAuthIndex", {
-      defaultValue: "01 // AUTHENTICATION",
-    });
-    const folioLabel = rawIndex.startsWith("FOLIO") ? rawIndex : `FOLIO ${rawIndex}`;
-    return (
-      <div className="mb-4 inline-flex items-center gap-2.5 border-b border-border-strong/80 pb-1 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-        <span aria-hidden="true" className="h-px w-5 bg-primary" />
-        <span>{folioLabel}</span>
-      </div>
-    );
-  }
-
-  return (
-    <div className="mb-4 inline-flex items-center gap-2 rounded-[2px] border border-[hsl(var(--nixie-brass)/0.6)] bg-card/90 px-3 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-foreground backdrop-blur-sm shadow-[inset_0_1px_0_rgb(255_225_175_/_0.12),inset_0_-1px_0_rgb(0_0_0_/_0.45)]">
-      <span
-        aria-hidden="true"
-        className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--nixie-glow))] shadow-[0_0_6px_hsl(var(--nixie-glow)/0.85)]"
-      />
-      <span>
-        {translate("common:nixieLabTitle", {
-          defaultValue: "NIXIE LAB // NX-18",
-        })}
-      </span>
-    </div>
-  );
-}
-
 export default function Register() {
   const { t: translate } = useTranslation();
   const { theme } = useTheme();
@@ -163,7 +103,7 @@ export default function Register() {
   return (
     <div className="min-h-screen brand-backdrop flex flex-col justify-between px-4 py-5 relative overflow-hidden">
       {/* Top Controls */}
-      <header className="relative z-10 flex w-full items-center justify-end gap-2">
+      <header className="relative z-10 flex w-full items-center justify-end gap-1.5">
         <SfxToggle compact />
         <ThemeToggleCompact />
         <LanguageToggle compact />
@@ -178,10 +118,7 @@ export default function Register() {
 
           <div className="w-full max-w-[420px] mx-auto">
             <div className="mb-6 flex flex-col items-center text-center">
-              <AuthThemeBadge theme={activeTheme} />
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-xl border border-border bg-card/90 shadow-panel backdrop-blur-md">
-                <ShadowLensLogo variant="standard" size={34} />
-              </div>
+              <ShadowLensLogo variant="standard" size={40} className="mb-3" />
               <ShadowLensWordmark className="text-2xl items-center" />
               <p className="mt-2 text-sm text-muted-foreground">
                 {translate("common:uiCreateNewAccount")}

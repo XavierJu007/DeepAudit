@@ -5,15 +5,28 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/shared/utils/utils";
 import type { AuditResource } from "../hooks/useAgentAuditState";
-import { SEVERITY_COLORS } from "../constants";
 import { severityLabels } from "../workbench";
 
+const SEVERITY_DOT_TEXT: Record<string, { dot: string; text: string }> = {
+  critical: { dot: "bg-severity-critical", text: "text-severity-critical" },
+  high: { dot: "bg-severity-high", text: "text-severity-high" },
+  medium: { dot: "bg-severity-medium", text: "text-severity-medium" },
+  low: { dot: "bg-severity-low", text: "text-severity-low" },
+  info: { dot: "bg-severity-info", text: "text-severity-info" },
+};
+
 export function Tag({ children, className }: { children: ReactNode; className?: string }) {
-  return <Badge variant="outline" className={cn("max-w-full rounded-md border-border px-2 py-0.5 text-xs font-medium normal-case tracking-normal", className)}>{children}</Badge>;
+  return <Badge variant="outline" className={cn("max-w-full rounded-sm border-border/50 bg-transparent px-1.5 py-0 text-[11px] font-medium normal-case tracking-normal", className)}>{children}</Badge>;
 }
 
 export function Severity({ value }: { value: string }) {
-  return <Tag className={SEVERITY_COLORS[value] ?? SEVERITY_COLORS.info}>{severityLabels[value] ?? value}</Tag>;
+  const style = SEVERITY_DOT_TEXT[value] ?? SEVERITY_DOT_TEXT.info;
+  return (
+    <span className={cn("inline-flex items-center gap-1.5 text-xs font-semibold", style.text)}>
+      <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", style.dot)} />
+      {severityLabels[value] ?? value}
+    </span>
+  );
 }
 
 export function Empty({ children }: { children: ReactNode }) {

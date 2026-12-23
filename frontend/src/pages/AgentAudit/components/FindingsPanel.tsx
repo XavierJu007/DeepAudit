@@ -60,11 +60,11 @@ function CounterEvidencePills({ items }: { items: Array<Record<string, unknown> 
       <ShieldAlert className="size-3.5 text-amber-600 dark:text-amber-400" />
       {translate("agent:counterEvidence", { defaultValue: translate("agent:counterevidenceCheck") })}
     </h4>
-    <ul className="flex flex-wrap gap-1.5">
+    <ul className="space-y-1.5 border-l-2 border-amber-500/60 pl-3">
       {items.map((item, i) => {
         const { loc, text } = formatCounterEvidence(item);
-        return <li key={i} className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200">
-          {loc && <span className="break-all rounded bg-background/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground">{loc}</span>}
+        return <li key={i} className="text-xs text-amber-800 dark:text-amber-200">
+          {loc && <span className="mr-1.5 break-all font-mono text-[11px] text-foreground">{loc}</span>}
           <span className="break-words">{text}</span>
         </li>;
       })}
@@ -76,13 +76,28 @@ function GroundingPill({ status }: { status?: string | null }) {
   const { t: translate } = useTranslation();
   const normalized = status?.toLowerCase();
   if (normalized === "grounded") {
-    return <Tag className="border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">{translate("agent:diskAnchored", { defaultValue: "Disk Anchored" })}</Tag>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+        {translate("agent:diskAnchored", { defaultValue: "Disk Anchored" })}
+      </span>
+    );
   }
   if (normalized === "reanchored") {
-    return <Tag className="border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300">{translate("agent:reanchored", { defaultValue: "Re-anchored" })}</Tag>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+        {translate("agent:reanchored", { defaultValue: "Re-anchored" })}
+      </span>
+    );
   }
   if (normalized === "ungrounded") {
-    return <Tag className="border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300">{translate("agent:needsVerification", { defaultValue: "Needs Verification" })}</Tag>;
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+        {translate("agent:needsVerification", { defaultValue: "Needs Verification" })}
+      </span>
+    );
   }
   return null;
 }
@@ -238,9 +253,9 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
       {translate("agent:linkedFindingHasNotLoaded")}<button type="button" onClick={refresh} className="rounded px-1 text-primary hover:underline">{translate("agent:refreshFindings")}</button>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      <div aria-label={translate("agent:findingGroups")} role="group" className="flex flex-wrap gap-1.5">
+      <div aria-label={translate("agent:findingGroups")} role="group" className="flex flex-wrap items-center gap-1 border-b border-border">
         {available.map(key => <button key={key} type="button" aria-pressed={group === key}
-          className={cn("rounded-full border border-border px-3 py-1.5 text-xs transition-colors hover:bg-surface-hover", group === key && "border-primary/50 bg-primary/10 font-semibold text-primary")}
+          className={cn("-mb-px border-b-2 border-transparent px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground", group === key && "border-primary font-semibold text-foreground")}
           onClick={() => { setGroup(key); setOpenId(undefined); }}>
           {legacy && key === "confirmed" ? translate("common:verified") : groupLabels[key]} <span className="ml-1 font-mono tabular-nums">{groups[key].length}</span>
         </button>)}

@@ -5,6 +5,7 @@
 import asyncio
 import inspect
 import json
+import logging
 import math
 import subprocess
 import tempfile
@@ -26,13 +27,17 @@ from app.models.audit import AuditIssue, AuditTask, source_position
 from app.models.project import Project
 from app.services.audit_engine.grounding import (
     RepoSymbolIndex,
+    anchor_finding_in_memory,
     anchor_finding_to_disk,
     build_cross_file_context,
+    build_cross_file_context_in_memory,
     ensure_remediation_and_diff,
     evaluate_balanced_fp_gate,
 )
 from app.services.audit_engine.runtime.gateway import estimate_usage_cost_usd
 from app.services.audit_engine.workspace_loader import (
+    cleanup_workspace,
+    load_project_workspace,
     resolve_git_commit_sha,
     resolve_git_diff_scope,
 )
@@ -56,6 +61,7 @@ from app.utils.file_extensions import (
     is_text_file,
 )
 from app.utils.git_transport import git_http_client, gitblit_http_remote, validate_git_url
+from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import (
     bitbucket_api_base,
     bitbucket_auth_header,
@@ -63,6 +69,8 @@ from app.utils.repo_utils import (
     repository_token,
     trusted_repository_origin,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def get_analysis_config(user_config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -664,29 +672,23 @@ def _merge_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str
     return merged
 
 
-def _context_from_lines(
-    lines: list[str], line_start: int, line_end: int, context_lines: int = 5
-) -> str:
-    if not lines:
-        return ""
-    total = len(lines)
-    hi_start = max(1, min(line_start, total))
-    hi_end = max(hi_start, min(line_end, total))
-    start = max(1, hi_start - context_lines)
-    end = min(total, hi_end + context_lines)
-    return json.dumps(
-        {
-            "start_line": start,
-            "end_line": end,
-            "highlight_start": hi_start,
-            "highlight_end": hi_end,
-            "lines": [
-                {"line": ln, "text": lines[ln - 1], "highlighted": hi_start <= ln <= hi_end}
-                for ln in range(start, end + 1)
-            ],
-        },
-        ensure_ascii=False,
-    )
+def _read_local_file(root: Path, rel_path: str, limit: int) -> tuple[bool, str | None]:
+    """Read a regular file strictly inside root, respecting limit. Returns (found, content)."""
+    if not rel_path or "\x00" in rel_path:
+        return False, None
+    root_resolved = root.resolve(strict=False)
+    candidate = (root / rel_path).resolve(strict=False)
+    if not candidate.is_relative_to(root_resolved) or not candidate.is_file():
+        return False, None
+    if candidate.stat().st_size > limit:
+        return True, None
+    raw = candidate.read_bytes()
+    if len(raw) > limit:
+        return True, None
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > limit or len(text.encode("utf-8")) > limit:
+        return True, None
+    return True, text
 
 
 def _service_provenance(
@@ -875,6 +877,19 @@ async def _process_issue_quality(
             code_snippet=raw_snippet if has_raw_snippet else None,
             context_lines=5,
         )
+    elif lines:
+        grounded = anchor_finding_in_memory(
+            path,
+            "\n".join(lines),
+            line,
+            line_end,
+            code_snippet=raw_snippet if has_raw_snippet else None,
+            context_lines=5,
+        )
+    else:
+        grounded = None
+
+    if grounded is not None:
         line = grounded.line_start if grounded.line_start is not None else line
         line_end = grounded.line_end if grounded.line_end is not None else line_end
         grounding_status = grounded.grounding_status
@@ -885,8 +900,8 @@ async def _process_issue_quality(
             else None
         )
     else:
-        grounding_status = "grounded" if line is not None else "ungrounded"
-        code_context = _context_from_lines(lines, line, line_end or line) if line else None
+        grounding_status = "ungrounded"
+        code_context = None
         grounded_snippet = None
 
     issue_type = str(issue.get("type") or "maintainability")
@@ -901,7 +916,12 @@ async def _process_issue_quality(
     critic_verdict: str | None = None
     caller_checked = bool(cross_file_ctx and cross_file_ctx.callers)
     defense_checked = bool(cross_file_ctx and cross_file_ctx.defenses)
-    review_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
+    review_usage = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 0,
+    }
 
     # Step 2: 2nd-pass Critic FP check for high/critical security findings.
     review_fn = getattr(service, "review_issue_with_context", None)
@@ -1075,11 +1095,19 @@ async def run_file_scan(
                 changed_set = set(diff_scope.changed_files)
                 files = [f for f in files if f["path"] in changed_set]
                 filtered_total_files = len(files)
-    elif getattr(task, "diff_base", None):
-        diff_info = {
-            "diff_base": task.diff_base,
-            "warning": "diff_base requires a local git checkout; scanned configured file list",
-        }
+    else:
+        if repo_root is None:
+            preloaded = {
+                f["path"]: f["content"]
+                for f in files
+                if isinstance(f.get("content"), str) and f["content"].strip()
+            }
+            repo_index = await asyncio.to_thread(RepoSymbolIndex.from_file_map, preloaded)
+        if getattr(task, "diff_base", None):
+            diff_info = {
+                "diff_base": task.diff_base,
+                "warning": "diff_base requires a local git checkout; scanned configured file list",
+            }
 
     provenance, model_name = _service_provenance(
         service, task, commit_sha=commit_sha, diff_info=diff_info
@@ -1095,6 +1123,7 @@ async def run_file_scan(
 
     db_lock = asyncio.Lock()
     start_lock = asyncio.Lock()
+    index_lock = asyncio.Lock()
     clock = asyncio.get_running_loop().time
     next_start = 0.0
     fatal_error = None
@@ -1152,8 +1181,33 @@ async def run_file_scan(
                 content,
                 index=repo_index,
             )
-            prompt_block = cross_file_ctx.to_prompt_block()
-            cross_file_prompt = prompt_block or None
+            if (
+                cross_file_ctx.callers
+                or cross_file_ctx.defenses
+                or cross_file_ctx.is_test_or_dead_file
+            ):
+                prompt_block = cross_file_ctx.to_prompt_block()
+                cross_file_prompt = prompt_block or None
+        elif repo_root is None and repo_index is not None:
+            norm_path = (
+                file_info["path"].replace("\\", "/").removeprefix("/workspace/").lstrip("./")
+            )
+            async with index_lock:
+                if norm_path not in repo_index.files:
+                    await asyncio.to_thread(repo_index.add_file, file_info["path"], content)
+                cross_file_ctx = await asyncio.to_thread(
+                    build_cross_file_context_in_memory,
+                    file_info["path"],
+                    content,
+                    index=repo_index,
+                )
+            if (
+                cross_file_ctx.callers
+                or cross_file_ctx.defenses
+                or cross_file_ctx.is_test_or_dead_file
+            ):
+                prompt_block = cross_file_ctx.to_prompt_block()
+                cross_file_prompt = prompt_block or None
         try:
             extra = (
                 {"cross_file_context": cross_file_prompt}
@@ -1328,6 +1382,7 @@ async def scan_repo_task(
             return
 
         task_control.start_task(task_id)
+        staged_workspace_id: str | None = None
         try:
             # 1. 更新状态为运行中
             task.status = "running"
@@ -1514,7 +1569,62 @@ async def scan_repo_task(
             task.total_files = len(files)
             await db.commit()
 
+            if repo_root is None and getattr(task, "diff_base", None):
+                workspace_id = f"scan-{task_id}"
+                try:
+                    staged = await load_project_workspace(
+                        project,
+                        task_id,
+                        workspace_id=workspace_id,
+                        branch_name=actual_branch,
+                        github_token=repository_token(
+                            "github", user_other_config, is_superuser=is_admin
+                        ),
+                        gitlab_token=repository_token(
+                            "gitlab", user_other_config, is_superuser=is_admin
+                        ),
+                        gitea_token=repository_token(
+                            "gitea", user_other_config, is_superuser=is_admin
+                        ),
+                        bitbucket_token=repository_token(
+                            "bitbucket", user_other_config, is_superuser=is_admin
+                        ),
+                        gitblit_token=repository_token(
+                            "gitblit", user_other_config, is_superuser=is_admin
+                        ),
+                        ssh_private_key=ssh_private_key,
+                        cancel_check=lambda: task_control.is_cancelled(task_id),
+                        # Force shallow git clone (not .git-less zip archive) for GitHub/GitLab.
+                        with_fingerprint=True,
+                    )
+                    staged_path = staged[0] if isinstance(staged, tuple) else staged
+                    if staged_path and Path(staged_path).exists():
+                        staged_workspace_id = workspace_id
+                        repo_root = Path(staged_path)
+                    else:
+                        cleanup_workspace(workspace_id)
+                except asyncio.CancelledError:
+                    cleanup_workspace(workspace_id)
+                    raise
+                except Exception as exc:
+                    cleanup_workspace(workspace_id)
+                    logger.warning(
+                        "Failed to stage git workspace for diff_base scan %s: %s",
+                        task_id,
+                        redact_secrets(str(exc))[:200],
+                    )
+
             async def load_content(file_info):
+                limit = settings.MAX_FILE_SIZE_BYTES
+                if repo_root is not None:
+                    found_local, local_content = await asyncio.to_thread(
+                        _read_local_file, repo_root, file_info["path"], limit
+                    )
+                    if found_local:
+                        if local_content is None:
+                            print(f"⚠️ 文件太大，跳过: {file_info['path']}")
+                        return local_content
+
                 if is_ssh_url or repo_type == "gitblit":
                     content = file_info["content"]
                 else:
@@ -1533,7 +1643,6 @@ async def scan_repo_task(
 
                 if content is None:
                     raise ValueError("无法下载文件")
-                limit = settings.MAX_FILE_SIZE_BYTES
                 if len(content) > limit or len(content.encode("utf-8")) > limit:
                     print(f"⚠️ 文件太大，跳过: {file_info['path']}")
                     return None
@@ -1569,4 +1678,6 @@ async def scan_repo_task(
             task.completed_at = datetime.now(UTC)
             await db.commit()
         finally:
+            if staged_workspace_id:
+                cleanup_workspace(staged_workspace_id)
             task_control.cleanup_task(task_id)

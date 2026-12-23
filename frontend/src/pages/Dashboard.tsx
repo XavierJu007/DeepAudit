@@ -14,7 +14,6 @@ import { NixieTubeClock, NixieTubeNumber } from "@/components/theme/NixieTubeDis
 import { TacticalRadarScope, type RadarBlip } from "@/components/theme/TacticalRadarScope";
 import { ThemeIcon, PixelCoin, PixelTrophy } from "@/components/theme/PixelIcons";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import {
   LineChart, Line, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer
@@ -88,14 +87,11 @@ function buildRadarBlips(activeProjects: number, runningTasks: number, openIssue
   return blips;
 }
 
-const badgeBase = "rounded-md px-2 py-0.5 text-xs font-sans font-medium normal-case tracking-normal";
-
-const statusBadgeStyles = {
-  success: `${badgeBase} border-success/30 bg-success/10 text-success`,
-  info: `${badgeBase} border-brand-secondary/30 bg-brand-secondary/10 text-brand-secondary`,
-  danger: `${badgeBase} border-destructive/30 bg-destructive/10 text-destructive`,
-  primary: `${badgeBase} border-primary/30 bg-primary/10 text-primary`,
-  muted: `${badgeBase} border-border bg-surface-sunken text-muted-foreground`,
+const statusIndicatorStyles = {
+  success: { text: "text-success", dot: "bg-success" },
+  info: { text: "text-brand-secondary", dot: "bg-brand-secondary" },
+  danger: { text: "text-destructive", dot: "bg-destructive" },
+  muted: { text: "text-muted-foreground", dot: "bg-muted-foreground/60" },
 } as const;
 
 interface IssueSlice {
@@ -292,10 +288,20 @@ export default function Dashboard() {
       : "—";
   const avgDurationDisplay = formatDurationMs(usageSummary?.avg_duration_ms);
 
+  const renderStatus = (tone: keyof typeof statusIndicatorStyles, label: string, className = "") => {
+    const style = statusIndicatorStyles[tone];
+    return (
+      <span className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${style.text} ${className}`}>
+        <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${style.dot}`} />
+        {label}
+      </span>
+    );
+  };
+
   const getStatusBadge = (status: string) => {
     switch (status) {
       case 'completed':
-        return <Badge variant="outline" className={statusBadgeStyles.success}>{translate("common:complete")}</Badge>;
+        return renderStatus("success", translate("common:complete"));
       case 'running':
       case 'initializing':
       case 'planning':
@@ -303,15 +309,15 @@ export default function Dashboard() {
       case 'analyzing':
       case 'verifying':
       case 'reporting':
-        return <Badge variant="outline" className={statusBadgeStyles.info}>{translate("common:running")}</Badge>;
+        return renderStatus("info", translate("common:running"));
       case 'failed':
-        return <Badge variant="outline" className={statusBadgeStyles.danger}>{translate("common:failed")}</Badge>;
+        return renderStatus("danger", translate("common:failed"));
       case 'cancelled':
-        return <Badge variant="outline" className={statusBadgeStyles.muted}>{translate("common:cancelled")}</Badge>;
+        return renderStatus("muted", translate("common:cancelled"));
       case 'paused':
-        return <Badge variant="outline" className={statusBadgeStyles.muted}>{translate("common:paused")}</Badge>;
+        return renderStatus("muted", translate("common:paused"));
       default:
-        return <Badge variant="outline" className={statusBadgeStyles.muted}>{translate("common:pending")}</Badge>;
+        return renderStatus("muted", translate("common:pending"));
     }
   };
 
@@ -395,10 +401,7 @@ export default function Dashboard() {
                 </p>
               </div>
             </div>
-            <div className="hidden md:flex items-center gap-2 pl-5 text-[11px] text-muted-foreground">
-              <kbd className="rounded border border-border bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground shadow-[inset_0_-1px_0_rgb(0_0_0_/_0.35)]">
-                ⌘K
-              </kbd>
+            <div className="hidden md:flex items-center gap-1.5 pl-5 font-mono text-[11px] tabular-nums text-muted-foreground">
               <span>{activeRulesValue}</span>
               <span aria-hidden="true" className="text-border-strong">/</span>
               <span>{activeTemplatesValue}</span>
@@ -512,22 +515,25 @@ export default function Dashboard() {
               <NixieTubeClock size="md" showSeconds className="shrink-0" />
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
-                <span aria-hidden="true" className="h-1 w-1 rounded-full bg-success" />
-                <span>{translate("common:activeProjects")}: {stats?.active_projects ?? pendingStat}</span>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+              <span className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-success" />
+                <span>{translate("common:activeProjects")}: <strong className="font-semibold text-foreground">{stats?.active_projects ?? pendingStat}</strong></span>
               </span>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
-                <span aria-hidden="true" className="h-1 w-1 rounded-full bg-[hsl(var(--nixie-brass))]" />
-                <span>{translate("dashboard:runningTasks")}: {loadingActivity ? "—" : runningTasksCount}</span>
+              <span aria-hidden="true" className="text-border-strong">·</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--nixie-brass))]" />
+                <span>{translate("dashboard:runningTasks")}: <strong className="font-semibold text-foreground">{loadingActivity ? "—" : runningTasksCount}</strong></span>
               </span>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
-                <span aria-hidden="true" className="h-1 w-1 rounded-full bg-primary" />
-                <span>{translate("common:auditRules")}: {activeRulesValue}</span>
+              <span aria-hidden="true" className="text-border-strong">·</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
+                <span>{translate("common:auditRules")}: <strong className="font-semibold text-foreground">{activeRulesValue}</strong></span>
               </span>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
-                <span aria-hidden="true" className="h-1 w-1 rounded-full bg-severity-medium" />
-                <span>{translate("common:promptTemplate")}: {activeTemplatesValue}</span>
+              <span aria-hidden="true" className="text-border-strong">·</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-severity-medium" />
+                <span>{translate("common:promptTemplate")}: <strong className="font-semibold text-foreground">{activeTemplatesValue}</strong></span>
               </span>
             </div>
           </div>
@@ -606,9 +612,7 @@ export default function Dashboard() {
                 <span className="font-mono tabular-nums">{stats?.active_projects ?? pendingStat}</span>
               </p>
             </div>
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-primary">
-              <ThemeIcon name="code" fallback={<Code className="w-5 h-5" />} className="w-5 h-5" />
-            </div>
+            <ThemeIcon name="code" fallback={<Code className="w-5 h-5 shrink-0 text-primary" />} className="w-5 h-5 shrink-0 text-primary" />
           </div>
         </div>
 
@@ -627,9 +631,7 @@ export default function Dashboard() {
                 <span className="font-mono tabular-nums">{stats?.completed_tasks ?? pendingStat}</span>
               </p>
             </div>
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-success">
-              <ThemeIcon name="activity" fallback={<Activity className="w-5 h-5" />} className="w-5 h-5" />
-            </div>
+            <ThemeIcon name="activity" fallback={<Activity className="w-5 h-5 shrink-0 text-success" />} className="w-5 h-5 shrink-0 text-success" />
           </div>
         </div>
 
@@ -648,9 +650,7 @@ export default function Dashboard() {
                 <span className="font-mono tabular-nums">{stats?.resolved_issues ?? pendingStat}</span>
               </p>
             </div>
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-severity-medium">
-              <ThemeIcon name="alert" fallback={<AlertTriangle className="w-5 h-5" />} className="w-5 h-5" />
-            </div>
+            <ThemeIcon name="alert" fallback={<AlertTriangle className="w-5 h-5 shrink-0 text-severity-medium" />} className="w-5 h-5 shrink-0 text-severity-medium" />
           </div>
         </div>
 
@@ -696,9 +696,7 @@ export default function Dashboard() {
                 <p className="mt-2 text-xs text-muted-foreground">{translate(loadingStats ? "common:uiLoading" : "dashboard:noDataYet")}</p>
               )}
             </div>
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-brand-secondary">
-              <ThemeIcon name="target" fallback={<Target className="w-5 h-5" />} className="w-5 h-5" />
-            </div>
+            <ThemeIcon name="target" fallback={<Target className="w-5 h-5 shrink-0 text-brand-secondary" />} className="w-5 h-5 shrink-0 text-brand-secondary" />
           </div>
         </div>
       </div>
@@ -710,9 +708,7 @@ export default function Dashboard() {
       >
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 lg:gap-0 lg:divide-x lg:divide-border/70">
           <div className="flex items-center gap-3 min-w-0 lg:pr-5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-primary">
-              <Coins className="w-4 h-4" />
-            </div>
+            <Coins className="w-4 h-4 shrink-0 text-primary" />
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-muted-foreground truncate">
                 {translate("dashboard:totalTokens")}
@@ -723,9 +719,7 @@ export default function Dashboard() {
             </div>
           </div>
           <div className="flex items-center gap-3 min-w-0 lg:px-5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-success">
-              <Gauge className="w-4 h-4" />
-            </div>
+            <Gauge className="w-4 h-4 shrink-0 text-success" />
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-muted-foreground truncate">
                 {translate("dashboard:cacheHitRate")}
@@ -736,9 +730,7 @@ export default function Dashboard() {
             </div>
           </div>
           <div className="flex items-center gap-3 min-w-0 lg:px-5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-brand-secondary">
-              <Zap className="w-4 h-4" />
-            </div>
+            <Zap className="w-4 h-4 shrink-0 text-brand-secondary" />
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-muted-foreground truncate">
                 {translate("dashboard:estimatedCost")}
@@ -749,9 +741,7 @@ export default function Dashboard() {
             </div>
           </div>
           <div className="flex items-center gap-3 min-w-0 lg:pl-5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-severity-medium">
-              <Clock className="w-4 h-4" />
-            </div>
+            <Clock className="w-4 h-4 shrink-0 text-severity-medium" />
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-muted-foreground truncate">
                 {translate("dashboard:avgAuditDuration")}
@@ -886,9 +876,11 @@ export default function Dashboard() {
                       <h4 className="text-sm font-semibold text-foreground group-hover:text-primary transition-colors min-w-0 flex-1 line-clamp-2 break-words leading-snug" title={project.name}>
                         {project.name}
                       </h4>
-                      <Badge variant="outline" className={`shrink-0 ${project.is_active ? statusBadgeStyles.success : statusBadgeStyles.muted}`}>
-                        {project.is_active ? translate("common:activeStatus") : translate("common:pausedStatus")}
-                      </Badge>
+                      {renderStatus(
+                        project.is_active ? "success" : "muted",
+                        project.is_active ? translate("common:activeStatus") : translate("common:pausedStatus"),
+                        "shrink-0"
+                      )}
                     </div>
                     <p className="text-xs text-muted-foreground line-clamp-2 mb-3 leading-relaxed">
                       {project.description || translate("dashboard:noDescription")}
@@ -959,7 +951,7 @@ export default function Dashboard() {
                           <p className="text-sm font-medium text-foreground group-hover:text-primary transition-colors flex items-center gap-2 truncate">
                             <span className="truncate">{taskName}</span>
                             {isAgent && (
-                              <span className="shrink-0 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[11px] font-mono font-medium leading-none text-primary">
+                              <span className="shrink-0 font-mono text-[11px] font-medium text-primary/80">
                                 Agent
                               </span>
                             )}
@@ -1029,9 +1021,9 @@ export default function Dashboard() {
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm text-muted-foreground">{translate("dashboard:databaseMode")}</span>
-                <Badge variant="outline" className={statusBadgeStyles.primary}>
+                <span className="text-sm font-semibold font-mono text-primary">
                   {translate("dashboard:backend")}
-                </Badge>
+                </span>
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm text-muted-foreground">{translate("common:activeProjects")}</span>

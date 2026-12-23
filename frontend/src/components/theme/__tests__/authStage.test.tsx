@@ -273,7 +273,7 @@ describe("AuthThemeStage", () => {
       screen.getByRole("heading", { name: "Inspect every line through an optical prism." }),
     ).toBeInTheDocument();
     expect(screen.getByText("ShadowLens · Audit Triage")).toBeInTheDocument();
-    expect(screen.getByText("⌘K")).toBeInTheDocument();
+    expect(screen.queryByText("⌘K")).toBeNull();
     expect(screen.getByText("0.3s")).toBeInTheDocument();
     expect(screen.getByText("06")).toBeInTheDocument();
     expect(screen.getByText("20+")).toBeInTheDocument();
@@ -508,7 +508,7 @@ describe("AuthThemeStage", () => {
       mockTheme = "tactical";
       rerender(<AuthThemeStage theme="tactical" />);
       expect(screen.getByText("ShadowLens · 审计研判")).toBeInTheDocument();
-      expect(screen.getByText("⌘K")).toBeInTheDocument();
+      expect(screen.queryByText("⌘K")).toBeNull();
       expect(screen.getByText("研判阶段")).toBeInTheDocument();
 
       mockTheme = "daylight";

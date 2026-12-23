@@ -9,7 +9,6 @@ import { useTranslation } from "react-i18next";
 import { useState, useEffect, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import {
@@ -272,15 +271,40 @@ export default function AuditTasks() {
   const getStatusBadge = (status: string) => {
     switch (status) {
       case 'completed':
-        return <Badge className="cyber-badge-success">{translate("common:complete")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            {translate("common:complete")}
+          </span>
+        );
       case 'running':
-        return <Badge className="cyber-badge-info">{translate("common:running")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
+            {translate("common:running")}
+          </span>
+        );
       case 'failed':
-        return <Badge className="cyber-badge-danger">{translate("common:failed")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+            {translate("common:failed")}
+          </span>
+        );
       case 'cancelled':
-        return <Badge className="cyber-badge-muted">{translate("common:cancelled")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
+            {translate("common:cancelled")}
+          </span>
+        );
       default:
-        return <Badge className="cyber-badge-muted">{translate("common:waiting")}</Badge>;
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
+            {translate("common:waiting")}
+          </span>
+        );
     }
   };
 
@@ -390,13 +414,9 @@ export default function AuditTasks() {
                   {translate("common:agentAuditHeading")}
                 </h3>
                 {agentStats.running > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-primary/30 text-primary border border-primary/50 animate-pulse">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
                     {agentStats.running} {translate("common:running")}
-                  </span>
-                )}
-                {activeTab === "agent" && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-primary text-primary-foreground">
-                    {translate("audit:current")}
                   </span>
                 )}
               </div>
@@ -467,13 +487,9 @@ export default function AuditTasks() {
                   {translate("audit:quickScanTasks")}
                 </h3>
                 {regularStats.running > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-brand-secondary/20 text-brand-secondary border border-brand-secondary/40 animate-pulse">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-secondary">
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-brand-secondary animate-pulse" />
                     {regularStats.running} {translate("common:running")}
-                  </span>
-                )}
-                {activeTab === "regular" && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-brand-secondary text-primary-foreground">
-                    {translate("audit:current")}
                   </span>
                 )}
               </div>
@@ -583,35 +599,30 @@ export default function AuditTasks() {
               {translate("audit:newAgentAudit")}
             </Button>
           )}
-          <div className="flex gap-2 w-full md:w-auto overflow-x-auto pb-2 md:pb-0">
-            <Button
-              size="sm"
-              onClick={() => setStatusFilter("all")}
-              className={`h-10 ${statusFilter === "all" ? "cyber-btn-primary" : "cyber-btn-outline"}`}
-            >
-              {translate("audit:all")}
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => setStatusFilter("running")}
-              className={`h-10 ${statusFilter === "running" ? "bg-sky-500/90 border-sky-500/50 text-foreground hover:bg-sky-500" : "cyber-btn-outline"}`}
-            >
-              {translate("common:running")}
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => setStatusFilter("completed")}
-              className={`h-10 ${statusFilter === "completed" ? "bg-emerald-500/90 border-emerald-500/50 text-foreground hover:bg-emerald-500" : "cyber-btn-outline"}`}
-            >
-              {translate("common:completed")}
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => setStatusFilter("failed")}
-              className={`h-10 ${statusFilter === "failed" ? "bg-rose-500/90 border-rose-500/50 text-foreground hover:bg-rose-500" : "cyber-btn-outline"}`}
-            >
-              {translate("common:failed")}
-            </Button>
+          <div role="group" aria-label={translate("audit:statusFilter", { defaultValue: "Status filter" })} className="flex items-center gap-4 w-full md:w-auto overflow-x-auto border-b border-border">
+            {[
+              { key: "all", label: translate("audit:all"), activeClass: "border-primary text-foreground" },
+              { key: "running", label: translate("common:running"), activeClass: "border-sky-500 text-sky-700 dark:text-sky-400" },
+              { key: "completed", label: translate("common:completed"), activeClass: "border-emerald-500 text-emerald-700 dark:text-emerald-400" },
+              { key: "failed", label: translate("common:failed"), activeClass: "border-rose-500 text-rose-700 dark:text-rose-400" },
+            ].map(({ key, label, activeClass }) => {
+              const active = statusFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setStatusFilter(key)}
+                  className={`-mb-px whitespace-nowrap border-b-2 px-1 pb-2 pt-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    active
+                      ? `${activeClass} font-medium`
+                      : "border-transparent text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -648,14 +659,6 @@ export default function AuditTasks() {
                     </div>
                     <div className="flex items-center gap-3">
                       {getStatusBadge(task.status)}
-                      {task.status === 'running' && (
-                        <div className="flex items-center gap-1.5 text-green-700 dark:text-green-400">
-                          <span className="relative flex h-2 w-2">
-                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-                            <span className="relative inline-flex rounded-full h-2 w-2 bg-green-400"></span>
-                          </span>
-                        </div>
-                      )}
                     </div>
                   </div>
 
@@ -763,6 +766,7 @@ export default function AuditTasks() {
                       )}
                       {(task.status === 'completed' || (task.findings_count != null && task.findings_count > 0)) && (
                         <Button
+                          variant="outline"
                           size="sm"
                           className="cyber-btn-outline h-9"
                           onClick={() => handleOpenAgentExportDialog(task)}
@@ -774,7 +778,7 @@ export default function AuditTasks() {
                       )}
                       {/* 任务详情按钮 */}
                       <Link to={`/agent-audit/${task.id}`}>
-                        <Button size="sm" className="cyber-btn-outline h-9">
+                        <Button variant="outline" size="sm" className="cyber-btn-outline h-9">
                           <FileText className="w-4 h-4 mr-2" />
                           {translate("common:viewDetails")}
                         </Button>
@@ -901,6 +905,7 @@ export default function AuditTasks() {
                       )}
                       {(task.issues_count > 0 || task.status === 'completed') && (
                         <Button
+                          variant="outline"
                           size="sm"
                           className="cyber-btn-outline h-9"
                           onClick={() => handleOpenExportDialog(task)}
@@ -911,7 +916,7 @@ export default function AuditTasks() {
                         </Button>
                       )}
                       <Link to={`/tasks/${task.id}`}>
-                        <Button size="sm" className="cyber-btn-outline h-9">
+                        <Button variant="outline" size="sm" className="cyber-btn-outline h-9">
                           <FileText className="w-4 h-4 mr-2" />
                           {translate("common:viewDetails")}
                         </Button>

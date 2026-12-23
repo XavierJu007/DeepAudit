@@ -9,7 +9,6 @@ import {
   ShieldCheck,
   ShieldOff,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -195,14 +194,13 @@ export function LLMMaskingPanel({
             </div>
           </div>
 
-          <Badge
-            variant="outline"
-            className={`px-2.5 py-1 text-xs font-mono ${
+          <span
+            className={`inline-flex shrink-0 items-center gap-1.5 font-mono text-xs font-medium ${
               isForced
-                ? "border-primary/40 bg-primary/10 text-primary"
+                ? "text-primary"
                 : effectiveEnabled
-                  ? "border-success/40 bg-success/10 text-success"
-                  : "border-border bg-surface-sunken text-muted-foreground"
+                  ? "text-success"
+                  : "text-muted-foreground"
             }`}
           >
             <StatusIcon className="h-3.5 w-3.5" />
@@ -211,7 +209,7 @@ export function LLMMaskingPanel({
               : effectiveEnabled
                 ? translate("system:maskingStatusEnabled")
                 : translate("system:maskingStatusDisabled")}
-          </Badge>
+          </span>
         </div>
 
         {(isForced || isServerDisabled) && (
@@ -525,13 +523,10 @@ export function LLMMaskingPanel({
               <Label className="text-xs font-bold uppercase text-muted-foreground">
                 {translate("system:maskingPreviewOutputLabel")}
               </Label>
-              <div className="flex items-center flex-wrap gap-2">
-                <Badge
-                  variant="outline"
-                  className={`px-2 py-0.5 text-xs font-mono ${
-                    previewResult.roundtripOk
-                      ? "border-success/40 bg-success/10 text-success"
-                      : "border-warning/40 bg-warning/10 text-warning"
+              <div className="flex items-center flex-wrap gap-x-3 gap-y-1">
+                <span
+                  className={`inline-flex items-center gap-1 font-mono text-xs font-medium ${
+                    previewResult.roundtripOk ? "text-success" : "text-warning"
                   }`}
                 >
                   {previewResult.roundtripOk ? (
@@ -544,13 +539,10 @@ export function LLMMaskingPanel({
                       ? "system:maskingPreviewRoundtripOk"
                       : "system:maskingPreviewRoundtripWarn"
                   )}
-                </Badge>
-                <Badge
-                  variant="outline"
-                  className="px-2 py-0.5 text-xs font-mono bg-surface-sunken text-muted-foreground"
-                >
+                </span>
+                <span className="font-mono text-xs text-muted-foreground">
                   {translate("system:maskingPreviewHits", { count: previewResult.count })}
-                </Badge>
+                </span>
                 <span className="font-mono text-xs text-muted-foreground">
                   {translate("system:maskingPreviewElapsed", {
                     ms: formatElapsedMs(previewResult.elapsedMs),
@@ -564,19 +556,17 @@ export function LLMMaskingPanel({
             </pre>
 
             {previewResult.hits.length > 0 ? (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-x-4 gap-y-1.5 font-mono text-xs text-foreground">
                 {previewResult.hits.map((hit, index) => (
-                  <Badge
+                  <span
                     key={`${hit.kind}-${hit.placeholder}-${index}`}
-                    variant="outline"
                     title={translate("system:maskingPreviewHitTitle", {
                       by: hit.by,
                       placeholder: hit.placeholder,
                     })}
-                    className="px-2 py-0.5 text-xs font-mono normal-case tracking-normal bg-surface-sunken text-foreground border-border"
                   >
                     {`${hit.kind} · ${hit.head} · ${hit.length}`}
-                  </Badge>
+                  </span>
                 ))}
               </div>
             ) : (

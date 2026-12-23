@@ -88,11 +88,17 @@ export function SfxToggle({
       title={label}
       onClick={handleClick}
       className={cn(
-        "inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-md border border-border bg-card/85 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+        "inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-md border text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+        compact
+          ? "h-9 w-9 border-transparent bg-transparent hover:border-border/60 hover:bg-surface-hover/80"
+          : "h-9 gap-1.5 px-2.5 border-border bg-card/85 hover:bg-surface-hover",
         enabled
-          ? "text-foreground hover:border-primary/40 hover:bg-surface-hover hover:text-primary"
-          : "text-muted-foreground hover:border-border-strong hover:bg-surface-hover hover:text-foreground",
-        compact ? "h-9 w-9" : "h-9 gap-1.5 px-2.5",
+          ? compact
+            ? "text-foreground hover:text-primary"
+            : "text-foreground hover:border-primary/40 hover:text-primary"
+          : compact
+            ? "text-muted-foreground hover:text-foreground"
+            : "text-muted-foreground hover:border-border-strong hover:text-foreground",
         className
       )}
     >

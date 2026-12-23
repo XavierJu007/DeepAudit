@@ -28,6 +28,7 @@ from app.models.audit import AuditIssue, AuditTask
 from app.models.project import Project
 from app.models.user import User
 from app.models.user_config import UserConfig
+from app.services import scanner as scanner_mod
 from app.services.audit_engine.agents.budget import AuditGateway, AuditTokenBudget
 from app.services.audit_engine.agents.orchestrator import AuditOrchestrator, _build_role_overrides
 from app.services.audit_engine.blackboard.models import CandidateFinding, EvidenceStep
@@ -49,7 +50,7 @@ from app.services.audit_engine.pipeline import (
 from app.services.audit_engine.runtime.gateway import BudgetExhaustedError, LLMGateway, ModelRole
 from app.services.llm.service import LLMService
 from app.services.masking import MaskingScope
-from app.services.scanner import _repo_issue_fields, run_file_scan, task_control
+from app.services.scanner import _repo_issue_fields, run_file_scan, scan_repo_task, task_control
 from app.services.task_markdown_report import build_task_markdown_report
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -371,6 +372,305 @@ async def test_file_scan_cancel_stops_before_next_file(tmp_path: Path):
                 issue_fields=_repo_issue_fields,
             )
             assert calls == ["# a.py"]
+    finally:
+        task_control.cleanup_task(task_id)
+        await engine.dispose()
+
+
+async def test_remote_file_scan_in_memory_cross_file_grounding_and_fp_gate():
+    security_src = "def require_auth(user):\n    return get_current_user(user)\n"
+    utils_src = "\n".join(
+        [
+            "import sqlite3",
+            "from app.security import require_auth",
+            "",
+            "def pad_one():",
+            "    return 1",
+            "",
+            "def pad_two():",
+            "    return 2",
+            "",
+            "def run_unsafe_query(user_input):",
+            "    conn = sqlite3.connect('db.sqlite')",
+            "    sql = f'SELECT * FROM items WHERE id = {user_input}'",
+            "    return conn.execute(sql)",
+            "",
+            "def pad_three():",
+            "    return 3",
+            "",
+            "def pad_four():",
+            "    return 4",
+            "",
+            "def pad_five():",
+            "    return 5",
+        ]
+    )
+    routes_src = (
+        "from fastapi import APIRouter\n"
+        "from app.utils import run_unsafe_query\n"
+        "router = APIRouter()\n"
+        "\n"
+        "@router.get('/items')\n"
+        "def list_items(user_input: str):\n"
+        "    return run_unsafe_query(user_input)\n"
+    )
+    test_src = "def test_helper():\n    return eval('1+1')\n"
+
+    files = [
+        {"path": "app/security.py", "content": security_src},
+        {"path": "app/utils.py", "content": utils_src},
+        {"path": "app/routes.py", "content": routes_src},
+        {"path": "tests/test_utils.py", "content": test_src},
+    ]
+    seen_contexts: dict[str, str | None] = {}
+
+    class FakeRemoteScanService:
+        config = SimpleNamespace(model="gpt-4o-mini", provider=SimpleNamespace(value="openai"))
+        _masking_policy = None
+
+        async def analyze_code(self, code: str, language: str, *, cross_file_context=None):
+            if "run_unsafe_query(user_input)" in code and "def run_unsafe_query" in code:
+                seen_contexts["app/utils.py"] = cross_file_context
+                return {
+                    "issues": [
+                        {
+                            "title": "Drifted SQLi",
+                            "description": "Dynamic SQL interpolation",
+                            "type": "security",
+                            "severity": "high",
+                            "line": 3,  # Drifted from line 12.
+                            "code_snippet": "sql = f'SELECT * FROM items WHERE id = {user_input}'",
+                            "reachability": "external_proven",
+                        },
+                        {
+                            "title": "Hallucinated finding",
+                            "description": "Snippet does not exist",
+                            "type": "security",
+                            "severity": "high",
+                            "line": 4,
+                            "code_snippet": "os.system(nonexistent_payload_var)",
+                            "reachability": "external_proven",
+                        },
+                    ]
+                }
+            if "def test_helper" in code:
+                seen_contexts["tests/test_utils.py"] = cross_file_context
+                return {
+                    "issues": [
+                        {
+                            "title": "Test eval",
+                            "description": "Eval inside unit test",
+                            "type": "security",
+                            "severity": "high",
+                            "line": 2,
+                            "code_snippet": "return eval('1+1')",
+                        }
+                    ]
+                }
+            return {"issues": []}
+
+    engine, factory = await _make_db()
+    task_id = "scan-remote-inmem"
+    try:
+        async with factory() as db:
+            db.add(User(id="u1", email="u1@test.local", hashed_password="x"))
+            db.add(Project(id="p1", name="P1", owner_id="u1"))
+            task = AuditTask(
+                id=task_id,
+                project_id="p1",
+                created_by="u1",
+                task_type="repository",
+                status="running",
+            )
+            db.add(task)
+            await db.commit()
+
+            async def load_content(info):
+                return info["content"]
+
+            async def analyze_file(svc, content, lang, *, request, cross_file_context=None):
+                return await request(content, lang, cross_file_context=cross_file_context)
+
+            await run_file_scan(
+                db,
+                task,
+                files,
+                {"max_analyze_files": 50, "llm_concurrency": 1, "llm_gap_ms": 0},
+                FakeRemoteScanService(),
+                {},
+                load_content=load_content,
+                analyze_file=analyze_file,
+                issue_fields=_repo_issue_fields,
+                repo_root=None,
+            )
+
+            ctx_utils = seen_contexts["app/utils.py"]
+            assert ctx_utils is not None
+            assert "app/routes.py" in ctx_utils
+            assert "app/security.py" in ctx_utils
+
+            issues = (
+                await db.scalars(select(AuditIssue).where(AuditIssue.task_id == task_id))
+            ).all()
+            by_title = {i.title: i for i in issues}
+
+            drifted = by_title["Drifted SQLi"]
+            assert drifted.grounding_status == "reanchored"
+            assert (drifted.line_number, drifted.line_end) == (12, 12)
+            d_ctx = json.loads(drifted.code_context)
+            assert (d_ctx["start_line"], d_ctx["end_line"]) == (7, 17)
+            assert (d_ctx["highlight_start"], d_ctx["highlight_end"]) == (12, 12)
+            assert drifted.status == "open"
+
+            hallucinated = by_title["Hallucinated finding"]
+            assert hallucinated.grounding_status == "ungrounded"
+            assert hallucinated.code_context is None
+            assert hallucinated.status == "needs_review"
+            assert hallucinated.severity == "medium"
+
+            test_issue = by_title["Test eval"]
+            assert test_issue.status == "false_positive"
+            assert test_issue.counter_evidence
+            assert any("tests/test_utils.py:" in c for c in test_issue.counter_evidence)
+    finally:
+        task_control.cleanup_task(task_id)
+        await engine.dispose()
+
+
+async def test_scan_repo_task_stages_git_checkout_for_diff_base_and_cleans_up(
+    tmp_path: Path, monkeypatch
+):
+    repo = tmp_path / "staged_repo"
+    file_contents_v1 = {
+        "app/security.py": "def require_auth(user):\n    return get_current_user(user)\n",
+        "app/utils.py": (
+            "from app.security import require_auth\n"
+            "def run_unsafe_query(name):\n"
+            "    return f'SELECT * FROM t WHERE n={name}'\n"
+        ),
+        "app/routes.py": (
+            "from fastapi import APIRouter\n"
+            "from app.utils import run_unsafe_query\n"
+            "router = APIRouter()\n"
+            "@router.get('/items')\n"
+            "def list_items(name: str):\n"
+            "    return run_unsafe_query(name)\n"
+        ),
+        "app/untouched.py": "def untouched():\n    return 1\n",
+    }
+    base_sha = _init_git_repo(repo, file_contents_v1)
+    head_sha = _commit_changes(
+        repo,
+        {
+            "app/utils.py": (
+                "from app.security import require_auth\n"
+                "def run_unsafe_query(name):\n"
+                "    # changed\n"
+                "    return f'SELECT * FROM t WHERE n={name}'\n"
+            )
+        },
+        "update utils",
+    )
+
+    stage_calls: list[dict] = []
+    cleanup_calls: list[str] = []
+    seen_files: list[str] = []
+    seen_contexts: list[str | None] = []
+
+    async def fake_load_workspace(project, task_id, **kwargs):
+        stage_calls.append({"task_id": task_id, **kwargs})
+        return str(repo), "fake-fingerprint"
+
+    async def fake_github_files(repo_url, branch, token, exclude_patterns):
+        return [{"path": rel, "url": f"https://example.invalid/{rel}"} for rel in file_contents_v1]
+
+    async def fail_fetch(url, headers):
+        raise AssertionError(f"Expected local staged checkout read, not HTTP fetch: {url}")
+
+    class FakeLLMService:
+        def __init__(self, user_config=None):
+            self.config = SimpleNamespace(
+                model="gpt-4o-mini", provider=SimpleNamespace(value="openai")
+            )
+            self._masking_policy = None
+
+        async def analyze_code(self, code: str, language: str, *, cross_file_context=None):
+            seen_files.append(code)
+            seen_contexts.append(cross_file_context)
+            return {
+                "issues": [
+                    {
+                        "title": "SQLi",
+                        "description": "Unsanitized SQL",
+                        "type": "security",
+                        "severity": "high",
+                        "line": 4,
+                        "code_snippet": "return f'SELECT * FROM t WHERE n={name}'",
+                        "reachability": "external_proven",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(scanner_mod, "validate_git_url", lambda _url, _type: True)
+    monkeypatch.setattr(scanner_mod, "load_project_workspace", fake_load_workspace)
+    monkeypatch.setattr(scanner_mod, "cleanup_workspace", cleanup_calls.append)
+    monkeypatch.setattr(scanner_mod, "get_github_files", fake_github_files)
+    monkeypatch.setattr(scanner_mod, "fetch_file_content", fail_fetch)
+    monkeypatch.setattr(scanner_mod, "LLMService", FakeLLMService)
+
+    engine, factory = await _make_db()
+    task_id = "scan-staged-diff"
+    try:
+        async with factory() as db:
+            db.add(User(id="u1", email="u1@test.local", hashed_password="x"))
+            db.add(
+                Project(
+                    id="p1",
+                    name="P1",
+                    owner_id="u1",
+                    source_type="repository",
+                    repository_type="github",
+                    repository_url="https://github.com/acme/demo",
+                    default_branch="main",
+                )
+            )
+            db.add(
+                AuditTask(
+                    id=task_id,
+                    project_id="p1",
+                    created_by="u1",
+                    task_type="repository",
+                    status="pending",
+                    branch_name="main",
+                    diff_base=base_sha,
+                )
+            )
+            await db.commit()
+
+        await scan_repo_task(
+            task_id,
+            factory,
+            user_config={
+                "otherConfig": {"maxAnalyzeFiles": 50, "llmConcurrency": 1, "llmGapMs": 0}
+            },
+        )
+
+        async with factory() as db:
+            task = await db.get(AuditTask, task_id)
+            assert task.status == "completed"
+            assert task.commit_sha == head_sha
+            assert task.total_files == 1
+            assert task.scanned_files == 1
+            assert len(stage_calls) == 1
+            assert stage_calls[0]["workspace_id"] == f"scan-{task_id}"
+            assert stage_calls[0]["branch_name"] == "main"
+            assert stage_calls[0]["with_fingerprint"] is True
+            assert len(seen_files) == 1
+            assert "# changed" in seen_files[0]
+            assert seen_contexts[0] is not None
+            assert "app/routes.py" in seen_contexts[0]
+            assert "app/security.py" in seen_contexts[0]
+            assert cleanup_calls == [f"scan-{task_id}"]
     finally:
         task_control.cleanup_task(task_id)
         await engine.dispose()
