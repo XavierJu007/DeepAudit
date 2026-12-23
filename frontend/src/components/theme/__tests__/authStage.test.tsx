@@ -1,0 +1,443 @@
+import { Profiler } from "react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterAll, beforeAll, afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
+import * as themeSfx from "@/shared/audio/themeSfx";
+import { THEMES, type ThemeName } from "@/shared/config/themes";
+import { ArcadePixelBattle } from "../ArcadePixelBattle";
+import { AuthThemeStage } from "../AuthThemeStage";
+
+let mockTheme: ThemeName = "arcade";
+const originalMatchMedia = window.matchMedia;
+const originalGetContext = HTMLCanvasElement.prototype.getContext;
+let previousLang = "zh";
+
+vi.mock("next-themes", () => ({
+  useTheme: () => ({
+    theme: mockTheme,
+    forcedTheme: undefined,
+    setTheme: (next: ThemeName) => {
+      mockTheme = next;
+    },
+  }),
+}));
+
+beforeAll(async () => {
+  previousLang = i18n.language;
+  await i18n.changeLanguage("en");
+});
+
+afterAll(async () => {
+  await i18n.changeLanguage(previousLang);
+});
+
+function stubMatchMedia(reducedMotion: boolean) {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: vi.fn((query: string) => ({
+      matches: reducedMotion && query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  delete document.documentElement.dataset.theme;
+  mockTheme = "arcade";
+  vi.restoreAllMocks();
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: originalMatchMedia,
+  });
+  HTMLCanvasElement.prototype.getContext = originalGetContext;
+});
+
+function dispatchPointerEvent(
+  target: Element,
+  type: "pointerdown" | "pointermove",
+  init?: { clientX?: number; clientY?: number; button?: number; pointerType?: string },
+) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clientX", { value: init?.clientX ?? 0 });
+  Object.defineProperty(event, "clientY", { value: init?.clientY ?? 0 });
+  Object.defineProperty(event, "button", { value: init?.button ?? 0 });
+  Object.defineProperty(event, "pointerType", { value: init?.pointerType ?? "mouse" });
+  target.dispatchEvent(event);
+}
+
+describe("ArcadePixelBattle", () => {
+  it("renders cleanly when canvas getContext('2d') returns null", () => {
+    stubMatchMedia(false);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    const { container } = render(<ArcadePixelBattle />);
+    expect(screen.getByTestId("arcade-pixel-battle")).toBeInTheDocument();
+    expect(screen.getByText("STAGE 1-1 · CODE DUNGEON")).toBeInTheDocument();
+    expect(screen.getByText("00000")).toHaveClass("sr-only");
+    expect(screen.getByText("PATCHED")).toBeInTheDocument();
+    expect(screen.getByText("00")).toBeInTheDocument();
+
+    const canvas = container.querySelector("canvas");
+    expect(canvas).not.toBeNull();
+    expect(canvas).toHaveAttribute("width", "240");
+    expect(canvas).toHaveAttribute("height", "140");
+    expect(canvas).toHaveStyle({ imageRendering: "pixelated" });
+    expect(canvas).toHaveAttribute("data-sfx", "none");
+  });
+
+  it("plays arcade confirm SFX once when clicking FIRE PATCH button or canvas", () => {
+    stubMatchMedia(false);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+
+    const { container } = render(<ArcadePixelBattle />);
+    const button = screen.getByRole("button", { name: "FIRE PATCH" });
+    expect(button).toHaveAttribute("data-sfx", "none");
+
+    fireEvent.click(button);
+    expect(sfxSpy).toHaveBeenCalledTimes(1);
+    expect(sfxSpy).toHaveBeenLastCalledWith("arcade", "confirm");
+
+    const canvas = container.querySelector("canvas");
+    expect(canvas).not.toBeNull();
+    fireEvent.click(canvas as HTMLCanvasElement);
+    expect(sfxSpy).toHaveBeenCalledTimes(2);
+    expect(sfxSpy).toHaveBeenLastCalledWith("arcade", "confirm");
+  });
+
+  it("cancels requestAnimationFrame on unmount during live mode", () => {
+    stubMatchMedia(false);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const { unmount } = render(<ArcadePixelBattle />);
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(cancelSpy).toHaveBeenCalledWith(42);
+  });
+
+  it("renders a static mid-battle frame with zero rAF loop under prefers-reduced-motion and still reacts to hits", () => {
+    stubMatchMedia(true);
+    const fillRect = vi.fn();
+    const save = vi.fn();
+    const restore = vi.fn();
+    const translate = vi.fn();
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      fillRect,
+      save,
+      restore,
+      translate,
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+
+    const { container } = render(<ArcadePixelBattle />);
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(fillRect).toHaveBeenCalled();
+    expect(screen.getByText("00100")).toHaveClass("sr-only");
+    expect(screen.getByText("01")).toBeInTheDocument();
+
+    const canvas = container.querySelector("canvas");
+    expect(canvas).toHaveAttribute("data-active-bug", "CWE-89");
+
+    // Defeating SQLi Slime (remaining HP = 2) with one supercharged bolt awards +100, plays coin SFX, and rotates bug
+    fireEvent.click(screen.getByRole("button", { name: "FIRE PATCH" }));
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(sfxSpy).toHaveBeenCalledWith("arcade", "confirm");
+    expect(sfxSpy).toHaveBeenCalledWith("arcade", "coin");
+    expect(screen.getByText("00200")).toHaveClass("sr-only");
+    expect(screen.getByText("02")).toBeInTheDocument();
+    expect(canvas).toHaveAttribute("data-active-bug", "CWE-79");
+  });
+
+  it("handles canvas pointermove/pointerleave aim reticle without throwing, re-rendering, or playing SFX", () => {
+    stubMatchMedia(true);
+    const fillRect = vi.fn();
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      fillStyle: "",
+      globalAlpha: 1,
+      imageSmoothingEnabled: true,
+      fillRect,
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+    const onRender = vi.fn();
+
+    const { container } = render(
+      <Profiler id="arcade-battle" onRender={onRender}>
+        <ArcadePixelBattle />
+      </Profiler>,
+    );
+    const canvas = container.querySelector("canvas") as HTMLCanvasElement;
+    canvas.getBoundingClientRect = vi.fn(() => ({
+      left: 0,
+      top: 0,
+      width: 240,
+      height: 140,
+      right: 240,
+      bottom: 140,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }));
+
+    const baselineFills = fillRect.mock.calls.length;
+    onRender.mockClear();
+
+    // Mouse pointermove draws aim reticle directly on canvas with zero React commit
+    fillRect.mockClear();
+    expect(() =>
+      dispatchPointerEvent(canvas, "pointermove", {
+        clientX: 180,
+        clientY: 70,
+        pointerType: "mouse",
+      }),
+    ).not.toThrow();
+    const withReticleFills = fillRect.mock.calls.length;
+    expect(withReticleFills).toBeGreaterThan(baselineFills);
+    expect(onRender).not.toHaveBeenCalled();
+    expect(sfxSpy).not.toHaveBeenCalled();
+
+    // Pointerleave clears aim reticle back to baseline fill count without React commit
+    fillRect.mockClear();
+    expect(() => fireEvent.pointerLeave(canvas)).not.toThrow();
+    expect(fillRect.mock.calls.length).toBe(baselineFills);
+    expect(onRender).not.toHaveBeenCalled();
+    expect(sfxSpy).not.toHaveBeenCalled();
+
+    // Touch pointermove is ignored cleanly
+    fillRect.mockClear();
+    dispatchPointerEvent(canvas, "pointermove", {
+      clientX: 120,
+      clientY: 60,
+      pointerType: "touch",
+    });
+    expect(fillRect).not.toHaveBeenCalled();
+    expect(onRender).not.toHaveBeenCalled();
+    expect(sfxSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("AuthThemeStage", () => {
+  it.each(THEMES)("renders dedicated stage surface for %s theme", (theme) => {
+    stubMatchMedia(true);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    mockTheme = theme;
+
+    const { container } = render(<AuthThemeStage theme={theme} />);
+    const stage = container.querySelector(`[data-auth-stage="${theme}"]`);
+    expect(stage).not.toBeNull();
+  });
+
+  it("renders arcade pixel battle cabinet and feature strip", () => {
+    stubMatchMedia(true);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    mockTheme = "arcade";
+
+    const { container } = render(<AuthThemeStage theme="arcade" />);
+    expect(screen.getByTestId("arcade-pixel-battle")).toBeInTheDocument();
+    expect(container.querySelector(".sl-arcade-blink")).not.toBeNull();
+    expect(screen.getByText("AST SCAN")).toBeInTheDocument();
+    expect(screen.getByText("6-PHASE AI")).toBeInTheDocument();
+    expect(screen.getByText("SANDBOX POC")).toBeInTheDocument();
+  });
+
+  it("renders tactical radar intercept console and plays radar SFX on [PING RADAR]", () => {
+    stubMatchMedia(false);
+    mockTheme = "tactical";
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+
+    render(<AuthThemeStage theme="tactical" />);
+    expect(screen.getByRole("img", { name: "Optical radar scope (4 targets)" })).toBeInTheDocument();
+    expect(screen.getByText("06")).toHaveClass("sr-only");
+    expect(screen.getByText("20+")).toHaveClass("sr-only");
+    expect(screen.getByRole("progressbar", { name: "OPTICAL LOCK" })).toBeInTheDocument();
+
+    const pingBtn = screen.getByRole("button", { name: "[PING RADAR]" });
+    expect(pingBtn).toHaveAttribute("data-sfx", "none");
+    expect(pingBtn).toHaveAttribute("data-ping-active", "false");
+
+    fireEvent.click(pingBtn);
+    expect(sfxSpy).toHaveBeenCalledTimes(1);
+    expect(sfxSpy).toHaveBeenCalledWith("tactical", "radar");
+    expect(pingBtn).toHaveAttribute("data-ping-active", "true");
+    expect(screen.getByTestId("radar-ping-ring")).toBeInTheDocument();
+  });
+
+  it("highlights the matching radar blip when hovering a tactical callout chip", () => {
+    stubMatchMedia(false);
+    mockTheme = "tactical";
+
+    const { container } = render(<AuthThemeStage theme="tactical" />);
+    const chip = container.querySelector('[data-blip-index="2"]') as HTMLElement;
+    const blips = screen.getAllByTestId("radar-blip");
+
+    expect(chip).toHaveAttribute("data-highlighted", "false");
+    expect(blips[2]).not.toHaveAttribute("data-highlighted");
+
+    fireEvent.mouseEnter(chip);
+    expect(chip).toHaveAttribute("data-highlighted", "true");
+    expect(blips[2]).toHaveAttribute("data-highlighted", "true");
+    expect(blips[0]).not.toHaveAttribute("data-highlighted");
+
+    fireEvent.mouseLeave(chip);
+    expect(chip).toHaveAttribute("data-highlighted", "false");
+    expect(blips[2]).not.toHaveAttribute("data-highlighted");
+  });
+
+  it("renders nixie stage in clock mode by default, toggles to worldline demo, and rolls with exact SFX", () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    mockTheme = "nixie";
+    document.documentElement.dataset.theme = "nixie";
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+
+    const { container } = render(
+      <>
+        <themeSfx.ThemeSfxListener />
+        <AuthThemeStage theme="nixie" />
+      </>,
+    );
+
+    expect(container.querySelector('[data-auth-stage="nixie"]')).not.toBeNull();
+    expect(container.querySelector("[data-nixie-clock]")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "[CLOCK]" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "[WORLDLINE DEMO]" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    for (const phase of ["Baseline", "Architect", "Hunt", "Critic", "Verify", "Report"]) {
+      expect(screen.getByText(phase)).toBeInTheDocument();
+    }
+
+    // Toggle to worldline demo -> displays initial value 0.876420
+    fireEvent.click(screen.getByRole("button", { name: "[WORLDLINE DEMO]" }));
+    expect(container.querySelector('[data-nixie-number="0.876420"]')).not.toBeNull();
+    expect(container.querySelector("[data-nixie-clock]")).toBeNull();
+
+    const shiftBtn = screen.getByRole("button", { name: "[SHIFT WORLDLINE]" });
+    expect(shiftBtn).toHaveAttribute("data-sfx", "none");
+    expect(shiftBtn).toHaveAttribute("data-rolling", "false");
+
+    // Dispatch pointerdown + click to prove ThemeSfxListener does not double-fire SFX
+    dispatchPointerEvent(shiftBtn, "pointerdown");
+    fireEvent.click(shiftBtn);
+    expect(sfxSpy).toHaveBeenCalledTimes(1);
+    expect(sfxSpy).toHaveBeenLastCalledWith("nixie", "confirm");
+    expect(shiftBtn).toHaveAttribute("data-rolling", "true");
+    expect(container.querySelector('[data-nixie-number="5.555555"]')).not.toBeNull();
+
+    // Still rolling prior to tick 9 (9 * 84ms = 756ms)
+    act(() => {
+      vi.advanceTimersByTime(84 * 4);
+    });
+    expect(shiftBtn).toHaveAttribute("data-rolling", "true");
+    expect(sfxSpy).toHaveBeenCalledTimes(1);
+
+    // Final lock-in plays click SFX once and settles to deterministic target 0.500000
+    act(() => {
+      vi.advanceTimersByTime(84 * 5);
+    });
+    expect(shiftBtn).toHaveAttribute("data-rolling", "false");
+    expect(container.querySelector('[data-nixie-number="0.500000"]')).not.toBeNull();
+    expect(sfxSpy).toHaveBeenCalledTimes(2);
+    expect(sfxSpy).toHaveBeenLastCalledWith("nixie", "click");
+  });
+
+  it("settles nixie worldline immediately without rolling interval under prefers-reduced-motion", () => {
+    vi.useFakeTimers();
+    stubMatchMedia(true);
+    mockTheme = "nixie";
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const intervalSpy = vi.spyOn(window, "setInterval");
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+
+    const { container } = render(<AuthThemeStage theme="nixie" />);
+    const shiftBtn = screen.getByRole("button", { name: "[SHIFT WORLDLINE]" });
+
+    fireEvent.click(shiftBtn);
+    expect(intervalSpy).not.toHaveBeenCalled();
+    expect(shiftBtn).toHaveAttribute("data-rolling", "false");
+    expect(container.querySelector('[data-nixie-number="0.500000"]')).not.toBeNull();
+    expect(sfxSpy).toHaveBeenCalledTimes(2);
+    expect(sfxSpy).toHaveBeenNthCalledWith(1, "nixie", "confirm");
+    expect(sfxSpy).toHaveBeenNthCalledWith(2, "nixie", "click");
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(sfxSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders daylight Swiss architectural blueprint and highlights SVG callout on legend hover", () => {
+    stubMatchMedia(false);
+    mockTheme = "daylight";
+
+    const { container } = render(<AuthThemeStage theme="daylight" />);
+    expect(screen.getByRole("img", { name: "FIG. 01 — OPTICAL ARCHITECTURE" })).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "6-PHASE ENGINE" })).toBeInTheDocument();
+    for (const phase of ["Baseline", "Architect", "Hunt", "Critic", "Verify", "Report"]) {
+      expect(screen.getByText(phase)).toBeInTheDocument();
+    }
+
+    const legendBtn = container.querySelector('[data-callout-legend="1"]') as HTMLElement;
+    const matchedCallout = container.querySelector('[data-callout-index="1"]') as SVGGElement;
+    const otherCallout = container.querySelector('[data-callout-index="0"]') as SVGGElement;
+
+    expect(matchedCallout).toHaveAttribute("data-highlighted", "false");
+    fireEvent.mouseEnter(legendBtn);
+    expect(legendBtn).toHaveAttribute("data-highlighted", "true");
+    expect(matchedCallout).toHaveAttribute("data-highlighted", "true");
+    expect(otherCallout).toHaveAttribute("data-highlighted", "false");
+    expect(otherCallout).toHaveStyle({ opacity: "0.42" });
+
+    fireEvent.mouseLeave(legendBtn);
+    expect(legendBtn).toHaveAttribute("data-highlighted", "false");
+    expect(matchedCallout).toHaveAttribute("data-highlighted", "false");
+    expect(otherCallout).toHaveStyle({ opacity: "1" });
+  });
+
+  it("renders localized Chinese stage copy when ui language is zh", async () => {
+    stubMatchMedia(true);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    await i18n.changeLanguage("zh");
+    mockTheme = "arcade";
+    const { rerender, unmount } = render(<AuthThemeStage theme="arcade" />);
+    try {
+      expect(screen.getByText("STAGE 1-1 · 代码地牢")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "发射补丁" })).toBeInTheDocument();
+
+      mockTheme = "tactical";
+      rerender(<AuthThemeStage theme="tactical" />);
+      expect(screen.getByRole("button", { name: "[雷达探测]" })).toBeInTheDocument();
+
+      mockTheme = "daylight";
+      rerender(<AuthThemeStage theme="daylight" />);
+      expect(screen.getByRole("img", { name: "图 01 — 光学审计架构" })).toBeInTheDocument();
+    } finally {
+      unmount();
+      await i18n.changeLanguage("en");
+    }
+  });
+});

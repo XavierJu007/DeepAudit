@@ -34,7 +34,7 @@ Governed by a single `data-theme` source of truth with WCAG-AA verified HSL desi
 
 | Theme | Key | Visual Direction |
 | :--- | :--- | :--- |
-| **Obsidian Precision** *(default)* | `obsidian` | Precision graphite canvas with optical indigo & cyan focus accents |
+| **Nixie Analog Precision** *(default)* | `nixie` | Warm bakelite & brushed brass workbench with glowing Nixie tube chronometer |
 | **Stealth Tactical HUD** | `tactical` | Stealth midnight radar HUD with crisp ice-cyan telemetry cues |
 | **Midnight Arcade** | `arcade` | Midnight arcade palette with tactile shadows & pixel display accents |
 | **Daylight Precision** | `daylight` | High-contrast editorial light canvas aligned with print PDF/HTML reports |
@@ -67,7 +67,7 @@ ShadowLens provides clean, **off-by-default** extension boundaries so operators 
 | **6-Phase Adversarial Multi-Agent Engine** | HardGate validates every citation against actual source; Critic and Verifier assess evidence independently via a Shared Blackboard | Agent |
 | **Full-Repo Coalescing & Checkpoints** | Groups related files by risk, supports target/exclude scopes, and persists slice/review checkpoints for automatic retry or one-click resume | Agent |
 | **Four Report Formats** | Export findings with evidence chains, remediation diffs, coverage, and cost in Markdown / JSON / Daylight HTML / Daylight PDF | Agent |
-| **4-Theme Optical Workbench & Launchpad** | Instant Optical Launchpad, CSS-token Dashboard charts, and 4 switchable themes (`Obsidian` / `Tactical` / `Arcade` / `Daylight`) | General |
+| **4-Theme Optical Workbench & Launchpad** | Instant Optical Launchpad, CSS-token Dashboard charts, and 4 switchable themes (`Nixie` / `Tactical` / `Arcade` / `Daylight`) | General |
 | **Dual-Layer Extension Isolation** | Optional external prompt/rule pack loader and Protocol v1 remote/sidecar engine provider (disabled by default) | Agent |
 | **Project Management** | GitHub / GitLab / Gitea / Bitbucket / Gitblit import, ZIP upload, multi-project workspace, 10+ programming languages | General |
 | **Instant Analysis & File-by-File Scan** | Paste snippets for second-level checks, or run targeted file-by-file scans with What-Why-How analysis | General |

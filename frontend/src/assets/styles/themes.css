@@ -1,6 +1,6 @@
 /*
  * ShadowLens 4-Theme Design System Tokens
- * Single source of truth: [data-theme="obsidian" | "tactical" | "arcade" | "daylight"]
+ * Single source of truth: [data-theme="nixie" | "tactical" | "arcade" | "daylight"]
  * All color tokens use bare HSL channels (H S% L%) for alpha-modifier compatibility.
  */
 
@@ -43,62 +43,74 @@
     --glow-red: 0 0 18px hsl(var(--severity-critical) / 0.18);
   }
 
-  /* ====== Theme 1: Obsidian Precision (Default) ====== */
+  /* ====== Theme 1: Nixie Analog Precision (Default) ====== */
   :root,
-  [data-theme="obsidian"] {
+  [data-theme="nixie"] {
     color-scheme: dark;
 
-    --background: 223 24% 6%;
-    --surface-sunken: 220 27% 4%;
-    --card: 224 23% 9%;
-    --surface-raised: 224 23% 13%;
-    --surface-hover: 223 22% 16%;
-    --surface-selected: 232 32% 19%;
+    --background: 30 12% 7%;
+    --surface-sunken: 24 14% 5%;
+    --card: 30 12% 10%;
+    --surface-raised: 30 12% 14%;
+    --surface-hover: 32 14% 17%;
+    --surface-selected: 34 28% 19%;
 
-    --border: 223 18% 19%;
-    --border-strong: 223 18% 31%;
+    --border: 32 19% 25%;
+    --border-strong: 36 22% 51%;
 
-    --foreground: 224 31% 93%;
-    --muted-foreground: 220 18% 67%;
+    --foreground: 40 24% 91%;
+    --muted-foreground: 35 13% 68%;
 
-    --primary: 231 100% 80%;
-    --primary-foreground: 229 50% 13%;
-    --brand-secondary: 189 79% 70%;
+    --primary: 39 64% 74%;
+    --primary-foreground: 27 26% 11%;
+    --brand-secondary: 171 31% 68%;
 
-    --severity-critical: 352 100% 72%;
-    --severity-high: 22 100% 71%;
-    --severity-medium: 44 76% 67%;
-    --severity-low: 213 100% 76%;
-    --severity-info: 219 21% 73%;
+    --severity-critical: 346 100% 74%;
+    --severity-high: 16 100% 73%;
+    --severity-medium: 52 86% 72%;
+    --severity-low: 207 90% 77%;
+    --severity-info: 215 14% 73%;
 
-    --diff-add: 147 52% 69%;
-    --diff-add-bg: 155 30% 12%;
-    --diff-remove: 353 79% 77%;
-    --diff-remove-bg: 350 31% 15%;
+    --diff-add: 152 46% 64%;
+    --diff-add-bg: 152 26% 12%;
+    --diff-remove: 350 78% 74%;
+    --diff-remove-bg: 350 30% 15%;
 
-    --chart-3: 42 82% 68%;
-    --chart-4: 333 72% 73%;
-    --chart-5: 153 52% 62%;
+    --chart-3: 210 62% 73%;
+    --chart-4: 318 48% 73%;
+    --chart-5: 92 37% 67%;
+
+    /* Nixie tube emissive & hardware accents (decoupled from --primary) */
+    --nixie-glow: 24 100% 58%;
+    --nixie-core: 34 100% 76%;
+    --nixie-hot: 43 100% 88%;
+    --nixie-glass: 38 28% 79%;
+    --nixie-brass: 37 42% 56%;
+    --nixie-cathode: 28 17% 36%;
 
     --radius: 8px;
     --radius-panel: 10px;
-    --radius-control: 7px;
+    --radius-control: 6px;
 
-    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.35);
-    --shadow-md: 0 4px 14px rgb(0 0 0 / 0.4);
-    --shadow-lg: 0 10px 30px rgb(0 0 0 / 0.5);
-    --shadow-panel: 0 4px 20px rgb(0 0 0 / 0.35);
-    --shadow-primary: 0 1px 2px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.16);
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.36);
+    --shadow-md: 0 4px 14px rgb(0 0 0 / 0.44);
+    --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.56);
+    --shadow-panel: inset 0 1px 0 rgb(255 225 180 / 0.055), 0 6px 22px rgb(0 0 0 / 0.40);
+    --shadow-primary: 0 1px 2px rgb(0 0 0 / 0.42), inset 0 1px 0 rgb(255 240 205 / 0.22);
+
+    --panel-bg: hsl(var(--card) / 0.92);
+    --panel-backdrop: blur(8px);
+    --dot-glow-color: hsl(var(--nixie-glow) / 0.36);
 
     --theme-decoration-display: none;
     --theme-decoration-size: 0px;
     --theme-grid-opacity: 0;
 
-    --brand-backdrop-image: url("/images/backdrops/obsidian.jpg");
+    --brand-backdrop-image: url("/images/backdrops/nixie.jpg");
     --brand-backdrop-scrim: radial-gradient(
-      ellipse at 50% 40%,
-      hsl(223 24% 6% / 0.52) 0%,
-      hsl(223 24% 6% / 0.84) 100%
+      ellipse at 50% 42%,
+      hsl(30 12% 7% / 0.42) 0%,
+      hsl(24 14% 5% / 0.78) 100%
     );
   }
 
@@ -138,25 +150,29 @@
     --chart-4: 270 70% 77%;
     --chart-5: 211 85% 73%;
 
-    --radius: 4px;
-    --radius-panel: 4px;
-    --radius-control: 4px;
+    --radius: 2px;
+    --radius-panel: 2px;
+    --radius-control: 2px;
 
-    --shadow-sm: 0 1px 2px rgb(0 8 16 / 0.45);
-    --shadow-md: 0 4px 14px rgb(0 8 16 / 0.5);
-    --shadow-lg: 0 10px 28px rgb(0 8 16 / 0.6);
-    --shadow-panel: 0 2px 16px rgb(0 8 16 / 0.45);
-    --shadow-primary: 0 0 0 1px hsl(171 77% 64% / 0.35), 0 2px 10px hsl(171 77% 64% / 0.16);
+    --shadow-sm: 0 1px 2px rgb(0 8 16 / 0.48);
+    --shadow-md: 0 4px 16px rgb(0 8 16 / 0.55);
+    --shadow-lg: 0 10px 30px rgb(0 8 16 / 0.65);
+    --shadow-panel: 0 4px 20px rgb(0 8 16 / 0.54), inset 0 0 0 1px hsl(171 77% 64% / 0.06);
+    --shadow-primary: 0 0 0 1px hsl(171 77% 64% / 0.42), 0 2px 12px hsl(171 77% 64% / 0.22);
+
+    --panel-bg: hsl(var(--card) / 0.92);
+    --panel-backdrop: blur(4px);
+    --dot-glow-color: hsl(var(--primary) / 0.55);
 
     --theme-decoration-display: block;
-    --theme-decoration-size: 7px;
-    --theme-grid-opacity: 0.025;
+    --theme-decoration-size: 11px;
+    --theme-grid-opacity: 0.045;
 
     --brand-backdrop-image: url("/images/backdrops/tactical.jpg");
     --brand-backdrop-scrim: radial-gradient(
       ellipse at 50% 40%,
-      hsl(212 52% 6% / 0.48) 0%,
-      hsl(212 52% 6% / 0.82) 100%
+      hsl(212 52% 6% / 0.44) 0%,
+      hsl(212 52% 6% / 0.76) 100%
     );
   }
 
@@ -196,28 +212,32 @@
     --chart-4: 329 82% 75%;
     --chart-5: 151 64% 68%;
 
-    --radius: 3px;
-    --radius-panel: 3px;
-    --radius-control: 2px;
+    --radius: 0px;
+    --radius-panel: 0px;
+    --radius-control: 0px;
 
-    --shadow-sm: 1px 1px 0 rgb(7 4 17 / 0.7);
-    --shadow-md: 2px 2px 0 rgb(7 4 17 / 0.75);
-    --shadow-lg: 4px 4px 0 rgb(7 4 17 / 0.8);
-    --shadow-panel: 2px 2px 0 rgb(7 4 17 / 0.75);
-    --shadow-primary: 0 3px 0 hsl(261 36% 50%);
+    --shadow-sm: 2px 2px 0 rgb(7 4 17 / 0.78);
+    --shadow-md: 3px 3px 0 rgb(7 4 17 / 0.84);
+    --shadow-lg: 6px 6px 0 rgb(7 4 17 / 0.9);
+    --shadow-panel: inset 2px 2px 0 hsl(260 100% 88% / 0.16), inset -2px -2px 0 rgb(7 4 17 / 0.65), 4px 4px 0 rgb(7 4 17 / 0.88);
+    --shadow-primary: 0 4px 0 hsl(261 42% 42%);
+
+    --panel-bg: hsl(var(--card) / 0.96);
+    --panel-backdrop: none;
+    --dot-glow-color: hsl(var(--brand-secondary) / 0.55);
 
     --theme-decoration-display: block;
-    --theme-decoration-size: 6px;
-    --theme-grid-opacity: 0.03;
+    --theme-decoration-size: 4px;
+    --theme-grid-opacity: 0.06;
 
-    /* Pixel display accent strictly scoped to display headings/wordmark — never body/code */
+    /* Pixel display accent applied to headings, nav, buttons, badges, KPI labels — never body/code/tables */
     --font-display: "ArkPixel", var(--font-code);
 
     --brand-backdrop-image: url("/images/backdrops/arcade.jpg");
     --brand-backdrop-scrim: radial-gradient(
       ellipse at 50% 40%,
-      hsl(249 42% 9% / 0.44) 0%,
-      hsl(249 42% 9% / 0.78) 100%
+      hsl(249 42% 9% / 0.42) 0%,
+      hsl(249 42% 9% / 0.72) 100%
     );
   }
 
@@ -225,15 +245,15 @@
   [data-theme="daylight"] {
     color-scheme: light;
 
-    --background: 225 29% 97%;
-    --surface-sunken: 214 26% 95%;
+    --background: 220 22% 95.5%;
+    --surface-sunken: 216 24% 93%;
     --card: 0 0% 100%;
     --surface-raised: 0 0% 100%;
-    --surface-hover: 216 38% 95%;
+    --surface-hover: 216 34% 94%;
     --surface-selected: 232 80% 95%;
 
-    --border: 217 23% 89%;
-    --border-strong: 217 18% 72%;
+    --border: 217 23% 86%;
+    --border-strong: 220 20% 58%;
 
     --foreground: 221 29% 13%;
     --muted-foreground: 218 15% 41%;
@@ -257,15 +277,19 @@
     --chart-4: 334 65% 40%;
     --chart-5: 149 59% 30%;
 
-    --radius: 8px;
-    --radius-panel: 10px;
-    --radius-control: 7px;
+    --radius: 6px;
+    --radius-panel: 4px;
+    --radius-control: 4px;
 
-    --shadow-sm: 0 1px 2px rgb(20 30 50 / 0.05);
-    --shadow-md: 0 2px 6px rgb(20 30 50 / 0.07);
-    --shadow-lg: 0 8px 24px rgb(20 30 50 / 0.1);
-    --shadow-panel: 0 1px 3px rgb(20 30 50 / 0.06);
-    --shadow-primary: 0 1px 2px rgb(20 30 50 / 0.12);
+    --shadow-sm: 0 1px 0 rgb(17 22 34 / 0.06);
+    --shadow-md: 0 2px 0 rgb(17 22 34 / 0.08), 0 2px 8px rgb(17 22 34 / 0.06);
+    --shadow-lg: 0 4px 0 rgb(17 22 34 / 0.08), 0 10px 26px rgb(17 22 34 / 0.1);
+    --shadow-panel: 0 2px 0 rgb(17 22 34 / 0.08), 0 1px 3px rgb(17 22 34 / 0.05);
+    --shadow-primary: 0 2px 0 rgb(17 22 34 / 0.14);
+
+    --panel-bg: hsl(var(--card));
+    --panel-backdrop: none;
+    --dot-glow-color: transparent;
 
     --theme-decoration-display: none;
     --theme-decoration-size: 0px;
@@ -274,8 +298,8 @@
     --brand-backdrop-image: url("/images/backdrops/daylight.jpg");
     --brand-backdrop-scrim: radial-gradient(
       ellipse at 50% 40%,
-      hsl(225 29% 97% / 0.45) 0%,
-      hsl(225 29% 97% / 0.78) 100%
+      hsl(220 22% 95.5% / 0.48) 0%,
+      hsl(220 22% 95.5% / 0.78) 100%
     );
   }
 }

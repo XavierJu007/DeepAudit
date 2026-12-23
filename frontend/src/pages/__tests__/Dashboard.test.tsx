@@ -1,8 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { ThemeProvider } from "next-themes";
 import { cloneElement, type ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { apiClient } from "@/shared/api/serverClient";
+import * as themeSfx from "@/shared/audio/themeSfx";
+import { THEMES, type ThemeName } from "@/shared/config/themes";
 import Dashboard from "../Dashboard";
 
 // JSDOM has no layout. Give the real charts a measured width for SVG and hover events.
@@ -12,9 +15,31 @@ vi.mock("recharts", async importOriginal => ({
     cloneElement(children, { width: 480, height }),
 }));
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+const originalMatchMedia = window.matchMedia;
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  Object.defineProperty(window, "matchMedia", { writable: true, configurable: true, value: originalMatchMedia });
+});
 
-function renderDashboard(responses: Record<string, unknown>) {
+function stubMatchMedia() {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: vi.fn((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+function renderDashboard(responses: Record<string, unknown>, theme?: ThemeName) {
   const data: Record<string, unknown> = {
     "/projects/stats": {
       total_projects: 0, active_projects: 0, total_tasks: 0, completed_tasks: 0,
@@ -29,7 +54,21 @@ function renderDashboard(responses: Record<string, unknown>) {
     ...responses,
   };
   const get = vi.spyOn(apiClient, "get").mockImplementation(async url => ({ data: await data[url] }));
-  render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><Dashboard /></MemoryRouter>);
+  const content = (
+    <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <Dashboard />
+    </MemoryRouter>
+  );
+  if (theme) stubMatchMedia();
+  render(
+    theme
+      ? (
+        <ThemeProvider attribute="data-theme" forcedTheme={theme} enableSystem={false} themes={[...THEMES]}>
+          {content}
+        </ThemeProvider>
+      )
+      : content,
+  );
   return get;
 }
 
@@ -111,4 +150,50 @@ it("distinguishes tasks finished in the same minute and keeps the full timestamp
   expect(tooltip).toHaveClass("bg-popover", "text-popover-foreground");
   expect(within(tooltip).getByText(new Date(completedAt).toLocaleString("zh-CN"))).toBeVisible();
   expect(tooltip).toHaveTextContent("质量分: 100.0");
+});
+
+it("renders the TacticalRadarScope command bar with real stats in tactical theme", async () => {
+  renderDashboard(
+    {
+      "/projects/stats": {
+        total_projects: 12,
+        active_projects: 3,
+        total_tasks: 8,
+        completed_tasks: 6,
+        total_issues: 5,
+        resolved_issues: 2,
+        avg_quality_score: 88.4,
+      },
+    },
+    "tactical",
+  );
+  expect(await screen.findByText("12")).toBeInTheDocument();
+  const radar = screen.getByRole("img", { name: /radar/i });
+  expect(radar).toBeVisible();
+  expect(radar.closest("section")).toHaveClass("sl-panel");
+});
+
+it("renders DotMatrixNumber LED counters and arcade PRESS START CTA in arcade theme", async () => {
+  const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+  renderDashboard(
+    {
+      "/projects/stats": {
+        total_projects: 7,
+        active_projects: 2,
+        total_tasks: 4,
+        completed_tasks: 3,
+        total_issues: 1,
+        resolved_issues: 1,
+        avg_quality_score: 92.5,
+      },
+    },
+    "arcade",
+  );
+  const kpiValue = await screen.findByText("7");
+  expect(kpiValue).toHaveClass("sr-only");
+  expect(kpiValue.parentElement?.querySelector("svg")).not.toBeNull();
+  const startLink = screen.getByRole("link", { name: /PRESS START|按 START 开始/ });
+  expect(startLink.closest("section")).toHaveClass("sl-panel");
+  fireEvent.click(startLink);
+  expect(sfxSpy).toHaveBeenCalledWith("arcade", "coin");
 });

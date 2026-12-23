@@ -1,8 +1,8 @@
-export const THEMES = ["obsidian", "tactical", "arcade", "daylight"] as const;
+export const THEMES = ["nixie", "tactical", "arcade", "daylight"] as const;
 
 export type ThemeName = (typeof THEMES)[number];
 
-export const DEFAULT_THEME: ThemeName = "obsidian";
+export const DEFAULT_THEME: ThemeName = "nixie";
 
 export const THEME_STORAGE_KEY = "shadowlens-theme";
 
@@ -18,13 +18,13 @@ export interface ThemeMeta {
 }
 
 export const THEME_META: Record<ThemeName, ThemeMeta> = {
-  obsidian: {
-    id: "obsidian",
-    labelKey: "common:themeObsidian",
-    descKey: "common:themeObsidianDesc",
-    fallbackLabel: "Obsidian",
-    fallbackDesc: "Precision graphite & optical indigo",
-    swatches: ["#0c0e13", "#99aaff", "#72d7ea"],
+  nixie: {
+    id: "nixie",
+    labelKey: "common:themeNixie",
+    descKey: "common:themeNixieDesc",
+    fallbackLabel: "Nixie",
+    fallbackDesc: "Analog precision & Nixie tube glow",
+    swatches: ["#14120f", "#ff822e", "#d9bc82"],
     colorMode: "dark",
   },
   tactical: {
@@ -58,6 +58,11 @@ export const THEME_META: Record<ThemeName, ThemeMeta> = {
 
 export function isValidTheme(value: unknown): value is ThemeName {
   return typeof value === "string" && (THEMES as readonly string[]).includes(value);
+}
+
+export function normalizeTheme(value: unknown): ThemeName {
+  if (value === "obsidian") return "nixie";
+  return isValidTheme(value) ? value : DEFAULT_THEME;
 }
 
 export function getColorMode(theme?: string): "light" | "dark" {

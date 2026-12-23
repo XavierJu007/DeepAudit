@@ -1,5 +1,5 @@
 import PageMeta from "@/components/layout/PageMeta";
-import { Suspense, useState, type CSSProperties } from "react";
+import { Suspense, useEffect, useState, type CSSProperties } from "react";
 import { useTheme } from "next-themes";
 import { useTranslation } from "react-i18next";
 import { BrowserRouter, Routes, Route, Outlet } from "react-router-dom";
@@ -13,6 +13,9 @@ import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import NotFound from "@/pages/NotFound";
 import { getColorMode } from "@/shared/config/themes";
+import { ThemeAtmosphere } from "@/components/theme/ThemeAtmosphere";
+import { ThemeSfxListener } from "@/shared/audio/themeSfx";
+import { installPanelHover } from "@/shared/utils/panelHover";
 
 function ThemeToaster() {
   const { theme, forcedTheme } = useTheme();
@@ -39,10 +42,10 @@ function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div className="min-h-screen text-foreground">
       <Sidebar collapsed={collapsed} setCollapsed={setCollapsed} />
       <main
-        className={`transition-all duration-200 min-h-screen ${
+        className={`relative z-10 transition-all duration-200 min-h-screen ${
           collapsed ? "md:ml-16" : "md:ml-60"
         }`}
       >
@@ -61,33 +64,39 @@ function AppLayout() {
 }
 
 function App() {
+  useEffect(() => installPanelHover(), []);
+
   return (
     <AuthProvider>
       <BrowserRouter>
+        <ThemeAtmosphere />
+        <ThemeSfxListener />
         <ThemeToaster />
-        <Routes>
-          {/* Public Routes */}
-          <Route path="/login" element={<><PageMeta titleKey="common:loginTitle" /><Login /></>} />
-          <Route path="/register" element={<><PageMeta titleKey="common:registerTitle" /><Register /></>} />
+        <div className="relative z-10 min-h-screen">
+          <Routes>
+            {/* Public Routes */}
+            <Route path="/login" element={<><PageMeta titleKey="common:loginTitle" /><Login /></>} />
+            <Route path="/register" element={<><PageMeta titleKey="common:registerTitle" /><Register /></>} />
 
-          {/* Protected Routes */}
-          <Route element={<ProtectedRoute />}>
-            <Route element={<AppLayout />}>
-              {routes.map((route) => (
-                <Route
-                  key={route.path}
-                  path={route.path}
-                  element={route.adminOnly
-                    ? <AdminRoute><PageMeta titleKey={route.titleKey} />{route.element}</AdminRoute>
-                    : <><PageMeta titleKey={route.titleKey} />{route.element}</>}
-                />
-              ))}
+            {/* Protected Routes */}
+            <Route element={<ProtectedRoute />}>
+              <Route element={<AppLayout />}>
+                {routes.map((route) => (
+                  <Route
+                    key={route.path}
+                    path={route.path}
+                    element={route.adminOnly
+                      ? <AdminRoute><PageMeta titleKey={route.titleKey} />{route.element}</AdminRoute>
+                      : <><PageMeta titleKey={route.titleKey} />{route.element}</>}
+                  />
+                ))}
+              </Route>
             </Route>
-          </Route>
 
-          {/* Catch all */}
-          <Route path="*" element={<NotFound />} />
-        </Routes>
+            {/* Catch all */}
+            <Route path="*" element={<NotFound />} />
+          </Routes>
+        </div>
       </BrowserRouter>
     </AuthProvider>
   );

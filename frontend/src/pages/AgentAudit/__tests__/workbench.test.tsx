@@ -29,7 +29,28 @@ vi.mock("@/shared/api/agentTasks", async importOriginal => ({
   getAgentBlackboard: vi.fn(), getAgentSignals: vi.fn(), getAgentEvents: vi.fn(), listAgentEvents: vi.fn(), updateAgentFinding: vi.fn(),
   streamAgentEvents: vi.fn(), resumeAgentTask: vi.fn(),
 }));
-afterEach(cleanup);
+const originalMatchMedia = window.matchMedia;
+afterEach(() => {
+  cleanup();
+  Object.defineProperty(window, "matchMedia", { writable: true, configurable: true, value: originalMatchMedia });
+});
+
+function stubMatchMedia() {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: vi.fn((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
 
 describe("audit presentation", () => {
   it("treats unversioned records as historical, including previously verified findings", () => {
@@ -191,6 +212,49 @@ describe("workbench route", () => {
 
     await user.type(cmdInput, "recent{enter}");
     expect(await screen.findByText("Audit History Route")).toBeVisible();
+  });
+
+  it("renders TacticalRadarScope framing on the Launchpad in tactical theme", async () => {
+    stubMatchMedia();
+    const { ThemeProvider } = await import("next-themes");
+    const { THEMES } = await import("@/shared/config/themes");
+    const { SplashScreen } = await import("../components/SplashScreen");
+    render(
+      <ThemeProvider attribute="data-theme" forcedTheme="tactical" enableSystem={false} themes={[...THEMES]}>
+        <MemoryRouter initialEntries={["/agent-audit"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <SplashScreen onComplete={vi.fn()} />
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole("img", { name: /radar/i })).toBeVisible();
+    expect(screen.getByText(/RADAR \/\/ LOCK|雷达 \/\/ 锁定/)).toBeVisible();
+    expect(screen.getByLabelText("ShadowLens Optical Launchpad")).toHaveClass("sl-panel");
+  });
+
+  it("renders arcade PRESS START prompt and triggers coin SFX on start in arcade theme", async () => {
+    stubMatchMedia();
+    const { ThemeProvider } = await import("next-themes");
+    const { THEMES } = await import("@/shared/config/themes");
+    const themeSfx = await import("@/shared/audio/themeSfx");
+    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
+    const { SplashScreen } = await import("../components/SplashScreen");
+    const onComplete = vi.fn();
+    try {
+      render(
+        <ThemeProvider attribute="data-theme" forcedTheme="arcade" enableSystem={false} themes={[...THEMES]}>
+          <MemoryRouter initialEntries={["/agent-audit"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+            <SplashScreen onComplete={onComplete} />
+          </MemoryRouter>
+        </ThemeProvider>,
+      );
+      const blinkPrompt = screen.getByText(/PRESS START|按 START 开始/);
+      expect(blinkPrompt).toHaveClass("sl-arcade-blink");
+      await userEvent.click(screen.getByRole("button", { name: /发起安全审计|Start Security Audit/ }));
+      expect(sfxSpy).toHaveBeenCalledWith("arcade", "coin");
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      sfxSpy.mockRestore();
+    }
   });
 
   it("shows the rerun label on a superseded tree node", async () => {

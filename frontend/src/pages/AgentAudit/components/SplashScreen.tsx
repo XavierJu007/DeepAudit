@@ -4,10 +4,16 @@
  */
 
 import { useState, useRef, useCallback, useEffect } from "react";
+import { useTheme } from "next-themes";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ArrowRight, ClipboardList, CornerDownLeft, Terminal, X } from "lucide-react";
 import { ShadowLensLogo, ShadowLensWordmark } from "@/assets/brand/ShadowLensLogo";
+import { NixieTubeClock } from "@/components/theme/NixieTubeDisplay";
+import { TacticalRadarScope, type RadarBlip } from "@/components/theme/TacticalRadarScope";
+import { PixelCoin, PixelSpark } from "@/components/theme/PixelIcons";
+import { playThemeSfx } from "@/shared/audio/themeSfx";
+import { normalizeTheme, type ThemeName } from "@/shared/config/themes";
 import { Button } from "@/components/ui/button";
 import { version } from "../../../../package.json";
 
@@ -30,8 +36,18 @@ const HELP_TEXT = [
   "  clear               - Clear command output",
 ].join("\n");
 
+// Decorative optical calibration points for the Launchpad reticle (not live scan metrics).
+const LAUNCHPAD_CALIBRATION_BLIPS: RadarBlip[] = [
+  { angle: 38, radius: 0.72, severity: "normal" },
+  { angle: 148, radius: 0.56, severity: "warn" },
+  { angle: 266, radius: 0.78, severity: "normal" },
+];
+
 export function SplashScreen({ onComplete }: SplashScreenProps) {
   const { t } = useTranslation();
+  const { theme, forcedTheme } = useTheme();
+  const rawTheme = forcedTheme ?? theme;
+  const activeTheme: ThemeName = normalizeTheme(rawTheme);
   const navigate = useNavigate();
   const [commandHistory, setCommandHistory] = useState<CommandRecord[]>([]);
   const [currentInput, setCurrentInput] = useState("");
@@ -44,6 +60,17 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
     }
   }, [commandHistory]);
+
+  const handleStart = useCallback(() => {
+    if (activeTheme === "arcade") {
+      playThemeSfx("arcade", "coin");
+    } else if (activeTheme === "tactical") {
+      playThemeSfx("tactical", "radar");
+    } else {
+      playThemeSfx(activeTheme, "confirm");
+    }
+    onComplete();
+  }, [activeTheme, onComplete]);
 
   const executeCommand = useCallback(
     (rawCommand: string) => {
@@ -61,7 +88,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
           ...prev,
           { id: nextIdRef.current++, input: trimmed, output: "Opening audit configuration..." },
         ]);
-        onComplete();
+        handleStart();
         return;
       }
 
@@ -92,7 +119,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
         },
       ]);
     },
-    [navigate, onComplete],
+    [handleStart, navigate],
   );
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
@@ -119,14 +146,104 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
     <div className="splash-launchpad brand-backdrop relative flex min-h-dvh w-full flex-col overflow-y-auto text-foreground">
       <main className="relative z-10 flex flex-1 items-center justify-center px-4 py-12 sm:px-6">
         <section
+          data-sl-track
           aria-label="ShadowLens Optical Launchpad"
-          className="splash-decoration relative w-full max-w-[600px] px-6 py-10 text-center sm:px-10 sm:py-12"
+          className="splash-decoration sl-panel relative w-full max-w-[600px] px-6 py-10 text-center sm:px-10 sm:py-12"
         >
+          <span className="sl-hover-fx" aria-hidden="true" />
+          {/* Daylight Swiss corner registration crosshairs */}
+          {activeTheme === "daylight" && (
+            <>
+              <span aria-hidden="true" className="pointer-events-none absolute left-3 top-2.5 font-mono text-[11px] leading-none text-muted-foreground/60">+</span>
+              <span aria-hidden="true" className="pointer-events-none absolute right-3 top-2.5 font-mono text-[11px] leading-none text-muted-foreground/60">+</span>
+              <span aria-hidden="true" className="pointer-events-none absolute bottom-2.5 left-3 font-mono text-[11px] leading-none text-muted-foreground/60">+</span>
+              <span aria-hidden="true" className="pointer-events-none absolute bottom-2.5 right-3 font-mono text-[11px] leading-none text-muted-foreground/60">+</span>
+            </>
+          )}
+
+          {/* Theme Signature Top Strip */}
+          {activeTheme === "tactical" && (
+            <div className="mb-6 flex items-center justify-center gap-2.5 font-mono text-[11px] uppercase tracking-[0.18em] text-primary">
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary sl-blip-pulse" />
+              <span>{t("common:tacticalRadarOnline", { defaultValue: "RADAR // LOCK" })}</span>
+              <span aria-hidden="true" className="text-border">|</span>
+              <span className="text-muted-foreground">
+                {t("common:tacticalSweepActive", { defaultValue: "OPTICAL SWEEP ACTIVE" })}
+              </span>
+            </div>
+          )}
+
+          {activeTheme === "arcade" && (
+            <div className="splash-arcade-marquee mb-6 inline-flex items-center gap-2 border-2 border-primary/50 bg-surface-sunken/90 px-3.5 py-1.5 font-display text-[11px] uppercase tracking-[0.16em] text-primary">
+              <PixelCoin className="size-4 shrink-0 text-primary" />
+              <span className="sl-arcade-blink">
+                {t("common:arcadeInsertCoin", { defaultValue: "INSERT COIN · PLAYER 1" })}
+              </span>
+              <PixelSpark className="size-4 shrink-0 text-brand-secondary" />
+            </div>
+          )}
+
+          {activeTheme === "nixie" && (
+            <div
+              className="mb-6 inline-flex items-center gap-2 rounded-full border bg-surface-sunken/80 px-3.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-primary"
+              style={{ borderColor: "hsl(var(--nixie-brass) / 0.55)" }}
+            >
+              <span
+                aria-hidden="true"
+                className="size-1.5 rounded-full"
+                style={{
+                  backgroundColor: "hsl(var(--nixie-glow))",
+                  boxShadow: "0 0 6px hsl(var(--nixie-glow) / 0.72)",
+                }}
+              />
+              <span>{t("common:nixieLabTitle", { defaultValue: "NIXIE LAB // NX-18" })}</span>
+            </div>
+          )}
+
+          {activeTheme === "daylight" && (
+            <div className="mb-6 flex items-center justify-center gap-3 font-mono text-[11px] uppercase tracking-[0.18em] text-primary">
+              <span>{t("common:daylightEditorialIndex", { defaultValue: "01 // OVERVIEW" })}</span>
+              <span aria-hidden="true" className="h-px w-8 bg-border" />
+              <span className="text-muted-foreground">
+                {t("common:daylightDraftingBrief", { defaultValue: "PRECISION INDEX" })}
+              </span>
+            </div>
+          )}
+
           {/* Brand Focal Point */}
           <div className="flex flex-col items-center">
-            <div className="mb-5 inline-flex items-center justify-center rounded-2xl border border-border/80 bg-surface-sunken/70 p-3.5 shadow-sm">
-              <ShadowLensLogo size={72} />
-            </div>
+            {activeTheme === "tactical" ? (
+              <div className="splash-tactical-reticle relative mb-5 flex h-[168px] w-[168px] items-center justify-center">
+                <TacticalRadarScope
+                  size={148}
+                  blips={LAUNCHPAD_CALIBRATION_BLIPS}
+                  className="pointer-events-none"
+                />
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <div className="rounded-full border border-primary/40 bg-card/85 p-2.5 shadow-[0_0_24px_hsl(var(--primary)/0.22)]">
+                    <ShadowLensLogo size={72} />
+                  </div>
+                </div>
+              </div>
+            ) : activeTheme === "arcade" ? (
+              <div className="mb-5 inline-flex items-center gap-4">
+                <PixelSpark className="size-5 shrink-0 text-brand-secondary" />
+                <div className="inline-flex items-center justify-center border-2 border-primary/70 bg-surface-sunken/90 p-3.5 shadow-[4px_4px_0_rgb(7_4_17/0.88)]">
+                  <ShadowLensLogo size={72} />
+                </div>
+                <PixelSpark className="size-5 shrink-0 text-primary" />
+              </div>
+            ) : activeTheme === "nixie" ? (
+              <div className="splash-nixie-frame relative mb-5 inline-flex items-center justify-center p-4">
+                <div className="relative z-10 inline-flex items-center justify-center rounded-xl border border-border/80 bg-surface-sunken/80 p-3.5 shadow-sm backdrop-blur-sm">
+                  <ShadowLensLogo size={72} />
+                </div>
+              </div>
+            ) : (
+              <div className="mb-5 inline-flex items-center justify-center rounded-xl border border-border bg-surface-sunken/70 p-3.5 shadow-sm">
+                <ShadowLensLogo size={72} />
+              </div>
+            )}
 
             <ShadowLensWordmark className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl" />
 
@@ -134,22 +251,52 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
               {subtitle}
             </p>
 
-            <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-border/80 bg-surface-sunken/80 px-3 py-1 font-mono text-[11px] text-muted-foreground">
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-brand-secondary" />
-              <span>v{version}</span>
-              <span aria-hidden="true" className="text-border">·</span>
-              <span>6-Phase Adversarial Engine</span>
-            </div>
+            {activeTheme === "daylight" ? (
+              <div className="splash-daylight-rule mt-4 w-full max-w-[360px] pb-3 font-mono text-[11px] text-muted-foreground">
+                <span>v{version}</span>
+                <span aria-hidden="true" className="mx-2 text-border">·</span>
+                <span>6-Phase Adversarial Engine</span>
+              </div>
+            ) : (
+              <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-border/80 bg-surface-sunken/80 px-3 py-1 font-mono text-[11px] text-muted-foreground">
+                <span aria-hidden="true" className="size-1.5 rounded-full bg-brand-secondary" />
+                <span>v{version}</span>
+                <span aria-hidden="true" className="text-border">·</span>
+                <span>6-Phase Adversarial Engine</span>
+              </div>
+            )}
+
+            {activeTheme === "nixie" && (
+              <div className="mt-4 flex flex-col items-center gap-1.5">
+                <NixieTubeClock size="sm" showSeconds />
+                <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-muted-foreground/80">
+                  {t("common:nixieClockLabel", { defaultValue: "LOCAL TIME" })}
+                </span>
+              </div>
+            )}
           </div>
 
+          {/* Arcade PRESS START blinking cue */}
+          {activeTheme === "arcade" && (
+            <p className="mt-6 font-display text-xs uppercase tracking-[0.22em] text-brand-secondary sl-arcade-blink">
+              {t("common:arcadePressStart", { defaultValue: "PRESS START" })}
+            </p>
+          )}
+
           {/* Primary & Secondary Actions */}
-          <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
+          <div className={`${activeTheme === "arcade" ? "mt-3" : "mt-8"} flex flex-col items-center justify-center gap-3 sm:flex-row`}>
             <Button
               type="button"
               size="lg"
-              onClick={onComplete}
-              className="w-full gap-2 px-6 font-medium shadow-sm sm:w-auto"
+              data-sfx="none"
+              onClick={handleStart}
+              className={
+                activeTheme === "arcade"
+                  ? "w-full gap-2 border-2 border-primary bg-primary px-6 font-display text-xs uppercase tracking-wider text-primary-foreground shadow-[0_4px_0_hsl(var(--border-strong,var(--border)))] transition-transform active:translate-y-0.5 sm:w-auto"
+                  : "w-full gap-2 px-6 font-medium shadow-sm sm:w-auto"
+              }
             >
+              {activeTheme === "arcade" && <PixelCoin className="size-4 shrink-0" />}
               <span>{startLabel}</span>
               <ArrowRight className="size-4" aria-hidden="true" />
             </Button>
@@ -234,6 +381,41 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
               </div>
             )}
           </div>
+
+          {/* Nixie telemetry footer */}
+          {activeTheme === "nixie" && (
+            <div className="mt-7 flex items-center justify-center gap-2.5 border-t border-border/50 pt-4 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground/80">
+              <span className="inline-flex items-center gap-1">
+                <span
+                  aria-hidden="true"
+                  className="h-1 w-1 rounded-full"
+                  style={{ backgroundColor: "hsl(var(--nixie-brass))" }}
+                />
+                <span>TUBES LOCKED</span>
+              </span>
+              <span aria-hidden="true" className="text-border">·</span>
+              <span className="inline-flex items-center gap-1">
+                <span
+                  aria-hidden="true"
+                  className="h-1 w-1 rounded-full"
+                  style={{
+                    backgroundColor: "hsl(var(--nixie-glow))",
+                    boxShadow: "0 0 4px hsl(var(--nixie-glow) / 0.7)",
+                  }}
+                />
+                <span>DETERMINISTIC</span>
+              </span>
+              <span aria-hidden="true" className="text-border">·</span>
+              <span className="inline-flex items-center gap-1">
+                <span
+                  aria-hidden="true"
+                  className="h-1 w-1 rounded-full"
+                  style={{ backgroundColor: "hsl(var(--brand-secondary))" }}
+                />
+                <span>SANDBOXED</span>
+              </span>
+            </div>
+          )}
         </section>
       </main>
     </div>

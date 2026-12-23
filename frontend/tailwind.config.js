@@ -1,7 +1,7 @@
 export default {
   darkMode: [
     "variant",
-    '&:is([data-theme="obsidian"] *, [data-theme="tactical"] *, [data-theme="arcade"] *)',
+    '&:is([data-theme="nixie"] *, [data-theme="tactical"] *, [data-theme="arcade"] *)',
   ],
   content: [
     "./pages/**/*.{ts,tsx}",

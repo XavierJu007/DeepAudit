@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="obsidian" translate="no" class="notranslate">
+<html lang="zh-CN" data-theme="nixie" translate="no" class="notranslate">
 
 <head>
   <meta charset="UTF-8" />
@@ -14,16 +14,20 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
 
   <style>
-    html[data-theme="obsidian"] { background: #0c0e13; color-scheme: dark; }
+    html[data-theme="nixie"] { background: #14120f; color-scheme: dark; }
     html[data-theme="tactical"] { background: #070f17; color-scheme: dark; }
     html[data-theme="arcade"] { background: #100d21; color-scheme: dark; }
     html[data-theme="daylight"] { background: #f5f6fa; color-scheme: light; }
   </style>
   <script>
     (function () {
-      var k = "shadowlens-theme", v = ["obsidian", "tactical", "arcade", "daylight"];
+      var k = "shadowlens-theme", v = ["nixie", "tactical", "arcade", "daylight"];
       try {
         var t = localStorage.getItem(k);
+        if (t === "obsidian") {
+          t = "nixie";
+          localStorage.setItem(k, t);
+        }
         if (t && v.indexOf(t) !== -1) document.documentElement.setAttribute("data-theme", t);
         else if (t) localStorage.removeItem(k);
       } catch (e) {}

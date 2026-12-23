@@ -20,8 +20,9 @@
 
 @layer components {
   /* ============ Cards ============ */
+  /* Core world surface geometry is mirrored with .sl-panel in globals.css */
   .cyber-card {
-    background: hsl(var(--card));
+    background: var(--panel-bg, hsl(var(--card)));
     border: 1px solid hsl(var(--border));
     border-radius: var(--radius-panel);
     box-shadow: var(--shadow-panel);
@@ -30,29 +31,11 @@
     overflow: hidden;
   }
 
-  .cyber-card::before {
-    content: "";
-    display: var(--theme-decoration-display);
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: var(--theme-decoration-size);
-    height: var(--theme-decoration-size);
-    border-top: 1px solid hsl(var(--primary) / 0.5);
-    border-left: 1px solid hsl(var(--primary) / 0.5);
-    pointer-events: none;
-  }
-
+  .cyber-card::before,
   .cyber-card::after {
     content: "";
-    display: var(--theme-decoration-display);
+    display: none;
     position: absolute;
-    bottom: 0;
-    right: 0;
-    width: var(--theme-decoration-size);
-    height: var(--theme-decoration-size);
-    border-bottom: 1px solid hsl(var(--primary) / 0.5);
-    border-right: 1px solid hsl(var(--primary) / 0.5);
     pointer-events: none;
   }
 

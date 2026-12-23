@@ -1,0 +1,240 @@
+/*
+ * Per-World Hover Signatures & Delegated Pointer Tracking Surface
+ * - Nixie & Tactical consume --mx / --my updated by shared/utils/panelHover.ts
+ * - Arcade & Daylight stay pure CSS (no pointer tracking)
+ * Never apply overflow: hidden on .sl-panel; clipping stays isolated on .sl-hover-fx.
+ */
+
+.sl-panel[data-sl-track] {
+  position: relative;
+}
+
+.sl-hover-fx {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+  z-index: 1;
+}
+
+.sl-hover-fx[data-active] {
+  opacity: 1;
+}
+
+.sl-hover-fx::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform: translate3d(var(--mx, 0px), var(--my, 0px), 0) translate(-50%, -50%);
+}
+
+[data-theme="arcade"] .sl-hover-fx,
+[data-theme="daylight"] .sl-hover-fx {
+  display: none;
+}
+
+/* ====== World 1: Nixie — Tungsten Specular & Neon Indicator ====== */
+[data-theme="nixie"] .sl-hover-fx::before {
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse,
+    hsl(var(--nixie-core) / 0.085),
+    hsl(var(--nixie-glow) / 0.03) 45%,
+    transparent 72%
+  );
+}
+
+[data-theme="nixie"] .sl-nav-item {
+  position: relative;
+}
+
+[data-theme="nixie"] .sl-nav-item::after {
+  content: "";
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transform: translateY(-50%);
+  background: hsl(var(--nixie-glow));
+  opacity: 0.25;
+  box-shadow: 0 0 0 transparent;
+  transition: opacity 160ms ease-out, box-shadow 160ms ease-out;
+  pointer-events: none;
+}
+
+[data-theme="nixie"] .sl-nav-item:hover::after,
+[data-theme="nixie"] .sl-nav-item[aria-current="page"]::after {
+  opacity: 1;
+  box-shadow:
+    0 0 6px hsl(var(--nixie-glow) / 0.85),
+    0 0 12px hsl(var(--nixie-glow) / 0.42);
+}
+
+[data-theme="nixie"] .sl-sidebar.w-16 .sl-nav-item::after {
+  display: none;
+}
+
+[data-theme="nixie"] button.bg-primary,
+[data-theme="nixie"] a.bg-primary {
+  transition:
+    background-color 160ms ease-out,
+    border-color 160ms ease-out,
+    box-shadow 160ms ease-out,
+    filter 160ms ease-out;
+}
+
+[data-theme="nixie"] button.bg-primary:hover:not(:disabled),
+[data-theme="nixie"] a.bg-primary:hover {
+  filter: brightness(1.06);
+  box-shadow:
+    0 0 14px hsl(var(--nixie-glow) / 0.28),
+    inset 0 1px 0 rgb(255 244 218 / 0.34),
+    0 2px 6px rgb(0 0 0 / 0.44);
+}
+
+[data-theme="nixie"] .sl-nixie-tube {
+  transition: filter 140ms ease-out;
+}
+
+[data-theme="nixie"] .sl-nixie-tube:hover {
+  filter: brightness(1.12);
+}
+
+/* ====== World 2: Tactical — Hollow Optical Targeting Crosshair ====== */
+[data-theme="tactical"] .sl-hover-fx::before {
+  width: 28px;
+  height: 28px;
+  opacity: 0.34;
+  background:
+    linear-gradient(
+      to right,
+      hsl(var(--primary)) 0 11px,
+      transparent 11px 17px,
+      hsl(var(--primary)) 17px 28px
+    ) center / 28px 1px no-repeat,
+    linear-gradient(
+      to bottom,
+      hsl(var(--primary)) 0 11px,
+      transparent 11px 17px,
+      hsl(var(--primary)) 17px 28px
+    ) center / 1px 28px no-repeat;
+}
+
+[data-theme="tactical"] .sl-panel:hover::before,
+[data-theme="tactical"] .sl-panel:hover::after {
+  border-color: hsl(var(--primary));
+  box-shadow: 0 0 12px hsl(var(--primary) / 0.72);
+}
+
+[data-theme="tactical"] .sl-nav-item {
+  position: relative;
+}
+
+[data-theme="tactical"] .sl-nav-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 0;
+  height: 2px;
+  transform: translateY(-50%);
+  background: hsl(var(--primary));
+  box-shadow: 0 0 8px hsl(var(--primary) / 0.75);
+  transition: width 140ms ease-out;
+  pointer-events: none;
+}
+
+[data-theme="tactical"] .sl-nav-item:hover::before,
+[data-theme="tactical"] .sl-nav-item[aria-current="page"]::before {
+  width: 6px;
+}
+
+/* ====== World 3: Arcade — Discrete Stepped Cabinet CSS ====== */
+[data-theme="arcade"] .sl-panel[data-sl-track] {
+  transition: border-color 120ms steps(2), box-shadow 120ms steps(2);
+}
+
+[data-theme="arcade"] .sl-panel[data-sl-track]:hover {
+  border-color: hsl(var(--primary) / 0.85);
+  box-shadow:
+    inset 2px 2px 0 hsl(260 100% 88% / 0.24),
+    inset -2px -2px 0 rgb(7 4 17 / 0.65),
+    5px 5px 0 rgb(7 4 17 / 0.92);
+}
+
+[data-theme="arcade"] .sl-nav-item {
+  position: relative;
+}
+
+[data-theme="arcade"] .sl-nav-item:hover::after,
+[data-theme="arcade"] .sl-nav-item[aria-current="page"]::after {
+  content: "▶";
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-family: var(--font-display);
+  font-size: 10px;
+  line-height: 1;
+  color: hsl(var(--brand-secondary));
+  pointer-events: none;
+}
+
+[data-theme="arcade"] .sl-sidebar.w-16 .sl-nav-item::after {
+  display: none;
+}
+
+[data-theme="arcade"] button.bg-primary:active:not(:disabled),
+[data-theme="arcade"] a.bg-primary:active {
+  transform: translateY(2px);
+}
+
+/* ====== World 4: Daylight — Swiss Precision Registration ====== */
+[data-theme="daylight"] .sl-panel[data-sl-track]:hover {
+  border-color: hsl(var(--primary) / 0.45);
+  box-shadow:
+    inset 3px 0 0 hsl(var(--primary)),
+    0 4px 12px rgb(24 45 80 / 0.08);
+}
+
+[data-theme="daylight"] .sl-nav-item {
+  position: relative;
+}
+
+[data-theme="daylight"] .sl-nav-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: hsl(var(--primary));
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+  pointer-events: none;
+}
+
+[data-theme="daylight"] .sl-nav-item:hover::before,
+[data-theme="daylight"] .sl-nav-item[aria-current="page"]::before {
+  opacity: 1;
+}
+
+[data-theme="daylight"] button.bg-primary:active:not(:disabled),
+[data-theme="daylight"] a.bg-primary:active {
+  transform: translateY(1px);
+}
+
+@media (prefers-reduced-motion: reduce), (hover: none) {
+  .sl-hover-fx {
+    display: none;
+  }
+}
