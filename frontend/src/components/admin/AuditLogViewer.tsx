@@ -262,7 +262,7 @@ export function AuditLogViewer() {
                       <td className="whitespace-nowrap px-3 py-3 first:pl-0 font-mono text-xs text-muted-foreground tabular-nums">
                         {new Date(item.created_at).toLocaleString(uiLocale())}
                       </td>
-                      <td className="max-w-48 break-all px-3 py-3 text-xs">
+                      <td className="whitespace-nowrap px-3 py-3 text-xs">
                         {item.actor_email || (
                           <span className="text-muted-foreground">{t("auth:auditLogSystemActor")}</span>
                         )}

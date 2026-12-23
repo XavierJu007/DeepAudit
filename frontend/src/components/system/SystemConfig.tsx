@@ -387,8 +387,7 @@ export function SystemConfig() {
             <Button onClick={loadConfig} size="sm" variant="outline">{translate("common:retry")}</Button>
           </div>
         ) : (
-          <div className="flex items-center gap-4">
-            <Info className="h-5 w-5 text-sky-700 dark:text-sky-400" />
+          <div className="flex items-center gap-2">
             <span className="font-mono text-sm">
               {isConfigured ? (
                 <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-2">

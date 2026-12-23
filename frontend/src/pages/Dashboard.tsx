@@ -399,10 +399,10 @@ export default function Dashboard() {
                 </p>
               </div>
             </div>
-            <div className="hidden md:flex items-center gap-1.5 pl-5 font-mono text-[11px] tabular-nums text-muted-foreground">
-              <span>{activeRulesValue}</span>
-              <span aria-hidden="true" className="text-border-strong">/</span>
-              <span>{activeTemplatesValue}</span>
+            <div className="hidden md:flex items-center gap-3 pl-5 font-mono text-[11px] tabular-nums text-muted-foreground">
+              <span>{translate("common:auditRules")} {activeRulesValue}</span>
+              <span aria-hidden="true" className="text-border-strong">·</span>
+              <span>{translate("common:promptTemplate")} {activeTemplatesValue}</span>
             </div>
           </div>
         </section>
