@@ -379,40 +379,38 @@ export function SystemConfig() {
   return (
     <fieldset disabled={loading || saving || testingLLM} aria-busy={loading || saving} className="space-y-6 min-w-0">
       {/* Status Bar */}
-      <div className={`cyber-card p-4 ${configLoadError ? 'border-destructive/50' : isConfigured ? 'border-emerald-500/30' : 'border-amber-500/30'}`}>
-        <div className="flex items-center justify-between flex-wrap gap-4">
-          {configLoadError ? (
-            <div role="alert" className="flex items-center gap-3 text-sm">
-              <AlertCircle className="h-5 w-5 shrink-0 text-destructive" />
-              <span>{translate("system:configLoadFailed")}</span>
-              <Button onClick={loadConfig} size="sm" variant="outline">{translate("common:retry")}</Button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-4">
-              <Info className="h-5 w-5 text-sky-700 dark:text-sky-400" />
-              <span className="font-mono text-sm">
-                {isConfigured ? (
-                  <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-2">
-                    <CheckCircle2 className="h-4 w-4" /> {serverKey ? translate("system:envConfigured") : translate("system:providerConfigured", { provider: translate(`system:provider_${llm.llmProvider}`, { defaultValue: currentProvider?.name ?? llm.llmProvider }) })}
-                  </span>
-                ) : (
-                  <span className="text-amber-700 dark:text-amber-400 flex items-center gap-2">
-                    <AlertCircle className="h-4 w-4" /> {translate(requiresUrl ? "system:baseUrlRequired" : "system:configureAnLlmApiKey")}
-                  </span>
-                )}
-              </span>
-            </div>
-          )}
-          <div className="flex gap-2">
-            {(hasChanges || configLoadError) && (
-              <Button onClick={saveConfig} disabled={configLoadError} size="sm" className="cyber-btn-primary h-8">
-                <Save className="w-3 h-3 mr-2" /> {translate("common:save")}
-              </Button>
-            )}
-            <Button onClick={resetConfig} disabled={configLoadError} variant="outline" size="sm" className="cyber-btn-ghost h-8">
-              <RotateCcw className="w-3 h-3 mr-2" /> {translate("common:reset")}
-            </Button>
+      <div className="flex items-center justify-between flex-wrap gap-4 border-b border-border/60 pb-4">
+        {configLoadError ? (
+          <div role="alert" className="flex items-center gap-3 text-sm">
+            <AlertCircle className="h-5 w-5 shrink-0 text-destructive" />
+            <span>{translate("system:configLoadFailed")}</span>
+            <Button onClick={loadConfig} size="sm" variant="outline">{translate("common:retry")}</Button>
           </div>
+        ) : (
+          <div className="flex items-center gap-4">
+            <Info className="h-5 w-5 text-sky-700 dark:text-sky-400" />
+            <span className="font-mono text-sm">
+              {isConfigured ? (
+                <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4" /> {serverKey ? translate("system:envConfigured") : translate("system:providerConfigured", { provider: translate(`system:provider_${llm.llmProvider}`, { defaultValue: currentProvider?.name ?? llm.llmProvider }) })}
+                </span>
+              ) : (
+                <span className="text-amber-700 dark:text-amber-400 flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4" /> {translate(requiresUrl ? "system:baseUrlRequired" : "system:configureAnLlmApiKey")}
+                </span>
+              )}
+            </span>
+          </div>
+        )}
+        <div className="flex gap-2">
+          {(hasChanges || configLoadError) && (
+            <Button onClick={saveConfig} disabled={configLoadError} size="sm" className="cyber-btn-primary h-8">
+              <Save className="w-3 h-3 mr-2" /> {translate("common:save")}
+            </Button>
+          )}
+          <Button onClick={resetConfig} disabled={configLoadError} variant="outline" size="sm" className="cyber-btn-ghost h-8">
+            <RotateCcw className="w-3 h-3 mr-2" /> {translate("common:reset")}
+          </Button>
         </div>
       </div>
 
@@ -433,8 +431,8 @@ export function SystemConfig() {
         </TabsList>
 
         {/* LLM Config */}
-        <TabsContent value="llm" className="space-y-6">
-          <div className="cyber-card p-6 space-y-6">
+        <TabsContent value="llm" className="space-y-8">
+          <div className="space-y-6">
             {/* Provider Selection */}
             <div className="space-y-2">
               <Label className="text-xs font-bold text-muted-foreground uppercase">{translate("system:selectLlmProvider")}</Label>
@@ -569,7 +567,7 @@ export function SystemConfig() {
             </div>
 
             {/* Test Connection */}
-            <div className="pt-4 border-t border-border border-dashed flex items-center justify-between flex-wrap gap-4">
+            <div className="pt-5 border-t border-border/60 flex items-center justify-between flex-wrap gap-4">
               <div className="text-sm">
                 <span className="font-bold text-foreground">{translate("system:testConnection")}</span>
                 <span className="text-muted-foreground ml-2">{translate("system:verifyYourConfiguration")}</span>
@@ -593,7 +591,7 @@ export function SystemConfig() {
               </Button>
             </div>
             {llmTestResult && (
-              <div className={`p-3 rounded-lg ${llmTestResult.success ? 'bg-emerald-500/10 border border-emerald-500/30' : 'bg-rose-500/10 border border-rose-500/30'}`}>
+              <div className={`border-l-2 pl-3 py-1 ${llmTestResult.success ? 'border-emerald-500/60' : 'border-rose-500/60'}`}>
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-sm">
                     {llmTestResult.success ? (
@@ -667,7 +665,7 @@ export function SystemConfig() {
                       {llmTestResult.debug.api_response && (
                         <div className="mt-2">
                           <div className="font-bold text-amber-700 dark:text-amber-400">{translate("system:apiResponse")}</div>
-                          <pre className="mt-1 p-2 bg-amber-500/10 border border-amber-500/30 rounded text-xs overflow-x-auto">
+                          <pre className="mt-1 p-2.5 bg-amber-500/10 border-l-2 border-amber-500/50 rounded-r text-xs overflow-x-auto">
                             {String(llmTestResult.debug.api_response)}
                           </pre>
                         </div>
@@ -695,7 +693,7 @@ export function SystemConfig() {
             )}
 
             {/* Advanced Parameters */}
-            <details open className="pt-4 border-t border-border border-dashed">
+            <details open className="pt-5 border-t border-border/60">
               <summary className="font-bold uppercase cursor-pointer hover:text-primary text-muted-foreground text-sm">{translate("system:advancedParameters")}</summary>
 
               {/* LLM基础参数 */}
@@ -810,7 +808,7 @@ export function SystemConfig() {
           </div>
 
           {/* Role Model Routing & Budget Guardrails */}
-          <div className="cyber-card p-6 space-y-5">
+          <div className="pt-8 border-t border-border/60 space-y-5">
             <div className="space-y-1">
               <h3 className="text-sm font-bold uppercase tracking-wider text-foreground">
                 {translate("system:roleRoutingTitle")}
@@ -820,13 +818,13 @@ export function SystemConfig() {
               </p>
             </div>
 
-            <div className="space-y-3">
+            <div className="space-y-1">
               {ROLE_KEYS.map(role => {
                 const entry = llm.roleRouting?.[role] ?? DEFAULT_ROLE_ROUTING[role];
                 return (
                   <div
                     key={role}
-                    className="grid grid-cols-1 md:grid-cols-[9rem_1fr_13rem] items-center gap-3 rounded-lg border border-border bg-muted/30 p-3"
+                    className="grid grid-cols-1 md:grid-cols-[9rem_1fr_13rem] items-center gap-3 py-1.5"
                   >
                     <Label
                       htmlFor={`role-model-${role}`}
@@ -871,7 +869,7 @@ export function SystemConfig() {
               })}
             </div>
 
-            <div className="pt-4 border-t border-border border-dashed space-y-3">
+            <div className="pt-5 border-t border-border/60 space-y-3">
               <span className="text-xs text-muted-foreground uppercase font-semibold">
                 {translate("system:budgetGuardrailsTitle")}
               </span>
@@ -940,7 +938,7 @@ export function SystemConfig() {
 
         {/* Analysis Parameters */}
         <TabsContent value="analysis" className="space-y-6">
-          <div className="cyber-card p-6 space-y-6">
+          <div className="space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
                 <Label htmlFor="maxAnalyzeFiles" className="text-xs font-bold text-muted-foreground uppercase">{translate("system:maximumFilesToAnalyze")}</Label>
@@ -990,8 +988,8 @@ export function SystemConfig() {
         </TabsContent>
 
         {/* Git Integration */}
-        <TabsContent value="git" className="space-y-6">
-          <div className="cyber-card p-6 space-y-6">
+        <TabsContent value="git" className="space-y-8">
+          <div className="space-y-6">
             <div className="space-y-2">
               <Label htmlFor="githubToken" className="text-xs font-bold text-muted-foreground uppercase">{translate("system:githubTokenOptional")}</Label>
               <Input id="githubToken"
@@ -1061,37 +1059,30 @@ export function SystemConfig() {
                 className="h-10 cyber-input"
               />
             </div>
-            <div className="bg-muted border border-border p-4 rounded-lg text-xs">
-              <p className="font-bold text-muted-foreground flex items-center gap-2 mb-2">
-                <Info className="w-4 h-4 text-sky-400" />
+            <div className="border-l-2 border-border-strong pl-3.5 py-0.5 text-xs space-y-1 text-muted-foreground">
+              <p className="font-semibold text-foreground flex items-center gap-1.5">
+                <Info className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400" />
                 {translate("common:tip")}
               </p>
-              <p className="text-muted-foreground">{translate("system:publicRepositoriesDoNotRequireAToken")}</p>
-              <p className="text-muted-foreground">{translate("system:privateRepositoriesRequireATokenForTheirHostingPlatform")}</p>
+              <p>{translate("system:publicRepositoriesDoNotRequireAToken")}</p>
+              <p>{translate("system:privateRepositoriesRequireATokenForTheirHostingPlatform")}</p>
             </div>
           </div>
 
           {/* SSH Key Management */}
-          <div className="cyber-card p-6 space-y-4">
+          <div className="pt-8 border-t border-border/60 space-y-5">
             <div className="flex items-center gap-3 mb-2">
               <Key className="w-5 h-5 text-emerald-400" />
               <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("system:sshKeys")}</h3>
             </div>
 
-            <div className="flex items-start gap-3 p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-lg">
-              <div className="flex-shrink-0 mt-0.5">
-                <div className="w-8 h-8 rounded-lg bg-emerald-500/20 flex items-center justify-center">
-                  <Key className="w-4 h-4 text-emerald-400" />
-                </div>
-              </div>
-              <div className="flex-1 min-w-0">
-                <p className="text-sm text-foreground font-medium mb-1">
-                  {translate("system:accessGitRepositoriesOverSsh")}
-                </p>
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  {translate("system:generateAnSshKeyPairAndAddThePublic")}
-                </p>
-              </div>
+            <div className="border-l-2 border-emerald-500/50 pl-3.5 py-0.5 space-y-1">
+              <p className="text-sm text-foreground font-medium">
+                {translate("system:accessGitRepositoriesOverSsh")}
+              </p>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                {translate("system:generateAnSshKeyPairAndAddThePublic")}
+              </p>
             </div>
 
             {!sshKey.has_key ? (
@@ -1145,13 +1136,13 @@ export function SystemConfig() {
 
                   {/* 显示指纹 */}
                   {sshKey.fingerprint && (
-                    <div className="p-3 bg-muted/50 rounded border border-border">
-                      <Label className="text-xs font-bold text-muted-foreground uppercase mb-1 block">
+                    <div className="space-y-1">
+                      <Label className="text-xs font-bold text-muted-foreground uppercase block">
                         {translate("system:publicKeyFingerprintSha256")}
                       </Label>
-                      <code className="text-xs text-emerald-400 font-mono break-all">
-                        {sshKey.fingerprint}
-                      </code>
+                      <pre className="px-3 py-2 bg-surface-sunken rounded-md text-xs text-emerald-700 dark:text-emerald-400 font-mono break-all whitespace-pre-wrap">
+                        <code>{sshKey.fingerprint}</code>
+                      </pre>
                     </div>
                   )}
 
@@ -1161,7 +1152,7 @@ export function SystemConfig() {
                 </div>
 
                 {/* Test SSH Connection */}
-                <div className="space-y-2 pt-4 border-t border-border">
+                <div className="space-y-2 pt-5 border-t border-border/60">
                   <Label className="text-xs font-bold text-muted-foreground uppercase">
                     {translate("system:testSshConnection")}
                   </Label>
@@ -1194,7 +1185,7 @@ export function SystemConfig() {
                 </div>
 
                 {/* Delete Key and Clear Known Hosts */}
-                <div className="flex justify-end gap-2 pt-4 border-t border-border">
+                <div className="flex justify-end gap-2 pt-5 border-t border-border/60">
                   {isAdmin && (
                     <Button
                       variant="outline"
@@ -1242,8 +1233,8 @@ export function SystemConfig() {
 
       {/* Floating Save Button */}
       {hasChanges && (
-        <div className="fixed bottom-6 right-6 cyber-card p-4 z-50">
-          <Button onClick={saveConfig} disabled={configLoadError} className="cyber-btn-primary h-12">
+        <div className="fixed bottom-6 right-6 z-50">
+          <Button onClick={saveConfig} disabled={configLoadError} className="cyber-btn-primary h-10 px-5 shadow-lg">
             <Save className="w-4 h-4 mr-2" /> {translate("system:saveAllChanges")}
           </Button>
         </div>

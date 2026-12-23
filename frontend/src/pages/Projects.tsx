@@ -29,7 +29,6 @@ import {
   Users,
   Code,
   Shield,
-  Activity,
   Upload,
   FileText,
   AlertCircle,
@@ -767,67 +766,50 @@ export default function Projects() {
       </Dialog>
 
       {/* Stats Section */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 relative z-10">
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate(hasFilters ? "projects:matchingProjects" : "projects:totalProjects")}</p>
-              <p className="stat-value">{ready ? total : "—"}</p>
-            </div>
-            <div className="stat-icon text-primary">
-              <Code className="w-6 h-6" />
-            </div>
-          </div>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-y-4 md:gap-y-0 md:divide-x md:divide-border/50 border-y border-border/60 py-4 relative z-10">
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate(hasFilters ? "projects:matchingProjects" : "projects:totalProjects")}</p>
+          <p className="stat-value tabular-nums">{ready ? total : "—"}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("common:activeProjects")}</p>
-              <p className="stat-value">{ready ? total : "—"}</p>
-            </div>
-            <div className="stat-icon text-emerald-700 dark:text-emerald-400">
-              <Activity className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("common:activeProjects")}</p>
+          <p className="stat-value tabular-nums text-emerald-700 dark:text-emerald-400">{ready ? total : "—"}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("projects:repositoriesOnPage")}</p>
-              <p className="stat-value">{ready ? projects.filter(isRepositoryProject).length : "—"}</p>
-            </div>
-            <div className="stat-icon text-sky-700 dark:text-sky-400">
-              <GitBranch className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("projects:repositoriesOnPage")}</p>
+          <p className="stat-value tabular-nums text-sky-700 dark:text-sky-400">{ready ? projects.filter(isRepositoryProject).length : "—"}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("projects:zipUploadsOnPage")}</p>
-              <p className="stat-value">{ready ? projects.filter(isZipProject).length : "—"}</p>
-            </div>
-            <div className="stat-icon text-amber-700 dark:text-amber-400">
-              <Upload className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("projects:zipUploadsOnPage")}</p>
+          <p className="stat-value tabular-nums text-amber-700 dark:text-amber-400">{ready ? projects.filter(isZipProject).length : "—"}</p>
         </div>
       </div>
 
       {/* Search and Filter */}
-      <div className="cyber-card p-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center relative z-10">
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center relative z-10">
         {isAdmin && (
-          <div className="flex gap-1 rounded-lg border border-border bg-muted p-1">
-            {(["all", "mine"] as const).map(value => (
-              <Button key={value} size="sm" variant="ghost" aria-pressed={scope === value}
-                className="h-8 flex-1 rounded px-3 text-xs motion-reduce:transition-none aria-pressed:bg-primary aria-pressed:text-primary-foreground"
-                onClick={() => { setScope(value); setPage(1); }}>
-                {translate(value === "all" ? "projects:allProjects" : "projects:myProjects")}
-              </Button>
-            ))}
+          <div className="flex items-center gap-4 border-b border-border/60 sm:mr-2">
+            {(["all", "mine"] as const).map(value => {
+              const active = scope === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => { setScope(value); setPage(1); }}
+                  className={`-mb-px whitespace-nowrap border-b-2 px-1 pb-2 pt-1.5 text-xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    active
+                      ? "border-primary font-medium text-foreground"
+                      : "border-transparent text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {translate(value === "all" ? "projects:allProjects" : "projects:myProjects")}
+                </button>
+              );
+            })}
           </div>
         )}
         <div className="min-w-48 flex-1 relative">
@@ -863,14 +845,14 @@ export default function Projects() {
       </div>
 
       {/* Project List */}
-      <div aria-busy={listStatus === "loading"} className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 relative z-10">
+      <div aria-busy={listStatus === "loading"} className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-0 relative z-10">
         {listStatus === "loading" ? (
           <div role="status" className="col-span-full py-16 text-center space-y-4">
             <div className="loading-spinner mx-auto" />
             <p className="text-muted-foreground text-sm">{translate("projects:loadingProjectData")}</p>
           </div>
         ) : listStatus === "error" ? (
-          <div className="col-span-full cyber-card p-8 text-center space-y-4">
+          <div className="col-span-full py-16 text-center space-y-4">
             <p role="alert">{translate("common:couldNotLoadProjects")}</p>
             <Button variant="outline" className="cyber-btn-outline" onClick={refreshProjects}>{translate("common:retry")}</Button>
           </div>
@@ -878,44 +860,42 @@ export default function Projects() {
           projects.map((project) => {
             const caps = getProjectCapabilities(project, user);
             const role = getProjectRole(project, user);
-            return <div key={project.id} className="cyber-card flex flex-col h-full group">
-              {/* Card Header */}
-              <div className="p-4 border-b border-border bg-muted/50 flex justify-between items-start">
-                <div className="flex items-center space-x-3">
-                  <div className="w-10 h-10 border border-border bg-muted rounded flex items-center justify-center text-muted-foreground">
-                    {getRepositoryIcon(project.repository_type)}
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-base text-foreground group-hover:text-primary transition-colors">
-                      <Link to={`/projects/${project.id}`}>
-                        {project.name}
-                      </Link>
-                    </h3>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <Badge className={`cyber-badge ${project.is_active ? 'cyber-badge-success' : 'cyber-badge-muted'}`}>
-                        {project.is_active ? translate("common:activeStatus") : translate("common:pausedStatus")}
-                      </Badge>
-                      <Badge className={`cyber-badge ${isRepositoryProject(project) ? 'cyber-badge-info' : 'cyber-badge-warning'}`}>
-                        {getSourceTypeBadge(project.source_type)}
-                      </Badge>
-                      {role && <Badge className="cyber-badge-primary px-2 py-1 text-xs">{translate(projectRoleLabels[role])}</Badge>}
-                    </div>
+            const languages: string[] = project.programming_languages ? JSON.parse(project.programming_languages) : [];
+            return <div key={project.id} className="flex flex-col h-full group border-b border-border/60 py-5 -mx-2 px-2 rounded-md transition-colors hover:bg-surface-hover/25">
+              {/* Header */}
+              <div className="flex items-start gap-2.5 min-w-0">
+                <span className="mt-0.5 shrink-0 text-muted-foreground">{getRepositoryIcon(project.repository_type)}</span>
+                <div className="min-w-0 flex-1">
+                  <h3 className="font-semibold text-base text-foreground group-hover:text-primary transition-colors truncate">
+                    <Link to={`/projects/${project.id}`}>
+                      {project.name}
+                    </Link>
+                  </h3>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <span className={`inline-flex items-center gap-1.5 font-medium ${project.is_active ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'}`}>
+                      <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${project.is_active ? 'bg-emerald-500' : 'bg-muted-foreground/60'}`} />
+                      {project.is_active ? translate("common:activeStatus") : translate("common:pausedStatus")}
+                    </span>
+                    <span className={`font-medium ${isRepositoryProject(project) ? 'text-sky-700 dark:text-sky-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                      {getSourceTypeBadge(project.source_type)}
+                    </span>
+                    {role && <span className="font-medium text-primary">{translate(projectRoleLabels[role])}</span>}
                   </div>
                 </div>
               </div>
 
-              {/* Card Body */}
-              <div className="p-4 flex-1 space-y-3">
+              {/* Body */}
+              <div className="mt-3 flex-1 space-y-2.5">
                 {project.description && (
-                  <p className="text-sm text-muted-foreground font-mono line-clamp-2 border-l-2 border-border pl-2">
+                  <p className="text-sm text-muted-foreground line-clamp-2">
                     {project.description}
                   </p>
                 )}
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   {project.repository_url && (
-                    <div className="flex items-center text-xs font-mono text-muted-foreground bg-muted p-2 border border-border rounded">
-                      <GitBranch className="w-3 h-3 mr-2 flex-shrink-0 text-muted-foreground" />
+                    <div className="flex items-center text-xs font-mono text-muted-foreground min-w-0">
+                      <GitBranch className="w-3 h-3 mr-1.5 shrink-0 text-muted-foreground" />
                       <a
                         href={project.repository_url}
                         target="_blank"
@@ -927,7 +907,7 @@ export default function Projects() {
                     </div>
                   )}
 
-                  <div className="flex justify-between items-center text-xs font-mono text-muted-foreground">
+                  <div className="flex justify-between items-center text-xs font-mono text-muted-foreground tabular-nums">
                     <span className="flex items-center"><Calendar className="w-3 h-3 mr-1" /> {formatDate(project.created_at)}</span>
                     {project.owner_id !== user?.id && (
                       <span className="ml-3 flex min-w-0 items-center gap-1" title={translate("projects:owner")}>
@@ -938,67 +918,65 @@ export default function Projects() {
                   </div>
                 </div>
 
-                {project.programming_languages && (
-                  <div className="flex flex-wrap gap-1">
-                    {JSON.parse(project.programming_languages).slice(0, 4).map((lang: string) => (
-                      <span key={lang} className="text-xs font-mono font-bold border border-primary/30 px-1.5 py-0.5 bg-primary/10 text-primary rounded">
+                {languages.length > 0 && (
+                  <div className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px] font-mono font-semibold">
+                    {languages.slice(0, 4).map((lang: string) => (
+                      <span key={lang} className="text-primary">
                         {lang.toUpperCase()}
                       </span>
                     ))}
-                    {JSON.parse(project.programming_languages).length > 4 && (
-                      <span className="text-xs font-mono font-bold border border-border px-1.5 py-0.5 bg-muted text-muted-foreground rounded">
-                        +{JSON.parse(project.programming_languages).length - 4}
+                    {languages.length > 4 && (
+                      <span className="text-muted-foreground">
+                        +{languages.length - 4}
                       </span>
                     )}
                   </div>
                 )}
               </div>
 
-              {/* Card Footer */}
-              <div className="flex flex-wrap gap-2 border-t border-border bg-muted/50 p-4">
-                <Button asChild variant="outline" className="w-full cyber-btn-outline h-8 text-xs">
+              {/* Footer */}
+              <div className="mt-auto pt-4 flex flex-wrap items-center gap-2">
+                <Button asChild variant="ghost" size="sm" className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground">
                   <Link to={`/projects/${project.id}`}>
-                    <Code className="w-3 h-3 mr-2" />
+                    <Code className="w-3.5 h-3.5 mr-1.5" />
                     {translate("common:viewDetails")}
-                    <ArrowUpRight className="w-3 h-3 ml-auto" />
+                    <ArrowUpRight className="w-3 h-3 ml-1" />
                   </Link>
                 </Button>
                 {caps.can_scan && (
-                  <Button size="sm" className="cyber-btn-primary h-8 flex-1 text-xs" onClick={() => handleCreateTask(project.id)}>
-                    <Shield className="w-3 h-3 mr-2" />
+                  <Button size="sm" className="cyber-btn-primary h-8 ml-auto text-xs" onClick={() => handleCreateTask(project.id)}>
+                    <Shield className="w-3.5 h-3.5 mr-1.5" />
                     {translate("projects:audit")}
                   </Button>
                 )}
                 {caps.can_edit && (
-                  <Button size="sm" variant="outline" aria-label={translate("projects:editProjectSettings")} className="cyber-btn-ghost h-8 w-12 px-0" onClick={() => handleEditClick(project)}>
-                    <Edit className="w-3 h-3" />
+                  <Button size="sm" variant="ghost" aria-label={translate("projects:editProjectSettings")} className={`h-8 w-8 p-0 text-muted-foreground hover:text-foreground ${!caps.can_scan ? 'ml-auto' : ''}`} onClick={() => handleEditClick(project)}>
+                    <Edit className="w-3.5 h-3.5" />
                   </Button>
                 )}
                 {caps.can_delete && (
-                  <Button size="sm" variant="outline" aria-label={translate("projects:moveProjectToRecycleBin", { name: project.name })} className="cyber-btn-ghost h-8 w-12 px-0 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-500/30" onClick={() => handleDeleteClick(project)}>
-                    <Trash2 className="w-3 h-3" />
+                  <Button size="sm" variant="ghost" aria-label={translate("projects:moveProjectToRecycleBin", { name: project.name })} className={`h-8 w-8 p-0 text-muted-foreground hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 ${!caps.can_scan && !caps.can_edit ? 'ml-auto' : ''}`} onClick={() => handleDeleteClick(project)}>
+                    <Trash2 className="w-3.5 h-3.5" />
                   </Button>
                 )}
               </div>
             </div>;
           })
         ) : (
-          <div className="col-span-full">
-            <div className="cyber-card p-16 text-center border-dashed">
-              <Code className="w-16 h-16 text-muted-foreground mx-auto mb-4" />
-              <h3 className="text-xl font-bold text-foreground mb-2">
-                {hasFilters ? translate("projects:noMatches") : translate("projects:noProjectsYet")}
-              </h3>
-              <p className="text-muted-foreground font-mono mb-6">
-                {hasFilters ? translate("audit:tryChangingYourSearchOrFilters") : translate("projects:initializeYourFirstProjectToGetStarted")}
-              </p>
-              {!hasFilters && (
-                <Button onClick={() => handleCreateDialogOpenChange(true)} className="cyber-btn-primary">
-                  <Plus className="w-4 h-4 mr-2" />
-                  {translate("projects:initializeProject")}
-                </Button>
-              )}
-            </div>
+          <div className="col-span-full py-16 text-center">
+            <Code className="w-12 h-12 text-muted-foreground/70 mx-auto mb-4" />
+            <h3 className="text-lg font-semibold text-foreground mb-2">
+              {hasFilters ? translate("projects:noMatches") : translate("projects:noProjectsYet")}
+            </h3>
+            <p className="text-sm text-muted-foreground mb-6">
+              {hasFilters ? translate("audit:tryChangingYourSearchOrFilters") : translate("projects:initializeYourFirstProjectToGetStarted")}
+            </p>
+            {!hasFilters && (
+              <Button onClick={() => handleCreateDialogOpenChange(true)} className="cyber-btn-primary">
+                <Plus className="w-4 h-4 mr-2" />
+                {translate("projects:initializeProject")}
+              </Button>
+            )}
           </div>
         )}
       </div>

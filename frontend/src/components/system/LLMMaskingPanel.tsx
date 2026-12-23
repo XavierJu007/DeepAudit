@@ -176,14 +176,12 @@ export function LLMMaskingPanel({
   const StatusIcon = isForced ? Lock : effectiveEnabled ? ShieldCheck : ShieldOff;
 
   return (
-    <div className="space-y-6">
-      {/* Header & Enforcement Notice */}
-      <div className="cyber-card p-6 space-y-4">
+    <div className="divide-y divide-border/60">
+      {/* Header & Master Switch */}
+      <div className="pb-6 space-y-5">
         <div className="flex items-start justify-between flex-wrap gap-4">
           <div className="flex items-start gap-3 min-w-0">
-            <div className="shrink-0 mt-0.5 rounded-md border border-primary/30 bg-primary/10 p-2 text-primary">
-              <Shield className="h-5 w-5" />
-            </div>
+            <Shield className="h-5 w-5 text-primary shrink-0 mt-0.5" />
             <div className="min-w-0 space-y-1">
               <h3 className="text-base font-bold uppercase tracking-wider text-foreground">
                 {translate("system:maskingTitle")}
@@ -215,10 +213,10 @@ export function LLMMaskingPanel({
         {(isForced || isServerDisabled) && (
           <div
             role="note"
-            className={`flex items-start gap-2.5 rounded-md border p-3 text-xs ${
+            className={`flex items-start gap-2.5 border-l-2 pl-3.5 py-1 text-xs ${
               isForced
-                ? "border-primary/30 bg-primary/10 text-foreground"
-                : "border-warning/40 bg-warning/10 text-foreground"
+                ? "border-primary/60 text-foreground"
+                : "border-warning/60 text-foreground"
             }`}
           >
             {isForced ? (
@@ -238,7 +236,7 @@ export function LLMMaskingPanel({
         )}
 
         {/* Master Switch */}
-        <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-surface-sunken p-4">
+        <div className="flex items-center justify-between gap-4 pt-2">
           <div className="space-y-1 min-w-0">
             <Label htmlFor="masking-enabled" className="text-sm font-semibold text-foreground">
               {translate("system:maskingEnabledLabel")}
@@ -257,9 +255,9 @@ export function LLMMaskingPanel({
       </div>
 
       {/* Category Controls */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div className="py-6 grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-0 lg:divide-x lg:divide-border/50">
         {/* Secrets */}
-        <div className="cyber-card p-6 space-y-4">
+        <div className="space-y-4 lg:pr-8">
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <Label htmlFor="masking-secrets" className="text-sm font-semibold text-foreground">
@@ -276,7 +274,7 @@ export function LLMMaskingPanel({
               onCheckedChange={checked => patchConfig({ secrets: checked })}
             />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-border border-dashed">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-border/40">
             {SECRET_CATEGORIES.map(({ key, labelKey }) => {
               const id = `masking-cat-${key}`;
               return (
@@ -300,7 +298,7 @@ export function LLMMaskingPanel({
         </div>
 
         {/* Personal Information (PII) */}
-        <div className="cyber-card p-6 space-y-4">
+        <div className="space-y-4 lg:pl-8">
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <Label htmlFor="masking-personal" className="text-sm font-semibold text-foreground">
@@ -317,7 +315,7 @@ export function LLMMaskingPanel({
               onCheckedChange={checked => patchConfig({ personal: checked })}
             />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-border border-dashed">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-border/40">
             {PII_CATEGORIES.map(({ key, labelKey }) => {
               const id = `masking-cat-${key}`;
               const catForced = Boolean(enforcement?.forcePii) && !isServerDisabled && key !== "privateIp";
@@ -343,12 +341,12 @@ export function LLMMaskingPanel({
       </div>
 
       {/* Replacement & Bypass Options */}
-      <div className="cyber-card p-6 space-y-4">
+      <div className="py-6 space-y-4">
         <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
           {translate("system:maskingOptionsTitle")}
         </h4>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="flex items-start justify-between gap-4 rounded-md border border-border bg-surface-sunken p-4">
+        <div className="divide-y divide-border/40">
+          <div className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <Label htmlFor="masking-shape" className="text-sm font-medium text-foreground">
                 {translate("system:maskingShapeLabel")}
@@ -365,7 +363,7 @@ export function LLMMaskingPanel({
             />
           </div>
 
-          <div className="flex items-start justify-between gap-4 rounded-md border border-border bg-surface-sunken p-4">
+          <div className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <Label htmlFor="masking-skip-local" className="text-sm font-medium text-foreground">
                 {translate("system:maskingSkipLocalLabel")}
@@ -389,8 +387,8 @@ export function LLMMaskingPanel({
       </div>
 
       {/* Custom Words & Allowlist */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="cyber-card p-6 space-y-3">
+      <div className="py-6 grid grid-cols-1 lg:grid-cols-2 gap-8">
+        <div className="space-y-3">
           <Label htmlFor="masking-words" className="text-xs font-bold uppercase text-muted-foreground">
             {translate("system:maskingWordsLabel")}
           </Label>
@@ -436,7 +434,7 @@ export function LLMMaskingPanel({
           </div>
         </div>
 
-        <div className="cyber-card p-6 space-y-3">
+        <div className="space-y-3">
           <Label htmlFor="masking-allow" className="text-xs font-bold uppercase text-muted-foreground">
             {translate("system:maskingAllowLabel")}
           </Label>
@@ -460,7 +458,7 @@ export function LLMMaskingPanel({
       </div>
 
       {/* Live Dry-Run Previewer */}
-      <div className="cyber-card p-6 space-y-4">
+      <div className="pt-6 space-y-4">
         <div className="flex items-start justify-between flex-wrap gap-4">
           <div className="space-y-1 min-w-0">
             <h4 className="text-sm font-bold uppercase tracking-wider text-foreground">
@@ -510,7 +508,7 @@ export function LLMMaskingPanel({
         {previewError && (
           <div
             role="alert"
-            className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            className="flex items-start gap-2 border-l-2 border-destructive pl-3 py-1 text-xs text-destructive"
           >
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
             <span>{previewError}</span>
@@ -518,7 +516,7 @@ export function LLMMaskingPanel({
         )}
 
         {previewResult && (
-          <div className="space-y-3 pt-3 border-t border-border border-dashed">
+          <div className="space-y-3 pt-4 border-t border-border/50">
             <div className="flex items-center justify-between flex-wrap gap-2">
               <Label className="text-xs font-bold uppercase text-muted-foreground">
                 {translate("system:maskingPreviewOutputLabel")}
@@ -551,7 +549,7 @@ export function LLMMaskingPanel({
               </div>
             </div>
 
-            <pre className="rounded-md border border-border bg-surface-sunken p-3 font-mono text-xs text-foreground whitespace-pre-wrap break-words overflow-x-auto">
+            <pre className="rounded-md bg-surface-sunken p-3.5 font-mono text-xs text-foreground whitespace-pre-wrap break-words overflow-x-auto">
               {previewResult.masked}
             </pre>
 

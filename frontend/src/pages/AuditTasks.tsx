@@ -375,255 +375,128 @@ export default function AuditTasks() {
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
-      {/* Tab 切换 - 卡片式设计 */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 relative z-10">
-        {/* Agent任务卡片 */}
-        <button
-          onClick={() => setActiveTab("agent")}
-          className={`
-            relative group text-left p-5 rounded-xl
-            transition-all duration-300 border-2 overflow-hidden
-            ${activeTab === "agent"
-              ? "bg-gradient-to-br from-primary/20 via-primary/10 to-transparent border-primary shadow-lg shadow-primary/20"
-              : "bg-muted border-border hover:border-primary/50 hover:bg-card/80"
-            }
-          `}
-        >
-          {/* 背景装饰 */}
-          <div className={`absolute top-0 right-0 w-32 h-32 rounded-full blur-3xl transition-opacity duration-300 ${activeTab === "agent" ? "bg-primary/20 opacity-100" : "bg-primary/5 opacity-0 group-hover:opacity-50"
-            }`} />
+      {/* Mode Switcher */}
+      <div className="relative z-10">
+        <div role="group" aria-label={translate("audit:taskType", { defaultValue: "Task mode" })} className="flex flex-wrap items-end gap-8 border-b border-border/60">
+          <button
+            type="button"
+            aria-pressed={activeTab === "agent"}
+            onClick={() => setActiveTab("agent")}
+            className={`group -mb-px flex items-center gap-2.5 border-b-2 pb-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              activeTab === "agent"
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Bot className={`w-4 h-4 transition-colors ${activeTab === "agent" ? "text-primary" : "text-muted-foreground group-hover:text-primary"}`} />
+            <span className="text-base font-semibold tracking-tight">{translate("common:agentAuditHeading")}</span>
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">{agentStats.total}</span>
+            {agentStats.running > 0 && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-primary tabular-nums">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+                {agentStats.running} {translate("common:running")}
+              </span>
+            )}
+          </button>
 
-          <div className="relative flex items-start gap-4">
-            {/* 图标区域 */}
-            <div className={`
-              flex-shrink-0 w-14 h-14 rounded-xl flex items-center justify-center
-              transition-all duration-300
-              ${activeTab === "agent"
-                ? "bg-primary/30 shadow-lg shadow-primary/30"
-                : "bg-muted/80 group-hover:bg-primary/20"
-              }
-            `}>
-              <Bot className={`w-7 h-7 transition-colors duration-300 ${activeTab === "agent" ? "text-primary" : "text-muted-foreground group-hover:text-primary"
-                }`} />
-            </div>
-
-            {/* 内容区域 */}
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 mb-1">
-                <h3 className={`text-lg font-bold tracking-wide transition-colors duration-300 ${activeTab === "agent" ? "text-primary" : "text-foreground group-hover:text-primary"}`}>
-                  {translate("common:agentAuditHeading")}
-                </h3>
-                {agentStats.running > 0 && (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
-                    {agentStats.running} {translate("common:running")}
-                  </span>
-                )}
-              </div>
-              <p className={`text-sm transition-colors duration-300 ${activeTab === "agent" ? "text-foreground" : "text-muted-foreground group-hover:text-muted-foreground"
-                }`}>
-                {translate("audit:llmPoweredAgentsReviewTheCodeTogetherAndVerify")}
-              </p>
-
-              {/* 统计数据 */}
-              <div className="flex items-center gap-4 mt-3 text-xs">
-                <span className={`transition-colors duration-300 ${activeTab === "agent" ? "text-muted-foreground" : "text-muted-foreground"}`}>
-                  {translate("common:total")} <span className="font-bold text-foreground">{agentStats.total}</span> {translate("audit:tasks")}
-                </span>
-                <span className="text-emerald-700 dark:text-emerald-400">
-                  <CheckCircle className="w-3 h-3 inline mr-1" />
-                  {agentStats.completed}
-                </span>
-                {agentStats.failed > 0 && (
-                  <span className="text-rose-600 dark:text-rose-400">
-                    <AlertTriangle className="w-3 h-3 inline mr-1" />
-                    {agentStats.failed}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* 选中指示条 */}
-          {activeTab === "agent" && (
-            <div className="absolute bottom-0 left-0 right-0 h-1 bg-gradient-to-r from-primary via-primary to-transparent" />
-          )}
-        </button>
-
-        {/* 快速扫描任务卡片 */}
-        <button
-          onClick={() => setActiveTab("regular")}
-          className={`
-            relative group text-left p-5 rounded-xl
-            transition-all duration-300 border-2 overflow-hidden
-            ${activeTab === "regular"
-              ? "bg-gradient-to-br from-brand-secondary/20 via-brand-secondary/10 to-transparent border-brand-secondary/40 shadow-lg shadow-brand-secondary/20"
-              : "bg-muted border-border hover:border-brand-secondary/40 hover:bg-card/80"
-            }
-          `}
-        >
-          {/* 背景装饰 */}
-          <div className={`absolute top-0 right-0 w-32 h-32 rounded-full blur-3xl transition-opacity duration-300 ${activeTab === "regular" ? "bg-brand-secondary/20 opacity-100" : "bg-brand-secondary/5 opacity-0 group-hover:opacity-50"
-            }`} />
-
-          <div className="relative flex items-start gap-4">
-            {/* 图标区域 */}
-            <div className={`
-              flex-shrink-0 w-14 h-14 rounded-xl flex items-center justify-center
-              transition-all duration-300
-              ${activeTab === "regular"
-                ? "bg-brand-secondary/20 shadow-lg shadow-brand-secondary/20"
-                : "bg-muted/80 group-hover:bg-brand-secondary/20"
-              }
-            `}>
-              <Zap className={`w-7 h-7 transition-colors duration-300 ${activeTab === "regular" ? "text-brand-secondary" : "text-muted-foreground group-hover:text-brand-secondary"
-                }`} />
-            </div>
-
-            {/* 内容区域 */}
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 mb-1">
-                <h3 className={`text-lg font-bold tracking-wide transition-colors duration-300 ${activeTab === "regular" ? "text-brand-secondary" : "text-foreground group-hover:text-brand-secondary"}`}>
-                  {translate("audit:quickScanTasks")}
-                </h3>
-                {regularStats.running > 0 && (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-secondary">
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-brand-secondary animate-pulse" />
-                    {regularStats.running} {translate("common:running")}
-                  </span>
-                )}
-              </div>
-              <p className={`text-sm transition-colors duration-300 ${activeTab === "regular" ? "text-foreground" : "text-muted-foreground group-hover:text-muted-foreground"
-                }`}>
-                {translate("audit:fastRuleBasedCodeScanningForLargeBatches")}
-              </p>
-
-              {/* 统计数据 */}
-              <div className="flex items-center gap-4 mt-3 text-xs">
-                <span className={`transition-colors duration-300 ${activeTab === "regular" ? "text-muted-foreground" : "text-muted-foreground"}`}>
-                  {translate("common:total")} <span className="font-bold text-foreground">{regularStats.total}</span> {translate("audit:tasks")}
-                </span>
-                <span className="text-emerald-700 dark:text-emerald-400">
-                  <CheckCircle className="w-3 h-3 inline mr-1" />
-                  {regularStats.completed}
-                </span>
-                {regularStats.failed > 0 && (
-                  <span className="text-rose-600 dark:text-rose-400">
-                    <AlertTriangle className="w-3 h-3 inline mr-1" />
-                    {regularStats.failed}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* 选中指示条 */}
-          {activeTab === "regular" && (
-            <div className="absolute bottom-0 left-0 right-0 h-1 bg-gradient-to-r from-brand-secondary via-brand-secondary to-transparent" />
-          )}
-        </button>
+          <button
+            type="button"
+            aria-pressed={activeTab === "regular"}
+            onClick={() => setActiveTab("regular")}
+            className={`group -mb-px flex items-center gap-2.5 border-b-2 pb-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              activeTab === "regular"
+                ? "border-brand-secondary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Zap className={`w-4 h-4 transition-colors ${activeTab === "regular" ? "text-brand-secondary" : "text-muted-foreground group-hover:text-brand-secondary"}`} />
+            <span className="text-base font-semibold tracking-tight">{translate("audit:quickScanTasks")}</span>
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">{regularStats.total}</span>
+            {regularStats.running > 0 && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-secondary tabular-nums">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-brand-secondary animate-pulse" />
+                {regularStats.running} {translate("common:running")}
+              </span>
+            )}
+          </button>
+        </div>
+        <p className="mt-2.5 text-sm text-muted-foreground">
+          {activeTab === "agent"
+            ? translate("audit:llmPoweredAgentsReviewTheCodeTogetherAndVerify")
+            : translate("audit:fastRuleBasedCodeScanningForLargeBatches")}
+        </p>
       </div>
 
-      {/* Stats Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 relative z-10">
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("audit:totalTasks")}</p>
-              <p className="stat-value">{currentStats.total}</p>
-            </div>
-            <div className="stat-icon text-primary">
-              <Activity className="w-6 h-6" />
-            </div>
-          </div>
+      {/* Stats Summary */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-y-4 md:gap-y-0 md:divide-x md:divide-border/50 border-b border-border/60 py-4 relative z-10">
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("audit:totalTasks")}</p>
+          <p className="stat-value tabular-nums">{currentStats.total}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("common:completed")}</p>
-              <p className="stat-value">{currentStats.completed}</p>
-            </div>
-            <div className="stat-icon text-emerald-700 dark:text-emerald-400">
-              <CheckCircle className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("common:completed")}</p>
+          <p className="stat-value tabular-nums text-emerald-700 dark:text-emerald-400">{currentStats.completed}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("common:running")}</p>
-              <p className="stat-value">{currentStats.running}</p>
-            </div>
-            <div className="stat-icon text-sky-700 dark:text-sky-400">
-              <Clock className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("common:running")}</p>
+          <p className="stat-value tabular-nums text-sky-700 dark:text-sky-400">{currentStats.running}</p>
         </div>
 
-        <div className="cyber-card p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="stat-label">{translate("common:failed")}</p>
-              <p className="stat-value">{currentStats.failed}</p>
-            </div>
-            <div className="stat-icon text-rose-600 dark:text-rose-400">
-              <AlertTriangle className="w-6 h-6" />
-            </div>
-          </div>
+        <div className="md:px-6 md:first:pl-0 md:last:pr-0">
+          <p className="stat-label">{translate("common:failed")}</p>
+          <p className="stat-value tabular-nums text-rose-600 dark:text-rose-400">{currentStats.failed}</p>
         </div>
       </div>
 
       {/* Search and Filter */}
-      <div className="cyber-card p-4 relative z-10">
-        <div className="flex flex-col md:flex-row items-center gap-4">
-          <div className="flex-1 relative w-full">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-muted-foreground w-4 h-4 z-10" />
-            <Input
-              placeholder={activeTab === "agent" ? translate("audit:searchAgentTasksByName") : translate("audit:searchByProjectOrTaskType")}
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="cyber-input !pl-10"
-            />
-          </div>
-          {activeTab === "regular" && (
-            <Button className="cyber-btn-primary h-10" onClick={() => setShowCreateDialog(true)}>
-              <Plus className="w-4 h-4 mr-2" />
-              {translate("common:newTask")}
-            </Button>
-          )}
-          {activeTab === "agent" && (
-            <Button className="cyber-btn-primary h-10" onClick={() => navigate("/")}>
-              <Bot className="w-4 h-4 mr-2" />
-              {translate("audit:newAgentAudit")}
-            </Button>
-          )}
-          <div role="group" aria-label={translate("audit:statusFilter", { defaultValue: "Status filter" })} className="flex items-center gap-4 w-full md:w-auto overflow-x-auto border-b border-border">
-            {[
-              { key: "all", label: translate("audit:all"), activeClass: "border-primary text-foreground" },
-              { key: "running", label: translate("common:running"), activeClass: "border-sky-500 text-sky-700 dark:text-sky-400" },
-              { key: "completed", label: translate("common:completed"), activeClass: "border-emerald-500 text-emerald-700 dark:text-emerald-400" },
-              { key: "failed", label: translate("common:failed"), activeClass: "border-rose-500 text-rose-700 dark:text-rose-400" },
-            ].map(({ key, label, activeClass }) => {
-              const active = statusFilter === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setStatusFilter(key)}
-                  className={`-mb-px whitespace-nowrap border-b-2 px-1 pb-2 pt-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                    active
-                      ? `${activeClass} font-medium`
-                      : "border-transparent text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
+      <div className="flex flex-col md:flex-row items-center gap-4 relative z-10">
+        <div className="flex-1 relative w-full">
+          <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-muted-foreground w-4 h-4 z-10" />
+          <Input
+            placeholder={activeTab === "agent" ? translate("audit:searchAgentTasksByName") : translate("audit:searchByProjectOrTaskType")}
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            className="cyber-input !pl-10"
+          />
+        </div>
+        {activeTab === "regular" && (
+          <Button className="cyber-btn-primary h-10" onClick={() => setShowCreateDialog(true)}>
+            <Plus className="w-4 h-4 mr-2" />
+            {translate("common:newTask")}
+          </Button>
+        )}
+        {activeTab === "agent" && (
+          <Button className="cyber-btn-primary h-10" onClick={() => navigate("/")}>
+            <Bot className="w-4 h-4 mr-2" />
+            {translate("audit:newAgentAudit")}
+          </Button>
+        )}
+        <div role="group" aria-label={translate("audit:statusFilter", { defaultValue: "Status filter" })} className="flex items-center gap-4 w-full md:w-auto overflow-x-auto border-b border-border/60">
+          {[
+            { key: "all", label: translate("audit:all"), activeClass: "border-primary text-foreground" },
+            { key: "running", label: translate("common:running"), activeClass: "border-sky-500 text-sky-700 dark:text-sky-400" },
+            { key: "completed", label: translate("common:completed"), activeClass: "border-emerald-500 text-emerald-700 dark:text-emerald-400" },
+            { key: "failed", label: translate("common:failed"), activeClass: "border-rose-500 text-rose-700 dark:text-rose-400" },
+          ].map(({ key, label, activeClass }) => {
+            const active = statusFilter === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setStatusFilter(key)}
+                className={`-mb-px whitespace-nowrap border-b-2 px-1 pb-2 pt-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  active
+                    ? `${activeClass} font-medium`
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -631,64 +504,58 @@ export default function AuditTasks() {
       {activeTab === "agent" && (
         <>
           {filteredAgentTasks.length > 0 ? (
-            <div className="space-y-4 relative z-10">
+            <div className="divide-y divide-border/60 relative z-10">
               {filteredAgentTasks.map((task) => (
-                <div key={task.id} className="cyber-card p-6">
+                <div key={task.id} className="py-6 transition-colors hover:bg-surface-hover/30 -mx-3 px-3 rounded-md">
                   {/* Task Header */}
-                  <div className="flex items-center justify-between mb-4 pb-4 border-b border-border">
-                    <div className="flex items-center space-x-4">
-                      <div className={`w-12 h-12 rounded-lg flex items-center justify-center ${task.status === 'completed' ? 'bg-emerald-500/20' :
-                        task.status === 'running' ? 'bg-sky-500/20' :
-                          task.status === 'failed' ? 'bg-rose-500/20' :
-                            'bg-muted'
-                        }`}>
-                        <Bot className={`w-6 h-6 ${task.status === 'completed' ? 'text-emerald-700 dark:text-emerald-400' :
-                          task.status === 'running' ? 'text-sky-700 dark:text-sky-400' :
-                            task.status === 'failed' ? 'text-rose-600 dark:text-rose-400' :
-                              'text-muted-foreground'
-                          }`} />
-                      </div>
-                      <div>
-                        <h3 className="font-bold text-xl text-foreground uppercase tracking-wide">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Bot className={`w-4 h-4 mt-1 shrink-0 ${task.status === 'completed' ? 'text-emerald-700 dark:text-emerald-400' :
+                        task.status === 'running' ? 'text-sky-700 dark:text-sky-400' :
+                          task.status === 'failed' ? 'text-rose-600 dark:text-rose-400' :
+                            'text-muted-foreground'
+                        }`} />
+                      <div className="min-w-0">
+                        <h3 className="font-semibold text-lg text-foreground tracking-tight truncate">
                           {task.name || translate("common:agentAuditTask")}
                         </h3>
-                        <p className="text-sm text-muted-foreground font-mono">
+                        <p className="text-xs text-muted-foreground font-mono mt-0.5">
                           {task.current_phase || task.task_type}
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 shrink-0">
                       {getStatusBadge(task.status)}
                     </div>
                   </div>
 
-                  {/* Stats Grid */}
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-4 font-mono">
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-foreground">{task.total_files}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("audit:files")}</p>
+                  {/* Metrics Row */}
+                  <div className="mt-4 flex flex-wrap items-baseline gap-x-6 gap-y-2 font-mono text-xs tabular-nums">
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("audit:files")}</span>
+                      <span className="text-sm font-semibold text-foreground">{task.total_files}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-foreground">{task.analyzed_files}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("audit:analyzed")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("audit:analyzed")}</span>
+                      <span className="text-sm font-semibold text-foreground">{task.analyzed_files}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-amber-700 dark:text-amber-400">{task.findings_count}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("common:issuesFound")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("common:issuesFound")}</span>
+                      <span className="text-sm font-semibold text-amber-700 dark:text-amber-400">{task.findings_count}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-sky-700 dark:text-sky-400">{task.tool_calls_count || 0}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("common:toolCalls")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("common:toolCalls")}</span>
+                      <span className="text-sm font-semibold text-sky-700 dark:text-sky-400">{task.tool_calls_count || 0}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-primary">{task.security_score?.toFixed(1) || '-'}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("common:securityScore")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("common:securityScore")}</span>
+                      <span className="text-sm font-semibold text-primary">{task.security_score?.toFixed(1) || '-'}</span>
                     </div>
                   </div>
 
                   {/* Severity Distribution */}
                   {task.findings_count > 0 && (
-                    <div className="flex gap-4 mb-4 font-mono text-xs">
+                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs tabular-nums">
                       {task.critical_count > 0 && (
                         <span className="text-rose-500">{translate("common:uiCritical")} {task.critical_count}</span>
                       )}
@@ -705,34 +572,34 @@ export default function AuditTasks() {
                   )}
 
                   {/* Progress Bar */}
-                  <div className="mb-4 font-mono">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-sm font-bold text-muted-foreground uppercase">{translate("common:auditProgress")}</span>
-                      <span className="text-sm text-muted-foreground">
-                        {task.analyzed_files || 0} / {task.total_files || 0} {translate("common:files")}
-                      </span>
+                  <div className="mt-4 font-mono">
+                    <div className="flex items-center justify-between gap-4 mb-1.5 text-xs text-muted-foreground tabular-nums">
+                      <span className="font-medium uppercase">{translate("common:auditProgress")}</span>
+                      <div className="flex items-center gap-3">
+                        <span>
+                          {task.analyzed_files || 0} / {task.total_files || 0} {translate("common:files")}
+                        </span>
+                        <span>
+                          {(task.progress_percentage || 0).toFixed(0)}{translate("audit:complete")}
+                        </span>
+                      </div>
                     </div>
                     <Progress
                       value={task.progress_percentage || 0}
-                      className="h-2 bg-muted [&>div]:bg-primary"
+                      className="h-1.5 bg-muted [&>div]:bg-primary"
                     />
-                    <div className="text-right mt-1">
-                      <span className="text-xs text-muted-foreground">
-                        {(task.progress_percentage || 0).toFixed(0)}{translate("audit:complete")}
-                      </span>
-                    </div>
                   </div>
 
                   {/* Task Footer */}
-                  <div className="flex items-center justify-between pt-4 border-t border-border">
-                    <div className="flex items-center space-x-6 text-sm text-muted-foreground font-mono">
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted-foreground font-mono tabular-nums">
                       <div className="flex items-center">
-                        <Calendar className="w-4 h-4 mr-2" />
+                        <Calendar className="w-3.5 h-3.5 mr-1.5" />
                         {formatDate(task.created_at)}
                       </div>
                       {task.completed_at && (
                         <div className="flex items-center">
-                          <CheckCircle className="w-4 h-4 mr-2" />
+                          <CheckCircle className="w-3.5 h-3.5 mr-1.5" />
                           {formatDate(task.completed_at)}
                         </div>
                       )}
@@ -743,43 +610,43 @@ export default function AuditTasks() {
                       )}
                     </div>
 
-                    <div className="flex gap-3">
+                    <div className="flex flex-wrap gap-2">
                       {(task.status === 'running' || task.status === 'pending') && (
                         <>
                           {/* 🔥 查看终端实时流按钮 */}
                           <Link to={`/agent-audit/${task.id}`}>
-                            <Button size="sm" className="cyber-btn bg-sky-500/90 border-sky-500/50 text-foreground hover:bg-sky-500 h-9">
-                              <Terminal className="w-4 h-4 mr-2" />
+                            <Button size="sm" className="cyber-btn bg-sky-500/90 border-sky-500/50 text-foreground hover:bg-sky-500 h-8">
+                              <Terminal className="w-3.5 h-3.5 mr-1.5" />
                               {translate("audit:viewLiveTrace")}
                             </Button>
                           </Link>
                           <Button
                             size="sm"
-                            className="cyber-btn bg-rose-500/90 border-rose-500/50 text-foreground hover:bg-rose-500 h-9"
+                            className="cyber-btn bg-rose-500/90 border-rose-500/50 text-foreground hover:bg-rose-500 h-8"
                             onClick={() => handleCancelAgentTask(task.id)}
                             disabled={cancellingAgentTaskId === task.id}
                           >
-                            <XCircle className="w-4 h-4 mr-2" />
+                            <XCircle className="w-3.5 h-3.5 mr-1.5" />
                             {cancellingAgentTaskId === task.id ? translate("audit:cancelling") : translate("common:cancel")}
                           </Button>
                         </>
                       )}
                       {(task.status === 'completed' || (task.findings_count != null && task.findings_count > 0)) && (
                         <Button
-                          variant="outline"
+                          variant="ghost"
                           size="sm"
-                          className="cyber-btn-outline h-9"
+                          className="h-8 text-muted-foreground hover:text-foreground"
                           onClick={() => handleOpenAgentExportDialog(task)}
                           disabled={exportingTaskId === task.id}
                         >
-                          <Download className="w-4 h-4 mr-2" />
+                          <Download className="w-3.5 h-3.5 mr-1.5" />
                           {exportingTaskId === task.id ? translate("common:loading") : translate("common:exportReport")}
                         </Button>
                       )}
                       {/* 任务详情按钮 */}
                       <Link to={`/agent-audit/${task.id}`}>
-                        <Button variant="outline" size="sm" className="cyber-btn-outline h-9">
-                          <FileText className="w-4 h-4 mr-2" />
+                        <Button variant="ghost" size="sm" className="h-8 text-muted-foreground hover:text-foreground">
+                          <FileText className="w-3.5 h-3.5 mr-1.5" />
                           {translate("common:viewDetails")}
                         </Button>
                       </Link>
@@ -789,12 +656,12 @@ export default function AuditTasks() {
               ))}
             </div>
           ) : (
-            <div className="cyber-card p-16 text-center relative z-10 border-dashed">
-              <Bot className="w-16 h-16 text-muted-foreground mx-auto mb-4" />
-              <h3 className="text-xl font-bold text-foreground mb-2 uppercase">
+            <div className="py-16 text-center relative z-10">
+              <Bot className="w-12 h-12 text-muted-foreground/70 mx-auto mb-4" />
+              <h3 className="text-lg font-semibold text-foreground mb-2">
                 {searchTerm || statusFilter !== "all" ? translate("audit:noMatchingAgentTasks") : translate("audit:noAgentAuditsYet")}
               </h3>
-              <p className="text-muted-foreground mb-6 font-mono">
+              <p className="text-sm text-muted-foreground mb-6">
                 {searchTerm || statusFilter !== "all" ? translate("audit:tryChangingYourSearchOrFilters") : translate("audit:createYourFirstAgentAuditToBeginASecurity")}
               </p>
               {!searchTerm && statusFilter === "all" && (
@@ -812,120 +679,116 @@ export default function AuditTasks() {
       {activeTab === "regular" && (
         <>
           {filteredTasks.length > 0 ? (
-            <div className="space-y-4 relative z-10">
+            <div className="divide-y divide-border/60 relative z-10">
               {filteredTasks.map((task) => (
-                <div key={task.id} className="cyber-card p-6">
+                <div key={task.id} className="py-6 transition-colors hover:bg-surface-hover/30 -mx-3 px-3 rounded-md">
                   {/* Task Header */}
-                  <div className="flex items-center justify-between mb-4 pb-4 border-b border-border">
-                    <div className="flex items-center space-x-4">
-                      <div className={`w-12 h-12 rounded-lg flex items-center justify-center ${task.status === 'completed' ? 'bg-emerald-500/20' :
-                        task.status === 'running' ? 'bg-sky-500/20' :
-                          task.status === 'failed' ? 'bg-rose-500/20' :
-                            'bg-muted'
-                        }`}>
-                        {getStatusIcon(task.status)}
-                      </div>
-                      <div>
-                        <h3 className="font-bold text-xl text-foreground uppercase tracking-wide">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span className="mt-1 shrink-0">{getStatusIcon(task.status)}</span>
+                      <div className="min-w-0">
+                        <h3 className="font-semibold text-lg text-foreground tracking-tight truncate">
                           {task.project?.name || translate("common:unknownProject")}
                         </h3>
-                        <p className="text-sm text-muted-foreground font-mono">
+                        <p className="text-xs text-muted-foreground font-mono mt-0.5">
                           {task.task_type === 'repository' ? translate("audit:repositoryAuditTask") : translate("common:instantAnalysisTask")}
                         </p>
                       </div>
                     </div>
-                    {getStatusBadge(task.status)}
+                    <div className="shrink-0">
+                      {getStatusBadge(task.status)}
+                    </div>
                   </div>
 
-                  {/* Stats Grid */}
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4 font-mono">
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-foreground">{task.total_files}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("audit:files")}</p>
+                  {/* Metrics Row */}
+                  <div className="mt-4 flex flex-wrap items-baseline gap-x-6 gap-y-2 font-mono text-xs tabular-nums">
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("audit:files")}</span>
+                      <span className="text-sm font-semibold text-foreground">{task.total_files}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-foreground">{task.total_lines.toLocaleString()}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("common:linesOfCode")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("common:linesOfCode")}</span>
+                      <span className="text-sm font-semibold text-foreground">{task.total_lines.toLocaleString()}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-amber-700 dark:text-amber-400">{task.issues_count}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("common:issuesFound")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("common:issuesFound")}</span>
+                      <span className="text-sm font-semibold text-amber-700 dark:text-amber-400">{task.issues_count}</span>
                     </div>
-                    <div className="text-center p-3 bg-muted rounded-lg border border-border">
-                      <p className="text-2xl font-bold text-primary">{task.quality_score.toFixed(1)}</p>
-                      <p className="text-xs text-muted-foreground uppercase">{translate("common:qualityScore")}</p>
+                    <div className="inline-flex items-baseline gap-1.5">
+                      <span className="text-muted-foreground uppercase">{translate("common:qualityScore")}</span>
+                      <span className="text-sm font-semibold text-primary">{task.quality_score.toFixed(1)}</span>
                     </div>
                   </div>
 
                   {/* Progress Bar */}
-                  <div className="mb-4 font-mono">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-sm font-bold text-muted-foreground uppercase">{translate("audit:scanProgress")}</span>
-                      <span className="text-sm text-muted-foreground">
-                        {task.scanned_files || 0} / {task.total_files || 0} {translate("common:files")}
-                      </span>
+                  <div className="mt-4 font-mono">
+                    <div className="flex items-center justify-between gap-4 mb-1.5 text-xs text-muted-foreground tabular-nums">
+                      <span className="font-medium uppercase">{translate("audit:scanProgress")}</span>
+                      <div className="flex items-center gap-3">
+                        <span>
+                          {task.scanned_files || 0} / {task.total_files || 0} {translate("common:files")}
+                        </span>
+                        <span>
+                          {calculateTaskProgress(task.scanned_files, task.total_files, task.status)}{translate("audit:complete")}
+                        </span>
+                      </div>
                     </div>
                     <Progress
                       value={calculateTaskProgress(task.scanned_files, task.total_files, task.status)}
-                      className="h-2 bg-muted [&>div]:bg-primary"
+                      className="h-1.5 bg-muted [&>div]:bg-primary"
                     />
-                    <div className="text-right mt-1">
-                      <span className="text-xs text-muted-foreground">
-                        {calculateTaskProgress(task.scanned_files, task.total_files, task.status)}{translate("audit:complete")}
-                      </span>
-                    </div>
                   </div>
 
                   {/* Task Footer */}
-                  <div className="flex items-center justify-between pt-4 border-t border-border">
-                    <div className="flex items-center space-x-6 text-sm text-muted-foreground font-mono">
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted-foreground font-mono tabular-nums">
                       <div className="flex items-center">
-                        <Calendar className="w-4 h-4 mr-2" />
+                        <Calendar className="w-3.5 h-3.5 mr-1.5" />
                         {formatDate(task.created_at)}
                       </div>
                       {task.completed_at && (
                         <div className="flex items-center">
-                          <CheckCircle className="w-4 h-4 mr-2" />
+                          <CheckCircle className="w-3.5 h-3.5 mr-1.5" />
                           {formatDate(task.completed_at)}
                         </div>
                       )}
                     </div>
 
-                    <div className="flex gap-3">
+                    <div className="flex flex-wrap gap-2">
                       {(task.status === 'running' || task.status === 'pending') && (
                         <Button
                           size="sm"
-                          className="cyber-btn bg-rose-500/90 border-rose-500/50 text-foreground hover:bg-rose-500 h-9"
+                          className="cyber-btn bg-rose-500/90 border-rose-500/50 text-foreground hover:bg-rose-500 h-8"
                           onClick={() => handleCancelTask(task.id)}
                           disabled={cancellingTaskId === task.id}
                         >
-                          <XCircle className="w-4 h-4 mr-2" />
+                          <XCircle className="w-3.5 h-3.5 mr-1.5" />
                           {cancellingTaskId === task.id ? translate("audit:cancelling") : translate("common:cancel")}
                         </Button>
                       )}
                       {(task.issues_count > 0 || task.status === 'completed') && (
                         <Button
-                          variant="outline"
+                          variant="ghost"
                           size="sm"
-                          className="cyber-btn-outline h-9"
+                          className="h-8 text-muted-foreground hover:text-foreground"
                           onClick={() => handleOpenExportDialog(task)}
                           disabled={exportingTaskId === task.id}
                         >
-                          <Download className="w-4 h-4 mr-2" />
+                          <Download className="w-3.5 h-3.5 mr-1.5" />
                           {exportingTaskId === task.id ? translate("common:loading") : translate("common:exportReport")}
                         </Button>
                       )}
                       <Link to={`/tasks/${task.id}`}>
-                        <Button variant="outline" size="sm" className="cyber-btn-outline h-9">
-                          <FileText className="w-4 h-4 mr-2" />
+                        <Button variant="ghost" size="sm" className="h-8 text-muted-foreground hover:text-foreground">
+                          <FileText className="w-3.5 h-3.5 mr-1.5" />
                           {translate("common:viewDetails")}
                         </Button>
                       </Link>
                       {task.project && (
                         <Link to={`/projects/${task.project.id}`}>
-                          <Button size="sm" className="cyber-btn-primary h-9">
+                          <Button size="sm" className="cyber-btn-primary h-8">
                             {translate("audit:viewProject")}
-                            <ArrowUpRight className="w-3 h-3 ml-2" />
+                            <ArrowUpRight className="w-3 h-3 ml-1.5" />
                           </Button>
                         </Link>
                       )}
@@ -935,12 +798,12 @@ export default function AuditTasks() {
               ))}
             </div>
           ) : (
-            <div className="cyber-card p-16 text-center relative z-10 border-dashed">
-              <Activity className="w-16 h-16 text-muted-foreground mx-auto mb-4" />
-              <h3 className="text-xl font-bold text-foreground mb-2 uppercase">
+            <div className="py-16 text-center relative z-10">
+              <Activity className="w-12 h-12 text-muted-foreground/70 mx-auto mb-4" />
+              <h3 className="text-lg font-semibold text-foreground mb-2">
                 {searchTerm || statusFilter !== "all" ? translate("audit:noMatchingTasks") : translate("common:noAuditTasksYet")}
               </h3>
-              <p className="text-muted-foreground mb-6 font-mono">
+              <p className="text-sm text-muted-foreground mb-6">
                 {searchTerm || statusFilter !== "all" ? translate("audit:tryChangingYourSearchOrFilters") : translate("common:createATaskToStartAnalyzingCodeQuality")}
               </p>
               {!searchTerm && statusFilter === "all" && (

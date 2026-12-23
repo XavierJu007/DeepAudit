@@ -400,7 +400,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
       <div
         onMouseMove={handleChamberPointerMove}
         onMouseLeave={() => setPointerTilt(0)}
-        className="relative z-[1] mx-5 my-3.5 overflow-hidden rounded-[6px] border border-border/80 bg-[#050608] sm:mx-6"
+        className="relative z-[1] mt-3 overflow-hidden border-y border-border/60 bg-[#050608]/85"
         style={{
           backgroundImage:
             "radial-gradient(ellipse at 44% 50%, hsl(var(--primary) / 0.14) 0%, transparent 62%)",
@@ -619,7 +619,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
       </div>
 
       {/* Compact recessed grounded triage dock */}
-      <div role="listbox" aria-label="Audit triage preview" className="relative z-[1] divide-y divide-border/70 border-t border-border">
+      <div role="listbox" aria-label="Audit triage preview" className="relative z-[1] divide-y divide-border/70">
         {OBSIDIAN_FINDINGS.map((finding, idx) => {
           const isSelected = idx === selectedIndex;
           return (
@@ -681,7 +681,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
             {activeFinding.status}
           </span>
         </div>
-        <div className="overflow-x-auto rounded-[4px] border border-border bg-background/80 font-mono text-[11px] leading-relaxed">
+        <div className="overflow-x-auto rounded-[4px] bg-background/70 font-mono text-[11px] leading-relaxed">
           <div className="whitespace-pre bg-diff-remove-bg px-3 py-1 text-diff-remove">
             {activeFinding.removed}
           </div>
@@ -980,13 +980,10 @@ function NixieAuthStage({ className }: { className?: string }) {
         </div>
       </div>
 
-      {/* Restrained 2×2 spec plate */}
-      <div className="mt-4 grid grid-cols-2 gap-2.5">
+      {/* Restrained 2×2 spec grid */}
+      <div className="mt-4 border-t border-[hsl(var(--nixie-brass)/0.28)] pt-3.5 grid grid-cols-2 gap-x-6 gap-y-3">
         {NIXIE_CAPABILITIES.map((cap) => (
-          <div
-            key={cap.title}
-            className="rounded-md border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/65 px-3 py-2 shadow-[inset_0_1px_0_rgb(255_225_175_/_0.05)]"
-          >
+          <div key={cap.title} className="min-w-0">
             <div className="font-mono text-[11px] font-medium text-foreground">
               {cap.title}
             </div>
@@ -1052,7 +1049,7 @@ function DaylightAuthStage({ className }: { className?: string }) {
       </div>
 
       {/* Interactive engraved architectural optical doublet lens & code strata SVG */}
-      <div className="relative z-[1] mx-5 mt-4 rounded-[3px] border border-border-strong/45 bg-surface-sunken/70 p-2.5 sm:mx-6 sm:p-3">
+      <div className="relative z-[1] px-5 py-3 sm:px-6 border-b border-border/70 bg-surface-sunken/35">
         <svg
           data-engraved-optics="true"
           viewBox="0 0 560 174"
@@ -1258,7 +1255,7 @@ function DaylightAuthStage({ className }: { className?: string }) {
       </div>
 
       {/* Interactive 4-cell Swiss index grid */}
-      <div className="relative z-[1] mx-5 mt-3 grid grid-cols-2 border border-border-strong/50 sm:mx-6 sm:grid-cols-4">
+      <div className="relative z-[1] grid grid-cols-2 border-b border-border/80 sm:grid-cols-4 sm:divide-x divide-border/60">
         {DAYLIGHT_INDEX_ITEMS.map((item, idx) => {
           const active = highlightedIndex === idx;
           return (
@@ -1274,10 +1271,9 @@ function DaylightAuthStage({ className }: { className?: string }) {
               onBlur={() => setHoveredIndex(null)}
               onClick={() => setPinnedIndex((prev) => (prev === idx ? null : idx))}
               className={cn(
-                "flex flex-col items-start border-border-strong/45 px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary",
-                idx % 2 === 1 && "border-l",
+                "flex flex-col items-start border-border/60 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary sm:px-3.5",
+                idx % 2 === 1 && "border-l sm:border-l-0",
                 idx >= 2 && "border-t sm:border-t-0",
-                idx === 2 && "sm:border-l",
                 active
                   ? "bg-surface-selected/75 shadow-[inset_0_-2px_0_hsl(var(--primary))]"
                   : "bg-card hover:bg-surface-sunken/55",
@@ -1294,7 +1290,7 @@ function DaylightAuthStage({ className }: { className?: string }) {
       </div>
 
       {/* Editorial specimen caption & diff footnote */}
-      <article className="relative z-[1] mx-5 mt-3 border-b border-t border-border/90 bg-surface-sunken/45 px-3.5 py-2.5 sm:mx-6">
+      <article className="relative z-[1] bg-surface-sunken/40 px-5 py-3 sm:px-6 border-b border-border/70">
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-mono text-[10.5px] text-foreground">
             <span className="font-medium">{activeItem.location}</span>
@@ -1306,7 +1302,7 @@ function DaylightAuthStage({ className }: { className?: string }) {
             {activeItem.stamp}
           </span>
         </div>
-        <div className="overflow-x-auto rounded-[3px] border border-border/80 bg-card font-mono text-[10.5px] leading-snug">
+        <div className="overflow-x-auto rounded-[3px] bg-card/85 font-mono text-[10.5px] leading-snug">
           <div className="whitespace-pre border-b border-border/60 bg-diff-remove-bg px-2.5 py-1 text-diff-remove">
             {activeItem.removed}
           </div>

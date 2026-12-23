@@ -43,8 +43,6 @@ const DEFAULT_ISSUE_TYPE_COLOR = "hsl(var(--severity-info))";
 
 const tooltipClassName = "bg-popover text-popover-foreground border border-border rounded-md px-3 py-2 shadow-md text-xs";
 
-const cardClassName = "sl-panel p-5 text-card-foreground";
-
 const RUNNING_STATUSES = new Set([
   "running",
   "initializing",
@@ -322,12 +320,12 @@ export default function Dashboard() {
   };
 
   return (
-    <div className="relative space-y-6 p-6 bg-transparent min-h-screen font-sans text-foreground">
+    <div className="relative space-y-8 p-6 lg:px-8 bg-transparent min-h-screen font-sans text-foreground">
       {/* Theme Signature Command Strip (real live metrics only) */}
       {activeTheme === "tactical" && (
         <section
           aria-label={translate("common:tacticalRadarOnline", { defaultValue: "OBSIDIAN // READY" })}
-          className="sl-panel flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-card-foreground"
+          className="flex flex-wrap items-center justify-between gap-4 border-b border-border/60 pb-5 bg-transparent text-foreground"
         >
           <div className="flex min-w-0 items-center gap-3.5">
             <TacticalRadarScope size={48} compact blips={radarBlips} className="shrink-0" />
@@ -413,7 +411,7 @@ export default function Dashboard() {
       {activeTheme === "arcade" && (
         <section
           aria-label={translate("common:arcadeCabinetBadge", { defaultValue: "1P · ARCADE MODE" })}
-          className="sl-panel flex flex-wrap items-center justify-between gap-4 border-2 border-border bg-card px-5 py-3.5 text-card-foreground"
+          className="flex flex-wrap items-center justify-between gap-4 border-b border-border/60 pb-5 bg-transparent text-foreground"
         >
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex shrink-0 items-center gap-1.5 text-primary">
@@ -488,11 +486,9 @@ export default function Dashboard() {
 
       {activeTheme === "nixie" && (
         <section
-          data-sl-track
           aria-label={translate("common:nixieLabTitle", { defaultValue: "NIXIE LAB // NX-18" })}
-          className="sl-panel sl-nixie-instrument flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-card-foreground"
+          className="flex flex-wrap items-center justify-between gap-4 border-b border-border/60 pb-5 bg-transparent text-foreground"
         >
-          <span className="sl-hover-fx" aria-hidden="true" />
           <div className="flex min-w-0 flex-wrap items-center gap-4">
             <div className="flex shrink-0 flex-col gap-1">
               <span className="inline-flex items-center gap-2 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-[hsl(var(--nixie-hot))]">
@@ -511,7 +507,7 @@ export default function Dashboard() {
               </span>
             </div>
 
-            <div className="rounded-md border border-[hsl(var(--nixie-brass)/0.34)] bg-surface-sunken/90 px-2.5 py-1.5 shadow-[inset_0_2px_10px_rgb(0_0_0_/_0.65)]">
+            <div className="rounded-md bg-surface-sunken/85 px-2.5 py-1.5 shadow-[inset_0_2px_10px_rgb(0_0_0_/_0.65)]">
               <NixieTubeClock size="md" showSeconds className="shrink-0" />
             </div>
 
@@ -560,7 +556,7 @@ export default function Dashboard() {
       {activeTheme === "daylight" && (
         <section
           aria-label={translate("common:daylightEditorialIndex", { defaultValue: "01 // OVERVIEW" })}
-          className="sl-panel flex flex-wrap items-center justify-between gap-4 border border-border bg-card px-5 py-3.5 text-card-foreground"
+          className="flex flex-wrap items-center justify-between gap-4 border-b border-border/60 pb-5 bg-transparent text-foreground"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             <span className="inline-flex items-center gap-2 font-display text-base font-medium tracking-[-0.02em] text-foreground">
@@ -595,11 +591,13 @@ export default function Dashboard() {
         </section>
       )}
 
-      {/* Stats Cards */}
-      <div aria-busy={loadingStats} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Unified Open KPI Band */}
+      <div
+        aria-busy={loadingStats}
+        className="grid grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-6 lg:gap-x-0 lg:gap-y-0 lg:divide-x lg:divide-border/50 border-b border-border/60 pb-7"
+      >
         {/* Total Projects */}
-        <div data-sl-track className={cardClassName}>
-          <span className="sl-hover-fx" aria-hidden="true" />
+        <div className="min-w-0 lg:px-6 lg:first:pl-0 lg:last:pr-0">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs font-medium text-muted-foreground">{translate("dashboard:totalProjects")}</p>
@@ -617,8 +615,7 @@ export default function Dashboard() {
         </div>
 
         {/* Audit Tasks */}
-        <div data-sl-track className={cardClassName}>
-          <span className="sl-hover-fx" aria-hidden="true" />
+        <div className="min-w-0 lg:px-6 lg:first:pl-0 lg:last:pr-0">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs font-medium text-muted-foreground">{translate("common:auditTasks")}</p>
@@ -636,8 +633,7 @@ export default function Dashboard() {
         </div>
 
         {/* Issues Found */}
-        <div data-sl-track className={cardClassName}>
-          <span className="sl-hover-fx" aria-hidden="true" />
+        <div className="min-w-0 lg:px-6 lg:first:pl-0 lg:last:pr-0">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs font-medium text-muted-foreground">{translate("common:issuesFound")}</p>
@@ -655,8 +651,7 @@ export default function Dashboard() {
         </div>
 
         {/* Quality Score */}
-        <div data-sl-track className={cardClassName}>
-          <span className="sl-hover-fx" aria-hidden="true" />
+        <div className="min-w-0 lg:px-6 lg:first:pl-0 lg:last:pr-0">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium text-muted-foreground">{translate("common:averageQualityScore")}</p>
@@ -704,65 +699,63 @@ export default function Dashboard() {
       {/* Observability Strip */}
       <section
         aria-label={translate("dashboard:usageTelemetry")}
-        className="sl-panel px-5 py-3.5 text-card-foreground"
+        className="border-b border-border/50 pb-5 grid grid-cols-2 lg:grid-cols-4 gap-4 lg:gap-0 lg:divide-x lg:divide-border/50"
       >
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 lg:gap-0 lg:divide-x lg:divide-border/70">
-          <div className="flex items-center gap-3 min-w-0 lg:pr-5">
-            <Coins className="w-4 h-4 shrink-0 text-primary" />
-            <div className="min-w-0">
-              <p className="text-[11px] font-medium text-muted-foreground truncate">
-                {translate("dashboard:totalTokens")}
-              </p>
-              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
-                {totalTokensDisplay}
-              </p>
-            </div>
+        <div className="flex items-center gap-3 min-w-0 lg:pr-5">
+          <Coins className="w-4 h-4 shrink-0 text-primary" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-muted-foreground truncate">
+              {translate("dashboard:totalTokens")}
+            </p>
+            <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+              {totalTokensDisplay}
+            </p>
           </div>
-          <div className="flex items-center gap-3 min-w-0 lg:px-5">
-            <Gauge className="w-4 h-4 shrink-0 text-success" />
-            <div className="min-w-0">
-              <p className="text-[11px] font-medium text-muted-foreground truncate">
-                {translate("dashboard:cacheHitRate")}
-              </p>
-              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
-                {cacheHitDisplay}
-              </p>
-            </div>
+        </div>
+        <div className="flex items-center gap-3 min-w-0 lg:px-5">
+          <Gauge className="w-4 h-4 shrink-0 text-success" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-muted-foreground truncate">
+              {translate("dashboard:cacheHitRate")}
+            </p>
+            <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+              {cacheHitDisplay}
+            </p>
           </div>
-          <div className="flex items-center gap-3 min-w-0 lg:px-5">
-            <Zap className="w-4 h-4 shrink-0 text-brand-secondary" />
-            <div className="min-w-0">
-              <p className="text-[11px] font-medium text-muted-foreground truncate">
-                {translate("dashboard:estimatedCost")}
-              </p>
-              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
-                {estimatedCostDisplay}
-              </p>
-            </div>
+        </div>
+        <div className="flex items-center gap-3 min-w-0 lg:px-5">
+          <Zap className="w-4 h-4 shrink-0 text-brand-secondary" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-muted-foreground truncate">
+              {translate("dashboard:estimatedCost")}
+            </p>
+            <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+              {estimatedCostDisplay}
+            </p>
           </div>
-          <div className="flex items-center gap-3 min-w-0 lg:pl-5">
-            <Clock className="w-4 h-4 shrink-0 text-severity-medium" />
-            <div className="min-w-0">
-              <p className="text-[11px] font-medium text-muted-foreground truncate">
-                {translate("dashboard:avgAuditDuration")}
-              </p>
-              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
-                {avgDurationDisplay}
-              </p>
-            </div>
+        </div>
+        <div className="flex items-center gap-3 min-w-0 lg:pl-5">
+          <Clock className="w-4 h-4 shrink-0 text-severity-medium" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-muted-foreground truncate">
+              {translate("dashboard:avgAuditDuration")}
+            </p>
+            <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+              {avgDurationDisplay}
+            </p>
           </div>
         </div>
       </section>
 
       {/* Main Content */}
-      <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 xl:grid-cols-[1fr_280px] gap-10">
         {/* Left Content */}
-        <div className="xl:col-span-3 space-y-4">
+        <div className="min-w-0 space-y-10">
           {/* Charts */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 pb-8 border-b border-border/60">
             {/* Quality Trend */}
-            <div className={cardClassName}>
-              <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 mb-4">
                 <TrendingUp className="w-4 h-4 text-primary shrink-0" />
                 <h3 className={headingClass}>{translate("dashboard:codeQualityTrend")}</h3>
               </div>
@@ -813,8 +806,8 @@ export default function Dashboard() {
             </div>
 
             {/* Issue Distribution */}
-            <div className={cardClassName}>
-              <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 mb-4">
                 <BarChart3 className="w-4 h-4 text-brand-secondary shrink-0" />
                 <h3 className={headingClass}>{translate("dashboard:issuesByType")}</h3>
               </div>
@@ -859,18 +852,18 @@ export default function Dashboard() {
           </div>
 
           {/* Projects Overview */}
-          <div className={cardClassName}>
-            <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 mb-4">
               <FileText className="w-4 h-4 text-primary shrink-0" />
               <h3 className={headingClass}>{translate("common:projectOverview")}</h3>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-x-6 gap-y-2">
               {recentProjects.length > 0 ? (
                 recentProjects.map((project) => (
                   <Link
                     key={project.id}
                     to={`/projects/${project.id}`}
-                    className="block rounded-md border border-border bg-surface-sunken p-4 transition-colors hover:bg-surface-hover hover:border-primary/40 group"
+                    className="block rounded-md px-3.5 py-3 -mx-3.5 transition-colors hover:bg-surface-hover/60 group"
                   >
                     <div className="flex items-start justify-between gap-2 mb-2">
                       <h4 className="text-sm font-semibold text-foreground group-hover:text-primary transition-colors min-w-0 flex-1 line-clamp-2 break-words leading-snug" title={project.name}>
@@ -902,8 +895,8 @@ export default function Dashboard() {
           </div>
 
           {/* Recent Tasks */}
-          <div className={cardClassName}>
-            <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+          <div className="pt-6 border-t border-border/60 min-w-0">
+            <div className="flex items-center gap-2 mb-3">
               <Clock className="w-4 h-4 text-success shrink-0" />
               <h3 className={headingClass}>{translate("dashboard:recentTasks")}</h3>
               <Link to="/audit-tasks" className="ml-auto">
@@ -912,7 +905,7 @@ export default function Dashboard() {
                 </Button>
               </Link>
             </div>
-            <div className="space-y-2">
+            <div className="divide-y divide-border/50">
               {recentTasks.length > 0 ? (
                 recentTasks.slice(0, 6).map((unified) => {
                   const isAgent = unified.kind === 'agent';
@@ -927,26 +920,26 @@ export default function Dashboard() {
                     : task.status === 'running';
                   const isCompleted = task.status === 'completed';
                   const isFailed = task.status === 'failed';
+                  const taskIconClass = isCompleted
+                    ? "text-success"
+                    : isRunning
+                      ? "text-brand-secondary"
+                      : isFailed
+                        ? "text-destructive"
+                        : "text-muted-foreground";
 
                   return (
                     <Link
                       key={`${unified.kind}-${task.id}`}
                       to={taskLink}
-                      className="flex items-center justify-between gap-3 rounded-md border border-border bg-surface-sunken px-3.5 py-3 transition-colors hover:bg-surface-hover hover:border-primary/30 group"
+                      className="flex items-center justify-between gap-3 py-3 px-2 -mx-2 rounded-md transition-colors hover:bg-surface-hover/50 group"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div className={`w-8 h-8 shrink-0 rounded-md border flex items-center justify-center ${
-                          isCompleted ? "border-success/25 bg-success/10 text-success" :
-                          isRunning ? "border-brand-secondary/25 bg-brand-secondary/10 text-brand-secondary" :
-                          isFailed ? "border-destructive/25 bg-destructive/10 text-destructive" :
-                          "border-border bg-muted/60 text-muted-foreground"
-                        }`}>
-                          {isAgent ? <Bot className="w-4 h-4" /> :
-                           isCompleted ? <Activity className="w-4 h-4" /> :
-                           isRunning ? <Clock className="w-4 h-4" /> :
-                           isFailed ? <AlertTriangle className="w-4 h-4" /> :
-                           <Clock className="w-4 h-4" />}
-                        </div>
+                        {isAgent ? <Bot className={`w-4 h-4 shrink-0 ${taskIconClass}`} /> :
+                         isCompleted ? <Activity className={`w-4 h-4 shrink-0 ${taskIconClass}`} /> :
+                         isRunning ? <Clock className={`w-4 h-4 shrink-0 ${taskIconClass}`} /> :
+                         isFailed ? <AlertTriangle className={`w-4 h-4 shrink-0 ${taskIconClass}`} /> :
+                         <Clock className={`w-4 h-4 shrink-0 ${taskIconClass}`} />}
                         <div className="min-w-0">
                           <p className="text-sm font-medium text-foreground group-hover:text-primary transition-colors flex items-center gap-2 truncate">
                             <span className="truncate">{taskName}</span>
@@ -976,35 +969,35 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Right Sidebar */}
-        <div className="xl:col-span-1 space-y-4">
+        {/* Right Editorial Rail */}
+        <div className="xl:border-l xl:border-border/50 xl:pl-8 space-y-8">
           {/* Quick Actions */}
-          <div className={cardClassName}>
-            <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+          <div>
+            <div className="flex items-center gap-2 mb-3.5">
               <Zap className="w-4 h-4 text-primary shrink-0" />
               <h3 className={headingClass}>{translate("dashboard:quickActions")}</h3>
             </div>
-            <div className="space-y-2">
-              <Link to="/agent-audit" className="block">
+            <div className="space-y-1.5">
+              <Link to="/agent-audit" className="block mb-2">
                 <Button className="w-full justify-start h-9 px-3 text-xs font-sans font-medium bg-primary text-primary-foreground hover:bg-primary/90 overflow-hidden">
                   <Bot className="w-4 h-4 mr-2 shrink-0" />
                   <span className="truncate">{translate("common:agentAuditHeading")}</span>
                 </Button>
               </Link>
               <Link to="/instant-analysis" className="block">
-                <Button variant="outline" className="w-full justify-start h-9 px-3 text-xs font-sans font-medium bg-surface-sunken border-border text-foreground hover:bg-surface-hover overflow-hidden">
+                <Button variant="ghost" className="w-full justify-start h-9 px-3 text-xs font-sans font-medium text-foreground/85 hover:text-foreground hover:bg-surface-hover/60 overflow-hidden">
                   <Zap className="w-4 h-4 mr-2 shrink-0" />
                   <span className="truncate">{translate("dashboard:instantCodeAnalysis")}</span>
                 </Button>
               </Link>
               <Link to="/projects" className="block">
-                <Button variant="outline" className="w-full justify-start h-9 px-3 text-xs font-sans font-medium bg-surface-sunken border-border text-foreground hover:bg-surface-hover overflow-hidden">
+                <Button variant="ghost" className="w-full justify-start h-9 px-3 text-xs font-sans font-medium text-foreground/85 hover:text-foreground hover:bg-surface-hover/60 overflow-hidden">
                   <GitBranch className="w-4 h-4 mr-2 shrink-0" />
                   <span className="truncate">{translate("dashboard:createProject")}</span>
                 </Button>
               </Link>
               <Link to="/audit-tasks" className="block">
-                <Button variant="outline" className="w-full justify-start h-9 px-3 text-xs font-sans font-medium bg-surface-sunken border-border text-foreground hover:bg-surface-hover overflow-hidden">
+                <Button variant="ghost" className="w-full justify-start h-9 px-3 text-xs font-sans font-medium text-foreground/85 hover:text-foreground hover:bg-surface-hover/60 overflow-hidden">
                   <Shield className="w-4 h-4 mr-2 shrink-0" />
                   <span className="truncate">{translate("dashboard:startAuditTask")}</span>
                 </Button>
@@ -1013,12 +1006,12 @@ export default function Dashboard() {
           </div>
 
           {/* System Status */}
-          <div className={cardClassName}>
-            <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+          <div className="pt-6 border-t border-border/50">
+            <div className="flex items-center gap-2 mb-3.5">
               <Cpu className="w-4 h-4 text-success shrink-0" />
               <h3 className={headingClass}>{translate("dashboard:systemStatus")}</h3>
             </div>
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm text-muted-foreground">{translate("dashboard:databaseMode")}</span>
                 <span className="text-sm font-semibold font-mono text-primary">
@@ -1063,12 +1056,12 @@ export default function Dashboard() {
           </div>
 
           {/* Recent Activity */}
-          <div className={cardClassName}>
-            <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
+          <div className="pt-6 border-t border-border/50">
+            <div className="flex items-center gap-2 mb-2">
               <Terminal className="w-4 h-4 text-severity-medium shrink-0" />
               <h3 className={headingClass}>{translate("dashboard:recentActivity")}</h3>
             </div>
-            <div className="space-y-2">
+            <div className="divide-y divide-border/50">
               {recentTasks.length > 0 ? (
                 recentTasks.slice(0, 3).map((unified) => {
                   const isAgent = unified.kind === 'agent';
@@ -1079,6 +1072,13 @@ export default function Dashboard() {
                     : task.status === 'running';
                   const isCompleted = task.status === 'completed';
                   const isFailed = task.status === 'failed';
+                  const activityDotClass = isCompleted
+                    ? "bg-success"
+                    : isRunning
+                      ? "bg-brand-secondary"
+                      : isFailed
+                        ? "bg-destructive"
+                        : "bg-muted-foreground/60";
 
                   const timeAgo = (() => {
                     const now = new Date();
@@ -1112,14 +1112,12 @@ export default function Dashboard() {
                     <Link
                       key={`${unified.kind}-${task.id}`}
                       to={taskLink}
-                      className={`block rounded-md border p-3 transition-colors hover:bg-surface-hover ${
-                        isCompleted ? "border-success/25 bg-success/5 hover:border-success/40" :
-                        isRunning ? "border-brand-secondary/25 bg-brand-secondary/5 hover:border-brand-secondary/40" :
-                        isFailed ? "border-destructive/25 bg-destructive/5 hover:border-destructive/40" :
-                        "border-border bg-surface-sunken hover:border-primary/30"
-                      }`}
+                      className="py-3 block transition-colors hover:bg-surface-hover/40 -mx-2 px-2 rounded-md"
                     >
-                      <p className="text-sm font-medium text-foreground">{statusText}</p>
+                      <p className="flex items-center gap-2 text-sm font-medium text-foreground">
+                        <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${activityDotClass}`} />
+                        <span>{statusText}</span>
+                      </p>
                       <p className="text-xs text-muted-foreground mt-1 line-clamp-1">
                         {translate("dashboard:project")}{taskName}"
                         {isCompleted && issuesCount > 0 &&

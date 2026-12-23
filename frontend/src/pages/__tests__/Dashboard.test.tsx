@@ -199,7 +199,9 @@ it("renders the TacticalRadarScope command bar with real stats in tactical theme
   expect(await screen.findByText("12")).toBeInTheDocument();
   const radar = screen.getByRole("img", { name: /radar/i });
   expect(radar).toBeVisible();
-  expect(radar.closest("section")).toHaveClass("sl-panel");
+  const commandStrip = radar.closest("section");
+  expect(commandStrip).not.toHaveClass("sl-panel");
+  expect(commandStrip).toHaveClass("border-b");
 });
 
 it("renders DotMatrixNumber LED counters and arcade PRESS START CTA in arcade theme", async () => {
@@ -222,7 +224,9 @@ it("renders DotMatrixNumber LED counters and arcade PRESS START CTA in arcade th
   expect(kpiValue).toHaveClass("sr-only");
   expect(kpiValue.parentElement?.querySelector("svg")).not.toBeNull();
   const startLink = screen.getByRole("link", { name: /PRESS START|按 START 开始/ });
-  expect(startLink.closest("section")).toHaveClass("sl-panel");
+  const commandStrip = startLink.closest("section");
+  expect(commandStrip).not.toHaveClass("sl-panel");
+  expect(commandStrip).toHaveClass("border-b");
   fireEvent.click(startLink);
   expect(sfxSpy).toHaveBeenCalledWith("arcade", "coin");
 });

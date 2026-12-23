@@ -16,45 +16,43 @@ export default function SettingsPage() {
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
-      {/* Header */}
-      <div className="relative z-10">
-        <div className="cyber-card p-0">
-          <div className="cyber-card-header max-md:pl-14">
-            <Terminal className="w-5 h-5 text-primary" />
-            <h1 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("common:personalSettings")}</h1>
-          </div>
+      <div className="relative z-10 max-w-5xl space-y-6">
+        {/* Header */}
+        <div className="flex items-center gap-2.5 max-md:pl-14">
+          <Terminal className="w-5 h-5 text-primary" />
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">{translate("common:personalSettings")}</h1>
         </div>
+
+        {/* Main Content Tabs */}
+        <Tabs defaultValue="config" className="w-full">
+          <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border bg-transparent p-0 h-auto rounded-none mb-6">
+            <TabsTrigger
+              value="config"
+              className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              {translate("system:modelAndRepository")}
+            </TabsTrigger>
+            <TabsTrigger
+              value="data"
+              className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
+            >
+              <Database className="w-3.5 h-3.5" />
+              {translate("system:personalData")}
+            </TabsTrigger>
+          </TabsList>
+
+          {/* System Config */}
+          <TabsContent value="config" className="data-[state=active]:flex flex-col gap-6">
+            <SystemConfig />
+          </TabsContent>
+
+          {/* Data Management */}
+          <TabsContent value="data" className="space-y-6">
+            <DatabaseManager />
+          </TabsContent>
+        </Tabs>
       </div>
-
-      {/* Main Content Tabs */}
-      <Tabs defaultValue="config" className="w-full relative z-10">
-        <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border bg-transparent p-0 h-auto rounded-none mb-6">
-          <TabsTrigger
-            value="config"
-            className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            {translate("system:modelAndRepository")}
-          </TabsTrigger>
-          <TabsTrigger
-            value="data"
-            className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
-          >
-            <Database className="w-3.5 h-3.5" />
-            {translate("system:personalData")}
-          </TabsTrigger>
-        </TabsList>
-
-        {/* System Config */}
-        <TabsContent value="config" className="data-[state=active]:flex flex-col gap-6">
-          <SystemConfig />
-        </TabsContent>
-
-        {/* Data Management */}
-        <TabsContent value="data" className="space-y-6">
-          <DatabaseManager />
-        </TabsContent>
-      </Tabs>
     </div>
   );
 }
