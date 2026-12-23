@@ -54,6 +54,7 @@ from app.utils.repo_utils import repository_token
 from .agents.budget import AuditTokenBudget
 from .blackboard import models as board_models
 from .blackboard.store import apply_blackboard_delta
+from .extensions import get_audit_engine_provider
 from .pipeline import (
     AgentTreeNodeRecord,
     AuditPipelineConfig,
@@ -1601,7 +1602,8 @@ async def run_v2_task_worker(
                     raise_on_error=True,
                     automatic_resume=automatic_resume,
                 )
-                await run_standalone_audit(
+                provider = get_audit_engine_provider(builtin_runner=run_standalone_audit)
+                await provider.run(
                     pipeline_cfg,
                     llm_service,
                     event_bus=bus,
@@ -1849,7 +1851,7 @@ async def stream_activity_log(
             yield '{"metadata": ' + json.dumps(metadata, ensure_ascii=False) + ', "events": ['
         else:
             yield (
-                "# DeepAudit Activity Log\n\n"
+                "# ShadowLens Activity Log\n\n"
                 f"- Task ID: {_log_inline(metadata['task_id'])}\n"
                 f"- Status: {_log_inline(metadata['task_status'])}\n"
                 f"- Exported at: {_log_inline(metadata['exported_at'])}\n"
@@ -1978,7 +1980,7 @@ def build_markdown_report(
         " (Verified `{verified}`, Rejected by Critic as false positives `{rejected}`)",
     ).format(verified=sum(1 for f in active if f.is_verified), rejected=rejected_count)
     lines = [
-        f"# DeepAudit {t('安全审计报告', 'Security Audit Report')} — {project_name}",
+        f"# ShadowLens {t('安全审计报告', 'Security Audit Report')} — {project_name}",
         "",
         f"- **{t('任务 ID', 'Task ID')}**: `{task.id}`",
         f"- **{t('引擎版本', 'Engine Version')}**: `{task.engine_version or 'v1'}` ({task.engine_mode or 'standard'} / {scope})",

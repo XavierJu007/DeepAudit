@@ -1,0 +1,52 @@
+# ==============================================================================
+# ShadowLens Control Plane Sidecar Override Example (Protocol v1)
+# ==============================================================================
+# Layer on top of the root docker-compose.yml:
+#   SHADOWLENS_REMOTE_ENGINE_TOKEN=$(openssl rand -hex 32) \
+#   docker compose -f docker-compose.yml \
+#     -f examples/sidecar-engine-stub/docker-compose.sidecar.example.yml up -d --build
+#
+# In production, copy this pattern into an untracked `docker-compose.private.yml`
+# (already listed in `.gitignore`) pointing at your own external engine image.
+# ==============================================================================
+
+services:
+  backend:
+    volumes:
+      - shadowlens_workspaces:/tmp/deepaudit
+    environment:
+      - SHADOWLENS_REMOTE_ENGINE_URL=http://sidecar-engine:9000
+      - SHADOWLENS_REMOTE_ENGINE_TOKEN=${SHADOWLENS_REMOTE_ENGINE_TOKEN:-dev-sidecar-token}
+      - SHADOWLENS_REMOTE_ENGINE_TIMEOUT_SECONDS=${SHADOWLENS_REMOTE_ENGINE_TIMEOUT_SECONDS:-3600}
+      - SHADOWLENS_REMOTE_VERIFY_HARDGATE=${SHADOWLENS_REMOTE_VERIFY_HARDGATE:-true}
+    depends_on:
+      sidecar-engine:
+        condition: service_healthy
+
+  sidecar-engine:
+    build:
+      context: ./examples/sidecar-engine-stub
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Intentionally NOT publishing host ports: reachable only over the internal Docker bridge.
+    volumes:
+      # Mount prepared task workspaces read-only so the sidecar can inspect target source code.
+      - shadowlens_workspaces:/tmp/deepaudit:ro
+    environment:
+      - SIDECAR_AUTH_TOKEN=${SHADOWLENS_REMOTE_ENGINE_TOKEN:-dev-sidecar-token}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:9000/v1/health', headers={'Authorization': 'Bearer ' + os.environ['SIDECAR_AUTH_TOKEN']}); urllib.request.urlopen(req, timeout=5)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - deepaudit-network
+
+volumes:
+  shadowlens_workspaces:

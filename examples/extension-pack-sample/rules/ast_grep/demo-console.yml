@@ -1,0 +1,6 @@
+id: sample-js-console-log
+language: JavaScript
+severity: info
+message: Review console.log output for accidental disclosure of sensitive runtime values.
+rule:
+  pattern: console.log($$$ARGS)

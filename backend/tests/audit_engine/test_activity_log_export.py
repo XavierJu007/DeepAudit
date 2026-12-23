@@ -212,7 +212,7 @@ async def test_markdown_activity_log(recorded):
     assert_attachment(response, "md", "text/markdown")
     text = response.text
     for part in (
-        "# DeepAudit Activity Log",
+        "# ShadowLens Activity Log",
         TASK_ID,
         "running",
         "Exported at:",

@@ -1,0 +1,15 @@
+pack_id: shadowlens-sample-pack
+version: "1.0.0"
+enabled: true
+
+prompts:
+  architect:
+    file: prompts/architect.md
+    mode: append
+
+rules:
+  semgrep_dirs:
+    - rules/semgrep
+  ast_grep_dirs:
+    - rules/ast_grep
+  mask_rule_ids: true

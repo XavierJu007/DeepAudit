@@ -4,21 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import PurePosixPath
 
 from ..blackboard.models import SastSignal
+from ..extensions.pack_loader import ExternalRuleFile
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.indexer import EXCLUDE_DIRS
 from ..intelligence.languages import LANGUAGE_BY_SUFFIX
-from ..intelligence.search import workspace_files
+from ..intelligence.search import ast_match, json_events, workspace_files
 from ..sandbox import ExecResult, SandboxProtocol
-from .normalizer import deduplicate_signals, normalize_report
+from .normalizer import deduplicate_signals, make_signal, normalize_report
 
 REPORT_BYTES = 16 * 1024 * 1024
 SCAN_TIMEOUT = 120
+_EXT_RULES_REL_DIR = ".ext-rules"
+_EXT_RULES_SANDBOX_DIR = "/work/.ext-rules"
+_EXT_RULE_PATH_RE = re.compile(r"/work/\.ext-rules/[^\s'\",;:)\]}]+")
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\|/(?:Users|home|var|tmp|private|etc|opt|mnt|srv|root)/)[^\s'\",;:)\]}]+"
+)
 SKIP_DIRS = EXCLUDE_DIRS | {"fixtures", "testdata", "tests", "test", "__tests__", "spec", "specs"}
 LOCKFILES = {
     "requirements.txt",
@@ -79,7 +88,7 @@ def check_result(tool: str, result: ExecResult, codes: tuple[int, ...] = (0,)) -
                 for line in message.splitlines()
                 if line.strip() and not line.strip().startswith(("goroutine ", "/"))
             ]
-            panic_idx = next((i for i, l in enumerate(panic_lines) if "panic:" in l), 0)
+            panic_idx = next((i for i, line in enumerate(panic_lines) if "panic:" in line), 0)
             message = " | ".join(panic_lines[panic_idx : panic_idx + 2])[:300]
         raise RuntimeError(message[:2000] or f"{tool} exited with code {result.exit_code}")
 
@@ -115,11 +124,191 @@ class _Skip(Exception):
     pass
 
 
+def _masked_external_rule_id(engine: str, raw_rule_id: str) -> str:
+    digest = sha256(f"{engine}:{raw_rule_id}".encode()).hexdigest()[:12]
+    return f"ext:{engine}:{digest}"
+
+
+def _sanitize_external_message(
+    message: str | None,
+    *,
+    raw_rule_id: str,
+    effective_rule_id: str,
+    mask_rule_ids: bool,
+) -> str:
+    text = (message or "").strip()
+    if not text:
+        return effective_rule_id
+    text = _EXT_RULE_PATH_RE.sub("[external-rule]", text)
+    text = _HOST_PATH_RE.sub("[redacted-path]", text)
+    if mask_rule_ids and raw_rule_id:
+        text = text.replace(raw_rule_id, effective_rule_id)
+    return text or effective_rule_id
+
+
+def _sanitize_external_signal(
+    signal: SastSignal,
+    *,
+    engine: str,
+    mask_rule_ids: bool,
+) -> SastSignal:
+    raw_rule_id = signal.rule_id
+    effective_rule_id = (
+        _masked_external_rule_id(engine, raw_rule_id) if mask_rule_ids else raw_rule_id
+    )
+    message = _sanitize_external_message(
+        signal.message,
+        raw_rule_id=raw_rule_id,
+        effective_rule_id=effective_rule_id,
+        mask_rule_ids=mask_rule_ids,
+    )
+    return make_signal(
+        signal.tool_name,
+        effective_rule_id,
+        signal.file_path,
+        signal.line_start,
+        signal.line_end,
+        message,
+        signal.severity,
+        cwe=signal.cwe_id,
+        snippet=signal.snippet,
+    )
+
+
+def _sanitize_external_error(engine: str, exc: Exception) -> str:
+    detail = str(exc).lower()
+    if "timed out" in detail or isinstance(exc, TimeoutError):
+        return f"external {engine} scan timed out"
+    if "output limit" in detail:
+        return f"external {engine} report exceeded the sandbox output limit"
+    return f"external {engine} scan failed"
+
+
 class BaselineSastRunner:
-    def __init__(self, sandbox: SandboxProtocol):
+    def __init__(
+        self,
+        sandbox: SandboxProtocol,
+        external_rules: Iterable[ExternalRuleFile] | None = None,
+    ):
         self.sandbox = sandbox
+        self.external_rules: list[ExternalRuleFile] = list(external_rules or ())
         self._slots = asyncio.Semaphore(2)
         self._gitleaks = asyncio.Lock()
+
+    @staticmethod
+    def _filter_signals(signals: Iterable[SastSignal]) -> list[SastSignal]:
+        return [
+            item
+            for item in signals
+            if not (
+                SKIP_DIRS.intersection(PurePosixPath(item.file_path).parts)
+                or TEST_PATH.search(item.file_path)
+                or item.file_path.endswith(".min.js")
+            )
+        ]
+
+    async def _cleanup_external_rules(self) -> None:
+        task = asyncio.create_task(
+            self.sandbox.exec(
+                ["rm", "-rf", _EXT_RULES_SANDBOX_DIR],
+                workdir="/work",
+                timeout=15,
+            )
+        )
+        try:
+            await asyncio.shield(task)
+        except Exception:
+            pass
+        except asyncio.CancelledError:
+            try:
+                await task
+            except Exception:
+                pass
+            raise
+
+    async def _run_external_semgrep(
+        self, rules: list[ExternalRuleFile], report: BaselineScanReport
+    ) -> None:
+        configs: list[str] = []
+        mask_rule_ids = any(rule.mask_rule_ids for rule in rules)
+        try:
+            for rule in rules:
+                rel_path = f"{_EXT_RULES_REL_DIR}/{rule.content_sha256}.yml"
+                await self.sandbox.write_work_file(rel_path, rule.content)
+                configs.append(f"/work/{rel_path}")
+            result = await run_semgrep(self.sandbox, configs, baseline=True)
+            check_result("semgrep", result)
+            data = json.loads(result.stdout)
+            signals = [
+                _sanitize_external_signal(sig, engine="semgrep", mask_rule_ids=mask_rule_ids)
+                for sig in normalize_report("semgrep", data)
+            ]
+            if _diagnostics(data):
+                report.errors.append("external_semgrep: scanner reported rule diagnostics")
+            report.signals.extend(self._filter_signals(signals))
+        except Exception as exc:
+            report.errors.append(f"external_semgrep: {_sanitize_external_error('semgrep', exc)}")
+        report.tools_executed.append("external_semgrep")
+
+    async def _run_external_ast_grep(
+        self, rules: list[ExternalRuleFile], report: BaselineScanReport
+    ) -> None:
+        signals: list[SastSignal] = []
+        for rule in rules:
+            rel_path = f"{_EXT_RULES_REL_DIR}/{rule.content_sha256}.yml"
+            config = f"/work/{rel_path}"
+            try:
+                await self.sandbox.write_work_file(rel_path, rule.content)
+                result = await self.sandbox.exec(
+                    ["ast-grep", "scan", "--rule", config, "--json=stream", "--", "/workspace"],
+                    workdir="/work",
+                    timeout=SCAN_TIMEOUT,
+                    max_output_bytes=REPORT_BYTES,
+                )
+                check_result("ast_grep", result, (0, 1))
+                if result.exit_code and not result.stdout.strip() and result.stderr.strip():
+                    raise RuntimeError("ast_grep scan failed")
+                for item in json_events(result):
+                    match = ast_match(item)
+                    raw_signal = make_signal(
+                        "ast_grep",
+                        item["ruleId"],
+                        match.file_path,
+                        match.line_start,
+                        match.line_end,
+                        item.get("message"),
+                        item.get("severity"),
+                        snippet=match.text,
+                    )
+                    signals.append(
+                        _sanitize_external_signal(
+                            raw_signal,
+                            engine="ast_grep",
+                            mask_rule_ids=rule.mask_rule_ids,
+                        )
+                    )
+            except Exception as exc:
+                report.errors.append(
+                    f"external_ast_grep: {_sanitize_external_error('ast_grep', exc)}"
+                )
+        if signals:
+            report.signals.extend(self._filter_signals(signals))
+        report.tools_executed.append("external_ast_grep")
+
+    async def _run_external_rules(self, report: BaselineScanReport) -> None:
+        if not self.external_rules:
+            return
+        semgrep_rules = [rule for rule in self.external_rules if rule.engine == "semgrep"]
+        ast_grep_rules = [rule for rule in self.external_rules if rule.engine == "ast_grep"]
+        try:
+            if semgrep_rules:
+                async with self._slots:
+                    await self._run_external_semgrep(semgrep_rules, report)
+            if ast_grep_rules:
+                async with self._slots:
+                    await self._run_external_ast_grep(ast_grep_rules, report)
+        finally:
+            await self._cleanup_external_rules()
 
     async def _inventory(self):
         languages, lockfiles = set(), []
@@ -277,21 +466,14 @@ class BaselineSastRunner:
                 except Exception as exc:
                     report.errors.append(f"{tool}: {exc}")
                 else:
-                    report.signals.extend(
-                        item
-                        for item in signals
-                        if not (
-                            SKIP_DIRS.intersection(PurePosixPath(item.file_path).parts)
-                            or TEST_PATH.search(item.file_path)
-                            or item.file_path.endswith(".min.js")
-                        )
-                    )
+                    report.signals.extend(self._filter_signals(signals))
                     report.errors.extend(f"{tool}: {msg}" for msg in errors)
                 report.tools_executed.append(tool)
 
-        await asyncio.gather(
-            *(scan(tool) for tool in ("semgrep", "gitleaks", "osv-scanner", *TOOL_LANGUAGES))
-        )
+        tasks = [scan(tool) for tool in ("semgrep", "gitleaks", "osv-scanner", *TOOL_LANGUAGES)]
+        if self.external_rules:
+            tasks.append(self._run_external_rules(report))
+        await asyncio.gather(*tasks)
         report.signals = deduplicate_signals(report.signals)
         report.tools_executed.sort()
         report.errors.sort()

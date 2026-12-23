@@ -465,7 +465,7 @@ async def test_sync_pipeline_state_workbench_endpoints_and_reports(api_env):
     assert md.status_code == 200 and "跨文件证据链" in md.text and "False positive" not in md.text
     assert "standard / 全仓深扫" in md.text
     english = await client.get(f"/api/v1/agent-tasks/{task_id}/report", params={"locale": "en-US"})
-    assert english.text.startswith("# DeepAudit Security Audit Report")
+    assert english.text.startswith("# ShadowLens Security Audit Report")
     assert "standard / Full Repository Scan" in english.text
     assert "Cross-File Evidence Chain" in english.text
     assert "跨文件证据链" not in english.text and "False positive" not in english.text

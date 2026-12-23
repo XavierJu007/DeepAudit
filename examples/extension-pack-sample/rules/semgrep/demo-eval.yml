@@ -1,0 +1,9 @@
+rules:
+  - id: sample-python-eval
+    languages: [python]
+    message: Review dynamic eval() call for untrusted input propagation.
+    severity: WARNING
+    metadata:
+      cwe:
+        - "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+    pattern: eval($EXPR)

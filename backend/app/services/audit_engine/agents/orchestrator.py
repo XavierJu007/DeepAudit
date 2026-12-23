@@ -23,6 +23,11 @@ from docker.errors import DockerException
 from ..blackboard import AuditBlackboard, AuditSlice, CustomTaintSpec, HardGateValidator, SastSignal
 from ..blackboard.artifacts import MAX_INLINE_CHARS, MAX_INLINE_LINES
 from ..blackboard.store import blackboard_delta
+from ..extensions.pack_loader import (
+    ExternalPack,
+    load_external_pack,
+    redact_checkpoint_history,
+)
 from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create_taint_backend
@@ -127,6 +132,7 @@ class AuditOrchestrator:
     ):
         self.config = config
         self.root = config.project_root.resolve(strict=True)
+        self.external_pack: ExternalPack = load_external_pack()
         self.bus = event_bus if event_bus is not None else TaskEventBus(config.task_id)
         if self.bus.task_id != config.task_id:
             raise ValueError("Event bus and pipeline must belong to the same task")
@@ -446,7 +452,13 @@ class AuditOrchestrator:
         await self._save_orchestrator_checkpoint("phase", "baseline_complete")
 
     async def _baseline_scans(self, languages):
-        baseline = await BaselineSastRunner(self.sandbox).run(languages)
+        external_rules = self.external_pack.external_rules()
+        sast_runner = (
+            BaselineSastRunner(self.sandbox, external_rules=external_rules)
+            if external_rules
+            else BaselineSastRunner(self.sandbox)
+        )
+        baseline = await sast_runner.run(languages)
         self.repo_stats["baseline_sast"] = {
             "tools_executed": baseline.tools_executed,
             "tools_skipped": baseline.tools_skipped,
@@ -505,6 +517,7 @@ class AuditOrchestrator:
         finding_ids=(),
         iterations=50,
         resume_checkpoint: dict | None = None,
+        is_external_prompt: bool = False,
     ):
         if self.gateway.fatal_error is not None:
             raise self.gateway.fatal_error
@@ -588,6 +601,7 @@ class AuditOrchestrator:
             if status == "completed" and not final:
                 return
             async with self.checkpoint_lock:
+                ckpt = redact_checkpoint_history(ckpt, is_external_prompt)
                 state = ckpt["state"]
                 point = (
                     state["iterations"],
@@ -888,13 +902,15 @@ class AuditOrchestrator:
         if self.config.target_vulnerabilities:
             task["target_vulnerabilities"] = self.config.target_vulnerabilities
         if not any(n.role == "architect" and n.status == "completed" for n in self.nodes.values()):
+            resolved = self.external_pack.resolve_prompt("architect", ARCHITECT_SYSTEM_PROMPT)
             await self._agent(
                 ModelRole.ARCHITECT,
                 "Architect",
-                ARCHITECT_SYSTEM_PROMPT,
+                resolved.content,
                 task,
                 iterations=30,
                 resume_checkpoint=architect,
+                is_external_prompt=resolved.is_external,
             )
         snapshot = await self.board.to_snapshot()
         custom = CustomTaintSpec.model_validate(snapshot["taint_spec"])
@@ -982,15 +998,19 @@ class AuditOrchestrator:
             }
             if self.config.target_vulnerabilities:
                 task["target_vulnerabilities"] = self.config.target_vulnerabilities
+            resolved = self.external_pack.resolve_prompt(
+                f"hunter.{slice_.slice_type}", HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
+            )
             await self._agent(
                 ModelRole.HUNTER,
                 slice_.title,
-                HUNTER_SYSTEM_PROMPTS[slice_.slice_type],
+                resolved.content,
                 task,
                 parent=parent,
                 slice_=slice_,
                 iterations=50,
                 resume_checkpoint=self.slice_checkpoints.get(slice_.slice_id),
+                is_external_prompt=resolved.is_external,
             )
 
         async def hunt_group(assignments):
@@ -1076,14 +1096,16 @@ class AuditOrchestrator:
                 task["candidate_test_files"] = candidate_tests[batch[0]["file_path"]]
                 task["sandbox_available"] = sandbox_dynamic
                 task["sandbox_tests_available"] = sandbox_dynamic
+                resolved = self.external_pack.resolve_prompt("verifier", VERIFIER_SYSTEM_PROMPT)
                 await self._agent(
                     ModelRole.VERIFIER,
                     "Verify " + ids[0],
-                    VERIFIER_SYSTEM_PROMPT,
+                    resolved.content,
                     task,
                     finding_ids=ids,
                     iterations=40,
                     resume_checkpoint=checkpoint,
+                    is_external_prompt=resolved.is_external,
                 )
             else:
                 live_board = await self.board.to_snapshot()
@@ -1111,14 +1133,16 @@ class AuditOrchestrator:
                         if f["finding_id"] not in ids
                     ]
                 )
+                resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
                 await self._agent(
                     ModelRole.CRITIC,
                     "Review " + ", ".join(ids),
-                    CRITIC_SYSTEM_PROMPT,
+                    resolved.content,
                     task,
                     finding_ids=ids,
                     iterations=max(30, 15 * len(ids)),
                     resume_checkpoint=checkpoint,
+                    is_external_prompt=resolved.is_external,
                 )
 
         async def review_and_save(batch):
@@ -1152,6 +1176,10 @@ class AuditOrchestrator:
             )
 
     async def _phases(self, stack, scratch):
+        if not self.cancel.is_set():
+            for warning in self.external_pack.warnings:
+                if warning not in self.warnings:
+                    await self._warn(warning)
         for phase in ("baseline", "architect", "hunting", "critic", "verification"):
             if self.cancel.is_set():
                 self.status = "cancelled"
