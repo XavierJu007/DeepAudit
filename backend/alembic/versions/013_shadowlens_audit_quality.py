@@ -1,6 +1,6 @@
 """Add finding reviews, audit issue evidence fields, telemetry, and provenance metadata.
 
-Revision ID: 013_shadowlens_p0_p1_audit_quality
+Revision ID: 013_shadowlens_audit_quality
 Revises: 012_add_user_token_version
 """
 
@@ -8,7 +8,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "013_shadowlens_p0_p1_audit_quality"
+revision = "013_shadowlens_audit_quality"
 down_revision = "012_add_user_token_version"
 branch_labels = None
 depends_on = None

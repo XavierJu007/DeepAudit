@@ -4,13 +4,11 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from alembic import command, context
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
-from sqlalchemy.orm import Session
-
-from alembic import command, context
 from app.models import (
     AgentEvent,
     AgentFinding,
@@ -28,11 +26,12 @@ from app.models import (
     FindingReview,
     VerificationTier,
 )
+from sqlalchemy.orm import Session
 
 V1 = "009_encrypt_embedding_keys"
 V2 = "010_audit_v2_evolution"
 V12 = "012_add_user_token_version"
-HEAD = "013_shadowlens_p0_p1_audit_quality"
+HEAD = "013_shadowlens_audit_quality"
 LEGACY_TABLES = (
     "agent_tasks",
     "agent_findings",
@@ -484,7 +483,9 @@ def test_migration_013_round_trip_and_finding_reviews(database):
     with engine.begin() as conn:
         assert MigrationContext.configure(conn).get_current_revision() == V12
         meta = sa.MetaData()
-        meta.reflect(conn, only=("users", "audit_tasks", "audit_issues", "agent_tasks", "agent_findings"))
+        meta.reflect(
+            conn, only=("users", "audit_tasks", "audit_issues", "agent_tasks", "agent_findings")
+        )
         conn.execute(
             meta.tables["users"].insert(),
             {
@@ -541,7 +542,9 @@ def test_migration_013_round_trip_and_finding_reviews(database):
             and (fk.get("options") or {}).get("ondelete", "").upper() == "SET NULL"
             for fk in fr_fks
         )
-        fr_indexes = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes("finding_reviews")}
+        fr_indexes = {
+            idx["name"]: idx["column_names"] for idx in inspector.get_indexes("finding_reviews")
+        }
         assert fr_indexes["ix_finding_reviews_target"] == [
             "finding_kind",
             "finding_id",
@@ -693,3 +696,11 @@ def test_v2_phase_progress(phase, completed, total, expected):
         engine_version="v2", current_phase=phase, slices_completed=completed, slices_total=total
     )
     assert task.progress_percentage == expected
+
+
+def test_all_alembic_revision_ids_fit_postgres_varchar32():
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[2] / "alembic"))
+    scripts = ScriptDirectory.from_config(config)
+    too_long = [rev.revision for rev in scripts.walk_revisions() if len(rev.revision) > 32]
+    assert too_long == []
