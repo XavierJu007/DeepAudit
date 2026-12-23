@@ -1,7 +1,8 @@
 /*
- * ShadowLens 4-Theme Design System Tokens
+ * ShadowLens Release 2 — 4-Theme Gallery-Grade Design System Tokens
  * Single source of truth: [data-theme="nixie" | "tactical" | "arcade" | "daylight"]
- * All color tokens use bare HSL channels (H S% L%) for alpha-modifier compatibility.
+ * Internal theme IDs stay backward-compatible; "tactical" renders as Obsidian (Linear Craft).
+ * All color tokens use bare HSL channels (H S% L%) for Tailwind alpha-modifier compatibility.
  */
 
 @layer base {
@@ -22,6 +23,7 @@
     --muted: var(--surface-sunken);
     --ring: var(--primary);
     --input: var(--border);
+    --primary-hover: var(--primary);
     --destructive: var(--severity-critical);
     --destructive-foreground: var(--primary-foreground);
     --success: var(--diff-add);
@@ -36,71 +38,75 @@
     --logo-focus: hsl(var(--brand-secondary));
 
     --shadow-focus: 0 0 0 2px hsl(var(--background)), 0 0 0 4px hsl(var(--ring) / 0.45);
-    --glow-primary: 0 0 18px hsl(var(--primary) / 0.18);
-    --glow-success: 0 0 18px hsl(var(--success) / 0.18);
-    --glow-accent: 0 0 18px hsl(var(--brand-secondary) / 0.18);
-    --glow-cyan: 0 0 18px hsl(var(--brand-secondary) / 0.18);
-    --glow-red: 0 0 18px hsl(var(--severity-critical) / 0.18);
+    --glow-primary: 0 0 14px hsl(var(--primary) / 0.16);
+    --glow-success: 0 0 10px hsl(var(--success) / 0.18);
+    --glow-accent: 0 0 12px hsl(var(--brand-secondary) / 0.16);
+    --glow-cyan: 0 0 12px hsl(var(--brand-secondary) / 0.16);
+    --glow-red: 0 0 12px hsl(var(--severity-critical) / 0.18);
   }
 
-  /* ====== Theme 1: Nixie Analog Precision (Default) ====== */
+  /* ====== Theme 1: Nixie — Steins;Gate Divergence Meter × Smoked Obsidian Brass (Default) ====== */
   :root,
   [data-theme="nixie"] {
     color-scheme: dark;
 
-    --background: 30 12% 7%;
-    --surface-sunken: 24 14% 5%;
-    --card: 30 12% 10%;
-    --surface-raised: 30 12% 14%;
-    --surface-hover: 32 14% 17%;
-    --surface-selected: 34 28% 19%;
+    --background: 30 11% 4%;
+    --surface-sunken: 30 14% 2.5%;
+    --card: 30 11% 7%;
+    --surface-raised: 30 12% 10%;
+    --surface-hover: 33 14% 12.4%;
+    --surface-selected: 28 28% 13.1%;
 
-    --border: 32 19% 25%;
-    --border-strong: 36 22% 51%;
+    --border: 30 18% 16%;
+    --border-strong: 32 24% 30%;
 
-    --foreground: 40 24% 91%;
-    --muted-foreground: 35 13% 68%;
+    --foreground: 38 38% 92%;
+    --muted-foreground: 36 14% 58%;
 
-    --primary: 39 64% 74%;
-    --primary-foreground: 27 26% 11%;
-    --brand-secondary: 171 31% 68%;
+    --primary: 24 94% 55%;
+    --primary-hover: 24 98% 62%;
+    --primary-foreground: 24 25% 8%;
+    --brand-secondary: 37 46% 58%;
 
-    --severity-critical: 346 100% 74%;
-    --severity-high: 16 100% 73%;
-    --severity-medium: 52 86% 72%;
-    --severity-low: 207 90% 77%;
-    --severity-info: 215 14% 73%;
+    --severity-critical: 350 88% 69%;
+    --severity-high: 21 92% 65%;
+    --severity-medium: 42 88% 65%;
+    --severity-low: 206 76% 70%;
+    --severity-info: 36 12% 64%;
 
-    --diff-add: 152 46% 64%;
-    --diff-add-bg: 152 26% 12%;
-    --diff-remove: 350 78% 74%;
-    --diff-remove-bg: 350 30% 15%;
+    --diff-add: 149 44% 58%;
+    --diff-add-bg: 149 24% 10%;
+    --diff-remove: 352 76% 69%;
+    --diff-remove-bg: 352 28% 12%;
 
-    --chart-3: 210 62% 73%;
-    --chart-4: 318 48% 73%;
-    --chart-5: 92 37% 67%;
+    --chart-3: 206 60% 66%;
+    --chart-4: 14 78% 62%;
+    --chart-5: 149 38% 54%;
 
-    /* Nixie tube emissive & hardware accents (decoupled from --primary) */
-    --nixie-glow: 24 100% 58%;
-    --nixie-core: 34 100% 76%;
-    --nixie-hot: 43 100% 88%;
-    --nixie-glass: 38 28% 79%;
-    --nixie-brass: 37 42% 56%;
-    --nixie-cathode: 28 17% 36%;
+    /* Nixie tube emissive & smoked-brass hardware accents */
+    --nixie-glow: 24 100% 56%;
+    --nixie-core: 36 100% 78%;
+    --nixie-hot: 44 100% 91%;
+    --nixie-glass: 36 22% 76%;
+    --nixie-brass: 37 46% 58%;
+    --nixie-cathode: 26 16% 32%;
 
     --radius: 8px;
-    --radius-panel: 10px;
+    --radius-panel: 8px;
     --radius-control: 6px;
 
-    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.36);
-    --shadow-md: 0 4px 14px rgb(0 0 0 / 0.44);
-    --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.56);
-    --shadow-panel: inset 0 1px 0 rgb(255 225 180 / 0.055), 0 6px 22px rgb(0 0 0 / 0.40);
-    --shadow-primary: 0 1px 2px rgb(0 0 0 / 0.42), inset 0 1px 0 rgb(255 240 205 / 0.22);
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.48);
+    --shadow-md: 0 6px 18px rgb(0 0 0 / 0.56);
+    --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.68);
+    --shadow-panel: inset 0 1px 0 hsl(37 46% 58% / 0.08), inset 0 -1px 0 rgb(0 0 0 / 0.48), 0 10px 28px rgb(0 0 0 / 0.52);
+    --shadow-primary: 0 1px 2px rgb(0 0 0 / 0.52), inset 0 1px 0 hsl(44 100% 91% / 0.34);
 
-    --panel-bg: hsl(var(--card) / 0.92);
-    --panel-backdrop: blur(8px);
-    --dot-glow-color: hsl(var(--nixie-glow) / 0.36);
+    --panel-bg: hsl(var(--card) / 0.94);
+    --panel-backdrop: blur(10px);
+    --dot-glow-color: hsl(var(--nixie-glow) / 0.42);
+    --glow-primary: 0 0 16px hsl(var(--nixie-glow) / 0.22);
+    --glow-accent: 0 0 14px hsl(var(--nixie-brass) / 0.20);
+    --glow-cyan: 0 0 12px hsl(var(--nixie-brass) / 0.16);
 
     --theme-decoration-display: none;
     --theme-decoration-size: 0px;
@@ -109,197 +115,217 @@
     --brand-backdrop-image: url("/images/backdrops/nixie.jpg");
     --brand-backdrop-scrim: radial-gradient(
       ellipse at 50% 42%,
-      hsl(30 12% 7% / 0.42) 0%,
-      hsl(24 14% 5% / 0.78) 100%
+      hsl(30 11% 4% / 0.56) 0%,
+      hsl(30 14% 2.5% / 0.88) 100%
     );
   }
 
-  /* ====== Theme 2: Stealth Tactical HUD ====== */
+  /* ====== Theme 2: Obsidian (internal ID: tactical) — Linear × Raycast × Cursor Craft Dark ====== */
   [data-theme="tactical"] {
     color-scheme: dark;
 
-    --background: 212 52% 6%;
-    --surface-sunken: 215 55% 4%;
-    --card: 210 48% 9%;
-    --surface-raised: 208 45% 13%;
-    --surface-hover: 203 44% 16%;
-    --surface-selected: 183 47% 15%;
+    --background: 240 11% 3.5%;
+    --surface-sunken: 240 9% 2.2%;
+    --card: 220 9% 6.5%;
+    --surface-raised: 220 7% 9%;
+    --surface-hover: 228 8% 12%;
+    --surface-selected: 231 26% 14.5%;
 
-    --border: 203 38% 20%;
-    --border-strong: 201 35% 33%;
+    --border: 223 9% 15%;
+    --border-strong: 228 8% 23%;
 
-    --foreground: 199 46% 92%;
-    --muted-foreground: 203 23% 66%;
+    --foreground: 180 6% 97%;
+    --muted-foreground: 219 7% 57%;
 
-    --primary: 171 77% 64%;
-    --primary-foreground: 174 71% 8%;
-    --brand-secondary: 104 66% 73%;
+    --primary: 234 57% 60%;
+    --primary-hover: 234 67% 69%;
+    --primary-foreground: 0 0% 100%;
+    --brand-secondary: 235 26% 62%;
 
-    --severity-critical: 353 100% 74%;
-    --severity-high: 20 100% 73%;
-    --severity-medium: 49 72% 68%;
-    --severity-low: 202 84% 73%;
-    --severity-info: 203 27% 71%;
+    --severity-critical: 355 82% 68%;
+    --severity-high: 24 88% 66%;
+    --severity-medium: 43 86% 64%;
+    --severity-low: 212 82% 68%;
+    --severity-info: 218 12% 66%;
 
-    --diff-add: 147 52% 69%;
-    --diff-add-bg: 164 35% 12%;
-    --diff-remove: 353 79% 77%;
-    --diff-remove-bg: 350 29% 14%;
+    --diff-add: 142 56% 52%;
+    --diff-add-bg: 142 30% 10%;
+    --diff-remove: 355 78% 68%;
+    --diff-remove-bg: 355 30% 12%;
 
-    --chart-3: 43 82% 69%;
-    --chart-4: 270 70% 77%;
-    --chart-5: 211 85% 73%;
+    --chart-3: 212 72% 64%;
+    --chart-4: 142 46% 50%;
+    --chart-5: 220 12% 60%;
 
-    --radius: 2px;
-    --radius-panel: 2px;
-    --radius-control: 2px;
+    --radius: 8px;
+    --radius-panel: 8px;
+    --radius-control: 6px;
 
-    --shadow-sm: 0 1px 2px rgb(0 8 16 / 0.48);
-    --shadow-md: 0 4px 16px rgb(0 8 16 / 0.55);
-    --shadow-lg: 0 10px 30px rgb(0 8 16 / 0.65);
-    --shadow-panel: 0 4px 20px rgb(0 8 16 / 0.54), inset 0 0 0 1px hsl(171 77% 64% / 0.06);
-    --shadow-primary: 0 0 0 1px hsl(171 77% 64% / 0.42), 0 2px 12px hsl(171 77% 64% / 0.22);
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.44);
+    --shadow-md: 0 4px 12px rgb(0 0 0 / 0.50);
+    --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.64);
+    --shadow-panel: inset 0 1px 0 rgb(255 255 255 / 0.055), 0 1px 2px rgb(0 0 0 / 0.36);
+    --shadow-primary: 0 1px 2px rgb(0 0 0 / 0.42), inset 0 1px 0 rgb(255 255 255 / 0.16);
 
-    --panel-bg: hsl(var(--card) / 0.92);
-    --panel-backdrop: blur(4px);
-    --dot-glow-color: hsl(var(--primary) / 0.55);
+    --panel-bg: hsl(var(--card) / 0.96);
+    --panel-backdrop: blur(8px);
+    --dot-glow-color: transparent;
+    --glow-primary: none;
+    --glow-success: none;
+    --glow-accent: none;
+    --glow-cyan: none;
+    --glow-red: none;
 
-    --theme-decoration-display: block;
-    --theme-decoration-size: 11px;
-    --theme-grid-opacity: 0.045;
+    --theme-decoration-display: none;
+    --theme-decoration-size: 0px;
+    --theme-grid-opacity: 0;
 
     --brand-backdrop-image: url("/images/backdrops/tactical.jpg");
     --brand-backdrop-scrim: radial-gradient(
-      ellipse at 50% 40%,
-      hsl(212 52% 6% / 0.44) 0%,
-      hsl(212 52% 6% / 0.76) 100%
+      ellipse at 50% 38%,
+      hsl(240 11% 3.5% / 0.78) 0%,
+      hsl(240 9% 2.2% / 0.96) 100%
     );
   }
 
-  /* ====== Theme 3: Midnight Arcade ====== */
+  /* ====== Theme 3: Arcade — Eastward × 16-bit Japanese Retro RPG ====== */
   [data-theme="arcade"] {
     color-scheme: dark;
 
-    --background: 249 42% 9%;
-    --surface-sunken: 252 48% 6%;
-    --card: 252 38% 13%;
-    --surface-raised: 255 36% 17%;
-    --surface-hover: 259 32% 21%;
-    --surface-selected: 263 36% 25%;
+    --background: 249 17% 8%;
+    --surface-sunken: 250 23% 5%;
+    --card: 251 17% 13%;
+    --surface-raised: 252 17% 17%;
+    --surface-hover: 253 17% 21%;
+    --surface-selected: 30 22% 18%;
 
-    --border: 257 29% 29%;
-    --border-strong: 257 30% 47%;
+    --border: 30 15% 31%;
+    --border-strong: 40 45% 72%;
 
-    --foreground: 258 100% 96%;
-    --muted-foreground: 258 29% 75%;
+    --foreground: 39 62% 91%;
+    --muted-foreground: 38 19% 65%;
 
-    --primary: 260 100% 83%;
-    --primary-foreground: 265 56% 14%;
-    --brand-secondary: 185 83% 69%;
+    --primary: 39 86% 62%;
+    --primary-hover: 41 92% 68%;
+    --primary-foreground: 28 32% 10%;
+    --brand-secondary: 149 52% 55%;
 
-    --severity-critical: 345 100% 75%;
-    --severity-high: 20 100% 75%;
-    --severity-medium: 45 84% 71%;
-    --severity-low: 206 100% 76%;
-    --severity-info: 257 36% 77%;
+    --severity-critical: 354 78% 64%;
+    --severity-high: 20 88% 66%;
+    --severity-medium: 46 90% 65%;
+    --severity-low: 201 76% 68%;
+    --severity-info: 39 16% 68%;
 
-    --diff-add: 147 52% 69%;
-    --diff-add-bg: 157 25% 15%;
-    --diff-remove: 353 79% 77%;
-    --diff-remove-bg: 342 28% 19%;
+    --diff-add: 149 52% 55%;
+    --diff-add-bg: 149 28% 12%;
+    --diff-remove: 354 78% 68%;
+    --diff-remove-bg: 354 32% 14%;
 
-    --chart-3: 45 88% 72%;
-    --chart-4: 329 82% 75%;
-    --chart-5: 151 64% 68%;
+    --chart-3: 201 76% 68%;
+    --chart-4: 354 78% 64%;
+    --chart-5: 32 70% 62%;
 
     --radius: 0px;
     --radius-panel: 0px;
     --radius-control: 0px;
 
-    --shadow-sm: 2px 2px 0 rgb(7 4 17 / 0.78);
-    --shadow-md: 3px 3px 0 rgb(7 4 17 / 0.84);
-    --shadow-lg: 6px 6px 0 rgb(7 4 17 / 0.9);
-    --shadow-panel: inset 2px 2px 0 hsl(260 100% 88% / 0.16), inset -2px -2px 0 rgb(7 4 17 / 0.65), 4px 4px 0 rgb(7 4 17 / 0.88);
-    --shadow-primary: 0 4px 0 hsl(261 42% 42%);
+    --shadow-sm: 2px 2px 0 #07060b;
+    --shadow-md: 3px 3px 0 #07060b;
+    --shadow-lg: 6px 6px 0 #07060b;
+    --shadow-panel: inset 0 0 0 2px #121118, inset 0 0 0 3px hsl(var(--border-strong) / 0.55), 4px 4px 0 #07060b;
+    --shadow-primary: 0 4px 0 hsl(31 58% 34%);
 
     --panel-bg: hsl(var(--card) / 0.96);
     --panel-backdrop: none;
-    --dot-glow-color: hsl(var(--brand-secondary) / 0.55);
+    --dot-glow-color: hsl(var(--primary) / 0.34);
+    --glow-primary: 0 0 10px hsl(var(--primary) / 0.20);
+    --glow-success: 0 0 8px hsl(var(--brand-secondary) / 0.22);
+    --glow-accent: 0 0 10px hsl(var(--brand-secondary) / 0.18);
+    --glow-cyan: 0 0 8px hsl(var(--brand-secondary) / 0.16);
+    --glow-red: 0 0 10px hsl(var(--severity-critical) / 0.22);
 
     --theme-decoration-display: block;
     --theme-decoration-size: 4px;
-    --theme-grid-opacity: 0.06;
+    --theme-grid-opacity: 0;
 
     /* Pixel display accent applied to headings, nav, buttons, badges, KPI labels — never body/code/tables */
     --font-display: "ArkPixel", var(--font-code);
 
     --brand-backdrop-image: url("/images/backdrops/arcade.jpg");
     --brand-backdrop-scrim: radial-gradient(
-      ellipse at 50% 40%,
-      hsl(249 42% 9% / 0.42) 0%,
-      hsl(249 42% 9% / 0.72) 100%
+      ellipse at 50% 42%,
+      hsl(249 17% 8% / 0.58) 0%,
+      hsl(250 23% 5% / 0.88) 100%
     );
   }
 
-  /* ====== Theme 4: Daylight Precision ====== */
+  /* ====== Theme 4: Daylight — Anthropic Claude × Notion Warm Editorial Parchment ====== */
   [data-theme="daylight"] {
     color-scheme: light;
 
-    --background: 220 22% 95.5%;
-    --surface-sunken: 216 24% 93%;
+    --background: 48 33% 97%;
+    --surface-sunken: 38 35% 93%;
     --card: 0 0% 100%;
-    --surface-raised: 0 0% 100%;
-    --surface-hover: 216 34% 94%;
-    --surface-selected: 232 80% 95%;
+    --surface-raised: 42 36% 95%;
+    --surface-hover: 40 31% 91%;
+    --surface-selected: 18 60% 94%;
 
-    --border: 217 23% 86%;
-    --border-strong: 220 20% 58%;
+    --border: 30 22% 87.5%;
+    --border-strong: 33 17% 74.5%;
 
-    --foreground: 221 29% 13%;
-    --muted-foreground: 218 15% 41%;
+    --foreground: 60 3% 8%;
+    --muted-foreground: 45 4% 41%;
 
-    --primary: 232 55% 52%;
+    --primary: 15 52% 58%;
+    --primary-hover: 15 47% 45%;
     --primary-foreground: 0 0% 100%;
-    --brand-secondary: 189 89% 29%;
+    --brand-secondary: 168 38% 42%;
 
-    --severity-critical: 351 67% 42%;
-    --severity-high: 18 80% 35%;
-    --severity-medium: 42 100% 25%;
-    --severity-low: 214 76% 39%;
-    --severity-info: 216 17% 39%;
+    --severity-critical: 0 56% 46%;
+    --severity-high: 18 66% 37%;
+    --severity-medium: 39 86% 26%;
+    --severity-low: 210 60% 38%;
+    --severity-info: 40 6% 40%;
 
-    --diff-add: 153 63% 23%;
-    --diff-add-bg: 141 49% 93%;
-    --diff-remove: 351 55% 41%;
-    --diff-remove-bg: 353 82% 96%;
+    --diff-add: 145 46% 28%;
+    --diff-add-bg: 140 32% 94%;
+    --diff-remove: 0 55% 45%;
+    --diff-remove-bg: 4 58% 95%;
 
-    --chart-3: 38 85% 33%;
-    --chart-4: 334 65% 40%;
-    --chart-5: 149 59% 30%;
+    --chart-3: 36 70% 44%;
+    --chart-4: 210 42% 44%;
+    --chart-5: 145 36% 36%;
 
-    --radius: 6px;
-    --radius-panel: 4px;
-    --radius-control: 4px;
+    --radius: 8px;
+    --radius-panel: 10px;
+    --radius-control: 8px;
 
-    --shadow-sm: 0 1px 0 rgb(17 22 34 / 0.06);
-    --shadow-md: 0 2px 0 rgb(17 22 34 / 0.08), 0 2px 8px rgb(17 22 34 / 0.06);
-    --shadow-lg: 0 4px 0 rgb(17 22 34 / 0.08), 0 10px 26px rgb(17 22 34 / 0.1);
-    --shadow-panel: 0 2px 0 rgb(17 22 34 / 0.08), 0 1px 3px rgb(17 22 34 / 0.05);
-    --shadow-primary: 0 2px 0 rgb(17 22 34 / 0.14);
+    --shadow-sm: 0 1px 2px rgb(20 20 19 / 0.04);
+    --shadow-md: 0 2px 8px rgb(20 20 19 / 0.06);
+    --shadow-lg: 0 12px 28px rgb(20 20 19 / 0.08);
+    --shadow-panel: 0 1px 2px rgb(20 20 19 / 0.04), 0 0 0 1px rgb(20 20 19 / 0.015);
+    --shadow-primary: 0 1px 2px rgb(169 88 62 / 0.24);
 
     --panel-bg: hsl(var(--card));
     --panel-backdrop: none;
     --dot-glow-color: transparent;
+    --glow-primary: none;
+    --glow-success: none;
+    --glow-accent: none;
+    --glow-cyan: none;
+    --glow-red: none;
 
     --theme-decoration-display: none;
     --theme-decoration-size: 0px;
     --theme-grid-opacity: 0;
 
+    --font-display: "Newsreader", Georgia, "Songti SC", "Noto Serif SC", serif;
+
     --brand-backdrop-image: url("/images/backdrops/daylight.jpg");
     --brand-backdrop-scrim: radial-gradient(
       ellipse at 50% 40%,
-      hsl(220 22% 95.5% / 0.48) 0%,
-      hsl(220 22% 95.5% / 0.78) 100%
+      hsl(48 33% 97% / 0.72) 0%,
+      hsl(38 35% 93% / 0.92) 100%
     );
   }
 }

@@ -18,41 +18,52 @@ const MONSTER_REST_X = 166;
 const MAX_DT = 0.05;
 const SPRITE_SCALE = 2;
 
+// Eastward 16-bit Japanese cozy RPG night-alley palette
 const PALETTE = {
-  skyTop: "#0D0A1B",
-  skyMid: "#130E28",
-  skyHorizon: "#1A1335",
-  ink: "#0B0718",
-  white: "#FFFFFF",
-  lavender: "#C4A7FF",
-  lavenderBright: "#E7DCFF",
-  lavenderDeep: "#7E60C4",
-  cyan: "#70E7F2",
-  cyanDeep: "#2A8C99",
-  tunic: "#F3EEFF",
-  tunicShade: "#BDB1DC",
-  boots: "#2B214A",
-  blasterBody: "#62538C",
-  gold: "#F3D477",
-  goldBright: "#FFF0B8",
-  goldShade: "#A67D2C",
-  coral: "#FF82A1",
-  coralBright: "#FFD1DC",
-  coralShade: "#B83B60",
-  orange: "#FFAA80",
-  orangeBright: "#FFD9C4",
-  orangeShade: "#B85A33",
-  mint: "#86DEAF",
-  floorBase: "#231B3E",
-  floorTile: "#332757",
-  floorTileLit: "#423370",
-  floorMortar: "#17112B",
-  floorBevel: "#514084",
-  rackBody: "#16102B",
-  rackTop: "#241B42",
-  archBody: "#1E1738",
-  archEdge: "#302555",
-  glyphDim: "#362B5C",
+  skyTop: "#121118",
+  skyMid: "#181622",
+  skyHorizon: "#231E2C",
+  horizonGlow: "#362724",
+  ink: "#0B0910",
+  cream: "#F6ECD9",
+  parchment: "#D8C297",
+  white: "#FFF6E3",
+  emerald: "#52C78B",
+  emeraldBright: "#8BE2B2",
+  emeraldDeep: "#256647",
+  emeraldMoss: "#347A56",
+  amber: "#F2B84B",
+  amberBright: "#FFF0C2",
+  amberMid: "#D98A36",
+  amberShade: "#945B24",
+  lanternGlow: "#4C341F",
+  lanternCore: "#FFE4A3",
+  crimson: "#EB5B69",
+  crimsonBright: "#F9A6AE",
+  crimsonShade: "#9A2D39",
+  tangerine: "#E88B4A",
+  tangerineBright: "#F7C89E",
+  tangerineShade: "#934D21",
+  brass: "#D8B268",
+  brassBright: "#F5E2B2",
+  brassShade: "#856230",
+  tunic: "#F6ECD9",
+  tunicShade: "#C5B49A",
+  boots: "#4A3224",
+  blasterBody: "#6E5A4C",
+  floorBase: "#241E1E",
+  floorTile: "#342B28",
+  floorTileLit: "#463932",
+  floorMortar: "#171212",
+  floorBevel: "#57473C",
+  houseDark: "#1B1722",
+  houseBrick: "#261F25",
+  houseRoof: "#15121B",
+  houseTrim: "#3C312D",
+  archBody: "#2E2525",
+  archEdge: "#4A3B34",
+  woodPost: "#4C3626",
+  glyphDim: "#3B3135",
 } as const;
 
 type ColorMap = Readonly<Record<string, string>>;
@@ -62,22 +73,23 @@ interface SpriteDef {
   colors: ColorMap;
 }
 
+// Cozy RPG traveler: forest-emerald hooded cloak, amber-gold optical visor, cream tunic
 const HERO_COLORS: ColorMap = {
   ".": "",
   o: PALETTE.ink,
-  h: PALETTE.lavenderBright,
-  c: PALETTE.lavender,
-  d: PALETTE.lavenderDeep,
-  v: PALETTE.cyan,
+  h: PALETTE.emeraldBright,
+  c: PALETTE.emerald,
+  d: PALETTE.emeraldDeep,
+  v: PALETTE.amber,
   w: PALETTE.white,
   t: PALETTE.tunic,
   s: PALETTE.tunicShade,
   b: PALETTE.boots,
   g: PALETTE.blasterBody,
-  y: PALETTE.gold,
+  y: PALETTE.amberBright,
 };
 
-// 16x18 Lens Ranger sprites (hooded cape, cyan optical visor, blaster)
+// 16x18 Lens Ranger sprites
 const HERO_WALK_0: SpriteDef = {
   colors: HERO_COLORS,
   rows: [
@@ -163,9 +175,9 @@ interface BugDef {
 const SLIME_COLORS: ColorMap = {
   ".": "",
   o: PALETTE.ink,
-  a: PALETTE.coral,
-  b: PALETTE.coralShade,
-  h: PALETTE.coralBright,
+  a: PALETTE.crimson,
+  b: PALETTE.crimsonShade,
+  h: PALETTE.crimsonBright,
   w: PALETTE.white,
   e: PALETTE.ink,
 };
@@ -173,22 +185,22 @@ const SLIME_COLORS: ColorMap = {
 const BAT_COLORS: ColorMap = {
   ".": "",
   o: PALETTE.ink,
-  a: PALETTE.orange,
-  b: PALETTE.orangeShade,
-  h: PALETTE.orangeBright,
-  g: PALETTE.coral,
-  y: PALETTE.gold,
+  a: PALETTE.tangerine,
+  b: PALETTE.tangerineShade,
+  h: PALETTE.tangerineBright,
+  g: PALETTE.crimson,
+  y: PALETTE.amber,
   w: PALETTE.white,
 };
 
 const GOLEM_COLORS: ColorMap = {
   ".": "",
   o: PALETTE.ink,
-  a: PALETTE.gold,
-  b: PALETTE.goldShade,
-  h: PALETTE.goldBright,
-  c: PALETTE.cyan,
-  r: PALETTE.coral,
+  a: PALETTE.brass,
+  b: PALETTE.brassShade,
+  h: PALETTE.brassBright,
+  c: PALETTE.emerald,
+  r: PALETTE.crimson,
   w: PALETTE.white,
 };
 
@@ -198,7 +210,7 @@ const BUG_ROSTER: readonly BugDef[] = [
     name: "SQLi Slime",
     cwe: "CWE-89",
     maxHp: 4,
-    accent: PALETTE.coral,
+    accent: PALETTE.crimson,
     hoverY: 0,
     frames: [
       {
@@ -244,7 +256,7 @@ const BUG_ROSTER: readonly BugDef[] = [
     name: "XSS Bat",
     cwe: "CWE-79",
     maxHp: 3,
-    accent: PALETTE.orange,
+    accent: PALETTE.tangerine,
     hoverY: 10,
     frames: [
       {
@@ -288,7 +300,7 @@ const BUG_ROSTER: readonly BugDef[] = [
     name: "RCE Golem",
     cwe: "CWE-78",
     maxHp: 5,
-    accent: PALETTE.gold,
+    accent: PALETTE.amber,
     hoverY: 0,
     frames: [
       {
@@ -346,9 +358,9 @@ const COIN_FRAMES: readonly [SpriteDef, SpriteDef] = [
     colors: {
       ".": "",
       o: PALETTE.ink,
-      y: PALETTE.gold,
-      h: PALETTE.goldBright,
-      d: PALETTE.goldShade,
+      y: PALETTE.amber,
+      h: PALETTE.amberBright,
+      d: PALETTE.amberShade,
     },
     rows: [
       "..oooo..",
@@ -365,9 +377,9 @@ const COIN_FRAMES: readonly [SpriteDef, SpriteDef] = [
     colors: {
       ".": "",
       o: PALETTE.ink,
-      y: PALETTE.gold,
-      h: PALETTE.goldBright,
-      d: PALETTE.goldShade,
+      y: PALETTE.amber,
+      h: PALETTE.amberBright,
+      d: PALETTE.amberShade,
     },
     rows: [
       "...oo...",
@@ -435,35 +447,35 @@ const FONT_3X5: Readonly<Record<string, readonly string[]>> = {
 
 const STARS: ReadonlyArray<{ x: number; y: number; phase: number; color: string; big?: boolean }> = [
   { x: 14, y: 12, phase: 0.2, color: PALETTE.white, big: true },
-  { x: 42, y: 20, phase: 1.4, color: PALETTE.lavender },
-  { x: 68, y: 9, phase: 2.1, color: PALETTE.cyan },
-  { x: 96, y: 24, phase: 0.9, color: PALETTE.gold },
+  { x: 42, y: 20, phase: 1.4, color: PALETTE.amberBright },
+  { x: 68, y: 9, phase: 2.1, color: PALETTE.cream },
+  { x: 96, y: 24, phase: 0.9, color: PALETTE.amber },
   { x: 124, y: 14, phase: 3.3, color: PALETTE.white, big: true },
-  { x: 152, y: 22, phase: 1.7, color: PALETTE.lavender },
-  { x: 184, y: 10, phase: 2.8, color: PALETTE.cyan },
+  { x: 152, y: 22, phase: 1.7, color: PALETTE.amberBright },
+  { x: 184, y: 10, phase: 2.8, color: PALETTE.cream },
   { x: 214, y: 18, phase: 0.5, color: PALETTE.white },
-  { x: 228, y: 31, phase: 2.4, color: PALETTE.lavender },
-  { x: 28, y: 33, phase: 1.9, color: PALETTE.cyan },
-  { x: 112, y: 36, phase: 3.8, color: PALETTE.lavender },
-  { x: 198, y: 34, phase: 0.1, color: PALETTE.gold },
+  { x: 228, y: 31, phase: 2.4, color: PALETTE.amber },
+  { x: 28, y: 33, phase: 1.9, color: PALETTE.cream },
+  { x: 112, y: 34, phase: 3.8, color: PALETTE.amberBright },
+  { x: 198, y: 32, phase: 0.1, color: PALETTE.amber },
 ];
 
-const SERVER_RACKS: ReadonlyArray<{ x: number; w: number; h: number; leds: number }> = [
-  { x: 6, w: 18, h: 42, leds: 4 },
-  { x: 34, w: 14, h: 30, leds: 3 },
-  { x: 64, w: 22, h: 48, leds: 5 },
-  { x: 102, w: 16, h: 34, leds: 3 },
-  { x: 132, w: 20, h: 44, leds: 4 },
-  { x: 168, w: 18, h: 32, leds: 3 },
-  { x: 198, w: 24, h: 50, leds: 5 },
-  { x: 230, w: 16, h: 38, leds: 4 },
+// Cozy Eastward street townhouses & harbor roofs
+const TOWNHOUSES: ReadonlyArray<{ x: number; w: number; h: number; windows: number; ivy?: boolean }> = [
+  { x: 4, w: 28, h: 46, windows: 2, ivy: true },
+  { x: 38, w: 22, h: 34, windows: 1 },
+  { x: 66, w: 34, h: 52, windows: 2, ivy: true },
+  { x: 108, w: 26, h: 38, windows: 1 },
+  { x: 140, w: 30, h: 48, windows: 2 },
+  { x: 178, w: 24, h: 36, windows: 1, ivy: true },
+  { x: 208, w: 36, h: 54, windows: 2 },
 ];
 
 const CODE_SHARDS: ReadonlyArray<{ text: string; baseX: number; y: number; speed: number }> = [
-  { text: "<>", baseX: 28, y: 42, speed: 6 },
-  { text: "{}", baseX: 98, y: 30, speed: 4.5 },
-  { text: "01", baseX: 164, y: 40, speed: 5.5 },
-  { text: "=>", baseX: 218, y: 27, speed: 4 },
+  { text: "<>", baseX: 28, y: 40, speed: 5.5 },
+  { text: "{}", baseX: 98, y: 28, speed: 4 },
+  { text: "01", baseX: 164, y: 38, speed: 5 },
+  { text: "=>", baseX: 218, y: 26, speed: 3.5 },
 ];
 
 interface Bolt {
@@ -536,7 +548,7 @@ interface GameState {
 
 function createInitialState(reducedMotion: boolean): GameState {
   if (reducedMotion) {
-    // Vibrant frozen showcase frame: Ranger mid-shot vs SQLi Slime with sparks
+    // Cozy frozen showcase frame: Emerald Ranger mid-shot vs Crimson SQLi Slime
     return {
       time: 1.2,
       scroll: 26,
@@ -558,14 +570,14 @@ function createInitialState(reducedMotion: boolean): GameState {
         { x: 112, y: 89, vx: 155, damage: 2, manual: true },
       ],
       particles: [
-        { x: 168, y: 86, vx: 14, vy: -22, life: 0.35, maxLife: 0.5, color: PALETTE.cyan, size: 2 },
+        { x: 168, y: 86, vx: 14, vy: -22, life: 0.35, maxLife: 0.5, color: PALETTE.amber, size: 2 },
         { x: 174, y: 80, vx: 22, vy: -18, life: 0.3, maxLife: 0.5, color: PALETTE.white, size: 2 },
-        { x: 162, y: 92, vx: -12, vy: -16, life: 0.32, maxLife: 0.5, color: PALETTE.lavender, size: 2 },
-        { x: 182, y: 90, vx: 18, vy: -10, life: 0.28, maxLife: 0.5, color: PALETTE.gold, size: 2 },
-        { x: 178, y: 74, vx: 6, vy: -24, life: 0.36, maxLife: 0.5, color: PALETTE.coral, size: 2 },
+        { x: 162, y: 92, vx: -12, vy: -16, life: 0.32, maxLife: 0.5, color: PALETTE.emerald, size: 2 },
+        { x: 182, y: 90, vx: 18, vy: -10, life: 0.28, maxLife: 0.5, color: PALETTE.amberBright, size: 2 },
+        { x: 178, y: 74, vx: 6, vy: -24, life: 0.36, maxLife: 0.5, color: PALETTE.crimson, size: 2 },
       ],
       floatTexts: [
-        { x: 152, y: 50, vy: 0, text: "PATCHED!", color: PALETTE.gold, life: 0.7, maxLife: 1 },
+        { x: 152, y: 50, vy: 0, text: "PATCHED!", color: PALETTE.amberBright, life: 0.7, maxLife: 1 },
       ],
       coin: null,
     };
@@ -656,7 +668,7 @@ function measurePixelText(text: string, scale = 1): number {
 }
 
 function spawnBurst(state: GameState, cx: number, cy: number, accent: string, count: number) {
-  const colors = [PALETTE.white, PALETTE.cyan, PALETTE.lavender, accent, PALETTE.gold];
+  const colors = [PALETTE.white, PALETTE.amber, PALETTE.emerald, accent, PALETTE.amberBright];
   for (let i = 0; i < count; i += 1) {
     const angle = (Math.PI * 2 * i) / count + (state.time % 0.7);
     const speed = 26 + ((i * 19) % 42);
@@ -687,7 +699,7 @@ function spawnDefeat(state: GameState, bug: BugDef) {
     y: Math.max(18, bugY - 6),
     vy: -20,
     text: "+100",
-    color: PALETTE.gold,
+    color: PALETTE.amberBright,
     life: 0.95,
     maxLife: 0.95,
   });
@@ -696,7 +708,7 @@ function spawnDefeat(state: GameState, bug: BugDef) {
     y: Math.max(28, bugY + 4),
     vy: -14,
     text: "PATCHED!",
-    color: PALETTE.cyan,
+    color: PALETTE.emeraldBright,
     life: 0.85,
     maxLife: 0.85,
   });
@@ -724,23 +736,25 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     ctx.translate(sx, sy);
   }
 
-  // Stepped midnight violet-indigo sky bands (zero blurry gradients)
+  // Stepped starlit midnight-slate twilight sky fading into warm harbor horizon
   ctx.fillStyle = PALETTE.skyTop;
-  ctx.fillRect(0, 0, CANVAS_W, 56);
+  ctx.fillRect(0, 0, CANVAS_W, 50);
   ctx.fillStyle = PALETTE.skyMid;
-  ctx.fillRect(0, 56, CANVAS_W, 28);
+  ctx.fillRect(0, 50, CANVAS_W, 28);
   ctx.fillStyle = PALETTE.skyHorizon;
-  ctx.fillRect(0, 84, CANVAS_W, FLOOR_Y - 84);
+  ctx.fillRect(0, 78, CANVAS_W, 16);
+  ctx.fillStyle = PALETTE.horizonGlow;
+  ctx.fillRect(0, 94, CANVAS_W, FLOOR_Y - 94);
 
-  // Twinkling pixel stars
+  // Twinkling warm cream & gold pixel stars
   for (let i = 0; i < STARS.length; i += 1) {
     const star = STARS[i];
-    const twinkle = Math.sin(state.time * 2.6 + star.phase);
+    const twinkle = Math.sin(state.time * 2.4 + star.phase);
     if (twinkle < -0.55) continue;
     ctx.fillStyle = star.color;
     const sx = Math.round(star.x);
     const sy = Math.round(star.y);
-    if (star.big && twinkle > 0.3) {
+    if (star.big && twinkle > 0.28) {
       ctx.fillRect(sx - 1, sy, 3, 1);
       ctx.fillRect(sx, sy - 1, 1, 3);
     } else {
@@ -748,86 +762,119 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     }
   }
 
-  // Floating background code-shard glyphs
+  // Subtle floating warm rune embers in distant sky
   for (let i = 0; i < CODE_SHARDS.length; i += 1) {
     const shard = CODE_SHARDS[i];
     const span = CANVAS_W + 30;
-    const x = (((shard.baseX - state.scroll * 0.25 - state.time * shard.speed) % span) + span) % span - 14;
-    const y = shard.y + Math.round(Math.sin(state.time * 1.4 + i * 1.7) * 2);
+    const x = (((shard.baseX - state.scroll * 0.2 - state.time * shard.speed) % span) + span) % span - 14;
+    const y = shard.y + Math.round(Math.sin(state.time * 1.3 + i * 1.7) * 2);
     drawPixelText(ctx, shard.text, x, y, PALETTE.glyphDim, 1);
   }
 
-  // Far parallax server-rack silhouettes with LED blink dots
-  const rackSpan = 256;
-  const rackOffset = Math.floor(state.scroll * 0.22) % rackSpan;
+  // Far parallax cozy Eastward brick townhouses with warm glowing windows & emerald ivy
+  const townSpan = 256;
+  const townOffset = Math.floor(state.scroll * 0.22) % townSpan;
   for (let pass = 0; pass < 2; pass += 1) {
-    for (let i = 0; i < SERVER_RACKS.length; i += 1) {
-      const rack = SERVER_RACKS[i];
-      const rx = rack.x + pass * rackSpan - rackOffset;
-      if (rx + rack.w < -4 || rx > CANVAS_W + 4) continue;
-      const ry = FLOOR_Y - rack.h;
-      ctx.fillStyle = PALETTE.rackBody;
-      ctx.fillRect(rx, ry, rack.w, rack.h);
-      ctx.fillStyle = PALETTE.rackTop;
-      ctx.fillRect(rx, ry, rack.w, 2);
-      ctx.fillRect(rx, ry, 1, rack.h);
+    for (let i = 0; i < TOWNHOUSES.length; i += 1) {
+      const house = TOWNHOUSES[i];
+      const hx = house.x + pass * townSpan - townOffset;
+      if (hx + house.w < -6 || hx > CANVAS_W + 6) continue;
+      const hy = FLOOR_Y - house.h;
 
-      // Rack bay horizontal dividers & LEDs
-      for (let l = 0; l < rack.leds; l += 1) {
-        const ly = ry + 6 + l * 7;
-        if (ly >= FLOOR_Y - 6) break;
-        ctx.fillStyle = "#1E1639";
-        ctx.fillRect(rx + 2, ly + 3, rack.w - 4, 1);
-        const blink = Math.floor(state.time * 3 + i * 1.7 + l * 2.3) % 4;
-        if (blink !== 0) {
-          ctx.fillStyle =
-            l % 3 === 0 ? PALETTE.cyan : l % 3 === 1 ? PALETTE.lavender : PALETTE.mint;
-          ctx.fillRect(rx + 3, ly, 2, 1);
-        }
-        if (blink === 2) {
-          ctx.fillStyle = l === 0 ? PALETTE.coral : PALETTE.gold;
-          ctx.fillRect(rx + 7, ly, 1, 1);
-        }
+      // Building body & shingled roof eaves
+      ctx.fillStyle = i % 2 === 0 ? PALETTE.houseDark : PALETTE.houseBrick;
+      ctx.fillRect(hx, hy, house.w, house.h);
+      ctx.fillStyle = PALETTE.houseRoof;
+      ctx.fillRect(hx - 2, hy, house.w + 4, 4);
+      ctx.fillStyle = PALETTE.houseTrim;
+      ctx.fillRect(hx - 1, hy + 4, house.w + 2, 1);
+
+      // Hanging emerald rooftop ivy vines
+      if (house.ivy) {
+        ctx.fillStyle = PALETTE.emeraldDeep;
+        ctx.fillRect(hx + 2, hy + 5, 4, 12);
+        ctx.fillRect(hx + 6, hy + 5, 3, 7);
+        ctx.fillStyle = PALETTE.emeraldMoss;
+        ctx.fillRect(hx + 3, hy + 6, 2, 9);
+        ctx.fillRect(hx + 6, hy + 6, 2, 4);
+      }
+
+      // Warm lit shuttered cottage windows
+      for (let wIdx = 0; wIdx < house.windows; wIdx += 1) {
+        const wy = hy + 10 + wIdx * 13;
+        if (wy + 8 >= FLOOR_Y - 4) break;
+        const wx = hx + Math.floor((house.w - 10) / 2);
+        const flicker = (Math.floor(state.time * 1.5 + i + wIdx * 2) % 5) === 0;
+        ctx.fillStyle = PALETTE.houseRoof;
+        ctx.fillRect(wx - 1, wy - 1, 12, 9);
+        ctx.fillStyle = flicker ? PALETTE.amberMid : PALETTE.amber;
+        ctx.fillRect(wx, wy, 5, 7);
+        ctx.fillRect(wx + 6, wy, 4, 7);
+        ctx.fillStyle = PALETTE.lanternCore;
+        ctx.fillRect(wx + 1, wy + 1, 3, 2);
+        ctx.fillRect(wx + 7, wy + 1, 2, 2);
       }
     }
   }
 
-  // Midground glowing beacon pillars
-  const pillarSpacing = 84;
-  const pillarOffset = Math.floor(state.scroll * 0.52) % pillarSpacing;
-  for (let px = -pillarOffset; px < CANVAS_W + pillarSpacing; px += pillarSpacing) {
-    ctx.fillStyle = PALETTE.archBody;
-    ctx.fillRect(px, FLOOR_Y - 34, 8, 34);
+  // Midground wooden lantern posts with warm amber paper lanterns & soft pixel halos
+  const postSpacing = 82;
+  const postOffset = Math.floor(state.scroll * 0.5) % postSpacing;
+  for (let px = -postOffset; px < CANVAS_W + postSpacing; px += postSpacing) {
+    // Timber post & hanging arm
+    ctx.fillStyle = PALETTE.woodPost;
+    ctx.fillRect(px, FLOOR_Y - 38, 3, 38);
+    ctx.fillRect(px - 1, FLOOR_Y - 39, 12, 2);
     ctx.fillStyle = PALETTE.archEdge;
-    ctx.fillRect(px, FLOOR_Y - 34, 2, 34);
-    ctx.fillRect(px - 2, FLOOR_Y - 36, 12, 3);
-    ctx.fillRect(px - 2, FLOOR_Y - 5, 12, 5);
-    // Beacon jewel
-    const pulse = Math.floor(state.time * 2 + px * 0.05) % 2 === 0;
-    ctx.fillStyle = pulse ? PALETTE.cyan : PALETTE.lavender;
-    ctx.fillRect(px + 2, FLOOR_Y - 30, 4, 3);
-    ctx.fillStyle = PALETTE.white;
-    ctx.fillRect(px + 3, FLOOR_Y - 29, 2, 1);
+    ctx.fillRect(px, FLOOR_Y - 38, 1, 38);
+
+    // Subtle pixel lantern sway
+    const sway = Math.round(Math.sin(state.time * 1.8 + px * 0.04));
+    const lx = px + 8 + sway;
+    const ly = FLOOR_Y - 35;
+
+    // Warm stepped halo behind hanging paper lantern
+    ctx.fillStyle = PALETTE.lanternGlow;
+    ctx.fillRect(lx - 4, ly - 1, 12, 11);
+    ctx.fillRect(lx - 2, ly - 3, 8, 15);
+    // Cord
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(lx + 1, ly - 2, 1, 2);
+    // Paper lantern body
+    ctx.fillStyle = PALETTE.amberMid;
+    ctx.fillRect(lx - 1, ly, 6, 8);
+    ctx.fillStyle = PALETTE.amber;
+    ctx.fillRect(lx, ly + 1, 4, 6);
+    ctx.fillStyle = PALETTE.lanternCore;
+    ctx.fillRect(lx + 1, ly + 2, 2, 3);
+    // Dark top & bottom lantern caps
+    ctx.fillStyle = PALETTE.ink;
+    ctx.fillRect(lx, ly - 1, 4, 1);
+    ctx.fillRect(lx, ly + 8, 4, 1);
   }
 
-  // Tiled stone/circuit dungeon floor
+  // Warm lantern-lit cobblestone street / stone bridge
   ctx.fillStyle = PALETTE.floorBase;
   ctx.fillRect(0, FLOOR_Y, CANVAS_W, CANVAS_H - FLOOR_Y);
 
-  // Bright top edge trim alternating lavender & cyan circuit nodes
-  ctx.fillStyle = PALETTE.lavender;
+  // Warm parchment & lantern-reflected top kerb edge
+  ctx.fillStyle = PALETTE.archEdge;
   ctx.fillRect(0, FLOOR_Y, CANVAS_W, 2);
-  const trimOffset = Math.floor(state.scroll) % 16;
-  for (let tx = -trimOffset; tx < CANVAS_W + 16; tx += 16) {
-    ctx.fillStyle = PALETTE.cyan;
-    ctx.fillRect(tx, FLOOR_Y, 6, 2);
-    ctx.fillStyle = PALETTE.white;
-    ctx.fillRect(tx + 2, FLOOR_Y, 2, 1);
+  const trimOffset = Math.floor(state.scroll) % 18;
+  for (let tx = -trimOffset; tx < CANVAS_W + 18; tx += 18) {
+    ctx.fillStyle = PALETTE.parchment;
+    ctx.fillRect(tx + 2, FLOOR_Y, 6, 1);
+    if ((tx + trimOffset) % 36 === 0) {
+      ctx.fillStyle = PALETTE.emeraldMoss;
+      ctx.fillRect(tx + 12, FLOOR_Y - 1, 4, 2);
+      ctx.fillStyle = PALETTE.emerald;
+      ctx.fillRect(tx + 13, FLOOR_Y - 1, 2, 1);
+    }
   }
   ctx.fillStyle = PALETTE.floorBevel;
   ctx.fillRect(0, FLOOR_Y + 2, CANVAS_W, 2);
 
-  // Staggered stone brick tiles & PCB vias
+  // Staggered weathered cobblestones with warm highlights & emerald moss tufts
   const tileW = 24;
   const tileH = 10;
   const tileOffset = Math.floor(state.scroll) % tileW;
@@ -841,17 +888,17 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
       ctx.fillRect(tx, ty, tileW, 1);
       ctx.fillRect(tx, ty, 1, tileH);
 
-      // Subtle top pixel lip inside stone tile
-      ctx.fillStyle = row === 0 ? "#4D3B82" : "#3E3069";
+      // Subtle warm stone lip highlight
+      ctx.fillStyle = row === 0 ? "#5D4B3E" : "#443731";
       ctx.fillRect(tx + 2, ty + 1, tileW - 5, 1);
 
-      // Circuit trace via accents on alternating tiles
+      // Subtle mossy cobblestone accents on alternating lower stones
       const idx = Math.round((tx + tileOffset + rowShift) / tileW) + row;
-      if (row === 1 && idx % 2 === 0) {
-        ctx.fillStyle = PALETTE.cyanDeep;
-        ctx.fillRect(tx + 5, ty + 4, 8, 1);
-        ctx.fillStyle = PALETTE.cyan;
-        ctx.fillRect(tx + 13, ty + 3, 2, 2);
+      if (row === 1 && idx % 3 === 0) {
+        ctx.fillStyle = PALETTE.emeraldDeep;
+        ctx.fillRect(tx + 4, ty + 2, 5, 2);
+        ctx.fillStyle = PALETTE.emeraldMoss;
+        ctx.fillRect(tx + 5, ty + 2, 3, 1);
       }
     }
   }
@@ -880,11 +927,11 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
 
   drawSprite(ctx, heroSprite, HERO_X, heroY, SPRITE_SCALE, false);
 
-  // Blaster muzzle flash
+  // Warm amber-gold optical muzzle flash
   const blasterX = HERO_X + heroW;
   const blasterY = heroY + 18;
   if (state.muzzleFlash > 0) {
-    ctx.fillStyle = PALETTE.cyan;
+    ctx.fillStyle = PALETTE.amber;
     ctx.fillRect(blasterX - 1, blasterY - 3, 7, 7);
     ctx.fillStyle = PALETTE.white;
     ctx.fillRect(blasterX, blasterY - 1, 5, 3);
@@ -911,23 +958,22 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(drawBugX + 4, FLOOR_Y + 1, bugW - 8, 3);
 
-    // Optical lock-on scan beam & target corner brackets
+    // Warm gold target sight & corner brackets
     if (state.phase === "lock" || state.muzzleFlash > 0) {
       const targetX = drawBugX + Math.floor(bugW / 2);
       const targetY = drawBugY + Math.floor(bugH / 2);
       const steps = 12;
-      ctx.fillStyle = PALETTE.cyan;
+      ctx.fillStyle = PALETTE.amber;
       for (let s = 1; s < steps; s += 2) {
         const lx = Math.round(blasterX + ((targetX - blasterX) * s) / steps);
         const ly = Math.round(blasterY + ((targetY - blasterY) * s) / steps);
         ctx.fillRect(lx, ly, 3, 1);
       }
-      // Pixel reticle corners around monster
       const rx1 = drawBugX - 3;
       const ry1 = drawBugY - 3;
       const rx2 = drawBugX + bugW + 1;
       const ry2 = drawBugY + bugH + 1;
-      ctx.fillStyle = PALETTE.cyan;
+      ctx.fillStyle = PALETTE.amberBright;
       ctx.fillRect(rx1, ry1, 4, 1);
       ctx.fillRect(rx1, ry1, 1, 4);
       ctx.fillRect(rx2 - 2, ry1, 4, 1);
@@ -940,7 +986,7 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
 
     drawSprite(ctx, bugSprite, drawBugX, drawBugY, SPRITE_SCALE, state.bugFlash > 0);
 
-    // Crisp floating CWE badge + HP bar above active monster
+    // Warm parchment-rimmed RPG CWE badge + HP bar above active monster
     const badgeText = bug.cwe;
     const textW = measurePixelText(badgeText, 1);
     const badgeW = textW + 8;
@@ -949,7 +995,6 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     const hpX = Math.max(4, Math.min(CANVAS_W - hpBarW - 4, drawBugX + Math.floor((bugW - hpBarW) / 2)));
     const badgeY = Math.max(4, drawBugY - 17);
 
-    // CWE Badge plate
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(badgeX, badgeY, badgeW, 9);
     ctx.fillStyle = bug.accent;
@@ -957,15 +1002,14 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     ctx.fillRect(badgeX, badgeY + 8, badgeW, 1);
     ctx.fillRect(badgeX, badgeY, 1, 9);
     ctx.fillRect(badgeX + badgeW - 1, badgeY, 1, 9);
-    drawPixelText(ctx, badgeText, badgeX + 4, badgeY + 2, PALETTE.white, 1);
+    drawPixelText(ctx, badgeText, badgeX + 4, badgeY + 2, PALETTE.cream, 1);
 
-    // Stepped HP bar
     const hpY = badgeY + 11;
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(hpX, hpY, hpBarW, 4);
     const innerW = hpBarW - 2;
     const fillW = Math.max(0, Math.round((state.bugHp / bug.maxHp) * innerW));
-    ctx.fillStyle = "#2A1F47";
+    ctx.fillStyle = "#2E2424";
     ctx.fillRect(hpX + 1, hpY + 1, innerW, 2);
     if (fillW > 0) {
       ctx.fillStyle = state.bugFlash > 0 ? PALETTE.white : bug.accent;
@@ -973,27 +1017,26 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     }
   }
 
-  // Optical patch bolts
+  // Warm gold & emerald patch bolts
   for (let i = 0; i < state.bolts.length; i += 1) {
     const bolt = state.bolts[i];
     const bx = Math.round(bolt.x);
     const by = Math.round(bolt.y);
     if (bolt.manual) {
-      // Supercharged optical prism bolt
-      ctx.fillStyle = PALETTE.lavender;
+      ctx.fillStyle = PALETTE.emerald;
       ctx.fillRect(bx - 6, by - 3, 12, 7);
-      ctx.fillStyle = PALETTE.cyan;
+      ctx.fillStyle = PALETTE.amber;
       ctx.fillRect(bx - 3, by - 2, 11, 5);
       ctx.fillStyle = PALETTE.white;
       ctx.fillRect(bx - 1, by - 1, 8, 3);
-      ctx.fillStyle = PALETTE.gold;
+      ctx.fillStyle = PALETTE.amberBright;
       ctx.fillRect(bx - 9, by, 3, 1);
       ctx.fillRect(bx - 8, by - 2, 2, 1);
       ctx.fillRect(bx - 8, by + 2, 2, 1);
     } else {
-      ctx.fillStyle = PALETTE.lavender;
+      ctx.fillStyle = PALETTE.emerald;
       ctx.fillRect(bx - 4, by - 1, 8, 3);
-      ctx.fillStyle = PALETTE.cyan;
+      ctx.fillStyle = PALETTE.amber;
       ctx.fillRect(bx - 2, by - 1, 7, 3);
       ctx.fillStyle = PALETTE.white;
       ctx.fillRect(bx, by, 4, 1);
@@ -1006,7 +1049,7 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     drawSprite(ctx, COIN_FRAMES[coinFrame], state.coin.x, state.coin.y, SPRITE_SCALE, false);
   }
 
-  // Pixel spark / explosion particles
+  // Warm golden spark particles
   for (let i = 0; i < state.particles.length; i += 1) {
     const p = state.particles[i];
     ctx.fillStyle = p.color;
@@ -1019,16 +1062,16 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     drawPixelText(ctx, ft.text, ft.x, ft.y, ft.color, 1, PALETTE.ink);
   }
 
-  // Subtle corner active-monster tag in top-left of canvas
+  // Subtle top-left RPG enemy name tag
   const tagText = `${bug.name.toUpperCase()}`;
   const tagW = measurePixelText(tagText, 1) + 6;
-  ctx.fillStyle = "rgba(11, 7, 24, 0.72)";
+  ctx.fillStyle = "rgba(18, 17, 24, 0.82)";
   ctx.fillRect(5, 5, tagW, 9);
   ctx.fillStyle = bug.accent;
   ctx.fillRect(5, 5, 2, 9);
-  drawPixelText(ctx, tagText, 9, 7, PALETTE.lavenderBright, 1);
+  drawPixelText(ctx, tagText, 9, 7, PALETTE.cream, 1);
 
-  // Mouse-hover optical aim sight line & 8-bit crosshair reticle (zero React re-render)
+  // Mouse-hover warm amber crosshair reticle (zero React re-render)
   if (aim.active) {
     const ox = HERO_X + 20;
     const oy = FLOOR_Y - 22;
@@ -1038,9 +1081,9 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
     const dy = ay - oy;
     const dist = Math.hypot(dx, dy);
 
-    ctx.fillStyle = PALETTE.cyan;
+    ctx.fillStyle = PALETTE.amber;
     if (dist > 14) {
-      ctx.globalAlpha = 0.4;
+      ctx.globalAlpha = 0.42;
       for (let d = 6; d < dist - 7; d += 6) {
         const lx = Math.round(ox + (dx * d) / dist);
         const ly = Math.round(oy + (dy * d) / dist);
@@ -1049,13 +1092,11 @@ function renderScene(ctx: CanvasRenderingContext2D, state: GameState, aim: AimRe
       ctx.globalAlpha = 1;
     }
 
-    // Center '+' arms with hollow midpoint
     ctx.fillRect(ax - 5, ay, 3, 1);
     ctx.fillRect(ax + 3, ay, 3, 1);
     ctx.fillRect(ax, ay - 5, 1, 3);
     ctx.fillRect(ax, ay + 3, 1, 3);
 
-    // Outer corner brackets
     ctx.fillRect(ax - 7, ay - 7, 3, 1);
     ctx.fillRect(ax - 7, ay - 7, 1, 3);
     ctx.fillRect(ax + 5, ay - 7, 3, 1);
@@ -1081,9 +1122,9 @@ function PixelHeart({ filled }: { filled: boolean }) {
     >
       <path
         d="M1 0h2v1h1V0h2v1h1v2H6v1H5v1H4v1H3V5H2V4H1V3H0V1h1V0z"
-        fill={filled ? PALETTE.coral : "#332757"}
+        fill={filled ? PALETTE.crimson : "#3A2D33"}
       />
-      {filled && <rect x="1" y="1" width="1" height="1" fill={PALETTE.coralBright} />}
+      {filled && <rect x="1" y="1" width="1" height="1" fill={PALETTE.crimsonBright} />}
     </svg>
   );
 }
@@ -1169,7 +1210,6 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
     const muzzleY = FLOOR_Y - heroH + 17;
 
     if (reducedMotionRef.current) {
-      // Static accessible frame response: apply immediate hit/defeat without starting rAF
       if (state.bugHp > 0 && state.phase !== "coin") {
         state.bugHp = Math.max(0, state.bugHp - 2);
         state.bugFlash = 0.12;
@@ -1190,7 +1230,7 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
           state.bugHp = BUG_ROSTER[state.bugIndex].maxHp;
           state.bugX = MONSTER_REST_X;
           state.floatTexts = [
-            { x: 146, y: 48, vy: 0, text: "+100 PATCHED!", color: PALETTE.gold, life: 1, maxLife: 1 },
+            { x: 146, y: 48, vy: 0, text: "+100 PATCHED!", color: PALETTE.amberBright, life: 1, maxLife: 1 },
           ];
         }
       }
@@ -1213,7 +1253,7 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
       vy: -24,
       life: 0.25,
       maxLife: 0.25,
-      color: PALETTE.gold,
+      color: PALETTE.amber,
       size: 2,
     });
   }, [drawNow, syncHud]);
@@ -1319,7 +1359,6 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
               }
             }
           } else {
-            // Pull coin swiftly into Hero
             const targetX = HERO_X + 12;
             const targetY = FLOOR_Y - 22;
             c.x += (targetX - c.x) * Math.min(1, dt * 8);
@@ -1328,7 +1367,7 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
               c.active = false;
               state.score += 100;
               state.patchedCount += 1;
-              spawnBurst(state, targetX, targetY, PALETTE.gold, 6);
+              spawnBurst(state, targetX, targetY, PALETTE.amber, 6);
             }
           }
         }
@@ -1349,7 +1388,6 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
         }
       }
 
-      // Advance bolts & handle collisions
       const remainingBolts: Bolt[] = [];
       for (let i = 0; i < state.bolts.length; i += 1) {
         const bolt = state.bolts[i];
@@ -1371,7 +1409,7 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
             state,
             state.bugX + 6,
             Math.max(24, bolt.y),
-            bolt.manual ? PALETTE.gold : bug.accent,
+            bolt.manual ? PALETTE.amber : bug.accent,
             bolt.manual ? 9 : 5,
           );
           if (state.bugHp === 0) {
@@ -1386,7 +1424,6 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
       }
       state.bolts = remainingBolts;
 
-      // Advance particles
       const remainingParticles: Particle[] = [];
       for (let i = 0; i < state.particles.length; i += 1) {
         const p = state.particles[i];
@@ -1399,7 +1436,6 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
       }
       state.particles = remainingParticles;
 
-      // Advance floating combat text
       const remainingTexts: FloatingText[] = [];
       for (let i = 0; i < state.floatTexts.length; i += 1) {
         const ft = state.floatTexts[i];
@@ -1428,14 +1464,14 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
     <div
       data-testid="arcade-pixel-battle"
       className={cn(
-        "border-2 border-border-strong bg-[#0D0A1B] shadow-[inset_2px_2px_0_hsl(260_100%_88%_/_0.16),inset_-2px_-2px_0_rgb(7_4_17_/_0.75),4px_4px_0_rgb(7_4_17_/_0.88)]",
+        "border-2 border-[#5B4F43] bg-[#121118] shadow-[inset_0_0_0_2px_#121118,inset_0_0_0_3px_hsl(40_45%_72%_/_0.4),4px_4px_0_#07060B]",
         className,
       )}
     >
-      {/* Top Arcade HUD Bar */}
-      <div className="flex items-center justify-between gap-2 border-b-2 border-border bg-[#151029] px-3 py-2">
+      {/* Top Eastward RPG Status Bar */}
+      <div className="flex items-center justify-between gap-2 border-b-2 border-[#5B4F43] bg-[#1B1924] px-3 py-2">
         <div className="flex items-center gap-2">
-          <span className="font-display text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <span className="font-display text-[10px] font-semibold uppercase tracking-wider text-[#D8C297]">
             1P
           </span>
           <DotMatrixNumber
@@ -1447,7 +1483,7 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
           />
         </div>
 
-        <span className="hidden truncate font-display text-[10px] font-semibold uppercase tracking-wider text-brand-secondary sm:inline">
+        <span className="hidden truncate font-display text-[10px] font-semibold uppercase tracking-wider text-[#52C78B] sm:inline">
           {t("common:authArcadeStageTitle", {
             defaultValue: "STAGE 1-1 · CODE DUNGEON",
           })}
@@ -1459,19 +1495,19 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
             <PixelHeart filled />
             <PixelHeart filled />
           </div>
-          <div className="flex items-center gap-1 border border-border bg-[#0D0A1B] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-foreground">
-            <span className="text-muted-foreground">
+          <div className="flex items-center gap-1 border border-[#5B4F43] bg-[#121118] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#F6ECD9]">
+            <span className="text-[#B6A993]">
               {t("common:authArcadePatched", { defaultValue: "PATCHED" })}
             </span>
-            <span className="font-semibold text-[#F3D477]">
+            <span className="font-semibold text-[#F2B84B]">
               {String(hud.patchedCount).padStart(2, "0")}
             </span>
           </div>
         </div>
       </div>
 
-      {/* Crisp 16-bit Pixel Arena Canvas */}
-      <div className="relative overflow-hidden bg-[#0D0A1B]">
+      {/* Crisp 16-bit Eastward Pixel Arena Canvas */}
+      <div className="relative overflow-hidden bg-[#121118]">
         <canvas
           ref={canvasRef}
           width={CANVAS_W}
@@ -1487,20 +1523,20 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
           className="block h-auto w-full cursor-crosshair select-none"
           style={{ imageRendering: "pixelated" }}
         />
-        {/* Subtle CRT scanline sheen (purely visual, never blocks clicks) */}
+        {/* Ultra-gentle warm corner vignette (keeps pixel art razor-sharp) */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0"
           style={{
-            backgroundImage:
-              "repeating-linear-gradient(0deg, rgb(7 4 17 / 0.08) 0px, rgb(7 4 17 / 0.08) 1px, transparent 1px, transparent 3px)",
+            background:
+              "radial-gradient(ellipse at 50% 50%, transparent 62%, rgb(11 9 16 / 0.34) 100%)",
           }}
         />
       </div>
 
       {/* Bottom Interactive Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-border bg-[#151029] px-3 py-2">
-        <span className="font-mono text-[11px] text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-[#5B4F43] bg-[#1B1924] px-3 py-2">
+        <span className="font-mono text-[11px] text-[#B6A993]">
           {t("common:authArcadeHint", {
             defaultValue: "Click arena to fire optical patch",
           })}
@@ -1509,7 +1545,7 @@ export function ArcadePixelBattle({ className }: { className?: string }) {
           type="button"
           data-sfx="none"
           onClick={fireManualPatch}
-          className="cursor-pointer border-2 border-[hsl(260_100%_90%_/_0.42)] bg-primary px-3 py-1 font-display text-[11px] font-semibold uppercase tracking-wider text-primary-foreground shadow-[0_3px_0_hsl(261_42%_42%)] transition-transform active:translate-y-[2px] active:shadow-[0_1px_0_hsl(261_42%_42%)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
+          className="cursor-pointer border-2 border-[#FFF0C2]/50 bg-primary px-3 py-1 font-display text-[11px] font-semibold uppercase tracking-wider text-primary-foreground shadow-[0_3px_0_#7A5117] transition-transform active:translate-y-[2px] active:shadow-[0_1px_0_#7A5117] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
         >
           {t("common:authArcadeFirePatch", {
             defaultValue: "FIRE PATCH",

@@ -190,7 +190,14 @@ export default function Dashboard() {
   const { theme, forcedTheme } = useTheme();
   const rawTheme = forcedTheme ?? theme;
   const activeTheme: ThemeName = normalizeTheme(rawTheme);
-  const isMatrixTheme = activeTheme === "tactical" || activeTheme === "arcade";
+  const isArcadeTheme = activeTheme === "arcade";
+  const isObsidianTheme = activeTheme === "tactical";
+  const isEditorialTheme = activeTheme === "daylight";
+  const headingClass = isEditorialTheme
+    ? "font-display text-[15px] font-medium tracking-[-0.015em] text-foreground"
+    : isArcadeTheme
+      ? "font-display text-xs uppercase tracking-[0.06em] text-foreground"
+      : "text-sm font-semibold tracking-tight text-foreground";
   const renderKpiMetric = (
     value: number | string,
     dotTone: "primary" | "success" | "warning" | "secondary"
@@ -206,12 +213,26 @@ export default function Dashboard() {
       }
       return <NixieTubeNumber value={text} size="sm" />;
     }
+    if (isObsidianTheme) {
+      return (
+        <span className="font-sans text-[30px] font-semibold leading-none tracking-[-0.03em] tabular-nums text-foreground">
+          {value}
+        </span>
+      );
+    }
+    if (isEditorialTheme) {
+      return (
+        <span className="font-display text-[32px] font-medium leading-none tracking-[-0.025em] tabular-nums text-foreground">
+          {value}
+        </span>
+      );
+    }
     return (
       <DotMatrixNumber
         value={value}
         dotSize={3}
         gap={1}
-        tone={isMatrixTheme ? dotTone : "foreground"}
+        tone={dotTone}
       />
     );
   };
@@ -299,81 +320,88 @@ export default function Dashboard() {
       {/* Theme Signature Command Strip (real live metrics only) */}
       {activeTheme === "tactical" && (
         <section
-          aria-label={translate("common:tacticalRadarOnline", { defaultValue: "RADAR // LOCK" })}
+          aria-label={translate("common:tacticalRadarOnline", { defaultValue: "Live telemetry" })}
           className="sl-panel flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-card-foreground"
         >
-          <div className="flex min-w-0 items-center gap-4">
-            <TacticalRadarScope size={92} blips={radarBlips} className="shrink-0" />
-            <div className="min-w-0 space-y-2">
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] uppercase tracking-[0.14em] text-primary">
-                <span aria-hidden="true" className="h-2 w-2 rounded-full bg-primary sl-blip-pulse" />
-                <span>{translate("common:tacticalSweepActive", { defaultValue: "OPTICAL SWEEP ACTIVE" })}</span>
-                <span aria-hidden="true" className="text-border">|</span>
-                <span className="text-muted-foreground">
-                  {translate("common:tacticalRadarOnline", { defaultValue: "RADAR // LOCK" })}
+          <div className="flex min-w-0 items-center gap-3.5">
+            <TacticalRadarScope size={48} compact blips={radarBlips} className="shrink-0" />
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.75)]" />
+                <span className="tracking-[-0.01em]">
+                  {translate("common:tacticalSweepActive", { defaultValue: "Live telemetry" })}
+                </span>
+                <span aria-hidden="true" className="text-border-strong">·</span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {translate("common:tacticalRadarOnline", { defaultValue: "Obsidian" })}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[11px] text-muted-foreground">
                   {translate("common:averageQualityScore")}
                 </span>
-                <DotMatrixBar
-                  value={qualityScoreValue}
-                  max={100}
-                  segments={16}
-                  tone="primary"
-                  label={translate("common:averageQualityScore")}
-                  className="w-36"
-                />
-                <span className="font-mono text-xs font-semibold tabular-nums text-primary sl-dot-text-glow">
+                <div
+                  role="progressbar"
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, qualityScoreValue)))}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={translate("common:averageQualityScore")}
+                  className="h-1.5 w-32 overflow-hidden rounded-full bg-surface-sunken ring-1 ring-inset ring-border"
+                >
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width] duration-300"
+                    style={{ width: `${Math.max(0, Math.min(100, qualityScoreValue))}%` }}
+                  />
+                </div>
+                <span className="font-mono text-xs font-medium tabular-nums text-foreground">
                   {qualityScoreDisplay}
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-5">
-            <div className="space-y-1">
-              <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
-                {translate("common:tacticalTargetsLabel", { defaultValue: "TARGETS" })}
-              </p>
-              <div className="sl-dot-text-glow">
-                <DotMatrixNumber
-                  value={stats?.active_projects ?? pendingStat}
-                  mode="matrix"
-                  dotSize={2}
-                  gap={1}
-                  tone="secondary"
-                />
+          <div className="flex flex-wrap items-center gap-5 sm:divide-x sm:divide-border/80">
+            <div className="flex items-center gap-5">
+              <div className="space-y-0.5">
+                <p className="text-[11px] text-muted-foreground">
+                  {translate("common:tacticalTargetsLabel", { defaultValue: "Active projects" })}
+                </p>
+                <p className="font-sans text-lg font-semibold leading-none tracking-[-0.02em] tabular-nums text-foreground">
+                  {stats?.active_projects ?? pendingStat}
+                </p>
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-[11px] text-muted-foreground">
+                  {translate("dashboard:runningTasks")}
+                </p>
+                <p className="font-sans text-lg font-semibold leading-none tracking-[-0.02em] tabular-nums text-primary">
+                  {loadingActivity ? "—" : runningTasksCount}
+                </p>
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-[11px] text-muted-foreground">
+                  {translate("common:tacticalSignalsLabel", { defaultValue: "Open issues" })}
+                </p>
+                <p className="font-sans text-lg font-semibold leading-none tracking-[-0.02em] tabular-nums text-foreground">
+                  {openIssuesCount ?? pendingStat}
+                </p>
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-[11px] text-muted-foreground">
+                  {translate("dashboard:cacheHitRate")}
+                </p>
+                <p className="font-sans text-lg font-semibold leading-none tracking-[-0.02em] tabular-nums text-brand-secondary">
+                  {cacheHitDisplay}
+                </p>
               </div>
             </div>
-            <div className="space-y-1">
-              <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
-                {translate("common:tacticalSignalsLabel", { defaultValue: "OPEN SIGNALS" })}
-              </p>
-              <div className="sl-dot-text-glow">
-                <DotMatrixNumber
-                  value={openIssuesCount ?? pendingStat}
-                  mode="matrix"
-                  dotSize={2}
-                  gap={1}
-                  tone={(openIssuesCount ?? 0) > 0 ? "warning" : "success"}
-                />
-              </div>
-            </div>
-            <div className="hidden sm:block space-y-1 border-l border-border pl-4 font-mono text-[11px] text-muted-foreground">
-              <div className="flex items-center justify-between gap-3">
-                <span>{translate("dashboard:runningTasks")}</span>
-                <span className="tabular-nums text-brand-secondary">{loadingActivity ? "—" : runningTasksCount}</span>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <span>{translate("common:auditRules")}</span>
-                <span className="tabular-nums text-primary">{activeRulesValue}</span>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <span>{translate("common:promptTemplate")}</span>
-                <span className="tabular-nums text-success">{activeTemplatesValue}</span>
-              </div>
+            <div className="hidden md:flex items-center gap-2 pl-5 text-[11px] text-muted-foreground">
+              <kbd className="rounded border border-border bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground shadow-[inset_0_-1px_0_rgb(0_0_0_/_0.35)]">
+                ⌘K
+              </kbd>
+              <span>{activeRulesValue}</span>
+              <span aria-hidden="true" className="text-border-strong">/</span>
+              <span>{activeTemplatesValue}</span>
             </div>
           </div>
         </section>
@@ -382,7 +410,7 @@ export default function Dashboard() {
       {activeTheme === "arcade" && (
         <section
           aria-label={translate("common:arcadeCabinetBadge", { defaultValue: "1P · ARCADE MODE" })}
-          className="sl-panel flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-card-foreground"
+          className="sl-panel flex flex-wrap items-center justify-between gap-4 border-2 border-border bg-card px-5 py-3.5 text-card-foreground"
         >
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex shrink-0 items-center gap-1.5 text-primary">
@@ -429,6 +457,19 @@ export default function Dashboard() {
                 className="w-32"
               />
             </div>
+            <div className="hidden sm:block space-y-1.5">
+              <p className="font-display text-[10px] uppercase tracking-[0.16em] text-primary">
+                EXP
+              </p>
+              <DotMatrixBar
+                value={stats && stats.total_tasks > 0 ? (stats.completed_tasks / stats.total_tasks) * 100 : 0}
+                max={100}
+                segments={8}
+                tone="primary"
+                label="EXP"
+                className="w-24"
+              />
+            </div>
             <Link
               to="/"
               data-sfx="none"
@@ -451,38 +492,40 @@ export default function Dashboard() {
           <span className="sl-hover-fx" aria-hidden="true" />
           <div className="flex min-w-0 flex-wrap items-center gap-4">
             <div className="flex shrink-0 flex-col gap-1">
-              <span className="inline-flex items-center gap-2 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-primary">
+              <span className="inline-flex items-center gap-2 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-[hsl(var(--nixie-hot))]">
                 <span
                   aria-hidden="true"
                   className="h-1.5 w-1.5 rounded-full"
                   style={{
                     backgroundColor: "hsl(var(--nixie-glow))",
-                    boxShadow: "0 0 6px hsl(var(--nixie-glow) / 0.72)",
+                    boxShadow: "0 0 8px hsl(var(--nixie-glow) / 0.85)",
                   }}
                 />
                 <span>{translate("common:nixieLabTitle", { defaultValue: "NIXIE LAB // NX-18" })}</span>
               </span>
-              <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-muted-foreground">
-                {translate("common:nixiePostureLabel", { defaultValue: "ANALOG TELEMETRY" })}
+              <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-[hsl(var(--nixie-brass))]">
+                {translate("common:nixiePostureLabel", { defaultValue: "SL-IN18 // REV 04" })}
               </span>
             </div>
 
-            <NixieTubeClock size="md" showSeconds className="shrink-0" />
+            <div className="rounded-md border border-[hsl(var(--nixie-brass)/0.34)] bg-surface-sunken/90 px-2.5 py-1.5 shadow-[inset_0_2px_10px_rgb(0_0_0_/_0.65)]">
+              <NixieTubeClock size="md" showSeconds className="shrink-0" />
+            </div>
 
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken/75 px-2.5 py-0.5">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
                 <span aria-hidden="true" className="h-1 w-1 rounded-full bg-success" />
                 <span>{translate("common:activeProjects")}: {stats?.active_projects ?? pendingStat}</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken/75 px-2.5 py-0.5">
-                <span aria-hidden="true" className="h-1 w-1 rounded-full bg-brand-secondary" />
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
+                <span aria-hidden="true" className="h-1 w-1 rounded-full bg-[hsl(var(--nixie-brass))]" />
                 <span>{translate("dashboard:runningTasks")}: {loadingActivity ? "—" : runningTasksCount}</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken/75 px-2.5 py-0.5">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
                 <span aria-hidden="true" className="h-1 w-1 rounded-full bg-primary" />
                 <span>{translate("common:auditRules")}: {activeRulesValue}</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken/75 px-2.5 py-0.5">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--nixie-brass)/0.28)] bg-surface-sunken/80 px-2.5 py-0.5">
                 <span aria-hidden="true" className="h-1 w-1 rounded-full bg-severity-medium" />
                 <span>{translate("common:promptTemplate")}: {activeTemplatesValue}</span>
               </span>
@@ -501,7 +544,7 @@ export default function Dashboard() {
               label={translate("common:averageQualityScore")}
               className="w-28 shrink-0"
             />
-            <span className="font-mono text-xs font-semibold tabular-nums text-foreground whitespace-nowrap">
+            <span className="font-mono text-xs font-semibold tabular-nums text-[hsl(var(--nixie-hot))] whitespace-nowrap">
               {qualityScoreDisplay}
             </span>
           </div>
@@ -511,11 +554,12 @@ export default function Dashboard() {
       {activeTheme === "daylight" && (
         <section
           aria-label={translate("common:daylightEditorialIndex", { defaultValue: "01 // OVERVIEW" })}
-          className="sl-panel flex flex-wrap items-center justify-between gap-4 px-5 py-3 text-card-foreground"
+          className="sl-panel flex flex-wrap items-center justify-between gap-4 border border-border bg-card px-5 py-3.5 text-card-foreground"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <span className="font-mono text-xs font-semibold uppercase tracking-[0.14em] text-primary">
-              {translate("common:daylightEditorialIndex", { defaultValue: "01 // OVERVIEW" })}
+            <span className="inline-flex items-center gap-2 font-display text-base font-medium tracking-[-0.02em] text-foreground">
+              <span aria-hidden="true" className="h-2 w-2 rounded-full bg-primary" />
+              <span>{translate("common:daylightEditorialIndex", { defaultValue: "01 // OVERVIEW" })}</span>
             </span>
             <span aria-hidden="true" className="hidden sm:inline h-3.5 w-px bg-border" />
             <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground tabular-nums">
@@ -527,8 +571,8 @@ export default function Dashboard() {
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
-              {translate("common:daylightDraftingBrief", { defaultValue: "PRECISION INDEX" })}
+            <span className="text-[11px] font-medium text-muted-foreground">
+              {translate("common:daylightDraftingBrief", { defaultValue: "Precision index" })}
             </span>
             <DotMatrixBar
               value={qualityScoreValue}
@@ -538,7 +582,7 @@ export default function Dashboard() {
               label={translate("common:averageQualityScore")}
               className="w-auto shrink-0"
             />
-            <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
+            <span className="font-display text-base font-medium tabular-nums text-foreground">
               {qualityScoreDisplay}
             </span>
           </div>
@@ -553,7 +597,7 @@ export default function Dashboard() {
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs font-medium text-muted-foreground">{translate("dashboard:totalProjects")}</p>
-              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isMatrixTheme ? "sl-dot-text-glow" : ""}`}>
+              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isArcadeTheme ? "sl-dot-text-glow" : ""}`}>
                 {renderKpiMetric(stats?.total_projects ?? pendingStat, "primary")}
               </div>
               <p className="mt-2 text-xs text-success flex items-center gap-1.5">
@@ -574,7 +618,7 @@ export default function Dashboard() {
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs font-medium text-muted-foreground">{translate("common:auditTasks")}</p>
-              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isMatrixTheme ? "sl-dot-text-glow" : ""}`}>
+              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isArcadeTheme ? "sl-dot-text-glow" : ""}`}>
                 {renderKpiMetric(stats?.total_tasks ?? pendingStat, "success")}
               </div>
               <p className="mt-2 text-xs text-success flex items-center gap-1.5">
@@ -595,7 +639,7 @@ export default function Dashboard() {
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-xs font-medium text-muted-foreground">{translate("common:issuesFound")}</p>
-              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isMatrixTheme ? "sl-dot-text-glow" : ""}`}>
+              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isArcadeTheme ? "sl-dot-text-glow" : ""}`}>
                 {renderKpiMetric(stats?.total_issues ?? pendingStat, "warning")}
               </div>
               <p className="mt-2 text-xs text-severity-medium flex items-center gap-1.5">
@@ -616,17 +660,33 @@ export default function Dashboard() {
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium text-muted-foreground">{translate("common:averageQualityScore")}</p>
-              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isMatrixTheme ? "sl-dot-text-glow" : ""}`}>
+              <div className={`mt-2 text-3xl font-semibold tracking-tight text-foreground font-mono tabular-nums leading-none ${isArcadeTheme ? "sl-dot-text-glow" : ""}`}>
                 {renderKpiMetric(qualityScoreDisplay, "secondary")}
               </div>
-              <DotMatrixBar
-                value={qualityScoreValue}
-                max={100}
-                segments={10}
-                tone="secondary"
-                label={translate("common:averageQualityScore")}
-                className="mt-2.5 max-w-[160px]"
-              />
+              {isObsidianTheme ? (
+                <div
+                  role="progressbar"
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, qualityScoreValue)))}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={translate("common:averageQualityScore")}
+                  className="mt-3 h-1 w-full max-w-[160px] overflow-hidden rounded-full bg-surface-sunken ring-1 ring-inset ring-border"
+                >
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width] duration-300"
+                    style={{ width: `${Math.max(0, Math.min(100, qualityScoreValue))}%` }}
+                  />
+                </div>
+              ) : (
+                <DotMatrixBar
+                  value={qualityScoreValue}
+                  max={100}
+                  segments={10}
+                  tone="secondary"
+                  label={translate("common:averageQualityScore")}
+                  className="mt-2.5 max-w-[160px]"
+                />
+              )}
               {stats?.avg_quality_score ? (
                 <p className="mt-2 text-xs text-success flex items-center gap-1.5">
                   <TrendingUp className="w-3.5 h-3.5 shrink-0" />
@@ -648,8 +708,8 @@ export default function Dashboard() {
         aria-label={translate("dashboard:usageTelemetry")}
         className="sl-panel px-5 py-3.5 text-card-foreground"
       >
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 lg:gap-0 lg:divide-x lg:divide-border/70">
+          <div className="flex items-center gap-3 min-w-0 lg:pr-5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-primary">
               <Coins className="w-4 h-4" />
             </div>
@@ -662,7 +722,7 @@ export default function Dashboard() {
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 lg:px-5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-success">
               <Gauge className="w-4 h-4" />
             </div>
@@ -675,7 +735,7 @@ export default function Dashboard() {
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 lg:px-5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-brand-secondary">
               <Zap className="w-4 h-4" />
             </div>
@@ -688,7 +748,7 @@ export default function Dashboard() {
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 lg:pl-5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-severity-medium">
               <Clock className="w-4 h-4" />
             </div>
@@ -714,7 +774,7 @@ export default function Dashboard() {
             <div className={cardClassName}>
               <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
                 <TrendingUp className="w-4 h-4 text-primary shrink-0" />
-                <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("dashboard:codeQualityTrend")}</h3>
+                <h3 className={headingClass}>{translate("dashboard:codeQualityTrend")}</h3>
               </div>
               {qualityTrendData.length > 0 ? (
                 <ResponsiveContainer width="100%" height={220}>
@@ -766,7 +826,7 @@ export default function Dashboard() {
             <div className={cardClassName}>
               <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
                 <BarChart3 className="w-4 h-4 text-brand-secondary shrink-0" />
-                <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("dashboard:issuesByType")}</h3>
+                <h3 className={headingClass}>{translate("dashboard:issuesByType")}</h3>
               </div>
               {issueTypeData.length > 0 ? (
                 <div className="flex min-h-[220px] flex-wrap items-center justify-center gap-4">
@@ -812,7 +872,7 @@ export default function Dashboard() {
           <div className={cardClassName}>
             <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
               <FileText className="w-4 h-4 text-primary shrink-0" />
-              <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("common:projectOverview")}</h3>
+              <h3 className={headingClass}>{translate("common:projectOverview")}</h3>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3">
               {recentProjects.length > 0 ? (
@@ -853,7 +913,7 @@ export default function Dashboard() {
           <div className={cardClassName}>
             <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
               <Clock className="w-4 h-4 text-success shrink-0" />
-              <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("dashboard:recentTasks")}</h3>
+              <h3 className={headingClass}>{translate("dashboard:recentTasks")}</h3>
               <Link to="/audit-tasks" className="ml-auto">
                 <Button variant="ghost" size="sm" className="h-7 px-2 text-xs font-sans font-medium text-muted-foreground hover:text-foreground hover:bg-surface-hover">
                   {translate("dashboard:viewAll")} <ArrowUpRight className="w-3.5 h-3.5 ml-1" />
@@ -930,7 +990,7 @@ export default function Dashboard() {
           <div className={cardClassName}>
             <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
               <Zap className="w-4 h-4 text-primary shrink-0" />
-              <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("dashboard:quickActions")}</h3>
+              <h3 className={headingClass}>{translate("dashboard:quickActions")}</h3>
             </div>
             <div className="space-y-2">
               <Link to="/agent-audit" className="block">
@@ -964,7 +1024,7 @@ export default function Dashboard() {
           <div className={cardClassName}>
             <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
               <Cpu className="w-4 h-4 text-success shrink-0" />
-              <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("dashboard:systemStatus")}</h3>
+              <h3 className={headingClass}>{translate("dashboard:systemStatus")}</h3>
             </div>
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -1014,7 +1074,7 @@ export default function Dashboard() {
           <div className={cardClassName}>
             <div className="flex items-center gap-2.5 pb-3 mb-4 border-b border-border">
               <Terminal className="w-4 h-4 text-severity-medium shrink-0" />
-              <h3 className="text-sm font-semibold tracking-tight text-foreground">{translate("dashboard:recentActivity")}</h3>
+              <h3 className={headingClass}>{translate("dashboard:recentActivity")}</h3>
             </div>
             <div className="space-y-2">
               {recentTasks.length > 0 ? (

@@ -245,7 +245,7 @@ describe("AuthThemeStage", () => {
     expect(stage).not.toBeNull();
   });
 
-  it("renders arcade pixel battle cabinet and feature strip", () => {
+  it("renders Eastward pixel battle dialog frame, HP/EXP bars, and feature strip", () => {
     stubMatchMedia(true);
     HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
     mockTheme = "arcade";
@@ -253,52 +253,62 @@ describe("AuthThemeStage", () => {
     const { container } = render(<AuthThemeStage theme="arcade" />);
     expect(screen.getByTestId("arcade-pixel-battle")).toBeInTheDocument();
     expect(container.querySelector(".sl-arcade-blink")).not.toBeNull();
+    expect(screen.getByText("LV.06")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "HP" })).toHaveAttribute("aria-valuenow", "96");
+    expect(screen.getByRole("progressbar", { name: "EXP" })).toHaveAttribute("aria-valuenow", "84");
     expect(screen.getByText("AST SCAN")).toBeInTheDocument();
     expect(screen.getByText("6-PHASE AI")).toBeInTheDocument();
     expect(screen.getByText("SANDBOX POC")).toBeInTheDocument();
   });
 
-  it("renders tactical radar intercept console and plays radar SFX on [PING RADAR]", () => {
+  it("renders Obsidian Linear command palette preview with diff and telemetry", () => {
     stubMatchMedia(false);
     mockTheme = "tactical";
-    const sfxSpy = vi.spyOn(themeSfx, "playThemeSfx").mockImplementation(() => {});
 
     render(<AuthThemeStage theme="tactical" />);
-    expect(screen.getByRole("img", { name: "Optical radar scope (4 targets)" })).toBeInTheDocument();
-    expect(screen.getByText("06")).toHaveClass("sr-only");
-    expect(screen.getByText("20+")).toHaveClass("sr-only");
-    expect(screen.getByRole("progressbar", { name: "OPTICAL LOCK" })).toBeInTheDocument();
+    expect(screen.getByText("ShadowLens · Audit Triage")).toBeInTheDocument();
+    expect(screen.getByText("⌘K")).toBeInTheDocument();
+    expect(screen.getByText("0.3s")).toBeInTheDocument();
+    expect(screen.getByText("06")).toBeInTheDocument();
+    expect(screen.getByText("20+")).toBeInTheDocument();
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("button", { name: /PING RADAR/i })).toBeNull();
 
-    const pingBtn = screen.getByRole("button", { name: "[PING RADAR]" });
-    expect(pingBtn).toHaveAttribute("data-sfx", "none");
-    expect(pingBtn).toHaveAttribute("data-ping-active", "false");
-
-    fireEvent.click(pingBtn);
-    expect(sfxSpy).toHaveBeenCalledTimes(1);
-    expect(sfxSpy).toHaveBeenCalledWith("tactical", "radar");
-    expect(pingBtn).toHaveAttribute("data-ping-active", "true");
-    expect(screen.getByTestId("radar-ping-ring")).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Audit triage preview" })).toBeInTheDocument();
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+    expect(options[0]).toHaveAttribute("data-highlighted", "true");
+    expect(screen.getByText("Grounded")).toBeInTheDocument();
+    expect(screen.getByText(/cursor\.execute\(f"SELECT \* FROM users/)).toBeInTheDocument();
   });
 
-  it("highlights the matching radar blip when hovering a tactical callout chip", () => {
+  it("updates highlighted row and grounded diff preview when interacting with Obsidian findings", () => {
     stubMatchMedia(false);
     mockTheme = "tactical";
 
     const { container } = render(<AuthThemeStage theme="tactical" />);
-    const chip = container.querySelector('[data-blip-index="2"]') as HTMLElement;
-    const blips = screen.getAllByTestId("radar-blip");
+    const row0 = container.querySelector('[data-finding-index="0"]') as HTMLElement;
+    const row1 = container.querySelector('[data-finding-index="1"]') as HTMLElement;
+    const row2 = container.querySelector('[data-finding-index="2"]') as HTMLElement;
 
-    expect(chip).toHaveAttribute("data-highlighted", "false");
-    expect(blips[2]).not.toHaveAttribute("data-highlighted");
+    expect(row0).toHaveAttribute("data-highlighted", "true");
+    expect(row2).toHaveAttribute("data-highlighted", "false");
+    expect(row2).toHaveAttribute("aria-selected", "false");
 
-    fireEvent.mouseEnter(chip);
-    expect(chip).toHaveAttribute("data-highlighted", "true");
-    expect(blips[2]).toHaveAttribute("data-highlighted", "true");
-    expect(blips[0]).not.toHaveAttribute("data-highlighted");
+    fireEvent.mouseEnter(row2);
+    expect(row2).toHaveAttribute("data-highlighted", "true");
+    expect(row2).toHaveAttribute("aria-selected", "true");
+    expect(row0).toHaveAttribute("data-highlighted", "false");
+    expect(screen.getByText("Needs review")).toBeInTheDocument();
+    expect(screen.getByText(/resolve_within\(EXPORT_DIR, req\.filename\)/)).toBeInTheDocument();
 
-    fireEvent.mouseLeave(chip);
-    expect(chip).toHaveAttribute("data-highlighted", "false");
-    expect(blips[2]).not.toHaveAttribute("data-highlighted");
+    fireEvent.click(row1);
+    expect(row1).toHaveAttribute("data-highlighted", "true");
+    expect(row1).toHaveAttribute("aria-selected", "true");
+    expect(row2).toHaveAttribute("data-highlighted", "false");
+    expect(screen.getByText("Re-anchored")).toBeInTheDocument();
+    expect(screen.getByText(/verify_allowed_host\(payload\.callback_url\)/)).toBeInTheDocument();
   });
 
   it("renders nixie stage in clock mode by default, toggles to worldline demo, and rolls with exact SFX", () => {
@@ -317,6 +327,7 @@ describe("AuthThemeStage", () => {
     );
 
     expect(container.querySelector('[data-auth-stage="nixie"]')).not.toBeNull();
+    expect(screen.getByText("SL-IN18 // REV 04")).toBeInTheDocument();
     expect(container.querySelector("[data-nixie-clock]")).not.toBeNull();
     expect(screen.getByRole("button", { name: "[CLOCK]" })).toHaveAttribute(
       "aria-pressed",
@@ -331,9 +342,9 @@ describe("AuthThemeStage", () => {
       expect(screen.getByText(phase)).toBeInTheDocument();
     }
 
-    // Toggle to worldline demo -> displays initial value 0.876420
+    // Toggle to worldline demo -> displays initial value 1.048596
     fireEvent.click(screen.getByRole("button", { name: "[WORLDLINE DEMO]" }));
-    expect(container.querySelector('[data-nixie-number="0.876420"]')).not.toBeNull();
+    expect(container.querySelector('[data-nixie-number="1.048596"]')).not.toBeNull();
     expect(container.querySelector("[data-nixie-clock]")).toBeNull();
 
     const shiftBtn = screen.getByRole("button", { name: "[SHIFT WORLDLINE]" });
@@ -390,32 +401,35 @@ describe("AuthThemeStage", () => {
     expect(sfxSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("renders daylight Swiss architectural blueprint and highlights SVG callout on legend hover", () => {
+  it("renders daylight editorial specimen card and highlights capability item on legend hover", () => {
     stubMatchMedia(false);
     mockTheme = "daylight";
 
     const { container } = render(<AuthThemeStage theme="daylight" />);
-    expect(screen.getByRole("img", { name: "FIG. 01 — OPTICAL ARCHITECTURE" })).toBeInTheDocument();
+    expect(screen.getByText("FIG. 01 — OPTICAL ARCHITECTURE")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Every security finding grounded to exact source lines." }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("auth/session.py:88")).toBeInTheDocument();
+    expect(screen.getByText("Verified on disk")).toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "6-PHASE ENGINE" })).toBeInTheDocument();
     for (const phase of ["Baseline", "Architect", "Hunt", "Critic", "Verify", "Report"]) {
       expect(screen.getByText(phase)).toBeInTheDocument();
     }
 
     const legendBtn = container.querySelector('[data-callout-legend="1"]') as HTMLElement;
-    const matchedCallout = container.querySelector('[data-callout-index="1"]') as SVGGElement;
-    const otherCallout = container.querySelector('[data-callout-index="0"]') as SVGGElement;
+    const otherBtn = container.querySelector('[data-callout-legend="0"]') as HTMLElement;
 
-    expect(matchedCallout).toHaveAttribute("data-highlighted", "false");
+    expect(legendBtn).toHaveAttribute("data-highlighted", "false");
+    expect(otherBtn).toHaveAttribute("data-highlighted", "false");
+
     fireEvent.mouseEnter(legendBtn);
     expect(legendBtn).toHaveAttribute("data-highlighted", "true");
-    expect(matchedCallout).toHaveAttribute("data-highlighted", "true");
-    expect(otherCallout).toHaveAttribute("data-highlighted", "false");
-    expect(otherCallout).toHaveStyle({ opacity: "0.42" });
+    expect(otherBtn).toHaveAttribute("data-highlighted", "false");
 
     fireEvent.mouseLeave(legendBtn);
     expect(legendBtn).toHaveAttribute("data-highlighted", "false");
-    expect(matchedCallout).toHaveAttribute("data-highlighted", "false");
-    expect(otherCallout).toHaveStyle({ opacity: "1" });
+    expect(otherBtn).toHaveAttribute("data-highlighted", "false");
   });
 
   it("renders localized Chinese stage copy when ui language is zh", async () => {
@@ -430,11 +444,16 @@ describe("AuthThemeStage", () => {
 
       mockTheme = "tactical";
       rerender(<AuthThemeStage theme="tactical" />);
-      expect(screen.getByRole("button", { name: "[雷达探测]" })).toBeInTheDocument();
+      expect(screen.getByText("ShadowLens · 审计研判")).toBeInTheDocument();
+      expect(screen.getByText("⌘K")).toBeInTheDocument();
+      expect(screen.getByText("研判阶段")).toBeInTheDocument();
 
       mockTheme = "daylight";
       rerender(<AuthThemeStage theme="daylight" />);
-      expect(screen.getByRole("img", { name: "图 01 — 光学审计架构" })).toBeInTheDocument();
+      expect(screen.getByText("图 01 — 光学审计架构")).toBeInTheDocument();
+      expect(
+        screen.getByText("确定性索引、多智能体对抗复核与 AGPL-3.0 双层架构隔离。"),
+      ).toBeInTheDocument();
     } finally {
       unmount();
       await i18n.changeLanguage("en");

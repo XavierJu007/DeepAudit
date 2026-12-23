@@ -16,14 +16,14 @@ function NixieCornerTicks({ className }: { className: string }) {
     >
       <path
         d="M 1 18 L 1 1 L 18 1"
-        stroke="hsl(var(--nixie-brass) / 0.42)"
-        strokeWidth="1.2"
+        stroke="hsl(var(--nixie-brass) / 0.34)"
+        strokeWidth="1"
       />
-      <line x1="7" y1="1" x2="7" y2="5" stroke="hsl(var(--nixie-brass) / 0.28)" strokeWidth="1" />
-      <line x1="13" y1="1" x2="13" y2="4" stroke="hsl(var(--nixie-brass) / 0.22)" strokeWidth="1" />
-      <line x1="1" y1="7" x2="5" y2="7" stroke="hsl(var(--nixie-brass) / 0.28)" strokeWidth="1" />
-      <line x1="1" y1="13" x2="4" y2="13" stroke="hsl(var(--nixie-brass) / 0.22)" strokeWidth="1" />
-      <circle cx="4.5" cy="4.5" r="1.1" fill="hsl(var(--nixie-glow) / 0.45)" />
+      <line x1="7" y1="1" x2="7" y2="4.5" stroke="hsl(var(--nixie-brass) / 0.24)" strokeWidth="0.9" />
+      <line x1="13" y1="1" x2="13" y2="3.5" stroke="hsl(var(--nixie-brass) / 0.18)" strokeWidth="0.9" />
+      <line x1="1" y1="7" x2="4.5" y2="7" stroke="hsl(var(--nixie-brass) / 0.24)" strokeWidth="0.9" />
+      <line x1="1" y1="13" x2="3.5" y2="13" stroke="hsl(var(--nixie-brass) / 0.18)" strokeWidth="0.9" />
+      <circle cx="4" cy="4" r="0.9" fill="hsl(var(--nixie-glow) / 0.42)" />
     </svg>
   );
 }
@@ -31,242 +31,197 @@ function NixieCornerTicks({ className }: { className: string }) {
 function NixieAtmosphere() {
   return (
     <>
-      {/* Ultra-subtle warm tungsten vignette glow near outer margins */}
+      {/* Smoked dark vignette with ultra-subtle outer incandescent amber halos */}
       <div
         className="absolute inset-0"
         style={{
           background: [
-            "radial-gradient(ellipse at 50% 50%, transparent 50%, hsl(var(--surface-sunken) / 0.54) 100%)",
-            "radial-gradient(circle at 6% 10%, hsl(var(--nixie-glow) / 0.085) 0%, transparent 34%)",
-            "radial-gradient(circle at 94% 90%, hsl(var(--nixie-glow) / 0.075) 0%, transparent 36%)",
-            "radial-gradient(circle at 92% 12%, hsl(var(--nixie-brass) / 0.065) 0%, transparent 32%)",
-            "radial-gradient(circle at 8% 88%, hsl(var(--nixie-brass) / 0.055) 0%, transparent 30%)",
+            "radial-gradient(ellipse at 50% 44%, transparent 46%, rgb(4 3 2 / 0.72) 100%)",
+            "radial-gradient(circle at 4% 8%, hsl(var(--nixie-glow) / 0.065) 0%, transparent 32%)",
+            "radial-gradient(circle at 96% 92%, hsl(var(--nixie-glow) / 0.055) 0%, transparent 34%)",
+            "radial-gradient(circle at 92% 10%, hsl(var(--nixie-brass) / 0.045) 0%, transparent 28%)",
+            "radial-gradient(circle at 8% 90%, hsl(var(--nixie-brass) / 0.04) 0%, transparent 28%)",
           ].join(", "),
         }}
       />
-      {/* Fine antique-brass calibration corner ticks */}
+      {/* Minimalist antique-brass corner calibration ticks */}
       <NixieCornerTicks className="absolute left-3.5 top-3.5 h-10 w-10" />
       <NixieCornerTicks className="absolute right-3.5 top-3.5 h-10 w-10 scale-x-[-1]" />
       <NixieCornerTicks className="absolute bottom-3.5 left-3.5 h-10 w-10 scale-y-[-1]" />
       <NixieCornerTicks className="absolute bottom-3.5 right-3.5 h-10 w-10 scale-x-[-1] scale-y-[-1]" />
-      {/* Delicate brass hairline margin frame */}
+      {/* Whisper-fine smoked-brass hairline margin rule */}
       <div
         className="pointer-events-none absolute inset-6 border"
         style={{
-          borderColor: "hsl(var(--nixie-brass) / 0.12)",
-          borderRadius: "4px",
+          borderColor: "hsl(var(--nixie-brass) / 0.09)",
+          borderRadius: "6px",
         }}
       />
     </>
   );
 }
 
-function TacticalAtmosphere() {
+function ObsidianAtmosphere() {
   return (
     <>
-      {/* Fine phosphor coordinate dot-matrix + major hairline grid */}
-      <div
-        className="absolute inset-0"
-        style={{
-          backgroundImage: [
-            "radial-gradient(circle, hsl(var(--primary) / 0.15) 1px, transparent 1px)",
-            "linear-gradient(to right, hsl(var(--primary) / 0.05) 1px, transparent 1px)",
-            "linear-gradient(to bottom, hsl(var(--primary) / 0.05) 1px, transparent 1px)",
-          ].join(", "),
-          backgroundSize: "20px 20px, 100px 100px, 100px 100px",
-        }}
-      />
-      {/* Subtle corner HUD radial ambient tint */}
+      {/* Linear-style diffused top-edge slate-indigo ambient light cone */}
       <div
         className="absolute inset-0"
         style={{
           background: [
-            "radial-gradient(circle at 0% 0%, hsl(var(--primary) / 0.09) 0%, transparent 36%)",
-            "radial-gradient(circle at 100% 100%, hsl(var(--brand-secondary) / 0.06) 0%, transparent 36%)",
+            "radial-gradient(ellipse 68% 38% at 50% -6%, hsl(var(--primary) / 0.11) 0%, hsl(var(--brand-secondary) / 0.04) 42%, transparent 74%)",
+            "radial-gradient(ellipse 46% 30% at 82% 8%, hsl(var(--brand-secondary) / 0.045) 0%, transparent 66%)",
+            "radial-gradient(ellipse at 50% 50%, transparent 56%, rgb(2 2 4 / 0.56) 100%)",
           ].join(", "),
         }}
       />
-      {/* Corner optical calibration L-ticks */}
-      <div className="absolute left-4 top-4 h-7 w-7 border-l-2 border-t-2 border-primary/40" />
-      <div className="absolute right-4 top-4 h-7 w-7 border-r-2 border-t-2 border-primary/40" />
-      <div className="absolute bottom-4 left-4 h-7 w-7 border-b-2 border-l-2 border-primary/40" />
-      <div className="absolute bottom-4 right-4 h-7 w-7 border-b-2 border-r-2 border-primary/40" />
-      {/* Secondary micro scale marks at viewport edges */}
-      <span
-        className="absolute left-1/2 top-3 -translate-x-1/2 font-mono text-[9px] tracking-[0.25em] text-primary/35"
-      >
-        000°
-      </span>
-      <span
-        className="absolute bottom-3 left-1/2 -translate-x-1/2 font-mono text-[9px] tracking-[0.25em] text-primary/35"
-      >
-        180°
-      </span>
-      {/* Subtle horizontal optical radar sweep bar */}
+      {/* Single-axis top specular hairline highlight */}
       <div
-        className="sl-tactical-scan absolute inset-x-0 top-0 h-28"
+        className="absolute inset-x-0 top-0 h-px"
         style={{
           background:
-            "linear-gradient(180deg, transparent 0%, hsl(var(--primary) / 0.03) 55%, hsl(var(--primary) / 0.14) 98%, hsl(var(--primary) / 0.30) 100%)",
+            "linear-gradient(90deg, transparent 6%, hsl(var(--border-strong) / 0.42) 26%, hsl(var(--primary) / 0.34) 50%, hsl(var(--border-strong) / 0.42) 74%, transparent 94%)",
+        }}
+      />
+      {/* Quiet architectural left & right hairline margin rules */}
+      <div
+        className="absolute bottom-12 left-6 top-12 w-px"
+        style={{
+          background:
+            "linear-gradient(180deg, transparent 0%, hsl(var(--border) / 0.42) 18%, hsl(var(--border) / 0.24) 82%, transparent 100%)",
+        }}
+      />
+      <div
+        className="absolute bottom-12 right-6 top-12 w-px"
+        style={{
+          background:
+            "linear-gradient(180deg, transparent 0%, hsl(var(--border) / 0.42) 18%, hsl(var(--border) / 0.24) 82%, transparent 100%)",
         }}
       />
     </>
+  );
+}
+
+const EASTWARD_STARS: ReadonlyArray<{ x: number; y: number; size: number; color: string; opacity: number }> = [
+  { x: 64, y: 26, size: 2, color: "#F6ECD9", opacity: 0.72 },
+  { x: 148, y: 42, size: 3, color: "#F2B84B", opacity: 0.65 },
+  { x: 252, y: 18, size: 2, color: "#F6ECD9", opacity: 0.48 },
+  { x: 344, y: 66, size: 2, color: "#F2B84B", opacity: 0.42 },
+  { x: 468, y: 28, size: 2, color: "#F6ECD9", opacity: 0.54 },
+  { x: 590, y: 48, size: 3, color: "#F6ECD9", opacity: 0.36 },
+  { x: 716, y: 22, size: 2, color: "#F2B84B", opacity: 0.62 },
+  { x: 838, y: 54, size: 2, color: "#F6ECD9", opacity: 0.46 },
+  { x: 932, y: 19, size: 3, color: "#F2B84B", opacity: 0.7 },
+  { x: 1034, y: 38, size: 2, color: "#F6ECD9", opacity: 0.6 },
+  { x: 1126, y: 28, size: 2, color: "#F2B84B", opacity: 0.44 },
+  { x: 108, y: 94, size: 2, color: "#F6ECD9", opacity: 0.3 },
+  { x: 1096, y: 88, size: 2, color: "#F2B84B", opacity: 0.32 },
+];
+
+function EastwardCornerBracket({ className, flipX, flipY }: { className: string; flipX?: boolean; flipY?: boolean }) {
+  const transform =
+    flipX && flipY
+      ? "scale(-1 -1) translate(-24 -24)"
+      : flipX
+        ? "scale(-1 1) translate(-24 0)"
+        : flipY
+          ? "scale(1 -1) translate(0 -24)"
+          : undefined;
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      shapeRendering="crispEdges"
+      className={className}
+    >
+      <g transform={transform}>
+        <rect x="0" y="0" width="16" height="3" fill="#5B4F43" />
+        <rect x="0" y="0" width="3" height="16" fill="#5B4F43" />
+        <rect x="1" y="1" width="13" height="1" fill="#D8C297" />
+        <rect x="1" y="1" width="1" height="13" fill="#D8C297" />
+        <rect x="4" y="4" width="3" height="3" fill="#F2B84B" />
+        <rect x="5" y="5" width="1" height="1" fill="#FFF0C2" />
+      </g>
+    </svg>
   );
 }
 
 function ArcadeAtmosphere() {
-  const verticalRays = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
-  const horizontalDepths = [18, 34, 54, 78, 106, 138, 174];
-
   return (
     <>
-      {/* Subtle CRT outer scanline sheen keeping center ultra-crisp */}
-      <div
-        className="absolute inset-0 opacity-45"
-        style={{
-          backgroundImage:
-            "repeating-linear-gradient(0deg, transparent 0px, transparent 3px, hsl(var(--surface-sunken) / 0.28) 4px)",
-        }}
-      />
-      {/* Faint top ambient lavender glow + bottom horizon bloom */}
+      {/* Warm twilight sky vignette + distant amber harbor lantern horizon glow */}
       <div
         className="absolute inset-0"
         style={{
           background: [
-            "radial-gradient(ellipse at 50% 100%, hsl(var(--primary) / 0.16) 0%, transparent 55%)",
-            "radial-gradient(ellipse at 50% 50%, transparent 48%, hsl(var(--surface-sunken) / 0.62) 100%)",
+            "radial-gradient(ellipse 75% 32% at 50% 104%, hsl(39 86% 62% / 0.12) 0%, hsl(26 70% 42% / 0.05) 44%, transparent 74%)",
+            "radial-gradient(ellipse 34% 22% at 14% 96%, hsl(39 86% 62% / 0.075) 0%, transparent 70%)",
+            "radial-gradient(ellipse 30% 20% at 86% 96%, hsl(39 86% 62% / 0.065) 0%, transparent 68%)",
+            "radial-gradient(ellipse 26% 18% at 74% 92%, hsl(149 52% 55% / 0.045) 0%, transparent 72%)",
+            "radial-gradient(ellipse at 50% 48%, transparent 50%, rgb(8 7 12 / 0.58) 100%)",
           ].join(", "),
         }}
       />
-      {/* Perspective neon-lavender arcade floor grid along bottom margin */}
+      {/* Warm starlit midnight-slate pixel sky */}
       <svg
-        viewBox="0 0 1200 220"
-        preserveAspectRatio="none"
-        className="absolute inset-x-0 bottom-0 h-[210px] w-full opacity-55"
-        aria-hidden="true"
+        viewBox="0 0 1200 180"
+        shapeRendering="crispEdges"
+        className="absolute inset-x-0 top-0 h-[180px] w-full"
       >
-        {/* Horizon line */}
-        <line
-          x1="0"
-          y1="16"
-          x2="1200"
-          y2="16"
-          stroke="hsl(var(--brand-secondary) / 0.32)"
-          strokeWidth="1.5"
-        />
-        {/* Depth perspective horizontal bars */}
-        {horizontalDepths.map((y) => (
-          <line
-            key={y}
-            x1="0"
-            y1={y}
-            x2="1200"
-            y2={y}
-            stroke="hsl(var(--primary) / 0.22)"
-            strokeWidth="1"
-          />
-        ))}
-        {/* Vanishing-point perspective rays */}
-        {verticalRays.map((ray) => (
-          <line
-            key={ray}
-            x1={600 + ray * 68}
-            y1="16"
-            x2={600 + ray * 210}
-            y2="220"
-            stroke={ray === 0 ? "hsl(var(--brand-secondary) / 0.28)" : "hsl(var(--primary) / 0.24)"}
-            strokeWidth="1"
-          />
+        {EASTWARD_STARS.map((star) => (
+          <g key={`${star.x}-${star.y}`} opacity={star.opacity}>
+            <rect x={star.x} y={star.y} width={star.size} height={star.size} fill={star.color} />
+            {star.size >= 3 && (
+              <>
+                <rect x={star.x - 2} y={star.y + 1} width="1" height="1" fill="#FFF0C2" />
+                <rect x={star.x + 4} y={star.y + 1} width="1" height="1" fill="#FFF0C2" />
+                <rect x={star.x + 1} y={star.y - 2} width="1" height="1" fill="#FFF0C2" />
+                <rect x={star.x + 1} y={star.y + 4} width="1" height="1" fill="#FFF0C2" />
+              </>
+            )}
+          </g>
         ))}
       </svg>
-      {/* Crisp stepped CRT pixel corner cabinet brackets */}
+      {/* Distant pixel firefly embers along lower horizon margin */}
       <svg
-        viewBox="0 0 24 24"
+        viewBox="0 0 1200 90"
         shapeRendering="crispEdges"
-        className="absolute left-3 top-3 h-6 w-6 text-primary/50"
+        className="absolute inset-x-0 bottom-0 h-[90px] w-full opacity-55"
       >
-        <rect x="0" y="0" width="16" height="3" fill="currentColor" />
-        <rect x="0" y="0" width="3" height="16" fill="currentColor" />
-        <rect x="4" y="4" width="3" height="3" fill="hsl(var(--brand-secondary) / 0.65)" />
+        <rect x="92" y="64" width="3" height="3" fill="#F2B84B" />
+        <rect x="218" y="48" width="2" height="2" fill="#FFF0C2" />
+        <rect x="364" y="72" width="2" height="2" fill="#52C78B" />
+        <rect x="842" y="68" width="2" height="2" fill="#52C78B" />
+        <rect x="988" y="52" width="3" height="3" fill="#F2B84B" />
+        <rect x="1114" y="70" width="2" height="2" fill="#FFF0C2" />
       </svg>
-      <svg
-        viewBox="0 0 24 24"
-        shapeRendering="crispEdges"
-        className="absolute right-3 top-3 h-6 w-6 text-primary/50"
-      >
-        <rect x="8" y="0" width="16" height="3" fill="currentColor" />
-        <rect x="21" y="0" width="3" height="16" fill="currentColor" />
-        <rect x="17" y="4" width="3" height="3" fill="hsl(var(--brand-secondary) / 0.65)" />
-      </svg>
-      <svg
-        viewBox="0 0 24 24"
-        shapeRendering="crispEdges"
-        className="absolute bottom-3 left-3 h-6 w-6 text-primary/50"
-      >
-        <rect x="0" y="21" width="16" height="3" fill="currentColor" />
-        <rect x="0" y="8" width="3" height="16" fill="currentColor" />
-        <rect x="4" y="17" width="3" height="3" fill="hsl(var(--brand-secondary) / 0.65)" />
-      </svg>
-      <svg
-        viewBox="0 0 24 24"
-        shapeRendering="crispEdges"
-        className="absolute bottom-3 right-3 h-6 w-6 text-primary/50"
-      >
-        <rect x="8" y="21" width="16" height="3" fill="currentColor" />
-        <rect x="21" y="8" width="3" height="16" fill="currentColor" />
-        <rect x="17" y="17" width="3" height="3" fill="hsl(var(--brand-secondary) / 0.65)" />
-      </svg>
-      {/* Subtle outer pixel star specks */}
-      <svg
-        viewBox="0 0 1200 120"
-        shapeRendering="crispEdges"
-        className="absolute inset-x-0 top-0 h-[120px] w-full opacity-35"
-      >
-        <rect x="148" y="26" width="3" height="3" fill="hsl(var(--brand-secondary))" />
-        <rect x="1032" y="38" width="4" height="4" fill="hsl(var(--primary))" />
-        <rect x="920" y="18" width="2" height="2" fill="hsl(var(--brand-secondary))" />
-        <rect x="284" y="64" width="2" height="2" fill="hsl(var(--primary))" />
-      </svg>
+      {/* Crisp Eastward gold-and-parchment pixel corner brackets */}
+      <EastwardCornerBracket className="absolute left-3.5 top-3.5 h-6 w-6 opacity-80" />
+      <EastwardCornerBracket className="absolute right-3.5 top-3.5 h-6 w-6 opacity-80" flipX />
+      <EastwardCornerBracket className="absolute bottom-3.5 left-3.5 h-6 w-6 opacity-80" flipY />
+      <EastwardCornerBracket className="absolute bottom-3.5 right-3.5 h-6 w-6 opacity-80" flipX flipY />
     </>
-  );
-}
-
-function RegistrationMark({ className }: { className: string }) {
-  return (
-    <svg
-      viewBox="0 0 18 18"
-      fill="none"
-      className={className}
-    >
-      <line x1="9" y1="0" x2="9" y2="18" stroke="hsl(var(--foreground) / 0.30)" strokeWidth="1" />
-      <line x1="0" y1="9" x2="18" y2="9" stroke="hsl(var(--foreground) / 0.30)" strokeWidth="1" />
-      <circle cx="9" cy="9" r="1.5" fill="hsl(var(--primary) / 0.6)" />
-    </svg>
   );
 }
 
 function DaylightAtmosphere() {
   return (
     <>
-      {/* Authentic Swiss / Dieter Rams 16px dot-matrix drafting paper */}
+      {/* Calm sunlit warm alabaster paper wash with organic corner warmth */}
       <div
         className="absolute inset-0"
         style={{
-          backgroundImage:
-            "radial-gradient(circle, hsl(var(--border-strong) / 0.56) 1px, transparent 1px)",
-          backgroundSize: "16px 16px",
+          background: [
+            "linear-gradient(135deg, hsl(42 60% 99% / 0.72) 0%, transparent 46%, hsl(18 42% 93% / 0.28) 100%)",
+            "radial-gradient(ellipse 52% 44% at 0% 0%, hsl(38 42% 90% / 0.36) 0%, transparent 70%)",
+            "radial-gradient(ellipse 48% 42% at 100% 100%, hsl(15 52% 58% / 0.045) 0%, transparent 65%)",
+          ].join(", "),
         }}
       />
-      {/* Subtle drafting sheet margin frame */}
+      {/* Whisper-quiet editorial paper margin rule */}
       <div
-        className="pointer-events-none absolute inset-4 border border-border/70"
-        style={{ borderRadius: "2px" }}
+        className="pointer-events-none absolute inset-5 border border-border/45"
+        style={{ borderRadius: "4px" }}
       />
-      {/* Hairline editorial corner registration crosshairs (+) */}
-      <RegistrationMark className="absolute left-2 top-2 h-[18px] w-[18px]" />
-      <RegistrationMark className="absolute right-2 top-2 h-[18px] w-[18px]" />
-      <RegistrationMark className="absolute bottom-2 left-2 h-[18px] w-[18px]" />
-      <RegistrationMark className="absolute bottom-2 right-2 h-[18px] w-[18px]" />
     </>
   );
 }
@@ -281,7 +236,7 @@ export function ThemeAtmosphere() {
       className="pointer-events-none select-none fixed inset-0 overflow-hidden z-0"
     >
       {activeTheme === "nixie" && <NixieAtmosphere />}
-      {activeTheme === "tactical" && <TacticalAtmosphere />}
+      {activeTheme === "tactical" && <ObsidianAtmosphere />}
       {activeTheme === "arcade" && <ArcadeAtmosphere />}
       {activeTheme === "daylight" && <DaylightAtmosphere />}
     </div>

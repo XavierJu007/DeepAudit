@@ -48,7 +48,7 @@ export function TacticalRadarScope({
 
   const outerRadius = compact ? 52 : 44;
   const tickAngles = compact
-    ? [0, 45, 90, 135, 180, 225, 270, 315]
+    ? [0, 90, 180, 270]
     : Array.from({ length: 24 }, (_, idx) => idx * 15);
   const ariaLabel =
     blips.length > 0
@@ -66,27 +66,27 @@ export function TacticalRadarScope({
     >
       <defs>
         <radialGradient id={scopeBgId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="hsl(var(--primary) / 0.10)" />
-          <stop offset="68%" stopColor="hsl(var(--surface-sunken) / 0.90)" />
-          <stop offset="100%" stopColor="hsl(var(--surface-sunken) / 0.96)" />
+          <stop offset="0%" stopColor="hsl(var(--primary) / 0.08)" />
+          <stop offset="68%" stopColor="hsl(var(--surface-sunken) / 0.92)" />
+          <stop offset="100%" stopColor="hsl(var(--surface-sunken) / 0.98)" />
         </radialGradient>
         <linearGradient id={sweepGradientId} x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stopColor="hsl(var(--primary) / 0.02)" />
-          <stop offset="100%" stopColor="hsl(var(--primary) / 0.36)" />
+          <stop offset="0%" stopColor="hsl(var(--primary) / 0.01)" />
+          <stop offset="100%" stopColor="hsl(var(--primary) / 0.22)" />
         </linearGradient>
       </defs>
 
-      {/* Recessed optical scope background & outer bezel */}
+      {/* Recessed monochrome obsidian bezel */}
       <circle
         cx={CENTER}
         cy={CENTER}
         r={outerRadius + 2}
         fill={`url(#${scopeBgId})`}
-        stroke="hsl(var(--border-strong))"
-        strokeWidth={compact ? "1.6" : "1.2"}
+        stroke="hsl(var(--border-strong) / 0.72)"
+        strokeWidth={compact ? "1.3" : "1"}
       />
 
-      {/* Concentric range rings */}
+      {/* Hairline concentric range rings */}
       {[0.34, 0.67, 1].map((scale, idx) => (
         <circle
           key={scale}
@@ -94,35 +94,35 @@ export function TacticalRadarScope({
           cy={CENTER}
           r={outerRadius * scale}
           fill="none"
-          stroke={idx === 2 ? "hsl(var(--primary) / 0.45)" : "hsl(var(--primary) / 0.24)"}
-          strokeWidth={idx === 2 ? "1" : "0.75"}
-          strokeDasharray={idx === 1 ? "2.5 3" : undefined}
+          stroke={idx === 2 ? "hsl(var(--border-strong) / 0.58)" : "hsl(var(--border-strong) / 0.34)"}
+          strokeWidth={idx === 2 ? "0.9" : "0.7"}
+          strokeDasharray={idx === 1 ? "2 3.5" : undefined}
         />
       ))}
 
-      {/* Reticle crosshairs */}
+      {/* Subtle reticle crosshairs */}
       <line
         x1={CENTER - outerRadius}
         y1={CENTER}
         x2={CENTER + outerRadius}
         y2={CENTER}
-        stroke="hsl(var(--primary) / 0.22)"
-        strokeWidth="0.75"
+        stroke="hsl(var(--border-strong) / 0.32)"
+        strokeWidth="0.7"
       />
       <line
         x1={CENTER}
         y1={CENTER - outerRadius}
         x2={CENTER}
         y2={CENTER + outerRadius}
-        stroke="hsl(var(--primary) / 0.22)"
-        strokeWidth="0.75"
+        stroke="hsl(var(--border-strong) / 0.32)"
+        strokeWidth="0.7"
       />
 
-      {/* Degree scale ticks */}
+      {/* Precision hairline ticks */}
       {tickAngles.map((deg) => {
         const isMajor = deg % 90 === 0;
         const rad = ((deg - 90) * Math.PI) / 180;
-        const rStart = outerRadius - (isMajor ? (compact ? 6 : 5) : 3);
+        const rStart = outerRadius - (isMajor ? (compact ? 5 : 4.5) : 2.5);
         const rEnd = outerRadius;
         return (
           <line
@@ -131,8 +131,8 @@ export function TacticalRadarScope({
             y1={CENTER + rStart * Math.sin(rad)}
             x2={CENTER + rEnd * Math.cos(rad)}
             y2={CENTER + rEnd * Math.sin(rad)}
-            stroke={isMajor ? "hsl(var(--primary) / 0.72)" : "hsl(var(--primary) / 0.35)"}
-            strokeWidth={isMajor ? "1.1" : "0.75"}
+            stroke={isMajor ? "hsl(var(--muted-foreground) / 0.58)" : "hsl(var(--border-strong) / 0.45)"}
+            strokeWidth={isMajor ? "0.95" : "0.65"}
           />
         );
       })}
@@ -140,7 +140,7 @@ export function TacticalRadarScope({
       {/* Degree labels in full mode */}
       {!compact && (
         <g
-          fill="hsl(var(--muted-foreground))"
+          fill="hsl(var(--muted-foreground) / 0.78)"
           fontFamily="var(--font-code)"
           fontSize="6.5"
           textAnchor="middle"
@@ -161,20 +161,20 @@ export function TacticalRadarScope({
         </g>
       )}
 
-      {/* Rotating optical sweep sector (invisible full circle keeps bbox centered at 60,60) */}
+      {/* Calm indigo sweep sector (invisible full circle keeps bbox centered at 60,60) */}
       <g
         className="sl-radar-sweep"
         style={{ transformOrigin: `${CENTER}px ${CENTER}px`, transformBox: "view-box" }}
       >
         <circle cx={CENTER} cy={CENTER} r={outerRadius} fill="none" />
-        <path d={describeSweepSector(outerRadius, 56)} fill={`url(#${sweepGradientId})`} />
+        <path d={describeSweepSector(outerRadius, 52)} fill={`url(#${sweepGradientId})`} />
         <line
           x1={CENTER}
           y1={CENTER}
           x2={CENTER}
           y2={CENTER - outerRadius}
-          stroke="hsl(var(--primary))"
-          strokeWidth={compact ? "1.5" : "1.2"}
+          stroke="hsl(var(--primary) / 0.85)"
+          strokeWidth={compact ? "1.2" : "1"}
         />
       </g>
 
@@ -186,7 +186,7 @@ export function TacticalRadarScope({
         const y = CENTER + clampedRadius * Math.sin(rad);
         const severity = blip.severity ?? "normal";
         const color = SEVERITY_COLOR[severity];
-        const dotR = compact ? 3 : 2.6;
+        const dotR = compact ? 2.8 : 2.5;
         const isHighlighted = highlightedIndex === index;
         const reticleR = dotR + 5.2;
 
@@ -205,53 +205,53 @@ export function TacticalRadarScope({
                   cy={y}
                   r={reticleR}
                   fill="none"
-                  stroke="hsl(var(--primary))"
-                  strokeWidth="1.2"
+                  stroke="hsl(var(--primary) / 0.85)"
+                  strokeWidth="1"
                 />
                 <polygon
                   points={`${x},${y - (reticleR + 2.2)} ${x + (reticleR + 2.2)},${y} ${x},${y + (reticleR + 2.2)} ${x - (reticleR + 2.2)},${y}`}
                   fill="none"
                   stroke={color}
-                  strokeWidth="0.9"
-                  strokeOpacity="0.85"
+                  strokeWidth="0.85"
+                  strokeOpacity="0.8"
                 />
-                <line x1={x - (reticleR + 4.2)} y1={y} x2={x - (dotR + 2.2)} y2={y} stroke="hsl(var(--primary))" strokeWidth="1" />
-                <line x1={x + (dotR + 2.2)} y1={y} x2={x + (reticleR + 4.2)} y2={y} stroke="hsl(var(--primary))" strokeWidth="1" />
-                <line x1={x} y1={y - (reticleR + 4.2)} x2={x} y2={y - (dotR + 2.2)} stroke="hsl(var(--primary))" strokeWidth="1" />
-                <line x1={x} y1={y + (dotR + 2.2)} x2={x} y2={y + (reticleR + 4.2)} stroke="hsl(var(--primary))" strokeWidth="1" />
+                <line x1={x - (reticleR + 4)} y1={y} x2={x - (dotR + 2.2)} y2={y} stroke="hsl(var(--primary) / 0.78)" strokeWidth="0.85" />
+                <line x1={x + (dotR + 2.2)} y1={y} x2={x + (reticleR + 4)} y2={y} stroke="hsl(var(--primary) / 0.78)" strokeWidth="0.85" />
+                <line x1={x} y1={y - (reticleR + 4)} x2={x} y2={y - (dotR + 2.2)} stroke="hsl(var(--primary) / 0.78)" strokeWidth="0.85" />
+                <line x1={x} y1={y + (dotR + 2.2)} x2={x} y2={y + (reticleR + 4)} stroke="hsl(var(--primary) / 0.78)" strokeWidth="0.85" />
               </g>
             )}
             <circle
               cx={x}
               cy={y}
-              r={dotR + 1.5}
+              r={dotR + 1.6}
               fill="none"
               stroke={color}
-              strokeWidth="1"
-              opacity={isHighlighted ? "0.95" : "0.7"}
+              strokeWidth="0.9"
+              opacity={isHighlighted ? "0.9" : "0.6"}
               className="sl-blip-pulse"
               style={{ transformOrigin: `${x}px ${y}px`, transformBox: "fill-box" }}
             />
             <circle
               cx={x}
               cy={y}
-              r={isHighlighted ? dotR + 0.8 : dotR}
+              r={isHighlighted ? dotR + 0.7 : dotR}
               fill={isHighlighted ? "hsl(var(--primary))" : color}
             />
           </g>
         );
       })}
 
-      {/* Center optical lock dot */}
+      {/* Center obsidian-indigo hub dot */}
       <circle
         cx={CENTER}
         cy={CENTER}
-        r={compact ? 4 : 3.2}
+        r={compact ? 3.8 : 3}
         fill="none"
-        stroke="hsl(var(--brand-secondary) / 0.55)"
-        strokeWidth="0.9"
+        stroke="hsl(var(--border-strong) / 0.75)"
+        strokeWidth="0.85"
       />
-      <circle cx={CENTER} cy={CENTER} r={compact ? 2.2 : 1.8} fill="hsl(var(--primary))" />
+      <circle cx={CENTER} cy={CENTER} r={compact ? 2 : 1.7} fill="hsl(var(--primary))" />
     </svg>
   );
 }

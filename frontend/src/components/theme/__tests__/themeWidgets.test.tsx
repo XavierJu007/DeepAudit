@@ -84,14 +84,19 @@ describe("ThemeAtmosphere", () => {
     expect(root).toHaveClass("fixed", "inset-0", "pointer-events-none", "select-none", "z-0");
   });
 
-  it("renders tactical scan sweep only in tactical theme", () => {
+  it("renders quiet Obsidian hairline framing without legacy tactical scan sweep in tactical theme", () => {
     mockTheme = "tactical";
     const { container, rerender } = render(<ThemeAtmosphere />);
-    expect(container.querySelector(".sl-tactical-scan")).not.toBeNull();
-    expect(container.textContent).toContain("000°");
+    expect(container.querySelector('[data-theme-atmosphere="tactical"]')).not.toBeNull();
+    expect(container.querySelector(".sl-tactical-scan")).toBeNull();
+    expect(container.textContent).not.toContain("000°");
+    expect(container.querySelectorAll(".h-px").length).toBeGreaterThanOrEqual(1);
+    expect(container.querySelectorAll(".w-px").length).toBeGreaterThanOrEqual(2);
 
     mockTheme = "nixie";
     rerender(<ThemeAtmosphere />);
+    expect(container.querySelector('[data-theme-atmosphere="nixie"]')).not.toBeNull();
+    expect(container.querySelector('[data-theme-atmosphere="tactical"]')).toBeNull();
     expect(container.querySelector(".sl-tactical-scan")).toBeNull();
   });
 
@@ -102,10 +107,13 @@ describe("ThemeAtmosphere", () => {
     expect(container.querySelector('[data-theme-atmosphere="daylight"]')).not.toBeNull();
   });
 
-  it("renders crispEdges CRT brackets in arcade theme", () => {
+  it("renders crispEdges pixel sky and warm Eastward corner brackets in arcade theme", () => {
     mockTheme = "arcade";
     const { container } = render(<ThemeAtmosphere />);
-    expect(container.querySelectorAll('svg[shape-rendering="crispEdges"]').length).toBeGreaterThanOrEqual(4);
+    const crispSvgs = container.querySelectorAll('svg[shape-rendering="crispEdges"]');
+    expect(crispSvgs.length).toBeGreaterThanOrEqual(4);
+    expect(container.querySelector('rect[fill="#F2B84B"]')).not.toBeNull();
+    expect(container.querySelector('rect[fill="#D8C297"]')).not.toBeNull();
   });
 });
 

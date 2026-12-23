@@ -98,29 +98,18 @@
     pointer-events: none;
   }
 
-  /* Precision grid overlay on Tactical backdrop */
-  [data-theme="tactical"] .brand-backdrop::after {
-    background-image:
-      linear-gradient(hsl(var(--primary) / 0.35) 1px, transparent 1px),
-      linear-gradient(90deg, hsl(var(--primary) / 0.35) 1px, transparent 1px);
-    background-size: 32px 32px;
-    opacity: var(--theme-grid-opacity);
-  }
-
-  /* Subtle CRT scanline sheen ONLY on Arcade brand-backdrop — never on reading/code surfaces */
+  /* Subtle warm vignette ONLY on Arcade brand-backdrop — zero scanlines on reading/code surfaces */
   [data-theme="arcade"] .brand-backdrop::after {
-    background-image: repeating-linear-gradient(
-      0deg,
-      transparent,
-      transparent 3px,
-      rgb(0 0 0 / 0.14) 3px,
-      rgb(0 0 0 / 0.14) 4px
+    background: radial-gradient(
+      ellipse at 50% 45%,
+      transparent 44%,
+      rgb(7 6 11 / 0.62) 100%
     );
   }
 
-  /* Swiss drafting micro-dot sheen on Daylight auth backdrop */
+  /* Warm alabaster veil softening Daylight auth backdrop */
   [data-theme="daylight"] .brand-backdrop::before {
-    opacity: 0.52;
+    opacity: 0.42;
   }
 
   /*
@@ -323,16 +312,16 @@
  */
 
 /* --- Pure CSS Theme-Morphing Logo & Wordmark --- */
-[data-theme="tactical"] .sl-logo-tactical-ticks {
-  display: block;
-}
-
 [data-theme="arcade"] .sl-logo-standard {
   display: none;
 }
 
 [data-theme="arcade"] .sl-logo-pixel {
   display: block;
+}
+
+[data-theme="nixie"] .sl-wordmark-text {
+  letter-spacing: -0.015em;
 }
 
 [data-theme="nixie"] .sl-wordmark-shadow {
@@ -343,34 +332,38 @@
 [data-theme="nixie"] .sl-wordmark-lens {
   font-weight: 500;
   color: hsl(var(--primary));
-  text-shadow: 0 0 10px hsl(var(--nixie-brass) / 0.28);
+  text-shadow: 0 0 12px hsl(var(--nixie-glow) / 0.34);
+}
+
+[data-theme="nixie"] .sl-wordmark-sub {
+  color: hsl(var(--nixie-brass) / 0.85);
 }
 
 [data-theme="tactical"] .sl-wordmark-text {
-  letter-spacing: 0.02em;
+  letter-spacing: -0.025em;
 }
 
 [data-theme="tactical"] .sl-wordmark-shadow {
-  font-weight: 700;
+  font-weight: 600;
   color: hsl(var(--foreground));
 }
 
 [data-theme="tactical"] .sl-wordmark-lens {
   font-weight: 500;
   color: hsl(var(--primary));
-  text-shadow: 0 0 10px hsl(var(--primary) / 0.4);
+  text-shadow: none;
 }
 
 [data-theme="tactical"] .sl-wordmark-sub {
-  font-family: var(--font-code);
-  letter-spacing: 0.24em;
-  color: hsl(var(--primary) / 0.85);
+  font-family: var(--font-ui);
+  letter-spacing: 0.16em;
+  color: hsl(var(--muted-foreground));
 }
 
 [data-theme="arcade"] .sl-wordmark-text {
   font-family: var(--font-display);
   letter-spacing: 0.04em;
-  text-shadow: 2px 2px 0 rgb(7 4 17 / 0.9);
+  text-shadow: 2px 2px 0 #07060b;
 }
 
 [data-theme="arcade"] .sl-wordmark-shadow {
@@ -385,17 +378,18 @@
 
 [data-theme="arcade"] .sl-wordmark-sub {
   font-family: var(--font-display);
-  letter-spacing: 0.14em;
+  letter-spacing: 0.12em;
   color: hsl(var(--muted-foreground));
-  text-shadow: 1px 1px 0 rgb(7 4 17 / 0.8);
+  text-shadow: 1px 1px 0 #07060b;
 }
 
 [data-theme="daylight"] .sl-wordmark-text {
-  letter-spacing: -0.03em;
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
 }
 
 [data-theme="daylight"] .sl-wordmark-shadow {
-  font-weight: 700;
+  font-weight: 500;
   color: hsl(var(--foreground));
 }
 
@@ -405,40 +399,46 @@
 }
 
 [data-theme="daylight"] .sl-wordmark-sub {
-  letter-spacing: 0.22em;
+  letter-spacing: 0.18em;
   color: hsl(var(--muted-foreground));
 }
 
-/* --- Dot-Matrix / LED Display Glow --- */
+/* --- Dot-Matrix / Tube Display Glow --- */
 [data-theme="nixie"] .sl-dot-text-glow {
   filter: drop-shadow(0 0 6px hsl(var(--nixie-glow) / 0.48));
-  text-shadow: 0 0 10px hsl(var(--nixie-glow) / 0.40);
+  text-shadow: 0 0 12px hsl(var(--nixie-glow) / 0.42);
 }
 
-[data-theme="tactical"] .sl-dot-text-glow {
-  filter: drop-shadow(0 0 6px hsl(var(--primary) / 0.52));
-  text-shadow: 0 0 10px hsl(var(--primary) / 0.42);
+[data-theme="tactical"] .sl-dot-text-glow,
+[data-theme="tactical"] .text-glow-primary,
+[data-theme="tactical"] .text-glow-success,
+[data-theme="tactical"] .text-glow-cyan {
+  filter: none;
+  text-shadow: none;
 }
 
 [data-theme="arcade"] .sl-dot-text-glow {
-  filter: drop-shadow(0 0 5px hsl(var(--brand-secondary) / 0.5));
-  text-shadow: 0 0 8px hsl(var(--brand-secondary) / 0.35), 2px 2px 0 rgb(7 4 17 / 0.85);
+  filter: drop-shadow(0 0 4px hsl(var(--primary) / 0.36));
+  text-shadow: 0 0 8px hsl(var(--primary) / 0.28), 2px 2px 0 #07060b;
 }
 
-[data-theme="daylight"] .sl-dot-text-glow {
+[data-theme="daylight"] .sl-dot-text-glow,
+[data-theme="daylight"] .text-glow-primary,
+[data-theme="daylight"] .text-glow-success,
+[data-theme="daylight"] .text-glow-cyan {
   filter: none;
   text-shadow: none;
 }
 
 /* ============================================================================
- * World 1: Nixie Analog Precision — Warm Bakelite & Brushed Brass
+ * World 1: Nixie — Steins;Gate Divergence Meter × Smoked Obsidian Brass
  * ============================================================================ */
 [data-theme="nixie"] .sl-panel,
 [data-theme="nixie"] .cyber-card {
   background:
-    linear-gradient(180deg, rgb(255 225 175 / 0.03), transparent 64px),
-    hsl(var(--card) / 0.92);
-  backdrop-filter: blur(8px);
+    linear-gradient(180deg, hsl(var(--nixie-brass) / 0.045), transparent 56px),
+    hsl(var(--card) / 0.94);
+  backdrop-filter: blur(10px);
   border: 1px solid hsl(var(--border));
   border-radius: var(--radius-panel);
   box-shadow: var(--shadow-panel);
@@ -456,9 +456,9 @@
   background: linear-gradient(
     90deg,
     transparent 0%,
-    hsl(var(--nixie-brass) / 0.48) 24%,
-    hsl(var(--primary) / 0.56) 50%,
-    hsl(var(--nixie-brass) / 0.48) 76%,
+    hsl(var(--nixie-brass) / 0.34) 22%,
+    hsl(var(--primary) / 0.50) 50%,
+    hsl(var(--nixie-brass) / 0.34) 78%,
     transparent 100%
   );
   z-index: 2;
@@ -471,170 +471,140 @@
 
 [data-theme="nixie"] .sl-panel:hover,
 [data-theme="nixie"] .cyber-card:hover {
-  border-color: hsl(var(--border-strong) / 0.75);
+  border-color: hsl(var(--border-strong));
   box-shadow:
-    inset 0 1px 0 rgb(255 225 180 / 0.08),
-    0 8px 26px rgb(0 0 0 / 0.48);
+    inset 0 1px 0 hsl(var(--nixie-brass) / 0.14),
+    inset 0 -1px 0 rgb(0 0 0 / 0.52),
+    0 12px 32px rgb(0 0 0 / 0.60);
 }
 
 [data-theme="nixie"] .sl-sidebar {
   background:
-    linear-gradient(180deg, rgb(255 225 175 / 0.025), transparent 96px),
-    hsl(var(--surface-sunken) / 0.92);
-  backdrop-filter: blur(10px);
-  border-right: 1px solid hsl(var(--border) / 0.92);
-  box-shadow: inset -1px 0 0 hsl(var(--nixie-brass) / 0.14);
+    linear-gradient(180deg, hsl(var(--nixie-brass) / 0.03), transparent 110px),
+    hsl(var(--surface-sunken) / 0.94);
+  backdrop-filter: blur(12px);
+  border-right: 1px solid hsl(var(--border));
+  box-shadow: inset -1px 0 0 hsl(var(--nixie-brass) / 0.10);
 }
 
 [data-theme="nixie"] .sl-sidebar > div > div:last-child {
   background: transparent;
-  border-top-color: hsl(var(--border) / 0.72);
+  border-top-color: hsl(var(--border));
 }
 
-/* Double antique-brass beveled bezel housing for hero Nixie clock strip & login instrument */
+/* Smoked-obsidian & antique-brass beveled housing for hero Nixie clock strip & login instrument */
 .sl-nixie-instrument {
   position: relative;
   background:
     repeating-linear-gradient(
       0deg,
-      rgb(255 232 195 / 0.016) 0px,
-      rgb(255 232 195 / 0.016) 1px,
+      rgb(255 224 178 / 0.014) 0px,
+      rgb(255 224 178 / 0.014) 1px,
       transparent 1px,
       transparent 3px
     ),
     linear-gradient(
       180deg,
-      hsl(30 16% 13% / 0.96) 0%,
-      hsl(24 14% 7% / 0.98) 54%,
-      hsl(22 14% 5% / 0.99) 100%
+      hsl(30 13% 9% / 0.96) 0%,
+      hsl(30 12% 5.5% / 0.98) 54%,
+      hsl(30 14% 3.5% / 0.99) 100%
     );
-  border: 1px solid hsl(var(--nixie-brass) / 0.52);
+  border: 1px solid hsl(var(--nixie-brass) / 0.48);
   border-radius: var(--radius-panel);
   box-shadow:
-    inset 0 0 0 1px hsl(var(--background) / 0.85),
-    inset 0 0 0 2px hsl(var(--nixie-brass) / 0.24),
-    inset 0 1px 0 hsl(var(--primary) / 0.28),
-    inset 0 -8px 18px rgb(0 0 0 / 0.42),
-    0 10px 28px rgb(0 0 0 / 0.5);
+    inset 0 0 0 1px hsl(var(--background) / 0.88),
+    inset 0 0 0 2px hsl(var(--nixie-brass) / 0.22),
+    inset 0 1px 0 hsl(var(--primary) / 0.24),
+    inset 0 -10px 22px rgb(0 0 0 / 0.56),
+    0 14px 36px rgb(0 0 0 / 0.62);
 }
 
 /* ============================================================================
- * World 2: Stealth Tactical HUD — Instrument Frame & Phosphor Reticles
+ * World 2: Obsidian (tactical) — Linear × Raycast × Cursor Craft Dark
  * ============================================================================ */
 [data-theme="tactical"] .sl-panel,
 [data-theme="tactical"] .cyber-card {
-  background-color: hsl(var(--card) / 0.92);
-  background-image:
-    radial-gradient(hsl(var(--primary) / 0.08) 1px, transparent 1px),
-    linear-gradient(180deg, hsl(var(--primary) / 0.04) 0%, transparent 48px);
-  background-size: 16px 16px, 100% 100%;
-  backdrop-filter: blur(4px);
-  border: 1px solid hsl(var(--primary) / 0.28);
-  border-radius: 2px;
-  box-shadow: 0 4px 20px rgb(0 8 16 / 0.54), inset 0 0 0 1px hsl(var(--primary) / 0.06);
+  background: hsl(var(--card) / 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-panel);
 }
 
 [data-theme="tactical"] .sl-panel::before,
-[data-theme="tactical"] .cyber-card::before {
-  display: block;
-  top: 0;
-  left: 0;
-  right: auto;
-  bottom: auto;
-  width: 11px;
-  height: 11px;
-  border-top: 2px solid hsl(var(--primary));
-  border-left: 2px solid hsl(var(--primary));
-  box-shadow: -1px -1px 8px hsl(var(--primary) / 0.45);
-  z-index: 2;
-}
-
+[data-theme="tactical"] .cyber-card::before,
 [data-theme="tactical"] .sl-panel::after,
 [data-theme="tactical"] .cyber-card::after {
-  display: block;
-  top: auto;
-  left: auto;
-  bottom: 0;
-  right: 0;
-  width: 11px;
-  height: 11px;
-  border-bottom: 2px solid hsl(var(--primary));
-  border-right: 2px solid hsl(var(--primary));
-  box-shadow: 1px 1px 8px hsl(var(--primary) / 0.45);
-  z-index: 2;
+  display: none;
 }
 
 [data-theme="tactical"] .sl-panel:hover,
 [data-theme="tactical"] .cyber-card:hover {
-  border-color: hsl(var(--primary) / 0.55);
+  border-color: hsl(var(--border-strong));
   box-shadow:
-    inset 2px 0 0 hsl(var(--primary)),
-    0 4px 22px rgb(0 8 16 / 0.6),
-    0 0 16px hsl(var(--primary) / 0.12);
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 4px 16px rgb(0 0 0 / 0.42);
 }
 
-[data-theme="tactical"] .section-title,
-[data-theme="tactical"] .cyber-badge,
-[data-theme="tactical"] [data-slot="badge"],
-[data-theme="tactical"] .stat-label,
-[data-theme="tactical"] .data-label {
-  font-family: var(--font-code);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
+[data-theme="tactical"] h1,
+[data-theme="tactical"] h2,
+[data-theme="tactical"] h3,
+[data-theme="tactical"] .section-title {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 
 [data-theme="tactical"] .cyber-dialog {
-  border-color: hsl(var(--primary) / 0.4);
-  border-radius: 2px;
-  box-shadow: 0 14px 40px rgb(0 8 16 / 0.72), 0 0 0 1px hsl(var(--primary) / 0.12);
+  border-color: hsl(var(--border-strong));
+  border-radius: var(--radius-panel);
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.65), inset 0 1px 0 rgb(255 255 255 / 0.06);
 }
 
 [data-theme="tactical"] .sl-sidebar {
-  background-color: hsl(var(--surface-sunken) / 0.94);
-  background-image:
-    linear-gradient(hsl(var(--primary) / 0.055) 1px, transparent 1px),
-    linear-gradient(90deg, hsl(var(--primary) / 0.04) 1px, transparent 1px);
-  background-size: 20px 20px;
-  border-right: 1px solid hsl(var(--primary) / 0.34);
-  box-shadow: inset -2px 0 0 hsl(var(--primary) / 0.14);
+  background: hsl(var(--surface-sunken) / 0.88);
+  backdrop-filter: blur(12px);
+  border-right: 1px solid hsl(var(--border));
+  box-shadow: none;
 }
 
 [data-theme="tactical"] .sl-sidebar > div > div:last-child {
-  background: hsl(var(--surface-sunken) / 0.72);
-  border-top-color: hsl(var(--primary) / 0.24);
+  background: transparent;
+  border-top-color: hsl(var(--border));
 }
 
 [data-theme="tactical"] .sl-sidebar a[aria-current="page"] {
-  box-shadow: inset 0 0 0 1px hsl(var(--primary) / 0.32);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.05);
 }
 
 /* ============================================================================
- * World 3: Midnight 16-Bit Arcade Cabinet — Stepped Pixel Geometry & ArkPixel
+ * World 3: Arcade — Eastward × 16-bit Japanese Retro RPG Double-Bevel Frames
  * ============================================================================ */
 [data-theme="arcade"] .sl-panel,
 [data-theme="arcade"] .cyber-card {
   background: hsl(var(--card) / 0.96);
-  border: 2px solid hsl(var(--border-strong));
+  border: 2px solid hsl(var(--border));
   border-radius: 0px;
   box-shadow:
-    inset 2px 2px 0 hsl(260 100% 88% / 0.16),
-    inset -2px -2px 0 rgb(7 4 17 / 0.65),
-    4px 4px 0 rgb(7 4 17 / 0.88);
+    inset 0 0 0 2px #121118,
+    inset 0 0 0 3px hsl(var(--border-strong) / 0.55),
+    4px 4px 0 #07060b;
 }
 
-/* Corner pixel cabinet studs */
+/* Crisp warm-gold pixel corner rivets */
 [data-theme="arcade"] .sl-panel::before,
 [data-theme="arcade"] .cyber-card::before {
   display: block;
-  top: 4px;
-  left: 4px;
+  top: 5px;
+  left: 5px;
   right: auto;
   bottom: auto;
   width: 4px;
   height: 4px;
   border: 0;
   border-radius: 0px;
-  background: hsl(var(--primary) / 0.48);
+  background: hsl(var(--primary));
+  box-shadow: 1px 1px 0 #07060b;
   z-index: 2;
 }
 
@@ -643,47 +613,48 @@
   display: block;
   top: auto;
   left: auto;
-  bottom: 4px;
-  right: 4px;
+  bottom: 5px;
+  right: 5px;
   width: 4px;
   height: 4px;
   border: 0;
   border-radius: 0px;
-  background: hsl(var(--brand-secondary) / 0.48);
+  background: hsl(var(--primary));
+  box-shadow: 1px 1px 0 #07060b;
   z-index: 2;
 }
 
 [data-theme="arcade"] .sl-panel:hover,
 [data-theme="arcade"] .cyber-card:hover {
-  border-color: hsl(var(--primary) / 0.8);
+  border-color: hsl(var(--primary) / 0.85);
   box-shadow:
-    inset 2px 2px 0 hsl(260 100% 88% / 0.22),
-    inset -2px -2px 0 rgb(7 4 17 / 0.65),
-    5px 5px 0 rgb(7 4 17 / 0.92);
+    inset 0 0 0 2px #121118,
+    inset 0 0 0 3px hsl(var(--border-strong) / 0.78),
+    5px 5px 0 #07060b;
 }
 
 [data-theme="arcade"] .cyber-dialog {
-  border: 2px solid hsl(var(--border-strong));
+  border: 2px solid hsl(var(--border));
   border-radius: 0px;
   box-shadow:
-    inset 2px 2px 0 hsl(260 100% 88% / 0.16),
-    inset -2px -2px 0 rgb(7 4 17 / 0.65),
-    6px 6px 0 rgb(7 4 17 / 0.92);
+    inset 0 0 0 2px #121118,
+    inset 0 0 0 3px hsl(var(--border-strong) / 0.6),
+    6px 6px 0 #07060b;
 }
 
-/* Chunky 3D Arcade push buttons */
+/* Chunky warm-amber 16-bit RPG push buttons */
 [data-theme="arcade"] button[class~="bg-primary"]:not(:disabled),
 [data-theme="arcade"] .cyber-btn-primary:not(:disabled) {
-  border: 2px solid hsl(260 100% 90% / 0.36);
+  border: 2px solid hsl(var(--border-strong) / 0.72);
   border-radius: 0px;
-  box-shadow: 0 4px 0 hsl(261 42% 42%);
-  transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.12s ease;
+  box-shadow: 0 4px 0 hsl(31 58% 34%);
+  transition: transform 0.08s steps(2), box-shadow 0.08s steps(2), background-color 0.12s steps(2);
 }
 
 [data-theme="arcade"] button[class~="bg-primary"]:active:not(:disabled),
 [data-theme="arcade"] .cyber-btn-primary:active:not(:disabled) {
   transform: translateY(2px);
-  box-shadow: 0 1px 0 hsl(261 42% 42%);
+  box-shadow: 0 1px 0 hsl(31 58% 34%);
 }
 
 [data-theme="arcade"] .cyber-btn {
@@ -691,17 +662,17 @@
   border-radius: 0px;
 }
 
-/* Pixel-bezel arcade sidebar rail */
+/* Warm bronze-bezel RPG sidebar rail */
 [data-theme="arcade"] .sl-sidebar {
   background: hsl(var(--surface-sunken));
-  border-right: 2px solid hsl(var(--border-strong));
-  box-shadow: inset -2px 0 0 rgb(7 4 17 / 0.65), 3px 0 0 rgb(7 4 17 / 0.55);
+  border-right: 2px solid hsl(var(--border));
+  box-shadow: inset -2px 0 0 #07060b, inset -3px 0 0 hsl(var(--border-strong) / 0.35), 3px 0 0 #07060b;
 }
 
 [data-theme="arcade"] .sl-sidebar > div > div:last-child {
   background: hsl(var(--surface-sunken));
   border-top-width: 2px;
-  border-top-color: hsl(var(--border-strong));
+  border-top-color: hsl(var(--border));
 }
 
 [data-theme="arcade"] .sl-sidebar nav a,
@@ -711,10 +682,10 @@
 }
 
 [data-theme="arcade"] .sl-sidebar a[aria-current="page"] {
-  border-color: hsl(var(--primary) / 0.72);
+  border-color: hsl(var(--primary) / 0.8);
   box-shadow:
-    inset 1px 1px 0 hsl(260 100% 92% / 0.22),
-    0 3px 0 rgb(7 4 17 / 0.85);
+    inset 0 0 0 1px hsl(var(--border-strong) / 0.32),
+    0 3px 0 #07060b;
 }
 
 /*
@@ -770,32 +741,18 @@
 }
 
 /* ============================================================================
- * World 4: Daylight Precision — Swiss / Dieter Rams Drafting Sheet
+ * World 4: Daylight — Anthropic Claude × Notion Warm Editorial Parchment
  * ============================================================================ */
 [data-theme="daylight"] .sl-panel,
 [data-theme="daylight"] .cyber-card {
   background: hsl(var(--card));
-  border: 1px solid hsl(var(--border-strong) / 0.45);
-  border-radius: 4px;
-  box-shadow: 0 2px 0 rgb(17 22 34 / 0.08), 0 1px 3px rgb(17 22 34 / 0.05);
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-panel);
 }
 
-/* Miniature cobalt drafting index registration bar */
 [data-theme="daylight"] .sl-panel::before,
-[data-theme="daylight"] .cyber-card::before {
-  display: block;
-  top: 0;
-  left: 0;
-  right: auto;
-  bottom: auto;
-  width: 16px;
-  height: 2px;
-  border: 0;
-  border-radius: 0px;
-  background: hsl(var(--primary));
-  z-index: 2;
-}
-
+[data-theme="daylight"] .cyber-card::before,
 [data-theme="daylight"] .sl-panel::after,
 [data-theme="daylight"] .cyber-card::after {
   display: none;
@@ -803,27 +760,43 @@
 
 [data-theme="daylight"] .sl-panel:hover,
 [data-theme="daylight"] .cyber-card:hover {
-  border-color: hsl(var(--foreground) / 0.3);
-  box-shadow: 0 3px 0 rgb(17 22 34 / 0.1), 0 2px 6px rgb(17 22 34 / 0.07);
+  border-color: hsl(var(--border-strong));
+  box-shadow: 0 3px 12px rgb(20 20 19 / 0.055), 0 1px 2px rgb(20 20 19 / 0.035);
 }
 
 [data-theme="daylight"] h1,
 [data-theme="daylight"] h2,
 [data-theme="daylight"] h3,
+[data-theme="daylight"] h4,
 [data-theme="daylight"] .section-title {
-  font-weight: 700;
-  letter-spacing: -0.025em;
+  font-family: var(--font-display);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+[data-theme="daylight"] code,
+[data-theme="daylight"] pre,
+[data-theme="daylight"] kbd,
+[data-theme="daylight"] samp,
+[data-theme="daylight"] .font-mono {
+  font-family: var(--font-code);
+}
+
+[data-theme="daylight"] .cyber-dialog {
+  border-color: hsl(var(--border));
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgb(20 20 19 / 0.12), 0 2px 6px rgb(20 20 19 / 0.05);
 }
 
 [data-theme="daylight"] .sl-sidebar {
-  background: hsl(var(--card));
-  border-right: 1px solid hsl(var(--border-strong) / 0.5);
-  box-shadow: 2px 0 0 rgb(17 22 34 / 0.04);
+  background: hsl(var(--surface-sunken) / 0.85);
+  border-right: 1px solid hsl(var(--border));
+  box-shadow: none;
 }
 
 [data-theme="daylight"] .sl-sidebar > div > div:last-child {
-  background: hsl(var(--card));
-  border-top-color: hsl(var(--border-strong) / 0.35);
+  background: transparent;
+  border-top-color: hsl(var(--border));
 }
 
 /* ============================================================================

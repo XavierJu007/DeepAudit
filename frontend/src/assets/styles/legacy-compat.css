@@ -144,8 +144,8 @@
   }
 
   .cyber-btn-primary:hover:not(:disabled) {
-    background: hsl(var(--primary) / 0.9);
-    border-color: hsl(var(--primary) / 0.9);
+    background: hsl(var(--primary-hover));
+    border-color: hsl(var(--primary-hover));
   }
 
   .cyber-btn-success {
@@ -300,19 +300,19 @@
 
   .status-active {
     background: hsl(var(--success));
-    box-shadow: 0 0 8px hsl(var(--success) / 0.5);
+    box-shadow: var(--glow-success);
     animation: pulse-glow 2s ease-in-out infinite;
   }
 
   .status-warning {
     background: hsl(var(--warning));
-    box-shadow: 0 0 8px hsl(var(--warning) / 0.5);
+    box-shadow: var(--glow-primary);
     animation: pulse-glow 2s ease-in-out infinite;
   }
 
   .status-error {
     background: hsl(var(--destructive));
-    box-shadow: 0 0 8px hsl(var(--destructive) / 0.5);
+    box-shadow: var(--glow-red);
     animation: pulse-glow 1.5s ease-in-out infinite;
   }
 
@@ -392,8 +392,9 @@
     position: absolute;
     bottom: -1px;
     left: 0;
-    width: 48px;
+    width: 32px;
     height: 2px;
+    border-radius: 1px;
     background: hsl(var(--primary));
   }
 

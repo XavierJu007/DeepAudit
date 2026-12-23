@@ -1,8 +1,8 @@
 /*
  * Per-World Hover Signatures & Delegated Pointer Tracking Surface
- * - Nixie & Tactical consume --mx / --my updated by shared/utils/panelHover.ts
+ * - Nixie & Obsidian (tactical) consume --mx / --my updated by shared/utils/panelHover.ts
  * - Arcade & Daylight stay pure CSS (no pointer tracking)
- * Never apply overflow: hidden on .sl-panel; clipping stays isolated on .sl-hover-fx.
+ * Clipping stays isolated on .sl-hover-fx.
  */
 
 .sl-panel[data-sl-track] {
@@ -16,7 +16,7 @@
   border-radius: inherit;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 120ms ease-out;
+  transition: opacity 140ms ease-out;
   z-index: 1;
 }
 
@@ -38,15 +38,15 @@
   display: none;
 }
 
-/* ====== World 1: Nixie — Tungsten Specular & Neon Indicator ====== */
+/* ====== World 1: Nixie — Warm Amber Specular & Vacuum Indicator ====== */
 [data-theme="nixie"] .sl-hover-fx::before {
-  width: 220px;
-  height: 220px;
+  width: 240px;
+  height: 240px;
   border-radius: 50%;
   background: radial-gradient(
     ellipse,
-    hsl(var(--nixie-core) / 0.085),
-    hsl(var(--nixie-glow) / 0.03) 45%,
+    hsl(var(--nixie-core) / 0.075),
+    hsl(var(--nixie-glow) / 0.025) 44%,
     transparent 72%
   );
 }
@@ -65,7 +65,7 @@
   border-radius: 50%;
   transform: translateY(-50%);
   background: hsl(var(--nixie-glow));
-  opacity: 0.25;
+  opacity: 0.22;
   box-shadow: 0 0 0 transparent;
   transition: opacity 160ms ease-out, box-shadow 160ms ease-out;
   pointer-events: none;
@@ -75,8 +75,8 @@
 [data-theme="nixie"] .sl-nav-item[aria-current="page"]::after {
   opacity: 1;
   box-shadow:
-    0 0 6px hsl(var(--nixie-glow) / 0.85),
-    0 0 12px hsl(var(--nixie-glow) / 0.42);
+    0 0 6px hsl(var(--nixie-glow) / 0.78),
+    0 0 12px hsl(var(--nixie-glow) / 0.36);
 }
 
 [data-theme="nixie"] .sl-sidebar.w-16 .sl-nav-item::after {
@@ -88,17 +88,16 @@
   transition:
     background-color 160ms ease-out,
     border-color 160ms ease-out,
-    box-shadow 160ms ease-out,
-    filter 160ms ease-out;
+    box-shadow 160ms ease-out;
 }
 
 [data-theme="nixie"] button.bg-primary:hover:not(:disabled),
 [data-theme="nixie"] a.bg-primary:hover {
-  filter: brightness(1.06);
+  background-color: hsl(var(--primary-hover));
   box-shadow:
     0 0 14px hsl(var(--nixie-glow) / 0.28),
-    inset 0 1px 0 rgb(255 244 218 / 0.34),
-    0 2px 6px rgb(0 0 0 / 0.44);
+    inset 0 1px 0 hsl(var(--nixie-hot) / 0.42),
+    0 2px 8px rgb(0 0 0 / 0.48);
 }
 
 [data-theme="nixie"] .sl-nixie-tube {
@@ -106,33 +105,24 @@
 }
 
 [data-theme="nixie"] .sl-nixie-tube:hover {
-  filter: brightness(1.12);
+  filter: brightness(1.1);
 }
 
-/* ====== World 2: Tactical — Hollow Optical Targeting Crosshair ====== */
+/* ====== World 2: Obsidian (tactical) — Linear Hairline Brighten & Faint Top Shimmer ====== */
 [data-theme="tactical"] .sl-hover-fx::before {
-  width: 28px;
-  height: 28px;
-  opacity: 0.34;
-  background:
-    linear-gradient(
-      to right,
-      hsl(var(--primary)) 0 11px,
-      transparent 11px 17px,
-      hsl(var(--primary)) 17px 28px
-    ) center / 28px 1px no-repeat,
-    linear-gradient(
-      to bottom,
-      hsl(var(--primary)) 0 11px,
-      transparent 11px 17px,
-      hsl(var(--primary)) 17px 28px
-    ) center / 1px 28px no-repeat;
-}
-
-[data-theme="tactical"] .sl-panel:hover::before,
-[data-theme="tactical"] .sl-panel:hover::after {
-  border-color: hsl(var(--primary));
-  box-shadow: 0 0 12px hsl(var(--primary) / 0.72);
+  width: 220px;
+  height: 1px;
+  border-radius: 0;
+  opacity: 1;
+  transform: translate3d(var(--mx, 0px), 0, 0) translateX(-50%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgb(255 255 255 / 0.14) 38%,
+    hsl(var(--primary) / 0.42) 50%,
+    rgb(255 255 255 / 0.14) 62%,
+    transparent 100%
+  );
 }
 
 [data-theme="tactical"] .sl-nav-item {
@@ -143,32 +133,46 @@
   content: "";
   position: absolute;
   left: 0;
-  top: 50%;
-  width: 0;
-  height: 2px;
-  transform: translateY(-50%);
+  top: 22%;
+  bottom: 22%;
+  width: 2px;
+  border-radius: 9999px;
   background: hsl(var(--primary));
-  box-shadow: 0 0 8px hsl(var(--primary) / 0.75);
-  transition: width 140ms ease-out;
+  opacity: 0;
+  transition: opacity 140ms ease-out;
   pointer-events: none;
 }
 
-[data-theme="tactical"] .sl-nav-item:hover::before,
-[data-theme="tactical"] .sl-nav-item[aria-current="page"]::before {
-  width: 6px;
+[data-theme="tactical"] .sl-nav-item:hover::before {
+  opacity: 0.45;
 }
 
-/* ====== World 3: Arcade — Discrete Stepped Cabinet CSS ====== */
+[data-theme="tactical"] .sl-nav-item[aria-current="page"]::before {
+  opacity: 1;
+}
+
+[data-theme="tactical"] button.bg-primary,
+[data-theme="tactical"] a.bg-primary {
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+
+[data-theme="tactical"] button.bg-primary:hover:not(:disabled),
+[data-theme="tactical"] a.bg-primary:hover {
+  background-color: hsl(var(--primary-hover));
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.22);
+}
+
+/* ====== World 3: Arcade — Eastward 16-bit Stepped RPG Highlight & Press ====== */
 [data-theme="arcade"] .sl-panel[data-sl-track] {
   transition: border-color 120ms steps(2), box-shadow 120ms steps(2);
 }
 
 [data-theme="arcade"] .sl-panel[data-sl-track]:hover {
-  border-color: hsl(var(--primary) / 0.85);
+  border-color: hsl(var(--primary) / 0.88);
   box-shadow:
-    inset 2px 2px 0 hsl(260 100% 88% / 0.24),
-    inset -2px -2px 0 rgb(7 4 17 / 0.65),
-    5px 5px 0 rgb(7 4 17 / 0.92);
+    inset 0 0 0 2px #121118,
+    inset 0 0 0 3px hsl(var(--border-strong) / 0.8),
+    5px 5px 0 #07060b;
 }
 
 [data-theme="arcade"] .sl-nav-item {
@@ -185,7 +189,7 @@
   font-family: var(--font-display);
   font-size: 10px;
   line-height: 1;
-  color: hsl(var(--brand-secondary));
+  color: hsl(var(--primary));
   pointer-events: none;
 }
 
@@ -193,17 +197,26 @@
   display: none;
 }
 
+[data-theme="arcade"] button.bg-primary:hover:not(:disabled),
+[data-theme="arcade"] a.bg-primary:hover {
+  background-color: hsl(var(--primary-hover));
+}
+
 [data-theme="arcade"] button.bg-primary:active:not(:disabled),
 [data-theme="arcade"] a.bg-primary:active {
   transform: translateY(2px);
 }
 
-/* ====== World 4: Daylight — Swiss Precision Registration ====== */
+/* ====== World 4: Daylight — Whisper Paper Lift & Terracotta Accent ====== */
+[data-theme="daylight"] .sl-panel[data-sl-track] {
+  transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
 [data-theme="daylight"] .sl-panel[data-sl-track]:hover {
-  border-color: hsl(var(--primary) / 0.45);
+  border-color: hsl(var(--border-strong));
   box-shadow:
-    inset 3px 0 0 hsl(var(--primary)),
-    0 4px 12px rgb(24 45 80 / 0.08);
+    0 4px 14px rgb(20 20 19 / 0.06),
+    0 1px 2px rgb(20 20 19 / 0.04);
 }
 
 [data-theme="daylight"] .sl-nav-item {
@@ -213,19 +226,55 @@
 [data-theme="daylight"] .sl-nav-item::before {
   content: "";
   position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: hsl(var(--primary));
+  left: 6px;
+  bottom: 4px;
+  right: 6px;
+  height: 1.5px;
+  border-radius: 9999px;
+  background: hsl(var(--primary) / 0.72);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 160ms ease-out, opacity 160ms ease-out;
   opacity: 0;
-  transition: opacity 120ms ease-out;
   pointer-events: none;
 }
 
-[data-theme="daylight"] .sl-nav-item:hover::before,
+[data-theme="daylight"] .sl-nav-item:hover::before {
+  transform: scaleX(0.32);
+  opacity: 0.7;
+}
+
 [data-theme="daylight"] .sl-nav-item[aria-current="page"]::before {
-  opacity: 1;
+  display: none;
+}
+
+[data-theme="daylight"] .sl-nav-item[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  transform: translateY(-50%);
+  background: hsl(var(--primary));
+  pointer-events: none;
+}
+
+[data-theme="daylight"] .sl-sidebar.w-16 .sl-nav-item::before,
+[data-theme="daylight"] .sl-sidebar.w-16 .sl-nav-item::after {
+  display: none;
+}
+
+[data-theme="daylight"] button.bg-primary,
+[data-theme="daylight"] a.bg-primary {
+  transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
+}
+
+[data-theme="daylight"] button.bg-primary:hover:not(:disabled),
+[data-theme="daylight"] a.bg-primary:hover {
+  background-color: hsl(var(--primary-hover));
+  box-shadow: 0 2px 6px rgb(169 88 62 / 0.24);
 }
 
 [data-theme="daylight"] button.bg-primary:active:not(:disabled),
