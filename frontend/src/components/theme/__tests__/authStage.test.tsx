@@ -261,18 +261,31 @@ describe("AuthThemeStage", () => {
     expect(screen.getByText("SANDBOX POC")).toBeInTheDocument();
   });
 
-  it("renders Obsidian Linear command palette preview with diff and telemetry", () => {
+  it("renders Obsidian optical prism refraction centerpiece with triage dock and zero capsule text pills", () => {
     stubMatchMedia(false);
     mockTheme = "tactical";
 
-    render(<AuthThemeStage theme="tactical" />);
+    const { container } = render(<AuthThemeStage theme="tactical" />);
+    const stage = container.querySelector('[data-auth-stage="tactical"]') as HTMLElement;
+    expect(stage).not.toBeNull();
+    expect(screen.getByText("OPTICS 04 // OBSIDIAN ENGINE")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Inspect every line through an optical prism." }),
+    ).toBeInTheDocument();
     expect(screen.getByText("ShadowLens · Audit Triage")).toBeInTheDocument();
     expect(screen.getByText("⌘K")).toBeInTheDocument();
     expect(screen.getByText("0.3s")).toBeInTheDocument();
     expect(screen.getByText("06")).toBeInTheDocument();
     expect(screen.getByText("20+")).toBeInTheDocument();
+    expect(screen.getByText("f/1.4 · 0.3s · 0% FP")).toBeInTheDocument();
     expect(screen.queryByRole("img")).toBeNull();
     expect(screen.queryByRole("button", { name: /PING RADAR/i })).toBeNull();
+
+    const prismSvg = stage.querySelector('svg[data-optical-prism="true"]');
+    expect(prismSvg).not.toBeNull();
+    expect(prismSvg?.querySelector('[data-prism-beam="0"]')).toHaveAttribute("data-active", "true");
+    expect(prismSvg?.querySelector('[data-prism-beam="1"]')).toHaveAttribute("data-active", "false");
+    expect(prismSvg?.querySelector('[data-prism-beam="2"]')).toHaveAttribute("data-active", "false");
 
     expect(screen.getByRole("listbox", { name: "Audit triage preview" })).toBeInTheDocument();
     const options = screen.getAllByRole("option");
@@ -281,9 +294,14 @@ describe("AuthThemeStage", () => {
     expect(options[0]).toHaveAttribute("data-highlighted", "true");
     expect(screen.getByText("Grounded")).toBeInTheDocument();
     expect(screen.getByText(/cursor\.execute\(f"SELECT \* FROM users/)).toBeInTheDocument();
+
+    const capsuleTextPills = Array.from(stage.querySelectorAll('[class*="rounded-full"]')).filter(
+      (el) => (el.textContent ?? "").trim().length > 0,
+    );
+    expect(capsuleTextPills).toHaveLength(0);
   });
 
-  it("updates highlighted row and grounded diff preview when interacting with Obsidian findings", () => {
+  it("updates highlighted row, active prism spectral beam, and diff preview when interacting with Obsidian findings", () => {
     stubMatchMedia(false);
     mockTheme = "tactical";
 
@@ -295,11 +313,15 @@ describe("AuthThemeStage", () => {
     expect(row0).toHaveAttribute("data-highlighted", "true");
     expect(row2).toHaveAttribute("data-highlighted", "false");
     expect(row2).toHaveAttribute("aria-selected", "false");
+    expect(container.querySelector('[data-prism-beam="0"]')).toHaveAttribute("data-active", "true");
 
     fireEvent.mouseEnter(row2);
     expect(row2).toHaveAttribute("data-highlighted", "true");
     expect(row2).toHaveAttribute("aria-selected", "true");
     expect(row0).toHaveAttribute("data-highlighted", "false");
+    expect(container.querySelector('[data-prism-beam="2"]')).toHaveAttribute("data-active", "true");
+    expect(container.querySelector('[data-prism-beam="0"]')).toHaveAttribute("data-active", "false");
+    expect(screen.getByText("CH 03 // PROOF")).toBeInTheDocument();
     expect(screen.getByText("Needs review")).toBeInTheDocument();
     expect(screen.getByText(/resolve_within\(EXPORT_DIR, req\.filename\)/)).toBeInTheDocument();
 
@@ -307,6 +329,8 @@ describe("AuthThemeStage", () => {
     expect(row1).toHaveAttribute("data-highlighted", "true");
     expect(row1).toHaveAttribute("aria-selected", "true");
     expect(row2).toHaveAttribute("data-highlighted", "false");
+    expect(container.querySelector('[data-prism-beam="1"]')).toHaveAttribute("data-active", "true");
+    expect(screen.getByText("CH 02 // TAINT")).toBeInTheDocument();
     expect(screen.getByText("Re-anchored")).toBeInTheDocument();
     expect(screen.getByText(/verify_allowed_host\(payload\.callback_url\)/)).toBeInTheDocument();
   });
@@ -401,35 +425,74 @@ describe("AuthThemeStage", () => {
     expect(sfxSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("renders daylight editorial specimen card and highlights capability item on legend hover", () => {
+  it("renders daylight Swiss architectural folio with engraved optical SVG, interactive strata index, and zero capsule text pills", () => {
     stubMatchMedia(false);
     mockTheme = "daylight";
 
     const { container } = render(<AuthThemeStage theme="daylight" />);
-    expect(screen.getByText("FIG. 01 — OPTICAL ARCHITECTURE")).toBeInTheDocument();
+    const stage = container.querySelector('[data-auth-stage="daylight"]') as HTMLElement;
+    expect(stage).not.toBeNull();
+    expect(screen.getByText("FOLIO 01 — OPTICAL ARCHITECTURE")).toBeInTheDocument();
+    expect(screen.getByText("SHADOWLENS")).toBeInTheDocument();
+    expect(screen.getByText("REV 04")).toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { name: "Every security finding grounded to exact source lines." }),
+      screen.getByRole("heading", { name: "Every finding, grounded to exact source." }),
     ).toBeInTheDocument();
     expect(screen.getByText("auth/session.py:88")).toBeInTheDocument();
     expect(screen.getByText("Verified on disk")).toBeInTheDocument();
-    expect(screen.getByRole("progressbar", { name: "6-PHASE ENGINE" })).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar", { name: "6-PHASE ENGINE" })).toBeNull();
     for (const phase of ["Baseline", "Architect", "Hunt", "Critic", "Verify", "Report"]) {
       expect(screen.getByText(phase)).toBeInTheDocument();
     }
 
+    const engravedSvg = stage.querySelector('svg[data-engraved-optics="true"]');
+    expect(engravedSvg).not.toBeNull();
+
     const legendBtn = container.querySelector('[data-callout-legend="1"]') as HTMLElement;
     const otherBtn = container.querySelector('[data-callout-legend="0"]') as HTMLElement;
+    const band1 = container.querySelector('[data-strata-band="1"]') as Element;
+    const band0 = container.querySelector('[data-strata-band="0"]') as Element;
 
     expect(legendBtn).toHaveAttribute("data-highlighted", "false");
     expect(otherBtn).toHaveAttribute("data-highlighted", "false");
+    expect(band1).toHaveAttribute("data-highlighted", "false");
 
     fireEvent.mouseEnter(legendBtn);
     expect(legendBtn).toHaveAttribute("data-highlighted", "true");
     expect(otherBtn).toHaveAttribute("data-highlighted", "false");
+    expect(band1).toHaveAttribute("data-highlighted", "true");
+    expect(band0).toHaveAttribute("data-highlighted", "false");
+    expect(screen.getByText("api/orders.py:134")).toBeInTheDocument();
 
     fireEvent.mouseLeave(legendBtn);
     expect(legendBtn).toHaveAttribute("data-highlighted", "false");
     expect(otherBtn).toHaveAttribute("data-highlighted", "false");
+    expect(band1).toHaveAttribute("data-highlighted", "false");
+    expect(screen.getByText("auth/session.py:88")).toBeInTheDocument();
+
+    fireEvent.click(legendBtn);
+    expect(legendBtn).toHaveAttribute("data-highlighted", "true");
+    expect(band1).toHaveAttribute("data-highlighted", "true");
+
+    const capsuleTextPills = Array.from(stage.querySelectorAll('[class*="rounded-full"]')).filter(
+      (el) => (el.textContent ?? "").trim().length > 0,
+    );
+    expect(capsuleTextPills).toHaveLength(0);
+  });
+
+  it("contains zero rounded-full capsule text pills across nixie and arcade stages too", () => {
+    stubMatchMedia(true);
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    for (const theme of ["nixie", "arcade"] as const) {
+      mockTheme = theme;
+      const { container, unmount } = render(<AuthThemeStage theme={theme} />);
+      const stage = container.querySelector(`[data-auth-stage="${theme}"]`) as HTMLElement;
+      const capsuleTextPills = Array.from(stage.querySelectorAll('[class*="rounded-full"]')).filter(
+        (el) => (el.textContent ?? "").trim().length > 0,
+      );
+      expect(capsuleTextPills).toHaveLength(0);
+      unmount();
+    }
   });
 
   it("renders localized Chinese stage copy when ui language is zh", async () => {

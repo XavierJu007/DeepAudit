@@ -226,13 +226,13 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
                   />
                   <span className="truncate">
                     {translate("common:tacticalRadarOnline", {
-                      defaultValue: "RADAR // LOCK",
+                      defaultValue: "OBSIDIAN // READY",
                     })}
                   </span>
                 </div>
                 <div className="truncate font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground mt-0.5">
                   {translate("common:tacticalSweepActive", {
-                    defaultValue: "OPTICAL SWEEP ACTIVE",
+                    defaultValue: "PRECISION ENGINE ACTIVE",
                   })}
                 </div>
               </div>

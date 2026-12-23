@@ -165,10 +165,10 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
           {activeTheme === "tactical" && (
             <div className="mb-6 flex items-center justify-center gap-2.5 font-mono text-[11px] uppercase tracking-[0.18em] text-primary">
               <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary sl-blip-pulse" />
-              <span>{t("common:tacticalRadarOnline", { defaultValue: "RADAR // LOCK" })}</span>
+              <span>{t("common:tacticalRadarOnline", { defaultValue: "OBSIDIAN // READY" })}</span>
               <span aria-hidden="true" className="text-border">|</span>
               <span className="text-muted-foreground">
-                {t("common:tacticalSweepActive", { defaultValue: "OPTICAL SWEEP ACTIVE" })}
+                {t("common:tacticalSweepActive", { defaultValue: "PRECISION ENGINE ACTIVE" })}
               </span>
             </div>
           )}
@@ -185,7 +185,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
 
           {activeTheme === "nixie" && (
             <div
-              className="mb-6 inline-flex items-center gap-2 rounded-full border bg-surface-sunken/80 px-3.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-primary"
+              className="mb-6 inline-flex items-center gap-2 rounded-[var(--radius-pill)] border bg-surface-sunken/80 px-3.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-primary"
               style={{ borderColor: "hsl(var(--nixie-brass) / 0.55)" }}
             >
               <span
@@ -220,7 +220,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
                   className="pointer-events-none"
                 />
                 <div className="absolute inset-0 flex items-center justify-center">
-                  <div className="rounded-full border border-primary/40 bg-card/85 p-2.5 shadow-[0_0_24px_hsl(var(--primary)/0.22)]">
+                  <div className="rounded-xl border border-primary/40 bg-card/85 p-2.5 shadow-sm">
                     <ShadowLensLogo size={72} />
                   </div>
                 </div>
@@ -258,7 +258,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
                 <span>6-Phase Adversarial Engine</span>
               </div>
             ) : (
-              <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-border/80 bg-surface-sunken/80 px-3 py-1 font-mono text-[11px] text-muted-foreground">
+              <div className="mt-3 inline-flex items-center gap-2 rounded-[var(--radius-pill)] border border-border/80 bg-surface-sunken/80 px-3 py-1 font-mono text-[11px] text-muted-foreground">
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-brand-secondary" />
                 <span>v{version}</span>
                 <span aria-hidden="true" className="text-border">·</span>

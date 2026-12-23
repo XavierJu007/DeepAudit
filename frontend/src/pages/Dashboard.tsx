@@ -320,7 +320,7 @@ export default function Dashboard() {
       {/* Theme Signature Command Strip (real live metrics only) */}
       {activeTheme === "tactical" && (
         <section
-          aria-label={translate("common:tacticalRadarOnline", { defaultValue: "Live telemetry" })}
+          aria-label={translate("common:tacticalRadarOnline", { defaultValue: "OBSIDIAN // READY" })}
           className="sl-panel flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-card-foreground"
         >
           <div className="flex min-w-0 items-center gap-3.5">
@@ -329,11 +329,11 @@ export default function Dashboard() {
               <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
                 <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.75)]" />
                 <span className="tracking-[-0.01em]">
-                  {translate("common:tacticalSweepActive", { defaultValue: "Live telemetry" })}
+                  {translate("common:tacticalSweepActive", { defaultValue: "PRECISION ENGINE ACTIVE" })}
                 </span>
                 <span aria-hidden="true" className="text-border-strong">·</span>
                 <span className="font-mono text-[11px] text-muted-foreground">
-                  {translate("common:tacticalRadarOnline", { defaultValue: "Obsidian" })}
+                  {translate("common:tacticalRadarOnline", { defaultValue: "OBSIDIAN // READY" })}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2.5">

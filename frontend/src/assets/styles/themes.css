@@ -94,6 +94,7 @@
     --radius: 8px;
     --radius-panel: 8px;
     --radius-control: 6px;
+    --radius-pill: 2px;
 
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.48);
     --shadow-md: 0 6px 18px rgb(0 0 0 / 0.56);
@@ -160,6 +161,7 @@
     --radius: 8px;
     --radius-panel: 8px;
     --radius-control: 6px;
+    --radius-pill: 4px;
 
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.44);
     --shadow-md: 0 4px 12px rgb(0 0 0 / 0.50);
@@ -228,6 +230,7 @@
     --radius: 0px;
     --radius-panel: 0px;
     --radius-control: 0px;
+    --radius-pill: 0px;
 
     --shadow-sm: 2px 2px 0 #07060b;
     --shadow-md: 3px 3px 0 #07060b;
@@ -276,8 +279,8 @@
     --foreground: 60 3% 8%;
     --muted-foreground: 45 4% 41%;
 
-    --primary: 15 52% 58%;
-    --primary-hover: 15 47% 45%;
+    --primary: 15 50% 48%;
+    --primary-hover: 15 52% 41%;
     --primary-foreground: 0 0% 100%;
     --brand-secondary: 168 38% 42%;
 
@@ -299,6 +302,7 @@
     --radius: 8px;
     --radius-panel: 10px;
     --radius-control: 8px;
+    --radius-pill: 3px;
 
     --shadow-sm: 0 1px 2px rgb(20 20 19 / 0.04);
     --shadow-md: 0 2px 8px rgb(20 20 19 / 0.06);

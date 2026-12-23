@@ -227,7 +227,7 @@ describe("workbench route", () => {
       </ThemeProvider>,
     );
     expect(screen.getByRole("img", { name: /radar/i })).toBeVisible();
-    expect(screen.getByText(/RADAR \/\/ LOCK|雷达 \/\/ 锁定/)).toBeVisible();
+    expect(screen.getByText(/OBSIDIAN \/\/ READY|曜石引擎 \/\/ 就绪/)).toBeVisible();
     expect(screen.getByLabelText("ShadowLens Optical Launchpad")).toHaveClass("sl-panel");
   });
 

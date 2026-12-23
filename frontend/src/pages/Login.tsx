@@ -24,8 +24,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { LanguageToggle } from "@/components/ui/language-toggle";
 import { SfxToggle } from "@/components/ui/sfx-toggle";
 import { ThemeToggleCompact } from "@/components/ui/theme-toggle";
-import { TacticalRadarScope } from "@/components/theme/TacticalRadarScope";
 import { AuthThemeStage } from "@/components/theme/AuthThemeStage";
+import { cn } from "@/shared/utils/utils";
 import {
   ShadowLensLogo,
   ShadowLensWordmark,
@@ -33,16 +33,39 @@ import {
 import { LegalNoticeDialog } from "@/components/legal/LegalNoticeDialog";
 import { version } from "../../package.json";
 
+function CardRegistrationMarks() {
+  return (
+    <>
+      <span aria-hidden="true" className="pointer-events-none absolute -left-[5px] -top-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+      <span aria-hidden="true" className="pointer-events-none absolute -right-[5px] -top-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+      <span aria-hidden="true" className="pointer-events-none absolute -bottom-[5px] -left-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+      <span aria-hidden="true" className="pointer-events-none absolute -bottom-[5px] -right-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+    </>
+  );
+}
+
 function AuthThemeBadge({ theme }: { theme: ThemeName }) {
   const { t: translate } = useTranslation();
 
   if (theme === "tactical") {
     return (
-      <div className="mb-4 inline-flex items-center gap-2.5 rounded-sm border border-primary/35 bg-card/75 px-3 py-1.5 backdrop-blur-sm">
-        <TacticalRadarScope compact size={36} className="shrink-0" />
-        <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-primary">
+      <div className="mb-4 inline-flex items-center gap-2 rounded-[4px] border border-border bg-surface-sunken/85 px-2.5 py-1 font-mono text-[10px] tracking-[0.16em] text-muted-foreground">
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
+        <span>
           {translate("common:tacticalAuthLinkReady", {
-            defaultValue: "OPTICAL AUTH // LINK READY",
+            defaultValue: "AUTH // SESSION",
           })}
         </span>
       </div>
@@ -66,20 +89,20 @@ function AuthThemeBadge({ theme }: { theme: ThemeName }) {
   }
 
   if (theme === "daylight") {
+    const rawIndex = translate("common:daylightAuthIndex", {
+      defaultValue: "01 // AUTHENTICATION",
+    });
+    const folioLabel = rawIndex.startsWith("FOLIO") ? rawIndex : `FOLIO ${rawIndex}`;
     return (
-      <div className="mb-4 inline-flex items-center gap-2 border-b border-border-strong pb-1 font-mono text-[11px] font-semibold uppercase tracking-[0.18em] text-foreground">
-        <span aria-hidden="true" className="h-1.5 w-3 bg-primary" />
-        <span>
-          {translate("common:daylightAuthIndex", {
-            defaultValue: "01 // AUTHENTICATION",
-          })}
-        </span>
+      <div className="mb-4 inline-flex items-center gap-2.5 border-b border-border-strong/80 pb-1 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
+        <span aria-hidden="true" className="h-px w-5 bg-primary" />
+        <span>{folioLabel}</span>
       </div>
     );
   }
 
   return (
-    <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-[hsl(var(--nixie-brass)/0.55)] bg-card/85 px-3 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-foreground backdrop-blur-sm shadow-[inset_0_1px_0_rgb(255_225_175_/_0.08)]">
+    <div className="mb-4 inline-flex items-center gap-2 rounded-[2px] border border-[hsl(var(--nixie-brass)/0.6)] bg-card/90 px-3 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-foreground backdrop-blur-sm shadow-[inset_0_1px_0_rgb(255_225_175_/_0.12),inset_0_-1px_0_rgb(0_0_0_/_0.45)]">
       <span
         aria-hidden="true"
         className="h-1.5 w-1.5 rounded-full bg-[hsl(var(--nixie-glow))] shadow-[0_0_6px_hsl(var(--nixie-glow)/0.85)]"
@@ -211,8 +234,44 @@ export default function Login() {
               </p>
             </div>
 
-            <div className="sl-panel p-6 sm:p-7" data-sl-track>
+            <div
+              className={cn(
+                "sl-panel relative p-6 sm:p-7",
+                activeTheme === "tactical" &&
+                  "overflow-hidden border-border-strong/65 bg-card/95 shadow-[inset_0_1px_0_rgb(255_255_255_/_0.07),0_24px_56px_rgb(0_0_0_/_0.58)]",
+                activeTheme === "daylight" &&
+                  "rounded-[4px] border-border-strong/60 bg-card shadow-[0_1px_2px_rgb(20_20_19_/_0.04),0_20px_48px_rgb(20_20_19_/_0.06)]",
+              )}
+              data-sl-track
+            >
               <span className="sl-hover-fx" aria-hidden="true" />
+              {activeTheme === "tactical" && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-px"
+                    style={{
+                      background:
+                        "linear-gradient(90deg, transparent, hsl(var(--primary) / 0.65), rgb(226 232 240 / 0.35), transparent)",
+                    }}
+                  />
+                  <div className="relative z-[2] mb-5 border-b border-border/80 pb-3.5">
+                    <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-foreground">
+                      Sign in to ShadowLens
+                    </h2>
+                  </div>
+                </>
+              )}
+              {activeTheme === "daylight" && (
+                <>
+                  <CardRegistrationMarks />
+                  <div className="relative z-[2] mb-5 border-b border-border/80 pb-3.5">
+                    <h2 className="font-display text-[22px] font-normal leading-tight tracking-[-0.02em] text-foreground">
+                      Sign in
+                    </h2>
+                  </div>
+                </>
+              )}
               <form onSubmit={handleSubmit} className="relative z-[2] flex flex-col gap-4">
                 <div className="space-y-1.5">
                   <Label

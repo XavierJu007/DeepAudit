@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { ArcadePixelBattle } from "@/components/theme/ArcadePixelBattle";
 import { DotMatrixBar } from "@/components/theme/DotMatrixDisplay";
@@ -46,6 +46,10 @@ const NIXIE_CAPABILITIES = [
 const OBSIDIAN_FINDINGS = [
   {
     id: "sqli",
+    channel: "CH 01 // AST",
+    nodeLabel: "AST",
+    nodeDetail: "Symbol & call graph",
+    beamColor: "#828FFF",
     title: "SQL Injection · parameterized query",
     location: "db/queries.py:42",
     severity: "Critical",
@@ -58,6 +62,10 @@ const OBSIDIAN_FINDINGS = [
   },
   {
     id: "ssrf",
+    channel: "CH 02 // TAINT",
+    nodeLabel: "Cross-File Taint",
+    nodeDetail: "Source → sink trace",
+    beamColor: "#E2E8F0",
     title: "SSRF Redirect · outbound allowlist",
     location: "api/webhook.py:118",
     severity: "High",
@@ -70,6 +78,10 @@ const OBSIDIAN_FINDINGS = [
   },
   {
     id: "path",
+    channel: "CH 03 // PROOF",
+    nodeLabel: "Disk Proof",
+    nodeDetail: "Exact hunk anchor",
+    beamColor: "#F59E0B",
     title: "Path Traversal · canonical root check",
     location: "core/export.py:77",
     severity: "Medium",
@@ -82,28 +94,97 @@ const OBSIDIAN_FINDINGS = [
   },
 ] as const;
 
+const PRISM_TICKS = Array.from({ length: 36 }, (_, idx) => {
+  const angle = (idx * 10 * Math.PI) / 180;
+  const isMajor = idx % 3 === 0;
+  const inner = isMajor ? 77.5 : 81.5;
+  const outer = 86;
+  return {
+    idx,
+    isMajor,
+    x1: Number((248 + Math.cos(angle) * inner).toFixed(2)),
+    y1: Number((99 + Math.sin(angle) * inner).toFixed(2)),
+    x2: Number((248 + Math.cos(angle) * outer).toFixed(2)),
+    y2: Number((99 + Math.sin(angle) * outer).toFixed(2)),
+  };
+});
+
 const DAYLIGHT_INDEX_ITEMS = [
   {
     index: "01",
     label: "AST Index",
     detail: "Tree-sitter + FTS5",
+    location: "auth/session.py:88",
+    cwe: "CWE-384",
+    stamp: "Verified on disk",
+    removed: `-  session.bind(request.cookies.get("sid"))`,
+    added: `+  session.rotate_and_bind(verify_csrf(request))`,
+    note: "Session identifier is rotated immediately after credential verification, preventing fixation across privilege boundaries.",
   },
   {
     index: "02",
     label: "Adversarial",
     detail: "Critic / Verifier",
+    location: "api/orders.py:134",
+    cwe: "CWE-639",
+    stamp: "Verified on disk",
+    removed: `-  return db.query(Order).get(order_id)`,
+    added: `+  return db.query(Order).filter_by(id=order_id, owner=user.id).one()`,
+    note: "Adversarial Critic confirms ownership scoping is enforced on the exact data-access query path.",
   },
   {
     index: "03",
     label: "HardGate",
     detail: "Disk-anchored proof",
+    location: "core/storage.py:61",
+    cwe: "CWE-22",
+    stamp: "Verified on disk",
+    removed: `-  return open(BASE_DIR / user_path, "rb").read()`,
+    added: `+  return open(resolve_within(BASE_DIR, user_path), "rb").read()`,
+    note: "Every reported line span is re-checked directly against disk contents before leaving the pipeline.",
   },
   {
     index: "04",
-    label: "AGPL-3.0",
-    detail: "Isolated extension",
+    label: "Patch Diff",
+    detail: "Exact line hunk",
+    location: "net/fetch.py:49",
+    cwe: "CWE-918",
+    stamp: "Verified on disk",
+    removed: `-  return client.get(request.args["target"])`,
+    added: `+  return client.get(assert_public_host(request.args["target"]))`,
+    note: "Minimal unified patch hunks align directly with the verified vulnerable statement and surrounding guards.",
   },
 ] as const;
+
+const DAYLIGHT_STRATA_GEOMETRY = [
+  { y: 33, exitY: 65, ctrlX1: 165, ctrlX2: 198 },
+  { y: 69, exitY: 79, ctrlX1: 165, ctrlX2: 198 },
+  { y: 105, exitY: 95, ctrlX1: 165, ctrlX2: 198 },
+  { y: 141, exitY: 109, ctrlX1: 165, ctrlX2: 198 },
+] as const;
+
+function FolioRegistrationMarks() {
+  return (
+    <>
+      <span aria-hidden="true" className="pointer-events-none absolute -left-[5px] -top-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+      <span aria-hidden="true" className="pointer-events-none absolute -right-[5px] -top-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+      <span aria-hidden="true" className="pointer-events-none absolute -bottom-[5px] -left-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+      <span aria-hidden="true" className="pointer-events-none absolute -bottom-[5px] -right-[5px] z-[3] h-[9px] w-[9px]">
+        <span className="absolute left-0 top-[4px] h-px w-[9px] bg-border-strong/75" />
+        <span className="absolute left-[4px] top-0 h-[9px] w-px bg-border-strong/75" />
+      </span>
+    </>
+  );
+}
 
 const WORLDLINE_INITIAL = "1.048596";
 const WORLDLINE_DIGIT_POSITIONS = [0, 2, 3, 4, 5, 6, 7] as const;
@@ -250,51 +331,298 @@ function ArcadeAuthStage({ className }: { className?: string }) {
 function ObsidianAuthStage({ className }: { className?: string }) {
   const { t } = useTranslation();
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [pointerTilt, setPointerTilt] = useState(0);
   const activeFinding = OBSIDIAN_FINDINGS[selectedIndex] ?? OBSIDIAN_FINDINGS[0];
+
+  const handleChamberPointerMove = (e: MouseEvent<HTMLDivElement>) => {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const normalized = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+    setPointerTilt(Math.max(-1, Math.min(1, normalized)));
+  };
+
+  const rayShift = pointerTilt * 8 + (selectedIndex - 1) * 4;
+  const entryY = 99 + rayShift * 0.28;
+  const entryX = 248 - ((entryY - 44) / 90) * 44;
+  const beamTargets = [
+    { exitX: 268, exitY: 84, nodeX: 396, nodeY: 44 },
+    { exitX: 275, exitY: 99, nodeX: 396, nodeY: 99 },
+    { exitX: 282, exitY: 114, nodeX: 396, nodeY: 154 },
+  ] as const;
 
   return (
     <section
       data-auth-stage="tactical"
       data-sl-track
       className={cn(
-        "sl-panel w-full overflow-hidden rounded-[10px] border border-border bg-card shadow-[inset_0_1px_0_rgb(255_255_255_/_0.055),0_20px_48px_rgb(0_0_0_/_0.58)]",
+        "sl-panel relative w-full overflow-hidden rounded-[10px] border border-border-strong/60 bg-card shadow-[inset_0_1px_0_rgb(255_255_255_/_0.07),0_28px_64px_rgb(0_0_0_/_0.68)]",
         className,
       )}
     >
       <span className="sl-hover-fx" aria-hidden="true" />
-      {/* Linear × Raycast command palette chrome header */}
-      <div className="flex items-center justify-between gap-3 border-b border-border bg-surface-sunken/70 px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex items-center gap-1.5" aria-hidden="true">
-            <span className="h-2.5 w-2.5 rounded-full bg-border-strong/70" />
-            <span className="h-2.5 w-2.5 rounded-full bg-border-strong/50" />
-            <span className="h-2.5 w-2.5 rounded-full bg-border-strong/35" />
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-px"
+        style={{
+          background:
+            "linear-gradient(90deg, transparent 4%, hsl(var(--primary) / 0.72) 38%, rgb(226 232 240 / 0.42) 55%, transparent 96%)",
+        }}
+      />
+
+      {/* Top editorial band */}
+      <div className="relative z-[1] px-5 pt-4 sm:px-6 sm:pt-5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
+            <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 bg-primary" />
+            <span className="truncate text-foreground/90">OPTICS 04 // OBSIDIAN ENGINE</span>
+            <span aria-hidden="true" className="hidden h-3 w-px bg-border sm:inline" />
+            <span className="hidden truncate font-sans text-[11px] font-medium normal-case tracking-[-0.01em] text-muted-foreground sm:inline">
+              {t("common:authTacticalTitle", {
+                defaultValue: "ShadowLens · Audit Triage",
+              })}
+            </span>
           </div>
-          <span className="h-3.5 w-px bg-border" aria-hidden="true" />
-          <span className="truncate font-sans text-xs font-medium tracking-[-0.01em] text-foreground">
-            {t("common:authTacticalTitle", {
-              defaultValue: "ShadowLens · Audit Triage",
-            })}
-          </span>
+          <kbd className="shrink-0 rounded-[4px] border border-border-strong/60 bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground shadow-[inset_0_-1px_0_rgb(0_0_0_/_0.45)]">
+            ⌘K
+          </kbd>
         </div>
-        <kbd className="shrink-0 rounded border border-border bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground shadow-[inset_0_-1px_0_rgb(0_0_0_/_0.35)]">
-          ⌘K
-        </kbd>
+
+        <h2 className="mt-2.5 bg-gradient-to-b from-white via-[#E6E9F0] to-[#8C95A6] bg-clip-text text-[26px] font-semibold leading-[1.12] tracking-[-0.035em] text-transparent sm:text-[30px]">
+          Inspect every line through an optical prism.
+        </h2>
       </div>
 
-      {/* Subtle command search line */}
-      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5 text-xs text-muted-foreground">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
-          <span className="truncate">Filter verified findings by file, CWE, or grounding…</span>
+      {/* Interactive dark-glass Optical Prism Refraction centerpiece */}
+      <div
+        onMouseMove={handleChamberPointerMove}
+        onMouseLeave={() => setPointerTilt(0)}
+        className="relative z-[1] mx-5 my-3.5 overflow-hidden rounded-[6px] border border-border/80 bg-[#050608] sm:mx-6"
+        style={{
+          backgroundImage:
+            "radial-gradient(ellipse at 44% 50%, hsl(var(--primary) / 0.14) 0%, transparent 62%)",
+        }}
+      >
+        <svg
+          data-optical-prism="true"
+          viewBox="0 0 560 198"
+          aria-hidden="true"
+          className="block h-auto w-full select-none"
+        >
+          <defs>
+            <linearGradient id="sl-prism-incident" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="rgba(226,232,240,0.08)" />
+              <stop offset="55%" stopColor="rgba(241,245,249,0.72)" />
+              <stop offset="100%" stopColor="#FFFFFF" />
+            </linearGradient>
+            <linearGradient id="sl-prism-face-left" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="rgba(255,255,255,0.16)" />
+              <stop offset="100%" stopColor="rgba(15,18,26,0.78)" />
+            </linearGradient>
+            <linearGradient id="sl-prism-face-right" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="rgba(130,143,255,0.14)" />
+              <stop offset="100%" stopColor="rgba(10,12,18,0.88)" />
+            </linearGradient>
+            <radialGradient id="sl-prism-core-halo" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor={activeFinding.beamColor} stopOpacity="0.22" />
+              <stop offset="100%" stopColor={activeFinding.beamColor} stopOpacity="0" />
+            </radialGradient>
+            <filter id="sl-prism-glow" x="-30%" y="-60%" width="160%" height="220%">
+              <feGaussianBlur stdDeviation="2.6" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <pattern id="sl-prism-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+              <circle cx="1" cy="1" r="0.6" fill="rgba(226,232,240,0.08)" />
+            </pattern>
+          </defs>
+
+          <rect x="0" y="0" width="560" height="198" fill="url(#sl-prism-grid)" />
+          <circle cx="248" cy="99" r="72" fill="url(#sl-prism-core-halo)" />
+
+          {/* Concentric Leica aperture rings & radial graduation ticks */}
+          <circle cx="248" cy="99" r="44" fill="none" stroke="rgba(226,232,240,0.07)" strokeWidth="0.6" />
+          <circle cx="248" cy="99" r="66" fill="none" stroke="rgba(226,232,240,0.055)" strokeWidth="0.6" />
+          <circle cx="248" cy="99" r="86" fill="none" stroke="rgba(226,232,240,0.045)" strokeWidth="0.6" />
+          <g stroke="rgba(226,232,240,0.16)" strokeWidth="0.6">
+            {PRISM_TICKS.map((tick) => (
+              <line
+                key={tick.idx}
+                x1={tick.x1}
+                y1={tick.y1}
+                x2={tick.x2}
+                y2={tick.y2}
+                strokeOpacity={tick.isMajor ? 0.9 : 0.42}
+              />
+            ))}
+          </g>
+
+          {/* Subtle optical axis */}
+          <line x1="16" y1="99" x2="210" y2="99" stroke="rgba(226,232,240,0.09)" strokeWidth="0.6" strokeDasharray="3 3" />
+
+          {/* Incident crisp white/silver light ray */}
+          <line
+            x1="16"
+            y1={108 + rayShift * 0.9}
+            x2={entryX}
+            y2={entryY}
+            stroke="url(#sl-prism-incident)"
+            strokeWidth="1.8"
+            className="transition-all duration-200 motion-reduce:transition-none"
+          />
+          <line
+            x1="16"
+            y1={108 + rayShift * 0.9}
+            x2={entryX}
+            y2={entryY}
+            stroke="#FFFFFF"
+            strokeWidth="0.9"
+            filter="url(#sl-prism-glow)"
+            opacity="0.7"
+            className="transition-all duration-200 motion-reduce:transition-none"
+          />
+
+          {/* Faceted crystal prism */}
+          <polygon
+            points="248,44 204,134 241,134"
+            fill="url(#sl-prism-face-left)"
+            stroke="rgba(226,232,240,0.28)"
+            strokeWidth="0.7"
+          />
+          <polygon
+            points="248,44 241,134 292,134"
+            fill="url(#sl-prism-face-right)"
+            stroke="rgba(226,232,240,0.24)"
+            strokeWidth="0.7"
+          />
+          <polygon
+            points="248,44 204,134 292,134"
+            fill="none"
+            stroke="rgba(241,245,249,0.45)"
+            strokeWidth="0.95"
+          />
+
+          {/* Internal dispersion caustic fan */}
+          {OBSIDIAN_FINDINGS.map((finding, idx) => {
+            const target = beamTargets[idx];
+            const isActive = idx === selectedIndex;
+            return (
+              <line
+                key={`inner-${finding.id}`}
+                x1={entryX}
+                y1={entryY}
+                x2={target.exitX}
+                y2={target.exitY}
+                stroke={finding.beamColor}
+                strokeWidth={isActive ? 1.5 : 0.7}
+                opacity={isActive ? 0.92 : 0.25}
+                className="transition-all duration-200 motion-reduce:transition-none"
+              />
+            );
+          })}
+
+          {/* Prism entry point glint */}
+          <circle
+            cx={entryX}
+            cy={entryY}
+            r="2.4"
+            fill="#FFFFFF"
+            filter="url(#sl-prism-glow)"
+            className="transition-all duration-200 motion-reduce:transition-none"
+          />
+
+          {/* 3 spectral refracted audit beams & callout nodes */}
+          {OBSIDIAN_FINDINGS.map((finding, idx) => {
+            const target = beamTargets[idx];
+            const isActive = idx === selectedIndex;
+            const nodeY = target.nodeY + pointerTilt * (idx - 1) * 2;
+            return (
+              <g key={finding.id}>
+                <line
+                  data-prism-beam={idx}
+                  data-active={isActive ? "true" : "false"}
+                  x1={target.exitX}
+                  y1={target.exitY}
+                  x2={target.nodeX}
+                  y2={nodeY}
+                  stroke={finding.beamColor}
+                  strokeWidth={isActive ? 2.1 : 0.9}
+                  strokeOpacity={isActive ? 1 : 0.28}
+                  filter={isActive ? "url(#sl-prism-glow)" : undefined}
+                  className="transition-all duration-200 motion-reduce:transition-none"
+                />
+                <line
+                  x1={target.nodeX}
+                  y1={nodeY}
+                  x2={412}
+                  y2={nodeY}
+                  stroke={finding.beamColor}
+                  strokeWidth="0.7"
+                  strokeOpacity={isActive ? 0.85 : 0.22}
+                  className="transition-all duration-200 motion-reduce:transition-none"
+                />
+                <rect
+                  x={target.nodeX - 3}
+                  y={nodeY - 3}
+                  width="6"
+                  height="6"
+                  fill={isActive ? finding.beamColor : "#0A0B0F"}
+                  stroke={finding.beamColor}
+                  strokeWidth="1"
+                  strokeOpacity={isActive ? 1 : 0.45}
+                  className="transition-all duration-200 motion-reduce:transition-none"
+                />
+                <text
+                  x="420"
+                  y={nodeY - 1}
+                  fill={isActive ? "#F8FAFC" : "#94A3B8"}
+                  fontSize="11.5"
+                  fontWeight="600"
+                  style={{ fontFamily: "var(--font-ui)" }}
+                >
+                  {finding.nodeLabel}
+                </text>
+                <text
+                  x="420"
+                  y={nodeY + 12}
+                  fill={isActive ? finding.beamColor : "#64748B"}
+                  fontSize="9"
+                  style={{ fontFamily: "var(--font-code)" }}
+                >
+                  {finding.nodeDetail}
+                </text>
+              </g>
+            );
+          })}
+
+          <text
+            x="18"
+            y="182"
+            fill="rgba(148,163,184,0.68)"
+            fontSize="8.5"
+            letterSpacing="0.14em"
+            style={{ fontFamily: "var(--font-code)" }}
+          >
+            INCIDENT // SRC
+          </text>
+        </svg>
+
+        <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-[#07080B]/90 px-3.5 py-1.5 font-mono text-[10px] tabular-nums tracking-[0.12em] text-muted-foreground">
+          <span>f/1.4 · 0.3s · 0% FP</span>
+          <span style={{ color: activeFinding.beamColor }}>{activeFinding.channel}</span>
         </div>
-        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80">
-          3 / 3
-        </span>
       </div>
 
-      {/* Crisp hairline command list */}
-      <div role="listbox" aria-label="Audit triage preview" className="divide-y divide-border/70">
+      {/* Compact recessed grounded triage dock */}
+      <div role="listbox" aria-label="Audit triage preview" className="relative z-[1] divide-y divide-border/70 border-t border-border">
         {OBSIDIAN_FINDINGS.map((finding, idx) => {
           const isSelected = idx === selectedIndex;
           return (
@@ -309,7 +637,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
               onFocus={() => setSelectedIndex(idx)}
               onClick={() => setSelectedIndex(idx)}
               className={cn(
-                "flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary",
+                "flex w-full items-center justify-between gap-3 px-4 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary sm:px-5",
                 isSelected ? "bg-surface-selected" : "hover:bg-surface-hover/60",
               )}
             >
@@ -317,7 +645,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full transition-colors",
+                    "h-1.5 w-1.5 shrink-0 transition-colors",
                     isSelected ? "bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.65)]" : finding.severityClass,
                   )}
                 />
@@ -334,7 +662,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
                 <span className="hidden font-mono text-[10px] tabular-nums text-muted-foreground sm:inline">
                   {finding.location}
                 </span>
-                <span className={cn("rounded border px-1.5 py-0.5 text-[10px] font-medium", finding.badgeClass)}>
+                <span className={cn("rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium", finding.badgeClass)}>
                   {finding.severity}
                 </span>
               </div>
@@ -343,30 +671,30 @@ function ObsidianAuthStage({ className }: { className?: string }) {
         })}
       </div>
 
-      {/* Live grounded finding diff preview */}
-      <div className="border-t border-border bg-surface-sunken/85 px-4 py-3.5">
-        <div className="mb-2 flex items-center justify-between gap-2">
+      {/* Live 2-line disk-anchored unified diff preview */}
+      <div className="relative z-[1] border-t border-border bg-surface-sunken/85 px-4 py-3 sm:px-5">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2 font-mono text-[10px] text-muted-foreground">
             <span className="truncate text-foreground">{activeFinding.location}</span>
             <span aria-hidden="true" className="text-border-strong">·</span>
             <span className="tabular-nums">{activeFinding.hunk}</span>
           </div>
-          <span className="shrink-0 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+          <span className="shrink-0 rounded-[4px] border border-primary/35 bg-primary/10 px-2 py-0.5 font-mono text-[10px] font-medium text-primary">
             {activeFinding.status}
           </span>
         </div>
-        <div className="overflow-x-auto rounded-md border border-border bg-background/80 font-mono text-[11px] leading-relaxed">
-          <div className="bg-diff-remove-bg px-3 py-1 text-diff-remove whitespace-pre">
+        <div className="overflow-x-auto rounded-[4px] border border-border bg-background/80 font-mono text-[11px] leading-relaxed">
+          <div className="whitespace-pre bg-diff-remove-bg px-3 py-1 text-diff-remove">
             {activeFinding.removed}
           </div>
-          <div className="bg-diff-add-bg px-3 py-1 text-diff-add whitespace-pre">
+          <div className="whitespace-pre bg-diff-add-bg px-3 py-1 text-diff-add">
             {activeFinding.added}
           </div>
         </div>
       </div>
 
       {/* Quiet Linear telemetry footer */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-2.5 text-[11px] text-muted-foreground">
+      <div className="relative z-[1] flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-2.5 text-[11px] text-muted-foreground sm:px-5">
         <div className="flex items-center gap-3 tabular-nums">
           <span>
             <strong className="font-medium text-foreground">06</strong>{" "}
@@ -380,7 +708,7 @@ function ObsidianAuthStage({ className }: { className?: string }) {
           <span aria-hidden="true" className="hidden h-3 w-px bg-border sm:inline" />
           <span className="hidden sm:inline">Disk-anchored</span>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded border border-border bg-surface-raised px-2 py-0.5 font-mono text-[10px] tabular-nums text-foreground">
+        <span className="inline-flex items-center gap-1.5 rounded-[4px] border border-border bg-surface-raised px-2 py-0.5 font-mono text-[10px] tabular-nums text-foreground">
           <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
           0.3s
         </span>
@@ -677,38 +1005,47 @@ function NixieAuthStage({ className }: { className?: string }) {
 function DaylightAuthStage({ className }: { className?: string }) {
   const { t } = useTranslation();
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [pinnedIndex, setPinnedIndex] = useState<number | null>(null);
+  const highlightedIndex = hoveredIndex ?? pinnedIndex;
+  const activeItem = DAYLIGHT_INDEX_ITEMS[highlightedIndex ?? 0] ?? DAYLIGHT_INDEX_ITEMS[0];
+
+  const rawTitle = t("common:authDaylightTitle", {
+    defaultValue: "FOLIO 01 — OPTICAL ARCHITECTURE",
+  });
+  const mastheadTitle = rawTitle.replace(/^FIG\.\s*/, "FOLIO ");
 
   return (
     <section
       data-auth-stage="daylight"
       data-sl-track
       className={cn(
-        "sl-panel w-full rounded-[12px] border border-border bg-card p-6 sm:p-7 shadow-[0_1px_3px_rgb(20_20_19_/_0.04),0_18px_40px_rgb(20_20_19_/_0.04)]",
+        "sl-panel relative w-full rounded-[4px] border border-border-strong/55 bg-card shadow-[0_1px_2px_rgb(20_20_19_/_0.04),0_20px_44px_rgb(20_20_19_/_0.05)]",
         className,
       )}
     >
       <span className="sl-hover-fx" aria-hidden="true" />
-      {/* Serene Claude editorial header */}
-      <div className="space-y-3 border-b border-border pb-5">
-        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
-          <span className="inline-flex items-center gap-2 tracking-[0.04em]">
-            <span aria-hidden="true" className="h-[2px] w-7 bg-primary" />
-            <span>
-              {t("common:authDaylightTitle", {
-                defaultValue: "FIG. 01 — OPTICAL ARCHITECTURE",
-              })}
-            </span>
-          </span>
-          <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-muted-foreground">
-            Rev 04
-          </span>
+      <FolioRegistrationMarks />
+
+      {/* Swiss masthead strip separated by vertical hairlines */}
+      <div className="relative z-[1] grid grid-cols-[1fr_auto_auto] items-center border-b border-border-strong/50 font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-2 px-4 py-2 sm:px-5">
+          <span aria-hidden="true" className="h-px w-4 shrink-0 bg-primary" />
+          <span className="truncate">{mastheadTitle}</span>
         </div>
+        <div className="border-l border-border-strong/50 px-3 py-2 font-medium tracking-[0.2em] text-foreground sm:px-4">
+          SHADOWLENS
+        </div>
+        <div className="border-l border-border-strong/50 px-3 py-2 tabular-nums sm:px-4">
+          REV 04
+        </div>
+      </div>
 
-        <h2 className="font-display text-[26px] sm:text-[30px] font-medium leading-[1.16] tracking-[-0.025em] text-foreground">
-          Every security finding grounded to exact source lines.
+      {/* Monumental editorial display headline */}
+      <div className="relative z-[1] border-b border-border/80 px-5 pb-4 pt-5 sm:px-6 sm:pt-6">
+        <h2 className="font-display text-[32px] font-normal leading-[1.06] tracking-[-0.03em] text-foreground sm:text-[38px]">
+          Every finding, <em className="italic text-primary">grounded</em> to exact source.
         </h2>
-
-        <p className="max-w-[50ch] text-sm leading-relaxed text-muted-foreground">
+        <p className="mt-2.5 max-w-[54ch] text-[13px] leading-relaxed text-muted-foreground">
           {t("common:authDaylightSubtitle", {
             defaultValue:
               "Deterministic index, multi-agent adversarial review, and AGPL-3.0 clean isolation.",
@@ -716,36 +1053,216 @@ function DaylightAuthStage({ className }: { className?: string }) {
         </p>
       </div>
 
-      {/* Minimalist warm cream code-finding specimen card */}
-      <article className="mt-5 rounded-lg border border-border border-l-2 border-l-primary bg-surface-sunken/85 p-4">
-        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-mono text-[11px] text-foreground">
-            <span className="font-medium">auth/session.py:88</span>
-            <span aria-hidden="true" className="text-border-strong">·</span>
-            <span className="text-muted-foreground">CWE-384</span>
-          </div>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-card px-2 py-0.5 text-[10px] font-medium text-primary">
-            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
-            Verified on disk
-          </span>
-        </div>
-        <div className="overflow-x-auto rounded-md border border-border bg-card font-mono text-[11px] leading-relaxed">
-          <div className="border-b border-border/60 bg-diff-remove-bg px-3 py-1.5 text-diff-remove whitespace-pre">
-            -  session.bind(request.cookies.get("sid"))
-          </div>
-          <div className="bg-diff-add-bg px-3 py-1.5 text-diff-add whitespace-pre">
-            +  session.rotate_and_bind(verify_csrf(request))
-          </div>
-        </div>
-        <p className="mt-2.5 text-xs leading-relaxed text-muted-foreground">
-          Session identifier is rotated immediately after credential verification, preventing fixation across privilege boundaries.
-        </p>
-      </article>
+      {/* Interactive engraved architectural optical doublet lens & code strata SVG */}
+      <div className="relative z-[1] mx-5 mt-4 rounded-[3px] border border-border-strong/45 bg-surface-sunken/70 p-2.5 sm:mx-6 sm:p-3">
+        <svg
+          data-engraved-optics="true"
+          viewBox="0 0 560 174"
+          aria-hidden="true"
+          className="block h-auto w-full select-none"
+        >
+          {/* Outer drafting hairline border */}
+          <rect
+            x="6"
+            y="6"
+            width="548"
+            height="162"
+            fill="none"
+            stroke="rgb(20 20 19 / 0.14)"
+            strokeWidth="0.6"
+          />
 
-      {/* Quiet interactive 4-item capability strip */}
-      <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {/* Top drafting millimeter ticks */}
+          <g stroke="rgb(20 20 19 / 0.22)" strokeWidth="0.55">
+            {Array.from({ length: 27 }, (_, idx) => {
+              const x = 24 + idx * 20;
+              const isMajor = idx % 5 === 0;
+              return (
+                <line
+                  key={`top-tick-${idx}`}
+                  x1={x}
+                  y1={6}
+                  x2={x}
+                  y2={isMajor ? 13 : 10}
+                />
+              );
+            })}
+          </g>
+
+          {/* Horizontal optical axis */}
+          <line
+            x1="18"
+            y1="87"
+            x2="266"
+            y2="87"
+            stroke="rgb(20 20 19 / 0.2)"
+            strokeWidth="0.6"
+            strokeDasharray="2.5 3"
+          />
+
+          {/* Incoming collimated parallel rays */}
+          <g stroke="rgb(20 20 19 / 0.28)" strokeWidth="0.65">
+            <line x1="18" y1="63" x2="50" y2="63" />
+            <line x1="18" y1="79" x2="50" y2="79" />
+            <line x1="18" y1="95" x2="50" y2="95" />
+            <line x1="18" y1="111" x2="50" y2="111" />
+          </g>
+
+          {/* Leica optical doublet barrel cross-section */}
+          <g stroke="#141413" strokeWidth="0.7" fill="none">
+            <line x1="38" y1="38" x2="128" y2="38" strokeOpacity="0.6" />
+            <line x1="38" y1="136" x2="128" y2="136" strokeOpacity="0.6" />
+            <line x1="38" y1="38" x2="38" y2="48" strokeOpacity="0.5" />
+            <line x1="128" y1="38" x2="128" y2="48" strokeOpacity="0.5" />
+            <line x1="38" y1="126" x2="38" y2="136" strokeOpacity="0.5" />
+            <line x1="128" y1="126" x2="128" y2="136" strokeOpacity="0.5" />
+            {/* Barrel cut hatch ticks */}
+            {Array.from({ length: 9 }, (_, i) => (
+              <g key={`hatch-${i}`} strokeOpacity="0.28" strokeWidth="0.5">
+                <line x1={43 + i * 10} y1={38} x2={47 + i * 10} y2={34} />
+                <line x1={43 + i * 10} y1={136} x2={47 + i * 10} y2={140} />
+              </g>
+            ))}
+          </g>
+
+          {/* Front positive crown meniscus element */}
+          <path
+            d="M 54 46 C 45 72, 45 102, 54 128 L 70 128 C 78 102, 78 72, 70 46 Z"
+            fill="rgb(20 20 19 / 0.035)"
+            stroke="#141413"
+            strokeWidth="0.8"
+          />
+
+          {/* Iris aperture stop blades */}
+          <g stroke="#141413" strokeWidth="0.9">
+            <line x1="83" y1="42" x2="83" y2="69" />
+            <line x1="80" y1="69" x2="86" y2="69" />
+            <line x1="83" y1="105" x2="83" y2="132" />
+            <line x1="80" y1="105" x2="86" y2="105" />
+          </g>
+
+          {/* Rear achromatic flint doublet element */}
+          <path
+            d="M 94 50 C 99 73, 99 101, 94 124 L 114 124 C 122 101, 122 73, 114 50 Z"
+            fill="rgb(20 20 19 / 0.03)"
+            stroke="#141413"
+            strokeWidth="0.8"
+          />
+          <path
+            d="M 103 50 C 107 73, 107 101, 103 124"
+            fill="none"
+            stroke="rgb(20 20 19 / 0.35)"
+            strokeWidth="0.6"
+          />
+
+          {/* Lens optical specification caption */}
+          <text
+            x="83"
+            y="153"
+            textAnchor="middle"
+            fill="#6B675F"
+            fontSize="8"
+            letterSpacing="0.1em"
+            style={{ fontFamily: "var(--font-code)" }}
+          >
+            f/1.4 · 50mm DOUBLET
+          </text>
+
+          {/* Vertical focal reference caliper */}
+          <line
+            x1="266"
+            y1="24"
+            x2="266"
+            y2="150"
+            stroke="rgb(20 20 19 / 0.25)"
+            strokeWidth="0.6"
+          />
+
+          {/* Optical projection rays & 4 numbered horizontal audit strata */}
+          {DAYLIGHT_INDEX_ITEMS.map((item, idx) => {
+            const geom = DAYLIGHT_STRATA_GEOMETRY[idx];
+            const isHighlighted = highlightedIndex === idx;
+            const visualActive = highlightedIndex === null ? idx === 0 : isHighlighted;
+            return (
+              <g key={item.index}>
+                <path
+                  data-strata-ray={idx}
+                  data-active={visualActive ? "true" : "false"}
+                  d={`M 118 ${geom.exitY} C ${geom.ctrlX1} ${geom.exitY}, ${geom.ctrlX2} ${geom.y}, 266 ${geom.y}`}
+                  fill="none"
+                  stroke={visualActive ? "hsl(var(--primary))" : "rgb(20 20 19 / 0.26)"}
+                  strokeWidth={visualActive ? 1.3 : 0.65}
+                  className="transition-colors duration-150 motion-reduce:transition-none"
+                />
+                <circle
+                  cx={266}
+                  cy={geom.y}
+                  r={visualActive ? 2.5 : 1.7}
+                  fill={visualActive ? "hsl(var(--primary))" : "#141413"}
+                />
+                <g
+                  data-strata-band={idx}
+                  data-highlighted={isHighlighted ? "true" : "false"}
+                >
+                  <rect
+                    x="274"
+                    y={geom.y - 13}
+                    width="262"
+                    height="26"
+                    fill={visualActive ? "hsl(var(--primary) / 0.075)" : "#FFFFFF"}
+                    stroke={visualActive ? "hsl(var(--primary) / 0.7)" : "rgb(20 20 19 / 0.2)"}
+                    strokeWidth={visualActive ? 0.9 : 0.65}
+                  />
+                  <line
+                    x1="274"
+                    y1={geom.y - 13}
+                    x2="274"
+                    y2={geom.y + 13}
+                    stroke={visualActive ? "hsl(var(--primary))" : "rgb(20 20 19 / 0.28)"}
+                    strokeWidth={visualActive ? 2 : 0.75}
+                  />
+                  <text
+                    x="284"
+                    y={geom.y + 3.5}
+                    fill={visualActive ? "hsl(var(--primary))" : "#6B675F"}
+                    fontSize="9"
+                    fontWeight="600"
+                    style={{ fontFamily: "var(--font-code)" }}
+                  >
+                    {item.index}
+                  </text>
+                  <text
+                    x="306"
+                    y={geom.y + 3.5}
+                    fill="#141413"
+                    fontSize="10.5"
+                    fontWeight="500"
+                    style={{ fontFamily: "var(--font-ui)" }}
+                  >
+                    {item.label}
+                  </text>
+                  {/* Engraved code-line specimen ticks */}
+                  <line x1="422" y1={geom.y - 4} x2="500" y2={geom.y - 4} stroke="rgb(20 20 19 / 0.16)" strokeWidth="0.7" />
+                  <line
+                    x1="422"
+                    y1={geom.y + 1}
+                    x2={visualActive ? 522 : 482}
+                    y2={geom.y + 1}
+                    stroke={visualActive ? "hsl(var(--primary))" : "rgb(20 20 19 / 0.34)"}
+                    strokeWidth={visualActive ? 1.15 : 0.75}
+                  />
+                  <line x1="422" y1={geom.y + 6} x2="490" y2={geom.y + 6} stroke="rgb(20 20 19 / 0.14)" strokeWidth="0.7" />
+                </g>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      {/* Interactive 4-cell Swiss index grid */}
+      <div className="relative z-[1] mx-5 mt-3 grid grid-cols-2 border border-border-strong/50 sm:mx-6 sm:grid-cols-4">
         {DAYLIGHT_INDEX_ITEMS.map((item, idx) => {
-          const active = hoveredIndex === idx;
+          const active = highlightedIndex === idx;
           return (
             <button
               key={item.index}
@@ -757,64 +1274,79 @@ function DaylightAuthStage({ className }: { className?: string }) {
               onMouseLeave={() => setHoveredIndex(null)}
               onFocus={() => setHoveredIndex(idx)}
               onBlur={() => setHoveredIndex(null)}
+              onClick={() => setPinnedIndex((prev) => (prev === idx ? null : idx))}
               className={cn(
-                "flex flex-col items-start rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
+                "flex flex-col items-start border-border-strong/45 px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary",
+                idx % 2 === 1 && "border-l",
+                idx >= 2 && "border-t sm:border-t-0",
+                idx === 2 && "sm:border-l",
                 active
-                  ? "border-primary/60 bg-surface-selected/70"
-                  : "border-border bg-surface-sunken/40 hover:border-border-strong",
+                  ? "bg-surface-selected/75 shadow-[inset_0_-2px_0_hsl(var(--primary))]"
+                  : "bg-card hover:bg-surface-sunken/55",
               )}
             >
-              <span
-                className={cn(
-                  "text-[11px] font-medium",
-                  active ? "text-primary" : "text-foreground",
-                )}
-              >
-                <span className="mr-1 font-mono text-[10px] tabular-nums text-primary">
-                  {item.index}
-                </span>
+              <span className={cn("text-[11px] font-medium", active ? "text-primary" : "text-foreground")}>
+                <span className="mr-1 font-mono text-[10px] tabular-nums text-primary">{item.index}</span>
                 {item.label}
               </span>
-              <span className="mt-0.5 truncate text-[10px] text-muted-foreground">
-                {item.detail}
-              </span>
+              <span className="mt-0.5 truncate text-[10px] text-muted-foreground">{item.detail}</span>
             </button>
           );
         })}
       </div>
 
-      {/* Editorial 6-phase numbered index */}
-      <ol className="mt-5 grid grid-cols-2 gap-x-5 gap-y-2 sm:grid-cols-3">
-        {PIPELINE_PHASES.map((phase) => (
-          <li
-            key={phase.index}
-            className="flex items-baseline gap-2 border-b border-border/80 pb-1.5"
-          >
-            <span className="font-mono text-[10px] font-medium tabular-nums text-primary">
-              {phase.index}
-            </span>
-            <span className="font-display text-sm font-medium text-foreground">
-              {phase.name}
-            </span>
-          </li>
-        ))}
-      </ol>
-
-      {/* Calm terracotta circular calibration strip */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
-          <span>{t("common:authPipelineTitle", { defaultValue: "6-PHASE ENGINE" })}</span>
-          <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums text-foreground">100%</span>
+      {/* Editorial specimen caption & diff footnote */}
+      <article className="relative z-[1] mx-5 mt-3 border-b border-t border-border/90 bg-surface-sunken/45 px-3.5 py-2.5 sm:mx-6">
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-mono text-[10.5px] text-foreground">
+            <span className="font-medium">{activeItem.location}</span>
+            <span aria-hidden="true" className="text-border-strong">·</span>
+            <span className="text-muted-foreground">{activeItem.cwe}</span>
+          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-[3px] border border-primary/40 bg-card px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-primary">
+            <span aria-hidden="true" className="h-1.5 w-1.5 bg-primary" />
+            {activeItem.stamp}
+          </span>
         </div>
-        <DotMatrixBar
-          value={100}
-          max={100}
-          segments={12}
-          tone="primary"
-          label={t("common:authPipelineTitle", { defaultValue: "6-PHASE ENGINE" })}
-          className="w-auto shrink-0"
-        />
+        <div className="overflow-x-auto rounded-[3px] border border-border/80 bg-card font-mono text-[10.5px] leading-snug">
+          <div className="whitespace-pre border-b border-border/60 bg-diff-remove-bg px-2.5 py-1 text-diff-remove">
+            {activeItem.removed}
+          </div>
+          <div className="whitespace-pre bg-diff-add-bg px-2.5 py-1 text-diff-add">
+            {activeItem.added}
+          </div>
+        </div>
+        <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+          {activeItem.note}
+        </p>
+      </article>
+
+      {/* Swiss numbered 6-phase horizontal index */}
+      <div className="relative z-[1] px-5 py-3.5 sm:px-6">
+        <div className="flex items-center justify-between font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground">
+          <span>{t("common:authPipelineTitle", { defaultValue: "6-PHASE ENGINE" })}</span>
+          <span className="tabular-nums text-foreground">01 — 06</span>
+        </div>
+        <ol className="mt-2 grid grid-cols-3 border-b border-t border-border-strong/50 sm:grid-cols-6">
+          {PIPELINE_PHASES.map((phase, idx) => (
+            <li
+              key={phase.index}
+              className={cn(
+                "flex flex-col gap-0.5 border-border/80 px-2 py-1.5",
+                idx % 3 !== 0 && "border-l",
+                idx >= 3 && "border-t sm:border-t-0",
+                idx === 3 && "sm:border-l",
+              )}
+            >
+              <span className="font-mono text-[9.5px] font-medium tabular-nums text-primary">
+                {phase.index}
+              </span>
+              <span className="font-display text-[12.5px] font-medium leading-tight text-foreground">
+                {phase.name}
+              </span>
+            </li>
+          ))}
+        </ol>
       </div>
     </section>
   );

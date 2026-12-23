@@ -390,12 +390,12 @@ export default function AuditTasks() {
                   {translate("common:agentAuditHeading")}
                 </h3>
                 {agentStats.running > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-primary/30 text-primary border border-primary/50 animate-pulse">
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-primary/30 text-primary border border-primary/50 animate-pulse">
                     {agentStats.running} {translate("common:running")}
                   </span>
                 )}
                 {activeTab === "agent" && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-primary text-primary-foreground">
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-primary text-primary-foreground">
                     {translate("audit:current")}
                   </span>
                 )}
@@ -437,13 +437,13 @@ export default function AuditTasks() {
             relative group text-left p-5 rounded-xl
             transition-all duration-300 border-2 overflow-hidden
             ${activeTab === "regular"
-              ? "bg-gradient-to-br from-cyan-500/20 via-cyan-500/10 to-transparent border-cyan-500 shadow-lg shadow-cyan-500/20"
-              : "bg-muted border-border hover:border-cyan-500/50 hover:bg-card/80"
+              ? "bg-gradient-to-br from-brand-secondary/20 via-brand-secondary/10 to-transparent border-brand-secondary/40 shadow-lg shadow-brand-secondary/20"
+              : "bg-muted border-border hover:border-brand-secondary/40 hover:bg-card/80"
             }
           `}
         >
           {/* 背景装饰 */}
-          <div className={`absolute top-0 right-0 w-32 h-32 rounded-full blur-3xl transition-opacity duration-300 ${activeTab === "regular" ? "bg-cyan-500/20 opacity-100" : "bg-cyan-500/5 opacity-0 group-hover:opacity-50"
+          <div className={`absolute top-0 right-0 w-32 h-32 rounded-full blur-3xl transition-opacity duration-300 ${activeTab === "regular" ? "bg-brand-secondary/20 opacity-100" : "bg-brand-secondary/5 opacity-0 group-hover:opacity-50"
             }`} />
 
           <div className="relative flex items-start gap-4">
@@ -452,27 +452,27 @@ export default function AuditTasks() {
               flex-shrink-0 w-14 h-14 rounded-xl flex items-center justify-center
               transition-all duration-300
               ${activeTab === "regular"
-                ? "bg-cyan-500/30 shadow-lg shadow-cyan-500/30"
-                : "bg-muted/80 group-hover:bg-cyan-500/20"
+                ? "bg-brand-secondary/20 shadow-lg shadow-brand-secondary/20"
+                : "bg-muted/80 group-hover:bg-brand-secondary/20"
               }
             `}>
-              <Zap className={`w-7 h-7 transition-colors duration-300 ${activeTab === "regular" ? "text-cyan-700 dark:text-cyan-400" : "text-muted-foreground group-hover:text-cyan-700 dark:group-hover:text-cyan-400"
+              <Zap className={`w-7 h-7 transition-colors duration-300 ${activeTab === "regular" ? "text-brand-secondary" : "text-muted-foreground group-hover:text-brand-secondary"
                 }`} />
             </div>
 
             {/* 内容区域 */}
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1">
-                <h3 className={`text-lg font-bold tracking-wide transition-colors duration-300 ${activeTab === "regular" ? "text-cyan-700 dark:text-cyan-400" : "text-foreground group-hover:text-cyan-700 dark:group-hover:text-cyan-400"}`}>
+                <h3 className={`text-lg font-bold tracking-wide transition-colors duration-300 ${activeTab === "regular" ? "text-brand-secondary" : "text-foreground group-hover:text-brand-secondary"}`}>
                   {translate("audit:quickScanTasks")}
                 </h3>
                 {regularStats.running > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-cyan-500/30 text-cyan-700 dark:text-cyan-400 border border-cyan-500/50 animate-pulse">
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-brand-secondary/20 text-brand-secondary border border-brand-secondary/40 animate-pulse">
                     {regularStats.running} {translate("common:running")}
                   </span>
                 )}
                 {activeTab === "regular" && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-brand-secondary text-primary-foreground">
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-[var(--radius-pill)] bg-brand-secondary text-primary-foreground">
                     {translate("audit:current")}
                   </span>
                 )}
@@ -503,7 +503,7 @@ export default function AuditTasks() {
 
           {/* 选中指示条 */}
           {activeTab === "regular" && (
-            <div className="absolute bottom-0 left-0 right-0 h-1 bg-gradient-to-r from-cyan-500 via-cyan-500 to-transparent" />
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-gradient-to-r from-brand-secondary via-brand-secondary to-transparent" />
           )}
         </button>
       </div>

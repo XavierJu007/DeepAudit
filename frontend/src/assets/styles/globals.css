@@ -800,6 +800,14 @@
 }
 
 /* ============================================================================
+ * Per-Theme Non-Capsule Pill Geometry — converts text-bearing capsule chips
+ * while preserving circular switches, avatars, radios, spinners, and dots.
+ * ============================================================================ */
+[class*="rounded-full"][class*="px-"]:not([role="switch"]):not([data-slot="switch-thumb"]):not([data-slot="avatar"]):not([data-slot="avatar-image"]):not([data-slot="avatar-fallback"]):not(.sl-keep-round) {
+  border-radius: var(--radius-pill);
+}
+
+/* ============================================================================
  * Keyboard Focus Visibility Guard — keeps focus rings crisp above theme bevels
  * ============================================================================ */
 [data-theme="tactical"] .sl-sidebar a[aria-current="page"]:focus-visible,
