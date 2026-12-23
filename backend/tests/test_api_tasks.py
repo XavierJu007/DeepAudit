@@ -764,7 +764,7 @@ async def test_markdown_report_download(task_report_client):
     md = response.content.decode("utf-8")
 
     for value in (
-        "# DeepAudit 逐文件扫描报告",
+        "# ShadowLens 逐文件扫描报告",
         "审计示例",
         REPORT_TASK_ID,
         "feature/reports",
@@ -819,7 +819,7 @@ async def test_markdown_report_english(task_report_client):
         f"/api/v1/tasks/{REPORT_TASK_ID}/report/markdown", params={"locale": "en-US"}
     )
     md = response.text
-    assert md.startswith("# DeepAudit File-by-File Scan Report")
+    assert md.startswith("# ShadowLens File-by-File Scan Report")
     assert "## Issue Summary (5)" in md and "| Severity | Count |" in md
     assert "module.py (Column 5)" in md and "**AI Explanation**" in md
     assert "发现明文凭据" in md and "fixture-code-secret" not in md

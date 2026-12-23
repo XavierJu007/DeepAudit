@@ -1,0 +1,48 @@
+ShadowLens
+==========
+
+ShadowLens is a modified derivative work based on DeepAudit
+(https://github.com/lintsinghua/DeepAudit), originally developed by
+lintsinghua and DeepAudit contributors (v4.0.5 baseline).
+
+License
+-------
+ShadowLens as a whole is licensed under the GNU Affero General Public License
+version 3.0 (GNU AGPL-3.0). A verbatim copy of the license is preserved in the
+`LICENSE` file at the root of this repository.
+
+There is NO WARRANTY for this program, to the extent permitted by applicable
+law (see Sections 15 and 16 of `LICENSE`).
+
+Notice of Modification (GNU AGPL-3.0 Section 5(a))
+--------------------------------------------------
+Modification Date: 2026-12-23
+Corresponding Source (GNU AGPL-3.0 Section 13):
+  https://github.com/XavierJu007/DeepAudit
+  (or the `SHADOWLENS_SOURCE_REPO_URL` configured for a given deployment)
+Upstream Project:
+  https://github.com/lintsinghua/DeepAudit
+
+Summary of Modifications from Upstream DeepAudit (v4.0.5):
+1. UI & Branding Redesign:
+   - Rebranded the application interface, documentation, and exported
+     Markdown/HTML/PDF audit reports as ShadowLens with original optical
+     aperture visual assets.
+   - Added runtime AGPL-3.0 attribution and Corresponding Source metadata
+     exposure (`/api/v1/config/defaults`) and an interactive Legal & Source
+     Notice dialog in the web interface.
+2. 4-Theme Semantic Design System:
+   - Replaced legacy hardcoded color styling with a unified CSS-token-driven
+     4-theme architecture (`Obsidian Precision`, `Stealth Tactical HUD`,
+     `Midnight Arcade`, and `Daylight Precision`) governed by `data-theme`.
+3. Optional Dual-Layer Architectural Isolation Interfaces:
+   - Data Plane: Added an optional, off-by-default external prompt and SAST
+     rule pack loader (`SHADOWLENS_PACK_DIR`) with strict path containment,
+     checkpoint prompt redaction, rule ID masking, and sandbox cleanup.
+   - Control Plane: Added an optional, off-by-default arm's-length remote /
+     sidecar audit engine provider (`SHADOWLENS_REMOTE_ENGINE_URL`, ShadowLens
+     Engine Protocol v1) communicating over generic HTTP/SSE contracts with
+     optional local HardGate verification.
+
+All original copyright notices, upstream attribution, and the verbatim GNU
+AGPL-3.0 `LICENSE` text are preserved intact.

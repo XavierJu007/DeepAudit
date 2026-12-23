@@ -11,8 +11,13 @@ OptionalTopP = Annotated[
 
 
 class Settings(BaseSettings):
-    PROJECT_NAME: str = "DeepAudit"
+    PROJECT_NAME: str = "ShadowLens"
     API_V1_STR: str = "/api/v1"
+
+    # Branding & AGPL-3.0 compliance metadata
+    SHADOWLENS_SOURCE_REPO_URL: str = "https://github.com/XavierJu007/DeepAudit"
+    SHADOWLENS_UPSTREAM_REPO_URL: str = "https://github.com/lintsinghua/DeepAudit"
+    SHADOWLENS_LICENSE_SPDX: str = "AGPL-3.0"
 
     # SECURITY
     SECRET_KEY: str = Field(repr=False)

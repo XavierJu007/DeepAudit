@@ -207,6 +207,10 @@ async def get_default_config_endpoint() -> Any:
     return {
         **get_default_config(),
         "publicRegistrationEnabled": settings.PUBLIC_REGISTRATION_ENABLED,
+        "appName": settings.PROJECT_NAME,
+        "license": settings.SHADOWLENS_LICENSE_SPDX,
+        "sourceRepoUrl": settings.SHADOWLENS_SOURCE_REPO_URL,
+        "upstreamRepoUrl": settings.SHADOWLENS_UPSTREAM_REPO_URL,
     }
 
 

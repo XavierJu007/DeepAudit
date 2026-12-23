@@ -185,9 +185,16 @@ trufflehog_results.json
 
 # Test files
 ttt/
-examples/
+examples/*
+!examples/extension-pack-sample/
+!examples/sidecar-engine-stub/
 
 # ChromaDB data
 chroma/
 
 backend/data/vector_db/
+
+# ShadowLens local & private deployment overrides
+.shadowlens-local/
+docker-compose.private.yml
+*.private.env

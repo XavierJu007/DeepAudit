@@ -32,39 +32,57 @@ class ReportGenerator:
         <style>
             @page {
                 size: A4;
-                margin: 2.5cm 2cm;
+                margin: 2.4cm 2cm 2.2cm 2cm;
                 @top-left {
                     content: element(logoRunning);
                     vertical-align: middle;
                 }
                 @top-right {
-                    content: "DeepAudit Audit Report";
+                    content: "ShadowLens Audit Report";
                     font-size: 8pt;
-                    color: #666;
-                    font-family: sans-serif;
+                    font-weight: 600;
+                    letter-spacing: 0.04em;
+                    color: #596578;
+                    font-family: "Inter", "WenQuanYi Micro Hei", "Noto Sans CJK SC", sans-serif;
                     vertical-align: middle;
                 }
-                @bottom-center {
-                    content: counter(page);
-                    font-size: 9pt;
-                    font-family: serif;
+                @bottom-left {
+                    content: "ShadowLens";
+                    font-size: 8pt;
+                    color: #7a869a;
+                    font-family: "Inter", "WenQuanYi Micro Hei", "Noto Sans CJK SC", sans-serif;
+                }
+                @bottom-right {
+                    content: counter(page) " / " counter(pages);
+                    font-size: 8.5pt;
+                    color: #596578;
+                    font-family: "Inter", "WenQuanYi Micro Hei", sans-serif;
                 }
             }
 
             body {
-                font-family: "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Noto Sans CJK SC", "Songti SC", "SimSun", "Times New Roman", serif;
-                color: #000;
-                line-height: 1.3; /* Tighter line height */
-                font-size: 10pt;
+                font-family: "Inter", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Noto Sans CJK SC", "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+                color: #171e2b;
+                background-color: #ffffff;
+                line-height: 1.4;
+                font-size: 9.5pt;
                 margin: 0;
             }
 
             /* 页眉 Logo 定义 */
             .running-logo {
                 position: running(logoRunning);
-                height: 30px;
+                height: 24px;
                 width: auto;
-                margin-bottom: 10px;
+                margin-bottom: 6px;
+            }
+
+            .running-wordmark {
+                font-size: 9.5pt;
+                font-weight: 700;
+                letter-spacing: 0.03em;
+                color: #4154c9;
+                line-height: 24px;
             }
 
             /* 头部 */
@@ -75,9 +93,9 @@ class ReportGenerator:
             }
 
             .header-line {
-                border-bottom: 2px solid #000;
-                margin-bottom: 20px;
-                margin-top: 5px;
+                border-bottom: 2px solid #4154c9;
+                margin-bottom: 18px;
+                margin-top: 4px;
             }
 
             .header-left {
@@ -85,68 +103,75 @@ class ReportGenerator:
                 vertical-align: middle;
             }
 
-            /* Logo removed from here */
+            .brand-eyebrow {
+                font-size: 7.5pt;
+                font-weight: 700;
+                letter-spacing: 0.14em;
+                text-transform: uppercase;
+                color: #4154c9;
+                margin-bottom: 4px;
+            }
 
             .title-group {
-                display: block; /* Changed to block since it's the only child */
+                display: block;
                 vertical-align: middle;
             }
 
             .title {
                 font-size: 18pt;
-                font-weight: bold;
-                font-family: sans-serif;
+                font-weight: 700;
                 margin: 0 0 5px 0;
-                color: #000;
-                line-height: 1.1;
+                color: #171e2b;
+                line-height: 1.15;
             }
 
             .subtitle {
-                font-size: 10pt;
-                color: #444;
-                font-family: sans-serif;
+                font-size: 9.5pt;
+                color: #596578;
                 margin: 0;
-                line-height: 1.3;
+                line-height: 1.35;
             }
 
             .meta-info {
                 display: table-cell;
                 text-align: right;
                 vertical-align: middle;
-                font-size: 9pt;
-                color: #333;
-                width: 250px;
+                font-size: 8.5pt;
+                color: #596578;
+                width: 240px;
             }
 
             .meta-item {
-                margin-bottom: 2px;
+                margin-bottom: 3px;
             }
 
             /* 通用工具类 */
             .text-right { text-align: right; }
             .text-center { text-align: center; }
-            .bold { font-weight: bold; }
-            .mono { font-family: "Menlo", "Consolas", "Courier New", "PingFang SC", "Microsoft YaHei", monospace; }
+            .bold { font-weight: 700; }
+            .mono { font-family: "JetBrains Mono", "Menlo", "Consolas", "Courier New", "WenQuanYi Micro Hei", monospace; }
 
-            /* 概览表格 */
+            /* 章节标题 */
             .section-header {
-                font-size: 11pt;
-                font-weight: bold;
-                font-family: sans-serif;
-                border-left: 4px solid #000;
-                padding-left: 8px;
-                margin-top: 25px;
+                font-size: 10.5pt;
+                font-weight: 700;
+                color: #171e2b;
+                border-left: 3.5px solid #4154c9;
+                padding: 5px 10px;
+                margin-top: 22px;
                 margin-bottom: 10px;
-                background-color: #f3f4f6;
-                padding-top: 5px;
-                padding-bottom: 5px;
+                background-color: #f4f6fa;
+                border-radius: 0 4px 4px 0;
             }
 
             /* 评分栏 */
             .score-box {
-                border: 1px solid #000;
-                padding: 15px;
-                margin-bottom: 20px;
+                background-color: #f6f8fb;
+                border: 1px solid #dde3ec;
+                border-left: 4px solid #4154c9;
+                border-radius: 6px;
+                padding: 14px 16px;
+                margin-bottom: 18px;
                 display: table;
                 width: 100%;
                 box-sizing: border-box;
@@ -155,21 +180,37 @@ class ReportGenerator:
             .score-left {
                 display: table-cell;
                 vertical-align: middle;
-                width: 40%;
+                width: 42%;
             }
 
             .score-right {
                 display: table-cell;
                 vertical-align: middle;
                 text-align: right;
-                width: 60%;
+                width: 58%;
+            }
+
+            .score-label {
+                font-size: 9.5pt;
+                font-weight: 600;
+                color: #596578;
+                margin-right: 10px;
+                vertical-align: middle;
             }
 
             .score-val {
                 font-size: 24pt;
-                font-weight: bold;
-                font-family: sans-serif;
+                font-weight: 700;
+                color: #171e2b;
                 line-height: 1;
+                vertical-align: middle;
+            }
+
+            .score-max {
+                font-size: 9.5pt;
+                color: #596578;
+                margin-left: 4px;
+                vertical-align: middle;
             }
 
             /* 统计数据表格 */
@@ -181,7 +222,7 @@ class ReportGenerator:
             .stats-table td {
                 text-align: center;
                 padding: 0 10px;
-                border-left: 1px solid #ddd;
+                border-left: 1px solid #dde3ec;
             }
 
             .stats-table td:first-child {
@@ -189,24 +230,25 @@ class ReportGenerator:
             }
 
             .stat-label {
-                font-size: 8pt;
-                color: #666;
+                font-size: 7.5pt;
+                color: #596578;
                 text-transform: uppercase;
+                letter-spacing: 0.04em;
                 margin-bottom: 3px;
                 display: block;
             }
 
             .stat-value {
                 font-size: 11pt;
-                font-weight: bold;
+                font-weight: 700;
+                color: #171e2b;
                 display: block;
             }
 
-            /* 问题列表 - 高密度排版 */
+            /* 问题列表 - 高密度 Daylight Precision 排版 */
             .issue-item {
-                border-bottom: 1px solid #e5e7eb;
-                padding: 10px 0; /* Reduced padding */
-                /* 移除 break-inside: avoid，允许问题块跨页 */
+                border-bottom: 1px solid #dde3ec;
+                padding: 11px 0;
             }
 
             .issue-item:last-child {
@@ -217,80 +259,140 @@ class ReportGenerator:
                 display: flex;
                 justify-content: space-between;
                 align-items: flex-start;
-                margin-bottom: 6px; /* Reduced margin */
-                break-inside: avoid; /* 标题行不断开 */
-                break-after: avoid; /* 标题后不断页 */
+                margin-bottom: 6px;
+                break-inside: avoid;
+                break-after: avoid;
             }
 
             .issue-title {
                 font-size: 10.5pt;
-                font-weight: bold;
-                font-family: sans-serif;
+                font-weight: 700;
+                color: #171e2b;
                 flex: 1;
-                margin-right: 15px;
+                margin-right: 14px;
             }
 
             .issue-severity {
-                font-size: 8.5pt;
-                font-weight: bold;
+                font-size: 7.5pt;
+                font-weight: 700;
+                letter-spacing: 0.04em;
                 text-transform: uppercase;
-                font-family: sans-serif;
                 white-space: nowrap;
+                padding: 2px 7px;
+                border-radius: 3px;
+                border: 1px solid #dde3ec;
+                background-color: #f4f6fa;
+                color: #536174;
+            }
+
+            .color-critical {
+                color: #b32439;
+                background-color: #fdf1f3;
+                border-color: #f3c6cd;
+            }
+
+            .color-high {
+                color: #a13a12;
+                background-color: #fdf4ef;
+                border-color: #f3d0be;
+            }
+
+            .color-medium {
+                color: #805a00;
+                background-color: #fcf8eb;
+                border-color: #eadba6;
+            }
+
+            .color-low {
+                color: #185ab0;
+                background-color: #eff5fc;
+                border-color: #c6dbf5;
+            }
+
+            .color-info {
+                color: #536174;
+                background-color: #f3f5f8;
+                border-color: #d6dde8;
             }
 
             .issue-meta {
                 font-size: 8pt;
-                color: #555;
-                margin-bottom: 6px; /* Reduced margin */
-                background: #f3f4f6;
-                padding: 2px 6px;
+                color: #08748b;
+                margin-bottom: 6px;
+                background: #f4f6fa;
+                border: 1px solid #dde3ec;
+                padding: 2px 7px;
                 display: inline-block;
-                border-radius: 2px;
-                font-family: monospace;
-                break-after: avoid; /* 元信息后不断页 */
+                border-radius: 3px;
+                break-after: avoid;
             }
 
             .issue-desc {
                 text-align: justify;
-                margin-bottom: 8px; /* Reduced margin */
-                line-height: 1.4;
-                font-size: 9.5pt;
+                margin-bottom: 8px;
+                line-height: 1.45;
+                font-size: 9.2pt;
+                color: #253042;
             }
 
-            /* 代码块 - 浅色主题，紧凑 */
+            /* 代码块 - Daylight 浅色高对比 */
             .code-snippet {
-                background-color: #f8f9fa;
-                border: 1px solid #e5e7eb;
-                border-left: 3px solid #333;
-                color: #1f2937;
-                padding: 8px; /* Reduced padding */
-                font-size: 8.5pt; /* Smaller font */
-                line-height: 1.3;
+                background-color: #f6f8fb;
+                border: 1px solid #dde3ec;
+                border-left: 3px solid #4154c9;
+                border-radius: 4px;
+                color: #171e2b;
+                padding: 8px 10px;
+                font-size: 8.2pt;
+                line-height: 1.35;
                 white-space: pre-wrap;
                 word-break: break-all;
-                margin: 8px 0; /* Reduced margin */
-                font-family: "Menlo", "Consolas", "Courier New", "PingFang SC", "Microsoft YaHei", monospace;
+                margin: 8px 0;
             }
 
-            /* 建议 - 无框风格 */
+            /* 建议 */
             .suggestion {
                 margin-top: 6px;
-                font-style: italic;
-                color: #333;
+                color: #2c384b;
                 font-size: 9pt;
-                line-height: 1.4;
+                line-height: 1.45;
+                background-color: #f8fafc;
+                border-left: 2.5px solid #08748b;
+                padding: 5px 9px;
+                border-radius: 0 3px 3px 0;
+            }
+
+            .empty-state {
+                padding: 20px;
+                text-align: center;
+                border: 1px dashed #c6d0df;
+                border-radius: 6px;
+                background-color: #f8fafc;
+                margin-top: 20px;
+            }
+
+            .report-footer {
+                margin-top: 36px;
+                font-size: 8pt;
+                color: #7a869a;
+                text-align: center;
+                border-top: 1px solid #dde3ec;
+                padding-top: 10px;
             }
         </style>
     </head>
     <body>
         <!-- 定义页眉 Logo (Running Element) -->
         {% if logo_b64 %}
-        <img src="data:image/png;base64,{{ logo_b64 }}" class="running-logo" alt="Logo"/>
+        <img src="data:{{ logo_mime }};base64,{{ logo_b64 }}" class="running-logo" alt="ShadowLens"/>
+        {% else %}
+        <div class="running-logo running-wordmark">ShadowLens</div>
         {% endif %}
 
         <div class="header">
             <div class="header-left">
                 <div class="title-group">
+                    <div class="brand-eyebrow">ShadowLens</div>
                     <h1 class="title">{{ title }}</h1>
                     <div class="subtitle">{{ subtitle }}</div>
                 </div>
@@ -305,9 +407,9 @@ class ReportGenerator:
         <!-- 概览区域 -->
         <div class="score-box">
             <div class="score-left">
-                <span style="font-size: 10pt; font-weight: bold; margin-right: 10px; vertical-align: middle;">{{ t('代码质量评分', 'Code Quality Score') }}</span>
-                <span class="score-val" style="vertical-align: middle;">{{ score|int }}</span>
-                <span style="font-size: 10pt; color: #666; margin-left: 5px; vertical-align: middle;">/ 100</span>
+                <span class="score-label">{{ t('代码质量评分', 'Code Quality Score') }}</span>
+                <span class="score-val mono">{{ score|int }}</span>
+                <span class="score-max">/ 100</span>
             </div>
             <div class="score-right">
                 <table class="stats-table">
@@ -315,7 +417,7 @@ class ReportGenerator:
                         {% for label, value in stats %}
                         <td>
                             <span class="stat-label">{{ label }}</span>
-                            <span class="stat-value">{{ value }}</span>
+                            <span class="stat-value mono">{{ value }}</span>
                         </td>
                         {% endfor %}
                     </tr>
@@ -383,33 +485,53 @@ class ReportGenerator:
             {% endfor %}
         </div>
         {% else %}
-        <div style="padding: 20px; text-align: center; border: 1px dashed #ccc; margin-top: 20px;">
+        <div class="empty-state">
             <strong>{{ t('未发现代码问题', 'No Code Issues Found') }}</strong>
-            <p style="font-size: 9pt; color: #666; margin-top: 5px;">{{ t('本次扫描未发现任何违规或潜在风险，代码质量符合标准。', 'This scan found no violations or potential risks. The code meets the quality standards.') }}</p>
+            <p style="font-size: 9pt; color: #596578; margin-top: 5px;">{{ t('本次扫描未发现任何违规或潜在风险，代码质量符合标准。', 'This scan found no violations or potential risks. The code meets the quality standards.') }}</p>
         </div>
         {% endif %}
 
         <!-- 页脚声明 -->
-        <div style="margin-top: 40px; font-size: 8pt; color: #999; text-align: center; border-top: 1px solid #eee; padding-top: 10px;">
-            {{ t('本报告由 AI 自动生成，注意核实鉴别。', 'This report was generated by AI. Verify the findings independently.') }}
+        <div class="report-footer">
+            ShadowLens · {{ t('本报告由 AI 自动生成，注意核实鉴别。', 'This report was generated by AI. Verify the findings independently.') }}
         </div>
     </body>
     </html>
     """
 
     @classmethod
-    def _get_logo_base64(cls) -> str:
-        """读取并编码 Logo 图片"""
+    def _logo_candidates(cls) -> list[str]:
+        """返回按优先级排序的 ShadowLens 打印 Logo 路径列表"""
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        return [
+            os.path.normpath(os.path.join(current_dir, "../../static/images/shadowlens-logo.png")),
+            os.path.normpath(
+                os.path.join(current_dir, "../../../frontend/public/images/logo-icon.png")
+            ),
+            os.path.normpath(os.path.join(current_dir, "../../../frontend/public/images/logo.png")),
+        ]
+
+    @classmethod
+    def _get_logo_asset(cls) -> tuple[str, str]:
+        """读取并编码 ShadowLens Logo 图片，返回 (base64_data, mime_type)"""
         try:
-            current_dir = os.path.dirname(os.path.abspath(__file__))
-            logo_path = os.path.join(current_dir, "../../static/images/logo_nobg.png")
-            if os.path.exists(logo_path):
-                with open(logo_path, "rb") as image_file:
-                    return base64.b64encode(image_file.read()).decode("utf-8")
+            for logo_path in cls._logo_candidates():
+                if os.path.isfile(logo_path):
+                    with open(logo_path, "rb") as image_file:
+                        payload = image_file.read()
+                    if not payload:
+                        continue
+                    mime_type = "image/jpeg" if payload.startswith(b"\xff\xd8\xff") else "image/png"
+                    return base64.b64encode(payload).decode("utf-8"), mime_type
         except Exception as e:
             print(f"Error loading logo: {e}")
-            return ""
-        return ""
+        return "", "image/png"
+
+    @classmethod
+    def _get_logo_base64(cls) -> str:
+        """读取并编码 Logo 图片"""
+        logo_b64, _ = cls._get_logo_asset()
+        return logo_b64
 
     @classmethod
     def _escape_html(cls, text: str) -> str:
@@ -498,15 +620,16 @@ class ReportGenerator:
             URLFetcherResponse = None
 
         # 注入 Logo
-        logo_b64 = cls._get_logo_base64()
+        logo_b64, logo_mime = cls._get_logo_asset()
         context["logo_b64"] = logo_b64
+        context["logo_mime"] = logo_mime
 
         def fetch_report_resource(url):
-            if logo_b64 and url == f"data:image/png;base64,{logo_b64}":
+            if logo_b64 and url == f"data:{logo_mime};base64,{logo_b64}":
                 payload = base64.b64decode(logo_b64)
                 if URLFetcherResponse is not None:
-                    return URLFetcherResponse(url, payload, headers={"Content-Type": "image/png"})
-                return {"string": payload, "mime_type": "image/png"}
+                    return URLFetcherResponse(url, payload, headers={"Content-Type": logo_mime})
+                return {"string": payload, "mime_type": logo_mime}
             raise ValueError("报告仅支持内嵌的项目 Logo")
 
         template = Template(cls._TEMPLATE, autoescape=True)

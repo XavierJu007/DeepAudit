@@ -85,7 +85,7 @@ def build_task_markdown_report(
     score = task.get("quality_score")
     score_label = f"{score:.1f}/100" if score is not None else "—"
     lines = [
-        f"# DeepAudit {t('逐文件扫描报告', 'File-by-File Scan Report')}",
+        f"# ShadowLens {t('逐文件扫描报告', 'File-by-File Scan Report')}",
         "",
         f"- **{t('项目名称', 'Project Name')}**: {_text(project)}",
         f"- **{t('任务 ID', 'Task ID')}**: {_inline_code(task.get('id') or '—')}",
