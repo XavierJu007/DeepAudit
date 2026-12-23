@@ -9,8 +9,8 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import DateTime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -31,6 +31,7 @@ from app.models.audit import AuditIssue, AuditTask
 from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
+from app.services.retention_service import execute_retention, preview_retention
 from app.services.zip_storage import (
     is_valid_project_id,
     stage_project_zip_deletions,
@@ -1022,3 +1023,45 @@ async def check_database_health(
     except Exception as e:
         print(f"健康检查失败: {e}")
         raise HTTPException(status_code=500, detail=f"健康检查失败: {str(e)}") from e
+
+
+class RetentionPolicyRequest(BaseModel):
+    """数据保留策略请求参数"""
+
+    task_days: int | None = Field(default=90, ge=7, le=3650)
+    recycle_bin_days: int | None = Field(default=30, ge=1, le=3650)
+    audit_log_days: int | None = Field(default=180, ge=7, le=3650)
+
+
+@router.post("/retention/preview")
+async def preview_data_retention(
+    policy: RetentionPolicyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_admin),
+) -> Any:
+    """预览数据保留策略将清理的记录数（仅管理员）"""
+    del current_user
+    return await preview_retention(
+        db,
+        task_days=policy.task_days,
+        recycle_bin_days=policy.recycle_bin_days,
+        audit_log_days=policy.audit_log_days,
+    )
+
+
+@router.post("/retention/execute")
+async def execute_data_retention(
+    policy: RetentionPolicyRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_admin),
+) -> Any:
+    """执行数据保留策略清理（仅管理员）"""
+    return await execute_retention(
+        db,
+        task_days=policy.task_days,
+        recycle_bin_days=policy.recycle_bin_days,
+        audit_log_days=policy.audit_log_days,
+        actor=current_user,
+        ip_address=request.client.host if request and request.client else None,
+    )

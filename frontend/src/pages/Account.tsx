@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import {
+  AtSign,
   User,
   Mail,
   Phone,
@@ -25,7 +26,9 @@ import {
   GitBranch,
   Terminal
 } from "lucide-react";
+import { isAxiosError } from "axios";
 import { apiClient } from "@/shared/api/serverClient";
+import { USERNAME_PATTERN } from "@/shared/api/users";
 import { useAuth } from "@/shared/context/AuthContext";
 import { toast } from "sonner";
 
@@ -38,6 +41,7 @@ export default function Account() {
   const [showLogoutDialog, setShowLogoutDialog] = useState(false);
   const [form, setForm] = useState({
     full_name: "",
+    username: "",
     phone: "",
     github_username: "",
     gitlab_username: "",
@@ -58,6 +62,7 @@ export default function Account() {
   useEffect(() => {
     if (profile) setForm({
       full_name: profile.full_name || "",
+      username: profile.username || "",
       phone: profile.phone || "",
       github_username: profile.github_username || "",
       gitlab_username: profile.gitlab_username || "",
@@ -65,14 +70,35 @@ export default function Account() {
   }, [profile]);
 
   const handleSave = async () => {
+    const trimmedUsername = form.username.trim();
+    if (trimmedUsername && !USERNAME_PATTERN.test(trimmedUsername)) {
+      toast.error(translate("auth:invalidUsername"));
+      return;
+    }
     try {
       setSaving(true);
-      await apiClient.put('/users/me', form);
+      const payload: {
+        full_name: string;
+        phone: string;
+        github_username: string;
+        gitlab_username: string;
+        username?: string | null;
+      } = {
+        full_name: form.full_name,
+        phone: form.phone,
+        github_username: form.github_username,
+        gitlab_username: form.gitlab_username,
+      };
+      if (trimmedUsername !== (profile?.username ?? "")) {
+        payload.username = trimmedUsername || null;
+      }
+      await apiClient.put('/users/me', payload);
       await refreshUser().catch(() => toast.error(translate("auth:couldNotLoadAccount")));
       toast.success(translate("auth:accountUpdated"));
     } catch (error) {
       console.error('Failed to update profile:', error);
-      toast.error(translate("common:updateFailed"));
+      const detail = isAxiosError<{ detail?: unknown }>(error) ? error.response?.data?.detail : undefined;
+      toast.error(typeof detail === "string" ? detail : translate("common:updateFailed"));
     } finally {
       setSaving(false);
     }
@@ -171,6 +197,9 @@ export default function Account() {
             <h2 className="text-lg font-semibold text-foreground break-words">
               {profile?.full_name || translate("auth:nameNotSet")}
             </h2>
+            {profile?.username && (
+              <p className="font-mono text-xs text-muted-foreground break-all">@{profile.username}</p>
+            )}
             <p className="text-muted-foreground text-sm break-all">{profile?.email}</p>
 
             <div className="w-full mt-6 pt-6 border-t border-border/60 space-y-3 text-left">
@@ -238,6 +267,20 @@ export default function Account() {
                   placeholder={translate("auth:enterName")}
                   className="cyber-input"
                 />
+              </div>
+              <div className="min-w-0 space-y-2">
+                <Label htmlFor="username" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">
+                  <AtSign className="w-3 h-3" /> {translate("auth:usernameOptional")}
+                </Label>
+                <Input
+                  id="username"
+                  value={form.username}
+                  onChange={(e) => setForm({ ...form, username: e.target.value })}
+                  placeholder={translate("auth:usernamePlaceholder")}
+                  pattern="[A-Za-z0-9_.-]{3,32}"
+                  className="cyber-input font-mono"
+                />
+                <p className="text-xs text-muted-foreground">{translate("auth:usernameRules")}</p>
               </div>
               <div className="min-w-0 space-y-2">
                 <Label htmlFor="phone" className="text-xs font-bold text-muted-foreground uppercase flex items-center gap-2">

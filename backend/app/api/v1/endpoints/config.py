@@ -22,6 +22,7 @@ from app.core.encryption import (
 from app.db.session import get_db
 from app.models.user import User
 from app.models.user_config import UserConfig
+from app.services.audit_log_service import record_audit_event
 from app.services.llm.factory import NATIVE_ONLY_PROVIDERS, LLMFactory
 from app.services.llm.service import LLMService, _clean_api_key
 from app.services.llm.types import (
@@ -396,17 +397,47 @@ async def update_my_config(
             existing_other.update(other_data)  # 使用未加密的新数据合并
             config.other_config = json.dumps(encrypt_config(existing_other, SENSITIVE_OTHER_FIELDS))
 
-    await db.commit()
-    await db.refresh(config)
+    await db.flush()
 
     # 获取系统默认配置并合并（与 get_my_config 保持一致）
     default_config = get_default_config()
-    user_llm_config = json.loads(config.llm_config) if config.llm_config else {}
-    user_other_config = json.loads(config.other_config) if config.other_config else {}
+    raw_llm_config = json.loads(config.llm_config) if config.llm_config else {}
+    raw_other_config = json.loads(config.other_config) if config.other_config else {}
+    updated_sections = [
+        name
+        for name, section in (
+            ("llmConfig", config_in.llmConfig),
+            ("otherConfig", config_in.otherConfig),
+        )
+        if section is not None
+    ]
+    masking_raw = raw_other_config.get("maskingConfig")
+    masking_enabled = (
+        bool(masking_raw.get("enabled", True)) if isinstance(masking_raw, dict) else None
+    )
+    await record_audit_event(
+        db,
+        action="config.update",
+        resource_type="user_config",
+        resource_id=config.id,
+        actor=current_user,
+        status="success",
+        summary="更新用户配置",
+        details={
+            "updated_sections": updated_sections,
+            "provider": raw_llm_config.get("llmProvider")
+            or default_config["llmConfig"].get("llmProvider"),
+            "model": raw_llm_config.get("llmModel") or default_config["llmConfig"].get("llmModel"),
+            "masking_enabled": masking_enabled,
+        },
+        commit=False,
+    )
+    await db.commit()
+    await db.refresh(config)
 
     # 解密后返回给前端
-    user_llm_config = decrypt_config(user_llm_config, SENSITIVE_LLM_FIELDS)
-    user_other_config = decrypt_config(user_other_config, SENSITIVE_OTHER_FIELDS)
+    user_llm_config = decrypt_config(raw_llm_config, SENSITIVE_LLM_FIELDS)
+    user_other_config = decrypt_config(raw_other_config, SENSITIVE_OTHER_FIELDS)
 
     merged_llm_config = _merge_llm_defaults(default_config["llmConfig"], user_llm_config)
     merged_other_config = {

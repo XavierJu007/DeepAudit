@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { uiLocale } from "@/i18n";
-import { createUser, deleteUser, getUsers, toggleUserStatus, updateUser, type UserPage } from "@/shared/api/users";
+import { createUser, deleteUser, getUsers, toggleUserStatus, updateUser, USERNAME_PATTERN, type UserPage } from "@/shared/api/users";
 import { useAuth } from "@/shared/context/AuthContext";
 import { DEFAULT_CONFIG } from "@/shared/constants";
 import { useDebounce } from "@/shared/hooks/useDebounce";
@@ -169,6 +169,7 @@ export function UserManagement() {
                   <div className="min-w-40 max-w-80 break-words">
                     <div className="font-semibold">{name}</div>
                     {target.full_name && <div className="text-xs text-muted-foreground">{target.email}</div>}
+                    {target.username && <div className="font-mono text-xs text-muted-foreground">@{target.username}</div>}
                     {target.phone && <div className="text-xs text-muted-foreground">{target.phone}</div>}
                   </div>
                 </div></td>
@@ -270,12 +271,18 @@ function UserEditor({ action, self, busy, close, save }: DialogProps & { action:
       return;
     }
     const email = String(form.get("email")).trim();
+    const username = String(form.get("username") ?? "").trim();
+    if (username && !USERNAME_PATTERN.test(username)) {
+      setError(t("auth:invalidUsername"));
+      return;
+    }
     const phone = String(form.get("phone")).trim();
     if (kind === "create") {
-      void save(() => createUser({ full_name, email, phone: phone || undefined, role, password, is_active: active }), "auth:userCreated");
+      void save(() => createUser({ full_name, email, ...(username && { username }), phone: phone || undefined, role, password, is_active: active }), "auth:userCreated");
     } else {
       const changeRole = !self && role !== target.role;
-      void save(() => updateUser(target.id, { full_name, email, phone, ...(changeRole && { role }) }), "auth:accountUpdated");
+      const changeUsername = username !== (target.username ?? "");
+      void save(() => updateUser(target.id, { full_name, email, ...(changeUsername && { username: username || null }), phone, ...(changeRole && { role }) }), "auth:accountUpdated");
     }
   }
 
@@ -291,6 +298,12 @@ function UserEditor({ action, self, busy, close, save }: DialogProps & { action:
           {kind !== "password" && <>
             <Label className="grid gap-2">{t("auth:name")}<Input className="cyber-input" name="name" required defaultValue={target?.full_name} /></Label>
             <Label className="grid gap-2">{t("auth:email")}<Input className="cyber-input" name="email" type="email" required defaultValue={target?.email} /></Label>
+            <div className="grid gap-1.5">
+              <Label className="grid gap-2">{t("auth:usernameOptional")}
+                <Input className="cyber-input font-mono" name="username" defaultValue={target?.username ?? ""} placeholder={t("auth:usernamePlaceholder")} autoComplete="off" />
+              </Label>
+              <p className="text-xs text-muted-foreground">{t("auth:usernameRules")}</p>
+            </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <Label className="grid gap-2">{t("auth:phoneOptional")}<Input className="cyber-input" name="phone" type="tel" defaultValue={target?.phone} /></Label>
               <div className="grid gap-2"><Label>{t("auth:userRole")}</Label>

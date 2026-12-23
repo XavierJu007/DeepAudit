@@ -24,6 +24,8 @@ from app.models import (
     CriticVerdict,
     EngineMode,
     FindingReview,
+    SecurityAuditLog,
+    User,
     VerificationTier,
 )
 from sqlalchemy.orm import Session
@@ -31,7 +33,8 @@ from sqlalchemy.orm import Session
 V1 = "009_encrypt_embedding_keys"
 V2 = "010_audit_v2_evolution"
 V12 = "012_add_user_token_version"
-HEAD = "013_shadowlens_audit_quality"
+V13 = "013_shadowlens_audit_quality"
+HEAD = "014_shadowlens_team_gov"
 LEGACY_TABLES = (
     "agent_tasks",
     "agent_findings",
@@ -526,10 +529,10 @@ def test_migration_013_round_trip_and_finding_reviews(database):
             name: [c["name"] for c in sa.inspect(conn).get_columns(name)] for name in tracked
         }
 
-    command.upgrade(config, HEAD)
+    command.upgrade(config, V13)
     with engine.connect() as conn:
         inspector = sa.inspect(conn)
-        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert MigrationContext.configure(conn).get_current_revision() == V13
         assert "finding_reviews" in inspector.get_table_names()
 
         fr_cols = {c["name"] for c in inspector.get_columns("finding_reviews")}
@@ -665,16 +668,130 @@ def test_migration_013_round_trip_and_finding_reviews(database):
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
 
     # Re-upgrade 012 -> 013 cleanly restores the schema without losing rows.
-    command.upgrade(config, HEAD)
+    command.upgrade(config, V13)
     with engine.connect() as conn:
         inspector = sa.inspect(conn)
-        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert MigrationContext.configure(conn).get_current_revision() == V13
         assert "finding_reviews" in inspector.get_table_names()
         assert conn.exec_driver_sql("SELECT count(*) FROM audit_tasks").scalar_one() == 2
         assert conn.exec_driver_sql("SELECT count(*) FROM audit_issues").scalar_one() == 2
         assert conn.exec_driver_sql("SELECT count(*) FROM agent_tasks").scalar_one() == 2
         assert conn.exec_driver_sql("SELECT count(*) FROM agent_findings").scalar_one() == 2
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+
+def test_migration_014_round_trip_and_team_governance(database):
+    engine, config = database
+    seed_v1(engine)
+    command.upgrade(config, V13)
+
+    with engine.begin() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == V13
+        assert "username" not in {c["name"] for c in inspector.get_columns("users")}
+        assert "security_audit_logs" not in inspector.get_table_names()
+        users_before = conn.exec_driver_sql(
+            "SELECT id, email, hashed_password FROM users ORDER BY id"
+        ).all()
+
+    command.upgrade(config, HEAD)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert "username" in {c["name"] for c in inspector.get_columns("users")}
+        user_indexes = {idx["name"]: idx for idx in inspector.get_indexes("users")}
+        assert "ix_users_username" in user_indexes
+        # SQLAlchemy's SQLite inspector skips expression-based partial indexes; verify via PRAGMA.
+        pragma_indexes = {
+            row[1]: row for row in conn.exec_driver_sql("PRAGMA index_list('users')").all()
+        }
+        assert "uq_users_username_lower" in pragma_indexes
+        assert pragma_indexes["uq_users_username_lower"][2] == 1
+        index_sql = conn.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_users_username_lower'"
+        ).scalar_one()
+        assert "lower(username)" in index_sql.lower()
+        assert "where username is not null" in index_sql.lower()
+
+        assert "security_audit_logs" in inspector.get_table_names()
+        log_cols = {c["name"] for c in inspector.get_columns("security_audit_logs")}
+        assert log_cols == {c.name for c in SecurityAuditLog.__table__.columns}
+        log_indexes = {idx["name"] for idx in inspector.get_indexes("security_audit_logs")}
+        assert {
+            "ix_security_audit_logs_actor_id",
+            "ix_security_audit_logs_action",
+            "ix_security_audit_logs_resource_type",
+            "ix_security_audit_logs_created_at",
+            "ix_security_audit_logs_action_created",
+        }.issubset(log_indexes)
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Multiple NULL usernames allowed; case-insensitive duplicates rejected.
+    with Session(engine) as session:
+        session.add_all(
+            [
+                User(
+                    id="u-null-1",
+                    email="null1@example.test",
+                    hashed_password="h",
+                    username=None,
+                ),
+                User(
+                    id="u-alice",
+                    email="alice@example.test",
+                    hashed_password="h",
+                    username="Alice_01",
+                ),
+                SecurityAuditLog(
+                    id="log-1",
+                    actor_id="u-alice",
+                    actor_email="alice@example.test",
+                    action="auth.login",
+                    resource_type="user",
+                    resource_id="u-alice",
+                    status="success",
+                    summary="User logged in",
+                    details={"method": "username"},
+                ),
+            ]
+        )
+        session.commit()
+
+        with pytest.raises(sa.exc.IntegrityError), session.begin_nested():
+            session.add(
+                User(
+                    id="u-alice-dup",
+                    email="alice2@example.test",
+                    hashed_password="h",
+                    username="alice_01",
+                )
+            )
+            session.flush()
+
+        log = session.get(SecurityAuditLog, "log-1")
+        assert log is not None and log.details == {"method": "username"}
+
+    # Downgrade 014 -> 013 drops security_audit_logs and users.username cleanly.
+    command.downgrade(config, V13)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == V13
+        assert "security_audit_logs" not in inspector.get_table_names()
+        assert "username" not in {c["name"] for c in inspector.get_columns("users")}
+        users_after = conn.exec_driver_sql(
+            "SELECT id, email, hashed_password FROM users WHERE id = 'owner' ORDER BY id"
+        ).all()
+        assert users_after == users_before
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Re-upgrade 013 -> 014 restores schema without losing existing users.
+    command.upgrade(config, HEAD)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert "security_audit_logs" in inspector.get_table_names()
+        assert "username" in {c["name"] for c in inspector.get_columns("users")}
+        assert conn.exec_driver_sql("SELECT count(*) FROM users").scalar_one() == 3
 
 
 @pytest.mark.parametrize(

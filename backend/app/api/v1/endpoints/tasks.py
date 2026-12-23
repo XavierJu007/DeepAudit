@@ -23,6 +23,7 @@ from app.models.audit import AuditIssue, AuditTask
 from app.models.finding_review import FindingReview
 from app.models.project import Project
 from app.models.user import User
+from app.services.audit_log_service import record_audit_event
 from app.services.report_generator import ReportGenerator
 from app.services.scanner import task_control
 
@@ -327,6 +328,17 @@ async def cancel_task(
     # 更新数据库状态
     task.status = "cancelled"
     task.completed_at = datetime.now(UTC)
+    await record_audit_event(
+        db,
+        action="task.cancel",
+        resource_type="audit_task",
+        resource_id=task.id,
+        actor=current_user,
+        status="success",
+        summary=f"取消扫描任务: {task.id}",
+        details={"project_id": task.project_id},
+        commit=False,
+    )
     await db.commit()
 
     if task_control.is_active(id):

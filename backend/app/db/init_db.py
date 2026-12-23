@@ -8,7 +8,7 @@ import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, func, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -19,6 +19,7 @@ from app.models.analysis import InstantAnalysis
 from app.models.audit import AuditIssue, AuditTask
 from app.models.project import Project
 from app.models.user import User
+from app.schemas.user import normalize_username
 
 logger = logging.getLogger(__name__)
 
@@ -475,14 +476,28 @@ async def reconcile_user_roles(db: AsyncSession) -> None:
 
 
 async def ensure_admin(db: AsyncSession) -> None:
+    try:
+        bootstrap_username = normalize_username(settings.BOOTSTRAP_ADMIN_USERNAME)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+
     async with db.begin():
         # PostgreSQL 默认使用 READ COMMITTED。串行化多个后端副本的首次初始化。
         if db.get_bind().dialect.name == "postgresql":
             await db.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
         active_admin = await db.scalar(
-            select(User.id).where(User.is_active.is_(True), User.role == "admin").limit(1)
+            select(User)
+            .where(User.is_active.is_(True), User.role == "admin")
+            .order_by(User.id)
+            .limit(1)
         )
         if active_admin is not None:
+            if bootstrap_username is not None and active_admin.username is None:
+                taken = await db.scalar(
+                    select(User.id).where(func.lower(User.username) == bootstrap_username.lower())
+                )
+                if taken is None:
+                    active_admin.username = bootstrap_username
             return
 
         email = settings.BOOTSTRAP_ADMIN_EMAIL
@@ -496,10 +511,21 @@ async def ensure_admin(db: AsyncSession) -> None:
             raise RuntimeError("管理员初始密码至少需要 12 个字符，且不能超过 72 个 UTF-8 字节")
         if await db.scalar(select(User.id).where(User.email == email)) is not None:
             raise RuntimeError("管理员初始化邮箱已被占用，请为 BOOTSTRAP_ADMIN_EMAIL 选择新邮箱")
+        if (
+            bootstrap_username is not None
+            and await db.scalar(
+                select(User.id).where(func.lower(User.username) == bootstrap_username.lower())
+            )
+            is not None
+        ):
+            raise RuntimeError(
+                "管理员初始化用户名已被占用，请为 BOOTSTRAP_ADMIN_USERNAME 选择新用户名"
+            )
 
         db.add(
             User(
                 email=email,
+                username=bootstrap_username,
                 hashed_password=get_password_hash(password),
                 full_name="Administrator",
                 role="admin",

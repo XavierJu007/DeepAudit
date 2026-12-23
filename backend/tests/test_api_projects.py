@@ -35,6 +35,7 @@ from app.api.v1.endpoints.projects import (
 )
 from app.db.base import Base
 from app.db.session import get_db
+from app.models.audit_log import SecurityAuditLog
 from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
@@ -134,7 +135,7 @@ class TestCreateProject:
 
         result = await create_project(db=db, project_in=project_in, current_user=user)
 
-        db.add.assert_called_once()
+        assert db.add.call_count == 2  # Project + SecurityAuditLog
         db.commit.assert_called_once()
         # The returned object should have been refreshed
         assert result.id == "new-proj-001"
@@ -153,9 +154,9 @@ class TestCreateProject:
 
         await create_project(db=db, project_in=project_in, current_user=user)
 
-        db.add.assert_called_once()
-        # Inspect the object passed to db.add
-        added_obj = db.add.call_args[0][0]
+        assert db.add.call_count == 2  # Project + SecurityAuditLog
+        # Inspect the Project object passed to db.add
+        added_obj = db.add.call_args_list[0].args[0]
         assert added_obj.repository_url is None
         assert added_obj.source_type == "zip"
 
@@ -179,6 +180,7 @@ async def projects_client(monkeypatch):
                     Project.__table__,
                     ProjectMember.__table__,
                     UserConfig.__table__,
+                    SecurityAuditLog.__table__,
                 ],
             )
         async with async_sessionmaker(engine, expire_on_commit=False)() as db:

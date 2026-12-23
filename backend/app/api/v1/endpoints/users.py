@@ -28,6 +28,7 @@ from app.models import (
 from app.schemas.user import User as UserSchema
 from app.schemas.user import UserCreate, UserListResponse, UserUpdate
 from app.services import zip_storage
+from app.services.audit_log_service import record_audit_event
 
 router = APIRouter()
 
@@ -38,6 +39,14 @@ async def _check_email(db: AsyncSession, email: str, user_id: str | None = None)
         query = query.where(User.id != user_id)
     if await db.scalar(query.limit(1)) is not None:
         raise HTTPException(status_code=400, detail="该邮箱已被注册")
+
+
+async def _check_username(db: AsyncSession, username: str, user_id: str | None = None) -> None:
+    query = select(User.id).where(func.lower(User.username) == username.lower())
+    if user_id is not None:
+        query = query.where(User.id != user_id)
+    if await db.scalar(query.limit(1)) is not None:
+        raise HTTPException(status_code=400, detail="该用户名已被使用")
 
 
 async def _load_user_for_change(
@@ -75,6 +84,13 @@ async def _apply_user_update(db: AsyncSession, user: User, update_data: dict) ->
             raise HTTPException(status_code=400, detail="邮箱不能为空")
         if email != user.email:
             await _check_email(db, email, user.id)
+    if "username" in update_data:
+        username = update_data["username"]
+        if isinstance(username, str):
+            username = username.strip() or None
+            update_data["username"] = username
+        if username is not None and username != user.username:
+            await _check_username(db, username, user.id)
 
     disabled = user.is_active and update_data.get("is_active") is False
     demoted = is_system_admin(user) and update_data.get("role") == "member"
@@ -109,6 +125,7 @@ async def read_users(
         filters.append(
             or_(
                 User.email.ilike(pattern, escape="\\"),
+                User.username.ilike(pattern, escape="\\"),
                 User.full_name.ilike(pattern, escape="\\"),
                 User.phone.ilike(pattern, escape="\\"),
             )
@@ -142,6 +159,9 @@ async def create_user(
     """创建新用户（仅管理员）"""
     email = user_in.email.strip()
     await _check_email(db, email)
+    username = user_in.username.strip() or None if user_in.username is not None else None
+    if username is not None:
+        await _check_username(db, username)
     supplied = user_in.model_fields_set
     role, is_superuser = resolve_system_role(
         user_in.role if "role" in supplied else None,
@@ -149,6 +169,7 @@ async def create_user(
     )
     db_user = User(
         email=email,
+        username=username,
         hashed_password=await asyncio.to_thread(security.get_password_hash, user_in.password),
         full_name=user_in.full_name,
         phone=user_in.phone,
@@ -157,6 +178,22 @@ async def create_user(
         is_superuser=is_superuser,
     )
     db.add(db_user)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="user.create",
+        resource_type="user",
+        resource_id=db_user.id,
+        actor=current_user,
+        status="success",
+        summary=f"管理员创建用户: {db_user.email}",
+        details={
+            "role": db_user.role,
+            "is_active": db_user.is_active,
+            "username": db_user.username,
+        },
+        commit=False,
+    )
     await db.commit()
     await db.refresh(db_user)
     return db_user
@@ -179,7 +216,19 @@ async def update_user_me(
     update_data = user_in.model_dump(
         exclude_unset=True, exclude={"role", "is_superuser", "is_active"}
     )
+    changed_fields = sorted(update_data.keys())
     await _apply_user_update(db, current_user, update_data)
+    await record_audit_event(
+        db,
+        action="user.update",
+        resource_type="user",
+        resource_id=current_user.id,
+        actor=current_user,
+        status="success",
+        summary=f"用户更新个人资料: {current_user.email}",
+        details={"fields": changed_fields, "self_service": True},
+        commit=False,
+    )
     await db.commit()
     await db.refresh(current_user)
     return current_user
@@ -228,7 +277,23 @@ async def update_user(
         if is_system_admin(user) and update_data.get("role") == "member":
             raise HTTPException(status_code=400, detail="不能降级自己的管理员权限")
 
+    changed_fields = sorted(update_data.keys())
     await _apply_user_update(db, user, update_data)
+    await record_audit_event(
+        db,
+        action="user.update",
+        resource_type="user",
+        resource_id=user.id,
+        actor=current_user,
+        status="success",
+        summary=f"管理员更新用户: {user.email}",
+        details={
+            "fields": changed_fields,
+            "role": user.role,
+            "is_active": user.is_active,
+        },
+        commit=False,
+    )
     await db.commit()
     await db.refresh(user)
     return user
@@ -335,7 +400,25 @@ async def delete_user(
                 detail="该用户仍有关联的项目或审计任务，建议改为禁用账户，或指定转移目标用户后再删除",
             )
         await _remove_personal_data(db, user_id)
+        target_id = user.id
+        target_email = user.email
+        target_username = user.username
         await db.delete(user)
+        await record_audit_event(
+            db,
+            action="user.delete",
+            resource_type="user",
+            resource_id=target_id,
+            actor=current_user,
+            status="success",
+            summary=f"管理员删除用户: {target_email}",
+            details={
+                "deleted_email": target_email,
+                "deleted_username": target_username,
+                "reassign_to": reassign_to,
+            },
+            commit=False,
+        )
         await db.commit()
         rollback.pop_all()
     return {"message": "用户已删除"}
@@ -352,6 +435,17 @@ async def toggle_user_status(
         raise HTTPException(status_code=400, detail="不能禁用自己的账户")
     user = await _load_user_for_change(db, user_id)
     await _apply_user_update(db, user, {"is_active": not user.is_active})
+    await record_audit_event(
+        db,
+        action="user.toggle_status",
+        resource_type="user",
+        resource_id=user.id,
+        actor=current_user,
+        status="success",
+        summary=f"管理员{'启用' if user.is_active else '禁用'}用户: {user.email}",
+        details={"is_active": user.is_active},
+        commit=False,
+    )
     await db.commit()
     await db.refresh(user)
     return user

@@ -88,7 +88,7 @@ it("shows a profile error on sign-in and returns to the original search after a 
     <Routes><Route path="/login" element={<Login />} /><Route path="*" element={<Destination />} /></Routes>
   </MemoryRouter></AuthProvider>);
   const user = userEvent.setup();
-  await user.type(screen.getByLabelText(i18n.t("auth:emailAddress")), "user@example.org");
+  await user.type(screen.getByLabelText(i18n.t("auth:emailOrUsername")), "user@example.org");
   await user.type(screen.getByLabelText(i18n.t("auth:password")), "example");
   const submit = screen.getByRole("button", { name: i18n.t("auth:signIn") });
   await user.click(submit);

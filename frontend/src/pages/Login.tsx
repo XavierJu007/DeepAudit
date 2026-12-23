@@ -8,7 +8,7 @@ import { useTheme } from "next-themes";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useLocation } from "react-router-dom";
 import { toast } from "sonner";
-import { Lock, Mail, Scale, ArrowUpRight } from "lucide-react";
+import { Lock, User, Scale, ArrowUpRight } from "lucide-react";
 import { useAuth } from "@/shared/context/AuthContext";
 import { apiClient, safeReturnTo } from "@/shared/api/serverClient";
 import { useBranding } from "@/shared/config/branding";
@@ -102,10 +102,15 @@ export default function Login() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    const identifier = email.trim();
+    if (!identifier) {
+      toast.error(translate("auth:signInFailedCheckYourEmailAndPassword"));
+      return;
+    }
     setLoading(true);
     try {
       const formData = new URLSearchParams();
-      formData.append("username", email);
+      formData.append("username", identifier);
       formData.append("password", password);
 
       const response = await apiClient.post("/auth/login", formData, {
@@ -115,7 +120,7 @@ export default function Login() {
       });
 
       if (rememberMe) {
-        localStorage.setItem("remembered_email", email);
+        localStorage.setItem("remembered_email", identifier);
       } else {
         localStorage.removeItem("remembered_email");
       }
@@ -215,20 +220,21 @@ export default function Login() {
                     htmlFor="email"
                     className="font-sans text-xs font-medium text-muted-foreground"
                   >
-                    {translate("auth:emailAddress")}
+                    {translate("auth:emailOrUsername")}
                   </Label>
                   <div className="relative">
                     <Input
                       id="email"
-                      type="email"
-                      autoComplete="email"
-                      placeholder="your@email.com"
+                      name="username"
+                      type="text"
+                      autoComplete="username"
+                      placeholder={translate("auth:emailOrUsernamePlaceholder")}
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       required
                       className="h-10 pl-10 font-sans text-sm bg-surface-sunken border-border text-foreground placeholder:text-muted-foreground"
                     />
-                    <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                    <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                   </div>
                 </div>
 

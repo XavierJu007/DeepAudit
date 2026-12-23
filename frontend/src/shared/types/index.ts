@@ -13,6 +13,7 @@ export interface Profile {
   id: string;
   phone?: string;
   email?: string;
+  username?: string | null;
   full_name?: string;
   avatar_url?: string;
   role: 'admin' | 'member';

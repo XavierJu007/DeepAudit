@@ -38,10 +38,13 @@ async def check_agent_services():
 
     # 检查 Docker/沙箱服务
     try:
-        import docker
+        from app.services.audit_engine.sandbox.client import create_docker_client
 
-        client = docker.from_env()
-        client.ping()
+        client = create_docker_client()
+        try:
+            client.ping()
+        finally:
+            client.close()
         logger.info("  - Docker 服务可用")
     except ImportError:
         issues.append("Docker Python 库未安装 (pip install docker)")

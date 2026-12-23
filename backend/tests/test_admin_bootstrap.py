@@ -19,10 +19,13 @@ def db():
 
 @pytest.fixture
 def configure(monkeypatch):
-    def set_credentials(email=None, password=None):
+    monkeypatch.setattr(bootstrap.settings, "BOOTSTRAP_ADMIN_USERNAME", None)
+
+    def set_credentials(email=None, password=None, username=None):
         monkeypatch.setattr(bootstrap.settings, "BOOTSTRAP_ADMIN_EMAIL", email)
         secret = SecretStr(password) if password is not None else None
         monkeypatch.setattr(bootstrap.settings, "BOOTSTRAP_ADMIN_PASSWORD", secret)
+        monkeypatch.setattr(bootstrap.settings, "BOOTSTRAP_ADMIN_USERNAME", username)
 
     return set_credentials
 

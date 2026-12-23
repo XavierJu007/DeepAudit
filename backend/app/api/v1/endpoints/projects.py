@@ -46,6 +46,7 @@ from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import MAX_ARCHIVE_BYTES
+from app.services.audit_log_service import record_audit_event
 from app.services.git_ssh_service import GitSSHOperations
 from app.services.scanner import (
     get_bitbucket_branches,
@@ -181,6 +182,18 @@ async def create_project(
         owner_id=current_user.id,
     )
     db.add(project)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="project.create",
+        resource_type="project",
+        resource_id=project.id,
+        actor=current_user,
+        status="success",
+        summary=f"创建项目: {project.name}",
+        details={"name": project.name, "source_type": project.source_type},
+        commit=False,
+    )
     await db.commit()
     await db.refresh(
         project, attribute_names=["id", "created_at", "updated_at", "is_active", "owner"]
@@ -401,6 +414,17 @@ async def delete_project(
 
     project.is_active = False
     project.updated_at = datetime.now(UTC)
+    await record_audit_event(
+        db,
+        action="project.delete",
+        resource_type="project",
+        resource_id=project.id,
+        actor=current_user,
+        status="success",
+        summary=f"将项目移入回收站: {project.name}",
+        details={"name": project.name, "soft_delete": True},
+        commit=False,
+    )
     await db.commit()
     return {"message": "项目已删除"}
 
@@ -420,6 +444,17 @@ async def restore_project(
 
     project.is_active = True
     project.updated_at = datetime.now(UTC)
+    await record_audit_event(
+        db,
+        action="project.restore",
+        resource_type="project",
+        resource_id=project.id,
+        actor=current_user,
+        status="success",
+        summary=f"恢复项目: {project.name}",
+        details={"name": project.name},
+        commit=False,
+    )
     await db.commit()
     return {"message": "项目已恢复"}
 
@@ -445,7 +480,21 @@ async def permanently_delete_project(
         except Exception as e:
             print(f"[Warning] 删除ZIP文件失败: {e}")
 
+    project_id = project.id
+    project_name = project.name
+    project_source_type = project.source_type
     await db.delete(project)
+    await record_audit_event(
+        db,
+        action="project.permanent_delete",
+        resource_type="project",
+        resource_id=project_id,
+        actor=current_user,
+        status="success",
+        summary=f"永久删除项目: {project_name}",
+        details={"name": project_name, "source_type": project_source_type},
+        commit=False,
+    )
     await db.commit()
     return {"message": "项目已永久删除"}
 
@@ -636,6 +685,22 @@ async def scan_project(
         scan_config=json.dumps(scan_request.dict()) if scan_request else "{}",
     )
     db.add(task)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="task.create",
+        resource_type="audit_task",
+        resource_id=task.id,
+        actor=current_user,
+        status="success",
+        summary=f"创建扫描任务: {project.name}",
+        details={
+            "project_id": project.id,
+            "task_type": task.task_type,
+            "branch_name": task.branch_name,
+        },
+        commit=False,
+    )
     await db.commit()
     await db.refresh(task)
 

@@ -8,8 +8,9 @@ import { useTheme } from "next-themes";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { User, Mail, Lock, Scale, ArrowUpRight } from "lucide-react";
+import { AtSign, User, Mail, Lock, Scale, ArrowUpRight } from "lucide-react";
 import { apiClient } from "@/shared/api/serverClient";
+import { USERNAME_PATTERN } from "@/shared/api/users";
 import { useBranding } from "@/shared/config/branding";
 import {
   DEFAULT_THEME,
@@ -60,6 +61,7 @@ export default function Register() {
   const branding = useBranding();
   const [mounted, setMounted] = useState(false);
   const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [loading, setLoading] = useState(false);
@@ -74,12 +76,18 @@ export default function Register() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    const trimmedUsername = username.trim();
+    if (trimmedUsername && !USERNAME_PATTERN.test(trimmedUsername)) {
+      toast.error(translate("auth:invalidUsername"));
+      return;
+    }
     setLoading(true);
     try {
       await apiClient.post("/auth/register", {
         email,
         password,
         full_name: fullName,
+        ...(trimmedUsername ? { username: trimmedUsername } : {}),
       });
       toast.success(translate("auth:accountCreatedSignInToContinue"));
       navigate("/login");
@@ -183,6 +191,31 @@ export default function Register() {
                     />
                     <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                   </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label
+                    htmlFor="username"
+                    className="font-sans text-xs font-medium text-muted-foreground"
+                  >
+                    {translate("auth:usernameOptional")}
+                  </Label>
+                  <div className="relative">
+                    <Input
+                      id="username"
+                      type="text"
+                      autoComplete="username"
+                      placeholder={translate("auth:usernamePlaceholder")}
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      pattern="[A-Za-z0-9_.-]{3,32}"
+                      className="h-10 pl-10 font-sans text-sm bg-surface-sunken border-border text-foreground placeholder:text-muted-foreground"
+                    />
+                    <AtSign className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {translate("auth:usernameRules")}
+                  </p>
                 </div>
 
                 <div className="space-y-1.5">

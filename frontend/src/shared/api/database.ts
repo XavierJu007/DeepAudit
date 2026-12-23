@@ -31,6 +31,30 @@ interface ProjectListParams extends ProjectFilters {
   limit?: number;
 }
 
+export interface RetentionPolicyInput {
+  task_days: number | null;
+  recycle_bin_days: number | null;
+  audit_log_days: number | null;
+}
+
+export interface RetentionCounts {
+  audit_tasks: number;
+  agent_tasks: number;
+  recycle_bin_projects: number;
+  audit_logs: number;
+}
+
+export interface RetentionPreviewResult extends RetentionCounts {
+  total: number;
+  thresholds: RetentionPolicyInput;
+}
+
+export interface RetentionExecuteResult {
+  deleted: RetentionCounts;
+  total_deleted: number;
+  thresholds: RetentionPolicyInput;
+}
+
 export const api = {
   // ==================== Project 相关方法 ====================
 
@@ -381,6 +405,16 @@ export const api = {
     };
   }> {
     const res = await apiClient.delete('/database/clear');
+    return res.data;
+  },
+
+  async previewRetention(policy: RetentionPolicyInput): Promise<RetentionPreviewResult> {
+    const res = await apiClient.post<RetentionPreviewResult>('/database/retention/preview', policy);
+    return res.data;
+  },
+
+  async executeRetention(policy: RetentionPolicyInput): Promise<RetentionExecuteResult> {
+    const res = await apiClient.post<RetentionExecuteResult>('/database/retention/execute', policy);
     return res.data;
   },
 

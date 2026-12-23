@@ -1,10 +1,26 @@
+import re
+
 from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 
 from app.core.permissions import SystemRole
 
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+
+
+def normalize_username(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not USERNAME_PATTERN.match(cleaned):
+        raise ValueError("用户名需为 3-32 位字母、数字、下划线、点或连字符")
+    return cleaned
+
 
 class UserBase(BaseModel):
     email: EmailStr | None = None
+    username: str | None = None
     is_active: bool | None = True
     is_superuser: bool = False
     full_name: str | None = None
@@ -28,6 +44,11 @@ class UserCreate(UserBase):
     role: SystemRole | None = None
     is_superuser: bool | None = None
 
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str | None) -> str | None:
+        return normalize_username(value)
+
     @field_validator("password")
     @classmethod
     def validate_password(cls, value: str) -> str:
@@ -39,6 +60,11 @@ class UserUpdate(UserBase):
     is_superuser: bool | None = None
     is_active: bool | None = None
     password: str | None = None
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str | None) -> str | None:
+        return normalize_username(value)
 
     @field_validator("password")
     @classmethod

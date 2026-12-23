@@ -26,6 +26,7 @@ import docker
 
 from . import _exec_supervisor, _work_files
 from ._workspace import project_archive
+from .client import create_docker_client
 from .models import ExecResult, SandboxSpec
 
 _SUPERVISOR_SCRIPT = Path(_exec_supervisor.__file__).read_text(encoding="utf-8")
@@ -187,7 +188,7 @@ class PersistentSandbox:
 
     def _create(self, root: Path) -> None:
         spec = self.spec
-        client = self._client = self._client or docker.from_env()
+        client = self._client = self._client or create_docker_client()
         if bool(spec.workspace_volume) != bool(spec.workspace_volume_root):
             raise ValueError("Configure both workspace_volume and workspace_volume_root")
         mount = Mount(
@@ -436,7 +437,7 @@ async def cleanup_orphaned_containers(
         raise ValueError("Expected a nonnegative maximum age")
 
     def cleanup() -> int:
-        engine = client or docker.from_env()
+        engine = client or create_docker_client()
         try:
             now = datetime.now(UTC)
             removed = 0

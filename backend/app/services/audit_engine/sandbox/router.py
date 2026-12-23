@@ -4,6 +4,7 @@ from docker.errors import ImageNotFound
 
 import docker
 
+from .client import create_docker_client
 from .models import SandboxProfile
 
 
@@ -47,7 +48,7 @@ class SandboxImageRouter:
         ):
             published = f"{repository}:{profile.value}-{tag}"
 
-        client = self._client or docker.from_env()
+        client = self._client or create_docker_client()
         try:
             for image in (profile.image, published):
                 if not image:

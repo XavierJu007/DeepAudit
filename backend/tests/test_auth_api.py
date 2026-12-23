@@ -210,7 +210,7 @@ class TestRegisterEndpoint:
         assert result.email == "new@example.com"
         assert result.full_name == "New User"
         assert result.is_active is True
-        db.add.assert_called_once()
+        assert db.add.call_count == 2  # User + SecurityAuditLog
         db.commit.assert_called_once()
 
     @pytest.mark.asyncio

@@ -69,6 +69,7 @@ from app.services.audit_engine.workspace_loader import (
     validate_branch_name,
     validate_git_url,
 )
+from app.services.audit_log_service import record_audit_event
 from app.services.git_ssh_service import run_git_clone
 
 logger = logging.getLogger(__name__)
@@ -706,6 +707,22 @@ async def create_agent_task(
         created_by=current_user.id,
     )
     db.add(task)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="agent_task.create",
+        resource_type="agent_task",
+        resource_id=task.id,
+        actor=current_user,
+        status="success",
+        summary=f"创建 Agent 审计任务: {task.name}",
+        details={
+            "project_id": project.id,
+            "engine_mode": task.engine_mode,
+            "audit_profile": task.audit_profile,
+        },
+        commit=False,
+    )
     await db.commit()
     await db.refresh(task)
 
@@ -905,6 +922,18 @@ async def cancel_agent_task(
         )
         .values(status=AgentTaskStatus.CANCELLED, completed_at=datetime.now(UTC))
     )
+    if result.rowcount:
+        await record_audit_event(
+            db,
+            action="agent_task.cancel",
+            resource_type="agent_task",
+            resource_id=task.id,
+            actor=current_user,
+            status="success",
+            summary=f"取消 Agent 审计任务: {task.name or task.id}",
+            details={"project_id": task.project_id},
+            commit=False,
+        )
     await db.commit()
     if result.rowcount and local_cancel is not None and _cancel_events.get(task_id) is local_cancel:
         request_task_cancel(task_id)
@@ -1021,6 +1050,23 @@ async def update_agent_finding(
                 to_status=finding.status,
                 note=note,
             )
+        )
+        await record_audit_event(
+            db,
+            action="finding.review",
+            resource_type="agent_finding",
+            resource_id=finding.id,
+            actor=current_user,
+            status="success",
+            summary=f"复核发现 {finding.id}: {previous_status} -> {finding.status}",
+            details={
+                "task_id": task_id,
+                "project_id": task.project_id,
+                "from_status": previous_status,
+                "to_status": finding.status,
+                "has_note": bool(note),
+            },
+            commit=False,
         )
 
     await db.flush()

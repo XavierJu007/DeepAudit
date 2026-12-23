@@ -16,8 +16,11 @@ export interface UserPage {
   limit: number;
 }
 
+export const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,32}$/;
+
 export interface CreateUserInput {
   email: string;
+  username?: string | null;
   full_name: string;
   password: string;
   phone?: string;

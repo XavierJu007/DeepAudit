@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,24 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path("scripts/check_ruff.py")
+_RUFF_LOCATION_RE = re.compile(r"^\s*-->\s+(.+):\d+:\d+$")
+
+
+def _unformatted_files(output: str) -> set[str]:
+    files: set[str] = set()
+    lines = output.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith("Would reformat: "):
+            files.add(line.removeprefix("Would reformat: ").replace("\\", "/"))
+        elif line == "unformatted: File would be reformatted" and idx + 1 < len(lines):
+            match = _RUFF_LOCATION_RE.match(lines[idx + 1])
+            if match:
+                files.add(match.group(1).replace("\\", "/"))
+                idx += 1
+        idx += 1
+    return files
 
 
 def run_check(*args: str | Path, repo: Path = ROOT) -> subprocess.CompletedProcess[str]:
@@ -57,11 +76,7 @@ def test_base_checks_added_copied_modified_and_renamed_python(repo: Path) -> Non
 
     result = run_check("--base", base, repo=repo)
     assert result.returncode == 1, result.stdout
-    assert {
-        Path(line.removeprefix("Would reformat: ")).as_posix()
-        for line in result.stdout.splitlines()
-        if line.startswith("Would reformat: ")
-    } == {
+    assert _unformatted_files(result.stdout) == {
         "backend/app/copied.py",
         "backend/app/modified.py",
         "backend/tests/nested/added file.py",
@@ -92,7 +107,7 @@ def test_empty_diff_and_exclusions(repo: Path) -> None:
     full = run_check("--all", repo=repo)
     assert full.returncode == 1, full.stdout
     assert "All checks passed!" in full.stdout
-    assert "Would reformat: backend/app/legacy.py" in full.stdout.replace("\\", "/")
+    assert _unformatted_files(full.stdout) == {"backend/app/legacy.py"}
 
 
 def test_unknown_base_returns_a_git_error(repo: Path) -> None:
@@ -102,16 +117,42 @@ def test_unknown_base_returns_a_git_error(repo: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "diagnostic"),
-    [("value = unknown_name\n", "F821"), ("value=1\n", "Would reformat:")],
+    ("output", "expected"),
+    [
+        (
+            "Would reformat: backend/app/a.py\nWould reformat: backend\\tests\\b file.py\n",
+            {"backend/app/a.py", "backend/tests/b file.py"},
+        ),
+        (
+            "unformatted: File would be reformatted\n"
+            " --> backend/app/a.py:1:6\n"
+            "  |\n"
+            "unformatted: File would be reformatted\n"
+            " --> backend\\tests\\b file.py:10:2\n",
+            {"backend/app/a.py", "backend/tests/b file.py"},
+        ),
+    ],
+)
+def test_unformatted_parser_supports_legacy_and_modern_ruff(
+    output: str, expected: set[str]
+) -> None:
+    assert _unformatted_files(output) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [("value = unknown_name\n", "lint"), ("value=1\n", "format")],
 )
 def test_explicit_file_reports_violation_without_writing(
-    tmp_path: Path, source: str, diagnostic: str
+    tmp_path: Path, source: str, kind: str
 ) -> None:
     path = write_file(tmp_path, "example.py", source)
     result = run_check("--files", path)
     assert result.returncode == 1, result.stdout
-    assert diagnostic in result.stdout
+    if kind == "lint":
+        assert "F821" in result.stdout
+    else:
+        assert {Path(p).resolve() for p in _unformatted_files(result.stdout)} == {path.resolve()}
     assert path.read_text(encoding="utf-8") == source
 
 

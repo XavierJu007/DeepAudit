@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     PUBLIC_REGISTRATION_ENABLED: bool = True
     BOOTSTRAP_ADMIN_EMAIL: EmailStr | None = None
     BOOTSTRAP_ADMIN_PASSWORD: SecretStr | None = None
+    BOOTSTRAP_ADMIN_USERNAME: str | None = None
 
     @field_validator("SECRET_KEY")
     @classmethod
@@ -161,7 +162,9 @@ class Settings(BaseSettings):
     SHADOWLENS_MASKING_FORCE_PII: bool = False
     SHADOWLENS_MASKING_ALLOW_LOCAL_BYPASS: bool = False
     SHADOWLENS_MASKING_ALLOW_CUSTOM_REGEX: bool = False
-    SHADOWLENS_SIDECAR_EGRESS_POLICY: Literal["allow", "mask_metadata", "strict_block"] = "mask_metadata"
+    SHADOWLENS_SIDECAR_EGRESS_POLICY: Literal["allow", "mask_metadata", "strict_block"] = (
+        "mask_metadata"
+    )
     SHADOWLENS_DEFAULT_MAX_COST_USD: float | None = Field(default=None, ge=0)
     SHADOWLENS_DEFAULT_MAX_RETRIES: int = Field(default=1, ge=0, le=5)
 
