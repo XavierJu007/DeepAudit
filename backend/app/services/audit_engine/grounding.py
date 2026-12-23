@@ -14,6 +14,12 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from .ast_context import (
+    AstEnrichment,
+    enrich_cross_file_context,
+    matching_defenses_for_vuln,
+)
+
 _EXCLUDED_DIRS = frozenset(
     {"node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__"}
 )
@@ -819,6 +825,10 @@ class CrossFileContext:
     defenses: list[DefenseRef] = field(default_factory=list)
     is_test_or_dead_file: bool = False
     has_external_entrypoint_caller: bool = False
+    counter_evidence: list[str] = field(default_factory=list)
+    sink_safety: list[str] = field(default_factory=list)
+    ast_summary_lines: list[str] = field(default_factory=list)
+    ast_enrichment: AstEnrichment | None = None
 
     def to_prompt_block(self, max_chars: int = 3500) -> str:
         if max_chars <= 0:
@@ -854,6 +864,10 @@ class CrossFileContext:
                 sections.append(f"  - `{d.file_path}:{d.line}` [{d.kind}] `{snippet}`")
         else:
             sections.append("- Security defenses observed: none detected")
+        if self.ast_summary_lines:
+            sections.append("- AST cross-file summary:")
+            for line in self.ast_summary_lines:
+                sections.append(f"  - {line}")
         text = "\n".join(sections)
         if len(text) <= max_chars:
             return text
@@ -1222,6 +1236,72 @@ class RepoSymbolIndex:
                         matches.append(rel)
         return list(dict.fromkeys(m for m in matches if m != importer_rel))
 
+    def _build_bounded_file_map(
+        self,
+        norm_rel: str,
+        source_text: str | None,
+        target_lines: list[str],
+        imports: list[str],
+        *,
+        max_hops: int = 3,
+        max_files: int = 80,
+    ) -> dict[str, str]:
+        """Build a bounded neighborhood file_map for AST caller/callee enrichment."""
+        file_map: dict[str, str] = {}
+        if source_text is not None:
+            file_map[norm_rel] = source_text
+        elif norm_rel in self.files:
+            file_map[norm_rel] = "\n".join(self.files[norm_rel].lines)
+        else:
+            return file_map
+
+        def _add(rel: str) -> bool:
+            if len(file_map) >= max_files or rel in file_map:
+                return False
+            fobj = self.files.get(rel)
+            if fobj is None:
+                return False
+            file_map[rel] = "\n".join(fobj.lines)
+            return True
+
+        # Local imports and 1-hop downward callees referenced in target lines.
+        for spec in imports:
+            for mod_rel in self.resolve_local_import(norm_rel, spec):
+                _add(mod_rel)
+        defined = self._defined_symbols()
+        for line in target_lines:
+            for tok in _IDENT_RE.findall(line):
+                if tok in defined:
+                    for def_rel in self.symbol_to_files.get(tok, ()):
+                        _add(def_rel)
+                        if len(file_map) >= max_files:
+                            return file_map
+
+        # Upward caller neighborhood up to max_hops.
+        frontier: list[str] = [norm_rel]
+        seen_nodes: set[str] = {norm_rel}
+        for _ in range(max(0, max_hops)):
+            next_frontier: list[str] = []
+            for cur_rel in frontier:
+                cur_file = self.files.get(cur_rel)
+                if cur_file is None:
+                    continue
+                for sym in cur_file.symbols:
+                    if len(sym) < 3 or sym.lower() in _GENERIC_SYMBOLS:
+                        continue
+                    for ref_file, _ref_line in self.token_refs.get(sym, ()):
+                        if ref_file in seen_nodes:
+                            continue
+                        seen_nodes.add(ref_file)
+                        if _add(ref_file):
+                            next_frontier.append(ref_file)
+                        if len(file_map) >= max_files:
+                            return file_map
+            frontier = next_frontier
+            if not frontier:
+                break
+        return file_map
+
     def lookup_file_context(
         self,
         rel_path: str,
@@ -1229,6 +1309,8 @@ class RepoSymbolIndex:
         *,
         max_callers: int = 6,
         max_defenses: int = 6,
+        line_start: int | None = None,
+        line_end: int | None = None,
     ) -> CrossFileContext:
         self.build()
         norm_rel = _normalize_rel_path(rel_path)
@@ -1286,7 +1368,33 @@ class RepoSymbolIndex:
         has_ep_caller = any(c.is_entrypoint and not c.is_test for c in sorted_callers)
         callers = sorted_callers[: max(0, max_callers)]
 
-        # Gather defenses: file-local first, then imported modules, then callers, then repo-wide.
+        ast_enrichment: AstEnrichment | None = None
+        ast_counter_evidence: list[str] = []
+        ast_defenses: list[DefenseRef] = []
+        if max_defenses > 0 or line_start is not None:
+            file_map = self._build_bounded_file_map(norm_rel, source_text, lines, imports)
+            ast_enrichment = enrich_cross_file_context(
+                norm_rel,
+                line_start,
+                line_end,
+                file_map,
+                symbol_index_callers=sorted_callers or None,
+                max_hops=3,
+                max_chars=2400,
+            )
+            if any(
+                ep.file_path != norm_rel and not _is_test_or_dead_path(ep.file_path)
+                for ep in ast_enrichment.entrypoints
+            ):
+                has_ep_caller = True
+            for guard in ast_enrichment.guards:
+                ast_defenses.append(
+                    DefenseRef(guard.file_path, guard.line, guard.kind, guard.detail[:200])
+                )
+                ast_counter_evidence.append(guard.format_evidence())
+
+        # Gather defenses: file-local first, then imported modules, then AST call-chain guards,
+        # then callers, then repo-wide fallback.
         ordered_defenses: list[DefenseRef] = []
         seen_def: set[tuple[str, int, str]] = set()
 
@@ -1312,6 +1420,8 @@ class RepoSymbolIndex:
                                 break
                     if len(ordered_defenses) >= max_defenses:
                         break
+            if len(ordered_defenses) < max_defenses and ast_defenses:
+                _add_defs(ast_defenses)
             if len(ordered_defenses) < max_defenses:
                 for caller in callers:
                     caller_file = self.files.get(caller.file_path)
@@ -1329,6 +1439,10 @@ class RepoSymbolIndex:
             defenses=ordered_defenses[: max(0, max_defenses)],
             is_test_or_dead_file=is_test_file,
             has_external_entrypoint_caller=has_ep_caller,
+            counter_evidence=ast_counter_evidence[:12],
+            sink_safety=list(ast_enrichment.sink_safety) if ast_enrichment else [],
+            ast_summary_lines=list(ast_enrichment.summary_lines) if ast_enrichment else [],
+            ast_enrichment=ast_enrichment,
         )
 
 
@@ -1339,6 +1453,8 @@ def build_cross_file_context_in_memory(
     index: RepoSymbolIndex,
     max_callers: int = 6,
     max_defenses: int = 6,
+    line_start: int | None = None,
+    line_end: int | None = None,
 ) -> CrossFileContext:
     """Build cross-file caller and defense context from an in-memory RepoSymbolIndex."""
     return index.lookup_file_context(
@@ -1346,6 +1462,8 @@ def build_cross_file_context_in_memory(
         source_text,
         max_callers=max_callers,
         max_defenses=max_defenses,
+        line_start=line_start,
+        line_end=line_end,
     )
 
 
@@ -1357,6 +1475,8 @@ def build_cross_file_context(
     index: RepoSymbolIndex | None = None,
     max_callers: int = 6,
     max_defenses: int = 6,
+    line_start: int | None = None,
+    line_end: int | None = None,
 ) -> CrossFileContext:
     """Build cross-file caller and defense context for a file, optionally reusing RepoSymbolIndex."""
     resolved, rel, err = _resolve_safe_path(project_root, file_path)
@@ -1373,6 +1493,8 @@ def build_cross_file_context(
         source_text,
         max_callers=max_callers,
         max_defenses=max_defenses,
+        line_start=line_start,
+        line_end=line_end,
     )
 
 
@@ -1463,6 +1585,7 @@ def evaluate_balanced_fp_gate(
     caller_checked: bool = False,
     defense_checked: bool = False,
     issue_type: str = "security",
+    vulnerability_type: str | None = None,
 ) -> FPDecision:
     """Apply Decision D2 balanced, traceable false-positive gating."""
     sev = (severity or "medium").strip().lower()
@@ -1470,6 +1593,43 @@ def evaluate_balanced_fp_gate(
     is_security = kind == "security"
     evidence = [item.strip() for item in (counter_evidence or []) if item and item.strip()]
     notes: list[str] = []
+
+    if is_security and vulnerability_type and cross_file_ctx and cross_file_ctx.ast_enrichment:
+        ast_info = cross_file_ctx.ast_enrichment
+        matched_defenses = matching_defenses_for_vuln(
+            vulnerability_type,
+            ast_info.guards,
+            ast_info.sink_safety,
+        )
+        if matched_defenses and critic_verdict != "accepted":
+            for guard in matched_defenses[:3]:
+                formatted = guard.format_evidence()
+                if formatted not in evidence:
+                    evidence.append(formatted)
+            notes.append(
+                f"concrete AST defense neutralizes {vulnerability_type}: "
+                + ", ".join(sorted({g.kind for g in matched_defenses}))
+            )
+            return FPDecision(
+                verdict="rejected_fp",
+                severity=sev,
+                counter_evidence=evidence,
+                notes=notes,
+            )
+        if matched_defenses and critic_verdict == "accepted":
+            for guard in matched_defenses[:3]:
+                formatted = guard.format_evidence()
+                if formatted not in evidence:
+                    evidence.append(formatted)
+            notes.append(
+                f"concrete AST defense observed for {vulnerability_type} while critic accepted"
+            )
+        elif ast_info.guards:
+            # Record non-neutralizing guards (e.g. auth guard on SQLi) as context only.
+            for guard in ast_info.guards[:3]:
+                formatted = guard.format_evidence()
+                if formatted not in evidence:
+                    evidence.append(formatted)
 
     is_test_or_dead = bool(is_security and cross_file_ctx and cross_file_ctx.is_test_or_dead_file)
     if (
