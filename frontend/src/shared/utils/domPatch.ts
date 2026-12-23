@@ -1,4 +1,4 @@
-const restorePatch = Symbol.for("deepaudit.restoreDomPatch");
+const restorePatch = Symbol.for("shadowlens.restoreDomPatch");
 
 function hasStaleParent(parent: Node, child: Node | null) {
   return Boolean(child && child.parentNode !== parent && child.nodeType && parent?.nodeType);
@@ -15,7 +15,7 @@ export function installDomPatch(): () => void {
   function warnOnce(method: string) {
     if (warned) return;
     warned = true;
-    globalThis.console.warn(`[DeepAudit] Skipped ${method} because a DOM node changed parents.`);
+    globalThis.console.warn(`[ShadowLens] Skipped ${method} because a DOM node changed parents.`);
   }
 
   prototype.removeChild = function <T extends Node>(this: Node, child: T): T {

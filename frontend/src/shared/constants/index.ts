@@ -97,9 +97,9 @@ export const API_ENDPOINTS = {
 
 // 本地存储键名
 export const STORAGE_KEYS = {
-  THEME: 'deepaudit-theme',
-  USER_PREFERENCES: 'deepaudit-preferences',
-  RECENT_PROJECTS: 'deepaudit-recent-projects',
+  THEME: 'shadowlens-theme',
+  USER_PREFERENCES: 'shadowlens-preferences',
+  RECENT_PROJECTS: 'shadowlens-recent-projects',
 } as const;
 
 // 导出项目类型相关常量

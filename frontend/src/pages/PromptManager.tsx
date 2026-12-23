@@ -212,7 +212,7 @@ export default function PromptManager() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -332,7 +332,7 @@ export default function PromptManager() {
                     onClick={() => openViewDialog(template)}
                     title={translate("rulesPrompts:clickToViewFullContent")}
                   >
-                    <p className="text-xs leading-relaxed text-slate-800 dark:text-emerald-400 line-clamp-3 break-words">
+                    <p className="text-xs leading-relaxed text-foreground line-clamp-3 break-words">
                       {template.content_zh || template.content_en || translate("rulesPrompts:noContent")}
                     </p>
                   </div>
@@ -422,10 +422,10 @@ export default function PromptManager() {
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="zh" className="mt-4">
-                <Textarea value={form.content_zh} onChange={e => setForm({ ...form, content_zh: e.target.value })} placeholder={translate("rulesPrompts:enterAPromptInChinese")} rows={12} className="cyber-input font-mono text-sm text-slate-800 dark:text-emerald-400" />
+                <Textarea value={form.content_zh} onChange={e => setForm({ ...form, content_zh: e.target.value })} placeholder={translate("rulesPrompts:enterAPromptInChinese")} rows={12} className="cyber-input font-mono text-sm text-foreground" />
               </TabsContent>
               <TabsContent value="en" className="mt-4">
-                <Textarea value={form.content_en} onChange={e => setForm({ ...form, content_en: e.target.value })} placeholder={translate("common:uiEnterEnglishPromptContent")} rows={12} className="cyber-input font-mono text-sm text-slate-800 dark:text-emerald-400" />
+                <Textarea value={form.content_en} onChange={e => setForm({ ...form, content_en: e.target.value })} placeholder={translate("common:uiEnterEnglishPromptContent")} rows={12} className="cyber-input font-mono text-sm text-foreground" />
               </TabsContent>
             </Tabs>
             <div className="flex items-center gap-2">
@@ -488,7 +488,7 @@ export default function PromptManager() {
               </div>
               <div className="space-y-2">
                 <Label className="text-xs font-bold text-muted-foreground uppercase">{translate("rulesPrompts:testCode")}</Label>
-                <Textarea value={testForm.code} onChange={e => setTestForm({ ...testForm, code: e.target.value })} rows={10} className="cyber-input font-mono text-sm text-slate-800 dark:text-emerald-400" />
+                <Textarea value={testForm.code} onChange={e => setTestForm({ ...testForm, code: e.target.value })} rows={10} className="cyber-input font-mono text-sm text-foreground" />
               </div>
               <Button onClick={handleTest} disabled={testing} className="w-full cyber-btn-primary h-12">
                 {testing ? (<><Loader2 className="w-4 h-4 mr-2 animate-spin" />{translate("common:analyzingProgress")}</>) : (<><Play className="w-4 h-4 mr-2" />{translate("rulesPrompts:runTest")}</>)}
@@ -654,12 +654,12 @@ export default function PromptManager() {
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="zh" className="mt-4">
-                <div className="cyber-bg-elevated text-slate-800 dark:text-emerald-400 p-4 border border-border font-mono text-sm whitespace-pre-wrap max-h-[500px] overflow-y-auto rounded">
+                <div className="bg-surface-sunken text-foreground p-4 border border-border font-mono text-sm whitespace-pre-wrap max-h-[500px] overflow-y-auto rounded">
                   {viewTemplate?.content_zh || translate("rulesPrompts:noChineseContent")}
                 </div>
               </TabsContent>
               <TabsContent value="en" className="mt-4">
-                <div className="cyber-bg-elevated text-slate-800 dark:text-emerald-400 p-4 border border-border font-mono text-sm whitespace-pre-wrap max-h-[500px] overflow-y-auto rounded">
+                <div className="bg-surface-sunken text-foreground p-4 border border-border font-mono text-sm whitespace-pre-wrap max-h-[500px] overflow-y-auto rounded">
                   {viewTemplate?.content_en || '(No English content)'}
                 </div>
               </TabsContent>

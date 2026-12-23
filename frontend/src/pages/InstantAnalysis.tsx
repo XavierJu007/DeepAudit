@@ -386,7 +386,7 @@ public class Example {
             </div>
             <span className="text-muted-foreground text-xs font-mono">{translate("common:uiLine")} {issue.line}</span>
           </div>
-          <div className="bg-slate-100 dark:bg-black/40 p-2 border border-border rounded">
+          <div className="bg-surface-sunken p-2 border border-border rounded">
             <pre className="text-xs text-emerald-700 dark:text-emerald-400 font-mono overflow-x-auto">
               <code>{issue.code_snippet}</code>
             </pre>
@@ -471,7 +471,7 @@ public class Example {
   );
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -676,7 +676,7 @@ public class Example {
               placeholder={translate("audit:pasteCodeOrUploadAFile")}
               value={code}
               onChange={(e) => setCode(e.target.value)}
-              className="min-h-[300px] font-mono text-sm cyber-bg-elevated text-slate-900 dark:text-emerald-400 border border-border p-4 focus:ring-0 focus:border-primary/50 placeholder:text-muted-foreground"
+              className="min-h-[300px] font-mono text-sm bg-surface-sunken text-foreground border border-border p-4 focus:ring-0 focus:border-primary/50 placeholder:text-muted-foreground"
               disabled={analyzing}
             />
             <div className="text-xs text-muted-foreground mt-1 font-mono text-right">

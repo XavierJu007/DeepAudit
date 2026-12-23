@@ -53,14 +53,15 @@ export function RecordFields({ record }: { record: Record<string, unknown> }) {
 const syntaxTokens = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|#.*$|\b(?:function|class|def|return|const|let|var|if|else|for|while|import|from|export|async|await|try|catch|throw|new|public|private|static|void|int|true|false|null|None|SELECT|WHERE|FROM)\b|\b\d+(?:\.\d+)?\b)/g;
 
 export function EvidenceCode({ code, start = 1, diff = false }: { code: string; start?: number; diff?: boolean }) {
-  return <pre className="max-h-80 overflow-auto rounded-lg border border-border bg-muted/50 py-2 text-xs leading-6" tabIndex={0}>
+  return <pre className="max-h-80 overflow-auto rounded-lg border border-border bg-surface-sunken py-2 text-xs leading-6" tabIndex={0}>
     <code>{code.split(/\r?\n/).map((line, index) => <span key={index} className={cn("flex min-w-max",
-      diff && line.startsWith("+") && "bg-emerald-500/10", diff && line.startsWith("-") && "bg-rose-500/10")}>
+      diff && line.startsWith("+") && "border-l-2 border-[hsl(var(--diff-add))] bg-[hsl(var(--diff-add-bg))]",
+      diff && line.startsWith("-") && "border-l-2 border-[hsl(var(--diff-remove))] bg-[hsl(var(--diff-remove-bg))]")}>
       <span aria-hidden="true" className="mr-3 inline-block w-12 shrink-0 select-none border-r border-border pr-2 text-right text-muted-foreground">{start + index}</span>
       <span className="pr-4">{line.split(syntaxTokens).map((token, part) => {
         if (part % 2 === 0) return token;
-        const color = /^['"]/.test(token) ? "text-emerald-700 dark:text-emerald-300" :
-          /^(\/\/|#)/.test(token) ? "text-muted-foreground" : "text-violet-700 dark:text-violet-300";
+        const color = /^['"]/.test(token) ? "text-[hsl(var(--diff-add))]" :
+          /^(\/\/|#)/.test(token) ? "text-muted-foreground" : "text-primary";
         return <span key={part} className={color}>{token}</span>;
       })}</span>
     </span>)}</code>

@@ -392,17 +392,16 @@ export default function TerminalProgressDialog({
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
             <DialogPortal>
-                <DialogOverlay className="bg-black/50 dark:bg-black/85 backdrop-blur-md" />
+                <DialogOverlay className="bg-black/60 backdrop-blur-md" />
                 <DialogPrimitive.Content
                     className={cn(
                         "fixed left-[50%] top-[50%] z-50 translate-x-[-50%] translate-y-[-50%]",
                         "w-[95vw] max-w-[1000px] h-[85vh] max-h-[700px]",
-                        "bg-white dark:bg-[#08090d] border border-slate-200 dark:border-[#1a2535] rounded overflow-hidden",
-                        "shadow-xl dark:shadow-[0_0_60px_rgba(0,0,0,0.8),inset_0_1px_0_rgba(255,255,255,0.02)]",
+                        "bg-card text-card-foreground border border-border rounded-lg overflow-hidden shadow-xl",
                         "data-[state=open]:animate-in data-[state=closed]:animate-out",
                         "data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
                         "data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
-                        "duration-300 font-mono"
+                        "duration-300"
                     )}
                     onPointerDownOutside={(e) => e.preventDefault()}
                     onInteractOutside={(e) => e.preventDefault()}
@@ -414,43 +413,36 @@ export default function TerminalProgressDialog({
                         </DialogPrimitive.Description>
                     </VisuallyHidden.Root>
 
-                    {/* Scanline overlay - only in dark mode */}
-                    <div className="absolute inset-0 pointer-events-none z-20 opacity-0 dark:opacity-30"
-                        style={{
-                            backgroundImage: "repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.1) 2px, rgba(0,0,0,0.1) 4px)",
-                        }}
-                    />
-
                     {/* Header */}
-                    <div className="flex items-center justify-between px-4 py-3 bg-slate-50 dark:bg-[#0a0d14] border-b border-slate-200 dark:border-[#1a2535]">
+                    <div className="flex items-center justify-between px-4 py-3 bg-surface-sunken border-b border-border">
                         <div className="flex items-center gap-3">
                             <Terminal className="w-5 h-5 text-primary" />
                             <div>
-                                <span className="text-lg font-bold uppercase tracking-[0.15em] text-slate-800 dark:text-[#f0e6d3]">AUDIT_TERMINAL</span>
-                                <span className="text-xs text-slate-500 dark:text-[#5a6577] ml-2 tracking-wider">v{version}</span>
+                                <span className="text-lg font-mono font-bold uppercase tracking-[0.15em] text-foreground">AUDIT_TERMINAL</span>
+                                <span className="text-xs font-mono text-muted-foreground ml-2 tracking-wider">v{version}</span>
                             </div>
                         </div>
 
                         <div className="flex items-center gap-4">
                             {/* 状态指示灯 */}
-                            <div className="flex items-center gap-2.5 px-3 py-1.5 bg-slate-100 dark:bg-[#060810] rounded border border-slate-200 dark:border-[#1a2535]">
+                            <div className="flex items-center gap-2.5 px-3 py-1.5 bg-background rounded border border-border">
                                 <div className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${!isCompleted && !isFailed && !isCancelled
-                                    ? 'bg-emerald-500 dark:bg-[#3dd68c] shadow-[0_0_10px_rgba(61,214,140,0.7)] animate-pulse'
-                                    : 'bg-slate-300 dark:bg-[#3a4555]'}`} />
+                                    ? 'bg-emerald-500 animate-pulse'
+                                    : 'bg-muted-foreground/30'}`} />
                                 <div className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${isFailed
-                                    ? 'bg-rose-500 dark:bg-[#f87171] shadow-[0_0_10px_rgba(248,113,113,0.7)]'
-                                    : 'bg-slate-300 dark:bg-[#3a4555]'}`} />
+                                    ? 'bg-destructive'
+                                    : 'bg-muted-foreground/30'}`} />
                                 <div className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${isCompleted
-                                    ? 'bg-cyan-500 dark:bg-[#22d3ee] shadow-[0_0_10px_rgba(34,211,238,0.7)]'
-                                    : 'bg-slate-300 dark:bg-[#3a4555]'}`} />
+                                    ? 'bg-primary'
+                                    : 'bg-muted-foreground/30'}`} />
                             </div>
 
                             <button
                                 type="button"
-                                className="w-8 h-8 flex items-center justify-center hover:bg-rose-100 dark:hover:bg-[#e53935]/20 rounded transition-all duration-200 group"
+                                className="w-8 h-8 flex items-center justify-center hover:bg-destructive/15 rounded transition-all duration-200 group"
                                 onClick={() => onOpenChange(false)}
                             >
-                                <XIcon className="w-5 h-5 text-slate-500 dark:text-[#6a7587] group-hover:text-rose-500 dark:group-hover:text-[#f87171] transition-colors" />
+                                <XIcon className="w-5 h-5 text-muted-foreground group-hover:text-destructive transition-colors" />
                             </button>
                         </div>
                     </div>
@@ -458,21 +450,21 @@ export default function TerminalProgressDialog({
                     {/* Main Content */}
                     <div className="flex h-[calc(100%-56px)]">
                         {/* Left Sidebar - Task Info */}
-                        <div className="w-48 p-4 border-r border-slate-200 dark:border-[#1a2535] bg-slate-50 dark:bg-[#060810] flex flex-col gap-4">
+                        <div className="w-48 p-4 border-r border-border bg-surface-sunken flex flex-col gap-4">
                             <div className="space-y-1.5">
-                                <div className="text-xs font-bold text-slate-500 dark:text-[#5a6577] uppercase tracking-[0.15em]">{translate("common:uiTaskID")}</div>
-                                <div className="text-xs font-mono text-primary truncate bg-white dark:bg-[#0d111a] p-2.5 rounded border border-slate-200 dark:border-[#1a2535]">
+                                <div className="text-xs font-bold text-muted-foreground uppercase tracking-[0.15em]">{translate("common:uiTaskID")}</div>
+                                <div className="text-xs font-mono text-primary truncate bg-card p-2.5 rounded border border-border">
                                     {taskId?.slice(0, 8)}...
                                 </div>
                             </div>
 
                             <div className="space-y-1.5">
-                                <div className="text-xs font-bold text-slate-500 dark:text-[#5a6577] uppercase tracking-[0.15em]">{translate("common:uiType")}</div>
-                                <div className="flex items-center gap-2 bg-white dark:bg-[#0d111a] p-2.5 rounded border border-slate-200 dark:border-[#1a2535]">
+                                <div className="text-xs font-bold text-muted-foreground uppercase tracking-[0.15em]">{translate("common:uiType")}</div>
+                                <div className="flex items-center gap-2 bg-card p-2.5 rounded border border-border">
                                     {effectiveTaskType === 'repository'
-                                        ? <Cpu className="w-3.5 h-3.5 text-cyan-600 dark:text-[#22d3ee]" />
-                                        : <HardDrive className="w-3.5 h-3.5 text-amber-600 dark:text-[#fbbf24]" />}
-                                    <span className="text-xs font-bold text-slate-700 dark:text-[#d0d8e8] uppercase tracking-wider">{effectiveTaskType.toUpperCase()}</span>
+                                        ? <Cpu className="w-3.5 h-3.5 text-brand-secondary" />
+                                        : <HardDrive className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />}
+                                    <span className="text-xs font-mono font-bold text-foreground uppercase tracking-wider">{effectiveTaskType.toUpperCase()}</span>
                                 </div>
                             </div>
 
@@ -480,7 +472,7 @@ export default function TerminalProgressDialog({
 
                             {/* Status Badge */}
                             <div className="space-y-2">
-                                <div className="text-xs font-bold text-slate-500 dark:text-[#5a6577] uppercase tracking-[0.15em]">{translate("common:uiStatus")}</div>
+                                <div className="text-xs font-bold text-muted-foreground uppercase tracking-[0.15em]">{translate("common:uiStatus")}</div>
                                 {isCancelled ? (
                                     <Badge className="w-full justify-center cyber-badge-warning">CANCELLED</Badge>
                                 ) : isCompleted ? (
@@ -496,14 +488,11 @@ export default function TerminalProgressDialog({
                         {/* Terminal Screen */}
                         <div className="flex-1 flex flex-col">
                             {/* Terminal Output */}
-                            <div className="flex-1 bg-slate-100 dark:bg-[#050608] p-4 overflow-y-auto font-mono text-sm custom-scrollbar relative">
-                                {/* Grid background - only in dark mode */}
-                                <div className="absolute inset-0 cyber-grid-subtle pointer-events-none opacity-0 dark:opacity-40" />
-
+                            <div className="flex-1 bg-background p-4 overflow-y-auto font-mono text-sm custom-scrollbar relative">
                                 <div className="relative z-10 space-y-0.5 pb-10">
                                     {logs.map((log) => (
-                                        <div key={log.id} className="flex items-start gap-3 hover:bg-slate-200/50 dark:hover:bg-[#ffffff]/[0.03] px-2 py-0.5 transition-colors group rounded">
-                                            <span className="text-slate-500 dark:text-[#4a5565] text-xs flex-shrink-0 w-20 font-mono">
+                                        <div key={log.id} className="flex items-start gap-3 hover:bg-surface-hover px-2 py-0.5 transition-colors group rounded">
+                                            <span className="text-muted-foreground/75 text-xs flex-shrink-0 w-20 font-mono">
                                                 {log.timestamp}
                                             </span>
                                             <span className={`${getLogColor(log.type)} flex-1 font-mono text-sm`}>
@@ -515,7 +504,7 @@ export default function TerminalProgressDialog({
 
                                     {!isCompleted && !isFailed && !isCancelled && (
                                         <div className="flex items-center gap-3 mt-4 px-2">
-                                            <span className="text-slate-500 dark:text-[#4a5565] text-xs w-20 font-mono">{currentTime}</span>
+                                            <span className="text-muted-foreground/75 text-xs w-20 font-mono">{currentTime}</span>
                                             <span className="text-primary animate-pulse font-bold">_</span>
                                         </div>
                                     )}
@@ -524,8 +513,8 @@ export default function TerminalProgressDialog({
                             </div>
 
                             {/* Bottom Controls */}
-                            <div className="h-14 px-4 border-t border-slate-200 dark:border-[#1a2535] bg-slate-50 dark:bg-[#0a0d14]/95 flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-[#6a7587] font-mono tracking-wide">
+                            <div className="h-14 px-4 border-t border-border bg-surface-sunken flex items-center justify-between">
+                                <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono tracking-wide">
                                     <Activity className="w-3.5 h-3.5" />
                                     <span>
                                         {isCompleted ? "TASK COMPLETED" : isFailed ? "TASK FAILED" : isCancelled ? "TASK CANCELLED" : "EXECUTING..."}
@@ -538,7 +527,7 @@ export default function TerminalProgressDialog({
                                             size="sm"
                                             variant="outline"
                                             onClick={handleCancel}
-                                            className="h-8 bg-transparent border-amber-500/40 text-amber-600 dark:text-[#fbbf24] hover:bg-amber-50 dark:hover:bg-[#fbbf24]/10 hover:border-amber-500/60 font-mono uppercase tracking-wider text-xs"
+                                            className="h-8 bg-transparent border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 hover:border-amber-500/60 font-mono uppercase tracking-wider text-xs"
                                         >
                                             <AlertTriangle className="w-3 h-3 mr-1.5" />
                                             {translate("audit:cancelTask")}
@@ -550,7 +539,7 @@ export default function TerminalProgressDialog({
                                             size="sm"
                                             variant="outline"
                                             onClick={() => window.open(`/tasks/${taskId}`, '_blank', 'noopener')}
-                                            className="h-8 bg-transparent border-slate-300 dark:border-[#6a7587]/40 text-slate-600 dark:text-[#a8b0c0] hover:bg-slate-100 dark:hover:bg-[#1a2030]/50 hover:border-slate-400 dark:hover:border-[#6a7587]/60 font-mono uppercase tracking-wider text-xs"
+                                            className="h-8 bg-transparent border-border text-muted-foreground hover:bg-surface-hover hover:text-foreground font-mono uppercase tracking-wider text-xs"
                                         >
                                             <Activity className="w-3 h-3 mr-1.5" />
                                             {translate("audit:viewTaskDetails")}

@@ -1,8 +1,6 @@
 /**
  * Agent Audit Constants
- * Shared constants for the Agent Audit page
- * Cassette Futurism / Terminal Retro aesthetic
- * Enhanced color palette for better visibility
+ * Shared semantic styling and icon definitions for the ShadowLens AgentAudit workbench.
  */
 
 import {
@@ -10,30 +8,30 @@ import {
   AlertTriangle, CircleAlert, Layers3, ClipboardList, MessageSquare, Shield, ShieldCheck
 } from "lucide-react";
 
-// ============ Severity Colors (Enhanced contrast) ============
+// ============ Severity Colors (ShadowLens semantic severity tokens) ============
 
 export const SEVERITY_COLORS: Record<string, string> = {
-  critical: "text-rose-700 dark:text-rose-300 bg-rose-500/20 border border-rose-500/40",
-  high: "text-orange-700 dark:text-orange-300 bg-orange-500/20 border border-orange-500/40",
-  medium: "text-amber-700 dark:text-amber-300 bg-amber-500/20 border border-amber-500/40",
-  low: "text-sky-700 dark:text-sky-300 bg-sky-500/20 border border-sky-500/40",
-  info: "text-foreground bg-muted/20 border border-border",
+  critical: "text-severity-critical bg-severity-critical/10 border border-severity-critical/35",
+  high: "text-severity-high bg-severity-high/10 border border-severity-high/35",
+  medium: "text-severity-medium bg-severity-medium/10 border border-severity-medium/35",
+  low: "text-severity-low bg-severity-low/10 border border-severity-low/35",
+  info: "text-severity-info bg-severity-info/10 border border-severity-info/30",
 };
 
-// ============ Log Type Configurations (Enhanced colors) ============
+// ============ Log Type Configurations ============
 
 export const LOG_TYPE_CONFIG = {
-  THINK:  { icon: Brain,         card: "border-violet-500/25 border-l-violet-500 bg-violet-500/5 text-violet-700 dark:text-violet-300" },
-  OUTPUT: { icon: MessageSquare, card: "border-violet-500/25 border-l-violet-500 bg-violet-500/5 text-violet-700 dark:text-violet-300" },
-  TOOL:   { icon: Wrench,        card: "border-amber-500/25 border-l-amber-500 bg-amber-500/5 text-amber-700 dark:text-amber-300" },
-  PHASE:  { icon: Target,        card: "border-teal-500/25 border-l-teal-500 bg-teal-500/5 text-teal-700 dark:text-teal-300" },
-  AGENT:  { icon: Zap,           card: "border-sky-500/25 border-l-sky-500 bg-sky-500/5 text-sky-700 dark:text-sky-300" },
-  VULN:   { icon: Bug,           card: "border-rose-500/35 border-l-rose-500 bg-rose-500/10 text-rose-700 dark:text-rose-300" },
-  CRITIC: { icon: Shield,        card: "border-cyan-500/30 border-l-cyan-500 bg-cyan-500/5 text-cyan-700 dark:text-cyan-300" },
+  THINK:  { icon: Brain,         card: "border-primary/25 border-l-primary bg-primary/5 text-primary" },
+  OUTPUT: { icon: MessageSquare, card: "border-primary/25 border-l-primary bg-primary/5 text-primary" },
+  TOOL:   { icon: Wrench,        card: "border-severity-medium/30 border-l-severity-medium bg-severity-medium/5 text-severity-medium" },
+  PHASE:  { icon: Target,        card: "border-brand-secondary/30 border-l-brand-secondary bg-brand-secondary/5 text-brand-secondary" },
+  AGENT:  { icon: Zap,           card: "border-severity-low/30 border-l-severity-low bg-severity-low/5 text-severity-low" },
+  VULN:   { icon: Bug,           card: "border-severity-critical/35 border-l-severity-critical bg-severity-critical/10 text-severity-critical" },
+  CRITIC: { icon: Shield,        card: "border-brand-secondary/35 border-l-brand-secondary bg-brand-secondary/5 text-brand-secondary" },
   VERIFY: { icon: ShieldCheck,   card: "border-emerald-500/30 border-l-emerald-500 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300" },
-  SLICE:  { icon: Layers3,       card: "border-indigo-500/25 border-l-indigo-500 bg-indigo-500/5 text-indigo-700 dark:text-indigo-300" },
-  BOARD:  { icon: ClipboardList, card: "border-teal-500/25 border-l-teal-500 bg-teal-500/5 text-teal-700 dark:text-teal-300" },
+  SLICE:  { icon: Layers3,       card: "border-primary/25 border-l-primary bg-primary/5 text-primary" },
+  BOARD:  { icon: ClipboardList, card: "border-brand-secondary/25 border-l-brand-secondary bg-brand-secondary/5 text-brand-secondary" },
   INFO:   { icon: Terminal,      card: "border-border border-l-muted-foreground bg-card text-muted-foreground" },
-  WARN:   { icon: AlertTriangle, card: "border-amber-500/30 border-l-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300" },
-  ERROR:  { icon: CircleAlert,   card: "border-red-500/35 border-l-red-500 bg-red-500/10 text-red-700 dark:text-red-300" },
+  WARN:   { icon: AlertTriangle, card: "border-severity-medium/35 border-l-severity-medium bg-severity-medium/10 text-severity-medium" },
+  ERROR:  { icon: CircleAlert,   card: "border-severity-critical/40 border-l-severity-critical bg-severity-critical/10 text-severity-critical" },
 };

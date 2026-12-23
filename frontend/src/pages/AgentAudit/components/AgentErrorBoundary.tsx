@@ -175,17 +175,19 @@ export class AgentErrorBoundary extends Component<Props, State> {
     }
 
     return (
-      <div className="h-screen cyber-bg-elevated flex items-center justify-center p-4">
+      <div className="h-screen bg-background text-foreground flex items-center justify-center p-4">
         <div className="w-full max-w-lg space-y-6">
           {/* Error Header */}
           <div className="flex items-center gap-4">
             <div className={cn(
-              "p-3 rounded-lg",
-              category === 'network' ? 'bg-yellow-500/10' : 'bg-red-500/10'
+              "p-3 rounded-lg border",
+              category === 'network'
+                ? 'bg-severity-medium/10 border-severity-medium/30'
+                : 'bg-severity-critical/10 border-severity-critical/30'
             )}>
               <AlertTriangle className={cn(
                 "w-8 h-8",
-                category === 'network' ? 'text-yellow-400' : 'text-red-400'
+                category === 'network' ? 'text-severity-medium' : 'text-severity-critical'
               )} />
             </div>
             <div>
@@ -195,8 +197,8 @@ export class AgentErrorBoundary extends Component<Props, State> {
           </div>
 
           {/* Error Details */}
-          <div className="cyber-dialog border border-border rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-border flex items-center gap-2">
+          <div className="bg-card border border-border rounded-lg overflow-hidden shadow-sm">
+            <div className="px-4 py-3 bg-surface-sunken border-b border-border flex items-center gap-2">
               <Terminal className="w-4 h-4 text-muted-foreground" />
               <span className="text-xs text-muted-foreground uppercase tracking-wider font-bold">
                 {i18n.t("common:uiErrorDetails")}
@@ -206,9 +208,9 @@ export class AgentErrorBoundary extends Component<Props, State> {
               {error && (
                 <div className="space-y-2">
                   <div className="flex items-start gap-2">
-                    <Bug className="w-4 h-4 text-red-400 mt-0.5 flex-shrink-0" />
+                    <Bug className="w-4 h-4 text-severity-critical mt-0.5 flex-shrink-0" />
                     <div>
-                      <p className="text-sm font-mono text-red-400">{error.name}</p>
+                      <p className="text-sm font-mono text-severity-critical">{error.name}</p>
                       <p className="text-sm text-foreground">{error.message}</p>
                     </div>
                   </div>
@@ -223,7 +225,7 @@ export class AgentErrorBoundary extends Component<Props, State> {
 
               {retryCount > 0 && (
                 <div className="text-xs text-muted-foreground">
-                  {i18n.t("common:uiRetryAttempts")} <span className="text-yellow-400">{retryCount}/{maxRetries}</span>
+                  {i18n.t("common:uiRetryAttempts")} <span className="font-mono text-severity-medium">{retryCount}/{maxRetries}</span>
                 </div>
               )}
 
@@ -233,7 +235,7 @@ export class AgentErrorBoundary extends Component<Props, State> {
                   <summary className="cursor-pointer text-muted-foreground hover:text-foreground transition-colors">
                     {i18n.t("common:uiStackTrace")}
                   </summary>
-                  <pre className="mt-2 p-3 bg-background/50 rounded text-xs text-muted-foreground overflow-auto max-h-40">
+                  <pre className="mt-2 p-3 bg-surface-sunken border border-border rounded text-xs text-muted-foreground overflow-auto max-h-40">
                     {error.stack}
                   </pre>
                 </details>
@@ -244,7 +246,7 @@ export class AgentErrorBoundary extends Component<Props, State> {
                   <summary className="cursor-pointer text-muted-foreground hover:text-foreground transition-colors">
                     {i18n.t("common:uiComponentStack")}
                   </summary>
-                  <pre className="mt-2 p-3 bg-background/50 rounded text-xs text-muted-foreground overflow-auto max-h-40">
+                  <pre className="mt-2 p-3 bg-surface-sunken border border-border rounded text-xs text-muted-foreground overflow-auto max-h-40">
                     {errorInfo.componentStack}
                   </pre>
                 </details>
@@ -258,7 +260,7 @@ export class AgentErrorBoundary extends Component<Props, State> {
               <Button
                 onClick={this.handleRetry}
                 disabled={isRetrying}
-                className="flex-1 bg-primary hover:bg-primary/90"
+                className="flex-1 bg-primary text-primary-foreground hover:bg-primary/90"
               >
                 <RefreshCw className={cn("w-4 h-4 mr-2", isRetrying && "animate-spin")} />
                 {isRetrying ? i18n.t("common:uiRetrying") : i18n.t("common:uiRetry")}
@@ -267,7 +269,7 @@ export class AgentErrorBoundary extends Component<Props, State> {
             <Button
               onClick={this.handleGoBack}
               variant="outline"
-              className="flex-1 border-border hover:bg-muted"
+              className="flex-1 border-border hover:bg-surface-hover"
             >
               <ArrowLeft className="w-4 h-4 mr-2" />
               {i18n.t("common:uiGoBack")}

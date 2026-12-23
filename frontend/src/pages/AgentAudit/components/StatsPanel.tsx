@@ -11,7 +11,7 @@ function Metric({ label, icon, children, foot, value }: {
   label: string; icon: ReactNode; children: ReactNode; foot?: ReactNode; value?: number | null;
 }) {
   const { t: translate } = useTranslation();
-  return <div className="min-w-0 rounded-lg border border-border bg-background px-2.5 py-1.5">
+  return <div className="min-w-0 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5">
     <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">{icon}{label}</div>
     <div className="mt-0.5 flex items-baseline justify-between gap-1 font-mono tabular-nums">
       <strong className="text-sm">{children}</strong>{value !== undefined && <span className="text-[11px] text-muted-foreground">{value === null ? "—" : `${value}%`}</span>}
@@ -39,13 +39,13 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
   const progress = Math.min(100, Math.max(0, Math.round(task.progress_percentage || 0)));
   const confirmed = findings?.filter(item => findingGroup(item, !v2) === "confirmed").length;
   const severities = [
-    { key: "critical", label: "CRIT", count: task.critical_count, color: "bg-rose-500" },
-    { key: "high", label: "HIGH", count: task.high_count, color: "bg-orange-500" },
-    { key: "medium", label: "MED", count: task.medium_count, color: "bg-amber-500" },
-    { key: "low", label: "LOW", count: task.low_count, color: "bg-sky-500" },
+    { key: "critical", label: "CRIT", count: task.critical_count, color: "bg-severity-critical" },
+    { key: "high", label: "HIGH", count: task.high_count, color: "bg-severity-high" },
+    { key: "medium", label: "MED", count: task.medium_count, color: "bg-severity-medium" },
+    { key: "low", label: "LOW", count: task.low_count, color: "bg-severity-low" },
   ];
   return <section aria-label={translate("common:auditProgress")} className="custom-scrollbar shrink-0 space-y-2 bg-card p-3 leading-tight lg:max-h-[42%] lg:overflow-y-auto">
-    <div className="flex items-center gap-2.5 rounded-lg border border-border bg-background p-2">
+    <div className="flex items-center gap-2.5 rounded-lg border border-border bg-surface-sunken p-2">
       <div role="progressbar" aria-label={translate("agent:taskProgress")} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} className="relative grid size-11 shrink-0 place-items-center">
         <svg aria-hidden="true" viewBox="0 0 44 44" className="absolute inset-0 size-full -rotate-90 fill-none stroke-[4]">
           <circle cx="22" cy="22" r="18" className="stroke-border" />
@@ -85,11 +85,11 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
       </Metric>
       <Metric icon={<Clock3 size={12} />} label={translate("agent:elapsedTime")} foot={v2 && task.estimated_cost_usd != null ? translate("agent:estimatedCost", { value1: task.estimated_cost_usd.toFixed(3) }) : undefined}>{elapsedTime(task, now)}</Metric>
     </div>
-    <button type="button" onClick={onFindings} aria-label={translate("agent:viewVulnerabilitiesAndEvidenceChainsBySeverity")} className="block w-full space-y-1.5 rounded-lg border border-rose-500/25 bg-rose-500/5 p-2 text-left font-mono hover:border-rose-500/50">
+    <button type="button" onClick={onFindings} aria-label={translate("agent:viewVulnerabilitiesAndEvidenceChainsBySeverity")} className="block w-full space-y-1.5 rounded-lg border border-severity-critical/30 bg-severity-critical/5 p-2 text-left font-mono transition-colors hover:border-severity-critical/50">
       <span className="flex items-center justify-between gap-1 text-[11px]">
         <strong>{translate("agent:findings")} {task.findings_count}</strong>
         <span className="text-muted-foreground">{v2 ? translate("agent:confirmed") : translate("agent:verifiedInLegacyAudit")} {confirmed ?? task.verified_count}</span>
-        {v2 && <span className="text-cyan-700 dark:text-cyan-300">{translate("agent:criticRejectedFalsePositives")} {task.findings_rejected_fp}</span>}<ArrowRight className="size-3" />
+        {v2 && <span className="text-brand-secondary">{translate("agent:criticRejectedFalsePositives")} {task.findings_rejected_fp}</span>}<ArrowRight className="size-3" />
       </span>
       <span aria-hidden="true" className="flex h-1 overflow-hidden rounded-full bg-muted">
         {severities.filter(s => s.count > 0).map(s => <span key={s.key} className={s.color} style={{ flex: s.count }} />)}

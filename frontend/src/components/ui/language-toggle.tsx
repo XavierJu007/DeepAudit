@@ -14,7 +14,7 @@ export function LanguageToggle({ compact = false }: { compact?: boolean }) {
       type="button"
       className={cn(
         button,
-        "gap-1 dark:bg-[#0a0a0a] dark:border dark:border-[#1a2535] bg-muted border border-border text-muted-foreground hover:text-primary hover:border-primary/30"
+        "gap-1 bg-surface-sunken border border-border text-muted-foreground hover:text-primary hover:border-primary/40 hover:bg-surface-hover"
       )}
       onClick={() => void i18n.changeLanguage(next)}
       aria-label={t("common:switchLanguage")}
@@ -29,7 +29,7 @@ export function LanguageToggle({ compact = false }: { compact?: boolean }) {
     <div
       role="group"
       aria-label={t("common:interfaceLanguage")}
-      className="inline-flex shrink-0 items-center gap-1 p-1 rounded-lg dark:bg-[#0a0a0a] dark:border dark:border-[#1a2535] bg-muted border border-border"
+      className="inline-flex shrink-0 items-center gap-1 p-1 rounded-lg bg-surface-sunken border border-border"
     >
       {(["zh", "en"] as const).map(language => {
         const isActive = active === language;
@@ -43,8 +43,8 @@ export function LanguageToggle({ compact = false }: { compact?: boolean }) {
             className={cn(
               button,
               isActive
-                ? "dark:bg-primary/20 dark:text-primary dark:border dark:border-primary/40 bg-white text-primary border border-primary/30 shadow-sm"
-                : "border border-transparent text-muted-foreground hover:text-foreground dark:hover:bg-white/5 hover:bg-white/50"
+                ? "bg-card text-primary border border-primary/30 shadow-sm"
+                : "border border-transparent text-muted-foreground hover:text-foreground hover:bg-surface-hover"
             )}
           >
             {labels[language]}

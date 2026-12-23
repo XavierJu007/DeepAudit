@@ -155,7 +155,42 @@ describe("workbench route", () => {
       <Suspense fallback={null}><AppRoutes /></Suspense>
     </MemoryRouter>);
     if (path.endsWith("/task")) expect(await screen.findByRole("tab", { name: "实时执行流" })).toBeVisible();
-    else expect(await screen.findByText("root@deepaudit:~#")).toBeVisible();
+    else expect(await screen.findByRole("button", { name: /发起安全审计|Start Security Audit/ })).toBeVisible();
+  });
+
+  it("renders the Optical Launchpad immediately and supports CTA and quick-command interactions", async () => {
+    const { SplashScreen } = await import("../components/SplashScreen");
+    const onComplete = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/agent-audit"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <Routes>
+          <Route path="/agent-audit" element={<SplashScreen onComplete={onComplete} />} />
+          <Route path="/audit-tasks" element={<div>Audit History Route</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const startBtn = screen.getByRole("button", { name: /发起安全审计|Start Security Audit/ });
+    expect(startBtn).toBeVisible();
+    await user.click(startBtn);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+
+    const cmdInput = screen.getByRole("textbox");
+    await user.type(cmdInput, "help{enter}");
+    expect(screen.getByText(/Available commands:/)).toBeVisible();
+
+    await user.type(cmdInput, "unknown-cmd{enter}");
+    expect(screen.getByText(/Command not found: unknown-cmd/)).toBeVisible();
+
+    await user.type(cmdInput, "clear{enter}");
+    expect(screen.queryByText(/Available commands:/)).toBeNull();
+
+    await user.type(cmdInput, "scan{enter}");
+    expect(onComplete).toHaveBeenCalledTimes(2);
+
+    await user.type(cmdInput, "recent{enter}");
+    expect(await screen.findByText("Audit History Route")).toBeVisible();
   });
 
   it("shows the rerun label on a superseded tree node", async () => {

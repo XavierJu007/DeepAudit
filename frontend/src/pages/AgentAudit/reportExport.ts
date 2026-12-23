@@ -94,7 +94,7 @@ function fenced(code: string, language = "") {
 export function filteredReportMarkdown(json: string): string {
   const { report_metadata: meta, summary, findings }: FilteredReport = JSON.parse(json);
   if (!Array.isArray(findings)) throw new Error("Missing report findings");
-  const blocks = [`# ${i18n.t("agent:securityAuditReport")}${meta?.project_name ? " — " + meta.project_name : ""}`];
+  const blocks = [`# ShadowLens — ${i18n.t("agent:securityAuditReport")}${meta?.project_name ? " — " + meta.project_name : ""}`];
   function field(label: string, value: unknown) {
     if (value != null && value !== "") blocks.push(`**${label}**: ${value}`);
   }

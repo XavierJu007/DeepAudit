@@ -25,21 +25,21 @@ export function AgentTreeNodeItem({ node, depth = 0, selectedId, onSelect, slice
     <div className={cn("rounded-md border border-border bg-card px-2 transition-colors hover:border-primary/45",
       running && "border-emerald-500/50 bg-emerald-500/10", node.status === "completed" && "border-emerald-500/30",
       superseded && "text-muted-foreground",
-      node.status === "failed" && "border-rose-500/45 bg-rose-500/5")}>
+      node.status === "failed" && "border-severity-critical/45 bg-severity-critical/10")}>
       <div className="flex items-center gap-1">
         {!!node.children?.length && <button type="button" aria-label={`${expanded ? translate("common:collapse") : translate("common:expand")} ${name}`} aria-expanded={expanded} onClick={() => setExpanded(!expanded)} className="rounded p-0.5 text-muted-foreground hover:text-primary">
           <ChevronDown className={cn("size-3.5 transition-transform", !expanded && "-rotate-90")} />
         </button>}
         <button type="button" aria-pressed={selectedId === node.agent_id} onClick={() => onSelect(node.agent_id)} title={`${name} / ${status}`}
           className="flex min-w-0 flex-1 items-center gap-2 rounded py-2 text-left font-mono">
-          <span className={cn("relative size-2 shrink-0 rounded-full bg-muted-foreground/50", (running || node.status === "completed") && "bg-emerald-500", node.status === "failed" && "bg-rose-500", superseded && "bg-slate-400")}>
+          <span className={cn("relative size-2 shrink-0 rounded-full bg-muted-foreground/50", (running || node.status === "completed") && "bg-emerald-500", node.status === "failed" && "bg-severity-critical", superseded && "bg-muted-foreground/40")}>
             {running && <span className="absolute inset-0 rounded-full bg-emerald-500 motion-safe:animate-ping" />}
           </span>
           <strong className="min-w-0 flex-1 truncate text-xs font-medium">{name}</strong><span className={superseded ? "text-[10px]" : "sr-only"}>{status}</span>
-          <span title={translate("agent:rounds", { value1: node.iterations ?? 0 })} className="inline-flex items-center gap-1 rounded border border-border bg-background px-1 text-[10px] tabular-nums text-muted-foreground">
+          <span title={translate("agent:rounds", { value1: node.iterations ?? 0 })} className="inline-flex items-center gap-1 rounded border border-border bg-surface-sunken px-1 text-[10px] tabular-nums text-muted-foreground">
             <Repeat2 className="size-3" />{node.iterations ?? 0}<span className="sr-only">{translate("agent:roundUnit")}</span>
           </span>
-          {!!node.findings_count && <span className="inline-flex items-center gap-1 rounded border border-rose-500/35 bg-rose-500/10 px-1 text-[10px] text-rose-700 dark:text-rose-300">
+          {!!node.findings_count && <span className="inline-flex items-center gap-1 rounded border border-severity-critical/35 bg-severity-critical/10 px-1 text-[10px] text-severity-critical">
             <Bug className="size-3" />{node.findings_count}<span className="sr-only">{translate("agent:findingCountUnit")}</span>
           </span>}
         </button>

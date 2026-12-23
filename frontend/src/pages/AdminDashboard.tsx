@@ -5,7 +5,7 @@ import { UserManagement } from "@/components/admin/UserManagement";
 export default function AdminDashboard() {
   const { t } = useTranslation();
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
       <div className="relative z-10 space-y-6">
         <div className="cyber-card p-0">

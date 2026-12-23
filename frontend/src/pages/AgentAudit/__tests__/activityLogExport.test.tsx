@@ -17,8 +17,9 @@ function Trace({ active = true }: { active?: boolean }) {
   const [agent, setAgent] = useState("");
   const [state] = useState(emptyTrace);
   const trace = {
-    journal: { getSnapshot: () => state, subscribe: () => () => {}, append: vi.fn() },
+    journal: { getSnapshot: () => state, subscribe: () => () => {}, append: vi.fn(), prepend: vi.fn(async () => []) },
     rows: state.rows, connection: "history" as const, error: null, retry: vi.fn(),
+    hasEarlierHistory: false, loadingEarlier: false, earlierError: null, loadEarlier: vi.fn(async () => false),
   };
   return <Tabs defaultValue="trace">
     <TraceSection active={active} tree={tree} task={audit} trace={trace} running={false}
@@ -57,7 +58,7 @@ it.each([
   });
   expect(URL.createObjectURL).toHaveBeenCalledWith(blob);
   const [link] = vi.mocked(HTMLAnchorElement.prototype.click).mock.contexts as HTMLAnchorElement[];
-  expect(link.download).toBe(`deepaudit-activity-log-abcdef01.${format === "json" ? "json" : "md"}`);
+  expect(link.download).toBe(`shadowlens-activity-log-abcdef01.${format === "json" ? "json" : "md"}`);
   expect(link.isConnected).toBe(false);
   expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:activity-log");
 });

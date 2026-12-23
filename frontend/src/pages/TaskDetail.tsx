@@ -186,7 +186,7 @@ function IssuesList({ issues, onStatusChange }: {
               <span className="text-muted-foreground text-xs font-mono">{translate("common:uiLine")} {issue.line_number}</span>
             )}
           </div>
-          <div className="bg-slate-100 dark:bg-black/40 p-2 border border-border rounded">
+          <div className="bg-surface-sunken p-2 border border-border rounded">
             <pre className="text-xs text-emerald-700 dark:text-emerald-400 font-mono overflow-x-auto">
               <code>{issue.code_snippet}</code>
             </pre>
@@ -522,7 +522,7 @@ export default function TaskDetail() {
 
   if (!task) {
     return (
-      <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono">
+      <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen">
         <div className="flex items-center space-x-4">
           <Link to="/audit-tasks">
             <Button variant="outline" size="sm" className="cyber-btn-ghost h-10 w-10 p-0">
@@ -542,7 +542,7 @@ export default function TaskDetail() {
   const progressPercentage = calculateTaskProgress(task.scanned_files, task.total_files, task.status);
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -642,7 +642,7 @@ export default function TaskDetail() {
               <Shield className="w-5 h-5 text-primary" />
               <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("audit:taskInformation")}</h3>
             </div>
-            <div className="p-6 space-y-4 font-mono">
+            <div className="p-6 space-y-4">
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <p className="text-xs font-bold text-muted-foreground uppercase mb-1">{translate("audit:taskType")}</p>
@@ -721,7 +721,7 @@ export default function TaskDetail() {
               <FileText className="w-5 h-5 text-primary" />
               <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("common:projectInformation")}</h3>
             </div>
-            <div className="p-6 space-y-4 font-mono">
+            <div className="p-6 space-y-4">
               {task.project ? (
                 <>
                   <div>

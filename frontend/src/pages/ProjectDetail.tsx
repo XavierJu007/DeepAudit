@@ -581,7 +581,7 @@ export default function ProjectDetail() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -646,7 +646,7 @@ export default function ProjectDetail() {
                 <Terminal className="w-5 h-5 text-primary" />
                 <h3 className="section-title">{translate("common:projectInformation")}</h3>
               </div>
-              <div className="space-y-4 font-mono">
+              <div className="space-y-4">
                 <div className="space-y-3">
                   {project.repository_url && (
                     <div className="flex items-center justify-between">

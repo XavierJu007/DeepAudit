@@ -50,6 +50,10 @@ it("exports raw HTML as text and removes javascript links while preserving safe 
   expect(report.body.textContent).toContain(rawScript);
   expect(report.body.textContent).toContain("unsafe");
   expect(html).not.toMatch(/javascript:/i);
+  expect(html).toContain("ShadowLens");
+  expect(html).toContain("prefers-color-scheme: dark");
+  expect(html).not.toMatch(/DeepAudit|#ff6b2c/i);
+  expect(report.querySelector("header svg")).not.toBeNull();
   expect(report.querySelector('a[href="https://example.org/guide"]')?.textContent).toBe("reference");
 });
 
@@ -104,7 +108,7 @@ it("revokes stale previews and uses the selected options for copy, downloads and
     const downloaded = new Promise(resolve => { reader.onload = () => resolve(reader.result); });
     reader.readAsText(download.mock.lastCall![0]);
     expect(await downloaded).toBe(content);
-    expect(filename).toBe("audit_report." + (format === "Markdown" ? "md" : format.toLowerCase()));
+    expect(filename).toBe("shadowlens-report." + (format === "Markdown" ? "md" : format.toLowerCase()));
     if (format === "HTML") {
       await user.click(screen.getByRole("button", { name: /PDF/ }));
       const frame = document.querySelector("iframe");

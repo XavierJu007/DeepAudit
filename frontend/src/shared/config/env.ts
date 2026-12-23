@@ -11,7 +11,7 @@ import { apiBaseUrl } from "./runtimeConfig";
 // ==================== 应用配置 ====================
 export const env = {
   // 应用ID
-  APP_ID: import.meta.env.VITE_APP_ID || 'deepaudit',
+  APP_ID: import.meta.env.VITE_APP_ID || 'shadowlens',
   
   // API 基础URL
   get API_BASE_URL() { return apiBaseUrl; },

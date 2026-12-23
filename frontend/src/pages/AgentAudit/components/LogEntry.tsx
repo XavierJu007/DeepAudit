@@ -19,9 +19,9 @@ const eventTags: Record<string, keyof typeof LOG_TYPE_CONFIG> = {
 };
 
 const toolStates = {
-  running: { label: "Running", icon: Loader2, color: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300" },
+  running: { label: "Running", icon: Loader2, color: "border-severity-medium/35 bg-severity-medium/10 text-severity-medium" },
   completed: { label: "Done", icon: CheckCircle2, color: "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" },
-  failed: { label: "Failed", icon: XCircle, color: "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300" },
+  failed: { label: "Failed", icon: XCircle, color: "border-severity-critical/35 bg-severity-critical/10 text-severity-critical" },
 };
 
 const timeOptions = { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" } as const;
@@ -111,13 +111,13 @@ export const LogEntry = memo(function LogEntry({ row, call, agentId, agentName, 
       </div>
     </div>
     {thought && <div className="relative mx-3 mb-3">
-      <span aria-hidden="true" className="absolute inset-y-0 left-0 w-0.5 rounded-full bg-violet-500/60" />
+      <span aria-hidden="true" className="absolute inset-y-0 left-0 w-0.5 rounded-full bg-primary/60" />
       <p className="whitespace-pre-wrap break-words pl-3.5 text-sm leading-relaxed text-foreground">{thought.text}
-        {thought.streaming && <span aria-label={translate("agent:streaming")} className="audit-cursor ml-1 inline-block h-4 w-1.5 rounded-sm bg-violet-500 align-middle" />}
+        {thought.streaming && <span aria-label={translate("agent:streaming")} className="audit-cursor ml-1 inline-block h-4 w-1.5 rounded-sm bg-primary align-middle" />}
       </p>
     </div>}
     {open && expandable && <div id={detailId} className="mx-3 mb-3 overflow-hidden rounded-md border border-border bg-card text-foreground motion-safe:animate-in motion-safe:fade-in-0">
-      <div className="break-words border-b border-border bg-muted/50 px-3 py-1 font-mono text-[11px] tracking-wider text-muted-foreground">{call ? "Input / Output" : title}</div>
+      <div className="break-words border-b border-border bg-surface-sunken px-3 py-1 font-mono text-[11px] tracking-wider text-muted-foreground">{call ? "Input / Output" : title}</div>
       {call ? <dl className="space-y-2 p-3 font-mono text-xs">
         <dt className="text-muted-foreground">Input</dt><dd><LogContent text={call.input} /></dd>
         <dt className="text-muted-foreground">Output</dt><dd><LogContent text={call.output} /></dd>

@@ -1,8 +1,7 @@
 /**
- * Report Export Dialog Component - Enhanced Version
- * Full-featured report export with preview and multi-format support
- * Deep UI/UX optimization with modern design patterns
- * Cassette futurism aesthetic with glassmorphism accents
+ * Report Export Dialog Component
+ * Multi-format security audit report export (Markdown, JSON, standalone HTML/PDF)
+ * aligned with ShadowLens semantic tokens and publication-grade offline HTML output.
  */
 
 import { useTranslation } from "react-i18next";
@@ -84,8 +83,8 @@ const FORMAT_CONFIG: Record<ReportFormat, {
     icon: <FileText className="w-5 h-5" />,
     extension: ".md",
     mime: "text/markdown",
-    color: "text-sky-600 dark:text-sky-400",
-    bgColor: "bg-sky-100 dark:bg-sky-500/10 border-sky-300 dark:border-sky-500/30",
+    color: "text-primary",
+    bgColor: "bg-primary/10 border-primary/30",
   },
   json: {
     label: "JSON",
@@ -93,8 +92,8 @@ const FORMAT_CONFIG: Record<ReportFormat, {
     icon: <FileJson className="w-5 h-5" />,
     extension: ".json",
     mime: "application/json",
-    color: "text-amber-600 dark:text-amber-400",
-    bgColor: "bg-amber-100 dark:bg-amber-500/10 border-amber-300 dark:border-amber-500/30",
+    color: "text-severity-medium",
+    bgColor: "bg-severity-medium/10 border-severity-medium/30",
   },
   html: {
     label: "HTML",
@@ -102,10 +101,18 @@ const FORMAT_CONFIG: Record<ReportFormat, {
     icon: <FileCode className="w-5 h-5" />,
     extension: ".html",
     mime: "text/html",
-    color: "text-emerald-600 dark:text-emerald-400",
-    bgColor: "bg-emerald-100 dark:bg-emerald-500/10 border-emerald-300 dark:border-emerald-500/30",
+    color: "text-brand-secondary",
+    bgColor: "bg-brand-secondary/10 border-brand-secondary/30",
   },
 };
+
+const SHADOWLENS_REPORT_MARK_SVG = (size: number) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">` +
+  `<path d="M 6.71 30.60 A 17 17 0 0 1 30.60 6.71 L 28.04 9.28 A 13.4 13.4 0 0 0 9.28 28.04 Z" fill="currentColor"/>` +
+  `<path d="M 33.29 9.40 A 17 17 0 0 1 9.40 33.29 L 11.96 30.72 A 13.4 13.4 0 0 0 30.72 11.96 Z" fill="currentColor"/>` +
+  `<path d="M 20 10.2 A 9.8 9.8 0 1 0 29.8 20 A 8.95 8.95 0 1 1 20 10.2 Z" fill="currentColor" fill-opacity="0.65"/>` +
+  `<path d="M 20 14.2 Q 20.8 19.2 25.8 20 Q 20.8 20.8 20 25.8 Q 19.2 20.8 14.2 20 Q 19.2 19.2 20 14.2 Z" fill="var(--sl-secondary)"/>` +
+  `</svg>`;
 
 // ============ Helper Functions ============
 
@@ -141,11 +148,11 @@ const safeReportUrl = (href?: string | null): string | null => {
 };
 
 // 获取安全评分颜色
-function getScoreColor(score: number): { text: string; bg: string; glow: string } {
-  if (score >= 80) return { text: "text-emerald-600 dark:text-emerald-400", bg: "stroke-emerald-500", glow: "" };
-  if (score >= 60) return { text: "text-amber-600 dark:text-amber-400", bg: "stroke-amber-500", glow: "" };
-  if (score >= 40) return { text: "text-orange-600 dark:text-orange-400", bg: "stroke-orange-500", glow: "" };
-  return { text: "text-rose-600 dark:text-rose-400", bg: "stroke-rose-500", glow: "" };
+function getScoreColor(score: number): { text: string; bg: string } {
+  if (score >= 80) return { text: "text-emerald-600 dark:text-emerald-400", bg: "stroke-emerald-500" };
+  if (score >= 60) return { text: "text-severity-medium", bg: "stroke-severity-medium" };
+  if (score >= 40) return { text: "text-severity-high", bg: "stroke-severity-high" };
+  return { text: "text-severity-critical", bg: "stroke-severity-critical" };
 }
 
 // ============ Sub Components ============
@@ -179,7 +186,7 @@ const CircularProgress = memo(function CircularProgress({
           fill="none"
           stroke="currentColor"
           strokeWidth={strokeWidth}
-          className="text-slate-300 dark:text-slate-700"
+          className="text-border"
         />
         {/* Progress circle */}
         <circle
@@ -191,11 +198,11 @@ const CircularProgress = memo(function CircularProgress({
           strokeDasharray={circumference}
           strokeDashoffset={offset}
           strokeLinecap="round"
-          className={`${colors.bg} ${colors.glow} transition-all duration-1000 ease-out`}
+          className={`${colors.bg} transition-all duration-700 ease-out`}
         />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className={`text-xl font-bold font-mono ${colors.text}`}>
+        <span className={`text-xl font-bold font-mono tabular-nums ${colors.text}`}>
           {value.toFixed(0)}
         </span>
         <span className="text-[8px] text-muted-foreground uppercase tracking-wider">{translate("agent:points")}</span>
@@ -223,15 +230,15 @@ const EnhancedStatsPanel = memo(function EnhancedStatsPanel({
       label: translate("agent:totalVulnerabilities"),
       value: totalFindings,
       color: "text-foreground",
-      iconColor: "text-rose-600 dark:text-rose-400",
+      iconColor: "text-severity-critical",
       trend: totalFindings > 0 ? "up" : null,
     },
     {
       icon: <AlertTriangle className="w-4 h-4" />,
       label: translate("agent:highSeverityIssues"),
       value: criticalAndHigh,
-      color: criticalAndHigh > 0 ? "text-rose-600 dark:text-rose-400" : "text-muted-foreground",
-      iconColor: "text-orange-600 dark:text-orange-400",
+      color: criticalAndHigh > 0 ? "text-severity-critical" : "text-muted-foreground",
+      iconColor: "text-severity-high",
       trend: criticalAndHigh > 0 ? "critical" : null,
     },
     {
@@ -247,8 +254,8 @@ const EnhancedStatsPanel = memo(function EnhancedStatsPanel({
   return (
     <div className="flex items-stretch gap-4">
       {/* 环形安全评分 */}
-      <div className="flex items-center justify-center p-3 rounded-xl bg-gradient-to-br from-muted to-background border border-border backdrop-blur-sm">
-        {score == null ? translate("agent:unscored") : <CircularProgress value={score} size={72} strokeWidth={5} />}
+      <div className="flex items-center justify-center p-3 rounded-xl bg-surface-sunken border border-border">
+        {score == null ? <span className="text-xs text-muted-foreground">{translate("agent:unscored")}</span> : <CircularProgress value={score} size={72} strokeWidth={5} />}
       </div>
 
       {/* 统计数字网格 */}
@@ -256,10 +263,10 @@ const EnhancedStatsPanel = memo(function EnhancedStatsPanel({
         {stats.map((stat, index) => (
           <div
             key={index}
-            className="relative p-3 rounded-xl bg-gradient-to-br from-muted/40 to-background/40 border border-border backdrop-blur-sm group hover:border-border transition-all duration-300"
+            className="relative p-3 rounded-xl bg-surface-sunken border border-border transition-colors"
           >
             <div className="flex items-center gap-2 mb-1.5">
-              <div className={`${stat.iconColor} opacity-80`}>
+              <div className={stat.iconColor}>
                 {stat.icon}
               </div>
               <span className="text-xs text-muted-foreground uppercase tracking-wider font-medium">
@@ -267,16 +274,13 @@ const EnhancedStatsPanel = memo(function EnhancedStatsPanel({
               </span>
             </div>
             <div className="flex items-baseline gap-1">
-              <span className={`text-2xl font-bold font-mono ${stat.color}`}>
+              <span className={`text-2xl font-bold font-mono tabular-nums ${stat.color}`}>
                 {stat.value}
               </span>
               {stat.trend === "critical" && stat.value > 0 && (
-                <Zap className="w-3 h-3 text-rose-600 dark:text-rose-400" />
+                <Zap className="w-3 h-3 text-severity-critical" />
               )}
             </div>
-
-            {/* 悬浮光效 */}
-            <div className="absolute inset-0 rounded-xl bg-gradient-to-r from-primary/0 via-primary/5 to-primary/0 opacity-0 group-hover:opacity-100 transition-opacity duration-500" />
           </div>
         ))}
       </div>
@@ -307,7 +311,7 @@ const FormatSelector = memo(function FormatSelector({
               relative w-full px-3 py-2.5 rounded-xl border transition-all duration-200 text-left flex items-center gap-3 group
               ${isActive
                 ? `${config.bgColor} border-opacity-100 shadow-sm`
-                : "bg-muted border-border hover:bg-muted/80"
+                : "bg-surface-sunken border-border hover:bg-surface-hover"
               }
             `}
           >
@@ -459,23 +463,16 @@ const MarkdownPreview = memo(function MarkdownPreview({
       if (line.startsWith("```")) {
         if (inCodeBlock) {
           elements.push(
-            <div key={`code-${index}`} className="my-4 rounded-xl bg-card border border-border/50 overflow-hidden shadow-lg">
-              <div className="flex items-center justify-between px-4 py-2 bg-gradient-to-r from-muted to-muted/40 border-b border-border/50">
-                <div className="flex items-center gap-2">
-                  <div className="flex gap-1.5">
-                    <div className="w-2.5 h-2.5 rounded-full bg-rose-500/80" />
-                    <div className="w-2.5 h-2.5 rounded-full bg-amber-500/80" />
-                    <div className="w-2.5 h-2.5 rounded-full bg-emerald-500/80" />
-                  </div>
-                  <span className="text-xs text-muted-foreground uppercase tracking-wider font-mono ml-2">
-                    {codeLanguage || "code"}
-                  </span>
-                </div>
+            <div key={`code-${index}`} className="my-4 rounded-xl bg-surface-sunken border border-border overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-2 bg-card border-b border-border">
+                <span className="text-xs text-muted-foreground uppercase tracking-wider font-mono">
+                  {codeLanguage || "code"}
+                </span>
                 <Terminal className="w-3.5 h-3.5 text-muted-foreground" />
               </div>
               <div className="relative">
                 {/* 行号 */}
-                <div className="absolute left-0 top-0 bottom-0 w-10 bg-background border-r border-border select-none">
+                <div className="absolute left-0 top-0 bottom-0 w-10 bg-card/60 border-r border-border select-none">
                   <div className="p-3 text-xs font-mono text-muted-foreground leading-5">
                     {codeContent.map((_, i) => (
                       <div key={i}>{i + 1}</div>
@@ -605,7 +602,7 @@ const MarkdownPreview = memo(function MarkdownPreview({
   };
 
   return (
-    <div className="prose prose-invert max-w-none">
+    <div className="max-w-none">
       {renderMarkdown(content)}
     </div>
   );
@@ -813,166 +810,234 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     const mediumCount = task.medium_count || 0;
     const lowCount = task.low_count || 0;
     const verifiedCount = task.verified_count || 0;
-    const reportTitle = translate("agent:securityAuditReport");
-    const taskName = exportOptions.includeMetadata ? escapeHtml(formatTitle(task.name || "") || `Task ${task.id.slice(0, 8)}`) : "";
-    const generateDate = new Date().toLocaleString(uiLocale(), {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
+    const reportTitle = escapeHtml(translate("agent:securityAuditReport"));
+    const taskName = exportOptions.includeMetadata
+      ? escapeHtml(formatTitle(task.name || "") || `Task ${task.id.slice(0, 8)}`)
+      : "";
+    const generateDate = escapeHtml(
+      new Date().toLocaleString(uiLocale(), {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+    );
 
-    // 计算评分等级和颜色
     const getScoreGrade = (s: number) => {
-      if (s >= 90) return { grade: 'A', color: '#10b981', bg: 'rgba(16, 185, 129, 0.1)' };
-      if (s >= 80) return { grade: 'B', color: '#22c55e', bg: 'rgba(34, 197, 94, 0.1)' };
-      if (s >= 70) return { grade: 'C', color: '#eab308', bg: 'rgba(234, 179, 8, 0.1)' };
-      if (s >= 60) return { grade: 'D', color: '#f97316', bg: 'rgba(249, 115, 22, 0.1)' };
-      return { grade: 'F', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.1)' };
+      if (s >= 90) return { grade: "A", tone: "grade-a" };
+      if (s >= 80) return { grade: "B", tone: "grade-b" };
+      if (s >= 70) return { grade: "C", tone: "grade-c" };
+      if (s >= 60) return { grade: "D", tone: "grade-d" };
+      return { grade: "F", tone: "grade-f" };
     };
-    const scoreInfo = score == null ? { grade: translate("agent:unscored"), color: "#64748b", bg: "transparent" } : getScoreGrade(score);
+    const scoreInfo =
+      score == null
+        ? { grade: escapeHtml(translate("agent:unscored")), tone: "grade-none" }
+        : getScoreGrade(score);
 
-    // SVG 圆环进度条
-    const circumference = 2 * Math.PI * 40; // r=40 (smaller)
-    const strokeDashoffset = circumference - ((score ?? 0) / 100) * circumference;
+    const ringRadius = 23;
+    const circumference = 2 * Math.PI * ringRadius;
+    const clampedScore = Math.max(0, Math.min(100, score ?? 0));
+    const strokeDashoffset = circumference - (clampedScore / 100) * circumference;
+
+    const scoreLabel = escapeHtml(translate("common:securityScore"));
+    const totalLabel = escapeHtml(translate("agent:total"));
+    const criticalLabel = escapeHtml(translate("common:critical"));
+    const highLabel = escapeHtml(translate("agent:highSeverity"));
+    const mediumLabel = escapeHtml(translate("agent:medium"));
+    const lowLabel = escapeHtml(translate("agent:low"));
+    const verificationLabel = escapeHtml(translate("agent:verification"));
+    const distributionLabel = escapeHtml(translate("agent:distribution"));
 
     return `<!DOCTYPE html>
-<html lang="${uiLocale()}">
+<html lang="${escapeHtml(uiLocale())}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${reportTitle}${taskName ? " - " + taskName : ""}</title>
+  <title>ShadowLens — ${reportTitle}${taskName ? " — " + taskName : ""}</title>
   <style>
     :root {
-      --bg-body: #06060a;
-      --bg-primary: #0a0a0f;
-      --bg-secondary: #0f0f15;
-      --bg-tertiary: #16161f;
-      --bg-card: #12121a;
-      --text-primary: #f8fafc;
-      --text-secondary: #94a3b8;
-      --text-muted: #64748b;
-      --accent: #ff6b2c;
-      --accent-glow: rgba(255, 107, 44, 0.2);
-      --border: #1e293b;
-      --border-light: #334155;
-      --success: #10b981;
-      --critical: #dc2626;
-      --critical-bg: rgba(220, 38, 38, 0.12);
-      --high: #f97316;
-      --high-bg: rgba(249, 115, 22, 0.1);
-      --medium: #eab308;
-      --medium-bg: rgba(234, 179, 8, 0.08);
-      --low: #3b82f6;
-      --low-bg: rgba(59, 130, 246, 0.08);
-      --info: #6366f1;
-      --info-bg: rgba(99, 102, 241, 0.08);
-      --code-bg: #0d1117;
+      color-scheme: light dark;
+      --sl-bg: #f6f7fa;
+      --sl-surface: #ffffff;
+      --sl-sunken: #eff2f6;
+      --sl-border: #dce1ea;
+      --sl-border-strong: #bcc5d4;
+      --sl-ink: #171e2b;
+      --sl-ink-secondary: #3c4658;
+      --sl-ink-muted: #596579;
+      --sl-accent: #4356c8;
+      --sl-accent-soft: rgba(67, 86, 200, 0.08);
+      --sl-secondary: #08768c;
+      --sl-success: #166d46;
+      --sl-success-bg: #e7f7ef;
+      --sl-success-border: #b4e3cb;
+      --sl-critical: #b4233b;
+      --sl-critical-bg: #fdecee;
+      --sl-critical-border: #f5c2ca;
+      --sl-high: #a14212;
+      --sl-high-bg: #fff1e8;
+      --sl-high-border: #f4ccb3;
+      --sl-medium: #805a00;
+      --sl-medium-bg: #fef7e0;
+      --sl-medium-border: #edd89a;
+      --sl-low: #1858ad;
+      --sl-low-bg: #eaf3ff;
+      --sl-low-border: #bdd7f7;
+      --sl-info: #4f5d73;
+      --sl-info-bg: #f1f4f8;
+      --sl-info-border: #d4dce6;
+      --sl-code-bg: #f4f6fa;
+      --sl-code-ink: #1e2636;
+      --sl-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px -16px rgba(15, 23, 42, 0.12);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sl-bg: #0b0d13;
+        --sl-surface: #12151e;
+        --sl-sunken: #080a0f;
+        --sl-border: #272d3a;
+        --sl-border-strong: #414a5d;
+        --sl-ink: #e8ecf4;
+        --sl-ink-secondary: #c2cad8;
+        --sl-ink-muted: #9aa5b8;
+        --sl-accent: #99a9ff;
+        --sl-accent-soft: rgba(153, 169, 255, 0.12);
+        --sl-secondary: #76d8ec;
+        --sl-success: #7ad8a7;
+        --sl-success-bg: rgba(122, 216, 167, 0.12);
+        --sl-success-border: rgba(122, 216, 167, 0.32);
+        --sl-critical: #ff7085;
+        --sl-critical-bg: rgba(255, 112, 133, 0.14);
+        --sl-critical-border: rgba(255, 112, 133, 0.34);
+        --sl-high: #ff9c6b;
+        --sl-high-bg: rgba(255, 156, 107, 0.14);
+        --sl-high-border: rgba(255, 156, 107, 0.34);
+        --sl-medium: #ebd06b;
+        --sl-medium-bg: rgba(235, 208, 107, 0.12);
+        --sl-medium-border: rgba(235, 208, 107, 0.32);
+        --sl-low: #85bfff;
+        --sl-low-bg: rgba(133, 191, 255, 0.12);
+        --sl-low-border: rgba(133, 191, 255, 0.32);
+        --sl-info: #adb6c7;
+        --sl-info-bg: rgba(173, 182, 199, 0.12);
+        --sl-info-border: rgba(173, 182, 199, 0.28);
+        --sl-code-bg: #0a0c12;
+        --sl-code-ink: #dfe6f3;
+        --sl-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -18px rgba(0, 0, 0, 0.55);
+      }
     }
 
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     html { scroll-behavior: smooth; }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      background: var(--bg-body);
-      color: var(--text-secondary);
-      line-height: 1.6;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--sl-bg);
+      color: var(--sl-ink-secondary);
+      line-height: 1.65;
       font-size: 14px;
+      -webkit-font-smoothing: antialiased;
     }
 
-    .container { max-width: 900px; margin: 0 auto; padding: 0 1.5rem; }
+    .container { max-width: 920px; margin: 0 auto; padding: 0 1.5rem; }
 
-    /* Header */
+    /* Publication Header */
     .header {
-      background: linear-gradient(135deg, var(--bg-primary), var(--bg-secondary));
-      border-bottom: 1px solid var(--border);
+      background: var(--sl-surface);
+      border-bottom: 1px solid var(--sl-border);
       padding: 1.25rem 0;
-      position: relative;
-    }
-
-    .header::before {
-      content: "";
-      position: absolute;
-      top: -50%;
-      right: -10%;
-      width: 300px;
-      height: 300px;
-      background: radial-gradient(circle, var(--accent-glow) 0%, transparent 70%);
-      pointer-events: none;
     }
 
     .header-content {
-      position: relative;
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 1rem;
     }
 
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 0.5rem;
+      color: var(--sl-ink);
+      flex-shrink: 0;
     }
 
-    .brand-logo {
-      width: 28px;
-      height: 28px;
-      background: linear-gradient(135deg, var(--accent), #ff8f5a);
-      border-radius: 6px;
-      display: flex;
+    .brand-mark {
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-weight: 800;
-      font-size: 0.9rem;
-      color: white;
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      border: 1px solid var(--sl-border);
+      background: var(--sl-sunken);
+      color: var(--sl-ink);
     }
 
-    .brand-text { font-size: 1rem; font-weight: 700; color: var(--text-primary); }
+    .brand-text {
+      font-size: 0.95rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--sl-ink);
+    }
+
+    .brand-text span { color: var(--sl-accent); }
 
     .header-title {
-      font-size: 1.25rem;
+      font-size: 1.15rem;
       font-weight: 700;
-      color: var(--text-primary);
+      color: var(--sl-ink);
       text-align: center;
       flex: 1;
-      margin: 0 1rem;
+      min-width: 0;
+      margin: 0;
+      padding: 0;
+      border: none;
+      letter-spacing: -0.015em;
+      overflow-wrap: anywhere;
     }
 
     .header-meta {
       text-align: right;
-      font-size: 0.7rem;
-      color: var(--text-muted);
+      font-size: 0.75rem;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      color: var(--sl-ink-muted);
+      flex-shrink: 0;
     }
 
-    /* Stats Section */
+    /* Executive Summary Strip */
     .stats-section {
-      padding: 1rem 0;
-      background: var(--bg-primary);
-      border-bottom: 1px solid var(--border);
+      padding: 1.15rem 0 0.85rem;
+      background: var(--sl-surface);
+      border-bottom: 1px solid var(--sl-border);
     }
 
     .stats-grid {
       display: flex;
-      align-items: center;
-      gap: 1.25rem;
+      align-items: stretch;
+      gap: 1rem;
     }
 
     .score-ring-container {
       display: flex;
       align-items: center;
-      gap: 0.75rem;
+      gap: 0.85rem;
       padding: 0.75rem 1rem;
-      background: var(--bg-card);
-      border-radius: 12px;
-      border: 1px solid var(--border);
+      background: var(--sl-sunken);
+      border-radius: 10px;
+      border: 1px solid var(--sl-border);
+      flex-shrink: 0;
     }
 
     .score-ring {
       position: relative;
       width: 56px;
       height: 56px;
+      flex-shrink: 0;
     }
 
     .score-ring svg {
@@ -981,16 +1046,22 @@ export const ReportExportDialog = memo(function ReportExportDialog({
       height: 56px;
     }
 
-    .score-ring-bg { fill: none; stroke: var(--border); stroke-width: 5; }
+    .score-ring-bg { fill: none; stroke: var(--sl-border); stroke-width: 4.5; }
     .score-ring-progress {
       fill: none;
-      stroke: ${scoreInfo.color};
-      stroke-width: 5;
+      stroke: var(--grade-color, var(--sl-ink-muted));
+      stroke-width: 4.5;
       stroke-linecap: round;
-      stroke-dasharray: ${circumference};
-      stroke-dashoffset: ${strokeDashoffset};
-      filter: drop-shadow(0 0 4px ${scoreInfo.color}40);
+      stroke-dasharray: ${circumference.toFixed(2)};
+      stroke-dashoffset: ${strokeDashoffset.toFixed(2)};
     }
+
+    .grade-a { --grade-color: var(--sl-success); --grade-bg: var(--sl-success-bg); }
+    .grade-b { --grade-color: var(--sl-low); --grade-bg: var(--sl-low-bg); }
+    .grade-c { --grade-color: var(--sl-medium); --grade-bg: var(--sl-medium-bg); }
+    .grade-d { --grade-color: var(--sl-high); --grade-bg: var(--sl-high-bg); }
+    .grade-f { --grade-color: var(--sl-critical); --grade-bg: var(--sl-critical-bg); }
+    .grade-none { --grade-color: var(--sl-ink-muted); --grade-bg: var(--sl-info-bg); }
 
     .score-ring-content {
       position: absolute;
@@ -1002,360 +1073,384 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     }
 
     .score-value {
-      font-size: 1.1rem;
-      font-weight: 800;
-      color: ${scoreInfo.color};
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--grade-color, var(--sl-ink));
       line-height: 1;
-      font-family: 'SF Mono', monospace;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
     }
 
     .score-grade {
-      font-size: 0.55rem;
-      font-weight: 600;
-      color: ${scoreInfo.color};
-      background: ${scoreInfo.bg};
-      padding: 0.1rem 0.3rem;
-      border-radius: 3px;
-      margin-top: 0.15rem;
+      font-size: 0.6rem;
+      font-weight: 700;
+      color: var(--grade-color, var(--sl-ink-muted));
+      background: var(--grade-bg, transparent);
+      padding: 0.08rem 0.35rem;
+      border-radius: 999px;
+      margin-top: 0.2rem;
     }
 
     .score-label {
-      font-size: 0.65rem;
-      color: var(--text-muted);
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--sl-ink-muted);
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
 
     .stats-cards {
-      display: flex;
-      gap: 0.5rem;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.6rem;
       flex: 1;
     }
 
     .stat-card {
-      flex: 1;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.6rem 0.75rem;
+      background: var(--sl-sunken);
+      border: 1px solid var(--sl-border);
+      border-radius: 10px;
+      padding: 0.65rem 0.85rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
     }
 
     .stat-card-header {
       display: flex;
       align-items: center;
-      gap: 0.4rem;
-      margin-bottom: 0.25rem;
+      gap: 0.45rem;
+      margin-bottom: 0.35rem;
     }
 
     .stat-card-icon {
-      width: 18px;
-      height: 18px;
-      border-radius: 4px;
-      display: flex;
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-size: 0.65rem;
+      font-size: 0.68rem;
       font-weight: 700;
+      border: 1px solid transparent;
     }
 
-    .stat-card-icon.critical { background: var(--critical-bg); color: var(--critical); }
-    .stat-card-icon.high { background: var(--high-bg); color: var(--high); }
-    .stat-card-icon.total { background: var(--info-bg); color: var(--info); }
-    .stat-card-icon.verified { background: rgba(16,185,129,0.1); color: var(--success); }
+    .stat-card-icon.total { background: var(--sl-info-bg); color: var(--sl-info); border-color: var(--sl-info-border); }
+    .stat-card-icon.critical { background: var(--sl-critical-bg); color: var(--sl-critical); border-color: var(--sl-critical-border); }
+    .stat-card-icon.high { background: var(--sl-high-bg); color: var(--sl-high); border-color: var(--sl-high-border); }
+    .stat-card-icon.verified { background: var(--sl-success-bg); color: var(--sl-success); border-color: var(--sl-success-border); }
 
-    .stat-card-label { font-size: 0.6rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
-    .stat-card-value { font-size: 1.25rem; font-weight: 700; color: var(--text-primary); font-family: 'SF Mono', monospace; line-height: 1; }
-    .stat-card-value.critical { color: var(--critical); }
-    .stat-card-value.high { color: var(--high); }
+    .stat-card-label {
+      font-size: 0.65rem;
+      font-weight: 600;
+      color: var(--sl-ink-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
 
-    /* Severity Bar */
+    .stat-card-value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: var(--sl-ink);
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.1;
+    }
+
+    .stat-card-value.critical { color: var(--sl-critical); }
+    .stat-card-value.high { color: var(--sl-high); }
+    .stat-card-value.verified { color: var(--sl-success); }
+
+    /* Severity Distribution Bar & Pills */
     .severity-section {
       padding: 0.75rem 0;
-      background: var(--bg-primary);
+      background: var(--sl-surface);
+      border-bottom: 1px solid var(--sl-border);
     }
 
     .severity-bar-wrap {
       display: flex;
       align-items: center;
       gap: 1rem;
+      flex-wrap: wrap;
     }
 
     .severity-bar-title {
-      font-size: 0.65rem;
-      color: var(--text-muted);
+      font-size: 0.68rem;
+      font-weight: 600;
+      color: var(--sl-ink-muted);
       text-transform: uppercase;
+      letter-spacing: 0.05em;
       white-space: nowrap;
     }
 
     .severity-bar {
       flex: 1;
+      min-width: 140px;
       display: flex;
-      height: 6px;
-      border-radius: 3px;
+      height: 7px;
+      border-radius: 999px;
       overflow: hidden;
-      background: var(--border);
+      background: var(--sl-sunken);
+      border: 1px solid var(--sl-border);
     }
 
     .severity-segment { height: 100%; }
-    .severity-segment.critical { background: var(--critical); }
-    .severity-segment.high { background: var(--high); }
-    .severity-segment.medium { background: var(--medium); }
-    .severity-segment.low { background: var(--low); }
+    .severity-segment.critical { background: var(--sl-critical); }
+    .severity-segment.high { background: var(--sl-high); }
+    .severity-segment.medium { background: var(--sl-medium); }
+    .severity-segment.low { background: var(--sl-low); }
 
     .severity-legend {
       display: flex;
-      gap: 0.75rem;
+      flex-wrap: wrap;
+      gap: 0.45rem;
     }
 
-    .severity-legend-item {
-      display: flex;
+    .severity-pill {
+      display: inline-flex;
       align-items: center;
-      gap: 0.25rem;
-      font-size: 0.6rem;
-      color: var(--text-muted);
+      gap: 0.3rem;
+      padding: 0.16rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 600;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      border: 1px solid transparent;
     }
 
-    .severity-dot { width: 6px; height: 6px; border-radius: 50%; }
-    .severity-dot.critical { background: var(--critical); }
-    .severity-dot.high { background: var(--high); }
-    .severity-dot.medium { background: var(--medium); }
-    .severity-dot.low { background: var(--low); }
+    .severity-pill.critical { background: var(--sl-critical-bg); color: var(--sl-critical); border-color: var(--sl-critical-border); }
+    .severity-pill.high { background: var(--sl-high-bg); color: var(--sl-high); border-color: var(--sl-high-border); }
+    .severity-pill.medium { background: var(--sl-medium-bg); color: var(--sl-medium); border-color: var(--sl-medium-border); }
+    .severity-pill.low { background: var(--sl-low-bg); color: var(--sl-low); border-color: var(--sl-low-border); }
 
-    /* Main Content */
+    .severity-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+    /* Main Publication Content */
     .main-content {
-      padding: 1.5rem 0;
-      background: var(--bg-body);
+      padding: 1.75rem 0 2.25rem;
+      background: var(--sl-bg);
     }
 
     .content-wrapper {
-      background: var(--bg-primary);
+      background: var(--sl-surface);
       border-radius: 12px;
-      border: 1px solid var(--border);
-      padding: 1.5rem;
+      border: 1px solid var(--sl-border);
+      box-shadow: var(--sl-shadow);
+      padding: 2rem 2.25rem;
     }
 
     /* Typography */
-    h1, h2, h3, h4 {
-      color: var(--text-primary);
-      font-weight: 600;
-      letter-spacing: -0.01em;
+    .content-wrapper h1,
+    .content-wrapper h2,
+    .content-wrapper h3,
+    .content-wrapper h4 {
+      color: var(--sl-ink);
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      line-height: 1.35;
     }
 
-    h1 {
-      font-size: 1.25rem;
-      margin: 1.5rem 0 0.75rem;
-      padding-bottom: 0.5rem;
-      border-bottom: 2px solid var(--accent);
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
+    .content-wrapper h1 {
+      font-size: 1.4rem;
+      margin: 0 0 1rem;
+      padding-bottom: 0.65rem;
+      border-bottom: 2px solid var(--sl-border);
     }
 
-    h1::before { content: "§"; color: var(--accent); font-weight: 400; }
-
-    h2 {
-      font-size: 1.1rem;
-      margin: 1.25rem 0 0.5rem;
-      padding-bottom: 0.35rem;
-      border-bottom: 1px solid var(--border);
+    .content-wrapper h2 {
+      font-size: 1.125rem;
+      margin: 1.75rem 0 0.75rem;
+      padding-bottom: 0.4rem;
+      border-bottom: 1px solid var(--sl-border);
     }
 
-    h2::before { content: "//"; color: var(--accent); margin-right: 0.35rem; font-weight: 400; opacity: 0.7; }
-
-    h3 {
+    .content-wrapper h3 {
       font-size: 1rem;
-      margin: 1rem 0 0.4rem;
+      margin: 1.35rem 0 0.5rem;
       padding-left: 0.75rem;
-      border-left: 2px solid var(--accent);
+      border-left: 3px solid var(--sl-accent);
     }
 
-    h4 { font-size: 0.9rem; margin: 0.75rem 0 0.35rem; color: var(--text-secondary); }
+    .content-wrapper h4 {
+      font-size: 0.9rem;
+      margin: 1rem 0 0.35rem;
+      color: var(--sl-ink-secondary);
+    }
 
-    p { margin-bottom: 0.6rem; font-size: 0.875rem; }
+    .content-wrapper p {
+      margin-bottom: 0.75rem;
+      font-size: 0.9rem;
+    }
 
     /* Code Blocks */
     pre {
-      background: var(--code-bg);
-      border: 1px solid var(--border);
+      background: var(--sl-code-bg);
+      border: 1px solid var(--sl-border);
       border-radius: 8px;
-      margin: 0.75rem 0;
+      margin: 0.9rem 0;
       overflow: hidden;
-      font-size: 0.8rem;
-    }
-
-    pre::before {
-      content: "CODE";
-      display: block;
-      background: var(--bg-tertiary);
-      padding: 0.35rem 0.75rem;
-      font-size: 0.6rem;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      border-bottom: 1px solid var(--border);
+      font-size: 0.8125rem;
     }
 
     pre code {
       display: block;
-      padding: 0.75rem;
+      padding: 0.9rem 1rem;
       overflow-x: auto;
-      line-height: 1.5;
+      line-height: 1.55;
+      color: var(--sl-code-ink);
+      background: transparent;
+      border: none;
     }
 
     code {
-      font-family: 'SF Mono', 'Monaco', 'Consolas', monospace;
-      font-size: 0.85em;
-      color: #e2e8f0;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-size: 0.86em;
     }
 
     p code, li code, td code {
-      background: var(--bg-tertiary);
-      color: var(--accent);
-      padding: 0.15em 0.35em;
+      background: var(--sl-sunken);
+      color: var(--sl-ink);
+      padding: 0.14em 0.4em;
       border-radius: 4px;
-      font-size: 0.8em;
-      border: 1px solid var(--border);
+      font-size: 0.84em;
+      border: 1px solid var(--sl-border);
     }
 
     /* Tables */
     table {
       width: 100%;
       border-collapse: collapse;
-      margin: 0.75rem 0;
-      background: var(--bg-card);
+      margin: 0.9rem 0;
+      background: var(--sl-surface);
       border-radius: 8px;
       overflow: hidden;
-      border: 1px solid var(--border);
-      font-size: 0.8rem;
+      border: 1px solid var(--sl-border);
+      font-size: 0.825rem;
     }
 
     th {
-      padding: 0.6rem 0.75rem;
+      padding: 0.65rem 0.85rem;
       text-align: left;
       font-weight: 600;
-      font-size: 0.65rem;
-      color: var(--text-secondary);
+      font-size: 0.72rem;
+      color: var(--sl-ink-muted);
       text-transform: uppercase;
-      background: var(--bg-tertiary);
-      border-bottom: 1px solid var(--border);
+      letter-spacing: 0.04em;
+      background: var(--sl-sunken);
+      border-bottom: 1px solid var(--sl-border);
     }
 
     td {
-      padding: 0.5rem 0.75rem;
-      border-bottom: 1px solid var(--border);
+      padding: 0.55rem 0.85rem;
+      border-bottom: 1px solid var(--sl-border);
+      vertical-align: top;
     }
 
     tr:last-child td { border-bottom: none; }
-    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+    tbody tr:hover td { background: var(--sl-accent-soft); }
 
     /* Lists */
-    ul, ol { margin: 0.5rem 0 0.5rem 1.25rem; }
-    li { margin-bottom: 0.25rem; font-size: 0.875rem; }
-    li::marker { color: var(--accent); }
+    ul, ol { margin: 0.5rem 0 0.75rem 1.35rem; }
+    li { margin-bottom: 0.3rem; font-size: 0.9rem; }
+    li::marker { color: var(--sl-accent); }
 
     /* Blockquotes */
     blockquote {
-      margin: 0.75rem 0;
-      padding: 0.6rem 1rem;
-      background: var(--bg-card);
-      border-left: 3px solid var(--accent);
+      margin: 0.9rem 0;
+      padding: 0.7rem 1rem;
+      background: var(--sl-sunken);
+      border-left: 3px solid var(--sl-accent);
       border-radius: 0 8px 8px 0;
-      font-size: 0.85rem;
+      font-size: 0.875rem;
     }
 
     blockquote p:last-child { margin-bottom: 0; }
 
     /* Links */
-    a { color: var(--accent); text-decoration: none; }
+    a { color: var(--sl-accent); text-decoration: none; font-weight: 500; }
     a:hover { text-decoration: underline; }
 
-    /* HR */
+    /* Horizontal Rule */
     hr {
       border: none;
       height: 1px;
-      background: linear-gradient(90deg, transparent, var(--border), transparent);
+      background: var(--sl-border);
       margin: 1.5rem 0;
     }
 
-    strong { color: var(--text-primary); font-weight: 600; }
-    em { color: var(--text-muted); }
+    strong { color: var(--sl-ink); font-weight: 600; }
+    em { color: var(--sl-ink-muted); }
 
     /* Footer */
     .report-footer {
-      padding: 1rem 0;
-      background: var(--bg-primary);
-      border-top: 1px solid var(--border);
-      text-align: center;
+      padding: 1.1rem 0;
+      background: var(--sl-surface);
+      border-top: 1px solid var(--sl-border);
     }
 
     .footer-content {
       display: flex;
       align-items: center;
-      justify-content: center;
-      gap: 0.5rem;
-      font-size: 0.7rem;
-      color: var(--text-muted);
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.75rem;
+      color: var(--sl-ink-muted);
+      flex-wrap: wrap;
     }
 
     .footer-brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 0.35rem;
-      color: var(--text-secondary);
+      gap: 0.45rem;
+      color: var(--sl-ink);
       font-weight: 600;
     }
 
-    .footer-brand-icon {
-      width: 16px;
-      height: 16px;
-      background: linear-gradient(135deg, var(--accent), #ff8f5a);
-      border-radius: 4px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.6rem;
-      color: white;
-      font-weight: 800;
+    .footer-meta {
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-size: 0.72rem;
     }
 
     /* Responsive */
     @media (max-width: 768px) {
       .container { padding: 0 1rem; }
-      .stats-grid { flex-direction: column; gap: 0.75rem; }
-      .score-ring-container { width: 100%; justify-content: center; }
-      .stats-cards { flex-wrap: wrap; }
-      .stat-card { min-width: calc(50% - 0.25rem); }
-      .severity-bar-wrap { flex-direction: column; align-items: stretch; gap: 0.5rem; }
-      .severity-legend { justify-content: center; }
-      .content-wrapper { padding: 1rem; }
+      .header-content { flex-wrap: wrap; }
+      .header-title { order: 3; flex-basis: 100%; text-align: left; }
+      .stats-grid { flex-direction: column; }
+      .score-ring-container { justify-content: center; }
+      .stats-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .content-wrapper { padding: 1.25rem; }
     }
 
     ${exportOptions.compactMode ? `
-    .header, .stats-section, .main-content, .report-footer { padding: .5rem 0; }
-    .content-wrapper { padding: .75rem; }
-    .content-wrapper p, .content-wrapper pre, .content-wrapper ul { margin-block: .25rem; }
+    .header, .stats-section, .severity-section, .main-content, .report-footer { padding-block: 0.55rem; }
+    .content-wrapper { padding: 1rem 1.25rem; }
+    .content-wrapper p, .content-wrapper pre, .content-wrapper ul, .content-wrapper ol { margin-block: 0.3rem; }
     ` : ""}
-    /* Print */
+
+    /* Print — force crisp Daylight print palette */
     @media print {
       :root {
-        --bg-body: #fff;
-        --bg-primary: #fff;
-        --bg-secondary: #f8fafc;
-        --bg-tertiary: #f1f5f9;
-        --bg-card: #fff;
-        --text-primary: #0f172a;
-        --text-secondary: #475569;
-        --text-muted: #64748b;
-        --border: #e2e8f0;
-        --code-bg: #f8fafc;
+        --sl-bg: #ffffff;
+        --sl-surface: #ffffff;
+        --sl-sunken: #f5f7fa;
+        --sl-border: #d8dee8;
+        --sl-border-strong: #b4bfd0;
+        --sl-ink: #111827;
+        --sl-ink-secondary: #374151;
+        --sl-ink-muted: #526072;
+        --sl-accent: #394ab5;
+        --sl-secondary: #08768c;
+        --sl-code-bg: #f5f7fa;
+        --sl-code-ink: #111827;
+        --sl-shadow: none;
       }
-      body { background: white; font-size: 11pt; }
-      .header::before { display: none; }
-      .content-wrapper { border: none; padding: 0; }
-      pre { break-inside: avoid; }
-      code { color: #1e293b; }
-      p code, li code { background: #f1f5f9; color: #c2410c; }
-      a { color: #2563eb; }
+      body { background: #ffffff; font-size: 10.5pt; }
+      .content-wrapper { border: none; box-shadow: none; padding: 0; }
+      pre, table, blockquote { break-inside: avoid; }
+      h1, h2, h3 { break-after: avoid; }
     }
   </style>
 </head>
@@ -1364,8 +1459,8 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     <div class="container">
       <div class="header-content">
         <div class="brand">
-          <div class="brand-logo">D</div>
-          <span class="brand-text">DeepAudit</span>
+          <div class="brand-mark">${SHADOWLENS_REPORT_MARK_SVG(18)}</div>
+          <span class="brand-text">Shadow<span>Lens</span></span>
         </div>
         <h1 class="header-title">${taskName || reportTitle}</h1>
         ${exportOptions.includeMetadata ? `<div class="header-meta">${generateDate}</div>` : ""}
@@ -1376,47 +1471,47 @@ export const ReportExportDialog = memo(function ReportExportDialog({
   <section class="stats-section">
     <div class="container">
       <div class="stats-grid">
-        <div class="score-ring-container">
+        <div class="score-ring-container ${scoreInfo.tone}">
           <div class="score-ring">
-            <svg viewBox="0 0 56 56">
-              <circle class="score-ring-bg" cx="28" cy="28" r="23"></circle>
-              <circle class="score-ring-progress" cx="28" cy="28" r="23"></circle>
+            <svg viewBox="0 0 56 56" aria-hidden="true">
+              <circle class="score-ring-bg" cx="28" cy="28" r="${ringRadius}"></circle>
+              <circle class="score-ring-progress" cx="28" cy="28" r="${ringRadius}"></circle>
             </svg>
             <div class="score-ring-content">
               <span class="score-value">${scoreDisplay}</span>
               <span class="score-grade">${scoreInfo.grade}</span>
             </div>
           </div>
-          <span class="score-label">${translate("common:securityScore")}</span>
+          <span class="score-label">${scoreLabel}</span>
         </div>
         <div class="stats-cards">
           <div class="stat-card">
             <div class="stat-card-header">
               <div class="stat-card-icon total">∑</div>
-              <span class="stat-card-label">${translate("agent:total")}</span>
+              <span class="stat-card-label">${totalLabel}</span>
             </div>
             <div class="stat-card-value">${totalFindings}</div>
           </div>
           <div class="stat-card">
             <div class="stat-card-header">
               <div class="stat-card-icon critical">!</div>
-              <span class="stat-card-label">${translate("common:critical")}</span>
+              <span class="stat-card-label">${criticalLabel}</span>
             </div>
             <div class="stat-card-value critical">${criticalCount}</div>
           </div>
           <div class="stat-card">
             <div class="stat-card-header">
               <div class="stat-card-icon high">▲</div>
-              <span class="stat-card-label">${translate("agent:highSeverity")}</span>
+              <span class="stat-card-label">${highLabel}</span>
             </div>
             <div class="stat-card-value high">${highCount}</div>
           </div>
           <div class="stat-card">
             <div class="stat-card-header">
               <div class="stat-card-icon verified">✓</div>
-              <span class="stat-card-label">${translate("agent:verification")}</span>
+              <span class="stat-card-label">${verificationLabel}</span>
             </div>
-            <div class="stat-card-value" style="color:var(--success)">${verifiedCount}</div>
+            <div class="stat-card-value verified">${verifiedCount}</div>
           </div>
         </div>
       </div>
@@ -1426,20 +1521,20 @@ export const ReportExportDialog = memo(function ReportExportDialog({
   <section class="severity-section">
     <div class="container">
       <div class="severity-bar-wrap">
-        <span class="severity-bar-title">${translate("agent:distribution")}</span>
+        <span class="severity-bar-title">${distributionLabel}</span>
         <div class="severity-bar">
           ${totalFindings > 0 ? `
-            <div class="severity-segment critical" style="width:${(criticalCount/totalFindings)*100}%"></div>
-            <div class="severity-segment high" style="width:${(highCount/totalFindings)*100}%"></div>
-            <div class="severity-segment medium" style="width:${(mediumCount/totalFindings)*100}%"></div>
-            <div class="severity-segment low" style="width:${(lowCount/totalFindings)*100}%"></div>
-          ` : ''}
+            <div class="severity-segment critical" style="width:${(criticalCount / totalFindings) * 100}%"></div>
+            <div class="severity-segment high" style="width:${(highCount / totalFindings) * 100}%"></div>
+            <div class="severity-segment medium" style="width:${(mediumCount / totalFindings) * 100}%"></div>
+            <div class="severity-segment low" style="width:${(lowCount / totalFindings) * 100}%"></div>
+          ` : ""}
         </div>
         <div class="severity-legend">
-          <div class="severity-legend-item"><div class="severity-dot critical"></div>${criticalCount}</div>
-          <div class="severity-legend-item"><div class="severity-dot high"></div>${highCount}</div>
-          <div class="severity-legend-item"><div class="severity-dot medium"></div>${mediumCount}</div>
-          <div class="severity-legend-item"><div class="severity-dot low"></div>${lowCount}</div>
+          <span class="severity-pill critical"><span class="severity-dot"></span>${criticalLabel} ${criticalCount}</span>
+          <span class="severity-pill high"><span class="severity-dot"></span>${highLabel} ${highCount}</span>
+          <span class="severity-pill medium"><span class="severity-dot"></span>${mediumLabel} ${mediumCount}</span>
+          <span class="severity-pill low"><span class="severity-dot"></span>${lowLabel} ${lowCount}</span>
         </div>
       </div>
     </div>
@@ -1447,9 +1542,9 @@ export const ReportExportDialog = memo(function ReportExportDialog({
 
   <main class="main-content">
     <div class="container">
-      <div class="content-wrapper">
+      <article class="content-wrapper">
         ${contentHtml}
-      </div>
+      </article>
     </div>
   </main>
 
@@ -1457,10 +1552,10 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     <div class="container">
       <div class="footer-content">
         <div class="footer-brand">
-          <div class="footer-brand-icon">D</div>
-          DeepAudit
+          ${SHADOWLENS_REPORT_MARK_SVG(16)}
+          <span>ShadowLens Security Audit Report</span>
         </div>
-        ${exportOptions.includeMetadata ? `<span>${generateDate}</span>` : ""}
+        ${exportOptions.includeMetadata ? `<span class="footer-meta">${generateDate}</span>` : ""}
       </div>
     </div>
   </footer>
@@ -1586,8 +1681,8 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     try {
       const config = FORMAT_CONFIG[activeFormat];
       const filename = exportOptions.includeMetadata
-        ? `audit_report_${task.name || task.id.slice(0, 8)}_${new Date().toISOString().slice(0, 10)}${config.extension}`
-        : `audit_report${config.extension}`;
+        ? `shadowlens-report-${task.name || task.id.slice(0, 8)}-${new Date().toISOString().slice(0, 10)}${config.extension}`
+        : `shadowlens-report${config.extension}`;
       const blob = new Blob([preview.content], { type: config.mime });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1721,22 +1816,22 @@ export const ReportExportDialog = memo(function ReportExportDialog({
             </div>
 
             {/* 右侧：预览区域 */}
-            <div className="flex-1 flex flex-col min-h-0 cyber-dialog">
+            <div className="flex-1 flex flex-col min-h-0 bg-surface-sunken">
               {/* 预览工具栏 */}
-              <div className="flex-shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-border bg-muted/50">
+              <div className="flex-shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-border bg-card">
                 <div className="flex items-center gap-3">
                   <div className="flex items-center gap-2">
                     <Eye className="w-4 h-4 text-muted-foreground" />
                     <span className="text-xs text-muted-foreground font-medium">{translate("agent:preview")}</span>
                   </div>
-                  <Badge className="text-xs bg-muted/50 text-muted-foreground border-0 font-mono">
+                  <Badge className="text-xs bg-surface-sunken text-muted-foreground border border-border font-mono">
                     {formatBytes(preview.content.length)}
                   </Badge>
                 </div>
 
                 <div className="flex items-center gap-2">
                   {/* 搜索框 */}
-                  <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-muted border border-border">
+                  <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-surface-sunken border border-border">
                     <Search className="w-3.5 h-3.5 text-muted-foreground" />
                     <input
                       type="text"
@@ -1758,10 +1853,10 @@ export const ReportExportDialog = memo(function ReportExportDialog({
                     size="sm"
                     onClick={handleCopy}
                     disabled={preview.loading || !preview.content}
-                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-surface-hover"
                   >
                     {copied ? (
-                      <Check className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
+                      <Check className="w-3.5 h-3.5 mr-1.5 text-emerald-600 dark:text-emerald-400" />
                     ) : (
                       <Copy className="w-3.5 h-3.5 mr-1.5" />
                     )}
@@ -1773,7 +1868,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
                     size="sm"
                     onClick={() => fetchPreview(true)}
                     disabled={preview.loading}
-                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-surface-hover"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${preview.loading ? 'animate-spin' : ''}`} />
                     {translate("common:refresh")}
@@ -1790,8 +1885,8 @@ export const ReportExportDialog = memo(function ReportExportDialog({
                   ) : preview.error ? (
                     <div className="flex items-center justify-center py-16">
                       <div className="flex flex-col items-center gap-4 text-center">
-                        <div className="p-4 rounded-full bg-amber-500/10 border border-amber-500/30">
-                          <AlertTriangle className="w-8 h-8 text-amber-400" />
+                        <div className="p-4 rounded-full bg-severity-medium/10 border border-severity-medium/30">
+                          <AlertTriangle className="w-8 h-8 text-severity-medium" />
                         </div>
                         <div>
                           <p className="text-sm text-foreground font-medium mb-1">{translate("agent:couldNotLoad")}</p>

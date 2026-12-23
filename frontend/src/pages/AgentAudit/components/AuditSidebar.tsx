@@ -33,11 +33,11 @@ function SliceList({ slices, selected, onAgent }: { slices: AuditSlice[]; select
   function card(slice: AuditSlice) {
     const agentId = slice.assigned_agent_id;
     return <details key={slice.id} ref={slice.id === selected ? linked : undefined} className={cn("group/slice rounded-md border border-border bg-card p-2.5 text-xs",
-      slice.status === "running" && "border-emerald-500/45 bg-emerald-500/5", slice.status === "failed" && "border-rose-500/40",
+      slice.status === "running" && "border-emerald-500/45 bg-emerald-500/5", slice.status === "failed" && "border-severity-critical/40",
       slice.id === selected && "border-primary/50")}>
       <summary className="cursor-pointer list-none rounded">
         <span className="mb-1 flex items-center justify-between gap-2 font-mono text-[11px]">
-          <strong className={slice.priority === "P0" ? "text-rose-700 dark:text-rose-300" : "text-amber-700 dark:text-amber-300"}>{slice.priority}</strong>
+          <strong className={slice.priority === "P0" ? "text-severity-critical" : "text-severity-high"}>{slice.priority}</strong>
           <span className="ml-auto text-muted-foreground">{statusLabels[slice.status] ?? slice.status}</span>
           <ChevronDown className="size-3 text-muted-foreground transition-transform group-open/slice:rotate-180" />
         </span>
@@ -76,13 +76,13 @@ export function AuditSidebar({ audit, agent, onAgent, tab, onTab }: {
   return <Tabs value={tab} onValueChange={onTab} className="min-h-0 flex-1 gap-0 overflow-hidden border-b border-border">
     <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3.5">
       <div className="flex min-w-0 items-center gap-1.5">
-        <Bot className="size-4 shrink-0 text-violet-700 dark:text-violet-300" /><h2 className="truncate font-mono text-xs font-bold">{title}</h2>
-        {!agent && <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 font-mono text-[10px] text-violet-700 dark:text-violet-300">
+        <Bot className="size-4 shrink-0 text-primary" /><h2 className="truncate font-mono text-xs font-bold">{title}</h2>
+        {!agent && <span className="rounded border border-primary/30 bg-primary/10 px-1.5 font-mono text-[10px] text-primary">
           {tab === "slices" ? audit.slices.data?.length ?? "—" : audit.tree.data?.total_agents ?? "—"}
         </span>}
       </div>
       {agent ? <button type="button" onClick={() => onAgent("")} className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-xs text-primary hover:bg-primary/10"><ArrowLeft className="size-3" />{translate("agent:back")}</button>
-        : audit.v2 && <TabsList aria-label={translate("agent:navigationMode")} className="h-auto shrink-0 gap-0 rounded-md bg-background p-0.5">
+        : audit.v2 && <TabsList aria-label={translate("agent:navigationMode")} className="h-auto shrink-0 gap-0 rounded-md bg-surface-sunken p-0.5">
           <TabsTrigger value="tree" aria-label={translate("agent:agentExecutionTree")} className={trigger}><GitFork className="size-3" />{translate("agent:executionTree")}</TabsTrigger>
           <TabsTrigger value="slices" aria-label={translate("agent:auditSlices")} className={trigger}><Layers3 className="size-3" />{translate("agent:slices")}</TabsTrigger>
         </TabsList>}

@@ -57,7 +57,10 @@ it("renders the overview and aggregated distribution independently of rule stati
   expect(within(rows[1]).getByText("1 (25%)")).toBeVisible();
   const slices = await screen.findAllByRole("img");
   expect(slices).toHaveLength(2);
+  expect(slices[0]).toHaveAttribute("stroke", "hsl(var(--card))");
   expect(slices[0]).toHaveAttribute("stroke-width", "2");
+  expect(slices[0]).toHaveAttribute("fill", "hsl(var(--severity-high))");
+  expect(slices[1]).toHaveAttribute("fill", "hsl(var(--severity-info))");
   finishRules({ items: [{ rules_count: 5, enabled_rules_count: 2 }] });
   expect(await screen.findByText("2/5")).toBeVisible();
   expect(get.mock.calls.map(([url]) => url).sort()).toEqual(Object.keys(responses).sort());
@@ -69,10 +72,11 @@ it("shows a single category in the legend and tooltip with a seamless, unlabeled
   const row = within(legend).getByRole("listitem");
   expect(within(row).getByText("安全问题")).toBeVisible();
   expect(within(row).getByText("42 (100%)")).toBeVisible();
-  expect(row.querySelector('[aria-hidden="true"]')).toHaveStyle({ backgroundColor: "#f43f5e" });
+  expect(row.querySelector('[aria-hidden="true"]')).toHaveStyle({ backgroundColor: "hsl(var(--severity-critical))" });
 
   await waitFor(() => {
     const slice = screen.getByRole("img");
+    expect(slice).toHaveAttribute("fill", "hsl(var(--severity-critical))");
     expect(slice).toHaveAttribute("stroke", "none");
     expect(slice).toHaveAttribute("stroke-width", "0");
     expect(slice.getAttribute("d")).toContain("A 44,44");
@@ -84,7 +88,7 @@ it("shows a single category in the legend and tooltip with a seamless, unlabeled
   const tooltip = await screen.findByRole("tooltip");
   expect(tooltip).toHaveClass("bg-popover", "text-popover-foreground");
   expect(tooltip).toHaveTextContent(/^安全问题42 \(100%\)$/);
-  expect(tooltip.querySelector('[aria-hidden="true"]')).toHaveStyle({ backgroundColor: "#f43f5e" });
+  expect(tooltip.querySelector('[aria-hidden="true"]')).toHaveStyle({ backgroundColor: "hsl(var(--severity-critical))" });
 });
 
 it("distinguishes tasks finished in the same minute and keeps the full timestamp in the quality tooltip", async () => {
@@ -98,7 +102,10 @@ it("distinguishes tasks finished in the same minute and keeps the full timestamp
   const secondTick = await screen.findByText(`${day} #2`);
   expect(screen.getByText(day)).toBeVisible();
   const chart = secondTick.closest(".recharts-wrapper")!;
+  expect(chart.querySelector('.recharts-line-curve')).toHaveAttribute("stroke", "hsl(var(--chart-1))");
+  expect(chart.querySelector('.recharts-cartesian-grid line')).toHaveAttribute("stroke", "hsl(var(--chart-grid))");
   const tick = secondTick.closest("text")!;
+  expect(tick).toHaveAttribute("fill", "hsl(var(--muted-foreground))");
   fireEvent.mouseMove(chart, { clientX: Number(tick.getAttribute("x")), clientY: 40 });
   const tooltip = await screen.findByRole("tooltip");
   expect(tooltip).toHaveClass("bg-popover", "text-popover-foreground");

@@ -47,10 +47,10 @@ export function EvidenceChainViewer({ steps }: { steps: EvidenceStep[] }) {
 export function CriticReviewCard({ finding }: { finding: AgentFinding }) {
   const { t: translate } = useTranslation();
   const verdict = finding.critic_verdict;
-  return <section className="space-y-3 rounded-lg border border-border bg-background/60 p-4">
+  return <section className="space-y-3 rounded-lg border border-border bg-surface-sunken p-4">
     <div className="flex flex-wrap items-center gap-2">
       <h3 className="mr-auto flex items-center gap-2 text-sm font-semibold"><ShieldCheck size={16} />{translate("agent:criticReview")}</h3>
-      <Tag className={verdict === "rejected_fp" ? "bg-amber-500/10" : verdict ? "bg-emerald-500/10" : ""}>{verdictLabel(verdict)}</Tag>
+      <Tag className={verdict === "rejected_fp" ? "border-severity-medium/35 bg-severity-medium/10 text-severity-medium" : verdict ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : ""}>{verdictLabel(verdict)}</Tag>
     </div>
     <dl className="flex flex-wrap gap-x-5 gap-y-2 text-xs">
       {finding.critic_confidence != null && <div><dt className="text-muted-foreground">{translate("agent:criticConfidence")}</dt><dd>{Math.round(finding.critic_confidence * 100)}%</dd></div>}
@@ -82,7 +82,7 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
       setSaving(false);
     }
   }
-  return <section className="space-y-3 rounded-lg border border-border bg-background/60 p-4">
+  return <section className="space-y-3 rounded-lg border border-border bg-surface-sunken p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="flex items-center gap-2 text-sm font-semibold"><FileCode2 size={16} />{translate("agent:verificationAndRemediation")}</h3>
       <Tag>{tierLabel(finding.verification_tier, legacy)}</Tag>
@@ -94,7 +94,7 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
       <ol className="mt-1 list-decimal space-y-1 pl-5 text-sm">{finding.poc_steps.map((step, idx) => <li key={idx} className="whitespace-pre-wrap">{step}</li>)}</ol>
     </div>}
     {finding.poc_output && <details><summary className="cursor-pointer rounded text-sm">{translate("agent:sandboxOutput")}</summary>
-      <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{finding.poc_output}</pre>
+      <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border bg-card p-3 text-xs">{finding.poc_output}</pre>
     </details>}
     {(finding.fix_description || finding.suggestion) && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("common:remediation")}</h4>
       <p className="mt-1 whitespace-pre-wrap text-sm">{finding.fix_description || finding.suggestion}</p></div>}
@@ -160,7 +160,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
     <div className="flex flex-wrap items-center gap-2">
       <div aria-label={translate("agent:findingGroups")} role="group" className="flex flex-wrap gap-1.5">
         {available.map(key => <button key={key} type="button" aria-pressed={group === key}
-          className={cn("rounded-full border border-border px-3 py-1.5 text-xs transition-colors hover:bg-muted", group === key && "border-primary/50 bg-primary/10 font-semibold")}
+          className={cn("rounded-full border border-border px-3 py-1.5 text-xs transition-colors hover:bg-surface-hover", group === key && "border-primary/50 bg-primary/10 font-semibold text-primary")}
           onClick={() => { setGroup(key); setOpenId(undefined); }}>
           {legacy && key === "confirmed" ? translate("common:verified") : groupLabels[key]} <span className="ml-1 font-mono tabular-nums">{groups[key].length}</span>
         </button>)}
@@ -187,7 +187,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
       {items.map(item => {
         const open = expanded === item.id;
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
-          <button type="button" aria-expanded={open} aria-controls={`finding-${item.id}`} className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/40 focus-visible:-outline-offset-2"
+          <button type="button" aria-expanded={open} aria-controls={`finding-${item.id}`} className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-surface-hover focus-visible:-outline-offset-2"
             onClick={() => setOpenId(open ? null : item.id)}>
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2"><Severity value={item.severity} /><strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong></div>

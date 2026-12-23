@@ -1054,7 +1054,7 @@ export function SystemConfig() {
 
       {/* Delete SSH Key Confirmation Dialog */}
       <AlertDialog open={showDeleteKeyDialog} onOpenChange={setShowDeleteKeyDialog}>
-        <AlertDialogContent className="cyber-card border-rose-500/30 cyber-dialog">
+        <AlertDialogContent className="border-rose-500/30 cyber-dialog">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-lg font-bold uppercase text-foreground flex items-center gap-2">
               <Trash2 className="w-5 h-5 text-rose-400" />

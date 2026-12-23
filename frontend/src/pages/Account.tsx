@@ -144,7 +144,7 @@ export default function Account() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -361,7 +361,7 @@ export default function Account() {
 
       {/* Logout Confirmation Dialog */}
       <AlertDialog open={showLogoutDialog} onOpenChange={setShowLogoutDialog}>
-        <AlertDialogContent className="cyber-card border-rose-500/30 cyber-dialog">
+        <AlertDialogContent className="border-rose-500/30 cyber-dialog">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-lg font-bold uppercase text-foreground flex items-center gap-2">
               <LogOut className="w-5 h-5 text-rose-700 dark:text-rose-400" />

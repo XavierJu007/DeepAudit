@@ -32,8 +32,8 @@ describe("shared/config and constants", () => {
 
 		it("should use default values when env vars are not set", async () => {
 			const { env } = await import("@/shared/config/env");
-			// Defaults: APP_ID = "deepaudit", API_BASE_URL = "/api/v1"
-			expect(env.APP_ID).toBe("deepaudit");
+			// Defaults: APP_ID = "shadowlens", API_BASE_URL = "/api/v1"
+			expect(env.APP_ID).toBe("shadowlens");
 			expect(env.API_BASE_URL).toBe("/api/v1");
 		});
 	});
@@ -113,12 +113,12 @@ describe("shared/config and constants", () => {
 
 		it("should export STORAGE_KEYS with expected keys", async () => {
 			const { STORAGE_KEYS } = await import("@/shared/constants/index");
-			expect(STORAGE_KEYS.THEME).toBe("deepaudit-theme");
+			expect(STORAGE_KEYS.THEME).toBe("shadowlens-theme");
 			expect(STORAGE_KEYS.USER_PREFERENCES).toBe(
-				"deepaudit-preferences",
+				"shadowlens-preferences",
 			);
 			expect(STORAGE_KEYS.RECENT_PROJECTS).toBe(
-				"deepaudit-recent-projects",
+				"shadowlens-recent-projects",
 			);
 		});
 

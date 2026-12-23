@@ -102,11 +102,11 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
             <TraceSection active={tab === "trace"} trace={audit.trace} tree={audit.treeNodes} findingsById={findingsById}
               task={task} running={audit.running} agent={agent} onAgent={selectAgent} onFinding={selectFinding}>
               <div className="audit-tab-strip custom-scrollbar min-w-0 overflow-x-auto py-1">
-                <TabsList aria-label={translate("agent:auditWorkbench")} className="h-auto min-w-max gap-0.5 rounded-lg bg-background p-0.5">
+                <TabsList aria-label={translate("agent:auditWorkbench")} className="h-auto min-w-max gap-0.5 rounded-lg bg-surface-sunken p-0.5">
                   {panels.map(({ key, label, icon: Icon, count }) => <TabsTrigger key={key} value={key} aria-label={label}
                     className="h-7 flex-none gap-1 rounded-md px-1.5 py-0 text-[11px] tracking-normal data-[state=active]:bg-primary/10 data-[state=active]:text-primary">
                     <Icon className="audit-tab-icon size-3.5" />{label}
-                    {count != null && <span className={key === "findings" ? "rounded bg-rose-500/15 px-1 text-rose-700 dark:text-rose-300" : "rounded bg-muted px-1 text-muted-foreground"}>{count}</span>}
+                    {count != null && <span className={key === "findings" ? "rounded bg-severity-critical/15 px-1 text-severity-critical" : "rounded bg-muted px-1 text-muted-foreground"}>{count}</span>}
                   </TabsTrigger>)}
                 </TabsList>
               </div>

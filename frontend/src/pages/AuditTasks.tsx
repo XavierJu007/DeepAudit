@@ -347,7 +347,7 @@ export default function AuditTasks() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -357,7 +357,7 @@ export default function AuditTasks() {
         <button
           onClick={() => setActiveTab("agent")}
           className={`
-            relative group text-left p-5 rounded-xl font-mono
+            relative group text-left p-5 rounded-xl
             transition-all duration-300 border-2 overflow-hidden
             ${activeTab === "agent"
               ? "bg-gradient-to-br from-primary/20 via-primary/10 to-transparent border-primary shadow-lg shadow-primary/20"
@@ -386,7 +386,7 @@ export default function AuditTasks() {
             {/* 内容区域 */}
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1">
-                <h3 className={`text-lg font-mono font-bold uppercase tracking-[0.15em] transition-colors duration-300 ${activeTab === "agent" ? "text-primary text-glow-primary" : "text-foreground group-hover:text-primary"}`}>
+                <h3 className={`text-lg font-bold tracking-wide transition-colors duration-300 ${activeTab === "agent" ? "text-primary" : "text-foreground group-hover:text-primary"}`}>
                   {translate("common:agentAuditHeading")}
                 </h3>
                 {agentStats.running > 0 && (
@@ -395,7 +395,7 @@ export default function AuditTasks() {
                   </span>
                 )}
                 {activeTab === "agent" && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-primary text-background">
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-primary text-primary-foreground">
                     {translate("audit:current")}
                   </span>
                 )}
@@ -434,7 +434,7 @@ export default function AuditTasks() {
         <button
           onClick={() => setActiveTab("regular")}
           className={`
-            relative group text-left p-5 rounded-xl font-mono
+            relative group text-left p-5 rounded-xl
             transition-all duration-300 border-2 overflow-hidden
             ${activeTab === "regular"
               ? "bg-gradient-to-br from-cyan-500/20 via-cyan-500/10 to-transparent border-cyan-500 shadow-lg shadow-cyan-500/20"
@@ -463,7 +463,7 @@ export default function AuditTasks() {
             {/* 内容区域 */}
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1">
-                <h3 className={`text-lg font-mono font-bold uppercase tracking-[0.15em] transition-colors duration-300 ${activeTab === "regular" ? "text-cyan-700 dark:text-cyan-400 text-glow-cyan" : "text-foreground group-hover:text-cyan-700 dark:group-hover:text-cyan-400"}`}>
+                <h3 className={`text-lg font-bold tracking-wide transition-colors duration-300 ${activeTab === "regular" ? "text-cyan-700 dark:text-cyan-400" : "text-foreground group-hover:text-cyan-700 dark:group-hover:text-cyan-400"}`}>
                   {translate("audit:quickScanTasks")}
                 </h3>
                 {regularStats.running > 0 && (
@@ -472,7 +472,7 @@ export default function AuditTasks() {
                   </span>
                 )}
                 {activeTab === "regular" && (
-                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-cyan-500 text-background">
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-brand-secondary text-primary-foreground">
                     {translate("audit:current")}
                   </span>
                 )}

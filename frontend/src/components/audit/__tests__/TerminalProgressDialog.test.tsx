@@ -25,7 +25,8 @@ it("uses the package version and updates the terminal badge, icon and log from t
   expect(within(dialog).getByText("TYPE: ZIP_AUDIT")).toBeVisible();
   expect(within(dialog).queryByText("TYPE: REPO_AUDIT")).toBeNull();
   expect(dialog.querySelector('[class*="dark:cyber-"]')).toBeNull();
-  expect(dialog.querySelector('[class~="dark:bg-[#0a0d14]/95"]')).toBeInTheDocument();
+  expect(dialog.querySelector('[class*="dark:bg-[#"]')).toBeNull();
+  expect(dialog.querySelector('[class~="bg-surface-sunken"]')).toBeInTheDocument();
 });
 
 it.each([

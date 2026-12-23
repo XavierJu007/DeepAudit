@@ -122,7 +122,7 @@ export default function RecycleBin() {
   }
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -265,7 +265,7 @@ export default function RecycleBin() {
 
       {/* Restore Dialog */}
       <AlertDialog open={showRestoreDialog} onOpenChange={setShowRestoreDialog}>
-        <AlertDialogContent className="cyber-card p-0 cyber-dialog max-w-md !fixed">
+        <AlertDialogContent className="p-0 cyber-dialog max-w-md !fixed">
           <AlertDialogHeader className="cyber-card-header">
             <RotateCcw className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
             <AlertDialogTitle className="text-lg font-bold uppercase tracking-wider text-foreground">
@@ -291,7 +291,7 @@ export default function RecycleBin() {
 
       {/* Permanent Delete Dialog */}
       <AlertDialog open={showPermanentDeleteDialog} onOpenChange={setShowPermanentDeleteDialog}>
-        <AlertDialogContent className="cyber-card p-0 cyber-dialog max-w-md !fixed">
+        <AlertDialogContent className="p-0 cyber-dialog max-w-md !fixed">
           <AlertDialogHeader className="p-4 border-b border-rose-500/30 bg-rose-500/10 flex flex-row items-center gap-2">
             <AlertTriangle className="w-5 h-5 text-rose-700 dark:text-rose-400" />
             <AlertDialogTitle className="text-lg font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400">

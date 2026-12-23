@@ -71,7 +71,7 @@ function TraceToolbar({ taskId, connection, view, total, active, agent, onAgent,
     setExporting(true);
     try {
       const blob = await exportAgentEvents(taskId, format, agent || undefined);
-      downloadBlob(blob, `deepaudit-activity-log-${taskId.slice(0, 8)}.${format === "json" ? "json" : "md"}`);
+      downloadBlob(blob, `shadowlens-activity-log-${taskId.slice(0, 8)}.${format === "json" ? "json" : "md"}`);
     } catch {
       toast.error(translate("agent:couldNotExportLog"));
     } finally {
@@ -79,12 +79,12 @@ function TraceToolbar({ taskId, connection, view, total, active, agent, onAgent,
     }
   }
   return <div className="audit-trace-controls flex min-w-0 items-center gap-2 whitespace-nowrap font-mono text-[11px]">
-    <span role="status" className={cn("inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-background px-2 py-0.5 text-muted-foreground",
-      connection === "live" && "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-      (connection === "retrying" || connection === "error") && "border-amber-500/30 text-amber-700 dark:text-amber-300")}>
+    <span role="status" className={cn("inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-2 py-0.5 text-muted-foreground",
+      connection === "live" && "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+      (connection === "retrying" || connection === "error") && "border-severity-medium/35 bg-severity-medium/10 text-severity-medium")}>
       <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />{connections[connection]}
     </span>
-    <span className="rounded border border-border bg-background px-1.5 py-0.5 tabular-nums text-muted-foreground">{agent && active ? `${view.entries.length} / ` : ""}{total} {translate("agent:records")}</span>
+    <span className="rounded border border-border bg-surface-sunken px-1.5 py-0.5 tabular-nums text-muted-foreground">{agent && active ? `${view.entries.length} / ` : ""}{total} {translate("agent:records")}</span>
     {active && <>
       <FilterSelect aria-label={translate("agent:filterByAgent")} value={agent} onChange={e => onAgent(e.target.value)} className="ml-auto h-7 w-28 max-w-[9rem] shrink overflow-hidden text-ellipsis px-1.5 text-[11px]">
         <option value="">{translate("agent:allAgents")}</option>
@@ -174,7 +174,7 @@ function LiveTrace({ trace, state, view, findingsById, task, running, agent, onA
     {trace.error && <div role="alert" className="flex items-center justify-between gap-2 px-4 py-2 text-xs text-destructive">
       <span>{trace.error}</span><Button size="sm" variant="outline" onClick={trace.retry}>{translate("common:retry")}</Button>
     </div>}
-    <div ref={viewport} tabIndex={0} aria-label={translate("agent:executionTrace")} className="custom-scrollbar max-h-[65svh] min-h-0 flex-1 overflow-y-auto bg-muted/20 p-4 lg:max-h-none lg:p-5">
+    <div ref={viewport} tabIndex={0} aria-label={translate("agent:executionTrace")} className="custom-scrollbar max-h-[65svh] min-h-0 flex-1 overflow-y-auto bg-surface-sunken p-4 lg:max-h-none lg:p-5">
       {trace.earlierError && <p role="alert" className="mb-2 text-xs text-destructive">{trace.earlierError}</p>}
       {trace.hasEarlierHistory && <Button className="mb-2 mr-2" variant="outline" size="sm" disabled={trace.loadingEarlier} onClick={loadEarlier}>
         {translate(trace.loadingEarlier ? "common:loading" : "agent:loadEarlierServerLogs")}

@@ -448,7 +448,7 @@ export default function Projects() {
   };
 
   return (
-    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen font-mono relative">
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
       <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
 
@@ -469,7 +469,7 @@ export default function Projects() {
               <div className="w-3 h-3 rounded-full bg-green-500/80" />
             </div>
             <span className="ml-2 font-mono text-xs text-muted-foreground tracking-wider">
-              new_project@deepaudit
+              new_project@shadowlens
             </span>
           </div>
 
@@ -1045,7 +1045,7 @@ export default function Projects() {
               <div className="w-3 h-3 rounded-full bg-green-500/80" />
             </div>
             <span className="ml-2 font-mono text-xs text-muted-foreground tracking-wider">
-              edit_project@deepaudit
+              edit_project@shadowlens
             </span>
           </div>
 
@@ -1292,7 +1292,7 @@ export default function Projects() {
 
       {/* Delete Dialog */}
       <AlertDialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>
-        <AlertDialogContent className="cyber-card border-border cyber-dialog p-0 !fixed">
+        <AlertDialogContent className="border-border cyber-dialog p-0 !fixed">
           {/* Terminal Header */}
           <div className="flex items-center gap-2 px-4 py-3 bg-rose-500/10 border-b border-rose-500/30">
             <div className="flex items-center gap-1.5">
@@ -1301,7 +1301,7 @@ export default function Projects() {
               <div className="w-3 h-3 rounded-full bg-green-500/80" />
             </div>
             <span className="ml-2 font-mono text-xs text-rose-600 dark:text-rose-400 tracking-wider">
-              confirm_delete@deepaudit
+              confirm_delete@shadowlens
             </span>
           </div>
 
