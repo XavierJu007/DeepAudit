@@ -4,24 +4,33 @@ import i18n from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 
-const statusLabelKeys: Record<string, string> = {
-  open: "common:pending",
-  new: "common:pending",
-  confirmed: "agent:confirmedStatus",
-  suspicious: "audit:suspicious",
-  resolved: "common:resolved",
-  false_positive: "common:falsePositive",
-  fixed: "common:fixed",
-  wont_fix: "projects:wontFix",
-  verified: "common:verified",
-  analyzing: "common:analyzing",
-  needs_review: "agent:suspiciousNeedsReview",
-  duplicate: "common:duplicate",
+const statusLabelKeys: Record<string, { key: string; fallbackKey?: string; fallbackText?: string }> = {
+  open: { key: "common:pending" },
+  new: { key: "common:pending" },
+  confirmed: { key: "audit:statusConfirmed", fallbackKey: "agent:confirmedStatus" },
+  suspicious: { key: "audit:suspicious" },
+  resolved: { key: "common:resolved" },
+  false_positive: { key: "common:falsePositive" },
+  accepted_risk: { key: "audit:statusAcceptedRisk", fallbackText: "Accepted Risk" },
+  closed: { key: "audit:statusClosed", fallbackText: "Closed" },
+  fixed: { key: "common:fixed" },
+  wont_fix: { key: "projects:wontFix" },
+  verified: { key: "common:verified" },
+  analyzing: { key: "common:analyzing" },
+  needs_review: { key: "audit:statusNeedsReview", fallbackKey: "agent:suspiciousNeedsReview" },
+  duplicate: { key: "common:duplicate" },
 };
 
 export function issueStatusLabel(status = "open") {
-  const key = statusLabelKeys[status || "open"];
-  return typeof key === "string" ? i18n.t(key) : status;
+  const entry = statusLabelKeys[status || "open"];
+  if (!entry) return status;
+  if (entry.fallbackKey) {
+    return i18n.t(entry.key, { defaultValue: i18n.t(entry.fallbackKey) });
+  }
+  if (entry.fallbackText) {
+    return i18n.t(entry.key, { defaultValue: entry.fallbackText });
+  }
+  return i18n.t(entry.key);
 }
 
 function statusBadgeClass(status?: string) {
@@ -30,6 +39,13 @@ function statusBadgeClass(status?: string) {
       return "bg-sky-500/20 text-sky-700 dark:text-sky-400 border-sky-500/30";
     case "confirmed":
       return "bg-rose-500/20 text-rose-700 dark:text-rose-400 border-rose-500/30";
+    case "needs_review":
+    case "suspicious":
+      return "bg-amber-500/20 text-amber-700 dark:text-amber-400 border-amber-500/30";
+    case "accepted_risk":
+      return "bg-violet-500/20 text-violet-700 dark:text-violet-400 border-violet-500/30";
+    case "closed":
+      return "bg-slate-500/20 text-slate-700 dark:text-slate-300 border-slate-500/30";
     case "resolved":
     case "fixed":
       return "bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border-emerald-500/30";

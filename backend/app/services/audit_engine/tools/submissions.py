@@ -56,6 +56,11 @@ class CriticReview(ToolArgs):
     reasoning: NonEmpty
     counter_evidence: list[dict[str, Any]] = Field(default_factory=list)
     attack_preconditions: str | list[str] | None = None
+    caller_checked: bool = False
+    defense_checked: bool = False
+    reachability: Literal["external_proven", "internal_unproven", "unreachable_or_guarded"] | None = None
+    remediation_guide: str | None = None
+    fix_diff: str | None = None
 
 
 class VerificationRecord(ToolArgs):
@@ -128,6 +133,9 @@ _CANDIDATE_FIELDS = {
     "summary",
     "evidence_chain",
     "attack_preconditions",
+    "remediation_guide",
+    "fix_diff",
+    "reachability",
 }
 
 
@@ -211,6 +219,16 @@ class SubmitArtifactTool(AuditTool[Submission]):
                     )
                 if payload.attack_preconditions is not None:
                     finding.attack_preconditions = payload.attack_preconditions
+                if "caller_checked" in payload.model_fields_set:
+                    finding.caller_checked = payload.caller_checked
+                if "defense_checked" in payload.model_fields_set:
+                    finding.defense_checked = payload.defense_checked
+                if payload.reachability is not None:
+                    finding.reachability = payload.reachability
+                if payload.remediation_guide is not None:
+                    finding.remediation_guide = payload.remediation_guide
+                if payload.fix_diff is not None:
+                    finding.fix_diff = payload.fix_diff
             else:
                 if finding.verification_tier != payload.verification_tier:
                     finding.poc_script, finding.poc_output, finding.reproduction_steps = (
@@ -269,6 +287,8 @@ class SubmitArtifactTool(AuditTool[Submission]):
                 downstream = existing.model_dump(
                     exclude=_CANDIDATE_FIELDS
                     | {
+                        "code_context",
+                        "grounding_status",
                         "hard_gate_passed",
                         "hard_gate_errors",
                         "fingerprint",
@@ -279,6 +299,16 @@ class SubmitArtifactTool(AuditTool[Submission]):
                         severity=existing.severity,
                         attack_preconditions=existing.attack_preconditions,
                     )
+                    if existing.reachability is not None:
+                        downstream["reachability"] = existing.reachability
+                for field_name in ("remediation_guide", "fix_diff"):
+                    existing_value = getattr(existing, field_name)
+                    if existing_value is not None and (
+                        existing.verification_status is not None
+                        or existing.critic_verdict is not None
+                        or getattr(finding, field_name) is None
+                    ):
+                        downstream[field_name] = existing_value
                 finding = finding.model_copy(update=downstream)
             try:
                 stored = await self.board.add_finding(finding)

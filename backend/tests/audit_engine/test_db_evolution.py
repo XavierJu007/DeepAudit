@@ -18,16 +18,21 @@ from app.models import (
     AgentTaskPhase,
     AgentTreeNode,
     AuditBlackboardNote,
+    AuditIssue,
     AuditProfile,
     AuditSastSignal,
     AuditSlice,
+    AuditTask,
     CriticVerdict,
     EngineMode,
+    FindingReview,
     VerificationTier,
 )
 
 V1 = "009_encrypt_embedding_keys"
 V2 = "010_audit_v2_evolution"
+V12 = "012_add_user_token_version"
+HEAD = "013_shadowlens_p0_p1_audit_quality"
 LEGACY_TABLES = (
     "agent_tasks",
     "agent_findings",
@@ -179,19 +184,43 @@ def test_all_legacy_rows_survive_upgrade_and_downgrade(database):
         assert MigrationContext.configure(conn).get_current_revision() == V2
         assert legacy_rows(conn, tables) == before
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
-    with Session(engine) as session:
-        assert session.get(AgentTask, "v1-task").engine_version == "v1"
+        meta_v2 = sa.MetaData()
+        meta_v2.reflect(conn, only=("agent_tasks", "agent_findings", "agent_events"))
+        tasks_t = meta_v2.tables["agent_tasks"]
+        findings_t = meta_v2.tables["agent_findings"]
+        events_t = meta_v2.tables["agent_events"]
         assert (
-            session.get(AgentFinding, "confirmed").to_dict()["verification_tier"]
+            conn.execute(
+                sa.select(tasks_t.c.engine_version).where(tasks_t.c.id == "v1-task")
+            ).scalar_one()
+            == "v1"
+        )
+        assert (
+            conn.execute(
+                sa.select(findings_t.c.verification_tier).where(findings_t.c.id == "confirmed")
+            ).scalar_one()
             == VerificationTier.LEGACY_VERIFIED
         )
         assert (
-            session.get(AgentFinding, "unreviewed").verification_tier == VerificationTier.UNVERIFIED
+            conn.execute(
+                sa.select(findings_t.c.verification_tier).where(findings_t.c.id == "unreviewed")
+            ).scalar_one()
+            == VerificationTier.UNVERIFIED
         )
-        event = session.get(AgentEvent, "event").to_sse_dict()
-        assert event["metadata"] == {"source": "review"} and event["finding_id"] == "confirmed"
-        assert event["sequence"] == 7 and event["type"] == "finding_verified"
-        assert event["agent_id"] is None and event["payload"] is None
+        event_row = conn.execute(
+            sa.select(
+                events_t.c.event_metadata,
+                events_t.c.finding_id,
+                events_t.c.sequence,
+                events_t.c.event_type,
+                events_t.c.agent_id,
+                events_t.c.payload,
+            ).where(events_t.c.id == "event")
+        ).one()
+        assert event_row.event_metadata == {"source": "review"}
+        assert event_row.finding_id == "confirmed"
+        assert event_row.sequence == 7 and event_row.event_type == "finding_verified"
+        assert event_row.agent_id is None and event_row.payload is None
 
     command.downgrade(config, V1)
     with engine.connect() as conn:
@@ -211,7 +240,8 @@ def test_all_legacy_rows_survive_upgrade_and_downgrade(database):
 def test_v2_records_and_task_scoped_agent_ids(database):
     engine, config = database
     seed_v1(engine)
-    command.upgrade(config, V2)
+    # Query live head ORM models on HEAD (013), then step back to 010 to verify the 010->009 guard.
+    command.upgrade(config, HEAD)
     evidence = [
         {
             "step": 1,
@@ -350,16 +380,6 @@ def test_v2_records_and_task_scoped_agent_ids(database):
             )
             session.flush()
 
-    # 008 cannot represent both root IDs. Refuse before modifying the schema or data.
-    with pytest.raises(CommandError, match="agent_id 'root'"):
-        command.downgrade(config, V1)
-    with Session(engine) as session:
-        assert MigrationContext.configure(session.connection()).get_current_revision() == V2
-        task = session.get(AgentTask, "v2-task")
-        assert task.findings[0].evidence_chain == evidence
-        task.tree_nodes[0].agent_id = "v2-root"
-        session.commit()
-
     # Delete-orphan and SET NULL must preserve the review if its inputs are removed.
     with Session(engine) as session:
         task = session.get(AgentTask, "v2-task")
@@ -370,6 +390,19 @@ def test_v2_records_and_task_scoped_agent_ids(database):
         assert task.findings[0].slice_id is None and task.findings[0].signal_id is None
         assert task.tree_nodes[0].slice_id is None
         session.rollback()
+
+    command.downgrade(config, V2)
+    with engine.connect() as conn:
+        assert MigrationContext.configure(conn).get_current_revision() == V2
+
+    # 008 cannot represent both root IDs. Refuse before modifying the schema or data.
+    with pytest.raises(CommandError, match="agent_id 'root'"):
+        command.downgrade(config, V1)
+    with engine.begin() as conn:
+        assert MigrationContext.configure(conn).get_current_revision() == V2
+        conn.exec_driver_sql(
+            "UPDATE agent_tree_nodes SET agent_id = 'v2-root' WHERE task_id = 'v2-task'"
+        )
 
     command.downgrade(config, V1)
     with engine.connect() as conn:
@@ -432,11 +465,213 @@ def test_failed_upgrade_preserves_008_for_retry(database):
         )
 
     command.upgrade(config, V2)
-    with Session(engine) as session:
-        assert {node.agent_id for node in session.get(AgentTask, "v1-task").tree_nodes} == {
+    with engine.connect() as conn:
+        assert set(
+            conn.exec_driver_sql(
+                "SELECT agent_id FROM agent_tree_nodes WHERE task_id = 'v1-task'"
+            ).scalars()
+        ) == {
             "root",
             "second",
         }
+
+
+def test_migration_013_round_trip_and_finding_reviews(database):
+    engine, config = database
+    seed_v1(engine)
+    command.upgrade(config, V12)
+
+    with engine.begin() as conn:
+        assert MigrationContext.configure(conn).get_current_revision() == V12
+        meta = sa.MetaData()
+        meta.reflect(conn, only=("users", "audit_tasks", "audit_issues", "agent_tasks", "agent_findings"))
+        conn.execute(
+            meta.tables["users"].insert(),
+            {
+                "id": "reviewer",
+                "email": "reviewer@example.test",
+                "hashed_password": "test-hash",
+                "full_name": "Sec Reviewer",
+            },
+        )
+        conn.execute(
+            meta.tables["audit_tasks"].insert(),
+            {
+                "id": "scan-legacy",
+                "project_id": "project",
+                "created_by": "owner",
+                "task_type": "repository",
+                "status": "completed",
+            },
+        )
+        conn.execute(
+            meta.tables["audit_issues"].insert(),
+            {
+                "id": "issue-legacy",
+                "task_id": "scan-legacy",
+                "file_path": "app.py",
+                "issue_type": "security",
+                "severity": "high",
+                "status": "open",
+                "message": "Legacy issue",
+            },
+        )
+        tracked = ("audit_tasks", "audit_issues", "agent_tasks", "agent_findings")
+        before = {
+            name: conn.execute(meta.tables[name].select().order_by(meta.tables[name].c.id)).all()
+            for name in tracked
+        }
+        old_cols = {
+            name: [c["name"] for c in sa.inspect(conn).get_columns(name)] for name in tracked
+        }
+
+    command.upgrade(config, HEAD)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert "finding_reviews" in inspector.get_table_names()
+
+        fr_cols = {c["name"] for c in inspector.get_columns("finding_reviews")}
+        assert fr_cols == {c.name for c in FindingReview.__table__.columns}
+        fr_fks = inspector.get_foreign_keys("finding_reviews")
+        assert any(
+            fk["constrained_columns"] == ["reviewer_id"]
+            and fk["referred_table"] == "users"
+            and fk["referred_columns"] == ["id"]
+            and (fk.get("options") or {}).get("ondelete", "").upper() == "SET NULL"
+            for fk in fr_fks
+        )
+        fr_indexes = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes("finding_reviews")}
+        assert fr_indexes["ix_finding_reviews_target"] == [
+            "finding_kind",
+            "finding_id",
+            "created_at",
+        ]
+        assert fr_indexes["ix_finding_reviews_task_id"] == ["task_id"]
+
+        assert {c["name"] for c in inspector.get_columns("audit_issues")} == {
+            c.name for c in AuditIssue.__table__.columns
+        }
+        assert {c["name"] for c in inspector.get_columns("audit_tasks")} == {
+            c.name for c in AuditTask.__table__.columns
+        }
+        assert {c["name"] for c in inspector.get_columns("agent_tasks")} == {
+            c.name for c in AgentTask.__table__.columns
+        }
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Verify defaults on legacy rows + ORM round-trip + ON DELETE SET NULL on reviewer_id.
+    with Session(engine) as session:
+        legacy_scan = session.get(AuditTask, "scan-legacy")
+        assert (
+            legacy_scan.tokens_used,
+            legacy_scan.tokens_prompt,
+            legacy_scan.tokens_completion,
+            legacy_scan.tokens_cached,
+            legacy_scan.duration_ms,
+        ) == (0, 0, 0, 0, 0)
+        assert legacy_scan.estimated_cost_usd is None
+        assert legacy_scan.commit_sha is None
+        assert legacy_scan.diff_base is None
+        assert legacy_scan.provenance is None
+
+        # Write ORM records with new 013 columns without mutating pre-existing legacy rows.
+        new_scan = AuditTask(
+            id="scan-013",
+            project_id="project",
+            created_by="owner",
+            task_type="repository",
+            status="completed",
+            tokens_used=120,
+            tokens_prompt=80,
+            tokens_completion=40,
+            tokens_cached=20,
+            estimated_cost_usd=0.01,
+            duration_ms=450,
+            commit_sha="abc1234",
+            diff_base="main",
+            provenance={"model": "gpt-4o-mini"},
+        )
+        new_issue = AuditIssue(
+            id="issue-013",
+            task_id="scan-013",
+            file_path="app.py",
+            line_number=12,
+            line_end=15,
+            issue_type="security",
+            severity="medium",
+            status="needs_review",
+            message="New issue",
+            code_context='{"start_line":1,"end_line":15}',
+            fix_code="--- a/app.py\n+++ b/app.py\n@@ -15,1 +15,1 @@\n-bad\n+good",
+            counter_evidence=["auth.py:10 [auth]"],
+            grounding_status="grounded",
+            confidence=0.85,
+        )
+        new_agent = AgentTask(
+            id="agent-013",
+            project_id="project",
+            created_by="owner",
+            commit_sha="def5678",
+            diff_base="origin/main",
+            provenance={"policy_version": "v1"},
+            max_cost_usd=2.5,
+        )
+        review = FindingReview(
+            id="rev-1",
+            finding_kind="audit_issue",
+            finding_id="issue-013",
+            task_id="scan-013",
+            project_id="project",
+            reviewer_id="reviewer",
+            from_status="open",
+            to_status="accepted_risk",
+            note="Accepted for v1",
+        )
+        session.add_all([new_scan, new_issue, new_agent, review])
+        session.commit()
+
+    with Session(engine) as session:
+        assert session.get(AuditTask, "scan-013").commit_sha == "abc1234"
+        assert session.get(AuditIssue, "issue-013").line_end == 15
+        assert session.get(AgentTask, "agent-013").max_cost_usd == 2.5
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM users WHERE id = 'reviewer'")
+        reviewer_after = conn.exec_driver_sql(
+            "SELECT reviewer_id, note FROM finding_reviews WHERE id = 'rev-1'"
+        ).one()
+        assert reviewer_after == (None, "Accepted for v1")
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Downgrade 013 -> 012: drops finding_reviews and new columns, keeps all pre-existing rows intact.
+    command.downgrade(config, V12)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == V12
+        assert "finding_reviews" not in inspector.get_table_names()
+        for name in tracked:
+            assert [c["name"] for c in inspector.get_columns(name)] == old_cols[name]
+            after = conn.execute(
+                meta.tables[name]
+                .select()
+                .where(meta.tables[name].c.id.in_([row.id for row in before[name]]))
+                .order_by(meta.tables[name].c.id)
+            ).all()
+            assert after == before[name]
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Re-upgrade 012 -> 013 cleanly restores the schema without losing rows.
+    command.upgrade(config, HEAD)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert "finding_reviews" in inspector.get_table_names()
+        assert conn.exec_driver_sql("SELECT count(*) FROM audit_tasks").scalar_one() == 2
+        assert conn.exec_driver_sql("SELECT count(*) FROM audit_issues").scalar_one() == 2
+        assert conn.exec_driver_sql("SELECT count(*) FROM agent_tasks").scalar_one() == 2
+        assert conn.exec_driver_sql("SELECT count(*) FROM agent_findings").scalar_one() == 2
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
 
 
 @pytest.mark.parametrize(

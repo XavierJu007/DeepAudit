@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     SHADOWLENS_SOURCE_REPO_URL: str = "https://github.com/XavierJu007/DeepAudit"
     SHADOWLENS_UPSTREAM_REPO_URL: str = "https://github.com/lintsinghua/DeepAudit"
     SHADOWLENS_LICENSE_SPDX: str = "AGPL-3.0"
+    SHADOWLENS_CORE_VERSION: str = "1.0.0-shadowlens"
 
     # SECURITY
     SECRET_KEY: str = Field(repr=False)
@@ -160,6 +161,9 @@ class Settings(BaseSettings):
     SHADOWLENS_MASKING_FORCE_PII: bool = False
     SHADOWLENS_MASKING_ALLOW_LOCAL_BYPASS: bool = False
     SHADOWLENS_MASKING_ALLOW_CUSTOM_REGEX: bool = False
+    SHADOWLENS_SIDECAR_EGRESS_POLICY: Literal["allow", "mask_metadata", "strict_block"] = "mask_metadata"
+    SHADOWLENS_DEFAULT_MAX_COST_USD: float | None = Field(default=None, ge=0)
+    SHADOWLENS_DEFAULT_MAX_RETRIES: int = Field(default=1, ge=0, le=5)
 
     # 沙箱配置（必须）
     SANDBOX_IMAGE: str = "deepaudit/sandbox:latest"  # 沙箱 Docker 镜像

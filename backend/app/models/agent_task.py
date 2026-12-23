@@ -94,7 +94,10 @@ class AgentTask(Base):
     
     # 分支信息（仓库项目）
     branch_name = Column(String(255), nullable=True)
-    
+    commit_sha = Column(String(64), nullable=True)
+    diff_base = Column(String(255), nullable=True)
+    provenance = Column(JSON, nullable=True)
+
     # 排除模式
     exclude_patterns = Column(JSON, nullable=True)
     
@@ -108,6 +111,7 @@ class AgentTask(Base):
     agent_config = Column(JSON, nullable=True)  # Agent 特定配置
     max_iterations = Column(Integer, default=50)  # 最大迭代次数
     token_budget = Column(Integer, default=100000)  # Token 预算
+    max_cost_usd = Column(Float, nullable=True)
     timeout_seconds = Column(Integer, default=1800)  # 超时时间（秒）
 
     engine_version = Column(String(16), nullable=False, default="v2", server_default="v1", index=True)
@@ -371,11 +375,14 @@ class FindingStatus:
     """发现状态"""
     NEW = "new"               # 新发现
     ANALYZING = "analyzing"   # 分析中
+    CONFIRMED = "confirmed"   # 已确认
     VERIFIED = "verified"     # 已验证
     FALSE_POSITIVE = "false_positive"  # 误报
     NEEDS_REVIEW = "needs_review"      # 需要人工审核
+    ACCEPTED_RISK = "accepted_risk"    # 接受风险
     FIXED = "fixed"           # 已修复
     WONT_FIX = "wont_fix"     # 不修复
+    CLOSED = "closed"         # 已关闭
     DUPLICATE = "duplicate"   # 重复
 
 

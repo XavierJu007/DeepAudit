@@ -70,5 +70,10 @@ export default {
   "thisActionCannotBeUndone": "此操作不可撤销！",
   "totalProjects": "总项目数",
   "tryChangingYourSearch": "尝试调整搜索条件",
-  "viewAll": "查看全部"
+  "viewAll": "查看全部",
+  "usageTelemetry": "用量与性能遥测",
+  "totalTokens": "累计 Token",
+  "cacheHitRate": "Prompt 缓存命中率",
+  "estimatedCost": "预估费用",
+  "avgAuditDuration": "平均审计耗时"
 };

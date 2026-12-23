@@ -4,7 +4,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -18,7 +18,9 @@ from app.core.permissions import (
     require_task_mutation_permission,
 )
 from app.db.session import get_db
+from app.models.agent_task import AgentTask
 from app.models.audit import AuditIssue, AuditTask
+from app.models.finding_review import FindingReview
 from app.models.project import Project
 from app.models.user import User
 from app.services.report_generator import ReportGenerator
@@ -33,6 +35,7 @@ class AuditIssueSchema(BaseModel):
     task_id: str
     file_path: str
     line_number: int | None = None
+    line_end: int | None = None
     column_number: int | None = None
     issue_type: str
     severity: str
@@ -41,6 +44,11 @@ class AuditIssueSchema(BaseModel):
     description: str | None = None
     suggestion: str | None = None
     code_snippet: str | None = None
+    code_context: str | None = None
+    fix_code: str | None = None
+    counter_evidence: list[Any] | None = None
+    grounding_status: str | None = None
+    confidence: float | None = None
     ai_explanation: str | None = None
     status: str
     resolved_by: str | None = None
@@ -52,7 +60,47 @@ class AuditIssueSchema(BaseModel):
 
 
 class IssueUpdateSchema(BaseModel):
-    status: Literal["open", "confirmed", "suspicious", "false_positive", "resolved"] | None = None
+    status: (
+        Literal[
+            "open",
+            "needs_review",
+            "confirmed",
+            "suspicious",
+            "false_positive",
+            "accepted_risk",
+            "resolved",
+            "closed",
+        ]
+        | None
+    ) = None
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class FindingReviewSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    finding_kind: str
+    finding_id: str
+    task_id: str
+    project_id: str
+    reviewer_id: str | None = None
+    reviewer_name: str | None = None
+    from_status: str | None = None
+    to_status: str
+    note: str | None = None
+    created_at: datetime
+
+
+class UsageSummarySchema(BaseModel):
+    total_tokens: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    cache_hit_rate: float = 0.0
+    estimated_cost_usd: float | None = None
+    avg_duration_ms: float | None = None
+    task_count: int = 0
 
 
 class TaskStats(BaseModel):
@@ -83,6 +131,9 @@ class AuditTaskSchema(BaseModel):
     task_type: str
     status: str
     branch_name: str | None = None
+    commit_sha: str | None = None
+    diff_base: str | None = None
+    provenance: dict[str, Any] | None = None
     exclude_patterns: str | None = None
     scan_config: str | None = None
     total_files: int = 0
@@ -90,6 +141,12 @@ class AuditTaskSchema(BaseModel):
     total_lines: int = 0
     issues_count: int = 0
     quality_score: float = 0.0
+    tokens_used: int = 0
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    tokens_cached: int = 0
+    estimated_cost_usd: float | None = None
+    duration_ms: int = 0
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_by: str
@@ -136,6 +193,91 @@ async def get_task_stats(
     )
     # Result exposes keys(), so pass its row iterator to dict().
     return TaskStats(issues_by_type=dict(iter(counts)))
+
+
+@router.get("/usage-summary", response_model=UsageSummarySchema)
+async def get_usage_summary(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> UsageSummarySchema:
+    """Aggregate token, cache hit rate, cost, and duration across accessible scan & agent tasks."""
+    projects = select(Project.id).where(accessible_projects_filter(current_user))
+    audit_rows = (
+        await db.execute(
+            select(
+                AuditTask.tokens_used,
+                AuditTask.tokens_prompt,
+                AuditTask.tokens_completion,
+                AuditTask.tokens_cached,
+                AuditTask.estimated_cost_usd,
+                AuditTask.duration_ms,
+                AuditTask.started_at,
+                AuditTask.completed_at,
+            ).where(AuditTask.project_id.in_(projects))
+        )
+    ).all()
+    agent_rows = (
+        await db.execute(
+            select(
+                AgentTask.tokens_used,
+                AgentTask.tokens_prompt,
+                AgentTask.tokens_completion,
+                AgentTask.tokens_cached,
+                AgentTask.estimated_cost_usd,
+                AgentTask.audit_plan,
+                AgentTask.started_at,
+                AgentTask.completed_at,
+            ).where(AgentTask.project_id.in_(projects))
+        )
+    ).all()
+
+    total_tokens = prompt_tokens = completion_tokens = cached_tokens = 0
+    cost_total = 0.0
+    has_cost = False
+    durations: list[float] = []
+
+    for used, prompt, completion, cached, cost, duration_ms, started_at, completed_at in audit_rows:
+        total_tokens += int(used or 0)
+        prompt_tokens += int(prompt or 0)
+        completion_tokens += int(completion or 0)
+        cached_tokens += int(cached or 0)
+        if cost is not None:
+            cost_total += float(cost)
+            has_cost = True
+        if duration_ms and duration_ms > 0:
+            durations.append(float(duration_ms))
+        elif started_at and completed_at:
+            delta_ms = (completed_at - started_at).total_seconds() * 1000.0
+            if delta_ms >= 0:
+                durations.append(delta_ms)
+
+    for used, prompt, completion, cached, cost, plan, started_at, completed_at in agent_rows:
+        total_tokens += int(used or 0)
+        prompt_tokens += int(prompt or 0)
+        completion_tokens += int(completion or 0)
+        cached_tokens += int(cached or 0)
+        if cost is not None:
+            cost_total += float(cost)
+            has_cost = True
+        active_ms = plan.get("active_duration_ms") if isinstance(plan, dict) else None
+        if isinstance(active_ms, (int, float)) and active_ms > 0:
+            durations.append(float(active_ms))
+        elif started_at and completed_at:
+            delta_ms = (completed_at - started_at).total_seconds() * 1000.0
+            if delta_ms >= 0:
+                durations.append(delta_ms)
+
+    cache_hit_rate = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
+    return UsageSummarySchema(
+        total_tokens=total_tokens,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
+        cache_hit_rate=cache_hit_rate,
+        estimated_cost_usd=round(cost_total, 6) if has_cost else None,
+        avg_duration_ms=round(sum(durations) / len(durations), 2) if durations else None,
+        task_count=len(audit_rows) + len(agent_rows),
+    )
 
 
 @router.get("/{id}", response_model=AuditTaskSchema)
@@ -263,15 +405,81 @@ async def update_issue(
     await require_project_permission(
         db, issue.task.project_id, current_user, ProjectPermission.TRIAGE
     )
+    previous_status = issue.status
     if issue_update.status:
         issue.status = issue_update.status
         if issue_update.status == "resolved":
             issue.resolved_by = current_user.id
             issue.resolved_at = datetime.now(UTC)
 
+    note = issue_update.note.strip() if issue_update.note and issue_update.note.strip() else None
+    if (issue_update.status is not None and issue_update.status != previous_status) or note:
+        db.add(
+            FindingReview(
+                finding_kind="audit_issue",
+                finding_id=issue.id,
+                task_id=task_id,
+                project_id=issue.task.project_id,
+                reviewer_id=current_user.id,
+                from_status=previous_status,
+                to_status=issue.status,
+                note=note,
+            )
+        )
+
     await db.commit()
     await db.refresh(issue)
     return issue
+
+
+@router.get("/{task_id}/issues/{issue_id}/reviews", response_model=list[FindingReviewSchema])
+async def list_issue_reviews(
+    task_id: str,
+    issue_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> list[FindingReviewSchema]:
+    result = await db.execute(
+        select(AuditIssue)
+        .join(AuditTask, AuditTask.id == AuditIssue.task_id)
+        .options(contains_eager(AuditIssue.task))
+        .where(AuditIssue.id == issue_id, AuditIssue.task_id == task_id)
+    )
+    issue = result.scalars().first()
+    if not issue:
+        raise HTTPException(status_code=404, detail="问题不存在")
+
+    await require_project_permission(
+        db, issue.task.project_id, current_user, ProjectPermission.VIEW, detail="无权查看复核记录"
+    )
+    rows = (
+        await db.execute(
+            select(FindingReview, User.full_name, User.email)
+            .outerjoin(User, FindingReview.reviewer_id == User.id)
+            .where(
+                FindingReview.finding_kind == "audit_issue",
+                FindingReview.finding_id == issue_id,
+                FindingReview.task_id == task_id,
+            )
+            .order_by(FindingReview.created_at.asc(), FindingReview.id.asc())
+        )
+    ).all()
+    return [
+        FindingReviewSchema(
+            id=review.id,
+            finding_kind=review.finding_kind,
+            finding_id=review.finding_id,
+            task_id=review.task_id,
+            project_id=review.project_id,
+            reviewer_id=review.reviewer_id,
+            reviewer_name=full_name or email,
+            from_status=review.from_status,
+            to_status=review.to_status,
+            note=review.note,
+            created_at=review.created_at,
+        )
+        for review, full_name, email in rows
+    ]
 
 
 async def _load_task_report(
@@ -304,6 +512,9 @@ async def _load_task_report(
         "id": task.id,
         "status": task.status,
         "branch_name": task.branch_name,
+        "commit_sha": task.commit_sha,
+        "diff_base": task.diff_base,
+        "provenance": task.provenance,
         "total_files": task.total_files,
         "scanned_files": task.scanned_files,
         "total_lines": task.total_lines,
@@ -323,9 +534,13 @@ async def _load_task_report(
             "status": issue.status,
             "file_path": issue.file_path,
             "line_number": issue.line_number,
+            "line_end": issue.line_end,
             "column_number": issue.column_number,
             "code_snippet": issue.code_snippet,
             "suggestion": issue.suggestion,
+            "fix_code": issue.fix_code,
+            "counter_evidence": issue.counter_evidence,
+            "grounding_status": issue.grounding_status,
             "ai_explanation": issue.ai_explanation,
         }
         for issue in issues

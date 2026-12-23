@@ -13,6 +13,8 @@ import type {
   ProjectScope,
   AuditTask,
   AuditIssue,
+  FindingReview,
+  UsageSummary,
   InstantAnalysis,
   CreateProjectForm,
   CreateAuditTaskForm
@@ -146,13 +148,15 @@ export const api = {
     }
   },
 
-  async createAuditTask(task: CreateAuditTaskForm & { created_by?: string }): Promise<AuditTask> {
+  async createAuditTask(task: CreateAuditTaskForm & { created_by?: string; diff_base?: string }): Promise<AuditTask> {
     // Trigger scan on the project
+    const diffBase = task.diff_base?.trim();
     const scanRequest = {
       file_paths: task.scan_config?.file_paths,
       full_scan: !task.scan_config?.file_paths || task.scan_config.file_paths.length === 0,
       exclude_patterns: task.exclude_patterns || [],
       branch_name: task.branch_name,
+      ...(diffBase ? { diff_base: diffBase } : {}),
       rule_set_id: task.scan_config?.rule_set_id,
       prompt_template_id: task.scan_config?.prompt_template_id,
     };
@@ -173,8 +177,17 @@ export const api = {
     return res.data;
   },
 
-  async updateAuditIssue(taskId: string, issueId: string, updates: Partial<AuditIssue>): Promise<AuditIssue> {
+  async updateAuditIssue(
+    taskId: string,
+    issueId: string,
+    updates: Partial<AuditIssue> & { note?: string }
+  ): Promise<AuditIssue> {
     const res = await apiClient.patch(`/tasks/${taskId}/issues/${issueId}`, updates);
+    return res.data;
+  },
+
+  async getAuditIssueReviews(taskId: string, issueId: string): Promise<FindingReview[]> {
+    const res = await apiClient.get<FindingReview[]>(`/tasks/${taskId}/issues/${issueId}/reviews`);
     return res.data;
   },
 
@@ -227,6 +240,11 @@ export const api = {
 
   async getTaskStats(): Promise<{ issues_by_type: Record<string, number> }> {
     const res = await apiClient.get('/tasks/stats');
+    return res.data;
+  },
+
+  async getUsageSummary(): Promise<UsageSummary> {
+    const res = await apiClient.get<UsageSummary>('/tasks/usage-summary');
     return res.data;
   },
 

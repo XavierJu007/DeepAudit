@@ -3,13 +3,16 @@
 """
 
 import asyncio
+import inspect
 import json
 import math
 import subprocess
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
@@ -21,6 +24,18 @@ from app.core.config import settings
 from app.core.permissions import ProjectPermission, user_has_project_permission_by_id
 from app.models.audit import AuditIssue, AuditTask, source_position
 from app.models.project import Project
+from app.services.audit_engine.grounding import (
+    RepoSymbolIndex,
+    anchor_finding_to_disk,
+    build_cross_file_context,
+    ensure_remediation_and_diff,
+    evaluate_balanced_fp_gate,
+)
+from app.services.audit_engine.runtime.gateway import estimate_usage_cost_usd
+from app.services.audit_engine.workspace_loader import (
+    resolve_git_commit_sha,
+    resolve_git_diff_scope,
+)
 from app.services.git_ssh_service import (
     CheckoutFile,
     GitSSHOperations,
@@ -620,22 +635,136 @@ def scan_quality(result):
     return score
 
 
-async def analyze_scan_file(service, content, language, scan_config=None, db=None, *, request=None):
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _merge_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, int]:
+    merged = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
+    for part in (a, b):
+        if not isinstance(part, dict):
+            continue
+        for key in merged:
+            merged[key] += int(part.get(key) or 0)
+    merged["total_tokens"] = max(
+        merged["total_tokens"], merged["prompt_tokens"] + merged["completion_tokens"]
+    )
+    return merged
+
+
+def _context_from_lines(
+    lines: list[str], line_start: int, line_end: int, context_lines: int = 5
+) -> str:
+    if not lines:
+        return ""
+    total = len(lines)
+    hi_start = max(1, min(line_start, total))
+    hi_end = max(hi_start, min(line_end, total))
+    start = max(1, hi_start - context_lines)
+    end = min(total, hi_end + context_lines)
+    return json.dumps(
+        {
+            "start_line": start,
+            "end_line": end,
+            "highlight_start": hi_start,
+            "highlight_end": hi_end,
+            "lines": [
+                {"line": ln, "text": lines[ln - 1], "highlighted": hi_start <= ln <= hi_end}
+                for ln in range(start, end + 1)
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+def _service_provenance(
+    service: Any,
+    task: AuditTask,
+    *,
+    commit_sha: str | None = None,
+    diff_info: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    model = ""
+    provider = ""
+    masking_enabled = True
+    try:
+        cfg = getattr(service, "config", None)
+        if cfg is not None:
+            model = str(getattr(cfg, "model", "") or "")
+            prov = getattr(cfg, "provider", None)
+            provider = str(getattr(prov, "value", prov) or "")
+    except Exception:
+        pass
+    resolver = getattr(service, "_resolve_masking", None)
+    if callable(resolver) and not inspect.iscoroutinefunction(resolver):
+        try:
+            policy, _forced = resolver()
+            masking_enabled = bool(getattr(policy, "enabled", True))
+        except Exception:
+            pass
+    provenance: dict[str, Any] = {
+        "core_version": settings.SHADOWLENS_CORE_VERSION,
+        "commit_sha": commit_sha,
+        "branch_name": getattr(task, "branch_name", None),
+        "diff_base": getattr(task, "diff_base", None),
+        "model": model or None,
+        "provider": provider or None,
+        "masking_enabled": masking_enabled,
+        "policy_version": "v1",
+    }
+    if diff_info is not None:
+        provenance["diff_scope"] = diff_info
+    return provenance, model
+
+
+async def analyze_scan_file(
+    service,
+    content,
+    language,
+    scan_config=None,
+    db=None,
+    *,
+    request=None,
+    cross_file_context: str | None = None,
+):
     """Batch scans supply a paced request with any custom rules already loaded."""
 
     async def analyze(text):
         if request is not None:
+            if cross_file_context and _accepts_kwarg(request, "cross_file_context"):
+                return await request(text, language, cross_file_context=cross_file_context)
             return await request(text, language)
         if scan_config and (
             scan_config.get("rule_set_id") or scan_config.get("prompt_template_id")
         ):
+            extra = (
+                {"cross_file_context": cross_file_context}
+                if cross_file_context
+                and _accepts_kwarg(service.analyze_code_with_rules, "cross_file_context")
+                else {}
+            )
             return await service.analyze_code_with_rules(
                 text,
                 language,
                 rule_set_id=scan_config.get("rule_set_id"),
                 prompt_template_id=scan_config.get("prompt_template_id"),
                 db_session=db,
+                **extra,
             )
+        if cross_file_context and _accepts_kwarg(service.analyze_code, "cross_file_context"):
+            return await service.analyze_code(text, language, cross_file_context=cross_file_context)
         return await service.analyze_code(text, language)
 
     try:
@@ -654,7 +783,9 @@ async def analyze_scan_file(service, content, language, scan_config=None, db=Non
             line = source_position(issue.get("line"), len(lines) - midpoint)
             issue["line"] = line + midpoint if line else None
         scores = [score for part in (first, second) if (score := scan_quality(part)) is not None]
-        merged = {"issues": first["issues"] + second["issues"]}
+        merged: dict[str, Any] = {"issues": first["issues"] + second["issues"]}
+        if first.get("_usage") or second.get("_usage"):
+            merged["_usage"] = _merge_usage(first.get("_usage"), second.get("_usage"))
         if scores:
             merged["quality_score"] = sum(scores) / len(scores)
         return merged
@@ -674,43 +805,223 @@ class _ScanTotals:
     issues: int = 0
     score_sum: float = 0
     scored_files: int = 0
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    tokens_cached: int = 0
+    tokens_used: int = 0
 
-    def with_file(self, lines, issues, score):
+    def with_file(self, lines, issues, score, usage: dict[str, Any] | None = None):
+        u = _merge_usage(usage, None)
         return _ScanTotals(
             files=self.files + 1,
             lines=self.lines + lines,
             issues=self.issues + issues,
             score_sum=self.score_sum + (score or 0),
             scored_files=self.scored_files + (score is not None),
+            tokens_prompt=self.tokens_prompt + u["prompt_tokens"],
+            tokens_completion=self.tokens_completion + u["completion_tokens"],
+            tokens_cached=self.tokens_cached + u["cached_tokens"],
+            tokens_used=self.tokens_used + u["total_tokens"],
         )
 
-    def update_task(self, task):
+    def update_task(self, task, *, model: str = "", duration_ms: int = 0):
         task.scanned_files = self.files
         task.total_lines = self.lines
         task.issues_count = self.issues
         task.quality_score = self.score_sum / self.scored_files if self.scored_files else 100.0
-
-
-async def _save_scan_file(db, task, totals, path, lines, result, issue_fields):
-    issues = result.get("issues", [])
-    for issue in issues:
-        line = source_position(issue.get("line"), len(lines))
-        db.add(
-            AuditIssue(
-                task_id=task.id,
-                file_path=path,
-                line_number=line,
-                column_number=source_position(issue.get("column")),
-                issue_type=issue.get("type", "maintainability"),
-                severity=issue.get("severity", "low"),
-                title=issue.get("title", "Issue"),
-                suggestion=issue.get("suggestion"),
-                status="open",
-                **issue_fields(issue, lines, line),
+        task.tokens_prompt = self.tokens_prompt
+        task.tokens_completion = self.tokens_completion
+        task.tokens_cached = self.tokens_cached
+        task.tokens_used = self.tokens_used
+        task.duration_ms = max(0, int(duration_ms))
+        if model and self.tokens_used > 0:
+            task.estimated_cost_usd = estimate_usage_cost_usd(
+                model, self.tokens_prompt, self.tokens_completion, self.tokens_cached
             )
+
+
+def _normalize_counter_evidence(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+async def _process_issue_quality(
+    issue: dict[str, Any],
+    *,
+    path: str,
+    lines: list[str],
+    repo_root: Path | None,
+    cross_file_ctx: Any,
+    service: Any,
+    check_before_review: Callable[[], Awaitable[None]],
+    issue_fields: Callable[[dict[str, Any], list[str], int | None], dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, int]]:
+    line = source_position(issue.get("line"), len(lines))
+    raw_end = source_position(issue.get("line_end"), len(lines))
+    line_end = max(line, raw_end) if (line is not None and raw_end is not None) else line
+    raw_snippet = issue.get("code_snippet")
+    has_raw_snippet = isinstance(raw_snippet, str) and len(raw_snippet.strip()) >= 5
+
+    # Step 1: Ground line range, snippet, and ±5 line context.
+    if repo_root is not None:
+        grounded = anchor_finding_to_disk(
+            repo_root,
+            path,
+            line,
+            line_end,
+            code_snippet=raw_snippet if has_raw_snippet else None,
+            context_lines=5,
         )
-    updated = totals.with_file(len(lines), len(issues), scan_quality(result))
-    updated.update_task(task)
+        line = grounded.line_start if grounded.line_start is not None else line
+        line_end = grounded.line_end if grounded.line_end is not None else line_end
+        grounding_status = grounded.grounding_status
+        code_context = grounded.code_context
+        grounded_snippet = (
+            grounded.code_snippet
+            if has_raw_snippet and grounded.grounding_status in {"grounded", "reanchored"}
+            else None
+        )
+    else:
+        grounding_status = "grounded" if line is not None else "ungrounded"
+        code_context = _context_from_lines(lines, line, line_end or line) if line else None
+        grounded_snippet = None
+
+    issue_type = str(issue.get("type") or "maintainability")
+    raw_severity = issue.get("severity", "low")
+    severity = str(raw_severity).strip().lower() if raw_severity is not None else "low"
+    reachability = str(issue.get("reachability") or "").strip().lower() or None
+    if reachability not in {"external_proven", "internal_unproven", "unreachable_or_guarded"}:
+        reachability = None
+    counter_evidence = _normalize_counter_evidence(issue.get("counter_evidence"))
+    suggestion = issue.get("suggestion")
+    fix_code = issue.get("fix_code")
+    critic_verdict: str | None = None
+    caller_checked = bool(cross_file_ctx and cross_file_ctx.callers)
+    defense_checked = bool(cross_file_ctx and cross_file_ctx.defenses)
+    review_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
+
+    # Step 2: 2nd-pass Critic FP check for high/critical security findings.
+    review_fn = getattr(service, "review_issue_with_context", None)
+    needs_second_pass = (
+        issue_type.strip().lower() == "security"
+        and severity in {"critical", "high"}
+        and (reachability != "external_proven" or bool(cross_file_ctx and cross_file_ctx.defenses))
+        and inspect.iscoroutinefunction(review_fn)
+    )
+    if needs_second_pass:
+        await check_before_review()
+        snippet_for_review = grounded_snippet or (
+            raw_snippet
+            if has_raw_snippet
+            else ("\n".join(lines[max(0, (line or 1) - 3) : (line or 1) + 2]) if line else "")
+        )
+        ctx_block = cross_file_ctx.to_prompt_block() if cross_file_ctx is not None else ""
+        review = await review_fn(
+            file_path=path,
+            issue={**issue, "line": line, "line_end": line_end},
+            code_snippet=snippet_for_review,
+            cross_file_context=ctx_block,
+        )
+        if isinstance(review, dict):
+            review_usage = _merge_usage(review.get("_usage"), None)
+            critic_verdict = str(review.get("verdict") or "").strip().lower() or None
+            rev_reach = str(review.get("reachability") or "").strip().lower()
+            if rev_reach in {"external_proven", "internal_unproven", "unreachable_or_guarded"}:
+                reachability = rev_reach
+            counter_evidence.extend(_normalize_counter_evidence(review.get("counter_evidence")))
+            if review.get("suggestion"):
+                suggestion = review["suggestion"]
+            if review.get("fix_code"):
+                fix_code = review["fix_code"]
+            caller_checked = True
+            defense_checked = True
+
+    # Step 3: Balanced traceable FP gate (Decision D2).
+    decision = evaluate_balanced_fp_gate(
+        file_path=path,
+        severity=severity,
+        reachability=reachability,
+        counter_evidence=counter_evidence,
+        grounding_status=grounding_status,
+        cross_file_ctx=cross_file_ctx,
+        critic_verdict=critic_verdict,
+        caller_checked=caller_checked,
+        defense_checked=defense_checked,
+        issue_type=issue_type,
+    )
+
+    # Step 4: Guaranteed remediation + unified diff (Decision D3).
+    fields = issue_fields(issue, lines, line)
+    if grounded_snippet:
+        fields["code_snippet"] = grounded_snippet
+    vuln_snippet = fields.get("code_snippet")
+    final_suggestion, final_diff = ensure_remediation_and_diff(
+        path,
+        line,
+        line_end,
+        vuln_snippet,
+        suggestion,
+        fix_code,
+        vulnerability_type=issue_type,
+    )
+    raw_conf = issue.get("confidence")
+    confidence = (
+        float(raw_conf)
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool)
+        else None
+    )
+    return (
+        {
+            "file_path": path,
+            "line_number": line,
+            "line_end": line_end,
+            "column_number": source_position(issue.get("column")),
+            "issue_type": issue_type,
+            "severity": None if raw_severity is None else decision.severity,
+            "title": issue.get("title", "Issue"),
+            "suggestion": final_suggestion,
+            "fix_code": final_diff,
+            "code_context": code_context,
+            "counter_evidence": list(dict.fromkeys([*decision.counter_evidence, *decision.notes]))
+            or None,
+            "grounding_status": grounding_status,
+            "confidence": confidence,
+            "status": decision.status,
+            **fields,
+        },
+        review_usage,
+    )
+
+
+async def _save_scan_file(
+    db,
+    task,
+    totals,
+    path,
+    lines,
+    result,
+    processed_issues,
+    review_usage,
+    *,
+    model,
+    duration_ms,
+    commit_sha,
+    provenance,
+    total_files=None,
+):
+    for row_data in processed_issues:
+        db.add(AuditIssue(task_id=task.id, **row_data))
+    total_usage = _merge_usage(result.get("_usage"), review_usage)
+    updated = totals.with_file(len(lines), len(processed_issues), scan_quality(result), total_usage)
+    updated.update_task(task, model=model, duration_ms=duration_ms)
+    if total_files is not None:
+        task.total_files = total_files
+    if commit_sha:
+        task.commit_sha = commit_sha
+    task.provenance = provenance
     await db.commit()
     return updated
 
@@ -727,6 +1038,7 @@ async def run_file_scan(
     analyze_file,
     issue_fields,
     max_consecutive_failures=None,
+    repo_root: Path | None = None,
 ):
     """Keep a bounded window of file jobs. Only the coordinator commits their results."""
     try:
@@ -735,10 +1047,45 @@ async def run_file_scan(
         concurrency = 1
     gap = max(0, analysis_config["llm_gap_ms"]) / 1000
     task_id = task.id
+    started_mono = time.monotonic()
     print(
         f"📊 任务 {task_id}: {len(files)} 个文件 (max_analyze_files={analysis_config['max_analyze_files']}, "
         f"llm_concurrency={concurrency}, llm_gap_ms={analysis_config['llm_gap_ms']})"
     )
+
+    # P1-01 / P1-02: Build full-repo index BEFORE diff filtering so cross-file callers/defenses stay visible.
+    repo_index: RepoSymbolIndex | None = None
+    commit_sha: str | None = None
+    diff_info: dict[str, Any] | None = None
+    filtered_total_files: int | None = None
+    if repo_root is not None and repo_root.exists():
+        commit_sha = await asyncio.to_thread(resolve_git_commit_sha, repo_root)
+        repo_index = RepoSymbolIndex(repo_root)
+        await asyncio.to_thread(repo_index.build)
+        diff_base = getattr(task, "diff_base", None)
+        if diff_base:
+            diff_scope = await asyncio.to_thread(resolve_git_diff_scope, repo_root, diff_base)
+            diff_info = {
+                "diff_base": diff_scope.diff_base,
+                "commit_sha": diff_scope.commit_sha,
+                "changed_files": diff_scope.changed_files,
+                "warning": diff_scope.warning,
+            }
+            if diff_scope.changed_files or diff_scope.warning is None:
+                changed_set = set(diff_scope.changed_files)
+                files = [f for f in files if f["path"] in changed_set]
+                filtered_total_files = len(files)
+    elif getattr(task, "diff_base", None):
+        diff_info = {
+            "diff_base": task.diff_base,
+            "warning": "diff_base requires a local git checkout; scanned configured file list",
+        }
+
+    provenance, model_name = _service_provenance(
+        service, task, commit_sha=commit_sha, diff_info=diff_info
+    )
+    # Persist provenance inside _save_scan_file / final commit so we never leave
+    # task dirty across autoflushed status checks while LLM calls are in flight.
 
     analyze = service.analyze_code
     if scan_config.get("rule_set_id") or scan_config.get("prompt_template_id"):
@@ -753,6 +1100,9 @@ async def run_file_scan(
     fatal_error = None
     stopping = False
 
+    def elapsed_ms() -> int:
+        return max(0, int((time.monotonic() - started_mono) * 1000))
+
     def check_status():
         if stopping or task_control.is_cancelled(task_id) or task.status == "cancelled":
             raise _ScanCancelled
@@ -763,7 +1113,7 @@ async def run_file_scan(
         await db.refresh(task, attribute_names=["status"], with_for_update=for_update)
         check_status()
 
-    async def request(code, language):
+    async def request(code, language, *, cross_file_context: str | None = None):
         nonlocal next_start
         async with start_lock:
             delay = next_start - clock()
@@ -772,7 +1122,13 @@ async def run_file_scan(
             async with db_lock:
                 await refresh_status()
             next_start = clock() + gap
+        if cross_file_context and _accepts_kwarg(analyze, "cross_file_context"):
+            return await analyze(code, language, cross_file_context=cross_file_context)
         return await analyze(code, language)
+
+    async def check_before_review():
+        async with db_lock:
+            await refresh_status()
 
     async def scan_one(file_info):
         nonlocal fatal_error
@@ -784,14 +1140,58 @@ async def run_file_scan(
         if not content.strip():
             print(f"⚠️ 文件内容为空，跳过: {file_info['path']}")
             return None
-        try:
-            result = await analyze_file(
-                service, content, get_language_from_path(file_info["path"]), request=request
+        async with db_lock:
+            await refresh_status()
+        cross_file_ctx = None
+        cross_file_prompt = None
+        if repo_root is not None and repo_index is not None:
+            cross_file_ctx = await asyncio.to_thread(
+                build_cross_file_context,
+                repo_root,
+                file_info["path"],
+                content,
+                index=repo_index,
             )
+            prompt_block = cross_file_ctx.to_prompt_block()
+            cross_file_prompt = prompt_block or None
+        try:
+            extra = (
+                {"cross_file_context": cross_file_prompt}
+                if cross_file_prompt and _accepts_kwarg(analyze_file, "cross_file_context")
+                else {}
+            )
+            result = await analyze_file(
+                service,
+                content,
+                get_language_from_path(file_info["path"]),
+                request=request,
+                **extra,
+            )
+            lines = content.split("\n")
+            processed_issues: list[dict[str, Any]] = []
+            review_usage = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "total_tokens": 0,
+            }
+            for raw_issue in result.get("issues", []):
+                row_data, item_usage = await _process_issue_quality(
+                    raw_issue,
+                    path=file_info["path"],
+                    lines=lines,
+                    repo_root=repo_root,
+                    cross_file_ctx=cross_file_ctx,
+                    service=service,
+                    check_before_review=check_before_review,
+                    issue_fields=issue_fields,
+                )
+                processed_issues.append(row_data)
+                review_usage = _merge_usage(review_usage, item_usage)
         except FatalLLMError as exc:
             fatal_error = exc
             raise
-        return content.split("\n"), result
+        return lines, result, processed_issues, review_usage
 
     remaining = iter(files)
     pending = {}
@@ -822,9 +1222,21 @@ async def run_file_scan(
                     outcome = job.result()
                     await refresh_status(for_update=outcome is not None)
                     if outcome is not None:
-                        lines, result = outcome
+                        lines, result, processed_issues, review_usage = outcome
                         totals = await _save_scan_file(
-                            db, task, totals, path, lines, result, issue_fields
+                            db,
+                            task,
+                            totals,
+                            path,
+                            lines,
+                            result,
+                            processed_issues,
+                            review_usage,
+                            model=model_name,
+                            duration_ms=elapsed_ms(),
+                            commit_sha=commit_sha,
+                            provenance=provenance,
+                            total_files=filtered_total_files,
                         )
                         consecutive_failures = 0
                         print(f"📈 任务 {task_id}: 进度 {totals.files}/{len(files)} ({path})")
@@ -855,7 +1267,12 @@ async def run_file_scan(
         async with db_lock:
             await db.refresh(task, with_for_update=True)
             check_status()
-            totals.update_task(task)
+            totals.update_task(task, model=model_name, duration_ms=elapsed_ms())
+            if filtered_total_files is not None:
+                task.total_files = filtered_total_files
+            if commit_sha:
+                task.commit_sha = commit_sha
+            task.provenance = provenance
             if failed_files:
                 record_scan_failure(
                     task, f"{failed_files} 个文件分析失败，最近一次错误为 {last_error}"
@@ -890,7 +1307,13 @@ def _repo_issue_fields(issue, lines, line):
     }
 
 
-async def scan_repo_task(task_id: str, db_session_factory, user_config: dict = None):
+async def scan_repo_task(
+    task_id: str,
+    db_session_factory,
+    user_config: dict = None,
+    *,
+    repo_root: Path | None = None,
+):
     """
     后台仓库扫描任务
 
@@ -1127,6 +1550,7 @@ async def scan_repo_task(task_id: str, db_session_factory, user_config: dict = N
                 analyze_file=analyze_scan_file,
                 issue_fields=_repo_issue_fields,
                 max_consecutive_failures=MAX_CONSECUTIVE_FAILURES,
+                repo_root=repo_root,
             )
 
         except asyncio.CancelledError:

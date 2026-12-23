@@ -1,0 +1,108 @@
+name: ShadowLens Quality Gate
+
+"on":
+  pull_request:
+    branches: [master, main, 'feat/**']
+  push:
+    branches: [master, main, 'feat/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      SECRET_KEY: ci-test-secret-key-not-for-production-0123456789
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: ${{ github.event_name == 'push' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -e ".[dev]"
+
+      - name: Check Ruff critical errors
+        run: python3 scripts/check_ruff.py --critical-only
+
+      - name: Check Ruff lint and formatting on scripts and changed backend files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        shell: bash
+        run: |
+          python3 scripts/check_ruff.py --files scripts/ci_audit_gate.py scripts/check_upstream_sync.py
+          if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            python3 scripts/check_ruff.py --base "$BASE"
+          else
+            python3 scripts/check_ruff.py --all
+          fi
+
+      - name: Check upstream sync invariants
+        run: python3 scripts/check_upstream_sync.py
+
+      - name: Run ShadowLens P0/P1 backend test and benchmark suite
+        working-directory: backend
+        run: |
+          pytest \
+            tests/test_llm_masking.py \
+            tests/test_llm_config_chain.py \
+            tests/test_security_regressions.py \
+            tests/test_remote_engine_provider.py \
+            tests/test_extension_pack_loader.py \
+            tests/test_grounding_and_fp_gate.py \
+            tests/test_p0_p1_features.py \
+            tests/benchmarks/test_privacy_and_reliability_bench.py \
+            tests/audit_engine/test_db_evolution.py
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: ${{ github.event_name == 'push' }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check with tsgo
+        run: pnpm exec tsgo -p tsconfig.check.json
+
+      - name: Lint undeclared dependencies with Biome
+        run: pnpm exec biome lint --only=correctness/noUndeclaredDependencies src/
+
+      - name: Run ast-grep scan (if installed)
+        shell: bash
+        run: |
+          if command -v ast-grep >/dev/null 2>&1; then
+            ast-grep scan
+          elif pnpm exec ast-grep --version >/dev/null 2>&1; then
+            pnpm exec ast-grep scan
+          else
+            echo "ast-grep not installed; skipping scan."
+          fi
+
+      - name: Run frontend unit tests
+        run: TZ=UTC pnpm test
+
+      - name: Build frontend
+        run: pnpm build

@@ -37,6 +37,7 @@ from app.api.v1.endpoints.tasks import (
 from app.db.base import Base
 from app.db.session import get_db
 from app.models.audit import AuditIssue, AuditTask
+from app.models.finding_review import FindingReview
 from app.models.project import Project, ProjectMember
 from app.models.user import User
 
@@ -362,6 +363,7 @@ async def issues_client(monkeypatch):
                     ProjectMember.__table__,
                     AuditTask.__table__,
                     AuditIssue.__table__,
+                    FindingReview.__table__,
                 ],
             )
         async with async_sessionmaker(engine, expire_on_commit=False)() as db:
@@ -636,6 +638,7 @@ async def task_report_client(monkeypatch):
                     ProjectMember.__table__,
                     AuditTask.__table__,
                     AuditIssue.__table__,
+                    FindingReview.__table__,
                 ],
             )
         async with async_sessionmaker(engine, expire_on_commit=False)() as db:

@@ -1357,6 +1357,11 @@ async def test_same_file_critics_serialize_with_fresh_verdicts_and_preserve_part
     assert seen_related["f-a"][0]["critic_verdict"] is None
     assert seen_related["f-b"][0]["critic_verdict"] == "accepted"
     verdicts = {f.finding_id: f.critic_verdict for f in result.findings}
-    assert verdicts == {"f-a": "accepted", "f-b": "rejected_fp"}
+    # f-a is a non-route function with caller_checked=False and reachability=None, so Decision D2
+    # intentionally downgrades high severity to medium pending external reachability proof.
+    assert verdicts == {"f-a": "downgraded", "f-b": "rejected_fp"}
+    by_id = {f.finding_id: f for f in result.findings}
+    assert by_id["f-a"].original_severity == "high"
+    assert by_id["f-a"].severity == "medium"
     # Partial cost reporting (3 priced calls + 1 unpriced call) must retain observed cost ($0.03), not None.
     assert result.usage.cost_usd == pytest.approx(0.03)

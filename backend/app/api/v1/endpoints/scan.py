@@ -171,6 +171,7 @@ async def process_zip_task(
                 load_content=load_content,
                 analyze_file=analyze_scan_file,
                 issue_fields=_zip_issue_fields,
+                repo_root=extract_dir,
             )
 
         except asyncio.CancelledError:

@@ -12,6 +12,8 @@ import httpx
 if TYPE_CHECKING:
     from app.services.llm import LLMService
 
+from app.utils.redaction import redact_secrets
+
 from ..pipeline import (
     AuditCoverage,
     AuditPipelineConfig,
@@ -22,7 +24,12 @@ from ..pipeline import (
     run_standalone_audit,
 )
 from ..runtime.events import TaskEventBus
-from .remote_client import RemoteEngineClient, RemoteEngineError, RemoteTaskCompleteEvent
+from .remote_client import (
+    RemoteEngineClient,
+    RemoteEngineError,
+    RemoteTaskCompleteEvent,
+    ensure_egress_allowed,
+)
 from .schemas import RemoteAuditSubmitRequest, RemoteEngineSettings
 
 logger = logging.getLogger(__name__)
@@ -170,7 +177,9 @@ class RemoteAuditEngineProvider:
                     agent_id="orchestrator",
                     agent_role="orchestrator",
                     phase=result.phase,
-                    message=result.error or "",
+                    message=redact_secrets(result.error, self.settings.engine_token)
+                    if result.error
+                    else "",
                     payload={
                         "status": result.status,
                         "coverage": result.coverage.model_dump(),
@@ -205,6 +214,8 @@ class RemoteAuditEngineProvider:
                 on_checkpoint=on_checkpoint,
             )
 
+        policy = ensure_egress_allowed(self.settings)
+
         client = self._injected_client or RemoteEngineClient(
             self.settings, transport=self._transport
         )
@@ -215,7 +226,16 @@ class RemoteAuditEngineProvider:
             if owns_client:
                 await client.__aenter__()
 
-            request = RemoteAuditSubmitRequest.from_pipeline_config(config)
+            privacy_metadata = {
+                "egress_policy": policy,
+                "policy_version": "v1",
+                "metadata_redacted": policy == "mask_metadata",
+            }
+            request = RemoteAuditSubmitRequest.from_pipeline_config(
+                config,
+                egress_policy=policy,
+                privacy_metadata=privacy_metadata,
+            )
             submitted = await client.submit_audit(request)
             remote_run_id = submitted.run_id
 
@@ -233,7 +253,11 @@ class RemoteAuditEngineProvider:
                     timeout_seconds=timeout,
                 )
             except TimeoutError as exc:
-                result = _empty_result(config, status="timed_out", error=str(exc))
+                result = _empty_result(
+                    config,
+                    status="timed_out",
+                    error=redact_secrets(str(exc), self.settings.engine_token),
+                )
                 return await self._finalize(
                     config,
                     result,
@@ -284,7 +308,12 @@ class RemoteAuditEngineProvider:
                 on_checkpoint=on_checkpoint,
             )
             if result.status == "failed" and config.raise_on_error:
-                raise RemoteEngineError(result.error or "Remote audit engine reported failure")
+                raise RemoteEngineError(
+                    redact_secrets(
+                        result.error or "Remote audit engine reported failure",
+                        self.settings.engine_token,
+                    )
+                )
             return result
         finally:
             if owns_client:

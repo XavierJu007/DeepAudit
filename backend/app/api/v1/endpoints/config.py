@@ -6,7 +6,7 @@ import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -34,6 +34,7 @@ from app.services.llm.types import (
     parse_custom_headers,
     sanitized_llm_detail,
     trusted_model_endpoint,
+    validate_model_name,
 )
 from app.services.masking import (
     MaskingPolicy,
@@ -52,6 +53,28 @@ def _header_string(value):
     return json.dumps(headers, ensure_ascii=False) if isinstance(value, dict) else value
 
 
+class RoleModelOverrideSchema(BaseModel):
+    """Per-role model and reasoning effort override (empty string inherits global default)."""
+
+    model: str = ""
+    reasoningEffort: ReasoningEffort = ""
+
+    @field_validator("model")
+    @classmethod
+    def check_model(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        return validate_model_name(cleaned) if cleaned else ""
+
+
+class RoleRoutingSchema(BaseModel):
+    """Optional role-tiered routing overrides for Agent v2 roles."""
+
+    architect: RoleModelOverrideSchema = Field(default_factory=RoleModelOverrideSchema)
+    hunter: RoleModelOverrideSchema = Field(default_factory=RoleModelOverrideSchema)
+    critic: RoleModelOverrideSchema = Field(default_factory=RoleModelOverrideSchema)
+    verifier: RoleModelOverrideSchema = Field(default_factory=RoleModelOverrideSchema)
+
+
 class LLMConfigSchema(BaseModel):
     """LLM配置Schema"""
 
@@ -65,6 +88,9 @@ class LLMConfigSchema(BaseModel):
     llmMaxTokens: int | None = None
     llmCustomHeaders: str | None = None
     llmReasoningEffort: ReasoningEffort | None = None
+    roleRouting: RoleRoutingSchema | None = None
+    maxCostUsd: float | None = Field(default=None, ge=0, le=10000)
+    maxRetries: int = Field(default=1, ge=0, le=5)
 
     _check_headers = field_validator("llmCustomHeaders", mode="before")(_header_string)
 
@@ -165,6 +191,9 @@ def get_default_config() -> dict:
             "llmTopP": settings.LLM_TOP_P,
             "llmMaxTokens": settings.LLM_MAX_TOKENS,
             "llmReasoningEffort": settings.LLM_REASONING_EFFORT or "",
+            "roleRouting": RoleRoutingSchema().model_dump(),
+            "maxCostUsd": getattr(settings, "SHADOWLENS_DEFAULT_MAX_COST_USD", None),
+            "maxRetries": getattr(settings, "SHADOWLENS_DEFAULT_MAX_RETRIES", 1),
             # Agent超时配置（秒）
             "llmFirstTokenTimeout": getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 30),
             "llmStreamTimeout": getattr(settings, "LLM_STREAM_TIMEOUT", 60),
@@ -217,6 +246,19 @@ def _merge_llm_defaults(defaults: dict, saved: dict) -> dict:
     merged = {**defaults, **saved}
     if saved.get("llmTopP") in (None, ""):
         merged["llmTopP"] = defaults["llmTopP"]
+    default_routing = defaults.get("roleRouting") or RoleRoutingSchema().model_dump()
+    saved_routing = saved.get("roleRouting")
+    if isinstance(saved_routing, dict):
+        merged["roleRouting"] = {
+            role: {**default_routing[role], **saved_routing[role]}
+            if isinstance(saved_routing.get(role), dict)
+            else dict(default_routing[role])
+            for role in default_routing
+        }
+    else:
+        merged["roleRouting"] = {role: dict(cfg) for role, cfg in default_routing.items()}
+    if saved.get("maxRetries") is None:
+        merged["maxRetries"] = defaults["maxRetries"]
     provider = merged.get("llmProvider") or settings.LLM_PROVIDER
     try:
         same_provider = LLMService._parse_provider(provider) == LLMService._parse_provider(
@@ -307,7 +349,11 @@ async def update_my_config(
     config = result.scalar_one_or_none()
 
     # 准备要保存的配置数据（加密敏感字段）
-    llm_data = config_in.llmConfig.model_dump(exclude_none=True) if config_in.llmConfig else {}
+    llm_data = (
+        config_in.llmConfig.model_dump(exclude_none=True, exclude_unset=True)
+        if config_in.llmConfig
+        else {}
+    )
     other_data = (
         config_in.otherConfig.model_dump(exclude_none=True) if config_in.otherConfig else {}
     )
@@ -335,6 +381,11 @@ async def update_my_config(
                 and config_in.llmConfig.llmTopP is None
             ):
                 existing_llm.pop("llmTopP", None)
+            if (
+                "maxCostUsd" in config_in.llmConfig.model_fields_set
+                and config_in.llmConfig.maxCostUsd is None
+            ):
+                existing_llm.pop("maxCostUsd", None)
             existing_llm.update(llm_data)  # 使用未加密的新数据合并
             config.llm_config = json.dumps(encrypt_config(existing_llm, SENSITIVE_LLM_FIELDS))
 

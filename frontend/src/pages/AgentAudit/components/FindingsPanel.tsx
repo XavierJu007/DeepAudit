@@ -1,12 +1,16 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, FileCode2, GitPullRequest, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, FileCode2, GitPullRequest, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
+import { FindingReviewTimeline } from "@/components/audit/FindingReviewTimeline";
+import { FixDiffBlock } from "@/components/audit/FixDiffBlock";
+import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
+import { getAgentFindingReviews, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
-import { Empty, EvidenceCode, FilterSelect, RecordFields, Severity, Tag } from "./WorkbenchUI";
+import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
 import { findingGroup, groupLabels, locationLabel, orderedEvidence, severityLabels, statusLabels, tierLabel, verdictLabel, type FindingGroup } from "../workbench";
 
 const roles: Record<string, string> = {
@@ -20,12 +24,73 @@ const triageActions = [
   { status: "fixed", label: "agent:markAsFixed" },
 ] as const;
 
+const agentReviewStatuses = [
+  "new",
+  "needs_review",
+  "confirmed",
+  "verified",
+  "false_positive",
+  "accepted_risk",
+  "fixed",
+  "wont_fix",
+  "closed",
+] as const;
+
 const emptyFilters = { search: "", severity: "", vulnerabilityType: "", status: "" };
+
+function formatCounterEvidence(entry: Record<string, unknown> | string): { loc: string; text: string } {
+  if (typeof entry === "string") return { loc: "", text: entry };
+  const file = typeof entry.file_path === "string" ? entry.file_path : typeof entry.file === "string" ? entry.file : "";
+  const rawLine = entry.line ?? entry.line_start;
+  const line = typeof rawLine === "number" || typeof rawLine === "string" ? String(rawLine) : "";
+  const loc = file ? (line ? `${file}:${line}` : file) : "";
+  const primary = [entry.check, entry.reason, entry.message, entry.detail, entry.summary]
+    .find((val): val is string => typeof val === "string" && val.trim().length > 0);
+  if (primary) return { loc, text: primary };
+  const rest = Object.entries(entry)
+    .filter(([key]) => !["file_path", "file", "line", "line_start"].includes(key))
+    .map(([key, value]) => `${key}: ${typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "—")}`);
+  return { loc, text: rest.join(" · ") || JSON.stringify(entry) };
+}
+
+function CounterEvidencePills({ items }: { items: Array<Record<string, unknown> | string> }) {
+  const { t: translate } = useTranslation();
+  return <div className="space-y-1.5">
+    <h4 className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+      <ShieldAlert className="size-3.5 text-amber-600 dark:text-amber-400" />
+      {translate("agent:counterEvidence", { defaultValue: translate("agent:counterevidenceCheck") })}
+    </h4>
+    <ul className="flex flex-wrap gap-1.5">
+      {items.map((item, i) => {
+        const { loc, text } = formatCounterEvidence(item);
+        return <li key={i} className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200">
+          {loc && <span className="break-all rounded bg-background/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground">{loc}</span>}
+          <span className="break-words">{text}</span>
+        </li>;
+      })}
+    </ul>
+  </div>;
+}
+
+function GroundingPill({ status }: { status?: string | null }) {
+  const { t: translate } = useTranslation();
+  const normalized = status?.toLowerCase();
+  if (normalized === "grounded") {
+    return <Tag className="border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">{translate("agent:diskAnchored", { defaultValue: "Disk Anchored" })}</Tag>;
+  }
+  if (normalized === "reanchored") {
+    return <Tag className="border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300">{translate("agent:reanchored", { defaultValue: "Re-anchored" })}</Tag>;
+  }
+  if (normalized === "ungrounded") {
+    return <Tag className="border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300">{translate("agent:needsVerification", { defaultValue: "Needs Verification" })}</Tag>;
+  }
+  return null;
+}
 
 export function EvidenceChainViewer({ steps }: { steps: EvidenceStep[] }) {
   const { t: translate } = useTranslation();
   return <section aria-label={translate("agent:crossFileEvidenceChain")} className="space-y-3">
-    <h3 className="flex items-center gap-2 text-sm font-semibold"><GitPullRequest size={16} />{translate("agent:crossFileEvidenceChain")}</h3>
+    <h3 className="flex items-center gap-2 text-sm font-semibold"><GitPullRequest size={16} />{translate("agent:evidenceChain", { defaultValue: translate("agent:crossFileEvidenceChain") })}</h3>
     <ol className="ml-2 space-y-3 border-l border-border">
       {orderedEvidence(steps).map((step, index) => <li key={`${step.step}-${index}`} className="relative pl-5">
         <span aria-hidden="true" className="absolute -left-[5px] top-2 size-2 rounded-full bg-primary ring-4 ring-card" />
@@ -44,7 +109,7 @@ export function EvidenceChainViewer({ steps }: { steps: EvidenceStep[] }) {
   </section>;
 }
 
-export function CriticReviewCard({ finding }: { finding: AgentFinding }) {
+export function CriticReviewCard({ finding, hideCounterEvidence = false }: { finding: AgentFinding; hideCounterEvidence?: boolean }) {
   const { t: translate } = useTranslation();
   const verdict = finding.critic_verdict;
   return <section className="space-y-3 rounded-lg border border-border bg-surface-sunken p-4">
@@ -59,9 +124,7 @@ export function CriticReviewCard({ finding }: { finding: AgentFinding }) {
     </dl>
     {finding.attack_preconditions && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("agent:attackPrerequisites")}</h4><p className="mt-1 whitespace-pre-wrap text-sm">{finding.attack_preconditions}</p></div>}
     {finding.critic_reasoning && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("agent:verdictRationale")}</h4><p className="mt-1 whitespace-pre-wrap text-sm">{finding.critic_reasoning}</p></div>}
-    {!!finding.counter_evidence?.length && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("agent:counterevidenceCheck")}</h4>
-      <ul className="mt-1 space-y-1">{finding.counter_evidence.map((check, i) => <li key={i} className="rounded border border-border px-3"><RecordFields record={check} /></li>)}</ul>
-    </div>}
+    {!hideCounterEvidence && !!finding.counter_evidence?.length && <CounterEvidencePills items={finding.counter_evidence} />}
   </section>;
 }
 
@@ -69,19 +132,22 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
   const { t: translate } = useTranslation();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  async function triage(status: string) {
+  async function triage(status: string, note?: string) {
     if (saving || legacy || !canTriage) return;
     setSaving(true);
     setError("");
     try {
-      await updateAgentFinding(finding.task_id, finding.id, { status });
+      await updateAgentFinding(finding.task_id, finding.id, note ? { status, note } : { status });
       refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : translate("agent:couldNotUpdateStatus"));
+      if (note !== undefined) throw err;
     } finally {
       setSaving(false);
     }
   }
+  const normalizedStatus = finding.status === "open" ? "new" : finding.status;
+  const formatStatus = (value: string) => statusLabels[value] ?? issueStatusLabel(value);
   return <section className="space-y-3 rounded-lg border border-border bg-surface-sunken p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="flex items-center gap-2 text-sm font-semibold"><FileCode2 size={16} />{translate("agent:verificationAndRemediation")}</h3>
@@ -96,16 +162,30 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
     {finding.poc_output && <details><summary className="cursor-pointer rounded text-sm">{translate("agent:sandboxOutput")}</summary>
       <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border bg-card p-3 text-xs">{finding.poc_output}</pre>
     </details>}
-    {(finding.fix_description || finding.suggestion) && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("common:remediation")}</h4>
-      <p className="mt-1 whitespace-pre-wrap text-sm">{finding.fix_description || finding.suggestion}</p></div>}
-    {finding.fix_code && <details><summary className="cursor-pointer rounded text-sm">{translate("agent:fixDiff")}</summary><EvidenceCode code={finding.fix_code} diff /></details>}
+    <FixDiffBlock
+      remediation={finding.fix_description || finding.suggestion}
+      fixDiff={finding.fix_code}
+      filePath={finding.file_path}
+      defaultExpanded
+    />
     <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-      <span className="mr-auto text-xs text-muted-foreground">{translate("agent:manualTriage")} <strong className="font-medium text-foreground">{statusLabels[finding.status] ?? finding.status}</strong></span>
+      <span className="mr-auto text-xs text-muted-foreground">{translate("agent:manualTriage")} <strong className="font-medium text-foreground">{formatStatus(finding.status)}</strong></span>
       {!legacy && canTriage && triageActions.map(({ status, label }) =>
         <Button key={status} size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={saving || finding.status === status} onClick={() => void triage(status)}>
           {finding.status === status && <Check size={12} />}{translate(label)}
         </Button>)}
     </div>
+    {!legacy && (
+      <FindingReviewTimeline
+        currentStatus={normalizedStatus}
+        statusOptions={agentReviewStatuses}
+        onSubmitReview={(toStatus, note) => triage(toStatus, note)}
+        loadReviews={() => getAgentFindingReviews(finding.task_id, finding.id)}
+        statusLabel={formatStatus}
+        namespace="agent"
+        disabled={!canTriage}
+      />
+    )}
     {error && <p role="alert" className="text-sm text-destructive">{translate("common:updateFailed")} {error}</p>}
   </section>;
 }
@@ -179,6 +259,8 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
         <option value="">{translate("agent:allTriageStatuses")}</option>
         <option value="new">{translate("agent:newOrOpen")}</option>
         {triageActions.map(action => <option key={action.status} value={action.status}>{statusLabels[action.status]}</option>)}
+        <option value="accepted_risk">{issueStatusLabel("accepted_risk")}</option>
+        <option value="closed">{issueStatusLabel("closed")}</option>
       </FilterSelect>
       {hasFilters && <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>{translate("agent:clearFilters")}</Button>}
     </div>
@@ -186,11 +268,18 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
     <div className="space-y-2">
       {items.map(item => {
         const open = expanded === item.id;
+        const prominentCounterEvidence =
+          !!item.counter_evidence?.length &&
+          (item.critic_verdict === "rejected_fp" || item.critic_verdict === "downgraded" || item.status === "needs_review");
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
           <button type="button" aria-expanded={open} aria-controls={`finding-${item.id}`} className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-surface-hover focus-visible:-outline-offset-2"
             onClick={() => setOpenId(open ? null : item.id)}>
             <div className="min-w-0 flex-1 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2"><Severity value={item.severity} /><strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong></div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Severity value={item.severity} />
+                <strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong>
+                <GroundingPill status={item.grounding_status} />
+              </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 {item.cwe_id && <span>{item.cwe_id}</span>}
                 <span className="break-all font-mono">{locationLabel(item.file_path, item.line_start, item.line_end)}</span>
@@ -201,9 +290,21 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
           </button>
           {open && <div id={`finding-${item.id}`} className="space-y-4 border-t border-border p-4 motion-safe:animate-in motion-safe:fade-in-0">
             {item.description && <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.description}</p>}
-            {item.evidence_chain?.length ? <EvidenceChainViewer steps={item.evidence_chain} />
-              : item.code_snippet && <EvidenceCode code={item.code_snippet} start={item.line_start ?? 1} />}
-            {!legacy && <CriticReviewCard finding={item} />}
+            {prominentCounterEvidence && item.counter_evidence && <CounterEvidencePills items={item.counter_evidence} />}
+            {(item.code_context || item.code_snippet) && (
+              <AnchoredCodeBlock
+                filePath={item.file_path}
+                lineStart={item.line_start}
+                lineEnd={item.line_end}
+                codeSnippet={item.code_snippet}
+                codeContext={item.code_context}
+                groundingStatus={item.grounding_status}
+                namespace="agent"
+                defaultExpanded
+              />
+            )}
+            {!!item.evidence_chain?.length && <EvidenceChainViewer steps={item.evidence_chain} />}
+            {!legacy && <CriticReviewCard finding={item} hideCounterEvidence={prominentCounterEvidence} />}
             <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} refresh={refresh} />
           </div>}
         </article>;

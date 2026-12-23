@@ -267,5 +267,13 @@ export default {
   "webPage": "Web page",
   "whiteBoxAudit": "{{name}} Agent Audit",
   "whiteBoxSecurityAudit": "Agent Audit",
-  "wontFix": "Won't fix"
+  "wontFix": "Won't fix",
+  "diskAnchored": "Disk Anchored",
+  "reanchored": "Re-anchored",
+  "needsVerification": "Needs Verification",
+  "evidenceChain": "Evidence Chain",
+  "counterEvidence": "Counter-evidence",
+  "reviewHistory": "Review History",
+  "provenance": "Provenance",
+  "diffBase": "Diff Base"
 };

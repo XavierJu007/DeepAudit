@@ -56,6 +56,45 @@ def _clean_api_key(value: str | None) -> str:
     return key
 
 
+def _usage_dict(usage: LLMUsage | None) -> dict[str, int]:
+    if usage is None:
+        return {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "total_tokens": 0,
+        }
+    prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion = int(getattr(usage, "completion_tokens", 0) or 0)
+    cached = int(getattr(usage, "cached_tokens", 0) or 0)
+    total = int(getattr(usage, "total_tokens", 0) or (prompt + completion))
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "cached_tokens": cached,
+        "total_tokens": total,
+    }
+
+
+def _cross_file_prompt_block(cross_file_context: str | None, is_chinese: bool) -> str:
+    ctx = (cross_file_context or "").strip()
+    if not ctx:
+        return ""
+    if is_chinese:
+        return (
+            "\n\n【跨文件上下文（调用方与防御机制）】\n"
+            "请勿仅凭局部代码片段将问题直接报告为已确认的高危/严重漏洞！必须结合下方跨文件调用方与项目级防御机制评估可达性，"
+            "并在每个安全问题中填写 reachability、counter_evidence 与 fix_code：\n"
+            f"{ctx}\n"
+        )
+    return (
+        "\n\n[Cross-File Context (Callers & Defenses)]\n"
+        "Do NOT report isolated local snippets as confirmed high/critical vulnerabilities without checking the callers and defenses below. "
+        "Populate reachability, counter_evidence, and fix_code for every security issue:\n"
+        f"{ctx}\n"
+    )
+
+
 class OutputLimitError(ValueError):
     """The provider exhausted its output budget before finishing the report."""
 
@@ -308,8 +347,12 @@ class LLMService:
             "description": "string",
             "suggestion": "string",
             "line": 1,
+            "line_end": 1,
             "column": 1,
             "code_snippet": "string",
+            "fix_code": "string (optional concrete replacement code or unified diff)",
+            "reachability": "external_proven|internal_unproven|unreachable_or_guarded",
+            "counter_evidence": ["string"],
             "ai_explanation": "string",
             "xai": {
                 "what": "string",
@@ -446,7 +489,12 @@ Note:
 
 ⚠️ CRITICAL: Read line numbers from the "lineNumber|" prefix on the left of each code line. Do NOT guess or use 0!"""
 
-    async def analyze_code(self, code: str, language: str) -> dict[str, Any]:
+    async def analyze_code(
+        self,
+        code: str,
+        language: str,
+        cross_file_context: str | None = None,
+    ) -> dict[str, Any]:
         """
         分析代码并返回结构化问题
         支持中英文输出
@@ -460,6 +508,7 @@ Note:
 
         # 添加行号帮助LLM定位问题
         code_with_lines = "\n".join(f"{i + 1}| {line}" for i, line in enumerate(code.split("\n")))
+        context_block = _cross_file_prompt_block(cross_file_context, is_chinese)
 
         # 构建系统提示词
         system_prompt = self._build_system_prompt(is_chinese)
@@ -468,7 +517,7 @@ Note:
         if is_chinese:
             user_prompt = f"""编程语言: {language}
 
-⚠️ 代码已标注行号（格式：行号| 代码内容），请根据行号准确填写 line 字段！
+⚠️ 代码已标注行号（格式：行号| 代码内容），请根据行号准确填写 line 字段！{context_block}
 
 请分析以下代码:
 
@@ -476,7 +525,7 @@ Note:
         else:
             user_prompt = f"""Programming Language: {language}
 
-⚠️ Code is annotated with line numbers (format: lineNumber| code), please fill the 'line' field accurately based on these numbers!
+⚠️ Code is annotated with line numbers (format: lineNumber| code), please fill the 'line' field accurately based on these numbers!{context_block}
 
 Please analyze the following code:
 
@@ -521,6 +570,7 @@ Please analyze the following code:
 
             # 尝试从响应中提取JSON
             result = self._parse_json(content)
+            result["_usage"] = _usage_dict(response.usage)
 
             # 记录解析后的问题数量
             issues_count = len(result.get("issues", []))
@@ -762,7 +812,7 @@ Please analyze the following code:
                     else:
                         yield chunk
 
-    def _parse_json(self, text: str) -> dict[str, Any]:
+    def _parse_json(self, text: str, required_key: str = "issues") -> dict[str, Any]:
         """从LLM响应中解析JSON（增强版）"""
 
         # 检查输入是否为空
@@ -858,7 +908,10 @@ Please analyze the following code:
         for i, attempt in enumerate(attempts):
             try:
                 result = attempt()
-                if isinstance(result, dict) and isinstance(result.get("issues"), list):
+                if isinstance(result, dict) and (
+                    (required_key == "issues" and isinstance(result.get("issues"), list))
+                    or (required_key != "issues" and required_key in result)
+                ):
                     if i > 0:
                         logger.info(f"✅ JSON解析成功（方法 {i + 1}/{len(attempts)}）")
                     return result
@@ -1009,6 +1062,7 @@ Please analyze the following code:
         custom_prompt: str,
         rules: list | None = None,
         output_language: str | None = None,
+        cross_file_context: str | None = None,
     ) -> dict[str, Any]:
         """
         使用自定义提示词分析代码
@@ -1100,8 +1154,12 @@ Please analyze the following code:
             "description": "string",
             "suggestion": "string",
             "line": 1,
+            "line_end": 1,
             "column": 1,
             "code_snippet": "string",
+            "fix_code": "string (optional concrete replacement code or unified diff)",
+            "reachability": "external_proven|internal_unproven|unreachable_or_guarded",
+            "counter_evidence": ["string"],
             "rule_code": "string (optional, if matched a specific rule)"
         }
     ],
@@ -1142,11 +1200,13 @@ Please analyze the following code:
 
         full_system_prompt = custom_prompt + format_instruction
 
+        context_block = _cross_file_prompt_block(cross_file_context, is_chinese)
+
         # 构建用户提示词
         if is_chinese:
             user_prompt = f"""编程语言: {language}
 
-代码已标注行号（格式：行号| 代码内容），请根据行号准确填写 line 字段。
+代码已标注行号（格式：行号| 代码内容），请根据行号准确填写 line 字段。{context_block}
 
 请分析以下代码:
 
@@ -1154,7 +1214,7 @@ Please analyze the following code:
         else:
             user_prompt = f"""Programming Language: {language}
 
-Code is annotated with line numbers (format: lineNumber| code), please fill the 'line' field accurately.
+Code is annotated with line numbers (format: lineNumber| code), please fill the 'line' field accurately.{context_block}
 
 Please analyze the following code:
 
@@ -1185,11 +1245,103 @@ Please analyze the following code:
                 raise Exception("LLM返回空响应")
 
             result = self._parse_json(content)
+            result["_usage"] = _usage_dict(response.usage)
             return result
 
         except Exception as e:
             logger.error(f"Custom prompt analysis failed: {e}", exc_info=True)
             raise
+
+    async def review_issue_with_context(
+        self,
+        *,
+        file_path: str,
+        issue: dict[str, Any],
+        code_snippet: str,
+        cross_file_context: str,
+        output_language: str | None = None,
+    ) -> dict[str, Any]:
+        """Second-pass Critic FP check for high/critical security findings in file-by-file scans."""
+        if output_language:
+            is_chinese = output_language == "zh" or output_language == "zh-CN"
+        else:
+            is_chinese = self._get_output_language() == "zh-CN"
+
+        if is_chinese:
+            system_prompt = (
+                "你是安全审计复核 Critic。只输出纯 JSON 对象，禁止 markdown。"
+                "请结合跨文件调用方与防御机制复核以下疑似漏洞，判断其是否真实可达。"
+                '输出 Schema: {"verdict": "accepted|needs_review|rejected_fp", '
+                '"reachability": "external_proven|internal_unproven|unreachable_or_guarded", '
+                '"counter_evidence": ["引用具体 file:line 的反证"], '
+                '"suggestion": "中文修复建议", '
+                '"fix_code": "具体替换代码或 unified diff"}'
+            )
+            user_prompt = (
+                f"文件: {file_path}\n"
+                f"问题标题: {issue.get('title')}\n"
+                f"类型: {issue.get('type')} | 级别: {issue.get('severity')} | 行号: {issue.get('line')}\n"
+                f"描述: {issue.get('description')}\n"
+                f"代码片段:\n{code_snippet}\n\n"
+                f"跨文件上下文:\n{cross_file_context or '（无跨文件调用方或防御信息）'}"
+            )
+        else:
+            system_prompt = (
+                "You are a security audit Critic reviewer. Output pure JSON only, no markdown. "
+                "Verify whether this candidate finding is reachable given cross-file callers and defenses. "
+                'Schema: {"verdict": "accepted|needs_review|rejected_fp", '
+                '"reachability": "external_proven|internal_unproven|unreachable_or_guarded", '
+                '"counter_evidence": ["concrete file:line counter-evidence"], '
+                '"suggestion": "actionable remediation", '
+                '"fix_code": "concrete replacement code or unified diff"}'
+            )
+            user_prompt = (
+                f"File: {file_path}\n"
+                f"Title: {issue.get('title')}\n"
+                f"Type: {issue.get('type')} | Severity: {issue.get('severity')} | Line: {issue.get('line')}\n"
+                f"Description: {issue.get('description')}\n"
+                f"Code snippet:\n{code_snippet}\n\n"
+                f"Cross-file context:\n{cross_file_context or '(no cross-file callers or defenses found)'}"
+            )
+
+        adapter = self.adapter_factory(self.config)
+        request = LLMRequest(
+            messages=[
+                LLMMessage(role="system", content=system_prompt),
+                LLMMessage(role="user", content=user_prompt),
+            ],
+            temperature=self.config.temperature,
+            max_tokens=min(self.config.output_token_limit(), 4096),
+        )
+        request, masking_active = self._mask_request(request)
+        response = self._restore_response(await adapter.complete(request), masking_active)
+        if not response.content or not response.content.strip():
+            raise ValueError("LLM Critic 返回空响应")
+        parsed = self._parse_json(response.content, required_key="verdict")
+        verdict = str(parsed.get("verdict") or "needs_review").strip().lower()
+        if verdict not in {"accepted", "needs_review", "rejected_fp"}:
+            verdict = "needs_review"
+        reachability = str(parsed.get("reachability") or "internal_unproven").strip().lower()
+        if reachability not in {"external_proven", "internal_unproven", "unreachable_or_guarded"}:
+            reachability = "internal_unproven"
+        raw_ce = parsed.get("counter_evidence")
+        counter_evidence = (
+            [str(item).strip() for item in raw_ce if str(item).strip()]
+            if isinstance(raw_ce, list)
+            else ([str(raw_ce).strip()] if isinstance(raw_ce, str) and raw_ce.strip() else [])
+        )
+        return {
+            "verdict": verdict,
+            "reachability": reachability,
+            "counter_evidence": counter_evidence,
+            "fix_code": str(parsed["fix_code"]).strip()
+            if isinstance(parsed.get("fix_code"), str) and parsed["fix_code"].strip()
+            else None,
+            "suggestion": str(parsed["suggestion"]).strip()
+            if isinstance(parsed.get("suggestion"), str) and parsed["suggestion"].strip()
+            else None,
+            "_usage": _usage_dict(response.usage),
+        }
 
     async def analyze_code_with_rules(
         self,
@@ -1199,6 +1351,7 @@ Please analyze the following code:
         prompt_template_id: str | None = None,
         db_session=None,
         use_default_template: bool = True,
+        cross_file_context: str | None = None,
     ) -> dict[str, Any]:
         """
         使用指定的规则集和提示词模板分析代码
@@ -1214,6 +1367,8 @@ Please analyze the following code:
         analyze = await self.prepare_code_analysis(
             db_session, rule_set_id, prompt_template_id, use_default_template
         )
+        if cross_file_context:
+            return await analyze(code, language, cross_file_context=cross_file_context)
         return await analyze(code, language)
 
     async def prepare_code_analysis(

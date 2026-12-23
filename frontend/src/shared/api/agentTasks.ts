@@ -4,6 +4,7 @@
  */
 
 import i18n, { uiLocale } from "@/i18n";
+import type { FindingReview } from "@/shared/types";
 import { downloadBlob } from "@/shared/utils/utils";
 import { apiClient, getAccessToken, handleAuthExpired, SessionExpiredError } from "./serverClient";
 import { isAxiosError } from "axios";
@@ -15,6 +16,16 @@ export type EngineMode = "standard" | "deep_joern" | "deep_codeql";
 export type AuditProfile = "quick" | "standard" | "deep";
 export type VerificationTier = "tier_a_poc" | "tier_b_script" | "tier_c_static" | "legacy_verified" | "unverified";
 export type CriticVerdict = "accepted" | "downgraded" | "rejected_fp";
+export type AgentFindingStatus =
+  | "new"
+  | "needs_review"
+  | "confirmed"
+  | "verified"
+  | "false_positive"
+  | "accepted_risk"
+  | "fixed"
+  | "wont_fix"
+  | "closed";
 
 export interface EvidenceStep {
   step: number;
@@ -84,7 +95,11 @@ export interface AgentTask {
   audit_profile: AuditProfile;
   max_concurrency: number;
   token_budget?: number | null;
+  max_cost_usd?: number | null;
   timeout_seconds?: number | null;
+  commit_sha?: string | null;
+  diff_base?: string | null;
+  provenance?: Record<string, unknown> | null;
   repo_stats: Record<string, unknown> | null;
   attack_surface_summary: Record<string, unknown> | null;
   slices_total: number;
@@ -156,6 +171,9 @@ export interface AgentFinding {
   line_start: number | null;
   line_end: number | null;
   code_snippet: string | null;
+  code_context?: string | null;
+  grounding_status?: string | null;
+  reachability?: string | null;
 
   status: string;
   is_verified: boolean;
@@ -226,10 +244,12 @@ export interface CreateAgentTaskRequest {
   target_vulnerabilities?: string[];
   verification_level?: "analysis_only" | "sandbox" | "generate_poc";
   branch_name?: string;
+  diff_base?: string | null;
   exclude_patterns?: string[];
   target_files?: string[];
   max_iterations?: number;
   token_budget?: number;
+  max_cost_usd?: number | null;
   timeout_seconds?: number;
 }
 
@@ -398,7 +418,7 @@ export async function getAgentFinding(taskId: string, findingId: string): Promis
 export async function updateAgentFinding(
   taskId: string,
   findingId: string,
-  data: { status?: string }
+  data: { status?: AgentFindingStatus | string; note?: string }
 ): Promise<AgentFinding | { finding_id: string; status: string; message?: string }> {
   const url = `/agent-tasks/${taskId}/findings/${findingId}`;
   try {
@@ -409,6 +429,19 @@ export async function updateAgentFinding(
         error.response.data?.detail !== i18n.t("common:invalidStatusConfirmed")) throw error;
     return (await apiClient.patch(url, { status: "verified" })).data;
   }
+}
+
+/**
+ * 获取发现的人工复核历史记录
+ */
+export async function getAgentFindingReviews(
+  taskId: string,
+  findingId: string
+): Promise<FindingReview[]> {
+  const response = await apiClient.get<FindingReview[]>(
+    `/agent-tasks/${taskId}/findings/${findingId}/reviews`
+  );
+  return response.data;
 }
 
 /**

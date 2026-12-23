@@ -174,12 +174,52 @@ class HardGateValidator:
         passed, errors, matches = self.validate_aligned(finding)
         return passed, errors, {key: match.code_snippet for key, match in matches.items()}
 
+    def ground_and_validate(
+        self, finding: CandidateFinding, *, context_lines: int = 5
+    ) -> tuple[bool, list[str], dict[int, str]]:
+        from ..grounding import anchor_finding_to_disk
+
+        ground = None
+        if finding.file_path:
+            hint_snippet = next(
+                (
+                    s.code_snippet
+                    for s in finding.evidence_chain
+                    if s.file_path == finding.file_path and s.code_snippet.strip()
+                ),
+                None,
+            )
+            ground = anchor_finding_to_disk(
+                self.project_root,
+                finding.file_path,
+                finding.line_start,
+                finding.line_end,
+                code_snippet=hint_snippet,
+                symbol_name=finding.symbol_name,
+                context_lines=context_lines,
+            )
+            if ground.grounding_status == "reanchored" and ground.line_start is not None:
+                finding.line_start = ground.line_start
+                finding.line_end = ground.line_end or ground.line_start
+        passed, errors, matches = self.validate_aligned(finding)
+        if ground is not None:
+            if ground.code_context is not None:
+                finding.code_context = ground.code_context
+            if ground.grounding_status in {"reanchored", "ungrounded"}:
+                finding.grounding_status = ground.grounding_status
+            elif finding.grounding_status == "pending":
+                finding.grounding_status = ground.grounding_status
+        return passed, errors, {key: match.code_snippet for key, match in matches.items()}
+
     def validate_aligned(
         self, finding: CandidateFinding
     ) -> tuple[bool, list[str], dict[int, _Match]]:
+        from ..grounding import anchor_finding_to_disk
+
         errors: list[str] = []
         repairs: dict[int, _Match] = {}
         files: dict[Path, _Source] = {}
+        primary_drifted = False
 
         def location(name: str | None, start: int | None, end: int | None) -> Path:
             if not name or not name.strip():
@@ -229,6 +269,8 @@ class HardGateValidator:
                 and matched.line_end >= finding.line_start
             ):
                 primary_covered = True
+                if matched.line_start != step.line_start or matched.line_end != step.line_end:
+                    primary_drifted = True
             if matched != (step.line_start, step.line_end, step.code_snippet):
                 repairs[step.step] = matched
             if (
@@ -241,6 +283,24 @@ class HardGateValidator:
                 )
         if primary and finding.evidence_chain and not primary_covered:
             errors.append("Primary location is not covered by an evidence step")
+        if primary is not None:
+            rel_primary = primary.relative_to(self.project_root).as_posix()
+            ground = anchor_finding_to_disk(
+                self.project_root,
+                rel_primary,
+                finding.line_start,
+                finding.line_end,
+                code_snippet=None,
+                symbol_name=finding.symbol_name,
+                context_lines=5,
+            )
+            finding.code_context = ground.code_context
+            finding.grounding_status = (
+                "reanchored" if primary_drifted and ground.grounding_status == "grounded" else ground.grounding_status
+            )
+        else:
+            finding.code_context = None
+            finding.grounding_status = "ungrounded"
         finding.hard_gate_passed = not errors
         finding.hard_gate_errors = errors.copy()
         return finding.hard_gate_passed, errors, repairs

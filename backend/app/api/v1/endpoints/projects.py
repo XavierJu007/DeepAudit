@@ -595,6 +595,7 @@ class ScanRequest(BaseModel):
     full_scan: bool = True
     exclude_patterns: list[str] | None = None
     branch_name: str | None = None
+    diff_base: str | None = None
     rule_set_id: str | None = None
     prompt_template_id: str | None = None
 
@@ -628,6 +629,9 @@ async def scan_project(
         task_type="repository",
         status="pending",
         branch_name=branch_name or project.default_branch or "main",
+        diff_base=(scan_request.diff_base.strip() or None)
+        if scan_request and scan_request.diff_base
+        else None,
         exclude_patterns=json.dumps(exclude_patterns or []),
         scan_config=json.dumps(scan_request.dict()) if scan_request else "{}",
     )
@@ -655,6 +659,9 @@ async def scan_project(
         user_config["scan_config"] = {
             "file_paths": scan_request.file_paths or [],
             "exclude_patterns": scan_request.exclude_patterns or [],
+            "diff_base": (scan_request.diff_base.strip() or None)
+            if scan_request.diff_base
+            else None,
             "rule_set_id": scan_request.rule_set_id,
             "prompt_template_id": scan_request.prompt_template_id,
         }

@@ -110,6 +110,8 @@ export default function CreateTaskDialog({
   const [maxConcurrency, setMaxConcurrency] = useState("6");
   const [tokenBudget, setTokenBudget] = useState("0");
   const [timeoutSeconds, setTimeoutSeconds] = useState("0");
+  const [diffBase, setDiffBase] = useState("");
+  const [maxCostUsd, setMaxCostUsd] = useState("");
   const [taskName, setTaskName] = useState("");
   const [taskDescription, setTaskDescription] = useState("");
   const [targetVulnerabilities, setTargetVulnerabilities] = useState("");
@@ -201,6 +203,8 @@ export default function CreateTaskDialog({
       setMaxConcurrency("6");
       setTokenBudget("0");
       setTimeoutSeconds("0");
+      setDiffBase("");
+      setMaxCostUsd("");
       setTaskName("");
       setTaskDescription("");
       setTargetVulnerabilities("");
@@ -236,7 +240,20 @@ export default function CreateTaskDialog({
       setCreating(true);
       let taskId: string;
 
+      const trimmedDiffBase = isRepositoryProject(selectedProject)
+        ? diffBase.trim() || undefined
+        : undefined;
+
       if (auditMode === "agent") {
+        const trimmedCost = maxCostUsd.trim();
+        const parsedMaxCostUsd = trimmedCost ? Number(trimmedCost) : undefined;
+        if (
+          parsedMaxCostUsd !== undefined &&
+          (!Number.isFinite(parsedMaxCostUsd) || parsedMaxCostUsd < 0)
+        ) {
+          toast.error(translate("audit:invalidMaxCostUsd"));
+          return;
+        }
         if (canManageSource && isZipProject(selectedProject) && !zipState.useStoredZip && zipState.zipFile) {
           await zipState.uploadSelectedFile();
         }
@@ -260,6 +277,8 @@ export default function CreateTaskDialog({
           token_budget: parsedBudget,
           timeout_seconds: parsedTimeout,
           branch_name: isRepositoryProject(selectedProject) ? branch : undefined,
+          diff_base: trimmedDiffBase,
+          max_cost_usd: parsedMaxCostUsd,
           exclude_patterns: excludePatterns,
           target_files: selectedFiles,
           target_vulnerabilities: vulnerabilities.length ? vulnerabilities : undefined,
@@ -272,6 +291,8 @@ export default function CreateTaskDialog({
 
         setSelectedProjectId("");
         setSelectedFiles(undefined);
+        setDiffBase("");
+        setMaxCostUsd("");
         setExcludePatterns(DEFAULT_EXCLUDES);
         return;
       }
@@ -308,6 +329,7 @@ export default function CreateTaskDialog({
           projectId: selectedProject.id,
           repoUrl: selectedProject.repository_url,
           branch,
+          diff_base: trimmedDiffBase,
           exclude: excludePatterns,
           createdBy: user?.id,
           filePaths: selectedFiles,
@@ -325,6 +347,8 @@ export default function CreateTaskDialog({
 
       setSelectedProjectId("");
       setSelectedFiles(undefined);
+      setDiffBase("");
+      setMaxCostUsd("");
       setExcludePatterns(DEFAULT_EXCLUDES);
     } catch (error) {
       const msg = error instanceof Error ? error.message : translate("common:unknownError");
@@ -432,25 +456,43 @@ export default function CreateTaskDialog({
                 </span>
 
                 {isRepositoryProject(selectedProject) ? (
-                  <div className="flex items-center gap-3 p-3 border border-border rounded bg-blue-50 dark:bg-blue-950/20">
-                    <GitBranch className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                    <span className="font-mono text-base text-muted-foreground w-12">
-                      {translate("common:branch")}
-                    </span>
-                    {loadingBranches ? (
-                      <div className="flex items-center gap-2 flex-1">
-                        <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
-                        <span className="text-sm text-blue-600 dark:text-blue-400 font-mono">{translate("common:loading")}</span>
-                      </div>
-                    ) : (
-                      <BranchSelector
-                        value={branch}
-                        onChange={setBranch}
-                        branches={branches}
-                        placeholder={translate("common:selectBranch")}
-                        className="flex-1"
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3 p-3 border border-border rounded bg-blue-50 dark:bg-blue-950/20">
+                      <GitBranch className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                      <span className="font-mono text-base text-muted-foreground w-12">
+                        {translate("common:branch")}
+                      </span>
+                      {loadingBranches ? (
+                        <div className="flex items-center gap-2 flex-1">
+                          <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
+                          <span className="text-sm text-blue-600 dark:text-blue-400 font-mono">{translate("common:loading")}</span>
+                        </div>
+                      ) : (
+                        <BranchSelector
+                          value={branch}
+                          onChange={setBranch}
+                          branches={branches}
+                          placeholder={translate("common:selectBranch")}
+                          className="flex-1"
+                        />
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 px-3 py-2 border border-dashed border-border rounded bg-muted/40">
+                      <label
+                        htmlFor="create-task-diff-base"
+                        className="font-mono text-xs uppercase font-bold text-muted-foreground whitespace-nowrap"
+                      >
+                        {translate("audit:diffBase")}
+                      </label>
+                      <Input
+                        id="create-task-diff-base"
+                        value={diffBase}
+                        onChange={(e) => setDiffBase(e.target.value)}
+                        placeholder={translate("audit:diffBasePlaceholder")}
+                        disabled={creating}
+                        className="h-8 flex-1 cyber-input font-mono text-xs"
                       />
-                    )}
+                    </div>
                   </div>
                 ) : (
                   <ZipUploadCard
@@ -542,7 +584,7 @@ export default function CreateTaskDialog({
                   </CollapsibleTrigger>
                   <CollapsibleContent className="mt-3 space-y-3">
                     {auditMode === "agent" && (
-                      <div className="p-3 border border-dashed border-border rounded bg-muted/50">
+                      <div className="p-3 border border-dashed border-border rounded bg-muted/50 space-y-3">
                         <AgentMetadataFields
                           name={taskName}
                           onNameChange={setTaskName}
@@ -553,6 +595,19 @@ export default function CreateTaskDialog({
                           onTargetsChange={setTargetVulnerabilities}
                           disabled={creating}
                         />
+                        <label className="block space-y-1 font-mono text-xs text-muted-foreground">
+                          <span>{translate("audit:maxCostUsd")}</span>
+                          <Input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={maxCostUsd}
+                            onChange={(e) => setMaxCostUsd(e.target.value)}
+                            placeholder={translate("audit:maxCostUsdPlaceholder")}
+                            disabled={creating}
+                            className="h-9 cyber-input font-mono text-sm"
+                          />
+                        </label>
                       </div>
                     )}
                     {/* 排除模式 */}

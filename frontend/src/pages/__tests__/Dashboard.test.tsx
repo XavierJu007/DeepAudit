@@ -46,6 +46,16 @@ function renderDashboard(responses: Record<string, unknown>, theme?: ThemeName) 
       total_issues: 0, resolved_issues: 0, avg_quality_score: 0,
     },
     "/tasks/stats": { issues_by_type: {} },
+    "/tasks/usage-summary": {
+      total_tokens: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      cached_tokens: 0,
+      cache_hit_rate: 0,
+      estimated_cost_usd: null,
+      avg_duration_ms: 0,
+      task_count: 0,
+    },
     "/rules": { items: [] },
     "/prompts": { items: [] },
     "/projects/": [],
@@ -78,6 +88,16 @@ it("renders the overview and aggregated distribution independently of rule stati
   const responses: Record<string, unknown> = {
     "/projects/stats": { total_projects: 41, total_issues: 4, resolved_issues: 1 },
     "/tasks/stats": new Promise(resolve => { finishDistribution = resolve; }),
+    "/tasks/usage-summary": {
+      total_tokens: 125400,
+      prompt_tokens: 100000,
+      completion_tokens: 25400,
+      cached_tokens: 45000,
+      cache_hit_rate: 0.45,
+      estimated_cost_usd: 0.1234,
+      avg_duration_ms: 4200,
+      task_count: 6,
+    },
     "/rules": new Promise(resolve => { finishRules = resolve; }),
     "/prompts": { items: [] },
     "/projects/": [],
@@ -102,6 +122,15 @@ it("renders the overview and aggregated distribution independently of rule stati
   expect(slices[1]).toHaveAttribute("fill", "hsl(var(--severity-info))");
   finishRules({ items: [{ rules_count: 5, enabled_rules_count: 2 }] });
   expect(await screen.findByText("2/5")).toBeVisible();
+  const telemetry = await screen.findByRole("region", { name: "用量与性能遥测" });
+  expect(within(telemetry).getByText("累计 Token")).toBeVisible();
+  expect(within(telemetry).getByText("125.4K")).toBeVisible();
+  expect(within(telemetry).getByText("Prompt 缓存命中率")).toBeVisible();
+  expect(within(telemetry).getByText("45.0%")).toBeVisible();
+  expect(within(telemetry).getByText("预估费用")).toBeVisible();
+  expect(within(telemetry).getByText("$0.1234")).toBeVisible();
+  expect(within(telemetry).getByText("平均审计耗时")).toBeVisible();
+  expect(within(telemetry).getByText("4.2s")).toBeVisible();
   expect(get.mock.calls.map(([url]) => url).sort()).toEqual(Object.keys(responses).sort());
 });
 

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
@@ -20,10 +21,168 @@ from app.services.archive import MAX_ARCHIVE_BYTES, ArchiveError, extract_zip
 from app.services.git_ssh_service import GitSSHOperations, is_valid_branch_name, run_git_clone
 from app.utils.async_utils import prepare_in_thread
 from app.utils.git_transport import git_http_client, gitblit_http_remote, validate_git_url
+from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import basic_auth_header, bitbucket_git_credentials, parse_repository_url
 
 logger = logging.getLogger(__name__)
 _WORKSPACE_ROOT = Path("/tmp/deepaudit")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass
+class DiffScope:
+    diff_base: str
+    commit_sha: str | None
+    changed_files: list[str]
+    changed_lines: dict[str, list[tuple[int, int]]]
+    warning: str | None = None
+
+
+def _validate_git_ref(ref: str) -> str:
+    """Validate a git ref/SHA strictly to prevent option and shell injection."""
+    if not isinstance(ref, str):
+        raise ValueError("Invalid git ref: expected string")
+    if (
+        not ref
+        or len(ref) > 256
+        or "\x00" in ref
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref)
+        or ref.startswith(("-", ".", "/"))
+        or ref.endswith((".", "/"))
+        or ".." in ref
+        or "//" in ref
+        or "@{" in ref
+        or not re.fullmatch(r"[A-Za-z0-9._/\-]+", ref)
+    ):
+        raise ValueError("Invalid git ref format")
+    parts = ref.split("/")
+    if any(not part or part.startswith(".") or part.endswith(".lock") for part in parts):
+        raise ValueError("Invalid git ref segment")
+    return ref
+
+
+def resolve_git_commit_sha(root: Path) -> str | None:
+    """Return the full HEAD commit SHA when root contains git metadata, else None."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip().lower()
+    return sha if _GIT_SHA_RE.fullmatch(sha) else None
+
+
+def resolve_git_diff_scope(root: Path, diff_base: str) -> DiffScope:
+    """Compute changed files and line intervals between diff_base and HEAD."""
+    base = _validate_git_ref(diff_base)
+    commit_sha = resolve_git_commit_sha(root)
+    if not (root / ".git").exists():
+        return DiffScope(
+            diff_base=base,
+            commit_sha=commit_sha,
+            changed_files=[],
+            changed_lines={},
+            warning="Repository has no .git metadata; diff scope unavailable.",
+        )
+
+    def _run_git(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    warning: str | None = None
+    try:
+        verify = _run_git(["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], timeout=10)
+        if verify.returncode != 0:
+            if base.startswith("origin/"):
+                branch = base[len("origin/") :]
+                refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+            else:
+                refspec = base
+            fetched = _run_git(
+                ["fetch", "--no-tags", "--depth=50", "origin", refspec],
+                timeout=30,
+            )
+            if fetched.returncode != 0:
+                detail = redact_secrets((fetched.stderr or "").strip())[:200]
+                warning = f"Best-effort fetch for diff base '{base}' failed: {detail}"
+
+        diff_proc = _run_git(["diff", "--unified=0", "--no-color", f"{base}...HEAD", "--"])
+        if diff_proc.returncode != 0:
+            diff_proc = _run_git(["diff", "--unified=0", "--no-color", f"{base}..HEAD", "--"])
+        if diff_proc.returncode != 0:
+            detail = redact_secrets((diff_proc.stderr or "").strip())[:200]
+            return DiffScope(
+                diff_base=base,
+                commit_sha=commit_sha,
+                changed_files=[],
+                changed_lines={},
+                warning=warning or f"Unable to compute git diff against '{base}': {detail}",
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return DiffScope(
+            diff_base=base,
+            commit_sha=commit_sha,
+            changed_files=[],
+            changed_lines={},
+            warning=f"Git diff failed for '{base}': {redact_secrets(str(exc))[:200]}",
+        )
+
+    resolved_root = root.resolve()
+    changed_lines: dict[str, list[tuple[int, int]]] = {}
+    changed_set: set[str] = set()
+    current_file: str | None = None
+
+    for raw_line in diff_proc.stdout.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            if not target or target.startswith("/") or ".." in Path(target).parts:
+                current_file = None
+                continue
+            candidate = (resolved_root / target).resolve()
+            if not candidate.is_relative_to(resolved_root) or not candidate.is_file():
+                current_file = None
+                continue
+            rel = candidate.relative_to(resolved_root).as_posix()
+            current_file = rel
+            changed_set.add(rel)
+            changed_lines.setdefault(rel, [])
+        elif raw_line.startswith("@@ ") and current_file is not None:
+            match = _DIFF_HUNK_RE.match(raw_line)
+            if not match:
+                continue
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            if count <= 0:
+                continue
+            changed_lines[current_file].append((start, start + count - 1))
+
+    return DiffScope(
+        diff_base=base,
+        commit_sha=commit_sha,
+        changed_files=sorted(changed_set),
+        changed_lines=changed_lines,
+        warning=warning,
+    )
 
 
 def _extract_workspace(archive, destination, with_fingerprint, *, cancel_check):

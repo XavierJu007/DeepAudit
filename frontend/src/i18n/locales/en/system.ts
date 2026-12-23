@@ -280,5 +280,21 @@ export default {
   "maskingWordsHelp": "Separate entries with commas or newlines.",
   "maskingWordsLabel": "Custom sensitive words",
   "maskingWordsPlaceholder": "internal-codename, staging-tenant-id",
-  "maskingWordsWhole": "Whole word only"
+  "maskingWordsWhole": "Whole word only",
+  "roleRoutingTitle": "Role Model Routing & Budget Guardrails",
+  "roleRoutingDescription": "Optionally override the model and reasoning effort for each audit role. Leave blank to inherit the global default.",
+  "role_architect": "Architect",
+  "role_hunter": "Hunter",
+  "role_critic": "Critic",
+  "role_verifier": "Verifier",
+  "roleModelOverride": "Model override",
+  "inheritGlobalModel": "Inherit global default",
+  "roleEffortOverride": "Reasoning effort override",
+  "budgetGuardrailsTitle": "Budget & Retry Guardrails",
+  "maxCostPerTaskUsd": "Max Cost per Task (USD)",
+  "maxCostPerTaskHelp": "Leave blank for unlimited spend per task.",
+  "maxCostRangeError": "Enter a non-negative USD cost cap.",
+  "maxAutoRetries": "Max Auto-Retries",
+  "maxAutoRetriesHelp": "Automatic retries for transient errors (0–5).",
+  "maxRetriesRangeError": "Enter an integer between 0 and 5."
 };

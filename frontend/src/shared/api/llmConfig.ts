@@ -1,6 +1,51 @@
 export type ProviderCategory = "international" | "aggregator" | "china" | "local" | "custom";
 export type ReasoningEffort = "" | "none" | "low" | "medium" | "high" | "xhigh" | "max";
 
+export const ROLE_KEYS = ["architect", "hunter", "critic", "verifier"] as const;
+export type RoleKey = (typeof ROLE_KEYS)[number];
+
+export interface RoleModelOverride {
+  model: string;
+  reasoningEffort: ReasoningEffort;
+}
+
+export type RoleRoutingConfig = Record<RoleKey, RoleModelOverride>;
+
+export const DEFAULT_ROLE_ROUTING: RoleRoutingConfig = {
+  architect: { model: "", reasoningEffort: "" },
+  hunter: { model: "", reasoningEffort: "" },
+  critic: { model: "", reasoningEffort: "" },
+  verifier: { model: "", reasoningEffort: "" },
+};
+
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "",
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export function normalizeRoleRouting(
+  raw?: Partial<Record<RoleKey, Partial<RoleModelOverride>>> | null
+): RoleRoutingConfig {
+  const normalizeEntry = (entry?: Partial<RoleModelOverride>): RoleModelOverride => ({
+    model: typeof entry?.model === "string" ? entry.model : "",
+    reasoningEffort:
+      entry?.reasoningEffort && VALID_REASONING_EFFORTS.has(entry.reasoningEffort)
+        ? entry.reasoningEffort
+        : "",
+  });
+  return {
+    architect: normalizeEntry(raw?.architect),
+    hunter: normalizeEntry(raw?.hunter),
+    critic: normalizeEntry(raw?.critic),
+    verifier: normalizeEntry(raw?.verifier),
+  };
+}
+
 export interface LLMProvider {
   id: string;
   name: string;
@@ -31,6 +76,9 @@ export interface LLMSettings {
   agentTimeout: number;
   llmFirstTokenTimeout: number;
   llmStreamTimeout: number;
+  roleRouting?: RoleRoutingConfig;
+  maxCostUsd?: number | null;
+  maxRetries?: number;
 }
 
 export interface MaskingCategories {

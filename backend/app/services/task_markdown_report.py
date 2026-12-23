@@ -73,6 +73,49 @@ def _category(issue: dict[str, Any], field: str) -> str:
     return (issue.get(field) or "").strip().lower() or "unknown"
 
 
+def _format_provenance(task: dict[str, Any], t: ReportLocale) -> list[str]:
+    meta: list[str] = []
+    commit_sha = task.get("commit_sha")
+    provenance = task.get("provenance") if isinstance(task.get("provenance"), dict) else {}
+    if not commit_sha and provenance.get("commit_sha"):
+        commit_sha = provenance.get("commit_sha")
+    if commit_sha:
+        meta.append(f"- **{t('Commit SHA', 'Commit SHA')}**: {_inline_code(str(commit_sha))}")
+    diff_base = task.get("diff_base") or provenance.get("diff_base")
+    if diff_base:
+        meta.append(f"- **{t('Diff 基准', 'Diff Base')}**: {_inline_code(str(diff_base))}")
+    policy_parts: list[str] = []
+    if provenance.get("provider") or provenance.get("model"):
+        provider = str(provenance.get("provider") or "").strip()
+        model = str(provenance.get("model") or "").strip()
+        policy_parts.append(f"{provider}/{model}" if provider and model else (provider or model))
+    if provenance.get("policy_version"):
+        policy_parts.append(f"policy={provenance['policy_version']}")
+    if "masking_enabled" in provenance:
+        policy_parts.append(f"masking={'on' if provenance.get('masking_enabled') else 'off'}")
+    if policy_parts:
+        meta.append(
+            f"- **{t('模型 / 策略', 'Model / Policy')}**: {_inline_code(' · '.join(policy_parts))}"
+        )
+    return meta
+
+
+def _counter_evidence_items(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    items: list[str] = []
+    for entry in raw:
+        if isinstance(entry, str) and entry.strip():
+            items.append(entry.strip())
+        elif isinstance(entry, dict):
+            text = entry.get("reason") or entry.get("evidence") or entry.get("detail") or ""
+            loc = entry.get("location") or entry.get("file_path") or ""
+            combined = f"{loc}: {text}" if loc and text else (text or json.dumps(entry, ensure_ascii=False))
+            if combined.strip():
+                items.append(combined.strip())
+    return items
+
+
 def build_task_markdown_report(
     task: dict[str, Any],
     issues: list[dict[str, Any]],
@@ -90,6 +133,7 @@ def build_task_markdown_report(
         f"- **{t('项目名称', 'Project Name')}**: {_text(project)}",
         f"- **{t('任务 ID', 'Task ID')}**: {_inline_code(task.get('id') or '—')}",
         f"- **{t('分支', 'Branch')}**: {_inline_code(task.get('branch_name') or '—')}",
+        *_format_provenance(task, t),
         f"- **{t('任务状态', 'Task Status')}**: {_inline_code(task.get('status') or '—')}",
         f"- **{t('质量评分', 'Quality Score')}**: {score_label}",
         f"- **{t('已扫描文件 / 总文件数', 'Files Scanned / Total Files')}**: {task.get('scanned_files') or 0}/{task.get('total_files') or 0}",
@@ -115,10 +159,19 @@ def build_task_markdown_report(
     for index, issue in enumerate(ordered, 1):
         title = issue.get("title") or issue.get("message") or t("未命名问题", "Untitled Issue")
         location = issue.get("file_path") or "—"
-        if issue.get("line_number") is not None:
-            location += f":{issue['line_number']}"
-            if issue.get("column_number") is not None:
-                location += f":{issue['column_number']}"
+        line_start = (
+            issue.get("line_start")
+            if issue.get("line_start") is not None
+            else issue.get("line_number")
+        )
+        line_end = issue.get("line_end")
+        if line_start is not None:
+            if line_end is not None and line_end != line_start:
+                location += f":{line_start}-{line_end}"
+            else:
+                location += f":{line_start}"
+                if issue.get("column_number") is not None:
+                    location += f":{issue['column_number']}"
         elif issue.get("column_number") is not None:
             location += f" ({t('列', 'Column')} {issue['column_number']})"
         lines.extend(
@@ -126,11 +179,15 @@ def build_task_markdown_report(
                 f"### {index}. [{_text(_category(issue, 'severity').upper())}] {_text(title)}",
                 "",
                 f"- **{t('问题类型', 'Issue Type')}**: {_inline_code(_category(issue, 'issue_type'))}",
-                f"- **{t('处理状态', 'Status')}**: {_inline_code(issue.get('status') or '—')}",
+                f"- **{t('复核状态', 'Review Status')}**: {_inline_code(issue.get('status') or '—')}",
                 f"- **{t('位置', 'Location')}**: {_inline_code(location)}",
-                "",
             ]
         )
+        if issue.get("grounding_status"):
+            lines.append(
+                f"- **{t('定位状态', 'Grounding')}**: {_inline_code(str(issue['grounding_status']))}"
+            )
+        lines.append("")
         description = issue.get("description") or issue.get("message")
         if description:
             lines.extend([f"**{t('问题描述', 'Description')}**: {_text(description)}", ""])
@@ -147,8 +204,30 @@ def build_task_markdown_report(
                     "",
                 ]
             )
+        ce_items = _counter_evidence_items(issue.get("counter_evidence"))
+        if ce_items:
+            lines.append(f"**{t('反证与复核依据', 'Counter-Evidence')}**")
+            lines.append("")
+            for item in ce_items:
+                lines.append(f"- {_text(item)}")
+            lines.append("")
         if issue.get("suggestion"):
             lines.extend([f"**{t('修复建议', 'Remediation')}**: {_text(issue['suggestion'])}", ""])
+        if issue.get("fix_code"):
+            patch = redact_secrets(str(issue["fix_code"]))
+            fence = _backticks(patch, 3)
+            is_diff = patch.startswith(("--- ", "+++ ", "@@ ")) or "\n@@ " in patch
+            lang = "diff" if is_diff else ""
+            lines.extend(
+                [
+                    f"**{t('修复补丁', 'Suggested Patch')}**",
+                    "",
+                    f"{fence}{lang}",
+                    patch.removesuffix("\n"),
+                    fence,
+                    "",
+                ]
+            )
         if issue.get("ai_explanation"):
             lines.extend(
                 [

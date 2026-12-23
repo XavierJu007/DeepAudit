@@ -6,11 +6,10 @@ from contextlib import aclosing
 from enum import Enum
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
-
 from app.services.llm import LLMService
 from app.services.llm.tokenizer import TokenEstimator
 from app.services.llm.types import FatalLLMError, llm_error_status
+from pydantic import BaseModel, Field
 
 
 class ModelRole(str, Enum):
@@ -25,16 +24,81 @@ class BudgetExhaustedError(RuntimeError):
     pass
 
 
+# Approximate USD per 1M tokens: (input_rate, cached_input_rate, output_rate).
+_MODEL_PRICING_PER_1M: tuple[tuple[str, tuple[float, float, float]], ...] = (
+    ("gpt-4o-mini", (0.15, 0.075, 0.60)),
+    ("gpt-4o", (2.50, 1.25, 10.00)),
+    ("gpt-4.1-mini", (0.40, 0.10, 1.60)),
+    ("gpt-4.1-nano", (0.10, 0.025, 0.40)),
+    ("gpt-4.1", (2.00, 0.50, 8.00)),
+    ("gpt-4-turbo", (10.00, 5.00, 30.00)),
+    ("gpt-4", (30.00, 15.00, 60.00)),
+    ("o3-mini", (1.10, 0.55, 4.40)),
+    ("o4-mini", (1.10, 0.275, 4.40)),
+    ("o1-mini", (1.10, 0.55, 4.40)),
+    ("o1", (15.00, 7.50, 60.00)),
+    ("claude-3-5-haiku", (0.80, 0.08, 4.00)),
+    ("claude-3-5-sonnet", (3.00, 0.30, 15.00)),
+    ("claude-3-7-sonnet", (3.00, 0.30, 15.00)),
+    ("claude-sonnet-4", (3.00, 0.30, 15.00)),
+    ("claude-opus-4", (15.00, 1.50, 75.00)),
+    ("gemini-2.5-flash", (0.15, 0.0375, 0.60)),
+    ("gemini-2.5-pro", (1.25, 0.3125, 10.00)),
+    ("gemini-2.0-flash", (0.10, 0.025, 0.40)),
+    ("deepseek-reasoner", (0.55, 0.14, 2.19)),
+    ("deepseek-chat", (0.27, 0.07, 1.10)),
+    ("deepseek-v3", (0.27, 0.07, 1.10)),
+    ("deepseek-v4", (0.27, 0.07, 1.10)),
+)
+
+
+def estimate_usage_cost_usd(
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int = 0,
+) -> float | None:
+    """Estimate USD cost for known model families; return None when pricing is unknown."""
+    if not model:
+        return None
+    normalized = model.strip().lower().rsplit("/", 1)[-1]
+    rates = next(
+        (pricing for prefix, pricing in _MODEL_PRICING_PER_1M if normalized.startswith(prefix)),
+        None,
+    )
+    if rates is None:
+        return None
+    input_rate, cached_rate, output_rate = rates
+    prompt = max(0, prompt_tokens)
+    cached = min(max(0, cached_tokens), prompt)
+    uncached = prompt - cached
+    completion = max(0, completion_tokens)
+    return round(
+        (uncached * input_rate + cached * cached_rate + completion * output_rate) / 1_000_000.0,
+        8,
+    )
+
+
 def is_recoverable_error(error: BaseException | str) -> bool:
     if isinstance(error, BaseExceptionGroup):
         return all(is_recoverable_error(e) for e in error.exceptions)
-    if isinstance(error, (asyncio.CancelledError, BudgetExhaustedError, ValueError, FileNotFoundError, PermissionError)):
+    if isinstance(
+        error,
+        (
+            asyncio.CancelledError,
+            BudgetExhaustedError,
+            ValueError,
+            FileNotFoundError,
+            PermissionError,
+        ),
+    ):
         return False
     return llm_error_status(error) not in (401, 402, 403) and not re.search(
         r"\b(401|402|403|unauthorized|forbidden|authentication)\b|permission denied|invalid api key|"
         r"api key (?:无效|未)|认证失败|无访问权限|配额已用尽|预算已耗尽|"
         r"token budget|项目 ZIP 文件不存在|无效的(?:仓库|分支)|仓库不存在|关联项目不存在",
-        str(error), re.IGNORECASE,
+        str(error),
+        re.IGNORECASE,
     )
 
 
@@ -98,9 +162,14 @@ class TokenBudget:
         if output_limit < 1:
             raise BudgetExhaustedError("Task token budget cannot fit the prompt and a completion")
         call_id = uuid4().hex
-        self._calls[call_id] = _ModelCall(agent_id=agent_id, usage=TokenTotals(
-            prompt_tokens=prompt, completion_tokens=output_limit, total_tokens=prompt + output_limit,
-        ))
+        self._calls[call_id] = _ModelCall(
+            agent_id=agent_id,
+            usage=TokenTotals(
+                prompt_tokens=prompt,
+                completion_tokens=output_limit,
+                total_tokens=prompt + output_limit,
+            ),
+        )
         return call_id, output_limit
 
     def settle(self, call_id: str, usage: TokenTotals) -> None:
@@ -108,61 +177,105 @@ class TokenBudget:
         self._calls[call_id].usage = usage
         self._calls[call_id].settled = True
 
+    def release(self, call_id: str) -> None:
+        self._calls.pop(call_id, None)
+
     def snapshot(self, agent_id: str | None = None) -> dict:
-        return {"hard_token_cap": self.hard_token_cap,
-                "calls": {key: call.model_dump() for key, call in self._calls.items()
-                          if agent_id is None or call.agent_id == agent_id}}
+        return {
+            "hard_token_cap": self.hard_token_cap,
+            "calls": {
+                key: call.model_dump()
+                for key, call in self._calls.items()
+                if agent_id is None or call.agent_id == agent_id
+            },
+        }
 
     def restore(self, snapshot: dict, *, allow_cap_increase: bool = False) -> None:
         # An overlapping checkpoint may contain a sibling's in-flight reservation.
         # Keep that capacity reserved until a settled record for the same call arrives.
         cap = snapshot["hard_token_cap"]
         if cap is not None and not allow_cap_increase:
-            self.hard_token_cap = cap if self.hard_token_cap is None else min(cap, self.hard_token_cap)
+            self.hard_token_cap = (
+                cap if self.hard_token_cap is None else min(cap, self.hard_token_cap)
+            )
         for key, raw in snapshot["calls"].items():
             if key not in self._calls or not self._calls[key].settled:
                 self._calls[key] = _ModelCall.model_validate(raw)
 
 
 class LLMGateway:
-    def __init__(self, service: LLMService, budget: TokenBudget | None = None,
-                 role_overrides: dict[ModelRole, LLMService] | None = None):
+    def __init__(
+        self,
+        service: LLMService,
+        budget: TokenBudget | None = None,
+        role_overrides: dict[ModelRole, LLMService] | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ):
         self.service = service
         self.budget = budget if budget is not None else TokenBudget()
         self._overrides = dict(role_overrides or {})
+        self._cancel_event = cancel_event
         self.fatal_error: FatalLLMError | None = None
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise asyncio.CancelledError
 
     def for_role(self, role: ModelRole) -> LLMService:
         return self._overrides.get(role, self.service)
 
-    async def stream(self, role: ModelRole, agent_id: str, messages: list[dict], *,
-                     tools: list[dict] | None = None, tool_choice: str | dict | None = None,
-                     temperature: float | None = None, max_tokens: int | None = None):
+    async def stream(
+        self,
+        role: ModelRole,
+        agent_id: str,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ):
+        self._check_cancelled()
         if self.fatal_error is not None:
             raise self.fatal_error
         service = self.for_role(role)
         config = service.config
         prompt = TokenEstimator.estimate_messages_tokens(messages, config.model, tools)
         requested_limit = config.output_token_limit(max_tokens)
+        self._check_cancelled()
         call_id, limit = self.budget.reserve(agent_id, prompt, requested_limit)
         settled = False
+        dispatched = False
         # A cancelled or broken connection can still have been billed by the provider.
         unmetered_output = limit if self.budget.hard_token_cap is not None else 0
         usage = TokenTotals(prompt_tokens=prompt, completion_tokens=unmetered_output)
         try:
+            self._check_cancelled()
+            dispatched = True
             extra = {"tool_choice": tool_choice} if tool_choice is not None else {}
-            stream = service.chat_completion_stream(messages, tools=tools or None,
-                                                    temperature=temperature, max_tokens=limit, **extra)
+            stream = service.chat_completion_stream(
+                messages, tools=tools or None, temperature=temperature, max_tokens=limit, **extra
+            )
             async with aclosing(stream):
                 async for chunk in stream:
                     if chunk["type"] in ("done", "error"):
                         raw = chunk.get("usage")
-                        if raw and any(raw.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")):
-                            usage = TokenTotals.model_validate({k: v for k, v in raw.items() if v is not None})
+                        if raw and any(
+                            raw.get(k)
+                            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                        ):
+                            usage = TokenTotals.model_validate(
+                                {k: v for k, v in raw.items() if v is not None}
+                            )
                         elif chunk["type"] == "done":
-                            message = {"content": chunk.get("content", ""), "tool_calls": chunk.get("tool_calls"),
-                                       "reasoning_content": chunk.get("reasoning_content")}
-                            completion = TokenEstimator.estimate_messages_tokens([message], config.model)
+                            message = {
+                                "content": chunk.get("content", ""),
+                                "tool_calls": chunk.get("tool_calls"),
+                                "reasoning_content": chunk.get("reasoning_content"),
+                            }
+                            completion = TokenEstimator.estimate_messages_tokens(
+                                [message], config.model
+                            )
                             usage = TokenTotals(prompt_tokens=prompt, completion_tokens=completion)
                         self.budget.settle(call_id, usage)
                         settled = True
@@ -170,21 +283,36 @@ class LLMGateway:
                             # Older adapters supplied a category without the HTTP status.
                             status = chunk.get("status_code")
                             if status is None or status == 429:
-                                status = {"authentication": 401, "quota_exceeded": 402, "permission_denied": 403}.get(
-                                    chunk.get("error_type"), status)
+                                status = {
+                                    "authentication": 401,
+                                    "quota_exceeded": 402,
+                                    "permission_denied": 403,
+                                }.get(chunk.get("error_type"), status)
                             fatal = FatalLLMError.from_provider(
-                                chunk.get("user_message") or chunk.get("error") or "", config,
-                                status_code=status, api_response=chunk.get("api_response") or chunk.get("error"),
+                                chunk.get("user_message") or chunk.get("error") or "",
+                                config,
+                                status_code=status,
+                                api_response=chunk.get("api_response") or chunk.get("error"),
                             )
                             if fatal is not None:
                                 # Stop new reservations even while this stream is closing.
                                 self.fatal_error = self.fatal_error or fatal
                                 raise self.fatal_error
-                        if (self.budget.hard_token_cap is not None and
-                                self.budget.usage.total_tokens > self.budget.hard_token_cap):
-                            raise BudgetExhaustedError("Provider usage exceeded the task token budget")
-                        if chunk["type"] == "done" and chunk.get("finish_reason") == "length" and limit < requested_limit:
-                            raise BudgetExhaustedError("Task token budget cannot fit a full completion")
+                        if (
+                            self.budget.hard_token_cap is not None
+                            and self.budget.usage.total_tokens > self.budget.hard_token_cap
+                        ):
+                            raise BudgetExhaustedError(
+                                "Provider usage exceeded the task token budget"
+                            )
+                        if (
+                            chunk["type"] == "done"
+                            and chunk.get("finish_reason") == "length"
+                            and limit < requested_limit
+                        ):
+                            raise BudgetExhaustedError(
+                                "Task token budget cannot fit a full completion"
+                            )
                         yield chunk
                         return
                     yield chunk
@@ -197,4 +325,7 @@ class LLMGateway:
             raise fatal from None
         finally:
             if not settled:
-                self.budget.settle(call_id, usage)
+                if dispatched:
+                    self.budget.settle(call_id, usage)
+                else:
+                    self.budget.release(call_id)

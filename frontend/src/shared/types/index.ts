@@ -102,6 +102,15 @@ export interface AuditTask {
   total_lines: number;
   issues_count: number;
   quality_score: number;
+  tokens_used?: number;
+  tokens_prompt?: number;
+  tokens_completion?: number;
+  tokens_cached?: number;
+  estimated_cost_usd?: number | null;
+  duration_ms?: number;
+  commit_sha?: string | null;
+  diff_base?: string | null;
+  provenance?: Record<string, unknown> | null;
   started_at?: string;
   completed_at?: string;
   created_by: string;
@@ -110,11 +119,18 @@ export interface AuditTask {
   creator?: Profile;
 }
 
+export type AuditIssueStatus =
+  | (typeof AUDIT_ISSUE_STATUSES)[number]
+  | 'needs_review'
+  | 'accepted_risk'
+  | 'closed';
+
 export interface AuditIssue {
   id: string;
   task_id: string;
   file_path: string;
   line_number?: number;
+  line_end?: number | null;
   column_number?: number;
   issue_type: 'bug' | 'security' | 'performance' | 'style' | 'maintainability';
   severity: 'critical' | 'high' | 'medium' | 'low';
@@ -123,13 +139,43 @@ export interface AuditIssue {
   description?: string;
   suggestion?: string;
   code_snippet?: string;
+  code_context?: string | null;
+  fix_code?: string | null;
+  counter_evidence?: string[] | null;
+  grounding_status?: string | null;
+  confidence?: number | null;
   ai_explanation?: string;
-  status: (typeof AUDIT_ISSUE_STATUSES)[number];
+  status: AuditIssueStatus;
   resolved_by?: string;
   resolved_at?: string;
   created_at: string;
   task?: AuditTask;
   resolver?: Profile;
+}
+
+export interface FindingReview {
+  id: string;
+  finding_kind: 'agent_finding' | 'audit_issue' | string;
+  finding_id: string;
+  task_id: string;
+  project_id: string;
+  reviewer_id: string | null;
+  reviewer_name?: string | null;
+  from_status: string | null;
+  to_status: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface UsageSummary {
+  total_tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_hit_rate: number;
+  estimated_cost_usd: number | null;
+  avg_duration_ms: number;
+  task_count: number;
 }
 
 export interface InstantAnalysis {
@@ -200,6 +246,7 @@ export interface CreateAuditTaskForm {
   project_id: string;
   task_type: 'repository' | 'instant';
   branch_name?: string;
+  diff_base?: string;
   exclude_patterns: string[];
   scan_config: {
     include_tests?: boolean;

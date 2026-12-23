@@ -23,7 +23,7 @@ import {
   Activity, AlertTriangle, Clock, Code,
   FileText, GitBranch, Shield, TrendingUp, Zap,
   BarChart3, Target, ArrowUpRight, Calendar,
-  MessageSquare, Bot, Cpu, Terminal
+  MessageSquare, Bot, Cpu, Terminal, Coins, Gauge
 } from "lucide-react";
 import { api } from "@/shared/config/database";
 import type { AuditTask, UnifiedTask } from "@/shared/types";
@@ -163,6 +163,28 @@ async function loadTaskActivity() {
   return { recentTasks, qualityTrendData };
 }
 
+async function loadUsageSummary() {
+  if (typeof api.getUsageSummary !== "function") return null;
+  try {
+    return (await api.getUsageSummary()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function formatCompactTokens(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
+  return value.toLocaleString(uiLocale());
+}
+
+function formatDurationMs(value?: number | null): string {
+  if (value == null || !Number.isFinite(value) || value <= 0) return "—";
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}s`;
+  return `${Math.round(value)}ms`;
+}
+
 export default function Dashboard() {
   const { t: translate } = useTranslation();
   const { theme, forcedTheme } = useTheme();
@@ -197,6 +219,7 @@ export default function Dashboard() {
   const { data: projects, loading: loadingProjects } = useAsync(api.getProjects);
   const { data: activity, loading: loadingActivity } = useAsync(loadTaskActivity);
   const { data: distribution, loading: loadingDistribution } = useAsync(api.getTaskStats);
+  const { data: usageSummary } = useAsync(loadUsageSummary);
   const { data: ruleStats, loading: loadingRules } = useAsync(async () => {
     const { items } = await getRuleSets();
     return {
@@ -237,6 +260,16 @@ export default function Dashboard() {
     : [];
   const activeRulesValue = loadingRules ? "—" : (ruleStats?.enabled ?? 0);
   const activeTemplatesValue = loadingTemplates ? "—" : (templateStats?.active ?? 0);
+  const totalTokensDisplay = formatCompactTokens(usageSummary?.total_tokens);
+  const cacheHitDisplay =
+    usageSummary && Number.isFinite(usageSummary.prompt_tokens) && usageSummary.prompt_tokens > 0
+      ? `${((usageSummary.cached_tokens / usageSummary.prompt_tokens) * 100).toFixed(1)}%`
+      : "—";
+  const estimatedCostDisplay =
+    usageSummary?.estimated_cost_usd != null && Number.isFinite(usageSummary.estimated_cost_usd)
+      ? `$${usageSummary.estimated_cost_usd.toFixed(4)}`
+      : "—";
+  const avgDurationDisplay = formatDurationMs(usageSummary?.avg_duration_ms);
 
   const getStatusBadge = (status: string) => {
     switch (status) {
@@ -609,6 +642,67 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
+
+      {/* Observability Strip */}
+      <section
+        aria-label={translate("dashboard:usageTelemetry")}
+        className="sl-panel px-5 py-3.5 text-card-foreground"
+      >
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-primary">
+              <Coins className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-muted-foreground truncate">
+                {translate("dashboard:totalTokens")}
+              </p>
+              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+                {totalTokensDisplay}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-success">
+              <Gauge className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-muted-foreground truncate">
+                {translate("dashboard:cacheHitRate")}
+              </p>
+              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+                {cacheHitDisplay}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-brand-secondary">
+              <Zap className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-muted-foreground truncate">
+                {translate("dashboard:estimatedCost")}
+              </p>
+              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+                {estimatedCostDisplay}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-sunken text-severity-medium">
+              <Clock className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-muted-foreground truncate">
+                {translate("dashboard:avgAuditDuration")}
+              </p>
+              <p className="font-mono text-base font-semibold tabular-nums text-foreground">
+                {avgDurationDisplay}
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Main Content */}
       <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">

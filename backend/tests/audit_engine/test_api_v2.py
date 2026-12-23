@@ -971,7 +971,8 @@ async def test_live_checkpoints_reuse_one_row_per_agent_and_preserve_milestones(
                 turn * 5,
             )
             assert row.checkpoint_name == f"{kind}-{turn}" and row.checkpoint_metadata == {
-                "turn": turn
+                "turn": turn,
+                "masking": {"enabled": False, "format_version": "v1", "policy_version": "v1"},
             }
             return row.id
 
@@ -1079,7 +1080,8 @@ async def test_checkpoint_journal_and_manual_resume(api_env, monkeypatch):
     ).status_code == 404
     resp = await client.post(url + "/resume")
     assert resp.status_code == 200 and resp.json()["token_budget"] == 20_009_500
-    assert (await client.post(url + "/resume")).json()["message"] == "任务已在运行中"
+    dup = await client.post(url + "/resume")
+    assert dup.status_code == 409
     execute.assert_awaited_once_with(task_id, resume=True, checkpoint_id=None)
     for before, body, expected, timeout in (
         (

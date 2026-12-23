@@ -280,5 +280,21 @@ export default {
   "maskingWordsHelp": "使用逗号或换行分隔多个词条。",
   "maskingWordsLabel": "自定义敏感词",
   "maskingWordsPlaceholder": "internal-codename, staging-tenant-id",
-  "maskingWordsWhole": "仅全词匹配"
+  "maskingWordsWhole": "仅全词匹配",
+  "roleRoutingTitle": "角色模型路由与预算护栏",
+  "roleRoutingDescription": "可选地为每个审计角色单独指定模型与推理强度。留空表示继承全局默认配置。",
+  "role_architect": "Architect（架构师）",
+  "role_hunter": "Hunter（挖掘）",
+  "role_critic": "Critic（批判）",
+  "role_verifier": "Verifier（验证）",
+  "roleModelOverride": "模型覆盖",
+  "inheritGlobalModel": "继承全局默认",
+  "roleEffortOverride": "推理强度覆盖",
+  "budgetGuardrailsTitle": "预算与重试护栏",
+  "maxCostPerTaskUsd": "单任务费用上限 (USD)",
+  "maxCostPerTaskHelp": "留空表示不限制单任务费用。",
+  "maxCostRangeError": "请输入非负的美元费用上限。",
+  "maxAutoRetries": "最大自动重试次数",
+  "maxAutoRetriesHelp": "瞬态错误自动重试次数（0–5）。",
+  "maxRetriesRangeError": "请输入 0 到 5 之间的整数。"
 };

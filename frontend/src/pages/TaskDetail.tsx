@@ -13,6 +13,9 @@ import { Progress } from "@/components/ui/progress";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
+import { FindingReviewTimeline } from "@/components/audit/FindingReviewTimeline";
+import { FixDiffBlock } from "@/components/audit/FixDiffBlock";
 import { IssueStatusMenu, issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import {
   ArrowLeft,
@@ -20,19 +23,20 @@ import {
   AlertTriangle,
   CheckCircle,
   Clock,
+  Coins,
   FileText,
   Calendar,
   GitBranch,
+  GitCommitHorizontal,
   Shield,
+  ShieldAlert,
   Bug,
   TrendingUp,
   Download,
   Code,
-  Lightbulb,
   Info,
   Zap,
   XCircle,
-  Terminal,
   ChevronDown,
   ChevronRight
 } from "lucide-react";
@@ -46,6 +50,38 @@ import ExportReportDialog from "@/components/reports/ExportReportDialog";
 import { calculateTaskProgress } from "@/shared/utils/utils";
 import { isRepositoryProject, getSourceTypeLabel, getRepositoryPlatformLabel } from "@/shared/utils/projectUtils";
 import { parseAiExplain } from "@/shared/utils/parseAiExplain";
+
+const TASK_ISSUE_STATUSES = [
+  ...AUDIT_ISSUE_STATUSES,
+  "needs_review",
+  "accepted_risk",
+  "closed",
+] as const;
+
+function formatDurationMs(durationMs: number): string {
+  if (durationMs >= 60_000) {
+    const minutes = Math.floor(durationMs / 60_000);
+    const seconds = Math.round((durationMs % 60_000) / 1000);
+    return `${minutes}m ${seconds}s`;
+  }
+  if (durationMs >= 1000) return `${(durationMs / 1000).toFixed(1)}s`;
+  return `${durationMs}ms`;
+}
+
+function AuditGroundingPill({ status }: { status?: string | null }) {
+  const { t: translate } = useTranslation();
+  const normalized = status?.toLowerCase();
+  if (normalized === "grounded") {
+    return <Badge className="border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">{translate("audit:diskAnchored", { defaultValue: "Disk Anchored" })}</Badge>;
+  }
+  if (normalized === "reanchored") {
+    return <Badge className="border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-medium">{translate("audit:reanchored", { defaultValue: "Re-anchored" })}</Badge>;
+  }
+  if (normalized === "ungrounded") {
+    return <Badge className="border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300 text-[11px] font-medium">{translate("audit:needsVerification", { defaultValue: "Needs Verification" })}</Badge>;
+  }
+  return null;
+}
 
 const issueTypeLabels = {
   [ISSUE_TYPES.SECURITY]: "audit:security",
@@ -74,9 +110,10 @@ const severityTabs = [
   },
 ] as const;
 
-function IssuesList({ issues, onStatusChange }: {
+function IssuesList({ taskId, issues, onStatusChange }: {
+  taskId: string;
   issues: AuditIssue[];
-  onStatusChange?: (issue: AuditIssue, newStatus: AuditIssue["status"]) => void;
+  onStatusChange?: (issue: AuditIssue, newStatus: AuditIssue["status"], note?: string) => Promise<void> | void;
 }) {
   const { t: translate } = useTranslation();
   const [search, setSearch] = useState("");
@@ -143,15 +180,19 @@ function IssuesList({ issues, onStatusChange }: {
             {issue.line_number && (
               <div className="flex items-center space-x-1 text-xs text-muted-foreground mt-1 font-mono">
                 <span className="text-primary">&gt;</span>
-                <span>{translate("common:uiLine")} {issue.line_number}</span>
+                <span>
+                  {translate("common:uiLine")} {issue.line_number}
+                  {issue.line_end && issue.line_end > issue.line_number ? `-${issue.line_end}` : ""}
+                </span>
                 {issue.column_number && <span>{translate("common:uiCol")} {issue.column_number}</span>}
               </div>
             )}
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {!(issue.code_context || issue.code_snippet) && <AuditGroundingPill status={issue.grounding_status} />}
           {onStatusChange ? (
-            <IssueStatusMenu status={issue.status} options={AUDIT_ISSUE_STATUSES} onChange={value => onStatusChange(issue, value)} />
+            <IssueStatusMenu status={issue.status} options={TASK_ISSUE_STATUSES} onChange={value => onStatusChange(issue, value)} />
           ) : <Badge className="cyber-badge-muted">{issueStatusLabel(issue.status)}</Badge>}
           <Badge className={`${getSeverityClasses(issue.severity)} font-bold uppercase px-2 py-1 rounded text-xs`}>
             {issue.severity === 'critical' ? translate("common:critical") :
@@ -173,39 +214,59 @@ function IssuesList({ issues, onStatusChange }: {
         </div>
       )}
 
-      {issue.code_snippet && (
-        <div className="cyber-bg-elevated p-3 mb-3 border border-border rounded">
-          <div className="flex items-center justify-between mb-2 border-b border-border pb-1">
-            <div className="flex items-center space-x-1">
-              <div className="w-4 h-4 bg-primary rounded flex items-center justify-center">
-                <Code className="w-2 h-2 text-foreground" />
-              </div>
-              <span className="text-emerald-600 dark:text-emerald-400 text-xs font-bold font-mono uppercase">CODE_SNIPPET</span>
-            </div>
-            {issue.line_number && (
-              <span className="text-muted-foreground text-xs font-mono">{translate("common:uiLine")} {issue.line_number}</span>
-            )}
+      {!!issue.counter_evidence?.length && (
+        <div className="mb-3 space-y-1.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+            <ShieldAlert className="size-3.5 text-amber-600 dark:text-amber-400" />
+            <span>{translate("audit:counterEvidence", { defaultValue: "Counter-Evidence" })}</span>
           </div>
-          <div className="bg-surface-sunken p-2 border border-border rounded">
-            <pre className="text-xs text-emerald-700 dark:text-emerald-400 font-mono overflow-x-auto">
-              <code>{issue.code_snippet}</code>
-            </pre>
-          </div>
+          <ul className="flex flex-wrap gap-1.5">
+            {issue.counter_evidence.map((entry, idx) => (
+              <li key={idx} className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200">
+                {entry}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {(issue.code_context || issue.code_snippet) && (
+        <div className="mb-3">
+          <AnchoredCodeBlock
+            filePath={issue.file_path}
+            lineStart={issue.line_number}
+            lineEnd={issue.line_end}
+            codeSnippet={issue.code_snippet}
+            codeContext={issue.code_context}
+            groundingStatus={issue.grounding_status}
+            namespace="audit"
+            defaultExpanded
+          />
         </div>
       )}
 
       <div className="space-y-3">
-        {issue.suggestion && (
-          <div className="bg-sky-500/10 border border-sky-500/30 p-3 rounded">
-            <div className="flex items-center mb-2 border-b border-sky-500/20 pb-1">
-              <div className="w-5 h-5 bg-sky-500/20 border border-sky-500/40 rounded flex items-center justify-center mr-2">
-                <Lightbulb className="w-3 h-3 text-sky-600 dark:text-sky-400" />
-              </div>
-              <span className="font-bold text-sky-700 dark:text-sky-300 text-sm uppercase">{translate("common:remediation")}</span>
-            </div>
-            <p className="text-sky-800 dark:text-sky-200/80 text-xs leading-relaxed font-mono">{issue.suggestion}</p>
-          </div>
+        {(issue.suggestion || issue.fix_code) && (
+          <FixDiffBlock
+            remediation={issue.suggestion}
+            fixDiff={issue.fix_code}
+            filePath={issue.file_path}
+            defaultExpanded
+          />
         )}
+
+        <FindingReviewTimeline
+          currentStatus={issue.status}
+          statusOptions={TASK_ISSUE_STATUSES}
+          onSubmitReview={async (toStatus, note) => {
+            if (!onStatusChange) return;
+            await onStatusChange(issue, toStatus as AuditIssue["status"], note);
+          }}
+          loadReviews={() => api.getAuditIssueReviews(taskId, issue.id)}
+          statusLabel={issueStatusLabel}
+          namespace="audit"
+          disabled={!onStatusChange}
+        />
 
         {issue.ai_explanation && (() => {
           const parsedExplanation = parseAiExplain(issue.ai_explanation);
@@ -318,7 +379,7 @@ function IssuesList({ issues, onStatusChange }: {
           <SelectTrigger aria-label={translate("audit:triageStatus")} className="h-9 w-auto gap-2 px-3 py-1 text-sm"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{translate("agent:allTriageStatuses")}</SelectItem>
-            {AUDIT_ISSUE_STATUSES.map(value => <SelectItem key={value} value={value}>{issueStatusLabel(value)}</SelectItem>)}
+            {TASK_ISSUE_STATUSES.map(value => <SelectItem key={value} value={value}>{issueStatusLabel(value)}</SelectItem>)}
           </SelectContent>
         </Select>
         {activeFilterCount > 0 && <>
@@ -461,16 +522,17 @@ export default function TaskDetail() {
     }
   };
 
-  const handleIssueStatusChange = async (issue: AuditIssue, newStatus: AuditIssue["status"]) => {
+  const handleIssueStatusChange = async (issue: AuditIssue, newStatus: AuditIssue["status"], note?: string) => {
     if (!id || !canTriage) return;
     try {
-      await api.updateAuditIssue(id, issue.id, { status: newStatus });
+      await api.updateAuditIssue(id, issue.id, note ? { status: newStatus, note } : { status: newStatus });
       toast.success(translate("common:statusUpdated"));
       const issuesData = await api.getAuditIssues(id);
       setIssues(issuesData);
     } catch (error) {
       console.error("Failed to update issue status:", error);
       toast.error(translate("common:couldNotUpdateStatus"));
+      if (note !== undefined) throw error;
     }
   };
 
@@ -634,6 +696,50 @@ export default function TaskDetail() {
         </div>
       </div>
 
+      {/* Provenance & Usage Telemetry Bar */}
+      {(task.commit_sha || task.diff_base || (task.tokens_used ?? 0) > 0 || task.estimated_cost_usd != null || (task.duration_ms ?? 0) > 0) && (
+        <div className="cyber-card relative z-10 flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2.5 text-xs">
+          {task.commit_sha && (
+            <div className="flex items-center gap-1.5">
+              <GitCommitHorizontal className="size-3.5 text-primary" />
+              <span className="text-muted-foreground">{translate("audit:commitSha", { defaultValue: "Commit" })}:</span>
+              <code title={task.commit_sha} className="rounded border border-border bg-surface-sunken px-1.5 py-0.5 font-mono text-foreground">
+                {task.commit_sha.slice(0, 8)}
+              </code>
+            </div>
+          )}
+          {task.diff_base && (
+            <div className="flex items-center gap-1.5">
+              <GitBranch className="size-3.5 text-primary" />
+              <span className="text-muted-foreground">{translate("audit:diffBase", { defaultValue: "Diff base" })}:</span>
+              <Badge variant="outline" className="border-primary/35 bg-primary/10 font-mono text-[11px] text-primary">
+                {task.diff_base}
+              </Badge>
+            </div>
+          )}
+          {(task.tokens_used ?? 0) > 0 && (
+            <div className="flex items-center gap-1.5">
+              <Coins className="size-3.5 text-primary" />
+              <span className="text-muted-foreground">{translate("audit:tokensUsed", { defaultValue: "Tokens" })}:</span>
+              <span className="font-mono font-semibold text-foreground tabular-nums">{(task.tokens_used ?? 0).toLocaleString()}</span>
+            </div>
+          )}
+          {task.estimated_cost_usd != null && (
+            <div className="flex items-center gap-1.5">
+              <span className="text-muted-foreground">{translate("audit:estimatedCost", { defaultValue: "Est. cost" })}:</span>
+              <span className="font-mono font-semibold text-foreground tabular-nums">${task.estimated_cost_usd.toFixed(4)}</span>
+            </div>
+          )}
+          {(task.duration_ms ?? 0) > 0 && (
+            <div className="flex items-center gap-1.5">
+              <Clock className="size-3.5 text-primary" />
+              <span className="text-muted-foreground">{translate("audit:duration", { defaultValue: "Duration" })}:</span>
+              <span className="font-mono font-semibold text-foreground tabular-nums">{formatDurationMs(task.duration_ms ?? 0)}</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Task Info */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 relative z-10">
         <div className="lg:col-span-2">
@@ -775,7 +881,7 @@ export default function TaskDetail() {
             <h3 className="text-lg font-bold uppercase tracking-wider text-foreground">{translate("audit:issuesHeading")}{issues.length})</h3>
           </div>
           <div className="p-6">
-            <IssuesList issues={issues} onStatusChange={canTriage ? handleIssueStatusChange : undefined} />
+            <IssuesList taskId={task.id} issues={issues} onStatusChange={canTriage ? handleIssueStatusChange : undefined} />
           </div>
         </div>
       )}

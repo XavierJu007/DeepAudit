@@ -25,9 +25,14 @@ import { LLMMaskingPanel } from "./LLMMaskingPanel";
 import { fallbackProviders } from "./providerCatalog";
 import {
   DEFAULT_MASKING_CONFIG,
+  DEFAULT_ROLE_ROUTING,
+  ROLE_KEYS,
   normalizeMaskingConfig,
+  normalizeRoleRouting,
   type LLMSettings,
   type OtherSettings,
+  type RoleKey,
+  type RoleModelOverride,
   type UserConfigResponse,
 } from "@/shared/api/llmConfig";
 
@@ -36,6 +41,7 @@ const defaultLlm: LLMSettings = {
   llmReasoningEffort: "", llmCustomHeaders: "", llmTimeout: 150000, llmTemperature: 0.1,
   llmTopP: null, llmMaxTokens: 4096, llmFirstTokenTimeout: 30, llmStreamTimeout: 60,
   subAgentTimeout: 600, toolTimeout: 60, agentTimeout: 1800,
+  roleRouting: DEFAULT_ROLE_ROUTING, maxCostUsd: null, maxRetries: 1,
 };
 const defaultOther: OtherSettings = {
   githubToken: "", gitlabToken: "", giteaToken: "", bitbucketToken: "", gitblitToken: "", maxAnalyzeFiles: 0,
@@ -72,7 +78,11 @@ export function SystemConfig() {
   const [llm, setLlm] = useState(defaultLlm);
   const [other, setOther] = useState(defaultOther);
   const config = { ...llm, ...other };
-  const dirtyLlm = (Object.keys(llm) as (keyof LLMSettings)[]).some(key => llm[key] !== saved.llm[key]);
+  const dirtyLlm = (Object.keys(llm) as (keyof LLMSettings)[]).some(key =>
+    key === "roleRouting"
+      ? JSON.stringify(llm.roleRouting) !== JSON.stringify(saved.llm.roleRouting)
+      : llm[key] !== saved.llm[key]
+  );
   const dirtyOther = (Object.keys(other) as (keyof OtherSettings)[]).some(key =>
     key === "maskingConfig"
       ? JSON.stringify(other.maskingConfig) !== JSON.stringify(saved.other.maskingConfig)
@@ -102,7 +112,10 @@ export function SystemConfig() {
   const [showDeleteKeyDialog, setShowDeleteKeyDialog] = useState(false);
 
   function displayConfig(data: UserConfigResponse | null) {
-    const llm = readSection(defaultLlm, data?.llmConfig);
+    const llm: LLMSettings = {
+      ...readSection(defaultLlm, data?.llmConfig),
+      roleRouting: normalizeRoleRouting(data?.llmConfig?.roleRouting),
+    };
     const other: OtherSettings = {
       ...readSection(defaultOther, data?.otherConfig),
       maskingConfig: normalizeMaskingConfig(data?.otherConfig?.maskingConfig),
@@ -255,6 +268,8 @@ export function SystemConfig() {
   const isConfigured = !!currentProvider && !requiresUrl && (!currentProvider.requiresApiKey || !!llm.llmApiKey.trim() || serverKey);
   const invalidHeaders = !headersValid(llm.llmCustomHeaders);
   const invalidTopP = llm.llmTopP != null && (llm.llmTopP < 0 || llm.llmTopP > 1);
+  const invalidMaxCostUsd = llm.maxCostUsd != null && (!Number.isFinite(llm.maxCostUsd) || llm.maxCostUsd < 0);
+  const invalidMaxRetries = llm.maxRetries != null && (!Number.isInteger(llm.maxRetries) || llm.maxRetries < 0 || llm.maxRetries > 5);
   const canTestLlm = isConfigured && !invalidHeaders && !invalidTopP;
   const editedTopP = llm.llmTopP !== saved.llm.llmTopP ? llm.llmTopP : undefined;
 
@@ -266,6 +281,14 @@ export function SystemConfig() {
     }
     if (dirtyLlm && invalidTopP) {
       toast.error(translate("system:topPRangeError"));
+      return;
+    }
+    if (dirtyLlm && invalidMaxCostUsd) {
+      toast.error(translate("system:maxCostRangeError"));
+      return;
+    }
+    if (dirtyLlm && invalidMaxRetries) {
+      toast.error(translate("system:maxRetriesRangeError"));
       return;
     }
     setSaving(true);
@@ -304,6 +327,20 @@ export function SystemConfig() {
       setLlmTestResult(null);
       setLlm(previous => ({ ...previous, [key]: value }));
     }
+  }
+
+  function updateRoleRouting(role: RoleKey, patch: Partial<RoleModelOverride>) {
+    setLlmTestResult(null);
+    setLlm(previous => {
+      const current = normalizeRoleRouting(previous.roleRouting);
+      return {
+        ...previous,
+        roleRouting: {
+          ...current,
+          [role]: { ...current[role], ...patch },
+        },
+      };
+    });
   }
 
   function selectProvider(id: string) {
@@ -770,6 +807,133 @@ export function SystemConfig() {
                 </div>
               </div>
             </details>
+          </div>
+
+          {/* Role Model Routing & Budget Guardrails */}
+          <div className="cyber-card p-6 space-y-5">
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-foreground">
+                {translate("system:roleRoutingTitle")}
+              </h3>
+              <p className="text-xs text-muted-foreground">
+                {translate("system:roleRoutingDescription")}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              {ROLE_KEYS.map(role => {
+                const entry = llm.roleRouting?.[role] ?? DEFAULT_ROLE_ROUTING[role];
+                return (
+                  <div
+                    key={role}
+                    className="grid grid-cols-1 md:grid-cols-[9rem_1fr_13rem] items-center gap-3 rounded-lg border border-border bg-muted/30 p-3"
+                  >
+                    <Label
+                      htmlFor={`role-model-${role}`}
+                      className="text-xs font-mono font-bold uppercase text-foreground"
+                    >
+                      {translate(`system:role_${role}`)}
+                    </Label>
+                    <Input
+                      id={`role-model-${role}`}
+                      value={entry.model}
+                      onChange={event => updateRoleRouting(role, { model: event.target.value })}
+                      placeholder={translate("system:inheritGlobalModel")}
+                      aria-label={`${translate(`system:role_${role}`)} ${translate("system:roleModelOverride")}`}
+                      className="h-9 cyber-input font-mono text-sm"
+                    />
+                    <Select
+                      value={entry.reasoningEffort || "default"}
+                      onValueChange={value =>
+                        updateRoleRouting(role, {
+                          reasoningEffort:
+                            value === "default" ? "" : (value as RoleModelOverride["reasoningEffort"]),
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        id={`role-effort-${role}`}
+                        aria-label={`${translate(`system:role_${role}`)} ${translate("system:roleEffortOverride")}`}
+                        className="h-9 cyber-input font-mono text-sm"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className="cyber-dialog border-border">
+                        {(["default", "none", "low", "medium", "high", "xhigh", "max"] as const).map(value => (
+                          <SelectItem key={value} value={value} className="font-mono text-sm py-1.5">
+                            {translate(`system:effort_${value}`)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-4 border-t border-border border-dashed space-y-3">
+              <span className="text-xs text-muted-foreground uppercase font-semibold">
+                {translate("system:budgetGuardrailsTitle")}
+              </span>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="maxCostUsd" className="text-xs text-muted-foreground uppercase">
+                    {translate("system:maxCostPerTaskUsd")}
+                  </Label>
+                  <Input
+                    id="maxCostUsd"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={llm.maxCostUsd ?? ""}
+                    onChange={event =>
+                      updateConfig(
+                        "maxCostUsd",
+                        event.target.value === "" ? null : event.target.valueAsNumber
+                      )
+                    }
+                    aria-invalid={invalidMaxCostUsd}
+                    aria-describedby="maxCostUsd-help"
+                    placeholder="0.00"
+                    className="h-10 cyber-input font-mono"
+                  />
+                  <p
+                    id="maxCostUsd-help"
+                    className={invalidMaxCostUsd ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+                  >
+                    {translate(invalidMaxCostUsd ? "system:maxCostRangeError" : "system:maxCostPerTaskHelp")}
+                  </p>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="maxRetries" className="text-xs text-muted-foreground uppercase">
+                    {translate("system:maxAutoRetries")}
+                  </Label>
+                  <Input
+                    id="maxRetries"
+                    type="number"
+                    min="0"
+                    max="5"
+                    step="1"
+                    value={llm.maxRetries ?? 1}
+                    onChange={event =>
+                      updateConfig(
+                        "maxRetries",
+                        event.target.value === "" ? 0 : event.target.valueAsNumber
+                      )
+                    }
+                    aria-invalid={invalidMaxRetries}
+                    aria-describedby="maxRetries-help"
+                    className="h-10 cyber-input font-mono"
+                  />
+                  <p
+                    id="maxRetries-help"
+                    className={invalidMaxRetries ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+                  >
+                    {translate(invalidMaxRetries ? "system:maxRetriesRangeError" : "system:maxAutoRetriesHelp")}
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
 
         </TabsContent>

@@ -267,5 +267,13 @@ export default {
   "webPage": "网页展示格式",
   "whiteBoxAudit": "{{name}} Agent 审计",
   "whiteBoxSecurityAudit": "Agent 审计",
-  "wontFix": "暂不修复"
+  "wontFix": "暂不修复",
+  "diskAnchored": "磁盘锚定",
+  "reanchored": "已重锚定",
+  "needsVerification": "待核实",
+  "evidenceChain": "证据链",
+  "counterEvidence": "反证",
+  "reviewHistory": "审查记录",
+  "provenance": "来源溯源",
+  "diffBase": "Diff 基准"
 };

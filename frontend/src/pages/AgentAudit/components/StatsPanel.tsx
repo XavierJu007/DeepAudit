@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowRight, Check, Clock3, Coins, Layers3, ListChecks, ShieldCheck } from "lucide-react";
+import { ArrowRight, Check, Clock3, Coins, GitCommitHorizontal, Layers3, ListChecks, ShieldCheck } from "lucide-react";
 import type { AgentFinding, AgentTask } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { auditTokens, elapsedTime, findingGroup, isV2Task, percent, phases } from "../workbench";
@@ -44,6 +44,14 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
     { key: "medium", label: "MED", count: task.medium_count, color: "bg-severity-medium" },
     { key: "low", label: "LOW", count: task.low_count, color: "bg-severity-low" },
   ];
+  const provenanceItems: string[] = [];
+  if (task.provenance) {
+    if (typeof task.provenance.model === "string" && task.provenance.model) provenanceItems.push(task.provenance.model);
+    if (typeof task.provenance.core_version === "string" && task.provenance.core_version) provenanceItems.push(`v${task.provenance.core_version}`);
+    if (typeof task.provenance.policy_version === "string" && task.provenance.policy_version) provenanceItems.push(`policy:${task.provenance.policy_version}`);
+    if (typeof task.provenance.masking_enabled === "boolean") provenanceItems.push(task.provenance.masking_enabled ? "masked" : "unmasked");
+  }
+  const hasProvenance = Boolean(task.commit_sha || task.diff_base || provenanceItems.length);
   return <section aria-label={translate("common:auditProgress")} className="custom-scrollbar shrink-0 space-y-2 bg-card p-3 leading-tight lg:max-h-[42%] lg:overflow-y-auto">
     <div className="flex items-center gap-2.5 rounded-lg border border-border bg-surface-sunken p-2">
       <div role="progressbar" aria-label={translate("agent:taskProgress")} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} className="relative grid size-11 shrink-0 place-items-center">
@@ -85,6 +93,25 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
       </Metric>
       <Metric icon={<Clock3 size={12} />} label={translate("agent:elapsedTime")} foot={v2 && task.estimated_cost_usd != null ? translate("agent:estimatedCost", { value1: task.estimated_cost_usd.toFixed(3) }) : undefined}>{elapsedTime(task, now)}</Metric>
     </div>
+    {hasProvenance && (
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-[10px] text-muted-foreground">
+        <span className="font-semibold text-foreground">{translate("agent:provenance", { defaultValue: "Provenance" })}</span>
+        {task.commit_sha && (
+          <span title={task.commit_sha} className="inline-flex items-center gap-1 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-foreground">
+            <GitCommitHorizontal className="size-2.5 text-primary" />
+            {task.commit_sha.slice(0, 8)}
+          </span>
+        )}
+        {task.diff_base && (
+          <span className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-primary">
+            {translate("agent:diffBase", { defaultValue: "Diff base" })}: {task.diff_base}
+          </span>
+        )}
+        {provenanceItems.length > 0 && (
+          <span className="truncate font-mono">{provenanceItems.join(" · ")}</span>
+        )}
+      </div>
+    )}
     <button type="button" onClick={onFindings} aria-label={translate("agent:viewVulnerabilitiesAndEvidenceChainsBySeverity")} className="block w-full space-y-1.5 rounded-lg border border-severity-critical/30 bg-severity-critical/5 p-2 text-left font-mono transition-colors hover:border-severity-critical/50">
       <span className="flex items-center justify-between gap-1 text-[11px]">
         <strong>{translate("agent:findings")} {task.findings_count}</strong>

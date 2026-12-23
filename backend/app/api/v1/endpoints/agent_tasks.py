@@ -45,6 +45,7 @@ from app.models.agent_task import (
     FindingStatus,
     VerificationTier,
 )
+from app.models.finding_review import FindingReview
 from app.models.project import Project
 from app.models.user import User
 from app.services.audit_engine.persistence import (
@@ -85,13 +86,15 @@ _TERMINAL_TASK_STATUSES = {
 _VALID_FINDING_STATUSES = {
     FindingStatus.NEW,
     FindingStatus.ANALYZING,
+    FindingStatus.NEEDS_REVIEW,
+    FindingStatus.CONFIRMED,
     FindingStatus.VERIFIED,
     FindingStatus.FALSE_POSITIVE,
-    FindingStatus.NEEDS_REVIEW,
+    FindingStatus.ACCEPTED_RISK,
     FindingStatus.FIXED,
     FindingStatus.WONT_FIX,
+    FindingStatus.CLOSED,
     FindingStatus.DUPLICATE,
-    "confirmed",
     "ignored",
     "rejected_fp",
 }
@@ -111,10 +114,12 @@ class AgentTaskCreate(BaseModel):
     target_vulnerabilities: list[str] | None = None
     verification_level: str = Field("sandbox")
     branch_name: str | None = None
+    diff_base: str | None = Field(default=None, max_length=255)
     exclude_patterns: list[str] | None = None
     target_files: list[str] | None = None
     max_iterations: int = Field(50, ge=1, le=200)
     token_budget: int | None = Field(None, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0)
     timeout_seconds: int | None = Field(None, ge=0, le=86400)
 
     @field_validator("audit_profile")
@@ -147,7 +152,11 @@ class AgentTaskResponse(BaseModel):
     audit_profile: str = AuditProfile.STANDARD
     max_concurrency: int = 6
     token_budget: int | None = None
+    max_cost_usd: float | None = None
     timeout_seconds: int | None = None
+    commit_sha: str | None = None
+    diff_base: str | None = None
+    provenance: dict[str, Any] | None = None
     repo_stats: dict[str, Any] | None = None
     attack_surface_summary: dict[str, Any] | None = None
     slices_total: int = 0
@@ -211,6 +220,9 @@ class AgentFindingResponse(BaseModel):
     line_start: int | None = None
     line_end: int | None = None
     code_snippet: str | None = None
+    code_context: str | None = None
+    grounding_status: str | None = None
+    reachability: str | None = None
     status: str = FindingStatus.NEW
     is_verified: bool = False
     has_poc: bool = False
@@ -239,6 +251,23 @@ class AgentFindingResponse(BaseModel):
 
 class FindingUpdateRequest(BaseModel):
     status: str
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class FindingReviewResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    finding_kind: str
+    finding_id: str
+    task_id: str
+    project_id: str
+    reviewer_id: str | None = None
+    reviewer_name: str | None = None
+    from_status: str | None = None
+    to_status: str
+    note: str | None = None
+    created_at: datetime
 
 
 class AuditSliceResponse(BaseModel):
@@ -519,11 +548,10 @@ def _serialize_finding(finding: AgentFinding) -> AgentFindingResponse:
         except Exception:
             raw_counter = None
 
+    meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
     return AgentFindingResponse(
         id=finding.id,
-        candidate_id=finding.finding_metadata.get("candidate_id")
-        if isinstance(finding.finding_metadata, dict)
-        else None,
+        candidate_id=meta.get("candidate_id"),
         task_id=finding.task_id,
         vulnerability_type=finding.vulnerability_type,
         severity=finding.severity,
@@ -533,6 +561,9 @@ def _serialize_finding(finding: AgentFinding) -> AgentFindingResponse:
         line_start=finding.line_start,
         line_end=finding.line_end,
         code_snippet=finding.code_snippet,
+        code_context=finding.code_context,
+        grounding_status=meta.get("grounding_status"),
+        reachability=meta.get("reachability"),
         status=finding.status or FindingStatus.NEW,
         is_verified=bool(finding.is_verified),
         has_poc=bool(finding.has_poc),
@@ -661,11 +692,15 @@ async def create_agent_task(
         target_vulnerabilities=request.target_vulnerabilities,
         verification_level=request.verification_level or "sandbox",
         branch_name=request.branch_name,
+        diff_base=request.diff_base.strip()
+        if request.diff_base and request.diff_base.strip()
+        else None,
         exclude_patterns=request.exclude_patterns,
         target_files=request.target_files,
         max_iterations=request.max_iterations,
         # Explicit SQL NULLs override the legacy ORM insert defaults.
         token_budget=request.token_budget or null(),
+        max_cost_usd=request.max_cost_usd if request.max_cost_usd is not None else null(),
         timeout_seconds=request.timeout_seconds or null(),
         security_score=None,
         created_by=current_user.id,
@@ -764,9 +799,11 @@ async def resume_agent_task(
     )
     if task.engine_version != "v2":
         raise HTTPException(status_code=400, detail="历史 v1 审计任务为只读记录")
-    if task.status == AgentTaskStatus.RUNNING:
-        return {"message": "任务已在运行中", "task_id": task_id}
     plan = task.audit_plan or {}
+    if task.status == AgentTaskStatus.RUNNING or (
+        task.status == AgentTaskStatus.PENDING and plan.get("resume_requested") is True
+    ):
+        raise HTTPException(status_code=409, detail="任务已在运行中或已提交恢复请求")
     if task.status == AgentTaskStatus.COMPLETED:
         incomplete = await db.scalar(
             select(AuditSlice.id)
@@ -842,7 +879,7 @@ async def resume_agent_task(
         )
     )
     if result.rowcount != 1:
-        return {"message": "任务状态已更新", "task_id": task_id}
+        raise HTTPException(status_code=409, detail="任务状态已变更，请勿重复恢复")
     await db.commit()
     background_tasks.add_task(
         _execute_agent_task, task_id, resume=True, checkpoint_id=body.checkpoint_id
@@ -962,13 +999,29 @@ async def update_agent_finding(
     if body.status not in _VALID_FINDING_STATUSES:
         raise HTTPException(status_code=400, detail=f"无效的状态: {body.status}")
 
+    previous_status = finding.status
     finding.status = body.status
-    if body.status in {"confirmed", FindingStatus.VERIFIED}:
+    if body.status in {FindingStatus.CONFIRMED, FindingStatus.VERIFIED}:
         finding.is_verified = True
         if finding.verified_at is None:
             finding.verified_at = datetime.now(UTC)
     elif body.status in {FindingStatus.FALSE_POSITIVE, "rejected_fp"}:
         finding.is_verified = False
+
+    note = body.note.strip() if body.note and body.note.strip() else None
+    if body.status != previous_status or note:
+        db.add(
+            FindingReview(
+                finding_kind="agent_finding",
+                finding_id=finding.id,
+                task_id=task_id,
+                project_id=task.project_id,
+                reviewer_id=current_user.id,
+                from_status=previous_status,
+                to_status=finding.status,
+                note=note,
+            )
+        )
 
     await db.flush()
     all_findings = (
@@ -988,6 +1041,47 @@ async def update_agent_finding(
     await db.commit()
     await db.refresh(finding)
     return _serialize_finding(finding)
+
+
+@router.get("/{task_id}/findings/{finding_id}/reviews", response_model=list[FindingReviewResponse])
+async def list_agent_finding_reviews(
+    task_id: str,
+    finding_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> list[FindingReviewResponse]:
+    await _get_authorized_task(db, task_id, current_user, permission=ProjectPermission.VIEW)
+    finding = await db.get(AgentFinding, finding_id)
+    if finding is None or finding.task_id != task_id:
+        raise HTTPException(status_code=404, detail="发现不存在")
+    rows = (
+        await db.execute(
+            select(FindingReview, User.full_name, User.email)
+            .outerjoin(User, FindingReview.reviewer_id == User.id)
+            .where(
+                FindingReview.finding_kind == "agent_finding",
+                FindingReview.finding_id == finding_id,
+                FindingReview.task_id == task_id,
+            )
+            .order_by(FindingReview.created_at.asc(), FindingReview.id.asc())
+        )
+    ).all()
+    return [
+        FindingReviewResponse(
+            id=review.id,
+            finding_kind=review.finding_kind,
+            finding_id=review.finding_id,
+            task_id=review.task_id,
+            project_id=review.project_id,
+            reviewer_id=review.reviewer_id,
+            reviewer_name=full_name or email,
+            from_status=review.from_status,
+            to_status=review.to_status,
+            note=review.note,
+            created_at=review.created_at,
+        )
+        for review, full_name, email in rows
+    ]
 
 
 @router.get("/{task_id}/slices", response_model=list[AuditSliceResponse])

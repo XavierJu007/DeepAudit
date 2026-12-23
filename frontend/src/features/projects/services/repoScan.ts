@@ -9,6 +9,7 @@ export async function runRepositoryAudit(params: {
   filePaths?: string[];
   ruleSetId?: string;
   promptTemplateId?: string;
+  diff_base?: string;
 }) {
   // 后端会从用户配置中读取 GitHub/GitLab Token，前端不需要传递
   // The backend handles everything now. 
@@ -18,10 +19,12 @@ export async function runRepositoryAudit(params: {
   // In our new api.createAuditTask implementation (src/shared/api/database.ts), 
   // it actually calls /projects/{id}/scan which starts the process.
 
+  const diffBase = params.diff_base?.trim() || undefined;
   const task = await api.createAuditTask({
     project_id: params.projectId,
     task_type: "repository",
     branch_name: params.branch,
+    ...(diffBase ? { diff_base: diffBase } : {}),
     exclude_patterns: params.exclude || [],
     scan_config: {
       file_paths: params.filePaths,

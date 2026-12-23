@@ -20,13 +20,29 @@ from app.services.llm.types import FatalLLMError
 from app.utils.async_utils import prepare_in_thread
 from docker.errors import DockerException
 
-from ..blackboard import AuditBlackboard, AuditSlice, CustomTaintSpec, HardGateValidator, SastSignal
+from ..blackboard import (
+    AuditBlackboard,
+    AuditSlice,
+    CandidateFinding,
+    CustomTaintSpec,
+    HardGateValidator,
+    SastSignal,
+)
 from ..blackboard.artifacts import MAX_INLINE_CHARS, MAX_INLINE_LINES
 from ..blackboard.store import blackboard_delta
 from ..extensions.pack_loader import (
     ExternalPack,
     load_external_pack,
     redact_checkpoint_history,
+)
+from ..grounding import (
+    RepoSymbolIndex,
+    _line_is_entrypoint,
+    _resolve_safe_path,
+    anchor_finding_to_disk,
+    ensure_remediation_and_diff,
+    evaluate_balanced_fp_gate,
+    expand_diff_with_callers,
 )
 from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
@@ -54,6 +70,7 @@ from ..runtime.loop import blackboard_arguments
 from ..sandbox import PersistentSandbox, SandboxImageRouter, SandboxSpec
 from ..sast import BaselineSastRunner, CustomRuleRunner
 from ..tools import AuditToolContext
+from ..workspace_loader import resolve_git_diff_scope
 from .assignments import _AssignedSubmission, assignment_tools
 from .budget import AuditGateway, AuditTokenBudget
 from .prompts import (
@@ -119,6 +136,76 @@ def _candidate_test_files(file_path: str | None, tests: list[PurePosixPath]) -> 
     return [path for _, _, path in sorted(matches)[:5]]
 
 
+def _build_role_overrides(
+    llm_service: LLMService, role_routing: dict[str, dict[str, str | None]] | None
+) -> dict[ModelRole, LLMService]:
+    if not role_routing:
+        return {}
+    overrides: dict[ModelRole, LLMService] = {}
+    base_user_config = getattr(llm_service, "_user_config", None) or {}
+    shared_scope = getattr(llm_service, "_masking_scope", None)
+    adapter_factory = getattr(llm_service, "adapter_factory", None)
+    for role_name in ("architect", "hunter", "critic", "verifier"):
+        spec = role_routing.get(role_name)
+        if not isinstance(spec, dict):
+            continue
+        model = (spec.get("model") or spec.get("llmModel") or "").strip()
+        effort = (
+            spec.get("reasoning_effort")
+            or spec.get("reasoningEffort")
+            or spec.get("llmReasoningEffort")
+            or ""
+        ).strip()
+        if not model and not effort:
+            continue
+        cloned = deepcopy(base_user_config)
+        llm_cfg = cloned.setdefault("llmConfig", {})
+        if model:
+            llm_cfg["llmModel"] = model
+        if effort:
+            llm_cfg["llmReasoningEffort"] = effort
+        routed = LLMService(user_config=cloned, masking_scope=shared_scope)
+        if adapter_factory is not None:
+            routed.adapter_factory = adapter_factory
+        overrides[ModelRole(role_name)] = routed
+    return overrides
+
+
+def _format_counter_evidence(items: list[dict]) -> list[str]:
+    formatted: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            text = str(item).strip()
+            if text:
+                formatted.append(text)
+            continue
+        primary = str(
+            item.get("evidence") or item.get("reason") or item.get("detail") or ""
+        ).strip()
+        loc = str(item.get("file_path") or "").strip()
+        line = item.get("line_start") or item.get("line")
+        if loc and line:
+            prefix = f"{loc}:{line}"
+            formatted.append(f"{prefix} {primary}".strip() if primary else prefix)
+        elif primary:
+            formatted.append(primary)
+        else:
+            formatted.append(json.dumps(item, ensure_ascii=False))
+    return formatted
+
+
+def _append_reasoning_notes(existing: str | None, notes: list[str]) -> str | None:
+    clean_notes = [note.strip() for note in notes if note and note.strip()]
+    if not clean_notes:
+        return existing
+    base = (existing or "").strip()
+    missing = [note for note in clean_notes if note not in base]
+    if not missing:
+        return existing
+    suffix = " | ".join(missing)
+    return f"{base}\n[Balanced FP Gate] {suffix}" if base else f"[Balanced FP Gate] {suffix}"
+
+
 class AuditOrchestrator:
     def __init__(
         self,
@@ -147,8 +234,17 @@ class AuditOrchestrator:
         self.finding_checkpoints: dict[tuple[str, str], dict] = {}
         self.baseline_completed = False
         self.architect_completed = False
-        self.budget = AuditTokenBudget(config.token_budget or None)
-        self.gateway = AuditGateway(llm_service, self.budget)
+        role_overrides = _build_role_overrides(llm_service, config.role_routing)
+        self.budget = AuditTokenBudget(
+            config.token_budget or None,
+            max_cost_usd=config.max_cost_usd,
+        )
+        self.gateway = AuditGateway(
+            llm_service,
+            self.budget,
+            role_overrides=role_overrides,
+            cancel_event=self.cancel,
+        )
         self.slots = asyncio.Semaphore(config.max_concurrency)
         self.slicer = RiskWeightedSlicer(config.audit_profile)
         self.hard_gate = HardGateValidator(self.root)
@@ -160,7 +256,10 @@ class AuditOrchestrator:
         self.status = "running"
         self.error: str | None = None
         self.warnings: list[str] = []
-        self.repo_stats = {}
+        self.repo_stats = {"commit_sha": config.commit_sha} if config.commit_sha else {}
+        self._effective_target_files: list[str] | None = (
+            list(config.target_files) if config.target_files is not None else None
+        )
         self.in_scope_files: set[str] | None = None
         self.sandbox = None
         self.custom_rules = None
@@ -400,11 +499,11 @@ class AuditOrchestrator:
             self.root,
             database,
             exclude_patterns=self.config.exclude_patterns,
-            target_files=self.config.target_files,
+            target_files=self._effective_target_files,
         )
         self.repo_stats.update(asdict(repo))
         self.index = stack.enter_context(CodeIndex(self.root, database))
-        if self.config.target_files is not None or self.config.exclude_patterns:
+        if self._effective_target_files is not None or self.config.exclude_patterns:
             self.in_scope_files = self.index.file_paths()
         languages = sorted(repo.languages, key=lambda lang: (-repo.languages[lang], lang))
         if self.config.use_sandbox:
@@ -929,7 +1028,7 @@ class AuditOrchestrator:
             (SastSignal.model_validate(s) for s in snapshot["signals"].values()),
             (AuditSlice.model_validate(s) for s in snapshot["slices"].values()),
             p0_signals=self.p0_signals,
-            target_files=self.in_scope_files if self.config.target_files else None,
+            target_files=self.in_scope_files if self._effective_target_files is not None else None,
         )
         if self.budget_limited:
             for item in self.slices:
@@ -1227,6 +1326,183 @@ class AuditOrchestrator:
             stop.cancel()
             await asyncio.gather(work, stop, return_exceptions=True)
 
+    async def _apply_diff_scope(self) -> None:
+        if not self.config.diff_base:
+            return
+        explicit = (
+            [p.replace("\\", "/").lstrip("./") for p in self.config.target_files]
+            if self.config.target_files is not None
+            else None
+        )
+        saved_scope = self.repo_stats.get("diff_scope")
+        if self.config.resume_state and isinstance(saved_scope, dict):
+            expanded = saved_scope.get("expanded_files")
+            if isinstance(expanded, list) and (
+                not saved_scope.get("warning") or saved_scope.get("changed_files")
+            ):
+                self._effective_target_files = (
+                    [p for p in expanded if p in set(explicit)]
+                    if explicit is not None
+                    else list(expanded)
+                )
+            return
+
+        diff_scope = await asyncio.to_thread(
+            resolve_git_diff_scope, self.root, self.config.diff_base
+        )
+        expanded = await asyncio.to_thread(
+            expand_diff_with_callers, self.root, diff_scope.changed_files
+        )
+        if diff_scope.commit_sha and "commit_sha" not in self.repo_stats:
+            self.repo_stats["commit_sha"] = diff_scope.commit_sha
+        self.repo_stats["diff_scope"] = {
+            "diff_base": diff_scope.diff_base,
+            "commit_sha": diff_scope.commit_sha,
+            "changed_files": diff_scope.changed_files,
+            "expanded_files": expanded,
+            "changed_lines": {
+                k: [list(pair) for pair in v] for k, v in diff_scope.changed_lines.items()
+            },
+            "warning": diff_scope.warning,
+        }
+        if diff_scope.warning:
+            await self._warn(diff_scope.warning)
+        if diff_scope.warning and not diff_scope.changed_files:
+            return
+        if explicit is not None:
+            explicit_set = set(explicit)
+            self._effective_target_files = [p for p in expanded if p in explicit_set]
+        else:
+            self._effective_target_files = expanded
+
+    async def _postprocess_findings(self) -> None:
+        if not hasattr(self, "board"):
+            return
+        snapshot = await self.board.to_snapshot()
+        raw_findings = snapshot.get("findings") or {}
+        if not raw_findings:
+            return
+
+        repo_index = await asyncio.to_thread(lambda: RepoSymbolIndex(self.root).build())
+        updated: dict[str, CandidateFinding] = {}
+
+        def _read_source(file_path: str | None) -> str:
+            if not file_path:
+                return ""
+            resolved, _, err = _resolve_safe_path(self.root, file_path)
+            if err or resolved is None:
+                return ""
+            try:
+                return resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+
+        for fid, raw in raw_findings.items():
+            cand = CandidateFinding.model_validate(raw)
+            primary_snippet = cand.evidence_chain[-1].code_snippet if cand.evidence_chain else None
+            grounded = await asyncio.to_thread(
+                anchor_finding_to_disk,
+                self.root,
+                cand.file_path or "",
+                cand.line_start,
+                cand.line_end,
+                primary_snippet,
+                cand.symbol_name,
+            )
+            if cand.file_path:
+                cand.line_start = grounded.line_start
+                cand.line_end = grounded.line_end
+            cand.code_context = grounded.code_context
+            cand.grounding_status = grounded.grounding_status
+            if cand.evidence_chain and grounded.code_snippet:
+                if (
+                    not cand.evidence_chain[-1].code_snippet
+                    or grounded.grounding_status == "reanchored"
+                ):
+                    cand.evidence_chain[-1].code_snippet = grounded.code_snippet
+
+            if cand.critic_verdict is not None or self.status == "completed":
+                target_path = grounded.file_path or cand.file_path or ""
+                source_text = await asyncio.to_thread(_read_source, target_path)
+                cross_file_ctx = repo_index.lookup_file_context(target_path, source_text)
+
+                effective_reachability = cand.reachability
+                if effective_reachability is None and cand.evidence_chain:
+                    for step in cand.evidence_chain:
+                        if step.role != "source":
+                            continue
+                        _, step_rel, step_err = _resolve_safe_path(self.root, step.file_path)
+                        indexed = (
+                            repo_index.files.get(step_rel) if not step_err and step_rel else None
+                        )
+                        if indexed is not None and _line_is_entrypoint(indexed, step.line_start):
+                            effective_reachability = "external_proven"
+                            cand.reachability = "external_proven"
+                            break
+
+                existing_evidence_strs = _format_counter_evidence(list(cand.counter_evidence))
+                decision = evaluate_balanced_fp_gate(
+                    file_path=cand.file_path or target_path,
+                    severity=cand.severity,
+                    reachability=effective_reachability,
+                    counter_evidence=existing_evidence_strs,
+                    grounding_status=cand.grounding_status,
+                    cross_file_ctx=cross_file_ctx,
+                    critic_verdict=cand.critic_verdict,
+                    caller_checked=cand.caller_checked,
+                    defense_checked=cand.defense_checked,
+                    issue_type="security",
+                )
+                if decision.verdict == "rejected_fp":
+                    cand.critic_verdict = "rejected_fp"
+                    seen_ev = set(existing_evidence_strs)
+                    for item in decision.counter_evidence:
+                        if item not in seen_ev:
+                            cand.counter_evidence.append(
+                                {"source": "balanced_fp_gate", "evidence": item}
+                            )
+                            seen_ev.add(item)
+                    cand.critic_reasoning = _append_reasoning_notes(
+                        cand.critic_reasoning, decision.notes
+                    )
+                    if cand.verification_status == "confirmed":
+                        cand.verification_status = "rejected_fp"
+                elif decision.verdict == "needs_review":
+                    cand.critic_verdict = "downgraded"
+                    cand.original_severity = cand.original_severity or cand.severity
+                    cand.severity = decision.severity
+                    if cand.verification_status == "confirmed":
+                        cand.verification_status = "needs_review"
+                    cand.critic_reasoning = _append_reasoning_notes(
+                        cand.critic_reasoning, decision.notes
+                    )
+
+            if cand.critic_verdict != "rejected_fp":
+                snippet = grounded.code_snippet or (
+                    cand.evidence_chain[-1].code_snippet if cand.evidence_chain else None
+                )
+                remediation, fix_diff = ensure_remediation_and_diff(
+                    cand.file_path or grounded.file_path or "unknown",
+                    cand.line_start,
+                    cand.line_end,
+                    snippet,
+                    cand.remediation_guide,
+                    cand.fix_diff,
+                    cand.vulnerability_type,
+                )
+                cand.remediation_guide = remediation
+                cand.fix_diff = fix_diff
+
+            if cand.model_dump() != raw:
+                updated[fid] = cand
+
+        if updated:
+            async with self.board._lock:
+                for fid, cand in updated.items():
+                    if fid in self.board._state.findings:
+                        cand.fingerprint = self.board._state.findings[fid].fingerprint
+                        self.board._state.findings[fid] = cand
+
     async def run(self) -> AuditPipelineResult:
         if self.started:
             raise RuntimeError("An audit orchestrator owns a single task run")
@@ -1238,6 +1514,9 @@ class AuditOrchestrator:
             self.board = AuditBlackboard(self.config.task_id, self.task_dir)
             if self.config.resume_state:
                 await self._restore(self.config.resume_state)
+            if self.config.commit_sha and "commit_sha" not in self.repo_stats:
+                self.repo_stats["commit_sha"] = self.config.commit_sha
+            await self._apply_diff_scope()
             self._prior_duration_ms = self.root_node.duration_ms
             if self.on_checkpoint or self.config.resume_state:
                 self.board.artifacts.checkpoint_outputs = {}
@@ -1268,6 +1547,7 @@ class AuditOrchestrator:
                             await self.board.add_slice(
                                 AuditSlice.model_validate({**item, "status": "skipped_budget"})
                             )
+                await self._postprocess_findings()
                 self.phase = "reporting"
                 self.root_node.status = self.status
                 self.root_node.duration_ms = self._prior_duration_ms + round(

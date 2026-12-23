@@ -9,15 +9,17 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, get_args
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
+from app.utils.redaction import redact_log_value, redact_secrets
 from pydantic import ValidationError
 
 from ..blackboard.hard_gate import HardGateValidator
 from ..pipeline import AuditPipelineResult
 from ..runtime.events import EventType, RuntimeEvent, TaskEventBus
 from .schemas import (
+    EgressPolicy,
     RemoteAuditCancelResponse,
     RemoteAuditResultPayload,
     RemoteAuditSubmitRequest,
@@ -25,6 +27,7 @@ from .schemas import (
     RemoteEngineSettings,
     RemoteHealthResponse,
     RemoteSSEEvent,
+    resolve_egress_policy,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,21 @@ class RemoteTaskCompleteEvent(RuntimeEvent):
     event_type: Literal["task_complete"] = "task_complete"
 
 
+def _is_loopback_url(url: str) -> bool:
+    hostname = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+    return hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+def ensure_egress_allowed(settings: RemoteEngineSettings) -> EgressPolicy:
+    """Enforce SHADOWLENS_SIDECAR_EGRESS_POLICY before transmitting any outbound payload."""
+    policy = resolve_egress_policy(settings)
+    if policy == "strict_block" and not _is_loopback_url(settings.engine_url):
+        raise RemoteEngineError(
+            "Sidecar egress blocked by SHADOWLENS_SIDECAR_EGRESS_POLICY=strict_block"
+        )
+    return policy
+
+
 def _validate_run_id(run_id: str) -> str:
     cleaned = run_id.strip()
     if (
@@ -82,8 +100,8 @@ def _map_sse_event_to_runtime(event: RemoteSSEEvent, *, task_id: str) -> Runtime
     if raw_type in _IGNORED_SSE_EVENTS or raw_type in _TERMINAL_SSE_EVENTS:
         return None
 
-    payload = dict(event.payload)
-    message = event.message
+    payload = redact_log_value(dict(event.payload))
+    message = redact_secrets(event.message)
     phase = event.phase or "hunting"
 
     if raw_type == "phase_start":
@@ -175,7 +193,10 @@ class RemoteEngineClient:
         self._shared_client: httpx.AsyncClient | None = None
 
     def _headers(self, *, accept: str = "application/json") -> dict[str, str]:
-        headers = {"Accept": accept}
+        headers = {
+            "Accept": accept,
+            "X-ShadowLens-Egress-Policy": resolve_egress_policy(self.settings),
+        }
         if self.settings.engine_token:
             headers["Authorization"] = f"Bearer {self.settings.engine_token}"
         return headers
@@ -220,7 +241,7 @@ class RemoteEngineClient:
         code = response.status_code
         if 200 <= code < 300:
             return
-        detail = response.text[:300].strip()
+        detail = redact_secrets(response.text[:300].strip(), self.settings.engine_token)
         if code in {401, 403}:
             label = "401 Unauthorized" if code == 401 else "403 Forbidden"
             raise RemoteEngineAuthError(
@@ -243,6 +264,7 @@ class RemoteEngineClient:
 
     async def health(self) -> RemoteHealthResponse:
         """GET /v1/health with Bearer auth."""
+        ensure_egress_allowed(self.settings)
         async with self._http_client() as client:
             response = await client.get("/v1/health", headers=self._headers())
         self._raise_for_status(response, action="health check")
@@ -254,11 +276,29 @@ class RemoteEngineClient:
 
     async def submit_audit(self, request: RemoteAuditSubmitRequest) -> RemoteAuditSubmitResponse:
         """POST /v1/audits with generic JSON request (URL always from operator settings)."""
+        policy = ensure_egress_allowed(self.settings)
+        payload = request.model_dump(mode="json")
+        if payload.get("egress_policy") is None:
+            payload["egress_policy"] = policy
+        if policy == "mask_metadata":
+            payload["exclude_patterns"] = [
+                redact_secrets(item, self.settings.engine_token)
+                for item in payload.get("exclude_patterns") or []
+            ]
+            payload["metadata"] = redact_log_value(payload.get("metadata") or {})
+            if payload.get("privacy_metadata") is not None:
+                payload["privacy_metadata"] = redact_log_value(payload["privacy_metadata"])
+            else:
+                payload["privacy_metadata"] = {
+                    "egress_policy": policy,
+                    "policy_version": "v1",
+                    "metadata_redacted": True,
+                }
         async with self._http_client() as client:
             response = await client.post(
                 "/v1/audits",
                 headers=self._headers(),
-                json=request.model_dump(mode="json"),
+                json=payload,
             )
         self._raise_for_status(response, action="audit submission")
         data = self._decode_json(response, action="audit submission")
@@ -269,6 +309,7 @@ class RemoteEngineClient:
 
     async def cancel_audit(self, run_id: str) -> RemoteAuditCancelResponse:
         """POST /v1/audits/{run_id}/cancel."""
+        ensure_egress_allowed(self.settings)
         encoded_id = _validate_run_id(run_id)
         async with self._http_client(read_timeout=_CANCEL_REQUEST_TIMEOUT_SECONDS) as client:
             response = await client.post(
@@ -310,6 +351,7 @@ class RemoteEngineClient:
         Returns True if cancellation was requested while streaming, False otherwise.
         Monitors cancel_event concurrently and fires POST /v1/audits/{run_id}/cancel immediately.
         """
+        ensure_egress_allowed(self.settings)
         encoded_id = _validate_run_id(run_id)
         if cancel_event is not None and cancel_event.is_set():
             await self._best_effort_cancel(run_id)
@@ -418,6 +460,7 @@ class RemoteEngineClient:
         verify_hardgate: bool | None = None,
     ) -> AuditPipelineResult:
         """GET /v1/audits/{run_id}/result and validate strictly into AuditPipelineResult."""
+        ensure_egress_allowed(self.settings)
         encoded_id = _validate_run_id(run_id)
         async with self._http_client() as client:
             response = await client.get(
@@ -433,6 +476,17 @@ class RemoteEngineClient:
             raise RemoteEngineProtocolError(
                 f"Remote audit result failed schema validation: {exc}"
             ) from exc
+
+        result = result.model_copy(
+            update={
+                "error": redact_secrets(result.error, self.settings.engine_token)
+                if result.error
+                else result.error,
+                "warnings": [
+                    redact_secrets(w, self.settings.engine_token) for w in result.warnings
+                ],
+            }
+        )
 
         should_verify = (
             self.settings.verify_hardgate if verify_hardgate is None else verify_hardgate

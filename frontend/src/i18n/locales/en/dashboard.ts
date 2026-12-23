@@ -70,5 +70,10 @@ export default {
   "thisActionCannotBeUndone": "This action cannot be undone.",
   "totalProjects": "Total projects",
   "tryChangingYourSearch": "Try changing your search",
-  "viewAll": "View all"
+  "viewAll": "View all",
+  "usageTelemetry": "Usage Telemetry",
+  "totalTokens": "Total Tokens",
+  "cacheHitRate": "Prompt Cache Hit Rate",
+  "estimatedCost": "Estimated Cost",
+  "avgAuditDuration": "Avg Audit Duration"
 };

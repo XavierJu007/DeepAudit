@@ -6,6 +6,8 @@ from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from app.core.config import settings as app_settings
+from app.utils.redaction import redact_log_value, redact_secrets
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -23,6 +25,7 @@ from ..pipeline import (
 PROTOCOL_VERSION = "v1"
 
 RemoteRunStatus = Literal["queued", "running", "completed", "cancelled", "failed"]
+EgressPolicy = Literal["allow", "mask_metadata", "strict_block"]
 
 
 class RemoteEngineSettings(BaseSettings):
@@ -60,6 +63,11 @@ class RemoteEngineSettings(BaseSettings):
         validation_alias="SHADOWLENS_REMOTE_VERIFY_HARDGATE",
         description="Re-validate remote findings locally against project_root via HardGateValidator.",
     )
+    egress_policy: EgressPolicy | None = Field(
+        default=None,
+        validation_alias="SHADOWLENS_SIDECAR_EGRESS_POLICY",
+        description="Outbound data policy for remote sidecar engines.",
+    )
 
     @field_validator("engine_url", mode="before")
     @classmethod
@@ -90,6 +98,16 @@ class RemoteEngineSettings(BaseSettings):
     @property
     def enabled(self) -> bool:
         return bool(self.engine_url)
+
+
+def resolve_egress_policy(settings: RemoteEngineSettings) -> EgressPolicy:
+    """Resolve effective sidecar egress policy from settings or global app config."""
+    policy = settings.egress_policy or getattr(
+        app_settings, "SHADOWLENS_SIDECAR_EGRESS_POLICY", "mask_metadata"
+    )
+    if policy not in {"allow", "mask_metadata", "strict_block"}:
+        return "mask_metadata"
+    return policy  # type: ignore[return-value]
 
 
 class RemoteHealthResponse(BaseModel):
@@ -131,16 +149,32 @@ class RemoteAuditSubmitRequest(BaseModel):
     tool_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     agent_timeout_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    egress_policy: EgressPolicy | None = None
+    privacy_metadata: dict[str, Any] | None = None
 
     @classmethod
-    def from_pipeline_config(cls, config: AuditPipelineConfig) -> RemoteAuditSubmitRequest:
+    def from_pipeline_config(
+        cls,
+        config: AuditPipelineConfig,
+        *,
+        egress_policy: EgressPolicy | None = None,
+        privacy_metadata: dict[str, Any] | None = None,
+    ) -> RemoteAuditSubmitRequest:
+        exclude_patterns = list(config.exclude_patterns)
+        metadata: dict[str, Any] = {"automatic_resume": config.automatic_resume}
+        clean_privacy = dict(privacy_metadata) if privacy_metadata is not None else None
+        if egress_policy == "mask_metadata":
+            exclude_patterns = [redact_secrets(item) for item in exclude_patterns]
+            metadata = redact_log_value(metadata)
+            if clean_privacy is not None:
+                clean_privacy = redact_log_value(clean_privacy)
         return cls(
             task_id=config.task_id,
             run_id=config.run_id,
             workspace_path=str(config.project_root),
             audit_profile=config.audit_profile,
             engine_mode=config.engine_mode,
-            exclude_patterns=list(config.exclude_patterns),
+            exclude_patterns=exclude_patterns,
             target_files=list(config.target_files) if config.target_files is not None else None,
             target_vulnerabilities=(
                 list(config.target_vulnerabilities)
@@ -155,7 +189,9 @@ class RemoteAuditSubmitRequest(BaseModel):
             timeout_seconds=config.timeout_seconds,
             tool_timeout_seconds=config.tool_timeout_seconds,
             agent_timeout_seconds=config.agent_timeout_seconds,
-            metadata={"automatic_resume": config.automatic_resume},
+            metadata=metadata,
+            egress_policy=egress_policy,
+            privacy_metadata=clean_privacy,
         )
 
 

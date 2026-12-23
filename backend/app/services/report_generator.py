@@ -401,6 +401,9 @@ class ReportGenerator:
             <div class="meta-info">
                 <div class="meta-item">{{ t('报告编号', 'Report ID') }}: <span class="mono">{{ report_id }}</span></div>
                 <div class="meta-item">{{ t('生成时间', 'Generated') }}: {{ generated_at }}</div>
+                {% for label, value in provenance_items or [] %}
+                <div class="meta-item">{{ label }}: <span class="mono">{{ value }}</span></div>
+                {% endfor %}
             </div>
         </div>
         <div class="header-line"></div>
@@ -438,10 +441,10 @@ class ReportGenerator:
                     <div class="issue-severity color-{{ issue.severity }}">[{{ issue.severity_label }}]</div>
                 </div>
 
-                {% if issue.file_path or issue.line %}
+                {% if issue.file_path or issue.line_range or issue.status %}
                 <div class="issue-meta mono">
-                    {% if issue.file_path %}FILE: {{ issue.file_path }}{% endif %}
-                    {% if issue.line %}{% if issue.file_path %} | {% endif %}LINE: {{ issue.line }}{% endif %}
+                    {% if issue.file_path %}{{ issue.file_path }}{% if issue.line_range %}:{{ issue.line_range }}{% endif %}{% elif issue.line_range %}LINE: {{ issue.line_range }}{% endif %}
+                    {% if issue.status %}{% if issue.file_path or issue.line_range %} | {% endif %}STATUS: {{ issue.status }}{% endif %}
                 </div>
                 {% endif %}
 
@@ -473,6 +476,15 @@ class ReportGenerator:
                 </div>
                 {% endif %}
 
+                {% if issue.counter_evidence_list %}
+                <div class="suggestion">
+                    <strong>{{ t('反证与复核依据', 'Counter-Evidence') }}:</strong>
+                    {% for ce in issue.counter_evidence_list %}
+                    <div class="mono" style="margin-top: 2px;">- {{ ce }}</div>
+                    {% endfor %}
+                </div>
+                {% endif %}
+
                 {% if issue.suggestion %}
                 <div class="suggestion">
                     <strong>{{ t('建议', 'Recommendation') }}:</strong> {{ issue.suggestion }}
@@ -480,6 +492,7 @@ class ReportGenerator:
                 {% endif %}
 
                 {% if issue.fix_code %}
+                <div style="margin-top: 6px; font-size: 8.5pt;"><strong>{{ t('修复补丁', 'Suggested Patch') }}:</strong></div>
                 <div class="code-snippet mono">{{ issue.fix_code }}</div>
                 {% endif %}
             </div>
@@ -553,7 +566,22 @@ class ReportGenerator:
             item = i.copy()
             item["severity"] = item.get("severity", "low")
             item["severity_label"] = sev_labels.get(item["severity"], "UNKNOWN")
-            item["line"] = item.get("line_number") or item.get("line")
+            item["line"] = (
+                item.get("line_start")
+                if item.get("line_start") is not None
+                else (item.get("line_number") or item.get("line"))
+            )
+            line_end = item.get("line_end")
+            if item["line"] is not None and line_end is not None and line_end != item["line"]:
+                item["line_range"] = f"{item['line']}-{line_end}"
+            elif item["line"] is not None:
+                item["line_range"] = str(item["line"])
+            else:
+                item["line_range"] = None
+            raw_status = item.get("status")
+            item["status"] = (
+                cls._escape_html(redact_secrets(str(raw_status))) if raw_status else None
+            )
 
             # 确保代码片段存在 (处理可能的字段名差异)
             code = item.get("code_snippet") or item.get("code") or item.get("context")
@@ -593,6 +621,18 @@ class ReportGenerator:
             )
             fix_code = item.get("fix_code")
             item["fix_code"] = cls._escape_html(redact_secrets(str(fix_code))) if fix_code else None
+            raw_ce = item.get("counter_evidence") or []
+            ce_list = []
+            if isinstance(raw_ce, list):
+                for entry in raw_ce:
+                    if isinstance(entry, str) and entry.strip():
+                        ce_list.append(cls._escape_html(redact_secrets(entry.strip())))
+                    elif isinstance(entry, dict):
+                        reason = entry.get("reason") or entry.get("evidence") or entry.get("detail") or ""
+                        loc = entry.get("location") or entry.get("file_path") or ""
+                        text = f"{loc}: {reason}" if loc and reason else (reason or str(entry))
+                        ce_list.append(cls._escape_html(redact_secrets(text)))
+            item["counter_evidence_list"] = ce_list
             raw_chain = item.get("evidence_chain") or []
             escaped_chain = []
             if isinstance(raw_chain, list):
@@ -689,6 +729,31 @@ class ReportGenerator:
     generate_task_markdown_report = staticmethod(build_task_markdown_report)
 
     @classmethod
+    def _provenance_items(cls, task: dict[str, Any], t: ReportLocale) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        provenance = task.get("provenance") if isinstance(task.get("provenance"), dict) else {}
+        commit_sha = task.get("commit_sha") or provenance.get("commit_sha")
+        if commit_sha:
+            items.append((t("Commit SHA", "Commit SHA"), redact_secrets(str(commit_sha))[:12]))
+        diff_base = task.get("diff_base") or provenance.get("diff_base")
+        if diff_base:
+            items.append((t("Diff 基准", "Diff Base"), redact_secrets(str(diff_base))))
+        policy_parts: list[str] = []
+        if provenance.get("provider") or provenance.get("model"):
+            provider = str(provenance.get("provider") or "").strip()
+            model = str(provenance.get("model") or "").strip()
+            policy_parts.append(f"{provider}/{model}" if provider and model else (provider or model))
+        if provenance.get("policy_version"):
+            policy_parts.append(f"policy={provenance['policy_version']}")
+        if "masking_enabled" in provenance:
+            policy_parts.append(f"masking={'on' if provenance.get('masking_enabled') else 'off'}")
+        if policy_parts:
+            items.append(
+                (t("模型 / 策略", "Model / Policy"), redact_secrets(" · ".join(policy_parts)))
+            )
+        return items
+
+    @classmethod
     def generate_task_report(
         cls,
         task: dict[str, Any],
@@ -707,6 +772,7 @@ class ReportGenerator:
             "subtitle": f"{t('项目', 'Project')}: {project} | {t('分支', 'Branch')}: {task.get('branch_name', 'default')}",
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "report_id": f"TASK-{task.get('id', '')[:8]}",
+            "provenance_items": cls._provenance_items(task, t),
             "score": score,
             "stats": [
                 (t("扫描文件", "Files Scanned"), task.get("scanned_files", 0)),
@@ -739,6 +805,7 @@ class ReportGenerator:
             "subtitle": f"{t('项目', 'Project')}: {project} | {t('引擎', 'Engine')}: {engine_label} ({mode_label})",
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "report_id": f"AGENT-{str(task.get('id', ''))[:8]}",
+            "provenance_items": cls._provenance_items(task, t),
             "score": score or 0,
             "stats": [
                 (t("有效漏洞", "Active Findings"), len(findings)),

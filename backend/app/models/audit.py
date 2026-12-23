@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -37,6 +37,15 @@ class AuditTask(Base):
     total_lines = Column(Integer, default=0)
     issues_count = Column(Integer, default=0)
     quality_score = Column(Float, default=0.0)
+    tokens_used = Column(Integer, nullable=False, default=0, server_default="0")
+    tokens_prompt = Column(Integer, nullable=False, default=0, server_default="0")
+    tokens_completion = Column(Integer, nullable=False, default=0, server_default="0")
+    tokens_cached = Column(Integer, nullable=False, default=0, server_default="0")
+    estimated_cost_usd = Column(Float, nullable=True)
+    duration_ms = Column(Integer, nullable=False, default=0, server_default="0")
+    commit_sha = Column(String(64), nullable=True)
+    diff_base = Column(String(255), nullable=True)
+    provenance = Column(JSON, nullable=True)
 
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
@@ -56,6 +65,7 @@ class AuditIssue(Base):
 
     file_path = Column(String, nullable=False)
     line_number = Column(Integer, nullable=True)
+    line_end = Column(Integer, nullable=True)
     column_number = Column(Integer, nullable=True)
     issue_type = Column(String, nullable=False)
     severity = Column(String, nullable=False)  # critical, high, medium, low
@@ -66,6 +76,11 @@ class AuditIssue(Base):
     description = Column(Text, nullable=True)  # 详细描述
     suggestion = Column(Text, nullable=True)  # 修复建议
     code_snippet = Column(Text, nullable=True)  # 问题代码片段
+    code_context = Column(Text, nullable=True)
+    fix_code = Column(Text, nullable=True)
+    counter_evidence = Column(JSON, nullable=True)
+    grounding_status = Column(String(32), nullable=True)
+    confidence = Column(Float, nullable=True)
     ai_explanation = Column(Text, nullable=True)  # AI解释（JSON格式的xai字段）
 
     status = Column(String, default="open")  # open, confirmed, suspicious, false_positive, resolved

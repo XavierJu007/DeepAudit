@@ -103,6 +103,11 @@ class CandidateFinding(BaseModel):
     attack_preconditions: str | list[str] = Field(default_factory=list)
     remediation_guide: str | None = None
     fix_diff: str | None = None
+    code_context: str | None = None
+    grounding_status: str = "pending"
+    reachability: Literal["external_proven", "internal_unproven", "unreachable_or_guarded"] | None = None
+    caller_checked: bool = False
+    defense_checked: bool = False
     hard_gate_passed: bool = False
     hard_gate_errors: list[str] = Field(default_factory=list)
     critic_verdict: Literal["accepted", "downgraded", "rejected_fp"] | None = None

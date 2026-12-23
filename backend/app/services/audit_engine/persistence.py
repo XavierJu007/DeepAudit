@@ -20,6 +20,7 @@ from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # isort: split
+from app.core.config import settings
 from app.core.encryption import (
     SENSITIVE_LLM_FIELDS,
     SENSITIVE_OTHER_FIELDS,
@@ -47,8 +48,9 @@ from app.services.git_ssh_service import GitSSHOperations
 from app.services.llm import LLMError, LLMService
 from app.services.llm.factory import LLMFactory
 from app.services.llm.types import FatalLLMError
+from app.services.masking import resolve_effective_policy
 from app.services.report_locale import ReportLocale
-from app.utils.redaction import redact_log_value
+from app.utils.redaction import redact_log_value, redact_secrets
 from app.utils.repo_utils import repository_token
 
 from .agents.budget import AuditTokenBudget
@@ -64,7 +66,12 @@ from .pipeline import (
 )
 from .runtime import RuntimeEvent, TaskEventBus
 from .runtime.gateway import is_recoverable_error
-from .workspace_loader import cleanup_workspace, load_project_workspace, workspace_fingerprint
+from .workspace_loader import (
+    cleanup_workspace,
+    load_project_workspace,
+    resolve_git_commit_sha,
+    workspace_fingerprint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +311,19 @@ async def _add_checkpoint(db, task: AgentTask, record: dict) -> None:
     live_scope += revision_scope
     if revision:
         metadata = {**(metadata or {}), "source_revision": revision}
+    masking_enabled = (
+        bool(plan["masking_enabled"])
+        if "masking_enabled" in plan
+        else bool((task.provenance or {}).get("masking_enabled", False))
+    )
+    metadata = {
+        **(metadata or {}),
+        "masking": {
+            "enabled": masking_enabled,
+            "policy_version": "v1",
+            "format_version": "v1",
+        },
+    }
     if agent_id == "orchestrator" and "blackboard" in state and plan.get("source_fingerprint"):
         state = {
             **state,
@@ -755,16 +775,26 @@ async def sync_pipeline_state(
                 else cand.attack_preconditions
             )
             is_verified = cand.verification_status == "confirmed"
-            if cand.critic_verdict == CriticVerdict.REJECTED_FP:
+            human_triaged = {
+                FindingStatus.FIXED,
+                FindingStatus.WONT_FIX,
+                FindingStatus.ACCEPTED_RISK,
+                FindingStatus.CLOSED,
+                FindingStatus.CONFIRMED,
+            }
+            if row.status in human_triaged:
+                status = row.status
+            elif cand.critic_verdict == CriticVerdict.REJECTED_FP:
                 status = FindingStatus.FALSE_POSITIVE
             elif is_verified:
                 status = FindingStatus.VERIFIED
+            elif (
+                cand.critic_verdict == CriticVerdict.DOWNGRADED
+                or cand.reachability == "internal_unproven"
+            ):
+                status = FindingStatus.NEEDS_REVIEW
             else:
-                status = (
-                    row.status
-                    if row.status in {FindingStatus.FIXED, FindingStatus.WONT_FIX}
-                    else FindingStatus.NEW
-                )
+                status = FindingStatus.NEW
 
             row.vulnerability_type = _clamp(cand.vulnerability_type, 100) or "other"
             row.severity = _clamp(cand.severity.lower(), 20) or "medium"
@@ -776,6 +806,7 @@ async def sync_pipeline_state(
             row.line_end = cand.line_end
             row.function_name = _clamp(cand.symbol_name, 255)
             row.code_snippet = _clean_pg_value(primary_snippet)
+            row.code_context = _clean_pg_value(cand.code_context)
             row.cwe_id = _clamp(cand.cwe_id, 32)
             row.evidence_chain = chain_dicts
             row.hard_gate_passed = cand.hard_gate_passed
@@ -808,6 +839,10 @@ async def sync_pipeline_state(
                     "author_agent_id": cand.author_agent_id,
                     "verification_status": cand.verification_status,
                     "hard_gate_errors": list(cand.hard_gate_errors),
+                    "grounding_status": cand.grounding_status,
+                    "reachability": cand.reachability,
+                    "caller_checked": cand.caller_checked,
+                    "defense_checked": cand.defense_checked,
                 }
             )
             if is_verified and row.verified_at is None:
@@ -1489,6 +1524,8 @@ async def run_v2_task_worker(
                 "audit_profile": task.audit_profile or "deep",
                 "max_concurrency": task.max_concurrency or 6,
                 "token_budget": task.token_budget,
+                "max_cost_usd": task.max_cost_usd,
+                "diff_base": task.diff_base,
                 "timeout_seconds": task_timeout_seconds(task),
                 "exclude_patterns": task.exclude_patterns or [],
                 "target_files": task.target_files,
@@ -1501,6 +1538,7 @@ async def run_v2_task_worker(
             }
 
         user_bundle = await _load_user_config_bundle(session_factory, task_meta["created_by"])
+        llm_cfg = user_bundle.get("llmConfig") or {}
         other_cfg = user_bundle.get("otherConfig", {})
         ssh_private_key = None
         if project.repository_type == "gitblit" and GitSSHOperations.is_ssh_url(
@@ -1509,6 +1547,21 @@ async def run_v2_task_worker(
             ssh_private_key = decrypt_sensitive_data(other_cfg.get("sshPrivateKey", ""))
         llm_service = LLMService(user_config=user_bundle)
         llm_service.adapter_factory = task_adapter
+        masking_policy, _enforcement, _forced_secrets = resolve_effective_policy(
+            other_cfg.get("maskingConfig"), base_url=llm_service.config.base_url
+        )
+        effective_max_cost_usd = task_meta["max_cost_usd"]
+        if effective_max_cost_usd is None and llm_cfg.get("maxCostUsd") is not None:
+            effective_max_cost_usd = float(llm_cfg["maxCostUsd"])
+        if effective_max_cost_usd is None:
+            effective_max_cost_usd = settings.SHADOWLENS_DEFAULT_MAX_COST_USD
+        raw_retries = llm_cfg.get("maxRetries")
+        if raw_retries is None:
+            raw_retries = settings.SHADOWLENS_DEFAULT_MAX_RETRIES
+        effective_max_auto_retries = max(0, min(3, int(raw_retries)))
+        role_routing = (
+            llm_cfg.get("roleRouting") if isinstance(llm_cfg.get("roleRouting"), dict) else {}
+        )
 
         # The orchestrator serializes each state sync with its journal callback. Commit
         # both in one transaction, so a resumed tool result always has its board writes.
@@ -1583,6 +1636,37 @@ async def run_v2_task_worker(
                         )
                     )
                 timeouts = llm_service.get_agent_timeout_config()
+                commit_sha = await asyncio.to_thread(resolve_git_commit_sha, Path(project_root))
+                provider = get_audit_engine_provider(builtin_runner=run_standalone_audit)
+                provenance: dict[str, Any] = {
+                    "core_version": settings.SHADOWLENS_CORE_VERSION,
+                    "commit_sha": commit_sha,
+                    "branch_name": task_meta["branch_name"],
+                    "diff_base": task_meta["diff_base"],
+                    "model": llm_service.config.model,
+                    "provider": llm_service.config.provider.value,
+                    "masking_enabled": bool(masking_policy.enabled),
+                    "policy_version": "v1",
+                    "engine_mode": task_meta["engine_mode"],
+                    "audit_profile": task_meta["audit_profile"],
+                }
+                pack_summary = getattr(provider, "pack_summary", None)
+                if isinstance(pack_summary, dict):
+                    if pack_summary.get("pack_id"):
+                        provenance["pack_id"] = pack_summary["pack_id"]
+                    if pack_summary.get("version"):
+                        provenance["pack_version"] = pack_summary["version"]
+                async with session_factory() as db:
+                    owned_task = await locked_run_task(db, task_id, run_id)
+                    if owned_task is None:
+                        raise asyncio.CancelledError
+                    owned_task.commit_sha = commit_sha
+                    owned_task.provenance = _clean_pg_value(provenance)
+                    owned_task.audit_plan = {
+                        **(owned_task.audit_plan or {}),
+                        "masking_enabled": bool(masking_policy.enabled),
+                    }
+                    await db.commit()
                 pipeline_cfg = AuditPipelineConfig(
                     agent_timeout_seconds=timeouts["sub_agent_timeout"],
                     tool_timeout_seconds=timeouts["tool_timeout"],
@@ -1594,6 +1678,11 @@ async def run_v2_task_worker(
                     verification_level=task_meta["verification_level"],
                     max_concurrency=task_meta["max_concurrency"],
                     token_budget=task_meta["token_budget"],
+                    max_cost_usd=effective_max_cost_usd,
+                    diff_base=task_meta["diff_base"],
+                    commit_sha=commit_sha,
+                    role_routing=role_routing,
+                    max_auto_retries=effective_max_auto_retries,
                     timeout_seconds=task_meta["timeout_seconds"],
                     resume_state=resume_state,
                     exclude_patterns=task_meta["exclude_patterns"],
@@ -1602,7 +1691,6 @@ async def run_v2_task_worker(
                     raise_on_error=True,
                     automatic_resume=automatic_resume,
                 )
-                provider = get_audit_engine_provider(builtin_runner=run_standalone_audit)
                 await provider.run(
                     pipeline_cfg,
                     llm_service,
@@ -1619,9 +1707,9 @@ async def run_v2_task_worker(
                     fatal = FatalLLMError.from_provider(exc, llm_service.config)
                     if fatal is not None:
                         raise fatal from None
-                if auto_retry_count >= 1 or not is_recoverable_error(exc):
+                if auto_retry_count >= effective_max_auto_retries or not is_recoverable_error(exc):
                     raise
-                auto_retry_count = 1
+                auto_retry_count += 1
                 automatic_resume = True
                 async with session_factory() as db:
                     task = await locked_run_task(db, task_id, run_id)
@@ -1979,6 +2067,10 @@ def build_markdown_report(
         "（已验证 `{verified}`，Critic 拦截误报 `{rejected}`）",
         " (Verified `{verified}`, Rejected by Critic as false positives `{rejected}`)",
     ).format(verified=sum(1 for f in active if f.is_verified), rejected=rejected_count)
+    provenance = getattr(task, "provenance", None)
+    commit_sha = getattr(task, "commit_sha", None) or (
+        provenance.get("commit_sha") if isinstance(provenance, dict) else None
+    )
     lines = [
         f"# ShadowLens {t('安全审计报告', 'Security Audit Report')} — {project_name}",
         "",
@@ -1988,14 +2080,20 @@ def build_markdown_report(
         f"- **{t('安全评分', 'Security Score')}**: `{task.security_score if task.security_score is not None else 'N/A'}`",
         f"- **{t('有效漏洞数', 'Active Findings')}**: `{len(active)}`{review}",
         f"- **{t('覆盖率', 'Coverage')}**: {t('切片', 'Slices')} `{task.slices_completed or 0}/{task.slices_total or 0}` | {t('SAST 信号', 'SAST Signals')} `{task.signals_triaged or 0}/{task.signals_total or 0}`",
-        "",
-        "---",
-        "",
-        f"## {t('漏洞明细', 'Finding Details')}",
-        "",
     ]
+    if commit_sha:
+        lines.append(f"- **{t('提交 SHA', 'Commit SHA')}**: `{commit_sha}`")
+    if isinstance(provenance, dict) and provenance:
+        safe_prov = redact_log_value(provenance)
+        lines.append(
+            f"- **{t('审计溯源', 'Provenance')}**: "
+            f"`{json.dumps(safe_prov, ensure_ascii=False, sort_keys=True)}`"
+        )
     if task.error_message:
-        lines.insert(len(lines) - 4, f"- **{t('任务提示', 'Task Note')}**: {task.error_message}")
+        lines.append(
+            f"- **{t('任务提示', 'Task Note')}**: {redact_secrets(str(task.error_message))}"
+        )
+    lines.extend(["", "---", "", f"## {t('漏洞明细', 'Finding Details')}", ""])
     if not active:
         if (task.slices_completed or 0) == 0 and (task.slices_total or 0) > 0:
             lines.append(
@@ -2014,11 +2112,15 @@ def build_markdown_report(
         return "\n".join(lines) + "\n"
 
     for idx, f in enumerate(active, start=1):
-        loc = (
-            f"{f.file_path}:{f.line_start}"
-            if f.file_path and f.line_start
-            else (f.file_path or "N/A")
-        )
+        if f.file_path and f.line_start:
+            span = (
+                f"{f.line_start}-{f.line_end}"
+                if f.line_end and f.line_end != f.line_start
+                else f"{f.line_start}"
+            )
+            loc = f"{f.file_path}:{span}"
+        else:
+            loc = f.file_path or "N/A"
         lines.extend(
             [
                 f"### {idx}. [{(f.severity or 'low').upper()}] {f.title}",
@@ -2035,6 +2137,18 @@ def build_markdown_report(
         if f.critic_reasoning:
             lines.extend(
                 [f"**{t('红蓝对抗审查结论', 'Adversarial Review')}**: {f.critic_reasoning}", ""]
+            )
+        counter_ev = getattr(f, "counter_evidence", None)
+        if counter_ev:
+            safe_ev = redact_log_value(counter_ev)
+            lines.extend(
+                [
+                    f"**{t('反证记录', 'Counter-Evidence')}**:",
+                    "```json",
+                    json.dumps(safe_ev, ensure_ascii=False, indent=2),
+                    "```",
+                    "",
+                ]
             )
         chain = f.evidence_chain or []
         if chain:
@@ -2056,7 +2170,15 @@ def build_markdown_report(
         if f.suggestion:
             lines.extend([f"**{t('修复建议', 'Remediation')}**: {f.suggestion}", ""])
         if f.fix_code:
-            lines.extend([f"**{t('修复补丁', 'Patch')}**:", "```diff", f.fix_code, "```", ""])
+            lines.extend(
+                [
+                    f"**{t('修复补丁', 'Patch')}**:",
+                    "```diff",
+                    redact_secrets(str(f.fix_code)),
+                    "```",
+                    "",
+                ]
+            )
         lines.append("---")
         lines.append("")
     return "\n".join(lines)
