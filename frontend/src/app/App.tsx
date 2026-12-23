@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { BrowserRouter, Routes, Route, Outlet } from "react-router-dom";
 import { Toaster } from "sonner";
 import Sidebar from "@/components/layout/Sidebar";
+import { CommandPalette } from "@/components/common/CommandPalette";
 import routes from "./routes";
 import { AuthProvider } from "@/shared/context/AuthContext";
 import { ProtectedRoute } from "./ProtectedRoute";
@@ -44,6 +45,7 @@ function AppLayout() {
   return (
     <div className="min-h-screen text-foreground">
       <Sidebar collapsed={collapsed} setCollapsed={setCollapsed} />
+      <CommandPalette />
       <main
         className={`relative z-10 transition-all duration-200 min-h-screen ${
           collapsed ? "md:ml-16" : "md:ml-60"

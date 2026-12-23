@@ -24,8 +24,10 @@ import {
   MessageSquare,
   Bot,
   Scale,
+  Search,
   ArrowUpRight,
 } from "lucide-react";
+import { OPEN_COMMAND_PALETTE_EVENT } from "@/components/common/CommandPalette";
 import { Button } from "@/components/ui/button";
 import { LanguageToggle } from "@/components/ui/language-toggle";
 import { SfxToggle } from "@/components/ui/sfx-toggle";
@@ -118,6 +120,15 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
   );
 
   const isAccountActive = location.pathname === "/account";
+  const isApplePlatform =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const shortcutLabel = isApplePlatform ? "⌘K" : "Ctrl+K";
+
+  const handleOpenCommandPalette = () => {
+    setMobileOpen(false);
+    window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT));
+  };
 
   return (
     <>
@@ -260,8 +271,40 @@ export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
             </div>
           )}
 
+          {/* Command Palette Trigger */}
+          <div className="shrink-0 px-2 pt-2.5">
+            <button
+              type="button"
+              onClick={handleOpenCommandPalette}
+              aria-label={
+                collapsed ? translate("common:uiCommandPalette") : undefined
+              }
+              title={`${translate("common:uiCommandPalette")} (${shortcutLabel})`}
+              className={cn(
+                "focus-ring flex w-full items-center rounded-md text-xs text-muted-foreground transition-colors duration-150 hover:bg-surface-hover hover:text-foreground",
+                collapsed
+                  ? "h-9 justify-center px-0"
+                  : "justify-between gap-2 px-3 py-1.5"
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                {!collapsed && (
+                  <span className="truncate font-sans">
+                    {translate("common:cmdPaletteTrigger")}
+                  </span>
+                )}
+              </span>
+              {!collapsed && (
+                <kbd className="shrink-0 font-mono text-[10px] tracking-wide text-muted-foreground/75">
+                  {shortcutLabel}
+                </kbd>
+              )}
+            </button>
+          </div>
+
           {/* Primary Navigation */}
-          <nav className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden custom-scrollbar py-3 px-2">
+          <nav className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden custom-scrollbar py-2 px-2">
             <div className="space-y-0.5">
               {visibleRoutes.map((route) => {
                 const isActive = location.pathname === route.path;

@@ -1,7 +1,12 @@
 import i18n from "@/i18n";
 import { marked } from "marked";
 import type { AgentFinding } from "@/shared/api/agentTasks";
+import { downloadTaskSarif } from "@/shared/api/diffAndSarif";
 import { locationLabel } from "./workbench";
+
+export async function exportAgentSarif(taskId: string): Promise<void> {
+  await downloadTaskSarif("agent", taskId);
+}
 
 export interface ExportOptions {
   includeCodeSnippets: boolean;

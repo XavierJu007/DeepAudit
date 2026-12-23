@@ -309,5 +309,20 @@ export default {
   "authNixieWorldlineNote": "交互式世界线变动率演示",
   "authDaylightTitle": "图 01 — 光学审计架构",
   "authDaylightSubtitle": "确定性索引、多智能体对抗复核与 AGPL-3.0 双层架构隔离。",
-  "authPipelineTitle": "六阶段研判流水线"
+  "authPipelineTitle": "六阶段研判流水线",
+  "cmdPaletteTrigger": "搜索…",
+  "cmdGroupQuickActions": "快捷操作",
+  "cmdGroupNavigation": "页面导航",
+  "cmdGroupAppearance": "外观主题",
+  "cmdGroupPreferences": "偏好设置",
+  "cmdNewAgentAudit": "新建 Agent 审计",
+  "cmdStartInstantAnalysis": "启动即时分析",
+  "cmdOpenProjects": "打开项目管理",
+  "cmdViewAuditTasks": "查看审计任务",
+  "cmdToggleSfx": "切换界面音效",
+  "cmdNoResults": "未找到匹配的命令",
+  "cmdActive": "当前",
+  "cmdHintNavigate": "选择",
+  "cmdHintExecute": "执行",
+  "cmdHintClose": "关闭"
 };

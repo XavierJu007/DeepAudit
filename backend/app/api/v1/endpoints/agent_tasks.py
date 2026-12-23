@@ -14,7 +14,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import Select, case, func, null, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,7 +70,9 @@ from app.services.audit_engine.workspace_loader import (
     validate_git_url,
 )
 from app.services.audit_log_service import record_audit_event
+from app.services.finding_diff import compute_task_diff, normalize_agent_finding
 from app.services.git_ssh_service import run_git_clone
+from app.services.sarif_export import export_task_sarif
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -1522,6 +1524,104 @@ async def get_agent_checkpoint(
         created_at=row.created_at,
         state_data=state_data if isinstance(state_data, dict) else {"value": state_data},
         metadata=row.checkpoint_metadata,
+    )
+
+
+_EXCLUDED_AGENT_STATUSES = (FindingStatus.FALSE_POSITIVE, "rejected_fp")
+
+
+def _active_agent_findings_stmt(task_id: str) -> Select[tuple[AgentFinding]]:
+    """Exclude rejected/false-positive findings from active diff and SARIF exports."""
+    return select(AgentFinding).where(
+        AgentFinding.task_id == task_id,
+        AgentFinding.critic_verdict.is_(None)
+        | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+        AgentFinding.status.is_(None) | AgentFinding.status.not_in(_EXCLUDED_AGENT_STATUSES),
+    )
+
+
+def _sarif_content_disposition(filename: str) -> str:
+    encoded_filename = quote(filename, safe="")
+    if encoded_filename == filename:
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename*=UTF-8''{encoded_filename}"
+
+
+@router.get("/{task_id}/diff")
+async def get_agent_task_diff(
+    task_id: str,
+    baseline_task_id: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Compare active (non-rejected/non-FP) findings against a baseline completed task."""
+    task, _ = await _get_authorized_task(db, task_id, current_user)
+
+    if baseline_task_id is not None:
+        baseline_task = await db.get(AgentTask, baseline_task_id)
+        if baseline_task is None or baseline_task.project_id != task.project_id:
+            raise HTTPException(status_code=404, detail="基线任务不存在")
+    else:
+        baseline_stmt = select(AgentTask).where(
+            AgentTask.project_id == task.project_id,
+            AgentTask.status == AgentTaskStatus.COMPLETED,
+            AgentTask.id != task.id,
+        )
+        if task.created_at is not None:
+            baseline_stmt = baseline_stmt.where(AgentTask.created_at <= task.created_at)
+        baseline_stmt = baseline_stmt.order_by(
+            AgentTask.created_at.desc(), AgentTask.id.desc()
+        ).limit(1)
+        baseline_task = (await db.execute(baseline_stmt)).scalars().first()
+
+    current_findings = (await db.execute(_active_agent_findings_stmt(task.id))).scalars().all()
+    baseline_findings = (
+        (await db.execute(_active_agent_findings_stmt(baseline_task.id))).scalars().all()
+        if baseline_task is not None
+        else []
+    )
+    return compute_task_diff(
+        [normalize_agent_finding(item) for item in baseline_findings],
+        [normalize_agent_finding(item) for item in current_findings],
+        baseline_task_id=baseline_task.id if baseline_task is not None else None,
+        current_task_id=task.id,
+    )
+
+
+@router.get(
+    "/{task_id}/export/sarif",
+    responses={200: {"content": {"application/sarif+json": {}}}},
+)
+async def export_agent_task_sarif(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> JSONResponse:
+    """Export active (non-rejected/non-FP) agent findings as redacted SARIF 2.1.0."""
+    task, _ = await _get_authorized_task(db, task_id, current_user)
+    sev_rank = case(
+        (func.lower(AgentFinding.severity) == "critical", 1),
+        (func.lower(AgentFinding.severity) == "high", 2),
+        (func.lower(AgentFinding.severity) == "medium", 3),
+        (func.lower(AgentFinding.severity) == "low", 4),
+        else_=5,
+    )
+    findings = (
+        (
+            await db.execute(
+                _active_agent_findings_stmt(task.id).order_by(
+                    sev_rank, AgentFinding.created_at.desc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    filename = f"shadowlens-agent-{task.id}.sarif"
+    return JSONResponse(
+        content=export_task_sarif(task, findings, kind="agent"),
+        media_type="application/sarif+json",
+        headers={"Content-Disposition": _sarif_content_disposition(filename)},
     )
 
 

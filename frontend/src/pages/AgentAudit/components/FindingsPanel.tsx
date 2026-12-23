@@ -1,7 +1,9 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, FileCode2, GitPullRequest, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useParams } from "react-router-dom";
+import { Check, ChevronDown, FileCode2, GitCompare, GitPullRequest, ShieldAlert, ShieldCheck } from "lucide-react";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
+import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
 import { FindingReviewTimeline } from "@/components/audit/FindingReviewTimeline";
 import { FixDiffBlock } from "@/components/audit/FixDiffBlock";
 import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
@@ -205,16 +207,25 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
   </section>;
 }
 
-export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }: {
-  findings: AgentFinding[]; legacy: boolean; canTriage: boolean; focusId: string | null; refresh: () => void;
+export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, baselineCandidates }: {
+  findings: AgentFinding[];
+  legacy: boolean;
+  canTriage: boolean;
+  focusId: string | null;
+  refresh: () => void;
+  taskId?: string;
+  baselineCandidates?: BaselineTaskCandidate[];
 }) {
   const { t: translate } = useTranslation();
+  const params = useParams<{ taskId?: string }>();
+  const resolvedTaskId = taskId ?? findings[0]?.task_id ?? params.taskId;
   const focused = focusId ? findings.find(item => item.id === focusId || item.candidate_id === focusId) : undefined;
   const linked = useRef<HTMLElement>(null);
   useEffect(() => { linked.current?.scrollIntoView?.({ block: "nearest" }); }, [focused?.id]);
   const [chosenGroup, setGroup] = useState<FindingGroup | null>(null);
   const [filters, setFilters] = useState(emptyFilters);
   const [openId, setOpenId] = useState<string | null>();
+  const [diffOpen, setDiffOpen] = useState(false);
   const { search, severity, vulnerabilityType, status } = filters;
   const keyword = search.trim().toLowerCase();
   const hasFilters = Boolean(keyword || severity || vulnerabilityType || status || chosenGroup);
@@ -278,7 +289,31 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh }:
         <option value="closed">{issueStatusLabel("closed")}</option>
       </FilterSelect>
       {hasFilters && <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>{translate("agent:clearFilters")}</Button>}
+      {resolvedTaskId && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-expanded={diffOpen}
+          onClick={() => setDiffOpen(prev => !prev)}
+          className={cn(
+            "h-9 gap-1.5 border-border bg-transparent px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground",
+            diffOpen && "border-primary/50 text-foreground",
+          )}
+        >
+          <GitCompare className="size-3.5" />
+          {translate("audit:compareBaseline")}
+        </Button>
+      )}
     </div>
+    {diffOpen && resolvedTaskId && (
+      <BaselineDiffPanel
+        kind="agent"
+        taskId={resolvedTaskId}
+        candidates={baselineCandidates}
+        className="border-t border-border/60 pt-4"
+      />
+    )}
     {items.length === 0 && <Empty>{findings.length ? translate("agent:noFindingsMatchTheseFilters") : translate("agent:noFindingsYet")}</Empty>}
     <div className="space-y-2">
       {items.map(item => {

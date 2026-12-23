@@ -3,7 +3,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +24,9 @@ from app.models.finding_review import FindingReview
 from app.models.project import Project
 from app.models.user import User
 from app.services.audit_log_service import record_audit_event
+from app.services.finding_diff import compute_task_diff, normalize_audit_issue
 from app.services.report_generator import ReportGenerator
+from app.services.sarif_export import export_task_sarif
 from app.services.scanner import task_control
 
 router = APIRouter()
@@ -609,4 +611,96 @@ async def export_task_report_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _sarif_content_disposition(filename: str) -> str:
+    encoded_filename = quote(filename, safe="")
+    if encoded_filename == filename:
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename*=UTF-8''{encoded_filename}"
+
+
+@router.get("/{task_id}/diff")
+async def get_task_diff(
+    task_id: str,
+    baseline_task_id: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Compare a task's findings against an explicit or latest previous completed baseline."""
+    task = await db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    await require_project_permission(
+        db, task.project_id, current_user, ProjectPermission.VIEW, detail="无权查看此任务"
+    )
+
+    if baseline_task_id is not None:
+        baseline_task = await db.get(AuditTask, baseline_task_id)
+        if not baseline_task or baseline_task.project_id != task.project_id:
+            raise HTTPException(status_code=404, detail="基线任务不存在")
+    else:
+        baseline_stmt = select(AuditTask).where(
+            AuditTask.project_id == task.project_id,
+            AuditTask.status == "completed",
+            AuditTask.id != task.id,
+        )
+        if task.created_at is not None:
+            baseline_stmt = baseline_stmt.where(AuditTask.created_at <= task.created_at)
+        baseline_stmt = baseline_stmt.order_by(
+            AuditTask.created_at.desc(), AuditTask.id.desc()
+        ).limit(1)
+        baseline_task = (await db.execute(baseline_stmt)).scalars().first()
+
+    current_issues = (
+        (await db.execute(select(AuditIssue).where(AuditIssue.task_id == task.id))).scalars().all()
+    )
+    baseline_issues = (
+        (await db.execute(select(AuditIssue).where(AuditIssue.task_id == baseline_task.id)))
+        .scalars()
+        .all()
+        if baseline_task is not None
+        else []
+    )
+    return compute_task_diff(
+        [normalize_audit_issue(item) for item in baseline_issues],
+        [normalize_audit_issue(item) for item in current_issues],
+        baseline_task_id=baseline_task.id if baseline_task is not None else None,
+        current_task_id=task.id,
+    )
+
+
+@router.get(
+    "/{task_id}/export/sarif",
+    responses={200: {"content": {"application/sarif+json": {}}}},
+)
+async def export_task_sarif_report(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> JSONResponse:
+    """Export task audit issues as a redacted SARIF 2.1.0 document."""
+    task = await db.get(AuditTask, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    await require_project_permission(
+        db, task.project_id, current_user, ProjectPermission.VIEW, detail="无权导出此任务报告"
+    )
+    issues = (
+        (
+            await db.execute(
+                select(AuditIssue)
+                .where(AuditIssue.task_id == task.id)
+                .order_by(AuditIssue.severity.desc(), AuditIssue.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    filename = f"shadowlens-audit-{task.id}.sarif"
+    return JSONResponse(
+        content=export_task_sarif(task, issues, kind="audit"),
+        media_type="application/sarif+json",
+        headers={"Content-Disposition": _sarif_content_disposition(filename)},
     )

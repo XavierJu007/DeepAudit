@@ -309,5 +309,20 @@ export default {
   "authNixieWorldlineNote": "INTERACTIVE DIVERGENCE DEMO",
   "authDaylightTitle": "FIG. 01 — OPTICAL ARCHITECTURE",
   "authDaylightSubtitle": "Deterministic index, multi-agent adversarial review, and AGPL-3.0 clean isolation.",
-  "authPipelineTitle": "6-PHASE ENGINE"
+  "authPipelineTitle": "6-PHASE ENGINE",
+  "cmdPaletteTrigger": "Search…",
+  "cmdGroupQuickActions": "Quick actions",
+  "cmdGroupNavigation": "Navigation",
+  "cmdGroupAppearance": "Appearance",
+  "cmdGroupPreferences": "Preferences",
+  "cmdNewAgentAudit": "New Agent Audit",
+  "cmdStartInstantAnalysis": "Start Instant Analysis",
+  "cmdOpenProjects": "Open Projects",
+  "cmdViewAuditTasks": "View Audit Tasks",
+  "cmdToggleSfx": "Toggle Sound Effects",
+  "cmdNoResults": "No matching commands",
+  "cmdActive": "Active",
+  "cmdHintNavigate": "Navigate",
+  "cmdHintExecute": "Run",
+  "cmdHintClose": "Close"
 };

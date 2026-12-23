@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
+import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
 import { FindingReviewTimeline } from "@/components/audit/FindingReviewTimeline";
 import { FixDiffBlock } from "@/components/audit/FixDiffBlock";
 import { IssueStatusMenu, issueStatusLabel } from "@/components/audit/IssueStatusMenu";
@@ -27,6 +28,7 @@ import {
   Calendar,
   GitBranch,
   GitCommitHorizontal,
+  GitCompare,
   Shield,
   ShieldAlert,
   Bug,
@@ -41,6 +43,7 @@ import {
 import { AUDIT_ISSUE_STATUSES, ISSUE_TYPES } from "@/shared/constants";
 import { useAuth } from "@/shared/context/AuthContext";
 import { useTaskPermissions } from "@/shared/utils/permissions";
+import { downloadTaskSarif } from "@/shared/api/diffAndSarif";
 import { api } from "@/shared/config/database";
 import type { AuditTask, AuditIssue } from "@/shared/types";
 import { toast } from "sonner";
@@ -428,6 +431,9 @@ export default function TaskDetail() {
   const [issues, setIssues] = useState<AuditIssue[]>([]);
   const [loading, setLoading] = useState(true);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportingSarif, setExportingSarif] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [baselineCandidates, setBaselineCandidates] = useState<BaselineTaskCandidate[]>([]);
   const [cancelling, setCancelling] = useState(false);
   const [scanConfigExpanded, setScanConfigExpanded] = useState(false);
 
@@ -513,6 +519,42 @@ export default function TaskDetail() {
       toast.error(error?.response?.data?.detail || translate("audit:couldNotCancelTask"));
     } finally {
       setCancelling(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!diffOpen || !task?.project_id) return;
+    let active = true;
+    api.getAuditTasks(task.project_id)
+      .then(allTasks => {
+        if (!active) return;
+        const candidates = allTasks
+          .filter(item => item.id !== task.id && item.status === "completed")
+          .sort((a, b) => Date.parse(b.completed_at || b.created_at) - Date.parse(a.completed_at || a.created_at))
+          .map(item => ({
+            id: item.id,
+            label: `${item.id.slice(0, 8)} · ${new Date(item.completed_at || item.created_at).toLocaleDateString(uiLocale())}${item.commit_sha ? ` · ${item.commit_sha.slice(0, 8)}` : ""}`,
+            createdAt: item.completed_at || item.created_at,
+          }));
+        setBaselineCandidates(candidates);
+      })
+      .catch(error => {
+        if (active) console.warn("Failed to load baseline task candidates:", error);
+      });
+    return () => { active = false; };
+  }, [diffOpen, task?.project_id, task?.id]);
+
+  const handleExportSarif = async () => {
+    if (!task || exportingSarif) return;
+    try {
+      setExportingSarif(true);
+      await downloadTaskSarif("audit", task.id);
+      toast.success(translate("audit:sarifExported"));
+    } catch (error) {
+      console.error("Failed to export SARIF report:", error);
+      toast.error(translate("audit:sarifExportFailed"));
+    } finally {
+      setExportingSarif(false);
     }
   };
 
@@ -671,14 +713,38 @@ export default function TaskDetail() {
           )}
 
           {task.status === 'completed' && (
-            <Button
-              size="sm"
-              className="cyber-btn-primary h-10"
-              onClick={() => setExportDialogOpen(true)}
-            >
-              <Download className="w-4 h-4 mr-2" />
-              {translate("common:exportReport")}
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-expanded={diffOpen}
+                className="h-10 gap-2 border-border bg-transparent text-foreground hover:bg-surface-hover"
+                onClick={() => setDiffOpen(prev => !prev)}
+              >
+                <GitCompare className="w-4 h-4" />
+                {diffOpen ? translate("audit:hideBaselineDiff") : translate("audit:compareBaseline")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-10 gap-2 border-border bg-transparent text-foreground hover:bg-surface-hover"
+                onClick={() => void handleExportSarif()}
+                disabled={exportingSarif}
+              >
+                <Download className="w-4 h-4" />
+                {exportingSarif ? translate("audit:exportingSarif") : translate("audit:exportSarif")}
+              </Button>
+              <Button
+                size="sm"
+                className="cyber-btn-primary h-10"
+                onClick={() => setExportDialogOpen(true)}
+              >
+                <Download className="w-4 h-4 mr-2" />
+                {translate("common:exportReport")}
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -877,6 +943,13 @@ export default function TaskDetail() {
           </div>
         </div>
       </div>
+
+      {/* Baseline Diff */}
+      {diffOpen && (
+        <div className="relative z-10">
+          <BaselineDiffPanel kind="audit" taskId={task.id} candidates={baselineCandidates} />
+        </div>
+      )}
 
       {/* Issues List */}
       {issues.length > 0 && (

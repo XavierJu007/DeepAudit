@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { formatTitle } from "../utils";
-import { compactMarkdown, DEFAULT_EXPORT_OPTIONS, filteredReportMarkdown, serializeReportJson, type ExportOptions } from "../reportExport";
+import { compactMarkdown, DEFAULT_EXPORT_OPTIONS, exportAgentSarif, filteredReportMarkdown, serializeReportJson, type ExportOptions } from "../reportExport";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -25,6 +25,7 @@ import {
   FileText,
   FileJson,
   FileCode,
+  FileCode2,
   Download,
   Loader2,
   Copy,
@@ -759,6 +760,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
   const [copied, setCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadSuccess, setDownloadSuccess] = useState(false);
+  const [exportingSarif, setExportingSarif] = useState(false);
 
   // 增强功能状态
   const [searchQuery, setSearchQuery] = useState("");
@@ -1727,6 +1729,20 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     document.body.appendChild(frame);
   }
 
+  const handleExportSarif = async () => {
+    if (!task || exportingSarif) return;
+    setExportingSarif(true);
+    try {
+      await exportAgentSarif(task.id);
+      toast.success(translate("audit:sarifExported"));
+    } catch (err) {
+      console.error("SARIF export failed:", err);
+      toast.error(translate("audit:sarifExportFailed"));
+    } finally {
+      setExportingSarif(false);
+    }
+  };
+
   if (!task) return null;
 
   return (
@@ -1812,6 +1828,30 @@ export const ReportExportDialog = memo(function ReportExportDialog({
                   {activeFormat === "json" && translate("agent:useTheCompleteStructuredJsonDataForProcessingAnd")}
                   {activeFormat === "html" && translate("agent:openTheStyledHtmlReportDirectlyInABrowser")}
                 </p>
+              </div>
+
+              {/* SARIF 2.1.0 导出 */}
+              <div className="border-t border-border pt-4 space-y-2">
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {translate("audit:sarifFormatDescription")}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleExportSarif()}
+                  disabled={exportingSarif}
+                  className="w-full justify-start gap-2 border-border bg-transparent text-xs font-medium text-foreground hover:bg-surface-hover"
+                >
+                  {exportingSarif ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-primary" />
+                  )}
+                  <span className="truncate">
+                    {exportingSarif ? translate("audit:exportingSarif") : translate("audit:sarifFormatLabel")}
+                  </span>
+                </Button>
               </div>
             </div>
 
