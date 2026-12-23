@@ -12,6 +12,7 @@ from typing import Any
 
 from app.services.report_locale import ReportLocale
 from app.services.task_markdown_report import build_task_markdown_report
+from app.utils.redaction import redact_secrets
 from jinja2 import Template
 from markupsafe import Markup
 
@@ -558,35 +559,47 @@ class ReportGenerator:
             code = item.get("code_snippet") or item.get("code") or item.get("context")
             if isinstance(code, list):
                 code = "\n".join(code)
-            item["code_snippet"] = cls._escape_html(code) if code else None
+            item["code_snippet"] = cls._escape_html(redact_secrets(str(code))) if code else None
 
             # 确保 description 不为 None
             desc = item.get("description")
             if not desc or desc == "None":
                 desc = item.get("title", "")  # 如果没有描述，使用标题
-            item["description"] = cls._escape_html(desc)
+            item["description"] = (
+                cls._escape_html(redact_secrets(str(desc))) if desc is not None else None
+            )
 
             # 确保 suggestion 不为 None
             suggestion = item.get("suggestion")
             if suggestion == "None" or suggestion is None:
                 item["suggestion"] = None
             else:
-                item["suggestion"] = cls._escape_html(suggestion)
+                item["suggestion"] = cls._escape_html(redact_secrets(str(suggestion)))
 
             # 转义标题和文件路径
-            item["title"] = cls._escape_html(item.get("title", ""))
+            title = item.get("title", "")
+            item["title"] = (
+                cls._escape_html(redact_secrets(str(title))) if title is not None else None
+            )
             item["file_path"] = cls._escape_html(item.get("file_path"))
 
             # v2 扩展字段（可选，向后兼容）
             item["critic_verdict"] = cls._escape_html(item.get("critic_verdict"))
-            item["critic_reasoning"] = cls._escape_html(item.get("critic_reasoning"))
+            critic_reasoning = item.get("critic_reasoning")
+            item["critic_reasoning"] = (
+                cls._escape_html(redact_secrets(str(critic_reasoning)))
+                if critic_reasoning is not None
+                else None
+            )
             fix_code = item.get("fix_code")
-            item["fix_code"] = cls._escape_html(fix_code) if fix_code else None
+            item["fix_code"] = cls._escape_html(redact_secrets(str(fix_code))) if fix_code else None
             raw_chain = item.get("evidence_chain") or []
             escaped_chain = []
             if isinstance(raw_chain, list):
                 for step in raw_chain:
                     if isinstance(step, dict):
+                        explanation = step.get("explanation", "")
+                        step_code = step.get("code_snippet")
                         escaped_chain.append(
                             {
                                 "step": cls._escape_html(step.get("step", "")),
@@ -594,8 +607,16 @@ class ReportGenerator:
                                 "file_path": cls._escape_html(step.get("file_path", "")),
                                 "line_start": cls._escape_html(step.get("line_start", "")),
                                 "symbol": cls._escape_html(step.get("symbol")),
-                                "explanation": cls._escape_html(step.get("explanation", "")),
-                                "code_snippet": cls._escape_html(step.get("code_snippet")),
+                                "explanation": (
+                                    cls._escape_html(redact_secrets(str(explanation)))
+                                    if explanation is not None
+                                    else None
+                                ),
+                                "code_snippet": (
+                                    cls._escape_html(redact_secrets(str(step_code)))
+                                    if step_code is not None
+                                    else None
+                                ),
                             }
                         )
             item["evidence_chain"] = escaped_chain

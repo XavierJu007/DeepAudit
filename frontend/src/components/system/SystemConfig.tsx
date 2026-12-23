@@ -14,15 +14,22 @@ import { Textarea } from "@/components/ui/textarea";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import {
   Settings, Save, RotateCcw, Eye, EyeOff, CheckCircle2, AlertCircle,
-  Info, Zap, Globe, PlayCircle, Key, Copy, Trash2, Terminal, ServerCrash
+  Info, Zap, Globe, PlayCircle, Key, Copy, Trash2, Terminal, ServerCrash, Shield
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/shared/context/AuthContext";
 import { api } from "@/shared/api/database";
 import { generateSSHKey, getSSHKey, deleteSSHKey, testSSHKey, clearKnownHosts } from "@/shared/api/sshKeys";
 
+import { LLMMaskingPanel } from "./LLMMaskingPanel";
 import { fallbackProviders } from "./providerCatalog";
-import type { LLMSettings, OtherSettings, UserConfigResponse } from "@/shared/api/llmConfig";
+import {
+  DEFAULT_MASKING_CONFIG,
+  normalizeMaskingConfig,
+  type LLMSettings,
+  type OtherSettings,
+  type UserConfigResponse,
+} from "@/shared/api/llmConfig";
 
 const defaultLlm: LLMSettings = {
   llmProvider: "openai", llmApiKey: "", llmModel: "", llmBaseUrl: "", ollamaBaseUrl: "",
@@ -32,7 +39,7 @@ const defaultLlm: LLMSettings = {
 };
 const defaultOther: OtherSettings = {
   githubToken: "", gitlabToken: "", giteaToken: "", bitbucketToken: "", gitblitToken: "", maxAnalyzeFiles: 0,
-  llmConcurrency: 3, llmGapMs: 2000, outputLanguage: "zh-CN",
+  llmConcurrency: 3, llmGapMs: 2000, outputLanguage: "zh-CN", maskingConfig: DEFAULT_MASKING_CONFIG,
 };
 
 function readSection<T extends object>(defaults: T, data?: Partial<T>): T {
@@ -66,11 +73,15 @@ export function SystemConfig() {
   const [other, setOther] = useState(defaultOther);
   const config = { ...llm, ...other };
   const dirtyLlm = (Object.keys(llm) as (keyof LLMSettings)[]).some(key => llm[key] !== saved.llm[key]);
-  const dirtyOther = (Object.keys(other) as (keyof OtherSettings)[]).some(key => other[key] !== saved.other[key]);
+  const dirtyOther = (Object.keys(other) as (keyof OtherSettings)[]).some(key =>
+    key === "maskingConfig"
+      ? JSON.stringify(other.maskingConfig) !== JSON.stringify(saved.other.maskingConfig)
+      : other[key] !== saved.other[key]
+  );
   const hasChanges = dirtyLlm || dirtyOther;
   const [providers, setProviders] = useState(fallbackProviders);
   const drafts = useRef(new Map<string, typeof providerFields>());
-  const [metadata, setMetadata] = useState<Pick<UserConfigResponse, "hasEnvApiKey" | "envProvider" | "allowCustomEndpoints">>({});
+  const [metadata, setMetadata] = useState<Pick<UserConfigResponse, "hasEnvApiKey" | "envProvider" | "allowCustomEndpoints" | "maskingEnforcement">>({});
   const [envEndpoint, setEnvEndpoint] = useState("");
   const [loading, setLoading] = useState(true);
   const [configLoadError, setConfigLoadError] = useState(false);
@@ -92,11 +103,19 @@ export function SystemConfig() {
 
   function displayConfig(data: UserConfigResponse | null) {
     const llm = readSection(defaultLlm, data?.llmConfig);
-    const other = readSection(defaultOther, data?.otherConfig);
+    const other: OtherSettings = {
+      ...readSection(defaultOther, data?.otherConfig),
+      maskingConfig: normalizeMaskingConfig(data?.otherConfig?.maskingConfig),
+    };
     setSaved({ llm, other });
     setLlm(llm);
     setOther(other);
-    setMetadata({ hasEnvApiKey: data?.hasEnvApiKey, envProvider: data?.envProvider, allowCustomEndpoints: data?.allowCustomEndpoints });
+    setMetadata({
+      hasEnvApiKey: data?.hasEnvApiKey,
+      envProvider: data?.envProvider,
+      allowCustomEndpoints: data?.allowCustomEndpoints,
+      maskingEnforcement: data?.maskingEnforcement,
+    });
     setLlmTestResult(null);
   }
 
@@ -361,7 +380,7 @@ export function SystemConfig() {
       </div>
 
       <Tabs defaultValue="llm" className="w-full">
-        <TabsList className="grid w-full grid-cols-3 bg-muted border border-border p-1 h-auto gap-1 rounded-lg mb-6">
+        <TabsList className="grid w-full grid-cols-2 sm:grid-cols-4 bg-muted border border-border p-1 h-auto gap-1 rounded-lg mb-6">
           <TabsTrigger value="llm" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
             <Zap className="w-3 h-3" /> {translate("system:llmSettings")}
           </TabsTrigger>
@@ -370,6 +389,9 @@ export function SystemConfig() {
           </TabsTrigger>
           <TabsTrigger value="git" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
             <Globe className="w-3 h-3" /> {translate("system:gitIntegration")}
+          </TabsTrigger>
+          <TabsTrigger value="masking" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-mono font-bold uppercase py-2.5 text-muted-foreground transition-all rounded text-xs flex items-center gap-2">
+            <Shield className="w-3 h-3" /> {translate("system:dataMasking")}
           </TabsTrigger>
         </TabsList>
 
@@ -1040,6 +1062,16 @@ export function SystemConfig() {
               </div>
             )}
           </div>
+        </TabsContent>
+
+        {/* Data Masking */}
+        <TabsContent value="masking" className="space-y-6">
+          <LLMMaskingPanel
+            value={other.maskingConfig ?? DEFAULT_MASKING_CONFIG}
+            onChange={next => updateConfig("maskingConfig", next)}
+            enforcement={metadata.maskingEnforcement}
+            disabled={configLoadError || loading}
+          />
         </TabsContent>
       </Tabs>
 

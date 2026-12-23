@@ -50,6 +50,20 @@ ShadowLens provides clean, **off-by-default** extension boundaries so operators 
   - Delegate audit runs to an independent HTTP/SSE engine service implementing **ShadowLens Engine Protocol v1** (`/v1/health`, `/v1/audits`, `/v1/audits/{run_id}/events`, `/v1/audits/{run_id}/cancel`, `/v1/audits/{run_id}/result`) over generic JSON/SSE contracts, with optional local HardGate verification (`SHADOWLENS_REMOTE_VERIFY_HARDGATE`).
 - **Local Override Hygiene:** `.shadowlens-local/`, `docker-compose.private.yml`, and `*.private.env` are ignored in `.gitignore` by default.
 
+### 🛡️ Reversible LLM Egress Masking (`Privacy Plane`)
+
+Before prompts or tool outputs leave ShadowLens for an external LLM endpoint, the built-in Privacy Plane deterministically masks credentials, private keys, authorization headers, webhook URLs, and optional PII / custom terms with scoped placeholders (or optional format-preserving stand-ins), then restores them transparently in non-streaming responses, streaming `token` / `reasoning` deltas, and tool-call JSON arguments without persisting raw values in audit logs or reports:
+
+- **Live Preview:** Test masking rules locally via `POST /api/v1/config/masking-preview` (`Cache-Control: no-store`, 32 KB limit, zero outbound LLM call).
+- **Operator Controls:**
+
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SHADOWLENS_MASKING_MODE` | `default` | Policy mode: `default` (user-configurable), `force` (locked on; secrets cannot be bypassed), or `disabled` (forced off). |
+| `SHADOWLENS_MASKING_FORCE_PII` | `false` | When `true`, forces PII categories (email, phone, ID card, bank card) on regardless of user settings. |
+| `SHADOWLENS_MASKING_ALLOW_LOCAL_BYPASS` | `false` | When `true`, lets users skip masking for trusted local LLM endpoints (ignored in `force` mode). |
+| `SHADOWLENS_MASKING_ALLOW_CUSTOM_REGEX` | `false` | When `true`, permits user-defined `extraPatterns` regex rules with safety validation. |
+
 ### 📜 Built-in AGPL-3.0 Source & Legal Transparency
 
 - Exposes runtime branding & AGPL-3.0 compliance metadata (`appName`, `license`, `sourceRepoUrl`, `upstreamRepoUrl`) via `GET /api/v1/config/defaults`.
@@ -69,6 +83,7 @@ ShadowLens provides clean, **off-by-default** extension boundaries so operators 
 | **Four Report Formats** | Export findings with evidence chains, remediation diffs, coverage, and cost in Markdown / JSON / Daylight HTML / Daylight PDF | Agent |
 | **4-Theme Optical Workbench & Launchpad** | Instant Optical Launchpad, CSS-token Dashboard charts, and 4 switchable themes (`Nixie` / `Tactical` / `Arcade` / `Daylight`) | General |
 | **Dual-Layer Extension Isolation** | Optional external prompt/rule pack loader and Protocol v1 remote/sidecar engine provider (disabled by default) | Agent |
+| **Reversible LLM Egress Masking** | Privacy Plane masks secrets, private keys, auth headers, webhooks, and optional PII / custom terms before LLM calls and restores them across text, streams, and tool JSON | General |
 | **Project Management** | GitHub / GitLab / Gitea / Bitbucket / Gitblit import, ZIP upload, multi-project workspace, 10+ programming languages | General |
 | **Instant Analysis & File-by-File Scan** | Paste snippets for second-level checks, or run targeted file-by-file scans with What-Why-How analysis | General |
 | **Audit Rules, Prompts & 20+ LLMs** | Built-in OWASP Top 10 & custom rule sets, bilingual EN/ZH UI, 20+ LLM providers, Ollama, and SSRF-protected OpenAI-compatible relays | General |

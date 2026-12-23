@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, EmailStr, Field, SecretStr, field_validator, validator
 from pydantic_settings import BaseSettings
@@ -154,6 +154,12 @@ class Settings(BaseSettings):
 
     # Agent 配置
     AGENT_TIMEOUT_SECONDS: int = 1800  # Agent 超时时间（30分钟）
+
+    # 数据脱敏策略（管理员级强制边界）
+    SHADOWLENS_MASKING_MODE: Literal["default", "force", "disabled"] = "default"
+    SHADOWLENS_MASKING_FORCE_PII: bool = False
+    SHADOWLENS_MASKING_ALLOW_LOCAL_BYPASS: bool = False
+    SHADOWLENS_MASKING_ALLOW_CUSTOM_REGEX: bool = False
 
     # 沙箱配置（必须）
     SANDBOX_IMAGE: str = "deepaudit/sandbox:latest"  # 沙箱 Docker 镜像

@@ -1,4 +1,10 @@
-import type { LLMProvider, UserConfigResponse, UserConfigUpdate } from "./llmConfig";
+import type {
+  LLMProvider,
+  MaskingPreviewRequest,
+  MaskingPreviewResponse,
+  UserConfigResponse,
+  UserConfigUpdate,
+} from "./llmConfig";
 import { isAxiosError } from "axios";
 import i18n, { uiLocale } from "@/i18n";
 import { apiClient } from "./serverClient";
@@ -306,6 +312,11 @@ export const api = {
 
   async getLLMProviders(): Promise<{ providers: LLMProvider[] }> {
     const res = await apiClient.get('/config/llm-providers');
+    return res.data;
+  },
+
+  async previewMasking(payload: MaskingPreviewRequest): Promise<MaskingPreviewResponse> {
+    const res = await apiClient.post('/config/masking-preview', payload);
     return res.data;
   },
 

@@ -5,7 +5,7 @@
 import json
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -34,6 +34,12 @@ from app.services.llm.types import (
     parse_custom_headers,
     sanitized_llm_detail,
     trusted_model_endpoint,
+)
+from app.services.masking import (
+    MaskingPolicy,
+    default_masking_config_dict,
+    preview_masking,
+    resolve_effective_policy,
 )
 
 router = APIRouter()
@@ -98,6 +104,12 @@ class LLMConfigSchema(BaseModel):
     _check_endpoint = field_validator("llmBaseUrl", "ollamaBaseUrl")(trusted_model_endpoint)
 
 
+def _validate_masking_config(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    return MaskingPolicy.model_validate(value).to_config_dict()
+
+
 class OtherConfigSchema(BaseModel):
     """其他配置Schema"""
 
@@ -110,6 +122,9 @@ class OtherConfigSchema(BaseModel):
     llmConcurrency: int | None = None
     llmGapMs: int | None = None
     outputLanguage: str | None = None
+    maskingConfig: dict[str, Any] | None = None
+
+    _check_masking = field_validator("maskingConfig")(_validate_masking_config)
 
 
 class UserConfigRequest(BaseModel):
@@ -131,6 +146,7 @@ class UserConfigResponse(BaseModel):
     hasEnvApiKey: bool = False
     envProvider: str = ""
     allowCustomEndpoints: bool = True
+    maskingEnforcement: dict[str, Any] = {}
 
     class Config:
         from_attributes = True
@@ -164,8 +180,21 @@ def get_default_config() -> dict:
             "llmConcurrency": settings.LLM_CONCURRENCY,
             "llmGapMs": settings.LLM_GAP_MS,
             "outputLanguage": settings.OUTPUT_LANGUAGE,
+            "maskingConfig": default_masking_config_dict(),
         },
     }
+
+
+def _masking_enforcement(llm_config: dict, other_config: dict) -> dict[str, Any]:
+    base_url = (llm_config.get("llmBaseUrl") or "").strip()
+    if not base_url:
+        provider = (llm_config.get("llmProvider") or settings.LLM_PROVIDER).strip().lower()
+        if provider == LLMProvider.OLLAMA.value:
+            base_url = (llm_config.get("ollamaBaseUrl") or settings.OLLAMA_BASE_URL or "").strip()
+    _policy, enforcement, _forced = resolve_effective_policy(
+        other_config.get("maskingConfig"), base_url=base_url or None
+    )
+    return enforcement.model_dump(by_alias=True)
 
 
 def _env_metadata(llm_config: dict) -> dict:
@@ -235,6 +264,9 @@ async def get_my_config(
             llmConfig=default_config["llmConfig"],
             otherConfig=default_config["otherConfig"],
             created_at="",
+            maskingEnforcement=_masking_enforcement(
+                default_config["llmConfig"], default_config["otherConfig"]
+            ),
             **_env_metadata(default_config["llmConfig"]),
         )
 
@@ -258,6 +290,7 @@ async def get_my_config(
         llmConfig=merged_llm_config,
         **_env_metadata(merged_llm_config),
         otherConfig=merged_other_config,
+        maskingEnforcement=_masking_enforcement(merged_llm_config, merged_other_config),
         created_at=config.created_at.isoformat() if config.created_at else "",
         updated_at=config.updated_at.isoformat() if config.updated_at else None,
     )
@@ -336,6 +369,7 @@ async def update_my_config(
         llmConfig=merged_llm_config,
         **_env_metadata(merged_llm_config),
         otherConfig=merged_other_config,
+        maskingEnforcement=_masking_enforcement(merged_llm_config, merged_other_config),
         created_at=config.created_at.isoformat() if config.created_at else "",
         updated_at=config.updated_at.isoformat() if config.updated_at else None,
     )
@@ -598,6 +632,45 @@ async def test_llm_connection(
         if detail and detail not in friendly_message:
             friendly_message += f"（上游返回: {detail}）"
         return LLMTestResponse(success=False, message=friendly_message, debug=debug_info)
+
+
+_MAX_MASKING_PREVIEW_BYTES = 32 * 1024
+
+
+class MaskingPreviewRequest(BaseModel):
+    """脱敏预览请求"""
+
+    text: str
+    maskingConfig: dict[str, Any] | None = None
+
+    _check_masking = field_validator("maskingConfig")(_validate_masking_config)
+
+
+@router.post("/masking-preview")
+async def preview_masking_endpoint(
+    payload: MaskingPreviewRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """执行本地脱敏与回环还原预览（不调用外部 LLM，不记录输入文本）"""
+    response.headers["Cache-Control"] = "no-store"
+    if len(payload.text.encode("utf-8")) > _MAX_MASKING_PREVIEW_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="预览文本不能超过 32 KB",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    if payload.maskingConfig is not None:
+        raw_cfg: dict[str, Any] | None = payload.maskingConfig
+    else:
+        result = await db.execute(select(UserConfig).where(UserConfig.user_id == current_user.id))
+        config = result.scalar_one_or_none()
+        saved_other = json.loads(config.other_config) if config and config.other_config else {}
+        raw_cfg = saved_other.get("maskingConfig")
+
+    return preview_masking(payload.text, raw_cfg).model_dump(by_alias=True)
 
 
 @router.get("/llm-providers")

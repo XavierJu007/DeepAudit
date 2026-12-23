@@ -33,6 +33,121 @@ export interface LLMSettings {
   llmStreamTimeout: number;
 }
 
+export interface MaskingCategories {
+  credentials: boolean;
+  privateKeys: boolean;
+  authorization: boolean;
+  webhooks: boolean;
+  email: boolean;
+  phone: boolean;
+  idCard: boolean;
+  bankCard: boolean;
+  privateIp: boolean;
+}
+
+export interface ExtraMaskPattern {
+  kind: string;
+  pattern: string;
+}
+
+export interface MaskingConfig {
+  enabled: boolean;
+  secrets: boolean;
+  personal: boolean;
+  shape: boolean;
+  categories: MaskingCategories;
+  words: string[];
+  wordsAnyCase: boolean;
+  wordsWhole: boolean;
+  allow: string[];
+  extraPatterns: ExtraMaskPattern[];
+  skipTrustedLocal: boolean;
+}
+
+export interface MaskingEnforcement {
+  mode: "default" | "force" | "disabled";
+  locked: boolean;
+  forcePii: boolean;
+  allowLocalBypass: boolean;
+  allowCustomRegex: boolean;
+}
+
+export interface MaskingPreviewHit {
+  kind: string;
+  by: string;
+  placeholder: string;
+  head: string;
+  length: number;
+}
+
+export interface MaskingPreviewRequest {
+  text: string;
+  maskingConfig?: MaskingConfig;
+}
+
+export interface MaskingPreviewResponse {
+  masked: string;
+  count: number;
+  hits: MaskingPreviewHit[];
+  roundtripOk: boolean;
+  elapsedMs: number;
+  enforcement: MaskingEnforcement;
+}
+
+export const DEFAULT_MASKING_CONFIG: MaskingConfig = {
+  enabled: true,
+  secrets: true,
+  personal: false,
+  shape: false,
+  categories: {
+    credentials: true,
+    privateKeys: true,
+    authorization: true,
+    webhooks: true,
+    email: true,
+    phone: true,
+    idCard: true,
+    bankCard: true,
+    privateIp: false,
+  },
+  words: [],
+  wordsAnyCase: false,
+  wordsWhole: false,
+  allow: [],
+  extraPatterns: [],
+  skipTrustedLocal: false,
+};
+
+export function normalizeMaskingConfig(raw?: Partial<MaskingConfig> | null): MaskingConfig {
+  const defaults = DEFAULT_MASKING_CONFIG;
+  const rawCats = raw?.categories;
+  return {
+    enabled: raw?.enabled ?? defaults.enabled,
+    secrets: raw?.secrets ?? defaults.secrets,
+    personal: raw?.personal ?? defaults.personal,
+    shape: raw?.shape ?? defaults.shape,
+    categories: {
+      credentials: rawCats?.credentials ?? defaults.categories.credentials,
+      privateKeys: rawCats?.privateKeys ?? defaults.categories.privateKeys,
+      authorization: rawCats?.authorization ?? defaults.categories.authorization,
+      webhooks: rawCats?.webhooks ?? defaults.categories.webhooks,
+      email: rawCats?.email ?? defaults.categories.email,
+      phone: rawCats?.phone ?? defaults.categories.phone,
+      idCard: rawCats?.idCard ?? defaults.categories.idCard,
+      bankCard: rawCats?.bankCard ?? defaults.categories.bankCard,
+      privateIp: rawCats?.privateIp ?? defaults.categories.privateIp,
+    },
+    words: Array.isArray(raw?.words) ? [...raw.words] : [],
+    wordsAnyCase: raw?.wordsAnyCase ?? defaults.wordsAnyCase,
+    wordsWhole: raw?.wordsWhole ?? defaults.wordsWhole,
+    allow: Array.isArray(raw?.allow) ? [...raw.allow] : [],
+    extraPatterns: Array.isArray(raw?.extraPatterns)
+      ? raw.extraPatterns.map(item => ({ kind: item.kind, pattern: item.pattern }))
+      : [],
+    skipTrustedLocal: raw?.skipTrustedLocal ?? defaults.skipTrustedLocal,
+  };
+}
+
 export interface OtherSettings {
   githubToken: string;
   gitlabToken: string;
@@ -43,6 +158,7 @@ export interface OtherSettings {
   llmConcurrency: number;
   llmGapMs: number;
   outputLanguage: string;
+  maskingConfig?: MaskingConfig;
 }
 
 export interface UserConfigUpdate {
@@ -60,4 +176,5 @@ export interface UserConfigResponse {
   hasEnvApiKey?: boolean;
   envProvider?: string;
   allowCustomEndpoints?: boolean;
+  maskingEnforcement?: MaskingEnforcement;
 }

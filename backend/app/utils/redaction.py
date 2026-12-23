@@ -30,8 +30,15 @@ _CREDENTIAL_ASSIGNMENT = re.compile(r"""(?ix)
 """)
 _CREDENTIAL_TOKEN = re.compile(
     r"\b(?:bearer|basic)\s+[\w.+/~=-]+|"
+    r"https?://open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[\w-]+|"
+    r"https?://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?(?:[^\s\"'`<>)\]},;&]+&)*key=(?:\[REDACTED\]|[\w-]+)|"
+    r"https?://oapi\.dingtalk\.com/robot/send\?(?:[^\s\"'`<>)\]},;&]+&)*access_token=(?:\[REDACTED\]|[\w-]+)|"
+    r"https?://hooks\.slack\.com/services/[\w-]+(?:/[\w-]+)+|"
+    r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+|"
     r"\b(?:sk[-_]|gsk_|xai-|AIza|gh[pousr]_|github_pat_|glpat-)[\w.+/=*-]+|"
-    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[\w-]+\.[\w-]+\.[\w-]+",
+    r"(?-i:\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|LTAI[A-Za-z0-9]{12,30}|AKID[A-Za-z0-9]{13,40}|"
+    r"AKLT[A-Za-z0-9_-]{16,50}|AKTP[A-Za-z0-9]{20,50})\b)|"
+    r"\beyJ[\w-]+\.[\w-]+\.[\w-]+",
     re.I,
 )
 

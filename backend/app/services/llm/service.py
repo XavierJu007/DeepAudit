@@ -9,11 +9,19 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from typing import Any
 
 from app.core.config import settings
+from app.services.masking import (
+    MaskingPolicy,
+    MaskingScope,
+    StreamRestorer,
+    mask_messages,
+    resolve_effective_policy,
+)
+from app.utils.redaction import redact_secrets
 
 from .base_adapter import BaseLLMAdapter
 from .factory import NATIVE_ONLY_PROVIDERS, LLMFactory
@@ -25,6 +33,7 @@ from .types import (
     LLMMessage,
     LLMProvider,
     LLMRequest,
+    LLMResponse,
     LLMUsage,
     operator_endpoints,
 )
@@ -54,16 +63,78 @@ class OutputLimitError(ValueError):
 class LLMService:
     """LLM服务类"""
 
-    def __init__(self, user_config: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        user_config: dict[str, Any] | None = None,
+        masking_scope: MaskingScope | None = None,
+    ):
         """
         初始化LLM服务
 
         Args:
             user_config: 用户配置字典，包含llmConfig字段
+            masking_scope: 可选的跨调用脱敏映射作用域；默认每个实例新建独立作用域
         """
         self._config: LLMConfig | None = None
         self._user_config = user_config or {}
+        self._masking_scope = masking_scope if masking_scope is not None else MaskingScope()
         self.adapter_factory: Callable[[LLMConfig], BaseLLMAdapter] = LLMFactory.create_adapter
+
+    def _resolve_masking(self) -> tuple[MaskingPolicy, bool]:
+        raw_config = self._user_config.get("otherConfig", {}).get("maskingConfig")
+        policy, _enforcement, forced_secrets = resolve_effective_policy(
+            raw_config, base_url=self.config.base_url
+        )
+        return policy, forced_secrets
+
+    def _mask_request(self, request: LLMRequest) -> tuple[LLMRequest, bool]:
+        policy, forced_secrets = self._resolve_masking()
+        if not policy.enabled:
+            return request, False
+        masked_messages, _count = mask_messages(
+            request.messages, policy, self._masking_scope, forced_secrets=forced_secrets
+        )
+        return replace(request, messages=masked_messages), True
+
+    def _restore_tool_calls(
+        self, tool_calls: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if not tool_calls or self._masking_scope.count == 0:
+            return tool_calls
+        restored: list[dict[str, Any]] = []
+        for call in tool_calls:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                restored.append(
+                    {
+                        **call,
+                        "function": {
+                            **fn,
+                            "arguments": self._masking_scope.restore_json_string(fn["arguments"]),
+                        },
+                    }
+                )
+            else:
+                restored.append(call)
+        return restored
+
+    def _restore_response(self, response: LLMResponse, active: bool) -> LLMResponse:
+        if not active or self._masking_scope.count == 0:
+            return response
+        return replace(
+            response,
+            content=(
+                self._masking_scope.restore_text(response.content)
+                if response.content
+                else response.content
+            ),
+            reasoning_content=(
+                self._masking_scope.restore_text(response.reasoning_content)
+                if response.reasoning_content
+                else response.reasoning_content
+            ),
+            tool_calls=self._restore_tool_calls(response.tool_calls),
+        )
 
     def get_agent_timeout_config(self) -> dict[str, int]:
         """
@@ -424,16 +495,20 @@ Please analyze the following code:
                 max_tokens=self.config.output_token_limit(),
             )
 
-            response = await adapter.complete(request)
+            request, masking_active = self._mask_request(request)
+            response = self._restore_response(await adapter.complete(request), masking_active)
             if response.finish_reason == "length":
                 raise OutputLimitError(
                     f"模型达到输出上限 ({request.max_tokens} tokens)，未完成分析"
                 )
             content = response.content
 
-            # 记录 LLM 原始响应（用于调试）
-            logger.info(f"📥 LLM 原始响应长度: {len(content) if content else 0} 字符")
-            logger.info(f"📥 LLM 原始响应内容:\n{content}")
+            logger.info(
+                "📥 LLM 响应接收完成 - Provider: %s, Model: %s, 长度: %d 字符",
+                self.config.provider.value,
+                self.config.model,
+                len(content) if content else 0,
+            )
 
             # 检查响应内容是否为空
             if not content or not content.strip():
@@ -511,7 +586,10 @@ Please analyze the following code:
             reasoning_effort,
             extra_body,
         )
-        response = await self.adapter_factory(self.config).complete(request)
+        request, masking_active = self._mask_request(request)
+        response = self._restore_response(
+            await self.adapter_factory(self.config).complete(request), masking_active
+        )
         result = {
             "content": response.content,
             "finish_reason": response.finish_reason,
@@ -554,7 +632,8 @@ Please analyze the following code:
         )
 
         adapter = self.adapter_factory(self.config)
-        response = await adapter.complete(request)
+        request, masking_active = self._mask_request(request)
+        response = self._restore_response(await adapter.complete(request), masking_active)
 
         return {
             "content": response.content,
@@ -587,8 +666,9 @@ Please analyze the following code:
             extra_body,
         )
         adapter = self.adapter_factory(self.config)
+        request, masking_active = self._mask_request(request)
         if self.config.provider in NATIVE_ONLY_PROVIDERS:
-            response = await adapter.complete(request)
+            response = self._restore_response(await adapter.complete(request), masking_active)
             content = response.content or ""
             for i in range(0, len(content), 20):
                 yield {
@@ -605,9 +685,82 @@ Please analyze the following code:
                 "tool_calls": response.tool_calls or [],
             }
         else:
+            active_restore = masking_active and self._masking_scope.count > 0
+            secrets = (self.config.api_key, *self.config.custom_headers.values())
+            content_restorer = StreamRestorer(self._masking_scope)
+            reasoning_restorer = StreamRestorer(self._masking_scope)
+            accumulated_content = ""
+            accumulated_reasoning = ""
             async with aclosing(adapter.stream_complete(request)) as stream:
                 async for chunk in stream:
-                    yield chunk
+                    chunk_type = chunk.get("type")
+                    if chunk_type == "error":
+                        redacted = dict(chunk)
+                        for key in ("error", "user_message", "api_response"):
+                            if isinstance(redacted.get(key), str):
+                                redacted[key] = redact_secrets(redacted[key], *secrets)
+                        if active_restore and "accumulated" in redacted:
+                            redacted["accumulated"] = accumulated_content
+                        yield redacted
+                        continue
+                    if not active_restore:
+                        yield chunk
+                        continue
+                    if chunk_type == "token":
+                        emitted = content_restorer.feed(chunk.get("content") or "")
+                        if emitted:
+                            accumulated_content += emitted
+                            yield {
+                                **chunk,
+                                "content": emitted,
+                                "accumulated": accumulated_content,
+                            }
+                    elif chunk_type == "reasoning":
+                        emitted = reasoning_restorer.feed(chunk.get("content") or "")
+                        if emitted:
+                            accumulated_reasoning += emitted
+                            yield {
+                                **chunk,
+                                "content": emitted,
+                                "accumulated": accumulated_reasoning,
+                            }
+                    elif chunk_type == "tool_call_delta":
+                        yield chunk
+                    elif chunk_type == "done":
+                        reasoning_tail = reasoning_restorer.flush()
+                        if reasoning_tail:
+                            accumulated_reasoning += reasoning_tail
+                            yield {
+                                "type": "reasoning",
+                                "content": reasoning_tail,
+                                "accumulated": accumulated_reasoning,
+                            }
+                        content_tail = content_restorer.flush()
+                        if content_tail:
+                            accumulated_content += content_tail
+                            yield {
+                                "type": "token",
+                                "content": content_tail,
+                                "accumulated": accumulated_content,
+                            }
+                        raw_content = chunk.get("content")
+                        raw_reasoning = chunk.get("reasoning_content")
+                        yield {
+                            **chunk,
+                            "content": (
+                                self._masking_scope.restore_text(raw_content)
+                                if raw_content
+                                else accumulated_content
+                            ),
+                            "reasoning_content": (
+                                self._masking_scope.restore_text(raw_reasoning)
+                                if raw_reasoning
+                                else (accumulated_reasoning if raw_reasoning is not None else None)
+                            ),
+                            "tool_calls": self._restore_tool_calls(chunk.get("tool_calls")),
+                        }
+                    else:
+                        yield chunk
 
     def _parse_json(self, text: str) -> dict[str, Any]:
         """从LLM响应中解析JSON（增强版）"""
@@ -715,10 +868,16 @@ Please analyze the following code:
                     logger.debug(f"直接解析失败，尝试其他方法... {e}")
 
         # 所有尝试都失败
+        secrets = (
+            (self._config.api_key, *self._config.custom_headers.values()) if self._config else ()
+        )
+        safe_text = redact_secrets(text, *secrets)
         logger.error("❌ 无法解析LLM响应为JSON")
         logger.error(f"原始内容长度: {len(text)} 字符")
-        logger.error(f"原始内容（前500字符）: {text[:500]}")
-        logger.error(f"原始内容（后500字符）: {text[-500:] if len(text) > 500 else text}")
+        logger.error(f"原始内容（前500字符）: {safe_text[:500]}")
+        logger.error(
+            f"原始内容（后500字符）: {safe_text[-500:] if len(safe_text) > 500 else safe_text}"
+        )
         if last_error:
             logger.error(f"最后错误: {type(last_error).__name__}: {str(last_error)}")
         # 抛出异常而不是返回默认响应
@@ -1014,7 +1173,8 @@ Please analyze the following code:
                 max_tokens=self.config.output_token_limit(),
             )
 
-            response = await adapter.complete(request)
+            request, masking_active = self._mask_request(request)
+            response = self._restore_response(await adapter.complete(request), masking_active)
             if response.finish_reason == "length":
                 raise OutputLimitError(
                     f"模型达到输出上限 ({request.max_tokens} tokens)，未完成分析"
