@@ -1,332 +1,307 @@
 /**
- * Sidebar Component
- * Premium Terminal Aesthetic with Enhanced Visual Design
+ * ShadowLens Sidebar Shell
+ * Precision optical navigation rail (240px expanded / 64px collapsed)
  */
 
-import { LanguageToggle } from "@/components/ui/language-toggle";
+import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useState } from "react";
 import { Link, useLocation } from "react-router-dom";
+import {
+  Menu,
+  X,
+  LayoutDashboard,
+  FolderGit2,
+  Zap,
+  ListTodo,
+  Settings,
+  Users,
+  Trash2,
+  ChevronLeft,
+  ChevronRight,
+  UserCircle,
+  Shield,
+  MessageSquare,
+  Bot,
+  Scale,
+  ArrowUpRight,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { LanguageToggle } from "@/components/ui/language-toggle";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import {
-    Menu,
-    X,
-    LayoutDashboard,
-    FolderGit2,
-    Zap,
-    ListTodo,
-    Settings,
-    Users,
-    Trash2,
-    ChevronLeft,
-    ChevronRight,
-    Github,
-    UserCircle,
-    Shield,
-    MessageSquare,
-    Bot,
-} from "lucide-react";
+  ShadowLensLogo,
+  ShadowLensWordmark,
+} from "@/assets/brand/ShadowLensLogo";
+import { LegalNoticeDialog } from "@/components/legal/LegalNoticeDialog";
 import { routeMetadata } from "@/app/navigation";
 import { useAuth } from "@/shared/context/AuthContext";
+import { useBranding } from "@/shared/config/branding";
+import { cn } from "@/shared/utils/utils";
 import { version } from "../../../package.json";
 
-// Icon mapping for routes with consistent sizing
-const routeIcons: Record<string, React.ReactNode> = {
-    "/": <Bot className="w-[18px] h-[18px]" />,
-    "/dashboard": <LayoutDashboard className="w-[18px] h-[18px]" />,
-    "/projects": <FolderGit2 className="w-[18px] h-[18px]" />,
-    "/instant-analysis": <Zap className="w-[18px] h-[18px]" />,
-    "/audit-tasks": <ListTodo className="w-[18px] h-[18px]" />,
-    "/audit-rules": <Shield className="w-[18px] h-[18px]" />,
-    "/prompts": <MessageSquare className="w-[18px] h-[18px]" />,
-    "/settings": <Settings className="w-[18px] h-[18px]" />,
-    "/admin": <Users className="w-[18px] h-[18px]" />,
-    "/recycle-bin": <Trash2 className="w-[18px] h-[18px]" />,
+const routeIcons: Record<string, ReactNode> = {
+  "/": <Bot className="h-[18px] w-[18px]" />,
+  "/dashboard": <LayoutDashboard className="h-[18px] w-[18px]" />,
+  "/projects": <FolderGit2 className="h-[18px] w-[18px]" />,
+  "/instant-analysis": <Zap className="h-[18px] w-[18px]" />,
+  "/audit-tasks": <ListTodo className="h-[18px] w-[18px]" />,
+  "/audit-rules": <Shield className="h-[18px] w-[18px]" />,
+  "/prompts": <MessageSquare className="h-[18px] w-[18px]" />,
+  "/settings": <Settings className="h-[18px] w-[18px]" />,
+  "/admin": <Users className="h-[18px] w-[18px]" />,
+  "/recycle-bin": <Trash2 className="h-[18px] w-[18px]" />,
 };
 
 interface SidebarProps {
-    collapsed: boolean;
-    setCollapsed: (collapsed: boolean) => void;
+  collapsed: boolean;
+  setCollapsed: (collapsed: boolean) => void;
 }
 
 export default function Sidebar({ collapsed, setCollapsed }: SidebarProps) {
-    const { t: translate } = useTranslation();
-    const { isAdmin } = useAuth();
-    const visibleRoutes = routeMetadata.filter(route => route.visible && (!route.adminOnly || isAdmin));
-    const location = useLocation();
-    const [mobileOpen, setMobileOpen] = useState(false);
+  const { t: translate } = useTranslation();
+  const { isAdmin } = useAuth();
+  const branding = useBranding();
+  const location = useLocation();
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [legalOpen, setLegalOpen] = useState(false);
 
-    return (
-        <>
-            {/* Mobile Menu Button */}
-            <Button
-                variant="ghost"
-                size="sm"
-                className="fixed top-4 left-4 z-50 md:hidden"
-                style={{
-                    background: 'var(--cyber-bg)',
-                    border: '1px solid var(--cyber-border)',
-                    color: 'var(--cyber-text-muted)'
-                }}
-                onClick={() => setMobileOpen(!mobileOpen)}
-            >
-                {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-            </Button>
+  const visibleRoutes = routeMetadata.filter(
+    (route) => route.visible && (!route.adminOnly || isAdmin)
+  );
 
-            {/* Overlay for mobile */}
-            {mobileOpen && (
-                <div
-                    className="fixed inset-0 bg-black/70 backdrop-blur-sm z-40 md:hidden"
-                    onClick={() => setMobileOpen(false)}
-                />
+  const isAccountActive = location.pathname === "/account";
+
+  return (
+    <>
+      {/* Mobile Menu Trigger */}
+      <Button
+        variant="ghost"
+        size="sm"
+        className="fixed top-3.5 left-3.5 z-50 md:hidden h-9 w-9 p-0 border border-border bg-card text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+        onClick={() => setMobileOpen(!mobileOpen)}
+        aria-label={mobileOpen ? translate("common:uiClose", { defaultValue: "Close" }) : "Menu"}
+      >
+        {mobileOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+      </Button>
+
+      {/* Mobile Backdrop */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-background/75 backdrop-blur-sm md:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      {/* Precision Optical Sidebar */}
+      <aside
+        className={cn(
+          "fixed top-0 left-0 z-40 h-screen border-r border-border bg-surface-sunken text-foreground transition-all duration-200 ease-in-out",
+          collapsed ? "w-16" : "w-60",
+          mobileOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
+        )}
+      >
+        <div className="flex h-full flex-col relative">
+          {/* Brand Header */}
+          <div
+            className={cn(
+              "relative flex h-14 shrink-0 items-center border-b border-border",
+              collapsed ? "justify-center px-2" : "px-4"
             )}
-
-            {/* Sidebar */}
-            <aside
-                className={`
-                    fixed top-0 left-0 h-screen z-40 transition-all duration-300 ease-in-out
-                    ${collapsed ? "w-20" : "w-64"}
-                    ${mobileOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"}
-                `}
-                style={{
-                    background: 'var(--cyber-bg)',
-                    borderRight: '1px solid var(--cyber-border)'
-                }}
+          >
+            <Link
+              to="/"
+              className={cn(
+                "flex items-center gap-2.5 group min-w-0 focus-ring rounded-md",
+                collapsed ? "justify-center p-1" : "flex-1 py-1"
+              )}
+              onClick={() => setMobileOpen(false)}
+              title={collapsed ? branding.appName : undefined}
             >
-                <div className="flex flex-col h-full relative">
-                    {/* Subtle gradient background */}
-                    <div className="absolute inset-0 bg-gradient-to-b from-primary/5 via-transparent to-transparent pointer-events-none" />
+              <ShadowLensLogo
+                variant={collapsed ? "micro" : "standard"}
+                size={collapsed ? 24 : 28}
+                className="transition-transform duration-200 group-hover:scale-105"
+              />
+              {!collapsed && (
+                <ShadowLensWordmark className="text-[17px] truncate" />
+              )}
+            </Link>
 
-                    {/* Subtle grid background */}
-                    <div
-                        className="absolute inset-0 opacity-20 pointer-events-none"
-                        style={{
-                            backgroundImage: `
-                                linear-gradient(var(--cyber-border-accent) 1px, transparent 1px),
-                                linear-gradient(90deg, var(--cyber-border-accent) 1px, transparent 1px)
-                            `,
-                            backgroundSize: '32px 32px',
-                        }}
-                    />
+            {/* Desktop Collapse Button */}
+            <button
+              type="button"
+              className="hidden md:flex absolute -right-3 top-1/2 -translate-y-1/2 z-50 h-6 w-6 items-center justify-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-border-strong hover:bg-surface-hover hover:text-foreground"
+              onClick={() => setCollapsed(!collapsed)}
+              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            >
+              {collapsed ? (
+                <ChevronRight className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronLeft className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
 
-                    {/* Right edge glow */}
-                    <div className="absolute top-0 right-0 bottom-0 w-px bg-gradient-to-b from-primary/30 via-primary/10 to-primary/30 pointer-events-none" />
+          {/* Primary Navigation */}
+          <nav className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden custom-scrollbar py-3 px-2">
+            <div className="space-y-0.5">
+              {visibleRoutes.map((route) => {
+                const isActive = location.pathname === route.path;
+                const label = translate(route.titleKey);
+                return (
+                  <Link
+                    key={route.path}
+                    to={route.path}
+                    aria-current={isActive ? "page" : undefined}
+                    aria-label={collapsed ? label : undefined}
+                    title={collapsed ? label : undefined}
+                    onClick={() => setMobileOpen(false)}
+                    className={cn(
+                      "focus-ring relative flex items-center rounded-md text-sm transition-colors duration-150",
+                      collapsed
+                        ? "justify-center h-10 w-full px-0"
+                        : "gap-3 px-3 py-2",
+                      isActive
+                        ? "bg-surface-selected text-foreground font-medium"
+                        : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                    )}
+                  >
+                    {isActive && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-0.5 rounded-r bg-primary"
+                      />
+                    )}
 
-                    {/* Logo Section */}
-                    <div
-                        className={`flex-shrink-0 relative flex items-center h-16 ${collapsed ? 'px-3 justify-center' : 'px-5 pr-6'}`}
-                        style={{
-                            background: 'var(--cyber-bg-elevated)',
-                            borderBottom: '1px solid var(--cyber-border)'
-                        }}
+                    <span
+                      className={cn(
+                        "flex shrink-0 items-center justify-center",
+                        isActive ? "text-primary" : "text-current"
+                      )}
                     >
-                        {/* Bottom accent line */}
-                        <div className="absolute bottom-0 left-0 right-0 h-px bg-gradient-to-r from-primary/40 via-primary/20 to-transparent" />
+                      {routeIcons[route.path] || (
+                        <LayoutDashboard className="h-[18px] w-[18px]" />
+                      )}
+                    </span>
 
-                        <Link
-                            to="/"
-                            className={`flex items-center gap-3 group transition-all duration-300 ${collapsed ? 'justify-center' : 'flex-1 min-w-0'}`}
-                            onClick={() => setMobileOpen(false)}
-                        >
-                            {/* Logo Icon */}
-                            <div className="relative flex-shrink-0">
-                                <div
-                                    className="w-10 h-10 rounded-xl flex items-center justify-center overflow-hidden transition-all duration-300 group-hover:shadow-[0_0_20px_rgba(255,107,44,0.3)]"
-                                    style={{
-                                        background: 'linear-gradient(135deg, hsl(var(--primary) / 0.15), hsl(var(--primary) / 0.05))',
-                                        border: '1px solid hsl(var(--primary) / 0.4)'
-                                    }}
-                                >
-                                    <img
-                                        src="/logo_deepaudit.png"
-                                        alt="DeepAudit"
-                                        className="w-6 h-6 object-contain transition-transform duration-300 group-hover:scale-110"
-                                    />
-                                </div>
-                                {/* Glow effect */}
-                                <div className="absolute inset-0 bg-primary/30 rounded-xl blur-xl opacity-0 group-hover:opacity-100 transition-opacity duration-500" />
-                            </div>
+                    {!collapsed && (
+                      <span className="truncate font-sans">{label}</span>
+                    )}
+                  </Link>
+                );
+              })}
+            </div>
+          </nav>
 
-                            {/* Logo Text */}
-                            <div className={`transition-all duration-300 ${collapsed ? 'w-0 opacity-0 overflow-hidden' : 'flex-1 min-w-0 opacity-100'}`}>
-                                <div
-                                    className="text-xl font-bold tracking-wider font-mono leading-tight"
-                                    style={{ textShadow: '0 0 25px rgba(255,107,44,0.4)' }}
-                                >
-                                    <span className="text-primary">DEEP</span>
-                                    <span style={{ color: 'var(--cyber-text)' }}>AUDIT</span>
-                                </div>
-                            </div>
-                        </Link>
+          {/* Footer Controls & AGPL Attribution */}
+          <div className="shrink-0 border-t border-border bg-surface-sunken p-2.5 space-y-2">
+            {/* Theme & Language Row */}
+            <div
+              className={cn(
+                "flex items-center",
+                collapsed ? "flex-col gap-1.5" : "gap-1.5"
+              )}
+            >
+              <ThemeToggle
+                collapsed={collapsed}
+                className={collapsed ? undefined : "flex-1 min-w-0"}
+              />
+              <LanguageToggle compact />
+            </div>
 
-                        {/* Collapse button */}
-                        <button
-                            className="hidden md:flex absolute -right-3 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md items-center justify-center hover:bg-primary hover:border-primary hover:text-white transition-all duration-300 shadow-sm"
-                            style={{
-                                background: 'var(--cyber-bg)',
-                                border: '1px solid var(--cyber-border)',
-                                color: 'var(--cyber-text-muted)',
-                                zIndex: 100
-                            }}
-                            onClick={() => setCollapsed(!collapsed)}
-                        >
-                            {collapsed ? (
-                                <ChevronRight className="w-3.5 h-3.5" />
-                            ) : (
-                                <ChevronLeft className="w-3.5 h-3.5" />
-                            )}
-                        </button>
-                    </div>
+            {/* Account Link */}
+            <Link
+              to="/account"
+              aria-current={isAccountActive ? "page" : undefined}
+              aria-label={collapsed ? translate("common:account") : undefined}
+              title={collapsed ? translate("common:account") : undefined}
+              onClick={() => setMobileOpen(false)}
+              className={cn(
+                "focus-ring relative flex items-center rounded-md text-sm transition-colors duration-150",
+                collapsed ? "justify-center h-9 w-full" : "gap-3 px-3 py-2",
+                isAccountActive
+                  ? "bg-surface-selected text-foreground font-medium"
+                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+              )}
+            >
+              {isAccountActive && (
+                <span
+                  aria-hidden="true"
+                  className="absolute left-0 top-1/2 -translate-y-1/2 h-4 w-0.5 rounded-r bg-primary"
+                />
+              )}
+              <UserCircle
+                className={cn(
+                  "h-[18px] w-[18px] shrink-0",
+                  isAccountActive ? "text-primary" : "text-current"
+                )}
+              />
+              {!collapsed && (
+                <span className="truncate font-sans">
+                  {translate("common:account")}
+                </span>
+              )}
+            </Link>
 
-                    {/* Navigation */}
-                    <nav className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden custom-scrollbar py-3 px-3 relative">
-                        <div className="space-y-1">
-                            {visibleRoutes.map((route) => {
-                                const isActive = location.pathname === route.path;
-                                return (
-                                    <Link
-                                        key={route.path}
-                                        to={route.path}
-                                        aria-current={isActive ? "page" : undefined}
-                                        className={`
-                                            focus-ring flex items-center gap-3 px-3 py-2 motion-safe:transition-all duration-300 group relative rounded-lg
-                                            ${isActive
-                                                ? 'bg-primary/15 border border-primary/40 shadow-[0_0_15px_rgba(255,107,44,0.1)]'
-                                                : 'border border-transparent hover:bg-card/60 hover:border-border/50'
-                                            }
-                                        `}
-                                        style={{
-                                            color: isActive ? 'hsl(var(--primary))' : 'var(--cyber-text-muted)'
-                                        }}
-                                        onClick={() => setMobileOpen(false)}
-                                        title={collapsed ? translate(route.titleKey) : undefined}
-                                        onMouseEnter={(e) => {
-                                            if (!isActive) {
-                                                e.currentTarget.style.color = 'var(--cyber-text)';
-                                            }
-                                        }}
-                                        onMouseLeave={(e) => {
-                                            if (!isActive) {
-                                                e.currentTarget.style.color = 'var(--cyber-text-muted)';
-                                            }
-                                        }}
-                                    >
-                                        {/* Active indicator */}
-                                        {isActive && (
-                                            <div className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-6 bg-primary rounded-r shadow-[0_0_8px_rgba(255,107,44,0.5)]" />
-                                        )}
-
-                                        {/* Icon */}
-                                        <span className={`
-                                            flex-shrink-0 transition-all duration-300 p-1.5 rounded-md
-                                            ${isActive ? 'bg-primary/20' : 'group-hover:bg-muted/50'}
-                                        `}>
-                                            {routeIcons[route.path] || <LayoutDashboard className="w-[18px] h-[18px]" />}
-                                        </span>
-
-                                        {/* Label */}
-                                        {!collapsed && (
-                                            <span className={`font-mono text-sm tracking-wide transition-all duration-300 ${isActive ? 'font-semibold' : 'font-medium'}`}>
-                                                {translate(route.titleKey)}
-                                            </span>
-                                        )}
-
-                                        {/* Hover indicator */}
-                                        {!isActive && !collapsed && (
-                                            <span className="absolute right-3 opacity-0 group-hover:opacity-100 transition-all duration-300 group-hover:translate-x-1">
-                                                <ChevronRight className="w-4 h-4 text-primary" />
-                                            </span>
-                                        )}
-                                    </Link>
-                                );
-                            })}
-                        </div>
-                    </nav>
-
-                    {/* Footer */}
-                    <div
-                        className="flex-shrink-0 p-3 space-y-1 relative"
-                        style={{
-                            background: 'var(--cyber-bg-elevated)',
-                            borderTop: '1px solid var(--cyber-border)'
-                        }}
-                    >
-                        {/* Top accent line */}
-                        <div className="absolute top-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-primary/20 to-transparent" />
-
-                        {/* Theme Toggle */}
-                        <div className={collapsed ? "flex flex-col items-center gap-1" : "flex items-center gap-2 px-1"}>
-                            <ThemeToggle collapsed={collapsed} iconsOnly className="min-w-0" />
-                            <LanguageToggle compact={collapsed} />
-                        </div>
-
-                        {/* Account Link */}
-                        <Link
-                            to="/account"
-                            className={`
-                                flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-300 group
-                                ${location.pathname === '/account'
-                                    ? 'bg-primary/15 border border-primary/40'
-                                    : 'border border-transparent hover:bg-card/60 hover:border-border/50'
-                                }
-                            `}
-                            style={{
-                                color: location.pathname === '/account' ? 'hsl(var(--primary))' : 'var(--cyber-text-muted)'
-                            }}
-                            onClick={() => setMobileOpen(false)}
-                            title={collapsed ? translate("common:account") : undefined}
-                        >
-                            <span className={`p-1.5 rounded-md transition-all duration-300 ${location.pathname === '/account' ? 'bg-primary/20' : 'group-hover:bg-muted/50'}`}>
-                                <UserCircle className="w-[18px] h-[18px] flex-shrink-0" />
-                            </span>
-                            {!collapsed && (
-                                <span className="font-mono text-sm">{translate("common:account")}</span>
-                            )}
-                        </Link>
-
-                        {/* GitHub & Status Row */}
-                        <div className={`flex items-center ${collapsed ? 'flex-col gap-2' : 'justify-between'} px-3 py-2`}>
-                            <a
-                                href="https://github.com/lintsinghua/DeepAudit"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="flex items-center gap-2 transition-all duration-300 group"
-                                style={{ color: 'var(--cyber-text-muted)' }}
-                                title="GitHub"
-                            >
-                                <Github className="w-[18px] h-[18px] group-hover:text-primary transition-colors" />
-                                {!collapsed && (
-                                    <span className="text-xs font-mono text-muted-foreground">v{version}</span>
-                                )}
-                            </a>
-
-                            {!collapsed && (
-                                <div className="flex items-center gap-2">
-                                    <div className="relative">
-                                        <div
-                                            className="w-2 h-2 rounded-full bg-emerald-400"
-                                            style={{ boxShadow: '0 0 8px rgba(52, 211, 153, 0.6)' }}
-                                        />
-                                        <div className="absolute inset-0 w-2 h-2 rounded-full bg-emerald-400 animate-ping opacity-50" />
-                                    </div>
-                                    <span className="text-xs font-mono text-emerald-500">{translate("common:uiOnline")}</span>
-                                </div>
-                            )}
-
-                            {collapsed && (
-                                <div className="relative">
-                                    <div
-                                        className="w-2 h-2 rounded-full bg-emerald-400"
-                                        style={{ boxShadow: '0 0 8px rgba(52, 211, 153, 0.6)' }}
-                                    />
-                                    <div className="absolute inset-0 w-2 h-2 rounded-full bg-emerald-400 animate-ping opacity-50" />
-                                </div>
-                            )}
-                        </div>
-                    </div>
+            {/* AGPL-3.0 Source & Legal Row */}
+            {collapsed ? (
+              <div className="flex justify-center pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setLegalOpen(true)}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                  title={`${branding.license} · ${translate("common:legalSourceCode", { defaultValue: "Source" })}`}
+                  aria-label={translate("common:legalNoticeTitle", {
+                    defaultValue: "License & Source Code",
+                  })}
+                >
+                  <Scale className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-1 whitespace-nowrap px-1 pt-1 text-[11px] text-muted-foreground">
+                <div className="flex items-center gap-1 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setLegalOpen(true)}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1 py-0.5 transition-colors hover:bg-surface-hover hover:text-foreground"
+                  >
+                    <Scale className="h-3 w-3 shrink-0" />
+                    <span className="font-mono">
+                      {translate("common:legalLicense", {
+                        defaultValue: branding.license,
+                      })}
+                    </span>
+                  </button>
+                  {branding.sourceRepoUrl ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <a
+                        href={branding.sourceRepoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1 py-0.5 transition-colors hover:bg-surface-hover hover:text-foreground"
+                      >
+                        <span>
+                          {translate("common:legalSourceCode", {
+                            defaultValue: "Source",
+                          })}
+                        </span>
+                        <ArrowUpRight className="h-3 w-3 shrink-0" />
+                      </a>
+                    </>
+                  ) : null}
                 </div>
-            </aside>
-        </>
-    );
+                <span className="shrink-0 whitespace-nowrap font-mono tabular-nums text-muted-foreground/80">
+                  v{version}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      <LegalNoticeDialog open={legalOpen} onOpenChange={setLegalOpen} />
+    </>
+  );
 }

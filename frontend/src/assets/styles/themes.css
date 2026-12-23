@@ -1,0 +1,281 @@
+/*
+ * ShadowLens 4-Theme Design System Tokens
+ * Single source of truth: [data-theme="obsidian" | "tactical" | "arcade" | "daylight"]
+ * All color tokens use bare HSL channels (H S% L%) for alpha-modifier compatibility.
+ */
+
+@layer base {
+  /* ====== Shared Typography & Semantic Aliases ====== */
+  :root,
+  [data-theme] {
+    --font-ui: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    --font-code: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --font-display: var(--font-ui);
+
+    --card-foreground: var(--foreground);
+    --popover: var(--surface-raised);
+    --popover-foreground: var(--foreground);
+    --secondary: var(--surface-raised);
+    --secondary-foreground: var(--foreground);
+    --accent: var(--surface-hover);
+    --accent-foreground: var(--foreground);
+    --muted: var(--surface-sunken);
+    --ring: var(--primary);
+    --input: var(--border);
+    --destructive: var(--severity-critical);
+    --destructive-foreground: var(--primary-foreground);
+    --success: var(--diff-add);
+    --success-foreground: var(--primary-foreground);
+    --warning: var(--severity-medium);
+    --warning-foreground: var(--primary-foreground);
+    --code-background: var(--surface-sunken);
+    --code-foreground: var(--foreground);
+    --chart-1: var(--primary);
+    --chart-2: var(--brand-secondary);
+    --chart-grid: var(--border);
+    --logo-focus: hsl(var(--brand-secondary));
+
+    --shadow-focus: 0 0 0 2px hsl(var(--background)), 0 0 0 4px hsl(var(--ring) / 0.45);
+    --glow-primary: 0 0 18px hsl(var(--primary) / 0.18);
+    --glow-success: 0 0 18px hsl(var(--success) / 0.18);
+    --glow-accent: 0 0 18px hsl(var(--brand-secondary) / 0.18);
+    --glow-cyan: 0 0 18px hsl(var(--brand-secondary) / 0.18);
+    --glow-red: 0 0 18px hsl(var(--severity-critical) / 0.18);
+  }
+
+  /* ====== Theme 1: Obsidian Precision (Default) ====== */
+  :root,
+  [data-theme="obsidian"] {
+    color-scheme: dark;
+
+    --background: 223 24% 6%;
+    --surface-sunken: 220 27% 4%;
+    --card: 224 23% 9%;
+    --surface-raised: 224 23% 13%;
+    --surface-hover: 223 22% 16%;
+    --surface-selected: 232 32% 19%;
+
+    --border: 223 18% 19%;
+    --border-strong: 223 18% 31%;
+
+    --foreground: 224 31% 93%;
+    --muted-foreground: 220 18% 67%;
+
+    --primary: 231 100% 80%;
+    --primary-foreground: 229 50% 13%;
+    --brand-secondary: 189 79% 70%;
+
+    --severity-critical: 352 100% 72%;
+    --severity-high: 22 100% 71%;
+    --severity-medium: 44 76% 67%;
+    --severity-low: 213 100% 76%;
+    --severity-info: 219 21% 73%;
+
+    --diff-add: 147 52% 69%;
+    --diff-add-bg: 155 30% 12%;
+    --diff-remove: 353 79% 77%;
+    --diff-remove-bg: 350 31% 15%;
+
+    --chart-3: 42 82% 68%;
+    --chart-4: 333 72% 73%;
+    --chart-5: 153 52% 62%;
+
+    --radius: 8px;
+    --radius-panel: 10px;
+    --radius-control: 7px;
+
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.35);
+    --shadow-md: 0 4px 14px rgb(0 0 0 / 0.4);
+    --shadow-lg: 0 10px 30px rgb(0 0 0 / 0.5);
+    --shadow-panel: 0 4px 20px rgb(0 0 0 / 0.35);
+    --shadow-primary: 0 1px 2px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.16);
+
+    --theme-decoration-display: none;
+    --theme-decoration-size: 0px;
+    --theme-grid-opacity: 0;
+
+    --brand-backdrop-image: url("/images/backdrops/obsidian.jpg");
+    --brand-backdrop-scrim: radial-gradient(
+      ellipse at 50% 40%,
+      hsl(223 24% 6% / 0.52) 0%,
+      hsl(223 24% 6% / 0.84) 100%
+    );
+  }
+
+  /* ====== Theme 2: Stealth Tactical HUD ====== */
+  [data-theme="tactical"] {
+    color-scheme: dark;
+
+    --background: 212 52% 6%;
+    --surface-sunken: 215 55% 4%;
+    --card: 210 48% 9%;
+    --surface-raised: 208 45% 13%;
+    --surface-hover: 203 44% 16%;
+    --surface-selected: 183 47% 15%;
+
+    --border: 203 38% 20%;
+    --border-strong: 201 35% 33%;
+
+    --foreground: 199 46% 92%;
+    --muted-foreground: 203 23% 66%;
+
+    --primary: 171 77% 64%;
+    --primary-foreground: 174 71% 8%;
+    --brand-secondary: 104 66% 73%;
+
+    --severity-critical: 353 100% 74%;
+    --severity-high: 20 100% 73%;
+    --severity-medium: 49 72% 68%;
+    --severity-low: 202 84% 73%;
+    --severity-info: 203 27% 71%;
+
+    --diff-add: 147 52% 69%;
+    --diff-add-bg: 164 35% 12%;
+    --diff-remove: 353 79% 77%;
+    --diff-remove-bg: 350 29% 14%;
+
+    --chart-3: 43 82% 69%;
+    --chart-4: 270 70% 77%;
+    --chart-5: 211 85% 73%;
+
+    --radius: 4px;
+    --radius-panel: 4px;
+    --radius-control: 4px;
+
+    --shadow-sm: 0 1px 2px rgb(0 8 16 / 0.45);
+    --shadow-md: 0 4px 14px rgb(0 8 16 / 0.5);
+    --shadow-lg: 0 10px 28px rgb(0 8 16 / 0.6);
+    --shadow-panel: 0 2px 16px rgb(0 8 16 / 0.45);
+    --shadow-primary: 0 0 0 1px hsl(171 77% 64% / 0.35), 0 2px 10px hsl(171 77% 64% / 0.16);
+
+    --theme-decoration-display: block;
+    --theme-decoration-size: 7px;
+    --theme-grid-opacity: 0.025;
+
+    --brand-backdrop-image: url("/images/backdrops/tactical.jpg");
+    --brand-backdrop-scrim: radial-gradient(
+      ellipse at 50% 40%,
+      hsl(212 52% 6% / 0.48) 0%,
+      hsl(212 52% 6% / 0.82) 100%
+    );
+  }
+
+  /* ====== Theme 3: Midnight Arcade ====== */
+  [data-theme="arcade"] {
+    color-scheme: dark;
+
+    --background: 249 42% 9%;
+    --surface-sunken: 252 48% 6%;
+    --card: 252 38% 13%;
+    --surface-raised: 255 36% 17%;
+    --surface-hover: 259 32% 21%;
+    --surface-selected: 263 36% 25%;
+
+    --border: 257 29% 29%;
+    --border-strong: 257 30% 47%;
+
+    --foreground: 258 100% 96%;
+    --muted-foreground: 258 29% 75%;
+
+    --primary: 260 100% 83%;
+    --primary-foreground: 265 56% 14%;
+    --brand-secondary: 185 83% 69%;
+
+    --severity-critical: 345 100% 75%;
+    --severity-high: 20 100% 75%;
+    --severity-medium: 45 84% 71%;
+    --severity-low: 206 100% 76%;
+    --severity-info: 257 36% 77%;
+
+    --diff-add: 147 52% 69%;
+    --diff-add-bg: 157 25% 15%;
+    --diff-remove: 353 79% 77%;
+    --diff-remove-bg: 342 28% 19%;
+
+    --chart-3: 45 88% 72%;
+    --chart-4: 329 82% 75%;
+    --chart-5: 151 64% 68%;
+
+    --radius: 3px;
+    --radius-panel: 3px;
+    --radius-control: 2px;
+
+    --shadow-sm: 1px 1px 0 rgb(7 4 17 / 0.7);
+    --shadow-md: 2px 2px 0 rgb(7 4 17 / 0.75);
+    --shadow-lg: 4px 4px 0 rgb(7 4 17 / 0.8);
+    --shadow-panel: 2px 2px 0 rgb(7 4 17 / 0.75);
+    --shadow-primary: 0 3px 0 hsl(261 36% 50%);
+
+    --theme-decoration-display: block;
+    --theme-decoration-size: 6px;
+    --theme-grid-opacity: 0.03;
+
+    /* Pixel display accent strictly scoped to display headings/wordmark — never body/code */
+    --font-display: "ArkPixel", var(--font-code);
+
+    --brand-backdrop-image: url("/images/backdrops/arcade.jpg");
+    --brand-backdrop-scrim: radial-gradient(
+      ellipse at 50% 40%,
+      hsl(249 42% 9% / 0.44) 0%,
+      hsl(249 42% 9% / 0.78) 100%
+    );
+  }
+
+  /* ====== Theme 4: Daylight Precision ====== */
+  [data-theme="daylight"] {
+    color-scheme: light;
+
+    --background: 225 29% 97%;
+    --surface-sunken: 214 26% 95%;
+    --card: 0 0% 100%;
+    --surface-raised: 0 0% 100%;
+    --surface-hover: 216 38% 95%;
+    --surface-selected: 232 80% 95%;
+
+    --border: 217 23% 89%;
+    --border-strong: 217 18% 72%;
+
+    --foreground: 221 29% 13%;
+    --muted-foreground: 218 15% 41%;
+
+    --primary: 232 55% 52%;
+    --primary-foreground: 0 0% 100%;
+    --brand-secondary: 189 89% 29%;
+
+    --severity-critical: 351 67% 42%;
+    --severity-high: 18 80% 35%;
+    --severity-medium: 42 100% 25%;
+    --severity-low: 214 76% 39%;
+    --severity-info: 216 17% 39%;
+
+    --diff-add: 153 63% 23%;
+    --diff-add-bg: 141 49% 93%;
+    --diff-remove: 351 55% 41%;
+    --diff-remove-bg: 353 82% 96%;
+
+    --chart-3: 38 85% 33%;
+    --chart-4: 334 65% 40%;
+    --chart-5: 149 59% 30%;
+
+    --radius: 8px;
+    --radius-panel: 10px;
+    --radius-control: 7px;
+
+    --shadow-sm: 0 1px 2px rgb(20 30 50 / 0.05);
+    --shadow-md: 0 2px 6px rgb(20 30 50 / 0.07);
+    --shadow-lg: 0 8px 24px rgb(20 30 50 / 0.1);
+    --shadow-panel: 0 1px 3px rgb(20 30 50 / 0.06);
+    --shadow-primary: 0 1px 2px rgb(20 30 50 / 0.12);
+
+    --theme-decoration-display: none;
+    --theme-decoration-size: 0px;
+    --theme-grid-opacity: 0;
+
+    --brand-backdrop-image: url("/images/backdrops/daylight.jpg");
+    --brand-backdrop-scrim: radial-gradient(
+      ellipse at 50% 40%,
+      hsl(225 29% 97% / 0.45) 0%,
+      hsl(225 29% 97% / 0.78) 100%
+    );
+  }
+}

@@ -1,49 +1,57 @@
 /**
- * Login Page
- * Cyberpunk Terminal Aesthetic
+ * ShadowLens Login Page
+ * Centered optical authentication card over theme-aware backdrop
  */
 
-import { LanguageToggle } from "@/components/ui/language-toggle";
+import { useState, useEffect, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { useState, FormEvent, useEffect } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
+import { toast } from "sonner";
+import { Lock, Mail, Scale, ArrowUpRight } from "lucide-react";
 import { useAuth } from "@/shared/context/AuthContext";
 import { apiClient, safeReturnTo } from "@/shared/api/serverClient";
+import { useBranding } from "@/shared/config/branding";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
-import { toast } from "sonner";
-import { Lock, Mail, Terminal, Shield, Fingerprint, Cpu } from "lucide-react";
+import { LanguageToggle } from "@/components/ui/language-toggle";
+import { ThemeToggleCompact } from "@/components/ui/theme-toggle";
+import {
+  ShadowLensLogo,
+  ShadowLensWordmark,
+} from "@/assets/brand/ShadowLensLogo";
+import { LegalNoticeDialog } from "@/components/legal/LegalNoticeDialog";
 import { version } from "../../package.json";
 
 export default function Login() {
   const { t: translate } = useTranslation();
+  const branding = useBranding();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(false);
-  const [registrationEnabled, setRegistrationEnabled] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [legalOpen, setLegalOpen] = useState(false);
+  const registrationEnabled = branding.publicRegistrationEnabled;
   const navigate = useNavigate();
   const location = useLocation();
   const { login, isAuthenticated } = useAuth();
 
   const previous = location.state?.from;
-  const from = safeReturnTo(new URLSearchParams(location.search).get("returnTo"))
-    ?? safeReturnTo(previous && previous.pathname + (previous.search || "") + (previous.hash || ""))
-    ?? "/";
+  const from =
+    safeReturnTo(new URLSearchParams(location.search).get("returnTo")) ??
+    safeReturnTo(
+      previous &&
+        previous.pathname + (previous.search || "") + (previous.hash || "")
+    ) ??
+    "/";
 
   useEffect(() => {
-    const controller = new AbortController();
-    apiClient.get("/config/defaults", { signal: controller.signal })
-      .then(({ data }) => setRegistrationEnabled(data.publicRegistrationEnabled !== false))
-      .catch(() => {});
     const savedEmail = localStorage.getItem("remembered_email");
     if (savedEmail) {
       setEmail(savedEmail);
       setRememberMe(true);
     }
-    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -82,12 +90,16 @@ export default function Login() {
     } catch (error: any) {
       const detail = error.response?.data?.detail;
       if (Array.isArray(detail)) {
-        const messages = detail.map((err: any) => err.msg || err.message || JSON.stringify(err)).join('; ');
+        const messages = detail
+          .map((err: any) => err.msg || err.message || JSON.stringify(err))
+          .join("; ");
         toast.error(messages || translate("auth:signInFailed"));
-      } else if (detail && typeof detail === 'object') {
+      } else if (detail && typeof detail === "object") {
         toast.error(detail.msg || detail.message || JSON.stringify(detail));
       } else {
-        toast.error(detail || translate("auth:signInFailedCheckYourEmailAndPassword"));
+        toast.error(
+          detail || translate("auth:signInFailedCheckYourEmailAndPassword")
+        );
       }
     } finally {
       setLoading(false);
@@ -95,208 +107,160 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center cyber-bg-elevated relative overflow-hidden">
-      {/* Scanline overlay */}
-      <div className="absolute inset-0 pointer-events-none z-20">
-        <div
-          className="absolute inset-0"
-          style={{
-            backgroundImage: "repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.1) 2px, rgba(0,0,0,0.1) 4px)",
-          }}
-        />
-      </div>
-
-      {/* Vignette effect */}
-      <div
-        className="absolute inset-0 pointer-events-none z-10"
-        style={{
-          background: "radial-gradient(ellipse at center, transparent 0%, transparent 50%, rgba(0,0,0,0.5) 100%)",
-        }}
-      />
-
-      {/* Grid background */}
-      <div
-        className="absolute inset-0 opacity-[0.03]"
-        style={{
-          backgroundImage: `
-            linear-gradient(rgba(255,107,44,0.5) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(255,107,44,0.5) 1px, transparent 1px)
-          `,
-          backgroundSize: "32px 32px",
-        }}
-      />
-
-      {/* Corner Decorations */}
-      <div className="absolute top-4 left-4 text-sm font-mono text-muted-foreground z-30 space-y-1">
-        <div className="flex items-center gap-2">
-          <Terminal className="w-4 h-4" />
-          <span>SYS_ID: 0x84F2</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <Shield className="w-4 h-4" />
-          <span>ENCRYPT: AES-256</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <Fingerprint className="w-4 h-4" />
-          <span>AUTH: READY</span>
-        </div>
-      </div>
-
-      <div className="absolute top-4 right-4 text-sm font-mono text-muted-foreground text-right z-30 space-y-1">
+    <div className="min-h-screen brand-backdrop flex flex-col justify-between px-4 py-5 relative overflow-hidden">
+      {/* Top Controls */}
+      <header className="relative z-10 flex w-full items-center justify-end gap-2">
+        <ThemeToggleCompact />
         <LanguageToggle compact />
-        <div>SECURE_CONN: TRUE</div>
-        <div>PORT: 443</div>
-        <div>TLS: 1.3</div>
-      </div>
+      </header>
 
-      <div className="absolute bottom-4 left-4 text-sm font-mono text-muted-foreground z-30">
-        DEEPAUDIT_AUTH_v4
-      </div>
-
-      <div className="absolute bottom-4 right-4 text-sm font-mono text-muted-foreground z-30">
-        {new Date().toISOString().split("T")[0]}
-      </div>
-
-      {/* Main Card */}
-      <div className="w-full max-w-md relative z-30 px-4">
-        {/* Logo & Title */}
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center p-3 cyber-dialog border border-border/60 rounded-lg mb-6"
-               style={{ boxShadow: '0 0 30px rgba(255,107,44,0.1)' }}>
-            <img
-              src="/logo_deepaudit.png"
-              alt="DeepAudit"
-              className="w-14 h-14 object-contain"
-            />
+      {/* Centered Optical Auth Card */}
+      <main className="relative z-10 mx-auto my-auto w-full max-w-[400px] py-8">
+        <div className="mb-7 flex flex-col items-center text-center">
+          <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-xl border border-border bg-card/90 shadow-panel backdrop-blur-md">
+            <ShadowLensLogo variant="standard" size={34} />
           </div>
-          <div
-            className="text-3xl font-bold tracking-wider mb-2 font-mono"
-            style={{ textShadow: "0 0 30px rgba(255,107,44,0.5), 0 0 60px rgba(255,107,44,0.3)" }}
-          >
-            <span className="text-primary">DEEP</span>
-            <span className="text-foreground">AUDIT</span>
-          </div>
-          <p className="text-base font-mono text-muted-foreground">
+          <ShadowLensWordmark className="text-2xl items-center" />
+          <p className="mt-2 text-sm text-muted-foreground">
             {translate("common:uiAutonomousSecurityAgent")}
           </p>
         </div>
 
-        {/* Login Form Card */}
-        <div className="cyber-dialog border border-border/60 rounded-lg overflow-hidden"
-             style={{ boxShadow: '0 4px 30px rgba(0,0,0,0.5)' }}>
-          {/* Card Header */}
-          <div className="flex items-center gap-2 px-4 py-3 cyber-bg-elevated border-b border-border">
-            <div className="flex items-center gap-1.5">
-              <div className="w-3 h-3 rounded-full bg-red-500/80" />
-              <div className="w-3 h-3 rounded-full bg-yellow-500/80" />
-              <div className="w-3 h-3 rounded-full bg-green-500/80" />
-            </div>
-            <span className="ml-2 font-mono text-sm text-muted-foreground tracking-wider">
-              authentication@deepaudit
-            </span>
-          </div>
-
-          <div className="p-6">
-            <form onSubmit={handleSubmit} className="flex flex-col gap-5">
-              <div className="space-y-2">
-                <Label
-                  htmlFor="email"
-                  className="font-mono text-sm text-muted-foreground uppercase tracking-wider"
-                >
-                  {translate("auth:emailAddress")}
-                </Label>
-                <div className="relative">
-                  <Input
-                    id="email"
-                    type="email"
-                    placeholder="your@email.com"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    required
-                    className="h-12 pl-11 font-mono cyber-bg-elevated border-border/50 text-foreground placeholder:text-muted-foreground focus:border-primary/50 focus:ring-0"
-                  />
-                  <Mail className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <Label
-                  htmlFor="password"
-                  className="font-mono text-sm text-muted-foreground uppercase tracking-wider"
-                >
-                  {translate("auth:password")}
-                </Label>
-                <div className="relative">
-                  <Input
-                    id="password"
-                    type="password"
-                    placeholder="••••••••"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                    className="h-12 pl-11 font-mono cyber-bg-elevated border-border/50 text-foreground placeholder:text-muted-foreground focus:border-primary/50 focus:ring-0"
-                  />
-                  <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <Checkbox
-                    id="remember"
-                    checked={rememberMe}
-                    onCheckedChange={(checked) =>
-                      setRememberMe(checked as boolean)
-                    }
-                    className="border-border data-[state=checked]:bg-primary data-[state=checked]:border-primary"
-                  />
-                  <Label
-                    htmlFor="remember"
-                    className="text-base font-mono text-muted-foreground cursor-pointer"
-                  >
-                    {translate("auth:rememberMe")}
-                  </Label>
-                </div>
-              </div>
-
-              <Button
-                type="submit"
-                className="w-full h-12 text-base font-bold uppercase tracking-wider bg-primary hover:bg-primary/90 text-primary-foreground border border-primary/50 transition-all"
-                style={{ boxShadow: '0 0 20px rgba(255,107,44,0.3)' }}
-                disabled={loading}
+        <div className="rounded-[var(--radius-panel)] border border-border bg-card/95 p-6 shadow-panel backdrop-blur-md sm:p-7">
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <div className="space-y-1.5">
+              <Label
+                htmlFor="email"
+                className="font-sans text-xs font-medium text-muted-foreground"
               >
-                {loading ? (
-                  <span className="flex items-center gap-2">
-                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    {translate("auth:verifying")}
-                  </span>
-                ) : (
-                  translate("auth:signIn")
-                )}
-              </Button>
-            </form>
+                {translate("auth:emailAddress")}
+              </Label>
+              <div className="relative">
+                <Input
+                  id="email"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="your@email.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  className="h-10 pl-10 font-sans text-sm bg-surface-sunken border-border text-foreground placeholder:text-muted-foreground"
+                />
+                <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              </div>
+            </div>
 
-            {registrationEnabled && <div className="mt-6 pt-5 border-t border-border text-center">
-              <p className="text-base font-mono text-muted-foreground">
+            <div className="space-y-1.5">
+              <Label
+                htmlFor="password"
+                className="font-sans text-xs font-medium text-muted-foreground"
+              >
+                {translate("auth:password")}
+              </Label>
+              <div className="relative">
+                <Input
+                  id="password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  className="h-10 pl-10 font-sans text-sm bg-surface-sunken border-border text-foreground placeholder:text-muted-foreground"
+                />
+                <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-0.5">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="remember"
+                  checked={rememberMe}
+                  onCheckedChange={(checked) => setRememberMe(checked === true)}
+                  className="h-4 w-4 border-border data-[state=checked]:bg-primary data-[state=checked]:border-primary data-[state=checked]:text-primary-foreground"
+                />
+                <Label
+                  htmlFor="remember"
+                  className="cursor-pointer font-sans text-sm font-normal text-muted-foreground"
+                >
+                  {translate("auth:rememberMe")}
+                </Label>
+              </div>
+            </div>
+
+            <Button
+              type="submit"
+              className="mt-1 h-10 w-full bg-primary font-sans text-sm font-semibold text-primary-foreground shadow-primary transition-colors hover:bg-primary/90"
+              disabled={loading}
+            >
+              {loading ? (
+                <span className="inline-flex items-center gap-2">
+                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground/30 border-t-primary-foreground" />
+                  {translate("auth:verifying")}
+                </span>
+              ) : (
+                translate("auth:signIn")
+              )}
+            </Button>
+          </form>
+
+          {registrationEnabled && (
+            <div className="mt-5 border-t border-border pt-4 text-center">
+              <p className="text-sm text-muted-foreground">
                 {translate("auth:noAccountYet")}{" "}
-                <span
-                  className="text-primary font-bold cursor-pointer hover:underline"
+                <button
+                  type="button"
+                  className="font-medium text-primary hover:underline focus-ring rounded-sm"
                   onClick={() => navigate("/register")}
                 >
                   {translate("auth:registerNow")}
-                </span>
+                </button>
               </p>
-            </div>}
-          </div>
+            </div>
+          )}
         </div>
+      </main>
 
-        {/* Version Info */}
-        <div className="mt-6 text-center">
-          <p className="font-mono text-sm text-muted-foreground uppercase">
-            {translate("common:uiVersion")} {version}
-          </p>
-        </div>
-      </div>
+      {/* Bottom AGPL-3.0 & Source Footer */}
+      <footer className="relative z-10 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <button
+          type="button"
+          onClick={() => setLegalOpen(true)}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-surface-hover hover:text-foreground"
+        >
+          <Scale className="h-3.5 w-3.5" />
+          <span className="font-mono">
+            {translate("common:legalLicense", {
+              defaultValue: branding.license,
+            })}
+          </span>
+        </button>
+        {branding.sourceRepoUrl ? (
+          <>
+            <span aria-hidden="true">·</span>
+            <a
+              href={branding.sourceRepoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors hover:bg-surface-hover hover:text-foreground"
+            >
+              <span>
+                {translate("common:legalSourceCode", {
+                  defaultValue: "Source",
+                })}
+              </span>
+              <ArrowUpRight className="h-3 w-3" />
+            </a>
+          </>
+        ) : null}
+        <span aria-hidden="true">·</span>
+        <span className="font-mono tabular-nums">
+          {translate("common:uiVersion")} {version}
+        </span>
+      </footer>
+
+      <LegalNoticeDialog open={legalOpen} onOpenChange={setLegalOpen} />
     </div>
   );
 }

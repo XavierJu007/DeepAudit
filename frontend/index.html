@@ -1,22 +1,44 @@
 <!DOCTYPE html>
-<html lang="en" translate="no" class="notranslate">
+<html lang="zh-CN" data-theme="obsidian" translate="no" class="notranslate">
 
 <head>
   <meta charset="UTF-8" />
   <meta name="google" content="notranslate" />
-  <link rel="icon" type="image/png" href="/logo_deepaudit.png" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DeepAudit</title>
+  <title>ShadowLens</title>
 
-  <!-- Terminal Retro & Cassette Futurism Typography -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+  <style>
+    html[data-theme="obsidian"] { background: #0c0e13; color-scheme: dark; }
+    html[data-theme="tactical"] { background: #070f17; color-scheme: dark; }
+    html[data-theme="arcade"] { background: #100d21; color-scheme: dark; }
+    html[data-theme="daylight"] { background: #f5f6fa; color-scheme: light; }
+  </style>
+  <script>
+    (function () {
+      var k = "shadowlens-theme", v = ["obsidian", "tactical", "arcade", "daylight"];
+      try {
+        var t = localStorage.getItem(k);
+        if (t && v.indexOf(t) !== -1) document.documentElement.setAttribute("data-theme", t);
+        else if (t) localStorage.removeItem(k);
+      } catch (e) {}
+    })();
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@400;500;600;700;800&family=Rajdhani:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap"
-    rel="stylesheet">
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
 </head>
 
-<body class="dark:bg-gray-900">
+<body>
   <div id="root"></div>
   <script type="module" src="/src/app/main.tsx"></script>
 </body>

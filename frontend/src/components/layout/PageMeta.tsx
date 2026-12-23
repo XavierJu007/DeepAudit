@@ -16,29 +16,33 @@ interface AppWrapperProps {
 }
 
 export function AppWrapper({ children }: AppWrapperProps) {
-  return (
-    <HelmetProvider>
-      {children}
-    </HelmetProvider>
-  );
+  return <HelmetProvider>{children}</HelmetProvider>;
 }
 
 export default function PageMeta({
-  title, titleKey,
+  title,
+  titleKey,
   description,
   keywords,
   image = "/images/logo.png",
-  url = window.location.href
+  url = window.location.href,
 }: PageMetaProps) {
   const { t } = useTranslation();
   const pageTitle = titleKey ? t(titleKey) : title;
-  const fullTitle = pageTitle && pageTitle !== "DeepAudit" ? `${pageTitle} - DeepAudit` : "DeepAudit";
-  description ??= t("common:aiPoweredCodeAuditingForSecurityPerformanceAndCode");
-  keywords ??= t("common:codeAuditCodeQualityAiAnalysisSecurityTestingPerformance");
+  const fullTitle =
+    pageTitle && pageTitle !== "ShadowLens"
+      ? `${pageTitle} - ShadowLens`
+      : "ShadowLens";
+  description ??= t(
+    "common:aiPoweredCodeAuditingForSecurityPerformanceAndCode"
+  );
+  keywords ??= t(
+    "common:codeAuditCodeQualityAiAnalysisSecurityTestingPerformance"
+  );
 
   return (
     <Helmet>
-      {/* 基本信息 */}
+      {/* Basic Metadata */}
       <title>{fullTitle}</title>
       <meta name="description" content={description} />
       <meta name="keywords" content={keywords} />
@@ -49,7 +53,7 @@ export default function PageMeta({
       <meta property="og:image" content={image} />
       <meta property="og:url" content={url} />
       <meta property="og:type" content="website" />
-      <meta property="og:site_name" content="DeepAudit" />
+      <meta property="og:site_name" content="ShadowLens" />
 
       {/* Twitter Card */}
       <meta name="twitter:card" content="summary_large_image" />
@@ -57,9 +61,9 @@ export default function PageMeta({
       <meta name="twitter:description" content={description} />
       <meta name="twitter:image" content={image} />
 
-      {/* 其他 */}
+      {/* Indexing */}
       <meta name="robots" content="index, follow" />
-      <meta name="author" content="DeepAudit" />
+      <meta name="author" content="ShadowLens" />
       <link rel="canonical" href={url} />
     </Helmet>
   );

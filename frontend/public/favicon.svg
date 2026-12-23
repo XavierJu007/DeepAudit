@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
+  <rect width="40" height="40" rx="9" fill="#0d111a" />
+  <rect x="0.75" y="0.75" width="38.5" height="38.5" rx="8.25" stroke="#283147" stroke-width="1.5" />
+  <g transform="translate(4 4) scale(0.8)">
+    <!-- Broken outer optical aperture ring with opposing 45° diagonal notches -->
+    <path
+      d="M 6.71 30.60 A 17 17 0 0 1 30.60 6.71 L 28.04 9.28 A 13.4 13.4 0 0 0 9.28 28.04 Z"
+      fill="#9aa9ff"
+    />
+    <path
+      d="M 33.29 9.40 A 17 17 0 0 1 9.40 33.29 L 11.96 30.72 A 13.4 13.4 0 0 0 30.72 11.96 Z"
+      fill="#9aa9ff"
+    />
+    <!-- Inner offset refraction crescent arc -->
+    <path
+      d="M 20 10.2 A 9.8 9.8 0 1 0 29.8 20 A 8.95 8.95 0 1 1 20 10.2 Z"
+      fill="#d6deff"
+      fill-opacity="0.88"
+    />
+    <!-- 4-point center optical focus star -->
+    <path
+      d="M 20 14.2 Q 20.8 19.2 25.8 20 Q 20.8 20.8 20 25.8 Q 19.2 20.8 14.2 20 Q 19.2 19.2 20 14.2 Z"
+      fill="#76e0f0"
+    />
+  </g>
+</svg>

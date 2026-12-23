@@ -12,20 +12,21 @@ import { AdminRoute } from "./AdminRoute";
 import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import NotFound from "@/pages/NotFound";
+import { getColorMode } from "@/shared/config/themes";
 
 function ThemeToaster() {
-  const { resolvedTheme } = useTheme();
+  const { theme, forcedTheme } = useTheme();
   return (
     <Toaster
-      theme={resolvedTheme === "light" || resolvedTheme === "dark" ? resolvedTheme : "system"}
+      theme={getColorMode(forcedTheme ?? theme)}
       position="bottom-right"
       richColors
       toastOptions={{
-        className: "font-mono",
+        className: "font-sans",
         style: {
-          "--normal-bg": "var(--cyber-bg-elevated)",
-          "--normal-text": "var(--cyber-text)",
-          "--normal-border": "var(--cyber-border)",
+          "--normal-bg": "hsl(var(--popover))",
+          "--normal-text": "hsl(var(--popover-foreground))",
+          "--normal-border": "hsl(var(--border))",
           "--border-radius": "var(--radius)",
         } as CSSProperties,
       }}
@@ -38,13 +39,20 @@ function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
 
   return (
-    <div className="min-h-screen gradient-bg">
+    <div className="min-h-screen bg-background text-foreground">
       <Sidebar collapsed={collapsed} setCollapsed={setCollapsed} />
       <main
-        className={`transition-all duration-300 min-h-screen ${collapsed ? "md:ml-20" : "md:ml-64"
-          }`}
+        className={`transition-all duration-200 min-h-screen ${
+          collapsed ? "md:ml-16" : "md:ml-60"
+        }`}
       >
-        <Suspense fallback={<div role="status" className="p-6 text-muted-foreground">{translate("common:uiLoading")}</div>}>
+        <Suspense
+          fallback={
+            <div role="status" className="p-6 text-muted-foreground">
+              {translate("common:uiLoading")}
+            </div>
+          }
+        >
           <Outlet />
         </Suspense>
       </main>

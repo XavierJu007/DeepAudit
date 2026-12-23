@@ -18,10 +18,10 @@ it("normalizes regional languages and updates live controls, metadata and utilit
   expect(document.documentElement.lang).toBe("en");
   expect(localStorage.getItem("deepaudit_ui_lang")).toBe("en");
   expect(screen.getByRole("button", { name: "EN" })).toHaveAttribute("aria-pressed", "true");
-  await waitFor(() => expect(document.title).toBe("Projects - DeepAudit"));
+  await waitFor(() => expect(document.title).toBe("Projects - ShadowLens"));
   expect(severityLabels.critical).toBe("Critical");
   await user.click(screen.getByRole("button", { name: "中文" }));
-  await waitFor(() => expect(document.title).toBe("项目管理 - DeepAudit"));
+  await waitFor(() => expect(document.title).toBe("项目管理 - ShadowLens"));
   await act(() => i18n.changeLanguage("en-GB"));
   expect(i18n.resolvedLanguage).toBe("en");
 });

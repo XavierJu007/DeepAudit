@@ -10,6 +10,7 @@ import { installDomPatch } from "@/shared/utils/domPatch";
 import "@/shared/utils/fetchWrapper"; // 初始化fetch拦截器
 import { loadRuntimeConfig } from "@/shared/config/runtimeConfig";
 import { apiClient } from "@/shared/api/serverClient";
+import { DEFAULT_THEME, THEME_STORAGE_KEY, THEMES } from "@/shared/config/themes";
 
 async function main() {
   installDomPatch();
@@ -18,10 +19,13 @@ async function main() {
     <StrictMode>
       <ErrorBoundary>
         <ThemeProvider
-          attribute="class"
-          defaultTheme="dark"
-          enableSystem
-          disableTransitionOnChange={false}
+          attribute="data-theme"
+          themes={[...THEMES]}
+          defaultTheme={DEFAULT_THEME}
+          storageKey={THEME_STORAGE_KEY}
+          enableSystem={false}
+          enableColorScheme={false}
+          disableTransitionOnChange
         >
           <AppWrapper>
             <App />

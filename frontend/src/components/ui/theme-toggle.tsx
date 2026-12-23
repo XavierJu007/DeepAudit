@@ -1,199 +1,257 @@
 /**
- * Theme Toggle Component
- * Cyberpunk-styled theme switcher with smooth animations
+ * Theme Selector Component
+ * Radix DropdownMenu 4-theme switcher for ShadowLens
+ * (Obsidian Precision / Stealth Tactical HUD / Midnight Arcade / Daylight Precision)
  */
 
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useTheme } from "next-themes";
-import { useEffect, useState, useCallback } from "react";
-import { Sun, Moon, Monitor } from "lucide-react";
+import { Check, ChevronDown, Palette } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { cn } from "@/shared/utils/utils";
+import {
+  DEFAULT_THEME,
+  THEME_META,
+  THEMES,
+  isValidTheme,
+  type ThemeName,
+} from "@/shared/config/themes";
 
 interface ThemeToggleProps {
   collapsed?: boolean;
   iconsOnly?: boolean;
   className?: string;
+  align?: "start" | "center" | "end";
+  side?: "top" | "right" | "bottom" | "left";
 }
 
-// Enable smooth theme transition
-const enableTransition = () => {
-  const html = document.documentElement;
-  html.classList.add('theme-transition');
-
-  // Remove transition class after animation completes
-  setTimeout(() => {
-    html.classList.remove('theme-transition');
-  }, 280);
-};
-
-export function ThemeToggle({ collapsed = false, iconsOnly = false, className }: ThemeToggleProps) {
-  const { t: translate } = useTranslation();
-  const { theme, setTheme, resolvedTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
-
-  // Prevent hydration mismatch
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-
-  // Smooth theme change handler
-  const handleThemeChange = useCallback((newTheme: string) => {
-    enableTransition();
-    setTheme(newTheme);
-  }, [setTheme]);
-
-  if (!mounted) {
-    return (
-      <div className={cn("h-10 w-full animate-pulse rounded-lg bg-muted", className)} />
-    );
-  }
-
-  const themes = [
-    { value: "light", icon: Sun, label: translate("common:light") },
-    { value: "dark", icon: Moon, label: translate("common:dark") },
-    { value: "system", icon: Monitor, label: translate("common:system") },
-  ];
-
-  const currentTheme = themes.find((t) => t.value === theme) || themes[2];
-  const CurrentIcon = currentTheme.icon;
-
-  // Cycle through themes
-  const cycleTheme = () => {
-    const currentIndex = themes.findIndex((t) => t.value === theme);
-    const nextIndex = (currentIndex + 1) % themes.length;
-    handleThemeChange(themes[nextIndex].value);
-  };
-
-  // Collapsed mode - single button
-  if (collapsed) {
-    return (
-      <button
-        onClick={cycleTheme}
-        className={cn(
-          "flex items-center justify-center w-full h-10 rounded-lg",
-          "border border-transparent transition-colors duration-200",
-          "dark:text-muted-foreground dark:hover:text-primary dark:hover:bg-primary/10 dark:hover:border-primary/30",
-          "text-muted-foreground hover:text-primary hover:bg-primary/5 hover:border-primary/20",
-          className
-        )}
-        title={translate("common:currentTheme", { label: currentTheme.label })}
-      >
-        <CurrentIcon
-          className={cn(
-            "w-6 h-6 transition-transform duration-200",
-            resolvedTheme === "dark" && "text-amber-400",
-            resolvedTheme === "light" && "text-orange-500"
-          )}
-        />
-      </button>
-    );
-  }
-
-  // Expanded mode - segmented control
+function ThemeSwatches({
+  swatches,
+  size = "md",
+}: {
+  swatches: readonly [string, string, string];
+  size?: "sm" | "md";
+}) {
+  const dotClass = size === "sm" ? "h-2 w-2" : "h-2.5 w-2.5";
   return (
-    <div className={cn("w-full", className)}>
-      <div className={iconsOnly ? "sr-only" : "flex items-center gap-2 px-3 py-2"}>
-        <span className="text-xs text-muted-foreground dark:text-muted-foreground font-mono uppercase tracking-wider">
-          {translate("common:theme")}
-        </span>
-      </div>
-      <div
-        className={cn(
-          "flex items-center gap-1 p-1 rounded-lg",
-          !iconsOnly && "mx-3 mb-2",
-          "dark:bg-[#0a0a0a] dark:border dark:border-[#1a2535]",
-          "bg-muted border border-border"
-        )}
-      >
-        {themes.map(({ value, icon: Icon, label }) => {
-          const isActive = theme === value;
-          return (
-            <button
-              key={value}
-              onClick={() => handleThemeChange(value)}
-              className={cn(
-                "flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md transition-all duration-200",
-                "text-xs font-mono uppercase tracking-wider",
-                isActive
-                  ? cn(
-                      "dark:bg-primary/20 dark:text-primary dark:border dark:border-primary/40",
-                      "bg-white text-primary border border-primary/30 shadow-sm"
-                    )
-                  : cn(
-                      "dark:text-muted-foreground dark:hover:text-foreground dark:hover:bg-[#151a22]",
-                      "text-muted-foreground hover:text-muted-foreground hover:bg-background"
-                    )
-              )}
-              aria-pressed={isActive}
-              title={translate("common:namedTheme", { label })}
-            >
-              <Icon
-                className={cn(
-                  "w-3.5 h-3.5 transition-all duration-200",
-                  isActive && value === "dark" && "text-amber-400",
-                  isActive && value === "light" && "text-orange-500",
-                  isActive && value === "system" && "text-cyan-400"
-                )}
-              />
-              <span className={iconsOnly ? "sr-only" : "hidden sm:inline"}>{label}</span>
-            </button>
-          );
-        })}
-      </div>
-    </div>
+    <span className="inline-flex items-center gap-0.5 shrink-0" aria-hidden="true">
+      {swatches.map((hex, index) => (
+        <span
+          key={index}
+          className={cn(
+            "rounded-full border border-border-strong/60",
+            dotClass
+          )}
+          style={{ backgroundColor: hex }}
+        />
+      ))}
+    </span>
   );
 }
 
-// Compact version for dropdown menus
-export function ThemeToggleCompact({ className }: { className?: string }) {
+function ThemeDropdownMenuContent({
+  activeTheme,
+  onSelect,
+  align = "start",
+  side = "top",
+}: {
+  activeTheme: ThemeName;
+  onSelect: (theme: ThemeName) => void;
+  align?: "start" | "center" | "end";
+  side?: "top" | "right" | "bottom" | "left";
+}) {
   const { t: translate } = useTranslation();
-  const { setTheme, resolvedTheme } = useTheme();
+
+  return (
+    <DropdownMenuContent
+      align={align}
+      side={side}
+      sideOffset={8}
+      className="w-64 p-1.5 font-sans bg-popover border-border text-popover-foreground shadow-lg rounded-lg"
+    >
+      <DropdownMenuLabel className="px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
+        {translate("common:appearance", { defaultValue: "Appearance" })}
+      </DropdownMenuLabel>
+      <DropdownMenuSeparator className="my-1 bg-border" />
+      <div className="space-y-0.5">
+        {THEMES.map((themeId) => {
+          const meta = THEME_META[themeId];
+          const isActive = activeTheme === themeId;
+          const label = translate(meta.labelKey, {
+            defaultValue: meta.fallbackLabel,
+          });
+          const desc = translate(meta.descKey, {
+            defaultValue: meta.fallbackDesc,
+          });
+
+          return (
+            <DropdownMenuItem
+              key={themeId}
+              onSelect={() => onSelect(themeId)}
+              className={cn(
+                "flex items-center gap-3 rounded-md px-2.5 py-2 text-sm cursor-pointer transition-colors",
+                "focus:bg-surface-hover hover:bg-surface-hover",
+                isActive && "bg-surface-selected"
+              )}
+            >
+              <ThemeSwatches swatches={meta.swatches} />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-medium text-foreground leading-tight">
+                  {label}
+                </div>
+                <div className="truncate text-xs text-muted-foreground leading-tight mt-0.5">
+                  {desc}
+                </div>
+              </div>
+              {isActive ? (
+                <Check className="h-4 w-4 shrink-0 text-primary" />
+              ) : (
+                <span className="h-4 w-4 shrink-0" aria-hidden="true" />
+              )}
+            </DropdownMenuItem>
+          );
+        })}
+      </div>
+    </DropdownMenuContent>
+  );
+}
+
+export function ThemeToggle({
+  collapsed = false,
+  iconsOnly = false,
+  className,
+  align,
+  side,
+}: ThemeToggleProps) {
+  const { t: translate } = useTranslation();
+  const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
-  const handleToggle = useCallback(() => {
-    enableTransition();
-    setTheme(resolvedTheme === "dark" ? "light" : "dark");
-  }, [setTheme, resolvedTheme]);
+  const activeTheme: ThemeName =
+    mounted && isValidTheme(theme) ? theme : DEFAULT_THEME;
+  const activeMeta = THEME_META[activeTheme];
+  const activeLabel = translate(activeMeta.labelKey, {
+    defaultValue: activeMeta.fallbackLabel,
+  });
+  const appearanceLabel = translate("common:appearance", {
+    defaultValue: "Appearance",
+  });
 
-  if (!mounted) return null;
-
-  const isDark = resolvedTheme === "dark";
+  if (collapsed) {
+    return (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            className={cn(
+              "inline-flex h-9 w-9 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors",
+              "hover:border-border-strong hover:bg-surface-hover hover:text-foreground",
+              className
+            )}
+            aria-label={`${appearanceLabel}: ${activeLabel}`}
+            title={`${appearanceLabel}: ${activeLabel}`}
+          >
+            <Palette className="h-4 w-4" />
+          </button>
+        </DropdownMenuTrigger>
+        <ThemeDropdownMenuContent
+          activeTheme={activeTheme}
+          onSelect={(next) => setTheme(next)}
+          align={align ?? "end"}
+          side={side ?? "right"}
+        />
+      </DropdownMenu>
+    );
+  }
 
   return (
-    <button
-      onClick={handleToggle}
-      className={cn(
-        "relative flex items-center justify-center w-10 h-10 rounded-lg",
-        "dark:bg-[#0a0a0a] dark:border dark:border-[#1a2535] dark:hover:border-primary/50",
-        "bg-muted border border-border hover:border-primary/50",
-        "group transition-colors duration-200",
-        className
-      )}
-      title={isDark ? translate("common:switchToLightTheme") : translate("common:switchToDarkTheme")}
-    >
-      {/* Sun icon */}
-      <Sun
-        className={cn(
-          "absolute w-5 h-5 transition-all duration-250",
-          isDark
-            ? "opacity-0 rotate-90 scale-0"
-            : "opacity-100 rotate-0 scale-100 text-orange-500"
-        )}
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            "inline-flex h-9 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors",
+            "hover:border-border-strong hover:bg-surface-hover",
+            className
+          )}
+          aria-label={`${appearanceLabel}: ${activeLabel}`}
+          title={`${appearanceLabel}: ${activeLabel}`}
+        >
+          <span className="inline-flex min-w-0 items-center gap-2">
+            <ThemeSwatches swatches={activeMeta.swatches} size="sm" />
+            <span className={cn("truncate", iconsOnly && "sr-only")}>
+              {activeLabel}
+            </span>
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        </button>
+      </DropdownMenuTrigger>
+      <ThemeDropdownMenuContent
+        activeTheme={activeTheme}
+        onSelect={(next) => setTheme(next)}
+        align={align ?? "start"}
+        side={side ?? "top"}
       />
-      {/* Moon icon */}
-      <Moon
-        className={cn(
-          "absolute w-5 h-5 transition-all duration-250",
-          isDark
-            ? "opacity-100 rotate-0 scale-100 text-amber-400"
-            : "opacity-0 -rotate-90 scale-0"
-        )}
+    </DropdownMenu>
+  );
+}
+
+export function ThemeToggleCompact({ className }: { className?: string }) {
+  const { t: translate } = useTranslation();
+  const { theme, setTheme } = useTheme();
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  const activeTheme: ThemeName =
+    mounted && isValidTheme(theme) ? theme : DEFAULT_THEME;
+  const activeMeta = THEME_META[activeTheme];
+  const activeLabel = translate(activeMeta.labelKey, {
+    defaultValue: activeMeta.fallbackLabel,
+  });
+  const appearanceLabel = translate("common:appearance", {
+    defaultValue: "Appearance",
+  });
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            "inline-flex h-9 items-center gap-2 rounded-md border border-border bg-card/85 backdrop-blur-sm px-2.5 text-xs font-medium text-foreground transition-colors",
+            "hover:border-border-strong hover:bg-surface-hover",
+            className
+          )}
+          aria-label={`${appearanceLabel}: ${activeLabel}`}
+          title={`${appearanceLabel}: ${activeLabel}`}
+        >
+          <ThemeSwatches swatches={activeMeta.swatches} size="sm" />
+          <span className="hidden sm:inline">{activeLabel}</span>
+          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+        </button>
+      </DropdownMenuTrigger>
+      <ThemeDropdownMenuContent
+        activeTheme={activeTheme}
+        onSelect={(next) => setTheme(next)}
+        align="end"
+        side="bottom"
       />
-    </button>
+    </DropdownMenu>
   );
 }
 
