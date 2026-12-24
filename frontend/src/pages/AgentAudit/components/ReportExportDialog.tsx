@@ -47,6 +47,7 @@ import {
   Clock,
 } from "lucide-react";
 import { apiClient } from "@/shared/api/serverClient";
+import { downloadBlob } from "@/shared/utils/utils";
 import type { AgentTask, AgentFinding } from "@/shared/api/agentTasks";
 
 // ============ Types ============
@@ -761,6 +762,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
   const [downloading, setDownloading] = useState(false);
   const [downloadSuccess, setDownloadSuccess] = useState(false);
   const [exportingSarif, setExportingSarif] = useState(false);
+  const [exportingInteractiveHtml, setExportingInteractiveHtml] = useState(false);
 
   // 增强功能状态
   const [searchQuery, setSearchQuery] = useState("");
@@ -1743,6 +1745,29 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     }
   };
 
+  const handleExportInteractiveHtml = async () => {
+    if (!task || exportingInteractiveHtml) return;
+    setExportingInteractiveHtml(true);
+    try {
+      const response = await apiClient.get<Blob>(`/agent-tasks/${task.id}/report`, {
+        params: { format: "html", locale: uiLocale() },
+        responseType: "blob",
+      });
+      const blob =
+        response.data instanceof Blob && response.data.type
+          ? response.data
+          : new Blob([response.data], { type: "text/html; charset=utf-8" });
+      const safeId = task.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 8) || "task";
+      downloadBlob(blob, `shadowlens-report-${safeId}.html`);
+      toast.success(translate("agent:interactiveHtmlExported"));
+    } catch (err) {
+      console.error("Interactive HTML export failed:", err);
+      toast.error(translate("agent:interactiveHtmlExportFailed"));
+    } finally {
+      setExportingInteractiveHtml(false);
+    }
+  };
+
   if (!task) return null;
 
   return (
@@ -1830,28 +1855,55 @@ export const ReportExportDialog = memo(function ReportExportDialog({
                 </p>
               </div>
 
-              {/* SARIF 2.1.0 导出 */}
-              <div className="border-t border-border pt-4 space-y-2">
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  {translate("audit:sarifFormatDescription")}
-                </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleExportSarif()}
-                  disabled={exportingSarif}
-                  className="w-full justify-start gap-2 border-border bg-transparent text-xs font-medium text-foreground hover:bg-surface-hover"
-                >
-                  {exportingSarif ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                  ) : (
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-primary" />
-                  )}
-                  <span className="truncate">
-                    {exportingSarif ? translate("audit:exportingSarif") : translate("audit:sarifFormatLabel")}
-                  </span>
-                </Button>
+              {/* Interactive HTML (OWASP / CWE) & SARIF 2.1.0 exports */}
+              <div className="border-t border-border pt-4 space-y-3">
+                <div className="space-y-2">
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    {translate("agent:interactiveHtmlFormatDescription")}
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleExportInteractiveHtml()}
+                    disabled={exportingInteractiveHtml}
+                    className="w-full justify-start gap-2 border-border bg-transparent text-xs font-medium text-foreground hover:bg-surface-hover"
+                  >
+                    {exportingInteractiveHtml ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : (
+                      <FileCode className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    )}
+                    <span className="truncate">
+                      {exportingInteractiveHtml
+                        ? translate("agent:exportingInteractiveHtml")
+                        : translate("agent:interactiveHtmlFormatLabel")}
+                    </span>
+                  </Button>
+                </div>
+
+                <div className="space-y-2 border-t border-border/60 pt-3">
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    {translate("audit:sarifFormatDescription")}
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleExportSarif()}
+                    disabled={exportingSarif}
+                    className="w-full justify-start gap-2 border-border bg-transparent text-xs font-medium text-foreground hover:bg-surface-hover"
+                  >
+                    {exportingSarif ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : (
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    )}
+                    <span className="truncate">
+                      {exportingSarif ? translate("audit:exportingSarif") : translate("audit:sarifFormatLabel")}
+                    </span>
+                  </Button>
+                </div>
               </div>
             </div>
 

@@ -1,10 +1,11 @@
 import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { ArrowRight, Braces, FileSearch, Fingerprint, Network, ShieldCheck } from "lucide-react";
 import type { AgentTask, AuditBlackboardNote, AuditSastSignal } from "@/shared/api/agentTasks";
 import { locationLabel } from "../workbench";
 import { formatTitle } from "../utils";
+import { AttackPathGraph, type CallChainItem } from "./AttackPathGraph";
 import { Empty, RecordFields, Severity, Tag } from "./WorkbenchUI";
 
 interface ReconSummary {
@@ -98,45 +99,6 @@ interface CoverageLedger {
   reasons?: Record<string, string>;
 }
 
-interface CallChainHop {
-  symbol_id?: string;
-  symbol?: string;
-  name?: string;
-  label?: string;
-  file_path?: string;
-  line?: number;
-  line_start?: number;
-  line_end?: number;
-  edge_kind?: string;
-  [k: string]: unknown;
-}
-
-interface CallChainGuard {
-  file_path?: string;
-  line?: number;
-  symbol?: string;
-  kind?: string;
-  detail?: string;
-  [k: string]: unknown;
-}
-
-interface CallChain {
-  chain_id?: string;
-  entrypoint_label?: string;
-  entrypoint_file?: string;
-  sink_label?: string;
-  sink_file?: string;
-  sink_line?: number;
-  hops?: CallChainHop[];
-  files?: string[];
-  edge_kinds?: string[];
-  guards_along_chain?: Array<string | CallChainGuard>;
-  hop_count?: number;
-  cwe_id?: string | null;
-  pattern_id?: string | null;
-  severity?: string;
-}
-
 function asReconModel(value: unknown): ReconModel | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as ReconModel;
@@ -147,9 +109,14 @@ function asCoverageLedger(value: unknown): CoverageLedger | null {
   return value as CoverageLedger;
 }
 
-function asCallChains(value: unknown): CallChain[] {
+function asCallChains(value: unknown): CallChainItem[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((item): item is CallChain => !!item && typeof item === "object" && !Array.isArray(item));
+  return value.filter((item): item is CallChainItem => !!item && typeof item === "object" && !Array.isArray(item));
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
 }
 
 function CoverageLedgerSection({ ledger }: { ledger: CoverageLedger }) {
@@ -210,17 +177,49 @@ function CoverageLedgerSection({ ledger }: { ledger: CoverageLedger }) {
   );
 }
 
-function CallChainsSection({ chains }: { chains: CallChain[] }) {
+function CallChainsSection({
+  chains,
+  compositionalSummaries,
+}: {
+  chains: CallChainItem[];
+  compositionalSummaries?: Record<string, unknown>;
+}) {
   const { t: translate } = useTranslation();
+  const [viewMode, setViewMode] = useState<"list" | "graph">("list");
 
   return (
     <section aria-label={translate("agent:callChainsTitle")} className="space-y-3 border-b border-border/70 pb-5">
-      <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-        {translate("agent:callChainsTitle")}
-        <Tag>{chains.length}</Tag>
-      </h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+          {translate("agent:callChainsTitle")}
+          <Tag>{chains.length}</Tag>
+        </h3>
+        <div role="group" aria-label={translate("agent:callChainsTitle")} className="flex items-center gap-3 text-xs">
+          {(["list", "graph"] as const).map((mode) => {
+            const active = viewMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setViewMode(mode)}
+                className={`border-b-2 pb-0.5 font-medium transition-colors ${
+                  active
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {translate(mode === "list" ? "agent:callChainViewList" : "agent:callChainViewGraph")}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
-      <ul className="divide-y divide-border/50 border-t border-border/50">
+      {viewMode === "graph" ? (
+        <AttackPathGraph chains={chains} compositionalSummaries={compositionalSummaries} />
+      ) : (
+        <ul className="divide-y divide-border/50 border-t border-border/50">
         {chains.map((chain, i) => {
           const hops = Array.isArray(chain.hops) ? chain.hops : [];
           const edgeKinds = Array.isArray(chain.edge_kinds)
@@ -336,6 +335,7 @@ function CallChainsSection({ chains }: { chains: CallChain[] }) {
           );
         })}
       </ul>
+      )}
     </section>
   );
 }
@@ -611,6 +611,7 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
   const reconModel = asReconModel(task.repo_stats?.recon_model) ?? asReconModel(task.attack_surface_summary?.recon_model);
   const coverageLedger = asCoverageLedger(task.repo_stats?.coverage_ledger);
   const callChains = asCallChains(task.repo_stats?.call_chains);
+  const compositionalSummaries = asRecord(task.repo_stats?.compositional_summaries);
   const summary = { ...task.attack_surface_summary };
   const extracted = summary.entrypoints ?? summary.entry_points;
   if (Array.isArray(extracted)) {
@@ -647,7 +648,9 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
   return <div className="space-y-4">
     {reconModel && <ReconModelSection recon={reconModel} />}
     {coverageLedger && <CoverageLedgerSection ledger={coverageLedger} />}
-    {callChains.length > 0 && <CallChainsSection chains={callChains} />}
+    {callChains.length > 0 && (
+      <CallChainsSection chains={callChains} compositionalSummaries={compositionalSummaries} />
+    )}
     {Object.keys(summary).length > 0 && <section className="rounded-lg border border-border p-4">
       <h3 className="mb-1 text-sm font-semibold">{translate("agent:attackSurfaceOverview")}</h3><RecordFields record={summary} />
     </section>}

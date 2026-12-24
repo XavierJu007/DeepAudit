@@ -14,7 +14,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import Select, case, func, null, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1754,7 +1754,7 @@ async def export_agent_task_sarif(
 @router.get("/{task_id}/export")
 async def generate_audit_report(
     task_id: str,
-    format: Literal["markdown", "json", "pdf"] = Query("markdown"),
+    format: Literal["markdown", "json", "pdf", "html"] = Query("markdown"),
     locale: str = "zh",
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
@@ -1781,6 +1781,50 @@ async def generate_audit_report(
 
     if format == "json":
         return build_json_report(task, project.name, findings)
+
+    if format == "html":
+        from app.services.html_report_generator import (
+            HTML_REPORT_CSP,
+            generate_interactive_html_report,
+        )
+
+        active_dicts: list[dict[str, Any]] = []
+        for f in findings:
+            if f.critic_verdict == CriticVerdict.REJECTED_FP:
+                continue
+            item = _serialize_finding(f).model_dump()
+            item["fix_diff"] = f.fix_code
+            item["verification_result"] = f.verification_result
+            active_dicts.append(item)
+        repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else None
+        html_doc = generate_interactive_html_report(
+            {
+                "id": task.id,
+                "project_name": project.name,
+                "engine_version": task.engine_version,
+                "engine_mode": task.engine_mode,
+                "audit_profile": task.audit_profile,
+                "status": task.status,
+                "branch_name": task.branch_name,
+                "commit_sha": task.commit_sha,
+                "security_score": task.security_score,
+                "quality_score": task.quality_score,
+                "analyzed_files": task.analyzed_files,
+                "total_files": task.total_files,
+            },
+            active_dicts,
+            repo_stats=repo_stats,
+            locale=locale,
+        )
+        filename = f"shadowlens-report-{task.id[:8]}.html"
+        return HTMLResponse(
+            content=html_doc,
+            headers={
+                "Content-Disposition": _sarif_content_disposition(filename),
+                "Content-Security-Policy": HTML_REPORT_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     if format == "pdf":
         from app.services.report_generator import ReportGenerator

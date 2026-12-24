@@ -123,3 +123,41 @@ it("revokes stale previews and uses the selected options for copy, downloads and
   await user.click(screen.getByRole("button", { name: /^JSON/ }));
   expect(get).toHaveBeenCalledTimes(reads);
 });
+
+it("exports the interactive OWASP/CWE HTML report via format=html", async () => {
+  const sampleTask = task({ id: "12345678-abcd-ef01-2345-6789abcdef01", name: "owasp-task" });
+  const get = vi.spyOn(apiClient, "get").mockImplementation(async (url, config) => {
+    if (config?.params?.format === "html") {
+      return { data: new Blob(["<!DOCTYPE html><html><body>OWASP Report</body></html>"], { type: "text/html" }) };
+    }
+    return { data: "# Report" };
+  });
+  const createUrl = vi.fn((_blob: Blob) => "blob:interactive-html");
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = createUrl;
+    static revokeObjectURL = vi.fn();
+  });
+  let filename = "";
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    filename = this.download;
+  });
+
+  render(<ReportExportDialog open onOpenChange={vi.fn()} findings={[]} task={sampleTask} />);
+  const user = userEvent.setup();
+  const exportBtn = screen.getByRole("button", { name: "交互式 HTML 报告 (OWASP / CWE)" });
+  await user.click(exportBtn);
+
+  await waitFor(() => {
+    expect(get).toHaveBeenCalledWith(
+      `/agent-tasks/${sampleTask.id}/report`,
+      expect.objectContaining({
+        params: expect.objectContaining({ format: "html" }),
+        responseType: "blob",
+      }),
+    );
+  });
+  await waitFor(() => expect(createUrl).toHaveBeenCalledTimes(1));
+  const exportedBlob = createUrl.mock.calls[0][0];
+  expect(exportedBlob.type).toBe("text/html");
+  expect(filename).toBe("shadowlens-report-12345678.html");
+});

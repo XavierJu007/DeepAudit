@@ -3,7 +3,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -649,6 +649,40 @@ async def export_task_report_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get(
+    "/{task_id}/report/html",
+    response_class=HTMLResponse,
+    responses={200: {"content": {"text/html": {}}}},
+)
+async def export_task_report_html(
+    task_id: str,
+    locale: str = "zh",
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> HTMLResponse:
+    """Export task audit report as a self-contained offline interactive HTML file."""
+    from app.services.html_report_generator import (
+        HTML_REPORT_CSP,
+        generate_interactive_html_report,
+    )
+
+    task_dict, issues_list, project_name = await _load_task_report(task_id, db, current_user)
+    html_doc = generate_interactive_html_report(
+        {**task_dict, "project_name": project_name},
+        issues_list,
+        locale=locale,
+    )
+    filename = f"shadowlens-report-{task_id[:8]}.html"
+    return HTMLResponse(
+        content=html_doc,
+        headers={
+            "Content-Disposition": _sarif_content_disposition(filename),
+            "Content-Security-Policy": HTML_REPORT_CSP,
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
