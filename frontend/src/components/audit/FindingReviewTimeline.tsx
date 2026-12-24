@@ -3,7 +3,9 @@ import { useTranslation } from "react-i18next";
 import { ArrowRight, ChevronDown, ChevronRight, History, Loader2, Send } from "lucide-react";
 import { uiLocale } from "@/i18n";
 import { Button } from "@/components/ui/button";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import { Input } from "@/components/ui/input";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import {
   MEMORY_DAYS_OPTIONS,
   REMEMBER_FP_STATUSES,
@@ -124,18 +126,16 @@ export function FindingReviewTimeline({
       {!disabled && (
         <form onSubmit={e => void handleSubmit(e)} className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label={t("audit:reviewStatus", { defaultValue: "Review status" })}
+            <ThemedSelect
+              ariaLabel={t("audit:reviewStatus", { defaultValue: "Review status" })}
               value={selectedStatus}
-              onChange={e => setSelectedStatus(e.target.value)}
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            >
-              {options.map(option => (
-                <option key={option} value={option}>
-                  {formatStatus(option)}
-                </option>
-              ))}
-            </select>
+              onValueChange={setSelectedStatus}
+              triggerClassName="h-8 w-auto min-w-[8rem] px-2 text-xs font-sans"
+              options={options.map(option => ({
+                value: option,
+                label: formatStatus(option),
+              }))}
+            />
             <Input
               type="text"
               value={note}
@@ -152,27 +152,24 @@ export function FindingReviewTimeline({
           {showRememberFp && (
             <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-foreground/90">
-                <input
+                <ChoiceIndicator
                   type="checkbox"
                   checked={rememberFp}
                   onChange={e => setRememberFp(e.target.checked)}
-                  className="size-3.5 rounded border-input accent-primary"
                 />
                 <span>{t("audit:rememberForProject", { defaultValue: "Remember for project" })}</span>
               </label>
-              <select
-                aria-label={t("audit:memoryDuration", { defaultValue: "Memory duration" })}
-                value={memoryDays}
+              <ThemedSelect
+                ariaLabel={t("audit:memoryDuration", { defaultValue: "Memory duration" })}
+                value={String(memoryDays)}
                 disabled={!rememberFp}
-                onChange={e => setMemoryDays(Number(e.target.value))}
-                className="h-7 rounded border border-input bg-background px-2 text-xs text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              >
-                {MEMORY_DAYS_OPTIONS.map(days => (
-                  <option key={days} value={days}>
-                    {t(`audit:memoryDays${days}`, { defaultValue: `${days} days` })}
-                  </option>
-                ))}
-              </select>
+                onValueChange={value => setMemoryDays(Number(value))}
+                triggerClassName="h-7 w-auto min-w-[6.5rem] px-2 text-xs font-sans"
+                options={MEMORY_DAYS_OPTIONS.map(days => ({
+                  value: String(days),
+                  label: t(`audit:memoryDays${days}`, { defaultValue: `${days} days` }),
+                }))}
+              />
             </div>
           )}
         </form>

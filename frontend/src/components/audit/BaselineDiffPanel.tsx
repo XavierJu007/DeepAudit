@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { GitCompare, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import {
   getTaskDiff,
@@ -191,19 +192,19 @@ export function BaselineDiffPanel({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label={translate("audit:baselineSelectorLabel")}
+          <ThemedSelect
+            ariaLabel={translate("audit:baselineSelectorLabel")}
             value={selectedBaseline}
-            onChange={event => setSelectedBaseline(event.target.value)}
-            className="h-8 max-w-xs rounded-md border border-border bg-transparent px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            <option value="">{translate("audit:baselineAutoLatest")}</option>
-            {dedupedCandidates.map(candidate => (
-              <option key={candidate.id} value={candidate.id}>
-                {candidate.label}
-              </option>
-            ))}
-          </select>
+            onValueChange={setSelectedBaseline}
+            triggerClassName="h-8 w-auto min-w-[10rem] max-w-xs px-2.5 text-xs font-sans"
+            options={[
+              { value: "", label: translate("audit:baselineAutoLatest") },
+              ...dedupedCandidates.map(candidate => ({
+                value: candidate.id,
+                label: candidate.label,
+              })),
+            ]}
+          />
           <Button
             type="button"
             variant="outline"

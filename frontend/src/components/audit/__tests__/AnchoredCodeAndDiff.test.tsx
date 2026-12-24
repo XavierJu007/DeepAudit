@@ -19,6 +19,11 @@ import { FixDiffBlock } from "../FixDiffBlock";
 
 const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
 
+async function selectOption(user: ReturnType<typeof userEvent.setup>, combobox: HTMLElement, optionName: string) {
+  await user.click(combobox);
+  await user.click(await screen.findByRole("option", { name: optionName }));
+}
+
 function stubClipboard() {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", {
@@ -246,7 +251,7 @@ describe("FindingReviewTimeline", () => {
 
     expect(submitButton).toBeDisabled();
 
-    await user.selectOptions(statusSelect, "accepted_risk");
+    await selectOption(user, statusSelect, "Accepted Risk");
     await user.type(noteInput, "Compensating WAF rule enforced.");
     expect(submitButton).toBeEnabled();
     await user.click(submitButton);
@@ -256,7 +261,7 @@ describe("FindingReviewTimeline", () => {
     });
     expect(noteInput).toHaveValue("");
 
-    await user.selectOptions(statusSelect, "closed");
+    await selectOption(user, statusSelect, "Closed");
     await user.type(noteInput, "Patched in release 2.4.");
     await user.click(submitButton);
     await waitFor(() => {

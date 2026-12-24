@@ -5,6 +5,7 @@ import { AlertTriangle, RefreshCw, Route, Search, ShieldCheck } from "lucide-rea
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import {
   getProjectRouteMatrix,
   type RouteGuardStatus,
@@ -276,21 +277,19 @@ export function RouteMatrixTab({ projectId }: { projectId: string }) {
           />
         </div>
 
-        <select
+        <ThemedSelect
+          ariaLabel={translate("projects:routeMatrixFilterGuard")}
           value={guardFilter}
-          onChange={(e) => setGuardFilter(e.target.value as GuardFilter)}
-          aria-label={translate("projects:routeMatrixFilterGuard")}
-          className="h-8 rounded border border-border/70 bg-transparent px-2.5 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-        >
-          <option value="all" className="bg-background text-foreground">
-            {translate("projects:routeMatrixFilterAllGuards")}
-          </option>
-          {GUARD_STATUS_ORDER.map((status) => (
-            <option key={status} value={status} className="bg-background text-foreground">
-              {translate(GUARD_STYLES[status].labelKey)}
-            </option>
-          ))}
-        </select>
+          onValueChange={(value) => setGuardFilter(value as GuardFilter)}
+          triggerClassName="h-8 w-auto min-w-[10rem] px-2.5 text-xs font-mono"
+          options={[
+            { value: "all", label: translate("projects:routeMatrixFilterAllGuards") },
+            ...GUARD_STATUS_ORDER.map((status) => ({
+              value: status,
+              label: translate(GUARD_STYLES[status].labelKey),
+            })),
+          ]}
+        />
 
         <Button
           type="button"

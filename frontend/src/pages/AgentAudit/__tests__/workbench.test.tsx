@@ -14,7 +14,12 @@ import AgentAuditPage from "../index";
 import { useAgentAuditState } from "../hooks/useAgentAuditState";
 import { MAX_TRACE_ROWS } from "../trace";
 import { EvidenceChainViewer } from "../components/FindingsPanel";
-import { elapsedTime, findingGroup, isV2Task, locationLabel, orderedEvidence, percent, tierLabel, verdictLabel } from "../workbench";
+import { elapsedTime, findingGroup, isV2Task, locationLabel, orderedEvidence, percent, severityLabels, statusLabels, tierLabel, verdictLabel } from "../workbench";
+
+async function selectOption(user: ReturnType<typeof userEvent.setup>, combobox: HTMLElement, optionName: string) {
+  await user.click(combobox);
+  await user.click(await screen.findByRole("option", { name: optionName }));
+}
 
 vi.mock("@/shared/context/AuthContext", () => ({ useAuth: () => ({ user: { id: "me", role: "member" } }) }));
 vi.mock("@/shared/api/database", () => ({ api: { getProjectById: vi.fn() } }));
@@ -299,19 +304,19 @@ describe("workbench route", () => {
     expect(screen.queryByRole("button", { name: "断点续跑" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: /Review Agent/ }));
     expect(screen.getByRole("tab", { name: "实时执行流" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByLabelText("按 Agent 筛选")).toHaveValue("one");
+    expect(screen.getByLabelText("按 Agent 筛选")).toHaveTextContent("Review Agent");
     expect(screen.getByText("历史执行事件")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Agent 详情" })).toBeVisible();
     expect(screen.queryByText("其他 Agent 的记录")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(screen.getByRole("heading", { name: "Agent 执行树" })).toBeVisible();
-    expect(screen.getByLabelText("按 Agent 筛选")).toHaveValue("");
+    expect(screen.getByLabelText("按 Agent 筛选")).toHaveTextContent("全部 Agent");
     expect(screen.getByText("其他 Agent 的记录")).toBeVisible();
-    await userEvent.selectOptions(screen.getByLabelText("按 Agent 筛选"), "two");
+    await selectOption(userEvent.setup(), screen.getByLabelText("按 Agent 筛选"), "two");
     expect(screen.getByRole("heading", { name: "Agent 详情" })).toBeVisible();
     expect(screen.queryByText("历史执行事件")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "清除筛选" }));
-    expect(screen.getByLabelText("按 Agent 筛选")).toHaveValue("");
+    expect(screen.getByLabelText("按 Agent 筛选")).toHaveTextContent("全部 Agent");
   });
 
   it.each(["failed", "cancelled", "paused", "completed"])("offers checkpoint resume for an incomplete v2 %s task", async status => {
@@ -400,7 +405,7 @@ describe("workbench route", () => {
     await userEvent.click(screen.getByRole("button", { name: "标为误报" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "标为误报" })).toBeDisabled());
     expect(api.updateAgentFinding).toHaveBeenCalledWith("task", "fp", { status: "false_positive" });
-    fireEvent.change(screen.getByRole("combobox", { name: "严重度" }), { target: { value: "low" } });
+    await selectOption(userEvent.setup(), screen.getByRole("combobox", { name: "严重度" }), severityLabels.low);
     expect(screen.getByText("当前筛选下没有发现")).toBeVisible();
   });
 
@@ -420,22 +425,25 @@ describe("workbench route", () => {
     const status = screen.getByRole("combobox", { name: "处置状态" });
     const severity = screen.getByRole("combobox", { name: "严重度" });
     const search = screen.getByRole("searchbox");
-    expect(within(type).getAllByRole("option").map(option => option.textContent)).toEqual(["全部类型", "Access", "Validation"]);
+    await user.click(type);
+    expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual(["全部类型", "Access", "Validation"]);
 
-    await user.selectOptions(type, "Validation");
+    await user.click(screen.getByRole("option", { name: "Validation" }));
     expect(screen.getByText("Legacy input")).toBeVisible();
     expect(screen.queryByText("Role check")).toBeNull();
-    await user.selectOptions(status, "needs_review");
+    await selectOption(user, status, statusLabels.needs_review);
     expect(screen.getByText("Amount limit")).toBeVisible();
     expect(screen.queryByText("Legacy input")).toBeNull();
     expect(screen.getByRole("button", { name: /已确证高置信.*1/ })).toHaveAttribute("aria-pressed", "true");
-    await user.selectOptions(severity, "high");
+    await selectOption(user, severity, severityLabels.high);
     await user.type(search, "cWe-99");
     expect(screen.getByText("当前筛选下没有发现")).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "清除筛选" }));
     expect(search).toHaveValue("");
-    for (const select of [type, status, severity]) expect(select).toHaveValue("");
+    expect(type).toHaveTextContent("全部类型");
+    expect(status).toHaveTextContent("全部处置状态");
+    expect(severity).toHaveTextContent("全部严重度");
     expect(screen.queryByRole("button", { name: "清除筛选" })).toBeNull();
     expect(screen.getAllByRole("article")).toHaveLength(3);
     for (const term of ["AMOUNT", "LEDGER", "  cWe-20  ", "precision"]) {
@@ -446,11 +454,11 @@ describe("workbench route", () => {
     fireEvent.change(search, { target: { value: "vALIDation" } });
     expect(screen.getAllByRole("article")).toHaveLength(2);
     await user.clear(search);
-    await user.selectOptions(status, "new");
+    await selectOption(user, status, i18n.t("agent:newOrOpen"));
     expect(screen.getAllByRole("article")).toHaveLength(2);
     expect(screen.getByText("Legacy input")).toBeVisible();
     expect(screen.getByText("Role check")).toBeVisible();
-    await user.selectOptions(status, "confirmed");
+    await selectOption(user, status, statusLabels.confirmed);
     expect(screen.getByText("Owner check")).toBeVisible();
   });
 
@@ -462,13 +470,13 @@ describe("workbench route", () => {
     renderTask();
     await user.click(await screen.findByRole("tab", { name: "漏洞与证据链" }));
     const status = screen.getByRole("combobox", { name: "处置状态" });
-    await user.selectOptions(status, "new");
+    await selectOption(user, status, i18n.t("agent:newOrOpen"));
     vi.mocked(api.updateAgentFinding).mockResolvedValue(updated);
     vi.mocked(api.getAgentFindings).mockResolvedValue([updated]);
     await user.click(screen.getByRole("button", { name: "可疑 / 待复核" }));
     expect(api.updateAgentFinding).toHaveBeenCalledWith(entry.task_id, entry.id, { status: "needs_review" });
     expect(await screen.findByText("当前筛选下没有发现")).toBeVisible();
-    await user.selectOptions(status, "needs_review");
+    await selectOption(user, status, statusLabels.needs_review);
     expect(screen.getByRole("button", { name: "可疑 / 待复核" })).toBeDisabled();
     expect(screen.getByText("人工处置")).toHaveTextContent("可疑 / 待复核");
   });
@@ -498,7 +506,7 @@ describe("workbench route", () => {
     await userEvent.click(screen.getByRole("button", { name: "Agent one" }));
     expect(screen.getByRole("heading", { name: "Agent 详情" })).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: /分配切片.*校验模块/ }));
-    expect(screen.getByLabelText("按 Agent 筛选")).toHaveValue("");
+    expect(screen.getByLabelText("按 Agent 筛选")).toHaveTextContent("全部 Agent");
     expect(screen.getByText("src/input.ts")).toBeVisible();
     await userEvent.click(screen.getByRole("tab", { name: "攻击面与安全黑板" }));
     expect(screen.getByText("1 条关联信号")).toBeVisible();
@@ -508,9 +516,9 @@ describe("workbench route", () => {
     expect(screen.getByRole("button", { name: "查看关联发现" })).toBeVisible();
     await userEvent.click(screen.getByRole("tab", { name: "攻击面与安全黑板" }));
     await userEvent.click(screen.getByRole("tab", { name: "SAST 信号消化池" }));
-    fireEvent.change(screen.getByLabelText("信号工具"), { target: { value: "bandit" } });
+    await selectOption(userEvent.setup(), screen.getByLabelText("信号工具"), "bandit");
     expect(screen.getByText("当前筛选下没有信号")).toBeVisible();
-    fireEvent.change(screen.getByLabelText("信号工具"), { target: { value: "custom_rule" } });
+    await selectOption(userEvent.setup(), screen.getByLabelText("信号工具"), "custom_rule");
     await userEvent.click(screen.getByText("输入范围"));
     await userEvent.click(screen.getByRole("button", { name: "查看关联发现" }));
     expect(screen.getByText("校验缺失")).toBeVisible();
@@ -637,7 +645,7 @@ describe("workbench route", () => {
     expect(screen.getByLabelText("正在输出")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "自动滚动" }));
     await userEvent.click(screen.getByRole("button", { name: "筛选 Agent Review Agent" }));
-    expect(screen.getByLabelText("按 Agent 筛选")).toHaveValue("one");
+    expect(screen.getByLabelText("按 Agent 筛选")).toHaveTextContent("Review Agent");
     vi.mocked(api.getAgentTask).mockResolvedValue(task());
     finish();
     expect(await screen.findByText("已检查边界")).toBeVisible();

@@ -49,7 +49,10 @@ it.each([
   const exportEvents = vi.spyOn(api, "exportAgentEvents");
   const user = userEvent.setup();
   render(<Trace />);
-  if (agent) await user.selectOptions(screen.getByRole("combobox", { name: "按 Agent 筛选" }), agent);
+  if (agent) {
+    await user.click(screen.getByRole("combobox", { name: "按 Agent 筛选" }));
+    await user.click(await screen.findByRole("option", { name: "Hunter" }));
+  }
   await user.click(screen.getByRole("button", { name: "导出日志" }));
   await user.click(screen.getByRole("menuitem", { name: label }));
   expect(exportEvents).toHaveBeenCalledWith(audit.id, format, agent);

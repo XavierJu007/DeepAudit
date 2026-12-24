@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import type { EngineMode } from "@/shared/api/agentTasks";
@@ -86,38 +87,44 @@ export function AgentEngineOptions({
   return (
     <div className="space-y-4">
       <fieldset className="space-y-2" disabled={disabled}>
-        <legend className="mb-2 text-xs font-mono font-bold uppercase text-muted-foreground">
+        <legend className="mb-1 text-xs font-mono font-bold uppercase text-muted-foreground">
           {translate("agent:analysisEngine")}
         </legend>
-        {engines.map((item) => (
-          <label
-            key={item.id}
-            className={cn(
-              "flex cursor-pointer items-start gap-3 rounded-lg border border-border px-3 py-2.5 transition-colors hover:border-primary/40 focus-within:ring-2 focus-within:ring-primary",
-              engine === item.id && "border-primary/60 bg-primary/10"
-            )}
-          >
-            <input
-              type="radio"
-              className="mt-1 accent-primary focus:outline-none"
-              name="engine_mode"
-              value={item.id}
-              checked={engine === item.id}
-              onChange={() => onEngineChange(item.id)}
-              disabled={disabled}
-            />
-            <span className="min-w-0">
-              <strong className="block font-mono text-sm font-semibold text-foreground">
-                {item.label}
-              </strong>
-              <span className="block font-mono text-xs text-muted-foreground">
-                {item.detail}
-              </span>
-            </span>
-          </label>
-        ))}
+        <div className="divide-y divide-border/60 border-y border-border/70">
+          {engines.map((item) => {
+            const selected = engine === item.id;
+            return (
+              <label
+                key={item.id}
+                className={cn(
+                  "flex cursor-pointer items-start gap-3 px-2 py-2.5 transition-colors hover:bg-muted/40 focus-within:bg-muted/40",
+                  selected && "bg-primary/[0.07]",
+                  disabled && "cursor-not-allowed opacity-60"
+                )}
+              >
+                <ChoiceIndicator
+                  type="radio"
+                  name="engine_mode"
+                  value={item.id}
+                  checked={selected}
+                  onChange={() => onEngineChange(item.id)}
+                  disabled={disabled}
+                  className="mt-0.5"
+                />
+                <span className="min-w-0 flex-1">
+                  <strong className="block font-mono text-sm font-medium text-foreground">
+                    {item.label}
+                  </strong>
+                  <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+                    {item.detail}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
         {engine === "deep_codeql" && (
-          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 font-mono text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+          <p className="border-l-2 border-amber-500/60 pl-2.5 font-mono text-xs leading-relaxed text-amber-700 dark:text-amber-300">
             {translate("agent:freeCodeqlRepositoryAnalysisIsAvailableForEligibleOpen")}{" "}
             <a
               className="underline underline-offset-2"

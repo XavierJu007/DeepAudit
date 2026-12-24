@@ -324,5 +324,9 @@ export default {
   "cmdActive": "Active",
   "cmdHintNavigate": "Navigate",
   "cmdHintExecute": "Run",
-  "cmdHintClose": "Close"
+  "cmdHintClose": "Close",
+  "chooseFile": "Choose file",
+  "dropFileOrClick": "Click to choose or drop a file",
+  "clearFile": "Clear selected file",
+  "noFileSelected": "No file selected"
 };

@@ -106,6 +106,11 @@ function extractPlaceholders(value: string): string[] {
   return [...matches].sort();
 }
 
+async function selectOption(user: ReturnType<typeof userEvent.setup>, combobox: HTMLElement, optionName: string) {
+  await user.click(combobox);
+  await user.click(await screen.findByRole("option", { name: optionName }));
+}
+
 beforeEach(async () => {
   authState.isAdmin = true;
   authState.user = { id: "u1", role: "admin" };
@@ -175,8 +180,8 @@ describe("OfflineVulnDbPanel", () => {
     expect(screen.getByText(/SELECT \* FROM users WHERE id = %s/)).toBeVisible();
 
     // Filter patterns by language and severity.
-    await user.selectOptions(screen.getByRole("combobox", { name: "Languages" }), "python");
-    await user.selectOptions(screen.getByRole("combobox", { name: "Severity" }), "critical");
+    await selectOption(user, screen.getByRole("combobox", { name: "Languages" }), "python");
+    await selectOption(user, screen.getByRole("combobox", { name: "Severity" }), "Critical");
     await user.type(screen.getByRole("searchbox"), "SQL");
     await waitFor(() => {
       expect(vulnDbApi.getVulnDbPatterns).toHaveBeenLastCalledWith({
@@ -195,7 +200,7 @@ describe("OfflineVulnDbPanel", () => {
     expect(screen.getByText("2.15.0")).toBeVisible();
     expect(screen.getByText(/Upgrade log4j-core to 2\.17\.1/)).toBeVisible();
 
-    await user.selectOptions(screen.getByRole("combobox", { name: "Ecosystems" }), "PyPI");
+    await selectOption(user, screen.getByRole("combobox", { name: "Ecosystems" }), "PyPI");
     await waitFor(() => {
       expect(vulnDbApi.getVulnDbCves).toHaveBeenLastCalledWith({
         ecosystem: "PyPI",

@@ -200,8 +200,9 @@ describe("RouteMatrixTab", () => {
     await screen.findByText("/api/users/{user_id}");
 
     // Filter by guard status
-    const guardSelect = screen.getByLabelText("Filter by guard status");
-    await user.selectOptions(guardSelect, "missing_guard");
+    const guardSelect = screen.getByRole("combobox", { name: "Filter by guard status" });
+    await user.click(guardSelect);
+    await user.click(await screen.findByRole("option", { name: "missing_guard" }));
     expect(screen.getByText("1 / 6 routes")).toBeInTheDocument();
     expect(screen.getByText("/api/users/{user_id}")).toBeInTheDocument();
     expect(screen.queryByText("/health")).toBeNull();

@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import type { AuditProfile } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 
@@ -56,14 +57,14 @@ export default function AuditDepthSelector({
                 disabled && "cursor-not-allowed opacity-60"
               )}
             >
-              <input
+              <ChoiceIndicator
                 type="radio"
                 name="audit_profile"
                 value={option.id}
                 checked={selected}
                 onChange={() => onChange(option.id)}
                 disabled={disabled}
-                className="mt-1 accent-primary focus:outline-none"
+                className="mt-0.5"
               />
               <span className="min-w-0 flex-1">
                 <span className="flex flex-wrap items-center gap-2 font-mono text-sm font-medium text-foreground">

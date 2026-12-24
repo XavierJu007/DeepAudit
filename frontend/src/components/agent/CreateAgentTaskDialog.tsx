@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { Bot, FolderOpen, GitBranch, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { FileUploadField } from "@/components/ui/FileUploadField";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -180,21 +180,24 @@ function Configuration({
                 {translate("agent:currentProjectZip")} <span className="text-emerald-600 dark:text-emerald-400">{archive.original_filename}</span>
               </p>
             )}
-            {canManageSource ? <label className="block space-y-1.5 font-mono text-xs text-muted-foreground">
-              <span>{archive?.has_file ? translate("agent:replaceProjectZipOptional") : translate("agent:projectZip")}</span>
-              <Input
-                type="file"
+            {canManageSource ? <div className="space-y-1.5 font-mono text-xs text-muted-foreground">
+              <Label htmlFor="agent-project-zip" className="block font-mono text-xs font-normal text-muted-foreground">
+                {archive?.has_file ? translate("agent:replaceProjectZipOptional") : translate("agent:projectZip")}
+              </Label>
+              <FileUploadField
+                id="agent-project-zip"
                 accept=".zip"
-                className="h-9 cyber-input font-mono text-xs"
-                onChange={event => {
-                  const file = event.target.files?.[0];
+                file={replacement}
+                placeholder={translate("common:dropFileOrClick")}
+                disabled={saving}
+                onFileChange={(file, input) => {
                   if (!file) { setReplacement(null); return; }
                   const validation = validateZipFile(file);
-                  if (!validation.valid) { toast.error(validation.error); event.target.value = ""; setReplacement(null); return; }
+                  if (!validation.valid) { toast.error(validation.error); input.value = ""; setReplacement(null); return; }
                   setFiles(""); setReplacement(file);
                 }}
               />
-            </label> : <p className="text-sm text-muted-foreground">
+            </div> : <p className="text-sm text-muted-foreground">
               {translate(!archive ? "projects:checkingZipFile" : archive.has_file ? "projects:zipReadOnly" : "projects:zipUnavailable")}
             </p>}
           </div>

@@ -344,21 +344,36 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       </div>
       <Input type="search" aria-label={translate("agent:searchFindings")} placeholder={translate("agent:searchFindings")}
         value={search} onChange={e => changeFilter("search", e.target.value)} className="h-9 flex-[1_1_12rem] px-3 py-1 text-sm" />
-      <FilterSelect aria-label={translate("agent:severity")} value={severity} onChange={e => changeFilter("severity", e.target.value)}>
-        <option value="">{translate("agent:allSeverities")}</option>
-        {Object.entries(severityLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-      </FilterSelect>
-      <FilterSelect aria-label={translate("agent:vulnerabilityType")} value={vulnerabilityType} onChange={e => changeFilter("vulnerabilityType", e.target.value)}>
-        <option value="">{translate("audit:allTypes")}</option>
-        {vulnerabilityTypes.map(type => <option key={type} value={type}>{type}</option>)}
-      </FilterSelect>
-      <FilterSelect aria-label={translate("audit:triageStatus")} value={status} onChange={e => changeFilter("status", e.target.value)}>
-        <option value="">{translate("agent:allTriageStatuses")}</option>
-        <option value="new">{translate("agent:newOrOpen")}</option>
-        {triageActions.map(action => <option key={action.status} value={action.status}>{statusLabels[action.status]}</option>)}
-        <option value="accepted_risk">{issueStatusLabel("accepted_risk")}</option>
-        <option value="closed">{issueStatusLabel("closed")}</option>
-      </FilterSelect>
+      <FilterSelect
+        aria-label={translate("agent:severity")}
+        value={severity}
+        onValueChange={value => changeFilter("severity", value)}
+        options={[
+          { value: "", label: translate("agent:allSeverities") },
+          ...Object.entries(severityLabels).map(([key, label]) => ({ value: key, label })),
+        ]}
+      />
+      <FilterSelect
+        aria-label={translate("agent:vulnerabilityType")}
+        value={vulnerabilityType}
+        onValueChange={value => changeFilter("vulnerabilityType", value)}
+        options={[
+          { value: "", label: translate("audit:allTypes") },
+          ...vulnerabilityTypes.map(type => ({ value: type, label: type })),
+        ]}
+      />
+      <FilterSelect
+        aria-label={translate("audit:triageStatus")}
+        value={status}
+        onValueChange={value => changeFilter("status", value)}
+        options={[
+          { value: "", label: translate("agent:allTriageStatuses") },
+          { value: "new", label: translate("agent:newOrOpen") },
+          ...triageActions.map(action => ({ value: action.status, label: statusLabels[action.status] })),
+          { value: "accepted_risk", label: issueStatusLabel("accepted_risk") },
+          { value: "closed", label: issueStatusLabel("closed") },
+        ]}
+      />
       {hasFilters && <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>{translate("agent:clearFilters")}</Button>}
       {resolvedTaskId && (
         <Button

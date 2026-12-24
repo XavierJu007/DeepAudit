@@ -1,8 +1,9 @@
 import { useTranslation } from "react-i18next";
-import type { ReactNode, SelectHTMLAttributes } from "react";
+import type { ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ThemedSelect, type ThemedSelectProps } from "@/components/ui/ThemedSelect";
 import { cn } from "@/shared/utils/utils";
 import type { AuditResource } from "../hooks/useAgentAuditState";
 import { severityLabels } from "../workbench";
@@ -48,8 +49,28 @@ export function ResourceView<T>({ resource, label, children }: {
   </>;
 }
 
-export function FilterSelect({ children, className, ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select {...props} className={cn("h-9 max-w-full rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary", className)}>{children}</select>;
+export interface FilterSelectProps extends ThemedSelectProps {
+  "aria-label"?: string;
+}
+
+export function FilterSelect({
+  "aria-label": nativeAriaLabel,
+  ariaLabel,
+  className,
+  triggerClassName,
+  ...props
+}: FilterSelectProps) {
+  return (
+    <ThemedSelect
+      {...props}
+      ariaLabel={ariaLabel ?? nativeAriaLabel}
+      triggerClassName={cn(
+        "h-9 w-auto min-w-[7.5rem] max-w-full px-2.5 text-sm font-sans",
+        className,
+        triggerClassName,
+      )}
+    />
+  );
 }
 
 export function RecordFields({ record }: { record: Record<string, unknown> }) {

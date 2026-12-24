@@ -4,7 +4,9 @@ import { ChevronDown, ChevronRight, ExternalLink, Search, Trash2, Upload } from 
 import { toast } from "sonner";
 import { useAuth } from "@/shared/context/AuthContext";
 import { Button } from "@/components/ui/button";
+import { FileUploadField } from "@/components/ui/FileUploadField";
 import { Input } from "@/components/ui/input";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import { cn } from "@/shared/utils/utils";
 import {
   deleteVulnDbBundle,
@@ -79,7 +81,6 @@ export default function OfflineVulnDbPanel() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [importing, setImporting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const patternReqRef = useRef(0);
   const cveReqRef = useRef(0);
@@ -182,7 +183,6 @@ export default function OfflineVulnDbPanel() {
         })
       );
       setSelectedFile(null);
-      if (fileInputRef.current) fileInputRef.current.value = "";
       await Promise.all([
         loadStats(),
         loadPatterns(patternQuery, patternLanguage, patternSeverity),
@@ -212,9 +212,6 @@ export default function OfflineVulnDbPanel() {
       setDeletingId(null);
     }
   };
-
-  const selectClass =
-    "h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary";
 
   return (
     <div className="relative z-10 space-y-5">
@@ -311,28 +308,26 @@ export default function OfflineVulnDbPanel() {
                 className="h-9 !pl-8 text-sm"
               />
             </div>
-            <select
-              aria-label={translate("rulesPrompts:vulnDbLanguages")}
+            <ThemedSelect
+              ariaLabel={translate("rulesPrompts:vulnDbLanguages")}
               value={patternLanguage}
-              onChange={(e) => setPatternLanguage(e.target.value)}
-              className={selectClass}
-            >
-              <option value="">{translate("rulesPrompts:vulnDbAllLanguages")}</option>
-              {(stats?.languages ?? []).map((lang) => (
-                <option key={lang} value={lang}>{lang}</option>
-              ))}
-            </select>
-            <select
-              aria-label={translate("rulesPrompts:severity")}
+              onValueChange={setPatternLanguage}
+              triggerClassName="w-auto min-w-[8.5rem]"
+              options={[
+                { value: "", label: translate("rulesPrompts:vulnDbAllLanguages") },
+                ...(stats?.languages ?? []).map((lang) => ({ value: lang, label: lang })),
+              ]}
+            />
+            <ThemedSelect
+              ariaLabel={translate("rulesPrompts:severity")}
               value={patternSeverity}
-              onChange={(e) => setPatternSeverity(e.target.value)}
-              className={selectClass}
-            >
-              <option value="">{translate("rulesPrompts:vulnDbAllSeverities")}</option>
-              {SEVERITY_OPTIONS.map((sev) => (
-                <option key={sev} value={sev}>{translate(SEVERITY_META[sev].key)}</option>
-              ))}
-            </select>
+              onValueChange={setPatternSeverity}
+              triggerClassName="w-auto min-w-[8rem] font-sans"
+              options={[
+                { value: "", label: translate("rulesPrompts:vulnDbAllSeverities") },
+                ...SEVERITY_OPTIONS.map((sev) => ({ value: sev, label: translate(SEVERITY_META[sev].key) })),
+              ]}
+            />
             <span className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">
               {translate("rulesPrompts:vulnDbShowingCount", { shown: patterns.length, total: patternsTotal })}
             </span>
@@ -504,28 +499,26 @@ export default function OfflineVulnDbPanel() {
                 className="h-9 !pl-8 text-sm"
               />
             </div>
-            <select
-              aria-label={translate("rulesPrompts:vulnDbEcosystems")}
+            <ThemedSelect
+              ariaLabel={translate("rulesPrompts:vulnDbEcosystems")}
               value={cveEcosystem}
-              onChange={(e) => setCveEcosystem(e.target.value)}
-              className={selectClass}
-            >
-              <option value="">{translate("rulesPrompts:vulnDbAllEcosystems")}</option>
-              {(stats?.ecosystems ?? []).map((eco) => (
-                <option key={eco} value={eco}>{eco}</option>
-              ))}
-            </select>
-            <select
-              aria-label={translate("rulesPrompts:severity")}
+              onValueChange={setCveEcosystem}
+              triggerClassName="w-auto min-w-[8.5rem]"
+              options={[
+                { value: "", label: translate("rulesPrompts:vulnDbAllEcosystems") },
+                ...(stats?.ecosystems ?? []).map((eco) => ({ value: eco, label: eco })),
+              ]}
+            />
+            <ThemedSelect
+              ariaLabel={translate("rulesPrompts:severity")}
               value={cveSeverity}
-              onChange={(e) => setCveSeverity(e.target.value)}
-              className={selectClass}
-            >
-              <option value="">{translate("rulesPrompts:vulnDbAllSeverities")}</option>
-              {SEVERITY_OPTIONS.map((sev) => (
-                <option key={sev} value={sev}>{translate(SEVERITY_META[sev].key)}</option>
-              ))}
-            </select>
+              onValueChange={setCveSeverity}
+              triggerClassName="w-auto min-w-[8rem] font-sans"
+              options={[
+                { value: "", label: translate("rulesPrompts:vulnDbAllSeverities") },
+                ...SEVERITY_OPTIONS.map((sev) => ({ value: sev, label: translate(SEVERITY_META[sev].key) })),
+              ]}
+            />
             <span className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">
               {translate("rulesPrompts:vulnDbShowingCount", { shown: cves.length, total: cvesTotal })}
             </span>
@@ -607,17 +600,23 @@ export default function OfflineVulnDbPanel() {
         <div role="tabpanel" className="space-y-5">
           {isAdmin ? (
             <form onSubmit={handleImportSubmit} className="flex flex-wrap items-end gap-3 border-b border-border/60 pb-5">
-              <label className="min-w-[240px] flex-1 space-y-1.5 text-xs font-medium text-muted-foreground">
-                <span className="block">{translate("rulesPrompts:vulnDbUploadLabel")}</span>
-                <Input
-                  ref={fileInputRef}
-                  type="file"
+              <div className="min-w-[240px] flex-1 space-y-1.5">
+                <label
+                  htmlFor="vuln-db-bundle-upload"
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  {translate("rulesPrompts:vulnDbUploadLabel")}
+                </label>
+                <FileUploadField
+                  id="vuln-db-bundle-upload"
                   accept=".json,.zip"
                   disabled={importing}
-                  className="h-9 font-mono text-xs"
-                  onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+                  file={selectedFile}
+                  hint=".json / .zip"
+                  onFileChange={(file) => setSelectedFile(file)}
+                  onClear={() => setSelectedFile(null)}
                 />
-              </label>
+              </div>
               <Button
                 type="submit"
                 size="sm"

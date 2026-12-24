@@ -11,6 +11,7 @@ import { useState, useEffect, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -583,7 +584,7 @@ export default function Projects() {
                         ? 'border-primary bg-primary/10 text-primary'
                         : 'border-border hover:border-border text-muted-foreground'
                         }`}>
-                        <input
+                        <ChoiceIndicator
                           type="checkbox"
                           checked={createForm.programming_languages.includes(lang)}
                           onChange={(e) => {
@@ -599,7 +600,6 @@ export default function Projects() {
                               });
                             }
                           }}
-                          className="rounded border border-border w-3.5 h-3.5 text-primary focus:ring-0 bg-transparent"
                         />
                         <span className="text-xs font-mono font-bold uppercase">{lang}</span>
                       </label>
@@ -640,7 +640,7 @@ export default function Projects() {
                         ? 'border-primary bg-primary/10 text-primary'
                         : 'border-border hover:border-border text-muted-foreground'
                         }`}>
-                        <input
+                        <ChoiceIndicator
                           type="checkbox"
                           checked={createForm.programming_languages.includes(lang)}
                           onChange={(e) => {
@@ -656,7 +656,6 @@ export default function Projects() {
                               });
                             }
                           }}
-                          className="rounded border border-border w-3.5 h-3.5 text-primary focus:ring-0 bg-transparent"
                         />
                         <span className="text-xs font-mono font-bold uppercase">{lang}</span>
                       </label>

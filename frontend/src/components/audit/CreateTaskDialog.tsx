@@ -14,6 +14,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
+import { FileUploadField } from "@/components/ui/FileUploadField";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -901,20 +903,20 @@ function ZipUploadCard({
 
         <div className="flex gap-4 pt-2 border-t border-emerald-500/20">
           <label className="flex items-center gap-2 cursor-pointer font-mono text-sm">
-            <input
+            <ChoiceIndicator
               type="radio"
+              name="zip_source"
               checked={zipState.useStoredZip}
               onChange={() => zipState.switchToStored()}
-              className="w-4 h-4 accent-emerald-500"
             />
             <span className="text-emerald-700 dark:text-emerald-300">{translate("audit:useThisFile")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer font-mono text-sm">
-            <input
+            <ChoiceIndicator
               type="radio"
+              name="zip_source"
               checked={!zipState.useStoredZip}
               onChange={() => zipState.switchToUpload()}
-              className="w-4 h-4 accent-emerald-500"
             />
             <span className="text-emerald-700 dark:text-emerald-300">{translate("common:uploadNewFile")}</span>
           </label>
@@ -922,22 +924,26 @@ function ZipUploadCard({
 
         {!zipState.useStoredZip && (
           <div className="flex gap-2 items-center">
-            <Input
-              type="file"
+            <FileUploadField
               accept=".zip"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  const v = validateZipFile(file);
-                  if (!v.valid) {
-                    toast.error(v.error || translate("common:invalidFile"));
-                    e.target.value = "";
-                    return;
-                  }
-                  zipState.handleFileSelect(file, e.target);
+              file={zipState.zipFile}
+              placeholder={translate("common:dropFileOrClick")}
+              ariaLabel={translate("common:uploadNewFile")}
+              disabled={uploading}
+              className="flex-1"
+              onFileChange={(file, input) => {
+                if (!file) {
+                  zipState.handleFileSelect(null, input);
+                  return;
                 }
+                const v = validateZipFile(file);
+                if (!v.valid) {
+                  toast.error(v.error || translate("common:invalidFile"));
+                  input.value = "";
+                  return;
+                }
+                zipState.handleFileSelect(file, input);
               }}
-              className="h-9 flex-1 border border-border rounded bg-background px-3 py-1.5 text-sm font-mono file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:text-xs file:font-mono file:bg-primary/20 file:text-primary hover:file:bg-primary/30 focus:outline-none focus:ring-1 focus:ring-primary/50"
             />
             {zipState.zipFile && (
               <Button
@@ -970,22 +976,26 @@ function ZipUploadCard({
             {translate("audit:uploadZipFile")}
           </p>
           <div className="flex gap-2 items-center mt-2">
-            <Input
-              type="file"
+            <FileUploadField
               accept=".zip"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  const v = validateZipFile(file);
-                  if (!v.valid) {
-                    toast.error(v.error || translate("common:invalidFile"));
-                    e.target.value = "";
-                    return;
-                  }
-                  zipState.handleFileSelect(file, e.target);
+              file={zipState.zipFile}
+              placeholder={translate("common:dropFileOrClick")}
+              ariaLabel={translate("audit:uploadZipFile")}
+              disabled={uploading}
+              className="flex-1"
+              onFileChange={(file, input) => {
+                if (!file) {
+                  zipState.handleFileSelect(null, input);
+                  return;
                 }
+                const v = validateZipFile(file);
+                if (!v.valid) {
+                  toast.error(v.error || translate("common:invalidFile"));
+                  input.value = "";
+                  return;
+                }
+                zipState.handleFileSelect(file, input);
               }}
-              className="h-9 flex-1 border border-border rounded bg-background px-3 py-1.5 text-sm font-mono file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:text-xs file:font-mono file:bg-primary/20 file:text-primary hover:file:bg-primary/30 focus:outline-none focus:ring-1 focus:ring-primary/50"
             />
             {zipState.zipFile && (
               <Button
@@ -1002,12 +1012,6 @@ function ZipUploadCard({
               </Button>
             )}
           </div>
-          {zipState.zipFile && (
-            <p className="text-xs text-amber-600 dark:text-amber-400 mt-2 font-mono">
-              {translate("audit:selected")} {zipState.zipFile.name} (
-              {formatFileSize(zipState.zipFile.size)})
-            </p>
-          )}
         </div>
       </div>
     </div>

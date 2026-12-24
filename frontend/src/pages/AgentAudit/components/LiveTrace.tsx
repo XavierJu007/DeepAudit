@@ -86,11 +86,17 @@ function TraceToolbar({ taskId, connection, view, total, active, agent, onAgent,
     </span>
     <span className="shrink-0 tabular-nums text-muted-foreground">{agent && active ? `${view.entries.length} / ` : ""}{total} {translate("agent:records")}</span>
     {active && <div className="ml-auto flex flex-wrap items-center gap-2">
-      <FilterSelect aria-label={translate("agent:filterByAgent")} value={agent} onChange={e => onAgent(e.target.value)} className="h-7 w-auto min-w-[7rem] max-w-[11rem] px-2 text-[11px]">
-        <option value="">{translate("agent:allAgents")}</option>
-        {Array.from(view.agents, ([id, name]) => <option key={id} value={id}>{name}</option>)}
-        {agent && !view.agents.has(agent) && <option value={agent}>{formatTitle(agent)}</option>}
-      </FilterSelect>
+      <FilterSelect
+        aria-label={translate("agent:filterByAgent")}
+        value={agent}
+        onValueChange={onAgent}
+        className="h-7 w-auto min-w-[7rem] max-w-[11rem] px-2 font-mono text-[11px]"
+        options={[
+          { value: "", label: translate("agent:allAgents") },
+          ...Array.from(view.agents, ([id, name]) => ({ value: id, label: name })),
+          ...(agent && !view.agents.has(agent) ? [{ value: agent, label: formatTitle(agent) }] : []),
+        ]}
+      />
       <button type="button" aria-pressed={autoScroll} onClick={onAutoScroll} title={translate("agent:autoScroll")} aria-label={translate("agent:autoScroll")}
         className={cn("inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-border px-2 text-muted-foreground transition-colors hover:text-foreground",
           autoScroll && "border-primary/40 bg-primary/10 text-primary")}>

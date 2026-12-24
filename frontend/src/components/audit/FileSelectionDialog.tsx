@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import {
     Search,
     FileText,
@@ -501,18 +502,19 @@ export default function FileSelectionDialog({
                         {fileTypes.length > 0 && (
                             <div className="flex items-center gap-1">
                                 <Filter className="w-4 h-4 text-muted-foreground" />
-                                <select
+                                <ThemedSelect
+                                    ariaLabel={translate("audit:allTypes")}
                                     value={filterType}
-                                    onChange={(e) => setFilterType(e.target.value)}
-                                    className="h-9 px-2 py-1 border border-border rounded font-mono text-xs cyber-bg-elevated text-foreground"
-                                >
-                                    <option value="">{translate("audit:allTypes")}</option>
-                                    {fileTypes.slice(0, 10).map(([ext, count]) => (
-                                        <option key={ext} value={ext}>
-                                            .{ext} ({count})
-                                        </option>
-                                    ))}
-                                </select>
+                                    onValueChange={setFilterType}
+                                    triggerClassName="h-9 w-auto min-w-[8rem] px-2 font-mono text-xs"
+                                    options={[
+                                        { value: "", label: translate("audit:allTypes") },
+                                        ...fileTypes.slice(0, 10).map(([ext, count]) => ({
+                                            value: ext,
+                                            label: `.${ext} (${count})`,
+                                        })),
+                                    ]}
+                                />
                             </div>
                         )}
 

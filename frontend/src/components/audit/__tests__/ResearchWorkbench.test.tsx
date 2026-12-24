@@ -58,6 +58,11 @@ function extractPlaceholders(value: string): string[] {
   return matches.map(token => token.replace(/\s+/g, "")).sort();
 }
 
+async function selectOption(user: ReturnType<typeof userEvent.setup>, combobox: HTMLElement, optionName: string) {
+  await user.click(combobox);
+  await user.click(await screen.findByRole("option", { name: optionName }));
+}
+
 function collectEntries(obj: Record<string, unknown>, prefix = ""): Array<[string, string]> {
   const entries: Array<[string, string]> = [];
   for (const [key, value] of Object.entries(obj)) {
@@ -241,10 +246,10 @@ describe("FindingReviewTimeline FP memory", () => {
     expect(screen.queryByRole("checkbox", { name: "Remember for project" })).not.toBeInTheDocument();
 
     const statusSelect = screen.getByRole("combobox", { name: "Review status" });
-    await user.selectOptions(statusSelect, "confirmed");
+    await selectOption(user, statusSelect, "confirmed");
     expect(screen.queryByRole("checkbox", { name: "Remember for project" })).not.toBeInTheDocument();
 
-    await user.selectOptions(statusSelect, "false_positive");
+    await selectOption(user, statusSelect, "false_positive");
     const rememberCheckbox = screen.getByRole("checkbox", { name: "Remember for project" });
     const ttlSelect = screen.getByRole("combobox", { name: "Memory duration" });
     expect(rememberCheckbox).not.toBeChecked();
@@ -252,7 +257,7 @@ describe("FindingReviewTimeline FP memory", () => {
 
     await user.click(rememberCheckbox);
     expect(ttlSelect).toBeEnabled();
-    await user.selectOptions(ttlSelect, "180");
+    await selectOption(user, ttlSelect, "180 days");
     await user.type(screen.getByPlaceholderText("Optional review note…"), "Sanitized upstream");
     await user.click(screen.getByRole("button", { name: "Submit Review" }));
 
@@ -280,9 +285,9 @@ describe("FindingReviewTimeline FP memory", () => {
     );
 
     const statusSelect = screen.getByRole("combobox", { name: "Review status" });
-    await user.selectOptions(statusSelect, "accepted_risk");
+    await selectOption(user, statusSelect, "accepted_risk");
     await user.click(screen.getByRole("checkbox", { name: "Remember for project" }));
-    await user.selectOptions(statusSelect, "confirmed");
+    await selectOption(user, statusSelect, "confirmed");
     await user.click(screen.getByRole("button", { name: "Submit Review" }));
 
     await waitFor(() => {
@@ -571,9 +576,9 @@ describe("FindingsPanel historical FP banner & wiring", () => {
     expect(screen.getByText("Code changed since the previous review.")).toBeVisible();
     expect(screen.getByRole("button", { name: "Verify Patch" })).toBeVisible();
 
-    await user.selectOptions(screen.getByRole("combobox", { name: "Review status" }), "false_positive");
+    await selectOption(user, screen.getByRole("combobox", { name: "Review status" }), "False Positive");
     await user.click(screen.getByRole("checkbox", { name: "Remember for project" }));
-    await user.selectOptions(screen.getByRole("combobox", { name: "Memory duration" }), "30");
+    await selectOption(user, screen.getByRole("combobox", { name: "Memory duration" }), "30 days");
     await user.click(screen.getByRole("button", { name: "Submit Review" }));
 
     await waitFor(() => {

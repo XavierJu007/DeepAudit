@@ -51,14 +51,24 @@ export function SignalsPanel({ signals, focusId, onFinding }: { signals: AuditSa
   }, [filtered, limit]);
   return <section className="space-y-3">
     <div className="flex flex-wrap items-center gap-2">
-      <FilterSelect aria-label={translate("agent:signalSource")} value={tool} onChange={e => { setTool(e.target.value); setLimit(50); }}>
-        <option value="">{translate("agent:allTools")}</option>
-        {[...new Set([...tools, ...signals.map(item => item.tool_name)])].map(name => <option key={name}>{name}</option>)}
-      </FilterSelect>
-      <FilterSelect aria-label={translate("agent:signalTriageStatus")} value={status} onChange={e => { setStatus(e.target.value); setLimit(50); }}>
-        <option value="">{translate("agent:allTriageStatuses")}</option>
-        {[...new Set([...triageStatuses, ...signals.map(item => item.triage_status)])].map(key => <option key={key} value={key}>{statusLabels[key] ?? key}</option>)}
-      </FilterSelect>
+      <FilterSelect
+        aria-label={translate("agent:signalSource")}
+        value={tool}
+        onValueChange={value => { setTool(value); setLimit(50); }}
+        options={[
+          { value: "", label: translate("agent:allTools") },
+          ...[...new Set([...tools, ...signals.map(item => item.tool_name)])].map(name => ({ value: name, label: name })),
+        ]}
+      />
+      <FilterSelect
+        aria-label={translate("agent:signalTriageStatus")}
+        value={status}
+        onValueChange={value => { setStatus(value); setLimit(50); }}
+        options={[
+          { value: "", label: translate("agent:allTriageStatuses") },
+          ...[...new Set([...triageStatuses, ...signals.map(item => item.triage_status)])].map(key => ({ value: key, label: statusLabels[key] ?? key })),
+        ]}
+      />
       <span className="ml-auto text-xs text-muted-foreground">{filtered.length} {translate("agent:signalCountUnit")}</span>
     </div>
     {!filtered.length && <Empty>{signals.length ? translate("agent:noSignalsMatchTheseFilters") : translate("agent:noSastSignalsYet")}</Empty>}

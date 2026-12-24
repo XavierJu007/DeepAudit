@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { AlertTriangle, Loader2, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -338,11 +339,10 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
             />
           </div>
           <label className="flex cursor-pointer items-center gap-2 self-end pb-1.5 text-xs text-foreground">
-            <input
+            <ChoiceIndicator
               type="checkbox"
               checked={networkDisabled}
               onChange={e => setNetworkDisabled(e.target.checked)}
-              className="size-3.5 rounded border-input accent-primary"
             />
             <span>{t("projects:testProfilesNetworkDisabled")}</span>
           </label>
