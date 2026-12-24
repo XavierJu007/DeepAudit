@@ -10,9 +10,11 @@ from uuid import NAMESPACE_URL, uuid5
 from ..blackboard import AuditSlice, SastSignal
 from ..intelligence import CodeIndex
 from ..intelligence._detection import TEST_PATH
+from ..intelligence.languages import LANGUAGE_BY_SUFFIX
 from ..intelligence.search import workspace_path
 
 FILES_PER_SLICE = 10
+QUICK_FILES_PER_SLICE = 6
 MAX_SIGNALS_PER_SLICE = 30
 MAX_VARIANT_SLICES = 8
 _FAMILIES = {
@@ -29,14 +31,12 @@ _FAMILIES = {
 }
 
 
-def _chunks(files, signals_by_file):
+def _chunks(files, signals_by_file, *, max_files: int = FILES_PER_SLICE):
     chunk = []
     signal_count = 0
     for path in files:
         count = len(signals_by_file.get(path, ()))
-        if chunk and (
-            len(chunk) == FILES_PER_SLICE or signal_count + count > MAX_SIGNALS_PER_SLICE
-        ):
+        if chunk and (len(chunk) == max_files or signal_count + count > MAX_SIGNALS_PER_SLICE):
             yield chunk
             chunk, signal_count = [], 0
         chunk.append(path)
@@ -136,10 +136,68 @@ def _coalesce(slices: list[AuditSlice], *, mixed: bool = False) -> list[AuditSli
     return result
 
 
+def _recon_priorities(
+    recon_model: dict | None,
+    valid_files: set[str],
+) -> tuple[set[str], set[str], dict[str, list[str]]]:
+    """Extract P0/P1 file sets and entrypoint hints from a Phase 0 recon model."""
+    p0_files: set[str] = set()
+    p1_files: set[str] = set()
+    ep_hints: dict[str, list[str]] = defaultdict(list)
+    if not recon_model:
+        return p0_files, p1_files, ep_hints
+
+    def _norm(raw) -> str | None:
+        if not raw:
+            return None
+        try:
+            rel = workspace_path(str(raw))
+        except ValueError:
+            return None
+        return rel if rel in valid_files else None
+
+    for item in recon_model.get("route_anomalies") or ():
+        if path := _norm(item.get("file_path")):
+            p0_files.add(path)
+    for item in recon_model.get("candidate_paths") or ():
+        for key in ("file_path", "sink_file"):
+            if path := _norm(item.get(key)):
+                p0_files.add(path)
+    for item in recon_model.get("offline_hits") or ():
+        path = _norm(item.get("file_path"))
+        if not path:
+            continue
+        sev = str(item.get("severity") or "").strip().lower()
+        if sev in {"critical", "high"}:
+            p0_files.add(path)
+        elif sev == "medium":
+            p1_files.add(path)
+    for item in recon_model.get("entrypoints") or ():
+        if path := _norm(item.get("file_path")):
+            p1_files.add(path)
+            line = int(item.get("line") or 1)
+            symbol = str(item.get("symbol") or "").strip()
+            ep_hints[path].append(f"{path}:{line} {symbol}".strip())
+    p1_files.difference_update(p0_files)
+    return p0_files, p1_files, ep_hints
+
+
+def _boost_rank(rank: str, files: Iterable[str], p0_files: set[str], p1_files: set[str]) -> str:
+    for path in files:
+        if path in p0_files:
+            return "P0"
+    if rank == "P2" and any(path in p1_files for path in files):
+        return "P1"
+    return rank
+
+
 class RiskWeightedSlicer:
     def __init__(self, audit_profile: str = "deep", *, max_slices: int | None = None):
         if max_slices is not None and max_slices < 0:
             raise ValueError("max_slices must be non-negative")
+        self.audit_profile = (
+            audit_profile if audit_profile in {"quick", "standard", "deep"} else "deep"
+        )
         self.cap = max_slices
 
     def plan(
@@ -150,6 +208,7 @@ class RiskWeightedSlicer:
         *,
         p0_signals: Collection[str] = (),
         target_files: Collection[str] | None = None,
+        recon_model: dict | None = None,
     ) -> list[AuditSlice]:
         repo = index.get_repo_map(max_depth=0, top_risk_limit=maxsize)
         risk = {f.file_path: f for f in repo.high_risk_files if not f.is_test}
@@ -188,6 +247,30 @@ class RiskWeightedSlicer:
                 )
                 entry_groups[_module(symbol.file_path)].add(symbol.file_path)
 
+        indexed = (
+            index.file_paths() if proposed or target_files or recon_model is not None else set()
+        )
+        required = indexed.intersection(target_files or ())
+        non_test_sources = (
+            {
+                path
+                for path in indexed
+                if not TEST_PATH.search(path)
+                and PurePosixPath(path).suffix.lower() in LANGUAGE_BY_SUFFIX
+            }
+            if recon_model is not None
+            else set()
+        )
+        recon_p0, recon_p1, recon_hints = _recon_priorities(
+            recon_model, non_test_sources | required if recon_model is not None else indexed
+        )
+        for path, hints in recon_hints.items():
+            existing_hints = set(entries[path])
+            for hint in hints:
+                if hint not in existing_hints:
+                    entries[path].append(hint)
+                    existing_hints.add(hint)
+
         candidates = []
 
         def add(kind, title, files, rank, *, slice_id=None, hints=()):
@@ -197,7 +280,7 @@ class RiskWeightedSlicer:
                         slice_id=slice_id or _key(kind, title, *files),
                         slice_type=kind,
                         title=title,
-                        priority=rank,
+                        priority=_boost_rank(rank, files, recon_p0, recon_p1),
                         target_files=files,
                         entry_points=sorted(set(hints)),
                     )
@@ -206,8 +289,6 @@ class RiskWeightedSlicer:
         # Preserve concrete architect assignments and rederive all scheduling state locally.
         known_signals = {s: path for path, ids in by_file.items() for s in ids}
         proposals = sorted(proposed, key=lambda s: (s.priority, s.slice_id))
-        indexed = index.file_paths() if proposals or target_files else set()
-        required = indexed.intersection(target_files or ())
         for item in proposals:
             files = {known_signals[s] for s in item.signal_ids if s in known_signals}
             for raw in item.target_files:
@@ -232,6 +313,79 @@ class RiskWeightedSlicer:
                 hints=item.entry_points,
             )
         proposal_count = len(candidates)
+
+        def order(item):
+            return (
+                item.priority,
+                -max(severity[p] for p in item.target_files),
+                -max((risk[p].risk_score for p in item.target_files if p in risk), default=0),
+            )
+
+        # Quick profile packs all in-scope non-test source files into compact <=6-file slices,
+        # prioritizing P0/P1 recon files first for fast single-pass line-by-line review.
+        if self.audit_profile == "quick" and recon_model is not None:
+            owners: dict[str, AuditSlice] = {}
+            quick_slices: list[AuditSlice] = []
+            for item in candidates:
+                new = [p for p in item.target_files if p not in owners]
+                if not new:
+                    continue
+                item.target_files = sorted(new)
+                item.signal_ids = sorted({s for p in new for s in by_file[p]})
+                item.entry_points = sorted(
+                    {*item.entry_points, *(e for p in new for e in entries[p])}
+                )
+                owners.update(dict.fromkeys(new, item))
+                quick_slices.append(item)
+
+            by_rank: dict[str, list[str]] = defaultdict(list)
+            for path in sorted((non_test_sources | required).difference(owners)):
+                sig_ranks = [priority[s] for s in by_file[path]]
+                if path in recon_p0 or "P0" in sig_ranks:
+                    rank = "P0"
+                elif path in recon_p1 or path in entries or "P1" in sig_ranks:
+                    rank = "P1"
+                else:
+                    rank = "P2"
+                by_rank[rank].append(path)
+
+            for rank in ("P0", "P1", "P2"):
+                ordered_files = sorted(
+                    by_rank[rank],
+                    key=lambda p: (
+                        -severity[p],
+                        -(risk[p].risk_score if p in risk else 0),
+                        _module(p),
+                        p,
+                    ),
+                )
+                for chunk in _chunks(ordered_files, by_file, max_files=QUICK_FILES_PER_SLICE):
+                    sigs = sorted({s for p in chunk for s in by_file[p]})
+                    kind = "sast_cluster" if sigs else "entrypoint_module"
+                    dirs = sorted({_module(p) for p in chunk})
+                    label = dirs[0] if len(dirs) == 1 else f"{dirs[0]} (+{len(dirs) - 1})"
+                    quick_slices.append(
+                        AuditSlice(
+                            slice_id=_key("quick", rank, kind, *chunk),
+                            slice_type=kind,
+                            title=f"Quick review: {label}",
+                            priority=rank,
+                            target_files=sorted(chunk),
+                            signal_ids=sigs,
+                            entry_points=sorted({e for p in chunk for e in entries[p]}),
+                        )
+                    )
+
+            used_ids = set()
+            for item in quick_slices:
+                while item.slice_id in used_ids:
+                    item.slice_id = _key(item.slice_id, *item.target_files)
+                used_ids.add(item.slice_id)
+            quick_slices.sort(key=lambda item: (*order(item), item.slice_id))
+            if self.cap is not None:
+                for item in quick_slices[self.cap :]:
+                    item.status = "skipped_budget"
+            return quick_slices
 
         for (directory, family), members in sorted(signal_groups.items()):
             ranks = {p: min(priority[s] for s in ids) for p, ids in members.items()}
@@ -266,6 +420,20 @@ class RiskWeightedSlicer:
                 high = any(risk[p].risk_score >= 0.24 for p in chunk)
                 add("sink_family", f"{family} in {directory}", chunk, "P1" if high else "P2")
 
+        if recon_model is not None:
+            planned = {p for item in candidates for p in item.target_files}
+            for rank, recon_set, label in (
+                ("P0", recon_p0, "Recon P0"),
+                ("P1", recon_p1, "Recon P1"),
+            ):
+                grouped = defaultdict(list)
+                for path in sorted(recon_set - planned):
+                    grouped[_module(path)].append(path)
+                for directory, paths in sorted(grouped.items()):
+                    for chunk in _chunks(paths, by_file):
+                        add("entrypoint_module", f"{label}: {directory}", chunk, rank)
+                        planned.update(chunk)
+
         # Explicit file selections also cover files without a known sink or entrypoint.
         if required:
             remaining = defaultdict(list)
@@ -277,17 +445,22 @@ class RiskWeightedSlicer:
                 for chunk in _chunks(paths, by_file):
                     add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
 
+        # In deep mode with recon enabled, append P2 slices for every remaining non-test source file.
+        if self.audit_profile == "deep" and recon_model is not None:
+            uncovered = non_test_sources.difference(
+                p for item in candidates for p in item.target_files
+            )
+            remaining = defaultdict(list)
+            for path in sorted(uncovered):
+                remaining[_module(path)].append(path)
+            for directory, paths in sorted(remaining.items()):
+                for chunk in _chunks(paths, by_file):
+                    add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
+
         # Reserve architect assignments first. Overlapping deterministic assignments can
         # raise their priority, and every file brings all its signals and entrypoints.
-        owners: dict[str, AuditSlice] = {}
+        owners = {}
         architect, deterministic = [], []
-
-        def order(item):
-            return (
-                item.priority,
-                -max(severity[p] for p in item.target_files),
-                -max((risk[p].risk_score for p in item.target_files if p in risk), default=0),
-            )
 
         candidates[proposal_count:] = sorted(candidates[proposal_count:], key=order)
         for i, item in enumerate(candidates):
@@ -301,6 +474,7 @@ class RiskWeightedSlicer:
                     owner.entry_points = sorted(set(owner.entry_points).union(item.entry_points))
                 continue
             item.target_files = sorted(new)
+            item.priority = _boost_rank(item.priority, new, recon_p0, recon_p1)
             item.signal_ids = sorted({s for p in new for s in by_file[p]})
             item.entry_points = sorted({*item.entry_points, *(e for p in new for e in entries[p])})
             owners.update(dict.fromkeys(new, item))
@@ -313,6 +487,10 @@ class RiskWeightedSlicer:
                 item.slice_id = _key(item.slice_id, *item.target_files)
             used_ids.add(item.slice_id)
         result.sort(key=lambda item: (*order(item), item.slice_id))
+        if self.audit_profile == "standard" and recon_model is not None:
+            for item in result:
+                if item.priority == "P2":
+                    item.status = "skipped_budget"
         if self.cap is not None:
             for item in result[self.cap :]:
                 item.status = "skipped_budget"

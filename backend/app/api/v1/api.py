@@ -16,6 +16,7 @@ from app.api.v1.endpoints import (
     system_health,
     tasks,
     users,
+    vuln_db,
 )
 from app.mcp import http_endpoint as mcp_http
 
@@ -33,6 +34,7 @@ api_router.include_router(config.router, prefix="/config", tags=["config"])
 api_router.include_router(database.router, prefix="/database", tags=["database"])
 api_router.include_router(prompts.router, prefix="/prompts", tags=["prompts"])
 api_router.include_router(rules.router, prefix="/rules", tags=["rules"])
+api_router.include_router(vuln_db.router, prefix="/vuln-db", tags=["vuln-db"])
 api_router.include_router(agent_tasks.router, prefix="/agent-tasks", tags=["agent-tasks"])
 api_router.include_router(ssh_keys.router, prefix="/ssh-keys", tags=["ssh-keys"])
 api_router.include_router(audit_logs.router, prefix="/audit-logs", tags=["audit-logs"])

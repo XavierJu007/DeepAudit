@@ -1,0 +1,1563 @@
+patterns:
+  # ==================== SQL Injection (CWE-89) ====================
+  - id: py-sqli-fstring-execute
+    title: Python SQL injection via formatted query execution
+    title_zh: Python 字符串拼接/格式化执行 SQL 注入
+    cwe_id: CWE-89
+    owasp: A03:2021
+    severity: critical
+    languages: [python]
+    frameworks: [flask, django, fastapi, sqlalchemy, sqlite3, psycopg2]
+    category: sqli
+    sinks:
+      - '(?:cursor|cur|conn|db|session|engine)\.execute(?:many)?\s*\(\s*(?:f["'']|["''][^"'']*["'']\s*(?:%|\+\s*[A-Za-z_]))'
+      - '(?:cursor|cur|conn|db|session|engine)\.execute(?:many)?\s*\([^)]*\.format\s*\('
+      - '\.raw\s*\(\s*(?:f["'']|["''][^"'']*["'']\s*(?:%|\+))'
+      - '\btext\s*\(\s*(?:f["'']|["''][^"'']*["'']\s*(?:%|\+))'
+    sources: [request.args, request.form, request.json, request.values, query_params, path_params]
+    bypass_techniques:
+      - "Numeric/boolean-blind extraction when errors are suppressed"
+      - "ORDER BY / column-name injection where bound placeholders do not apply"
+      - "Second-order injection via stored user profile strings"
+    effective_defenses:
+      - "Driver-level parameterized execution (cursor.execute(sql, params))"
+      - "ORM bound filters with explicit column allow-list for ORDER BY / identifiers"
+    remediation: "Pass user inputs strictly as bound parameters instead of interpolating into SQL strings; validate dynamic identifiers against a strict allow-list."
+    fix_example: |
+      cursor.execute("SELECT * FROM users WHERE name = %s", (username,))
+    references:
+      - "https://cwe.mitre.org/data/definitions/89.html"
+      - "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html"
+
+  - id: js-sqli-template-query
+    title: JavaScript/TypeScript SQL injection via interpolated query
+    title_zh: JS/TS 模板字符串或拼接 SQL 注入
+    cwe_id: CWE-89
+    owasp: A03:2021
+    severity: critical
+    languages: [javascript, typescript]
+    frameworks: [express, koa, fastify, nestjs, pg, mysql2, sequelize, prisma]
+    category: sqli
+    sinks:
+      - '\.(?:query|execute)\s*\(\s*`[^`]*\$\{'
+      - '\.(?:query|execute)\s*\(\s*["''](?:SELECT|INSERT|UPDATE|DELETE)\b[^"'']*["'']\s*\+'
+      - '\$queryRawUnsafe\s*\('
+      - '\$executeRawUnsafe\s*\('
+    sources: [req.query, req.body, req.params, req.headers, ctx.request.body]
+    bypass_techniques:
+      - "Stacked queries on drivers configured with multipleStatements"
+      - "JSON operator injection in PostgreSQL queries"
+    effective_defenses:
+      - "Parameterized placeholders ($1, ?) with separate value array"
+      - "Prisma tagged template $queryRaw`... ${val}` (never Unsafe variants)"
+    remediation: "Use parameterized query bindings ($1 / ?) or safe ORM query builders, and avoid $queryRawUnsafe / $executeRawUnsafe."
+    fix_example: |
+      const res = await pool.query("SELECT * FROM users WHERE id = $1", [userId]);
+    references:
+      - "https://cwe.mitre.org/data/definitions/89.html"
+
+  - id: java-sqli-statement-concat
+    title: Java SQL injection via JDBC/JPA string concatenation
+    title_zh: Java JDBC/JPA 字符串拼接 SQL 注入
+    cwe_id: CWE-89
+    owasp: A03:2021
+    severity: critical
+    languages: [java]
+    frameworks: [spring, spring-boot, hibernate, mybatis, jdbc]
+    category: sqli
+    sinks:
+      - '(?:createStatement|executeQuery|executeUpdate)\s*\([^)]*"\s*\+'
+      - 'createNativeQuery\s*\([^)]*"\s*\+'
+      - 'jdbcTemplate\.(?:query|queryForObject|update|execute)\s*\([^)]*"\s*\+'
+    sources: ["@RequestParam", "@PathVariable", "@RequestBody", request.getParameter]
+    bypass_techniques:
+      - "MyBatis ${} interpolation bypassing #{} PreparedStatement binding"
+      - "HQL/JPQL string concatenation"
+    effective_defenses:
+      - "PreparedStatement with positional ? parameters"
+      - "MyBatis #{} placeholders and strict allow-list for dynamic sort columns"
+    remediation: "Use PreparedStatement or Spring JdbcTemplate parameterized overloads; replace MyBatis ${} with #{} for values."
+    fix_example: |
+      PreparedStatement ps = conn.prepareStatement("SELECT * FROM users WHERE email = ?");
+      ps.setString(1, email);
+    references:
+      - "https://cwe.mitre.org/data/definitions/89.html"
+
+  - id: java-sqli-mybatis-dollar
+    title: MyBatis unescaped dollar-brace SQL interpolation
+    title_zh: MyBatis ${} 非参数化动态 SQL 注入
+    cwe_id: CWE-89
+    owasp: A03:2021
+    severity: high
+    languages: [java]
+    frameworks: [mybatis, mybatis-plus]
+    category: sqli
+    sinks:
+      - '@(?:Select|Update|Delete|Insert)\s*\([^)]*\$\{[A-Za-z0-9_.]+\}'
+      - '\$\{(?:orderBy|sort|column|table|condition|ew\.|sql|query|param)[A-Za-z0-9_.]*\}'
+    sources: ["@RequestParam", "@RequestBody", DTO fields]
+    bypass_techniques:
+      - "Injection through ORDER BY / GROUP BY / LIKE '${q}%' clauses"
+    effective_defenses:
+      - "Use #{} bound parameters for values"
+      - "Map table/column names through an immutable enum/allow-list in Java"
+    remediation: "Replace ${} with #{} for value bindings; validate identifiers against a strict server-side allow-list before passing into SQL."
+    fix_example: |
+      @Select("SELECT id, name FROM users WHERE name = #{name}")
+    references:
+      - "https://cwe.mitre.org/data/definitions/89.html"
+
+  - id: go-sqli-sprintf-query
+    title: Go SQL injection via fmt.Sprintf or concatenated query
+    title_zh: Go fmt.Sprintf/拼接构造 SQL 注入
+    cwe_id: CWE-89
+    owasp: A03:2021
+    severity: critical
+    languages: [go]
+    frameworks: [database/sql, gorm, gin, echo, fiber]
+    category: sqli
+    sinks:
+      - '\.(?:Query|QueryRow|Exec)(?:Context)?\s*\(\s*(?:fmt\.Sprintf\s*\(|["''][^"'']*["'']\s*\+)'
+      - '\.Raw\s*\(\s*(?:fmt\.Sprintf\s*\(|["''][^"'']*["'']\s*\+)'
+      - '\.Order\s*\(\s*(?:fmt\.Sprintf\s*\(|["''][^"'']*["'']\s*\+)'
+    sources: [r.URL.Query, c.Query, c.Param, c.BindJSON]
+    bypass_techniques:
+      - "GORM Order/Group/Select/Where raw fragment injection"
+    effective_defenses:
+      - "Placeholder arguments db.QueryContext(ctx, sql, arg1)"
+      - "Static allow-list switch for dynamic sort columns"
+    remediation: "Always pass user data as placeholder arguments to QueryContext/ExecContext or GORM parameterized Where clauses."
+    fix_example: |
+      rows, err := db.QueryContext(ctx, "SELECT id FROM users WHERE email = $1", email)
+    references:
+      - "https://cwe.mitre.org/data/definitions/89.html"
+
+  - id: php-sqli-direct-query
+    title: PHP SQL injection via interpolated query string
+    title_zh: PHP 直接拼接变量执行 SQL 注入
+    cwe_id: CWE-89
+    owasp: A03:2021
+    severity: critical
+    languages: [php]
+    frameworks: [pdo, mysqli, laravel, wordpress]
+    category: sqli
+    sinks:
+      - '(?:mysqli_query|\$conn->query|\$pdo->query|\$db->query)\s*\(\s*["''][^"'']*\$[A-Za-z_]'
+      - 'DB::raw\s*\(\s*["''][^"'']*\$[A-Za-z_]'
+      - '->whereRaw\s*\(\s*["''][^"'']*\$[A-Za-z_]'
+    sources: ["$_GET", "$_POST", "$_REQUEST", "$_COOKIE", "$request->input"]
+    bypass_techniques:
+      - "Double-encoding or GBK/backslash escapes when emulated prepares are misconfigured"
+    effective_defenses:
+      - "PDO prepared statements with ATTR_EMULATE_PREPARES => false"
+      - "mysqli_prepare with bind_param"
+    remediation: "Use PDO or mysqli prepared statements with bound parameters instead of interpolating PHP variables into SQL."
+    fix_example: |
+      $stmt = $pdo->prepare("SELECT * FROM users WHERE email = :email");
+      $stmt->execute(['email' => $email]);
+    references:
+      - "https://cwe.mitre.org/data/definitions/89.html"
+
+  # ==================== Command Injection (CWE-78) ====================
+  - id: py-cmdi-shell-true
+    title: Python OS command injection via shell=True or os.system
+    title_zh: Python shell=True 或 os.system 命令注入
+    cwe_id: CWE-78
+    owasp: A03:2021
+    severity: critical
+    languages: [python]
+    frameworks: [stdlib, flask, django, fastapi]
+    category: cmdi
+    sinks:
+      - '\bsubprocess\.(?:Popen|run|call|check_output|check_call)\s*\([^)]*shell\s*=\s*True'
+      - '\bos\.(?:system|popen)\s*\('
+      - '\bcreate_subprocess_shell\s*\('
+    sources: [request.args, request.form, request.json, sys.argv, env]
+    bypass_techniques:
+      - "Metacharacters (; | && || $(...) `...`) and newline separators"
+      - "Argument injection (--exec, -o) even without shell=True"
+    effective_defenses:
+      - "Argument list with shell=False and explicit '--' terminator"
+      - "Allow-list validation of subcommands and file arguments"
+    remediation: "Pass commands as an argument list with shell=False and insert '--' before untrusted positional arguments."
+    fix_example: |
+      subprocess.run(["grep", "--", pattern, target_file], shell=False, check=True)
+    references:
+      - "https://cwe.mitre.org/data/definitions/78.html"
+
+  - id: js-cmdi-child-process
+    title: Node.js OS command injection via exec or shell option
+    title_zh: Node.js child_process exec 命令注入
+    cwe_id: CWE-78
+    owasp: A03:2021
+    severity: critical
+    languages: [javascript, typescript]
+    frameworks: [nodejs, express, nextjs, nestjs]
+    category: cmdi
+    sinks:
+      - '\bchild_process\.(?:exec|execSync)\s*\('
+      - '\b(?:exec|execSync)\s*\(\s*(?:`[^`]*\$\{|["''][^"'']*["'']\s*\+)'
+      - '\b(?:spawn|spawnSync|execFile|execFileSync)\s*\([^)]*shell\s*:\s*true'
+    sources: [req.query, req.body, req.params, process.argv]
+    bypass_techniques:
+      - "Shell metacharacters in interpolated exec() command strings"
+      - "cmd.exe quoting bypasses on Windows when shell: true"
+    effective_defenses:
+      - "execFile/spawn with array argv and shell: false"
+      - "Strict allow-list for executable names and flags"
+    remediation: "Replace exec/execSync with execFile or spawn using an argument array and shell: false."
+    fix_example: |
+      execFile("/usr/bin/convert", [inputPath, outputPath], { shell: false }, cb);
+    references:
+      - "https://cwe.mitre.org/data/definitions/78.html"
+
+  - id: java-cmdi-runtime-exec
+    title: Java OS command injection via Runtime.exec or shell invocation
+    title_zh: Java Runtime.exec/ProcessBuilder 命令注入
+    cwe_id: CWE-78
+    owasp: A03:2021
+    severity: critical
+    languages: [java]
+    frameworks: [spring, java-ee, stdlib]
+    category: cmdi
+    sinks:
+      - 'Runtime\.getRuntime\(\)\.exec\s*\('
+      - 'new\s+ProcessBuilder\s*\([^)]*"(?:/bin/)?(?:ba)?sh"\s*,\s*"-c"'
+      - 'new\s+ProcessBuilder\s*\([^)]*"cmd(?:\.exe)?"\s*,\s*"/c"'
+    sources: ["@RequestParam", "@PathVariable", "@RequestBody", request.getParameter]
+    bypass_techniques:
+      - "Command chaining through /bin/sh -c or cmd /c string interpolation"
+    effective_defenses:
+      - "ProcessBuilder with fixed binary and discrete argument list"
+      - "Allow-list validation before passing any parameter"
+    remediation: "Invoke executables directly via ProcessBuilder(List<String>) without wrapping in a shell."
+    fix_example: |
+      new ProcessBuilder("/usr/bin/sha256sum", "--", validatedPath).start();
+    references:
+      - "https://cwe.mitre.org/data/definitions/78.html"
+
+  - id: go-cmdi-exec-shell
+    title: Go command injection via shell wrapper execution
+    title_zh: Go exec.Command 调用 Shell 注入
+    cwe_id: CWE-78
+    owasp: A03:2021
+    severity: critical
+    languages: [go]
+    frameworks: [os/exec, gin, echo]
+    category: cmdi
+    sinks:
+      - 'exec\.Command(?:Context)?\s*\([^)]*"(?:/bin/)?(?:ba)?sh"\s*,\s*"-c"'
+      - 'exec\.Command(?:Context)?\s*\([^)]*"cmd(?:\.exe)?"\s*,\s*"/c"'
+    sources: [r.URL.Query, c.Query, c.Param, os.Args]
+    bypass_techniques:
+      - "Injection via shell metacharacters passed into -c string"
+    effective_defenses:
+      - "Pass executable path and separate arguments directly to exec.CommandContext"
+    remediation: "Avoid invoking sh -c or cmd /c; call the target binary directly with discrete arguments."
+    fix_example: |
+      cmd := exec.CommandContext(ctx, "/usr/bin/ls", "-la", "--", safeDir)
+    references:
+      - "https://cwe.mitre.org/data/definitions/78.html"
+
+  - id: php-cmdi-exec-family
+    title: PHP OS command injection via execution functions
+    title_zh: PHP exec/shell_exec/system 命令注入
+    cwe_id: CWE-78
+    owasp: A03:2021
+    severity: critical
+    languages: [php]
+    frameworks: [stdlib, laravel, symfony, wordpress]
+    category: cmdi
+    sinks:
+      - '\b(?:shell_exec|passthru|proc_open|popen)\s*\('
+      - '\b(?:exec|system)\s*\([^)]*\$[A-Za-z_]'
+    sources: ["$_GET", "$_POST", "$_REQUEST", "$request->input"]
+    bypass_techniques:
+      - "escapeshellcmd() does not block argument injection (-flag)"
+    effective_defenses:
+      - "Avoid shell calls; use native PHP libraries or strict allow-lists + escapeshellarg()"
+    remediation: "Eliminate shell invocation where possible; otherwise validate inputs strictly against an allow-list and wrap single args with escapeshellarg()."
+    fix_example: |
+      $safe = escapeshellarg($validatedId);
+      $out = shell_exec('/usr/bin/tool --id=' . $safe);
+    references:
+      - "https://cwe.mitre.org/data/definitions/78.html"
+
+  - id: c-cmdi-system-popen
+    title: C/C++ OS command injection via system() or popen()
+    title_zh: C/C++ system()/popen() 命令注入
+    cwe_id: CWE-78
+    owasp: A03:2021
+    severity: critical
+    languages: [c, cpp]
+    frameworks: [libc, posix]
+    category: cmdi
+    sinks:
+      - '\b(?:system|popen)\s*\([^"'']'
+      - '\b(?:system|popen)\s*\(\s*buf'
+    sources: [argv, getenv, recv, fgets, read]
+    bypass_techniques:
+      - "PATH hijacking and shell metacharacter injection"
+    effective_defenses:
+      - "Use posix_spawn or execve with fixed absolute path and argv array"
+    remediation: "Replace system()/popen() with execve()/posix_spawn() using an absolute path and validated argument vector."
+    fix_example: |
+      char *args[] = { "/bin/ls", "--", safe_path, NULL };
+      execve(args[0], args, clean_env);
+    references:
+      - "https://cwe.mitre.org/data/definitions/78.html"
+
+  # ==================== Path Traversal / Zip Slip (CWE-22) ====================
+  - id: py-path-traversal-zip-slip
+    title: Python path traversal or Zip Slip extraction
+    title_zh: Python 路径遍历与 Zip Slip 压缩包穿越
+    cwe_id: CWE-22
+    owasp: A01:2021
+    severity: high
+    languages: [python]
+    frameworks: [flask, django, fastapi, stdlib]
+    category: path_traversal
+    sinks:
+      - '\btarfile\.extractall\s*\('
+      - '\bzipfile\.ZipFile\([^)]*\)\.extractall\s*\('
+      - '\.extractall\s*\((?!.*filter\s*=\s*["'']data["''])'
+      - '\bsend_from_directory\s*\([^)]*join\s*\('
+      - '\bsend_file\s*\(\s*(?:f["'']|os\.path\.join\s*\()'
+    sources: [request.args, request.files, archive member names]
+    bypass_techniques:
+      - "Relative '../' segments, absolute member names, or symlinks inside tar/zip"
+      - "URL-encoded %2e%2e%2f or mixed slash separators"
+    effective_defenses:
+      - "tarfile.extractall(..., filter='data') on Python 3.12+"
+      - "Resolve target path and verify target.is_relative_to(base_dir.resolve())"
+    remediation: "Resolve every candidate path and enforce is_relative_to(base_dir); reject symlinks and use filter='data' for tar extraction."
+    fix_example: |
+      target = (base_dir / rel_name).resolve()
+      if not target.is_relative_to(base_dir.resolve()):
+          raise ValueError("Path escapes base directory")
+    references:
+      - "https://cwe.mitre.org/data/definitions/22.html"
+
+  - id: js-path-traversal-fs
+    title: Node.js path traversal via unsanitized file path join
+    title_zh: Node.js 文件读取/发送路径遍历
+    cwe_id: CWE-22
+    owasp: A01:2021
+    severity: high
+    languages: [javascript, typescript]
+    frameworks: [nodejs, express, nextjs, fastify]
+    category: path_traversal
+    sinks:
+      - '\bfs\.(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|unlink|unlinkSync)\s*\(\s*(?:path\.join|path\.resolve)\s*\('
+      - '\bres\.(?:sendFile|download)\s*\(\s*(?:path\.join|path\.resolve)\s*\('
+      - '\.extractAllTo\s*\('
+    sources: [req.params, req.query, req.body]
+    bypass_techniques:
+      - "path.join(base, '../../etc/passwd') and prefix-check bypass (/app/data vs /app/data-secret)"
+    effective_defenses:
+      - "path.resolve and check resolved.startsWith(baseResolved + path.sep)"
+    remediation: "Canonicalize with path.resolve() and verify containment using baseResolved + path.sep before any filesystem access."
+    fix_example: |
+      const resolved = path.resolve(baseDir, userRel);
+      if (!resolved.startsWith(path.resolve(baseDir) + path.sep)) throw new Error("Invalid path");
+    references:
+      - "https://cwe.mitre.org/data/definitions/22.html"
+
+  - id: java-path-traversal-file
+    title: Java path traversal or Zip Slip in File/ZipEntry handling
+    title_zh: Java 文件与压缩包解压路径遍历
+    cwe_id: CWE-22
+    owasp: A01:2021
+    severity: high
+    languages: [java]
+    frameworks: [spring, java-io, java-nio]
+    category: path_traversal
+    sinks:
+      - 'new\s+File\s*\([^,]+,\s*entry\.getName\s*\('
+      - 'Paths\.get\s*\([^)]*getParameter\s*\('
+      - 'Files\.(?:readAllBytes|newInputStream|copy|write)\s*\(\s*Paths\.get\s*\('
+    sources: [ZipEntry.getName, "@PathVariable", "@RequestParam", MultipartFile.getOriginalFilename]
+    bypass_techniques:
+      - "ZipEntry names containing ../ or sibling prefix bypass without trailing separator"
+    effective_defenses:
+      - "Path.normalize().toRealPath() and verify startsWith(baseRealPath)"
+    remediation: "Normalize and check target.startsWith(baseDir) using java.nio.file.Path before opening or creating files."
+    fix_example: |
+      Path target = baseDir.resolve(entry.getName()).normalize();
+      if (!target.startsWith(baseDir)) throw new SecurityException("Zip Slip blocked");
+    references:
+      - "https://cwe.mitre.org/data/definitions/22.html"
+
+  - id: go-path-traversal-join
+    title: Go path traversal via filepath.Join without containment check
+    title_zh: Go filepath.Join/ServeFile 路径遍历
+    cwe_id: CWE-22
+    owasp: A01:2021
+    severity: high
+    languages: [go]
+    frameworks: [net/http, gin, echo, fiber]
+    category: path_traversal
+    sinks:
+      - 'os\.(?:ReadFile|Open|OpenFile|Create)\s*\(\s*filepath\.Join\s*\('
+      - 'http\.ServeFile\s*\([^,]+,\s*[^,]+,\s*filepath\.Join\s*\('
+      - 'c\.File\s*\(\s*filepath\.Join\s*\('
+    sources: [r.URL.Query, r.URL.Path, c.Param, tar.Header.Name]
+    bypass_techniques:
+      - "filepath.Join cleans ../ inside base unless checked against base + string(filepath.Separator)"
+    effective_defenses:
+      - "filepath.Clean + filepath.Abs + strings.HasPrefix with trailing separator"
+      - "Go 1.24 os.Root confinement"
+    remediation: "Resolve both base and target with filepath.Abs/EvalSymlinks and verify the target stays inside baseDir + separator."
+    fix_example: |
+      rel, err := filepath.Rel(baseAbs, targetAbs)
+      if err != nil || strings.HasPrefix(rel, "..") { return http.ErrAbortHandler }
+    references:
+      - "https://cwe.mitre.org/data/definitions/22.html"
+
+  - id: php-path-traversal-include
+    title: PHP Local/Remote File Inclusion or traversal
+    title_zh: PHP 文件包含与路径遍历
+    cwe_id: CWE-22
+    owasp: A01:2021
+    severity: critical
+    languages: [php]
+    frameworks: [stdlib, wordpress, laravel]
+    category: path_traversal
+    sinks:
+      - '\b(?:include|include_once|require|require_once)\s*\(?\s*\$_(?:GET|POST|REQUEST|COOKIE)'
+      - '\bfile_get_contents\s*\(\s*\$_(?:GET|POST|REQUEST)'
+      - '\breadfile\s*\([^)]*\$_(?:GET|POST|REQUEST)'
+    sources: ["$_GET", "$_POST", "$_REQUEST", "$_COOKIE"]
+    bypass_techniques:
+      - "php://filter wrappers, phar:// deserialization, and ../ traversal"
+    effective_defenses:
+      - "Strict allow-list mapping keys to static server-side file paths"
+    remediation: "Never pass request variables directly to include/require/file_get_contents; map allowed identifiers to fixed paths."
+    fix_example: |
+      $allowed = ['home' => __DIR__ . '/pages/home.php'];
+      require $allowed[$page] ?? $allowed['home'];
+    references:
+      - "https://cwe.mitre.org/data/definitions/22.html"
+
+  # ==================== SSRF (CWE-918) ====================
+  - id: py-ssrf-requests-httpx
+    title: Python SSRF via outbound HTTP request with dynamic URL
+    title_zh: Python HTTP 请求客户端 SSRF
+    cwe_id: CWE-918
+    owasp: A10:2021
+    severity: high
+    languages: [python]
+    frameworks: [requests, httpx, urllib, aiohttp]
+    category: ssrf
+    sinks:
+      - '\brequests\.(?:get|post|put|delete|head|request)\s*\(\s*(?:f["'']|[A-Za-z_]*url[A-Za-z_]*\b)'
+      - '\bhttpx\.(?:get|post|put|delete|AsyncClient|Client)\s*\([^)]*url'
+      - '\burllib\.request\.urlopen\s*\('
+    sources: [request.args, request.json, webhook_url, callback_url, avatar_url]
+    bypass_techniques:
+      - "Decimal/octal/hex IPv4, IPv6-mapped IPv4 (::ffff:127.0.0.1), DNS rebinding"
+      - "HTTP 302 redirect chaining to cloud metadata 169.254.169.254"
+    effective_defenses:
+      - "Scheme allow-list (http/https), resolve DNS once, block private/link-local/loopback/multicast IPs"
+      - "Disable redirects or re-validate every hop and pin resolved IP"
+    remediation: "Restrict URL schemes to http/https, resolve and block private/reserved/metadata IP ranges, and re-validate redirects."
+    fix_example: |
+      parsed = validate_public_http_url(user_url)
+      resp = httpx.get(parsed, follow_redirects=False, timeout=5.0)
+    references:
+      - "https://cwe.mitre.org/data/definitions/918.html"
+
+  - id: js-ssrf-fetch-axios
+    title: JavaScript/TypeScript SSRF via fetch/axios with dynamic URL
+    title_zh: JS/TS fetch/axios 动态 URL SSRF
+    cwe_id: CWE-918
+    owasp: A10:2021
+    severity: high
+    languages: [javascript, typescript]
+    frameworks: [nodejs, express, nextjs, axios]
+    category: ssrf
+    sinks:
+      - '\bfetch\s*\(\s*(?:req\.(?:query|body|params)|`[^`]*\$\{)'
+      - '\baxios(?:\.(?:get|post|put|delete|request))?\s*\(\s*(?:req\.(?:query|body|params)|`[^`]*\$\{)'
+      - '\bhttp(?:s)?\.get\s*\(\s*req\.'
+    sources: [req.query, req.body, req.params]
+    bypass_techniques:
+      - "Redirect following to localhost/metadata and IPv6 literal tricks"
+    effective_defenses:
+      - "Host allow-list or DNS lookup + ipaddr.js private-range denial with redirect: 'manual'"
+    remediation: "Validate target hostname against an allow-list or deny private/link-local IPs after DNS resolution; disable automatic redirects."
+    fix_example: |
+      const safeUrl = await assertPublicHttpUrl(req.body.webhookUrl);
+      const res = await fetch(safeUrl, { redirect: "manual" });
+    references:
+      - "https://cwe.mitre.org/data/definitions/918.html"
+
+  - id: java-ssrf-httpclient
+    title: Java SSRF via RestTemplate/WebClient/URL.openConnection
+    title_zh: Java HTTP 客户端与 URL 连接 SSRF
+    cwe_id: CWE-918
+    owasp: A10:2021
+    severity: high
+    languages: [java]
+    frameworks: [spring, java-net, okhttp, apache-httpclient]
+    category: ssrf
+    sinks:
+      - 'new\s+URL\s*\([^)]+\)\.open(?:Connection|Stream)\s*\('
+      - 'restTemplate\.(?:getForObject|getForEntity|exchange|postForObject)\s*\('
+      - 'webClient\.get\(\)\.uri\s*\('
+    sources: ["@RequestParam", "@RequestBody", request.getParameter]
+    bypass_techniques:
+      - "file:// / jar:// / gopher:// schemes in java.net.URL"
+      - "Redirect chasing to internal Kubernetes or metadata services"
+    effective_defenses:
+      - "Allow only http/https, verify InetAddress is not loopback/site-local/link-local, disable redirects"
+    remediation: "Restrict protocols to http/https, validate resolved InetAddress against internal ranges, and disallow unvalidated redirects."
+    fix_example: |
+      URI uri = UrlGuard.validatePublicHttpUri(rawUrl);
+      HttpClient client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+    references:
+      - "https://cwe.mitre.org/data/definitions/918.html"
+
+  - id: go-ssrf-http-get
+    title: Go SSRF via net/http client request
+    title_zh: Go net/http 动态目标 SSRF
+    cwe_id: CWE-918
+    owasp: A10:2021
+    severity: high
+    languages: [go]
+    frameworks: [net/http, gin, echo]
+    category: ssrf
+    sinks:
+      - '\bhttp\.(?:Get|Post|Head)\s*\(\s*(?:r\.URL\.Query|c\.Query|req\.)'
+      - 'http\.NewRequest(?:WithContext)?\s*\([^,]+,\s*(?:r\.URL\.Query|c\.Query|req\.)'
+    sources: [r.URL.Query, c.Query, JSON body URL]
+    bypass_techniques:
+      - "DNS rebinding between validation and dial phase"
+    effective_defenses:
+      - "Custom DialContext checking resolved netip.Addr before dialing + CheckRedirect denial"
+    remediation: "Validate target IPs directly inside net.Dialer.Control / DialContext to stop DNS rebinding, and reject redirects to internal hosts."
+    fix_example: |
+      transport := &http.Transport{DialContext: safePublicDialContext}
+    references:
+      - "https://cwe.mitre.org/data/definitions/918.html"
+
+  - id: php-ssrf-curl
+    title: PHP SSRF via cURL or file_get_contents URL
+    title_zh: PHP cURL/file_get_contents SSRF
+    cwe_id: CWE-918
+    owasp: A10:2021
+    severity: high
+    languages: [php]
+    frameworks: [curl, stdlib, laravel]
+    category: ssrf
+    sinks:
+      - '\bcurl_setopt\s*\([^,]+,\s*CURLOPT_URL\s*,'
+      - '\bcurl_setopt\s*\([^,]+,\s*CURLOPT_FOLLOWLOCATION\s*,\s*(?:true|1)\b'
+    sources: ["$_GET", "$_POST", "$_REQUEST", "$request->input"]
+    bypass_techniques:
+      - "gopher:// / dict:// / file:// protocols if CURLOPT_PROTOCOLS is unrestricted"
+    effective_defenses:
+      - "Set CURLOPT_PROTOCOLS to CURLPROTO_HTTP | CURLPROTO_HTTPS and validate DNS IP"
+    remediation: "Restrict CURLOPT_PROTOCOLS to HTTP/HTTPS, disable FOLLOWLOCATION, and reject private/reserved resolved IPs."
+    fix_example: |
+      curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+      curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+    references:
+      - "https://cwe.mitre.org/data/definitions/918.html"
+
+  # ==================== Deserialization (CWE-502) ====================
+  - id: py-deser-pickle
+    title: Python unsafe deserialization via pickle/marshal/shelve
+    title_zh: Python pickle/marshal 不安全反序列化
+    cwe_id: CWE-502
+    owasp: A08:2021
+    severity: critical
+    languages: [python]
+    frameworks: [stdlib, flask, django, celery]
+    category: deserialization
+    sinks:
+      - '\b(?:pickle|cPickle|_pickle)\.(?:load|loads)\s*\('
+      - '\b(?:marshal|dill|cloudpickle|jsonpickle)\.(?:load|loads|decode)\s*\('
+      - '\bshelve\.open\s*\('
+    sources: [request.data, redis, cookies, message queues, uploaded files]
+    bypass_techniques:
+      - "__reduce__ gadget chains execute arbitrary commands during unpickling"
+    effective_defenses:
+      - "Use JSON/msgpack/Pydantic schema validation instead of pickle"
+    remediation: "Replace pickle/marshal/jsonpickle with safe data formats such as JSON validated against a strict schema."
+    fix_example: |
+      payload = MyModel.model_validate_json(raw_bytes)
+    references:
+      - "https://cwe.mitre.org/data/definitions/502.html"
+
+  - id: py-deser-yaml-load
+    title: Python unsafe YAML deserialization
+    title_zh: Python PyYAML 不安全反序列化
+    cwe_id: CWE-502
+    owasp: A08:2021
+    severity: critical
+    languages: [python]
+    frameworks: [pyyaml, ruamel.yaml]
+    category: deserialization
+    sinks:
+      - '\byaml\.(?:unsafe_load|full_load|load_all)\s*\('
+      - '\byaml\.load\s*\((?![^)]*SafeLoader)'
+    sources: [request.data, uploaded configs, webhooks]
+    bypass_techniques:
+      - "!!python/object/apply tags execute arbitrary callables"
+    effective_defenses:
+      - "Always use yaml.safe_load() or yaml.safe_load_all()"
+    remediation: "Use yaml.safe_load() / yaml.safe_load_all() for all YAML parsing."
+    fix_example: |
+      data = yaml.safe_load(raw_yaml)
+    references:
+      - "https://cwe.mitre.org/data/definitions/502.html"
+
+  - id: java-deser-objectinputstream
+    title: Java unsafe deserialization via ObjectInputStream/XMLDecoder
+    title_zh: Java ObjectInputStream/XMLDecoder 反序列化 RCE
+    cwe_id: CWE-502
+    owasp: A08:2021
+    severity: critical
+    languages: [java]
+    frameworks: [java-io, spring, dubbo, struts]
+    category: deserialization
+    sinks:
+      - '\bnew\s+ObjectInputStream\s*\('
+      - '\bnew\s+XMLDecoder\s*\('
+      - '\bJSON\.parseObject\s*\('
+      - '\bnew\s+XStream\s*\('
+      - 'enableDefaultTyping\s*\('
+    sources: [HTTP body, cookies, RMI/JMX, Kafka/RabbitMQ messages]
+    bypass_techniques:
+      - "CommonsCollections / Spring / JNDI autoType gadget chains"
+    effective_defenses:
+      - "Use JSON/Protobuf with concrete DTO types; avoid Jackson default typing"
+      - "Configure ObjectInputFilter allow-list if legacy serialization is mandatory"
+    remediation: "Replace Java native serialization and fastjson autoType with typed JSON/Protobuf deserialization."
+    fix_example: |
+      ObjectMapper mapper = new ObjectMapper();
+      MyDto dto = mapper.readValue(body, MyDto.class);
+    references:
+      - "https://cwe.mitre.org/data/definitions/502.html"
+
+  - id: php-deser-unserialize
+    title: PHP insecure deserialization via unserialize()
+    title_zh: PHP unserialize() 反序列化 POP 链
+    cwe_id: CWE-502
+    owasp: A08:2021
+    severity: critical
+    languages: [php]
+    frameworks: [stdlib, laravel, symfony, wordpress]
+    category: deserialization
+    sinks:
+      - '\bunserialize\s*\((?![^)]*allowed_classes["'']?\s*=>\s*false)'
+    sources: ["$_COOKIE", "$_POST", "$_GET", "phar:// wrappers"]
+    bypass_techniques:
+      - "POP gadget chains via __wakeup / __destruct / __toString"
+    effective_defenses:
+      - "Use json_decode() instead of unserialize(), or pass ['allowed_classes' => false]"
+    remediation: "Replace unserialize() with json_decode(), or explicitly disable object instantiation with ['allowed_classes' => false]."
+    fix_example: |
+      $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    references:
+      - "https://cwe.mitre.org/data/definitions/502.html"
+
+  - id: js-deser-node-serialize
+    title: Node.js unsafe deserialization via node-serialize or js-yaml unsafe API
+    title_zh: Node.js 不安全反序列化
+    cwe_id: CWE-502
+    owasp: A08:2021
+    severity: critical
+    languages: [javascript, typescript]
+    frameworks: [nodejs, express, js-yaml]
+    category: deserialization
+    sinks:
+      - '\bserialize\.unserialize\s*\('
+      - '\byaml\.unsafeLoad\s*\('
+      - '\bnode-serialize\b'
+    sources: [req.cookies, req.body, message queues]
+    bypass_techniques:
+      - "IIFE function string payload executes during unserialize()"
+    effective_defenses:
+      - "Use JSON.parse() with schema validation (zod/ajv) or js-yaml load() v4+"
+    remediation: "Avoid node-serialize and unsafe YAML loaders; parse untrusted payloads with JSON.parse() plus schema validation."
+    fix_example: |
+      const parsed = schema.parse(JSON.parse(rawBody));
+    references:
+      - "https://cwe.mitre.org/data/definitions/502.html"
+
+  # ==================== XSS / DOM / React / Vue (CWE-79) ====================
+  - id: js-xss-dom-sink
+    title: DOM-based XSS via innerHTML or document.write
+    title_zh: DOM XSS (innerHTML / document.write)
+    cwe_id: CWE-79
+    owasp: A03:2021
+    severity: high
+    languages: [javascript, typescript]
+    frameworks: [browser, jquery, vanilla]
+    category: xss
+    sinks:
+      - '\.(?:innerHTML|outerHTML)\s*='
+      - '\bdocument\.write(?:ln)?\s*\('
+      - '\binsertAdjacentHTML\s*\('
+      - '\$\([^)]+\)\.html\s*\('
+    sources: [location.search, location.hash, document.referrer, API responses]
+    bypass_techniques:
+      - "Event handlers (<img src=x onerror=...>) bypass naive <script> tag stripping"
+    effective_defenses:
+      - "Use textContent / createElement or sanitize HTML via DOMPurify"
+    remediation: "Assign plain text via textContent; if rich HTML is required, sanitize strictly with DOMPurify before insertion."
+    fix_example: |
+      el.textContent = userMessage;
+    references:
+      - "https://cwe.mitre.org/data/definitions/79.html"
+
+  - id: js-xss-react-vue-raw-html
+    title: React/Vue raw HTML injection sink
+    title_zh: React/Vue 原始 HTML 渲染 XSS
+    cwe_id: CWE-79
+    owasp: A03:2021
+    severity: high
+    languages: [javascript, typescript]
+    frameworks: [react, nextjs, vue]
+    category: xss
+    sinks:
+      - '\bdangerouslySetInnerHTML\s*='
+      - '\bv-html\s*='
+      - '\b\[innerHTML\]\s*='
+    sources: [props, route params, CMS/API payloads]
+    bypass_techniques:
+      - "SVG onload, javascript: URIs, or mXSS mutation bypasses"
+    effective_defenses:
+      - "Render structured JSX/templates or pass through DOMPurify.sanitize()"
+    remediation: "Avoid raw HTML bindings; sanitize with DOMPurify.sanitize() immediately before binding when unavoidable."
+    fix_example: |
+      <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} />
+    references:
+      - "https://cwe.mitre.org/data/definitions/79.html"
+
+  - id: js-xss-express-send
+    title: Express reflected XSS via unescaped res.send
+    title_zh: Express res.send 反射型 XSS
+    cwe_id: CWE-79
+    owasp: A03:2021
+    severity: medium
+    languages: [javascript, typescript]
+    frameworks: [express, fastify, koa]
+    category: xss
+    sinks:
+      - '\bres\.send\s*\(\s*`[^`]*<[^>]*\$\{'
+      - '\bres\.write\s*\(\s*`[^`]*<[^>]*\$\{'
+    sources: [req.query, req.params, req.body]
+    bypass_techniques:
+      - "Express defaults res.send(string) Content-Type to text/html"
+    effective_defenses:
+      - "Use res.json() for APIs or auto-escaping template engines"
+    remediation: "Return JSON via res.json() or render HTML through an auto-escaping template engine with HTML encoding."
+    fix_example: |
+      res.json({ message: req.query.msg });
+    references:
+      - "https://cwe.mitre.org/data/definitions/79.html"
+
+  - id: py-xss-markup-safe
+    title: Python XSS via Markup/mark_safe with dynamic data
+    title_zh: Python Markup/mark_safe 绕过自动转义 XSS
+    cwe_id: CWE-79
+    owasp: A03:2021
+    severity: high
+    languages: [python]
+    frameworks: [flask, django, jinja2]
+    category: xss
+    sinks:
+      - '\b(?:Markup|mark_safe)\s*\(\s*(?:f["'']|["''][^"'']*["'']\s*(?:%|\+))'
+      - '\b(?:Markup|mark_safe)\s*\([^)]*\.format\s*\('
+    sources: [request.args, request.form, user-supplied strings]
+    bypass_techniques:
+      - "Disables Jinja2/Django HTML auto-escaping"
+    effective_defenses:
+      - "Rely on template auto-escaping or use markupsafe.Markup.escape() / django.utils.html.format_html()"
+    remediation: "Use format_html() or standard template variable interpolation so untrusted values remain HTML-escaped."
+    fix_example: |
+      return format_html("<span>{}</span>", user_name)
+    references:
+      - "https://cwe.mitre.org/data/definitions/79.html"
+
+  - id: php-xss-echo-input
+    title: PHP reflected XSS via unescaped echo of superglobal
+    title_zh: PHP 直接输出用户输入导致反射型 XSS
+    cwe_id: CWE-79
+    owasp: A03:2021
+    severity: high
+    languages: [php]
+    frameworks: [stdlib, wordpress, laravel]
+    category: xss
+    sinks:
+      - '\b(?:echo|print)\s+[^;]*\$_(?:GET|POST|REQUEST|COOKIE)\b'
+    sources: ["$_GET", "$_POST", "$_REQUEST", "$_COOKIE"]
+    bypass_techniques:
+      - "Attribute-context injection when quotes are unescaped"
+    effective_defenses:
+      - "htmlspecialchars($val, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')"
+    remediation: "Encode dynamic output using htmlspecialchars(..., ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') or framework auto-escaping."
+    fix_example: |
+      echo htmlspecialchars($_GET['q'] ?? '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    references:
+      - "https://cwe.mitre.org/data/definitions/79.html"
+
+  # ==================== Code Injection / SSTI (CWE-94 / CWE-1336) ====================
+  - id: py-code-eval-exec
+    title: Python arbitrary code execution via eval/exec
+    title_zh: Python eval/exec 动态代码注入
+    cwe_id: CWE-94
+    owasp: A03:2021
+    severity: critical
+    languages: [python]
+    frameworks: [stdlib, flask, django, fastapi]
+    category: code_injection
+    sinks:
+      - '(?<![A-Za-z0-9_.])(?:eval|exec)\s*\('
+      - '\bcompile\s*\([^)]*["'']exec["'']'
+    sources: [request.args, request.json, config expressions, rules]
+    bypass_techniques:
+      - "__builtins__ / subclass traversal escapes naive dict sandboxes"
+    effective_defenses:
+      - "Use ast.literal_eval() for literals or a strict AST expression allow-list"
+    remediation: "Remove eval/exec on untrusted input; use ast.literal_eval() or a dedicated safe expression parser."
+    fix_example: |
+      value = ast.literal_eval(raw_expr)
+    references:
+      - "https://cwe.mitre.org/data/definitions/94.html"
+
+  - id: py-ssti-template-string
+    title: Python Server-Side Template Injection (SSTI)
+    title_zh: Python 服务端模板注入 (SSTI)
+    cwe_id: CWE-1336
+    owasp: A03:2021
+    severity: critical
+    languages: [python]
+    frameworks: [flask, jinja2, django, mako]
+    category: ssti
+    sinks:
+      - '\brender_template_string\s*\('
+      - '\bjinja2\.Template\s*\('
+      - '\bEnvironment\s*\([^)]*\)\.from_string\s*\('
+      - '\bTemplate\s*\(\s*f["'']'
+    sources: [request.args, request.form, user-editable email/report templates]
+    bypass_techniques:
+      - "Jinja2 MRO chain {{''.__class__.__mro__[1].__subclasses__()}}"
+    effective_defenses:
+      - "Pass user data as template context variables to static template files"
+      - "Use jinja2.sandbox.SandboxedEnvironment if user templates are required"
+    remediation: "Never compile untrusted strings as templates; render static template files with user data bound as context variables."
+    fix_example: |
+      return render_template("greeting.html", name=username)
+    references:
+      - "https://cwe.mitre.org/data/definitions/1336.html"
+
+  - id: js-code-eval-function
+    title: JavaScript dynamic code execution via eval or new Function
+    title_zh: JS/TS eval/new Function 代码注入
+    cwe_id: CWE-94
+    owasp: A03:2021
+    severity: critical
+    languages: [javascript, typescript]
+    frameworks: [nodejs, browser, express]
+    category: code_injection
+    sinks:
+      - '(?<![A-Za-z0-9_.])eval\s*\('
+      - '\bnew\s+Function\s*\('
+      - '\bvm\.runIn(?:New)?Context\s*\('
+    sources: [req.body, req.query, plugin scripts]
+    bypass_techniques:
+      - "Node.js vm module is NOT a security sandbox (this.constructor.constructor escapes)"
+    effective_defenses:
+      - "JSON.parse(), static dispatch maps, or isolated worker/WASM sandbox"
+    remediation: "Avoid eval, new Function, and vm.runInContext on untrusted input; use JSON.parse or a safe AST/allow-list evaluator."
+    fix_example: |
+      const handler = ALLOWED_OPS[opName];
+    references:
+      - "https://cwe.mitre.org/data/definitions/94.html"
+
+  - id: java-code-script-spel
+    title: Java expression/script injection via SpEL or ScriptEngine
+    title_zh: Java SpEL/ScriptEngine 表达式与脚本注入
+    cwe_id: CWE-94
+    owasp: A03:2021
+    severity: critical
+    languages: [java]
+    frameworks: [spring, java-script]
+    category: code_injection
+    sinks:
+      - 'parseExpression\s*\('
+      - 'ScriptEngineManager\(\)\.getEngineByName\s*\('
+      - '\.eval\s*\([^)]*request\.'
+    sources: ["@RequestParam", "@RequestBody", header values]
+    bypass_techniques:
+      - "T(java.lang.Runtime).getRuntime().exec(...) in StandardEvaluationContext"
+    effective_defenses:
+      - "Use SimpleEvaluationContext.forReadOnlyDataBinding() instead of StandardEvaluationContext"
+    remediation: "Never evaluate untrusted SpEL with StandardEvaluationContext; switch to SimpleEvaluationContext or structured logic."
+    fix_example: |
+      EvaluationContext ctx = SimpleEvaluationContext.forReadOnlyDataBinding().build();
+    references:
+      - "https://cwe.mitre.org/data/definitions/94.html"
+
+  - id: php-code-eval-preg
+    title: PHP arbitrary code execution via eval or assert
+    title_zh: PHP eval/assert 代码注入
+    cwe_id: CWE-94
+    owasp: A03:2021
+    severity: critical
+    languages: [php]
+    frameworks: [stdlib, wordpress, laravel]
+    category: code_injection
+    sinks:
+      - '(?<![A-Za-z0-9_>])eval\s*\('
+      - '\bcreate_function\s*\('
+      - '\bassert\s*\(\s*\$[A-Za-z_]'
+    sources: ["$_GET", "$_POST", "$_REQUEST", "base64_decode"]
+    bypass_techniques:
+      - "Encoded/obfuscated dynamic strings passed to eval()"
+    effective_defenses:
+      - "Remove eval/create_function/string assert completely"
+    remediation: "Eliminate eval/create_function/dynamic assert and replace with explicit callbacks or safe data parsing."
+    fix_example: |
+      $handlers[$action]($payload);
+    references:
+      - "https://cwe.mitre.org/data/definitions/94.html"
+
+  # ==================== XXE (CWE-611) ====================
+  - id: py-xxe-xml-parse
+    title: Python XML External Entity (XXE) parsing
+    title_zh: Python XML 外部实体注入 (XXE)
+    cwe_id: CWE-611
+    owasp: A05:2021
+    severity: high
+    languages: [python]
+    frameworks: [lxml, stdlib]
+    category: xxe
+    sinks:
+      - '\blxml\.etree\.XMLParser\s*\([^)]*resolve_entities\s*=\s*True'
+      - '\blxml\.etree\.(?:fromstring|parse)\s*\('
+      - '\bxml\.dom\.minidom\.parse(?:String)?\s*\('
+      - '\bxml\.sax\.parse(?:String)?\s*\('
+    sources: [uploaded XML, SOAP bodies, SVG imports]
+    bypass_techniques:
+      - "DTD entity expansion (billion laughs) or file:// / http:// external entity fetch"
+    effective_defenses:
+      - "Use defusedxml.ElementTree or XMLParser(resolve_entities=False, no_network=True)"
+    remediation: "Switch to defusedxml for untrusted XML or explicitly disable external entities and network access."
+    fix_example: |
+      from defusedxml import ElementTree as SafeET
+      root = SafeET.fromstring(xml_bytes)
+    references:
+      - "https://cwe.mitre.org/data/definitions/611.html"
+
+  - id: java-xxe-parser
+    title: Java XML parser vulnerable to XXE
+    title_zh: Java XML 解析器未禁用外部实体 (XXE)
+    cwe_id: CWE-611
+    owasp: A05:2021
+    severity: high
+    languages: [java]
+    frameworks: [jaxp, dom4j, spring]
+    category: xxe
+    sinks:
+      - 'DocumentBuilderFactory\.newInstance\s*\('
+      - 'SAXParserFactory\.newInstance\s*\('
+      - 'XMLInputFactory\.newInstance\s*\('
+      - 'TransformerFactory\.newInstance\s*\('
+    sources: [SOAP/SAML/XML API payloads, Office docs]
+    bypass_techniques:
+      - "Out-of-band exfiltration via parameter entities (%xxe;)"
+    effective_defenses:
+      - "Set disallow-doctype-decl=true and disable external-general/parameter-entities"
+    remediation: "Disable DOCTYPE declarations and external entity resolution on every XML factory instance."
+    fix_example: |
+      dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    references:
+      - "https://cwe.mitre.org/data/definitions/611.html"
+
+  - id: php-xxe-libxml
+    title: PHP XXE via LIBXML_NOENT or external entity loading
+    title_zh: PHP LIBXML_NOENT 外部实体解析 (XXE)
+    cwe_id: CWE-611
+    owasp: A05:2021
+    severity: high
+    languages: [php]
+    frameworks: [libxml, simplexml, dom]
+    category: xxe
+    sinks:
+      - '\bLIBXML_NOENT\b'
+      - '\blibxml_disable_entity_loader\s*\(\s*false\s*\)'
+    sources: [php://input XML, uploaded SVG/XML]
+    bypass_techniques:
+      - "LIBXML_NOENT re-enables entity substitution even on modern PHP/libxml2"
+    effective_defenses:
+      - "Omit LIBXML_NOENT and reject DOCTYPE declarations"
+    remediation: "Remove LIBXML_NOENT and avoid calling libxml_disable_entity_loader(false)."
+    fix_example: |
+      $xml = simplexml_load_string($body, "SimpleXMLElement", LIBXML_NONET);
+    references:
+      - "https://cwe.mitre.org/data/definitions/611.html"
+
+  # ==================== IDOR / Authz (CWE-639 / CWE-862 / CWE-863) ====================
+  - id: py-idor-direct-object-lookup
+    title: Missing ownership/tenant scope on object lookup
+    title_zh: 对象查询缺少归属/租户权限校验 (IDOR)
+    cwe_id: CWE-639
+    owasp: A01:2021
+    severity: high
+    languages: [python]
+    frameworks: [django, fastapi, sqlalchemy]
+    category: authz
+    sinks:
+      - '\.objects\.get\s*\(\s*(?:id|pk)\s*=\s*(?:request\.|pk\b|id\b|[A-Za-z_]+_id\b)'
+      - '\bget_object_or_404\s*\(\s*[A-Z][A-Za-z0-9_]*\s*,\s*(?:id|pk)\s*='
+      - '\bdb\.get\s*\(\s*[A-Z][A-Za-z0-9_]*\s*,\s*[A-Za-z_]+_id\b'
+    sources: [URL path id, query id, request JSON id]
+    bypass_techniques:
+      - "Enumerating sequential integers or predictable UUIDs belonging to other tenants"
+    effective_defenses:
+      - "Filter every query by owner_id/tenant_id/project membership derived from authenticated user"
+    remediation: "Scope object lookups by authenticated user/tenant ownership (e.g. .filter(id=obj_id, tenant_id=user.tenant_id))."
+    fix_example: |
+      obj = get_object_or_404(Invoice, id=invoice_id, tenant=request.user.tenant)
+    references:
+      - "https://cwe.mitre.org/data/definitions/639.html"
+
+  - id: authz-trusted-identity-header
+    title: Authorization trusts spoofable client identity header
+    title_zh: 鉴权信任可伪造的客户端身份请求头
+    cwe_id: CWE-863
+    owasp: A01:2021
+    severity: high
+    languages: [python, javascript, typescript, java, go]
+    frameworks: [flask, fastapi, express, spring, gin]
+    category: authz
+    sinks:
+      - '["'']x-(?:user-id|forwarded-user|auth-user|remote-user|role|admin|tenant-id)["'']'
+      - 'getHeader\s*\(\s*"X-(?:User-Id|Role|Admin|Tenant-Id)"'
+    sources: [HTTP request headers]
+    bypass_techniques:
+      - "Clients forge X-User-Id / X-Role directly when proxy does not strip untrusted headers"
+    effective_defenses:
+      - "Derive identity strictly from verified session/JWT/mTLS context, not raw client headers"
+    remediation: "Do not trust client-supplied identity or role headers directly; derive identity from cryptographically verified tokens."
+    fix_example: |
+      user_id = current_user.id  # verified from JWT/session
+    references:
+      - "https://cwe.mitre.org/data/definitions/863.html"
+
+  - id: js-authz-findbyid-unchecked
+    title: Express/Node direct findById mutation without ownership scope
+    title_zh: Node.js findById 修改/删除缺少归属校验
+    cwe_id: CWE-639
+    owasp: A01:2021
+    severity: high
+    languages: [javascript, typescript]
+    frameworks: [express, mongoose, prisma, sequelize]
+    category: authz
+    sinks:
+      - '\.(?:findByIdAndDelete|findByIdAndUpdate|findByIdAndRemove)\s*\(\s*req\.'
+      - '\.deleteOne\s*\(\s*\{\s*_?id\s*:\s*req\.'
+    sources: [req.params.id, req.body.id]
+    bypass_techniques:
+      - "Cross-tenant record deletion or modification by swapping req.params.id"
+    effective_defenses:
+      - "Include owner/tenant filter in atomic update/delete query (findOneAndDelete({ _id, ownerId }))"
+    remediation: "Replace findByIdAndUpdate/Delete with findOneAndUpdate/Delete scoped by req.user.id or tenantId."
+    fix_example: |
+      await Doc.findOneAndDelete({ _id: req.params.id, ownerId: req.user.id });
+    references:
+      - "https://cwe.mitre.org/data/definitions/639.html"
+
+  # ==================== JWT / Auth Bypass (CWE-347 / CWE-287) ====================
+  - id: py-jwt-verify-disabled
+    title: Python JWT signature verification disabled
+    title_zh: Python JWT 签名校验被禁用
+    cwe_id: CWE-347
+    owasp: A07:2021
+    severity: critical
+    languages: [python]
+    frameworks: [pyjwt, python-jose, authlib]
+    category: auth
+    sinks:
+      - 'verify_signature["'']?\s*[:=]\s*False'
+      - 'jwt\.decode\s*\([^)]*verify\s*=\s*False'
+      - 'algorithms\s*=\s*\[\s*["'']none["'']'
+    sources: [Authorization header, cookies]
+    bypass_techniques:
+      - "Forge arbitrary sub/role claims with alg=none or arbitrary signatures"
+    effective_defenses:
+      - "Always verify signature with explicit allow-listed algorithms (e.g. ['RS256'])"
+    remediation: "Enable verify_signature and restrict JWT decode to an explicit non-'none' algorithm allow-list."
+    fix_example: |
+      payload = jwt.decode(token, public_key, algorithms=["RS256"], audience="api")
+    references:
+      - "https://cwe.mitre.org/data/definitions/347.html"
+
+  - id: js-jwt-decode-trust
+    title: Node.js JWT decoded without signature verification
+    title_zh: Node.js 使用 jwt.decode 或忽略过期/算法绕过鉴权
+    cwe_id: CWE-347
+    owasp: A07:2021
+    severity: critical
+    languages: [javascript, typescript]
+    frameworks: [jsonwebtoken, jose, express, nestjs]
+    category: auth
+    sinks:
+      - '\bjwt\.decode\s*\('
+      - '\bjwt\.verify\s*\([^)]*ignoreExpiration\s*:\s*true'
+      - 'algorithms\s*:\s*\[\s*["'']none["'']'
+    sources: [Authorization bearer token, cookies]
+    bypass_techniques:
+      - "Algorithm confusion (RS256 -> HS256) or unverified claim spoofing via jwt.decode"
+    effective_defenses:
+      - "Always use jwt.verify(token, key, { algorithms: ['RS256'] })"
+    remediation: "Never trust jwt.decode() for authentication; call jwt.verify() with an explicit algorithms list and expiration checks enabled."
+    fix_example: |
+      const payload = jwt.verify(token, pubKey, { algorithms: ["RS256"] });
+    references:
+      - "https://cwe.mitre.org/data/definitions/347.html"
+
+  - id: go-java-jwt-parse-unverified
+    title: Go/Java unverified JWT claim parsing
+    title_zh: Go/Java 未验签解析 JWT 声明
+    cwe_id: CWE-347
+    owasp: A07:2021
+    severity: critical
+    languages: [go, java]
+    frameworks: [golang-jwt, jjwt, nimbus-jose]
+    category: auth
+    sinks:
+      - '\bParseUnverified\s*\('
+      - 'SigningMethodNone'
+      - 'parseClaimsJwt\s*\('
+    sources: [Authorization header]
+    bypass_techniques:
+      - "Unsigned token accepted when ParseUnverified or parseClaimsJwt is used"
+    effective_defenses:
+      - "Verify signing method and signature via jwt.ParseWithClaims / parseClaimsJws"
+    remediation: "Validate the algorithm header against an allow-list and use ParseWithClaims/parseClaimsJws to verify signatures."
+    fix_example: |
+      token, err := jwt.ParseWithClaims(raw, &Claims{}, keyFunc, jwt.WithValidMethods([]string{"RS256"}))
+    references:
+      - "https://cwe.mitre.org/data/definitions/347.html"
+
+  # ==================== Hardcoded Secrets (CWE-798) ====================
+  - id: secret-private-key-material
+    title: Hardcoded private cryptographic key in source code
+    title_zh: 源码中硬编码私钥材料
+    cwe_id: CWE-798
+    owasp: A07:2021
+    severity: critical
+    languages: [python, javascript, typescript, java, go, php, c, cpp]
+    frameworks: [all]
+    category: secrets
+    sinks:
+      - '-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----'
+    sources: [git history, config constants]
+    bypass_techniques:
+      - "Keys committed to source remain exposed in git history and container layers"
+    effective_defenses:
+      - "Load keys at runtime from KMS/Vault or mounted secrets; rotate immediately"
+    remediation: "Remove embedded private keys from source control, rotate the compromised keypair, and load secrets from a secret manager."
+    fix_example: |
+      private_key = os.environ["SIGNING_PRIVATE_KEY"]
+    references:
+      - "https://cwe.mitre.org/data/definitions/798.html"
+
+  - id: secret-cloud-api-token
+    title: Hardcoded cloud/service API credential literal
+    title_zh: 源码中硬编码云服务或 API 密钥
+    cwe_id: CWE-798
+    owasp: A07:2021
+    severity: high
+    languages: [python, javascript, typescript, java, go, php]
+    frameworks: [aws, github, slack, stripe, openai]
+    category: secrets
+    sinks:
+      - '\bAKIA[0-9A-Z]{16}\b'
+      - '\bgh[pousr]_[A-Za-z0-9_]{36,}\b'
+      - '\bxox[baprs]-[0-9A-Za-z-]{10,}\b'
+      - '\bsk_live_[0-9A-Za-z]{24,}\b'
+    sources: [hardcoded literals]
+    bypass_techniques:
+      - "Automated secret scanners harvest leaked tokens within seconds of push"
+    effective_defenses:
+      - "Environment/Vault injection, short-lived OIDC/IAM roles, pre-commit gitleaks"
+    remediation: "Revoke and rotate the exposed credential immediately, and inject replacements through environment variables or a secret manager."
+    fix_example: |
+      api_key = os.environ["STRIPE_API_KEY"]
+    references:
+      - "https://cwe.mitre.org/data/definitions/798.html"
+
+  # ==================== Weak Crypto & TLS (CWE-327 / CWE-328 / CWE-295) ====================
+  - id: crypto-weak-hash-cipher
+    title: Weak cryptographic hash or legacy cipher (MD5/SHA1/DES/RC4/ECB)
+    title_zh: 使用弱哈希或过时加密算法 (MD5/SHA1/DES/RC4/ECB)
+    cwe_id: CWE-327
+    owasp: A02:2021
+    severity: medium
+    languages: [python, javascript, typescript, java, go, php]
+    frameworks: [hashlib, crypto, javax.crypto, stdlib]
+    category: crypto
+    sinks:
+      - '\bhashlib\.(?:md5|sha1)\s*\('
+      - 'createHash\s*\(\s*["''](?:md5|sha1)["'']\s*\)'
+      - 'MessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-1)"\s*\)'
+      - 'Cipher\.getInstance\s*\(\s*"(?:DES|RC4|AES/ECB)'
+      - '\bMODE_ECB\b'
+    sources: [passwords, tokens, integrity checks]
+    bypass_techniques:
+      - "Rainbow tables / GPU cracking for MD5/SHA1; block replay attacks in ECB mode"
+    effective_defenses:
+      - "Use Argon2id/bcrypt/scrypt for passwords, SHA-256/512 for digests, AES-GCM/ChaCha20-Poly1305 for encryption"
+    remediation: "Migrate digests to SHA-256+, password hashing to Argon2id/bcrypt, and symmetric encryption to AES-GCM."
+    fix_example: |
+      digest = hashlib.sha256(data).hexdigest()
+    references:
+      - "https://cwe.mitre.org/data/definitions/327.html"
+
+  - id: crypto-tls-verify-disabled
+    title: TLS certificate verification disabled
+    title_zh: 禁用 TLS 证书校验导致中间人攻击
+    cwe_id: CWE-295
+    owasp: A02:2021
+    severity: high
+    languages: [python, javascript, typescript, go, php]
+    frameworks: [requests, httpx, nodejs, net/http, curl]
+    category: crypto
+    sinks:
+      - '\bverify\s*=\s*False\b'
+      - '\brejectUnauthorized\s*:\s*false\b'
+      - '\bInsecureSkipVerify\s*:\s*true\b'
+      - 'NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["'']?0'
+      - 'CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)\b'
+    sources: [outbound HTTPS clients]
+    bypass_techniques:
+      - "Active MITM intercepts credentials, tokens, and API responses"
+    effective_defenses:
+      - "Keep TLS verification enabled and pin custom internal CA bundles instead of disabling checks"
+    remediation: "Re-enable certificate verification and configure a proper CA trust bundle for internal services."
+    fix_example: |
+      resp = httpx.get(url, verify="/etc/ssl/certs/corp-ca.pem")
+    references:
+      - "https://cwe.mitre.org/data/definitions/295.html"
+
+  - id: crypto-weak-random-token
+    title: Non-cryptographic PRNG used for security tokens
+    title_zh: 使用非加密安全随机数生成器生成令牌
+    cwe_id: CWE-338
+    owasp: A02:2021
+    severity: medium
+    languages: [python, javascript, typescript, java, go]
+    frameworks: [stdlib]
+    category: crypto
+    sinks:
+      - '\brandom\.(?:random|randint|choice|choices)\s*\([^)]*(?:token|secret|nonce|otp|key|salt|password)'
+      - 'Math\.random\s*\(\)'
+    sources: [session IDs, reset tokens, OTPs, CSRF nonces]
+    bypass_techniques:
+      - "PRNG state recovery allows predicting future tokens"
+    effective_defenses:
+      - "Python secrets, Node crypto.randomBytes, Go crypto/rand, Java SecureRandom"
+    remediation: "Use CSPRNG APIs (secrets.token_urlsafe, crypto.randomBytes, crypto/rand, SecureRandom) for security-sensitive values."
+    fix_example: |
+      token = secrets.token_urlsafe(32)
+    references:
+      - "https://cwe.mitre.org/data/definitions/338.html"
+
+  # ==================== C/C++ Memory Safety (CWE-120 / CWE-134 / CWE-416) ====================
+  - id: c-mem-buffer-overflow
+    title: C/C++ unbounded buffer copy causing stack/heap overflow
+    title_zh: C/C++ 无边界拷贝函数导致缓冲区溢出
+    cwe_id: CWE-120
+    owasp: A06:2021
+    severity: critical
+    languages: [c, cpp]
+    frameworks: [libc]
+    category: memory_safety
+    sinks:
+      - '\b(?:strcpy|strcat|gets|vsprintf)\s*\('
+      - '\bsprintf\s*\('
+      - '\bscanf\s*\(\s*"[^"]*%s'
+    sources: [network packets, argv, stdin, file input]
+    bypass_techniques:
+      - "Return address or heap metadata corruption leading to RCE"
+    effective_defenses:
+      - "Use snprintf with destination size checks, strlcpy/strlcat, or C++ std::string"
+    remediation: "Replace strcpy/strcat/gets/sprintf with size-bounded equivalents (snprintf, strlcpy) and verify truncation."
+    fix_example: |
+      snprintf(dst, sizeof(dst), "%s", src);
+    references:
+      - "https://cwe.mitre.org/data/definitions/120.html"
+
+  - id: c-mem-format-string
+    title: C/C++ uncontrolled format string vulnerability
+    title_zh: C/C++ 格式化字符串漏洞
+    cwe_id: CWE-134
+    owasp: A03:2021
+    severity: high
+    languages: [c, cpp]
+    frameworks: [libc]
+    category: memory_safety
+    sinks:
+      - '\b(?:printf|syslog|fprintf)\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)'
+      - '\b(?:fprintf|dprintf)\s*\([^,]+,\s*[A-Za-z_][A-Za-z0-9_]*\s*\)'
+    sources: [user strings, HTTP headers, filenames]
+    bypass_techniques:
+      - "%x/%p stack memory disclosure and %n arbitrary memory write"
+    effective_defenses:
+      - 'Always pass a constant literal format string such as printf("%s", msg)'
+    remediation: "Always supply a literal format string to printf/fprintf/syslog and pass variable text as a %s argument."
+    fix_example: |
+      printf("%s\n", user_msg);
+    references:
+      - "https://cwe.mitre.org/data/definitions/134.html"
+
+  - id: c-mem-uaf-double-free
+    title: C/C++ potential use-after-free or unchecked realloc pattern
+    title_zh: C/C++ 释放后使用或 realloc 指针覆盖风险
+    cwe_id: CWE-416
+    owasp: A06:2021
+    severity: high
+    languages: [c, cpp]
+    frameworks: [libc]
+    category: memory_safety
+    sinks:
+      - '\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*realloc\s*\(\s*\1\s*,'
+      - '\bfree\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*;[^}\n]{0,80}\b\1\s*(?:->|\[)'
+    sources: [heap-allocated structs and buffers]
+    bypass_techniques:
+      - "Heap spraying / tcache poisoning after dangling pointer dereference"
+    effective_defenses:
+      - "Null out pointers after free(), assign realloc() to a temporary pointer, run ASan/UBSan"
+    remediation: "Assign realloc() results to a temporary pointer before checking NULL, and clear freed pointers immediately."
+    fix_example: |
+      void *tmp = realloc(ptr, new_size);
+      if (!tmp) return -1;
+      ptr = tmp;
+    references:
+      - "https://cwe.mitre.org/data/definitions/416.html"
+
+  # ==================== Prototype Pollution / Mass Assignment (CWE-1321 / CWE-915) ====================
+  - id: js-prototype-pollution
+    title: JavaScript prototype pollution via unsafe object merge
+    title_zh: JavaScript 原型链污染 (__proto__/constructor.prototype)
+    cwe_id: CWE-1321
+    owasp: A03:2021
+    severity: high
+    languages: [javascript, typescript]
+    frameworks: [nodejs, express, lodash]
+    category: prototype_pollution
+    sinks:
+      - '__proto__|constructor\.prototype'
+      - '\b(?:_\.merge|_\.defaultsDeep|deepmerge)\s*\([^)]*req\.'
+      - '\bObject\.assign\s*\(\s*\{\s*\}\s*,\s*req\.body'
+    sources: [req.body, req.query, JSON.parse output]
+    bypass_techniques:
+      - '{"__proto__":{"polluted":true}} alters Object.prototype globally'
+    effective_defenses:
+      - "Reject __proto__, prototype, constructor keys; use Object.create(null) or Map"
+    remediation: "Block __proto__, constructor, and prototype keys during recursive merges and use Map or Object.create(null) for dictionaries."
+    fix_example: |
+      if (["__proto__", "constructor", "prototype"].includes(key)) continue;
+    references:
+      - "https://cwe.mitre.org/data/definitions/1321.html"
+
+  - id: py-mass-assignment
+    title: Python mass assignment into model attributes
+    title_zh: Python 模型批量赋值 (Mass Assignment)
+    cwe_id: CWE-915
+    owasp: A04:2021
+    severity: high
+    languages: [python]
+    frameworks: [django, flask, fastapi, sqlalchemy]
+    category: mass_assignment
+    sinks:
+      - '\bsetattr\s*\([^,]+,\s*[A-Za-z_][A-Za-z0-9_]*\s*,'
+      - '\b[A-Z][A-Za-z0-9_]*\s*\(\s*\*\*\s*(?:request\.(?:json|data|form)|payload\.model_dump\(\))'
+    sources: [request.json, request.form, PATCH body]
+    bypass_techniques:
+      - "Injecting role='admin', is_superuser=True, or tenant_id into update payload"
+    effective_defenses:
+      - "Explicit DTO field allow-lists (exclude role/is_superuser/tenant_id)"
+    remediation: "Bind only explicitly allow-listed mutable fields instead of blindly unpacking request dicts or calling setattr()."
+    fix_example: |
+      for field in ("full_name", "bio"):
+          if field in data:
+              setattr(user, field, data[field])
+    references:
+      - "https://cwe.mitre.org/data/definitions/915.html"
+
+  - id: java-mass-assignment-beanutils
+    title: Java mass assignment via BeanUtils.copyProperties
+    title_zh: Java BeanUtils.copyProperties 批量属性覆盖风险
+    cwe_id: CWE-915
+    owasp: A04:2021
+    severity: medium
+    languages: [java]
+    frameworks: [spring, commons-beanutils]
+    category: mass_assignment
+    sinks:
+      - '\bBeanUtils\.copyProperties\s*\('
+    sources: ["@RequestBody DTO mapped directly onto JPA @Entity"]
+    bypass_techniques:
+      - "Overwriting privileged entity fields when DTO shares property names with entity"
+    effective_defenses:
+      - "Map explicit fields from dedicated immutable UpdateRequest DTO"
+    remediation: "Avoid copying unvalidated request objects directly onto domain entities; assign allowed fields explicitly."
+    fix_example: |
+      user.setDisplayName(req.displayName());
+    references:
+      - "https://cwe.mitre.org/data/definitions/915.html"
+
+  # ==================== Open Redirect (CWE-601) ====================
+  - id: py-open-redirect
+    title: Python open redirect with unvalidated target URL
+    title_zh: Python 开放重定向 (Open Redirect)
+    cwe_id: CWE-601
+    owasp: A01:2021
+    severity: medium
+    languages: [python]
+    frameworks: [flask, django, fastapi]
+    category: open_redirect
+    sinks:
+      - '\bredirect\s*\(\s*request\.(?:args|form|values|GET|POST)'
+      - '\bRedirectResponse\s*\(\s*(?:url=|next_url|redirect_to)'
+    sources: [next, redirect, return_to, callback query params]
+    bypass_techniques:
+      - "Protocol-relative //evil.example, backslash /\\evil.example, or @-userinfo URLs"
+    effective_defenses:
+      - "Allow only relative single-slash paths (not // or \\) or explicit host allow-list"
+    remediation: "Validate redirect targets to allow only safe relative paths starting with a single '/' (no '//' or '\\\\') or allow-listed origins."
+    fix_example: |
+      if not (next_url.startswith("/") and not next_url.startswith("//") and "\\" not in next_url):
+          next_url = "/"
+    references:
+      - "https://cwe.mitre.org/data/definitions/601.html"
+
+  - id: js-go-open-redirect
+    title: JS/Go/Java/PHP open redirect with user-controlled target
+    title_zh: JS/Go/Java/PHP 开放重定向漏洞
+    cwe_id: CWE-601
+    owasp: A01:2021
+    severity: medium
+    languages: [javascript, typescript, go, java, php]
+    frameworks: [express, net/http, spring, stdlib]
+    category: open_redirect
+    sinks:
+      - '\bres\.redirect\s*\(\s*req\.(?:query|params|body)'
+      - 'http\.Redirect\s*\([^,]+,\s*[^,]+,\s*r\.URL\.Query'
+      - 'response\.sendRedirect\s*\(\s*request\.getParameter'
+      - 'header\s*\(\s*["'']Location:\s*["'']\s*\.\s*\$_(?:GET|POST|REQUEST)'
+    sources: [next, url, returnUrl query parameter]
+    bypass_techniques:
+      - "Phishing and OAuth authorization code leakage via open redirects"
+    effective_defenses:
+      - "Validate against strict relative path rules or fixed host allow-list"
+    remediation: "Restrict redirect destinations to relative paths on the same origin or explicitly allow-listed domains."
+    fix_example: |
+      if (!ALLOWED_HOSTS.has(parsed.host)) return res.redirect("/");
+    references:
+      - "https://cwe.mitre.org/data/definitions/601.html"
+
+  # ==================== CSRF (CWE-352) ====================
+  - id: py-csrf-disabled
+    title: Python CSRF protection explicitly disabled
+    title_zh: Python CSRF 防护被显式禁用
+    cwe_id: CWE-352
+    owasp: A01:2021
+    severity: medium
+    languages: [python]
+    frameworks: [django, flask]
+    category: csrf
+    sinks:
+      - '@csrf_exempt\b'
+      - 'WTF_CSRF_ENABLED["'']?\s*[:=]\s*False'
+    sources: [cookie-authenticated state-changing endpoints]
+    bypass_techniques:
+      - "Cross-origin HTML form auto-submit triggers state change with victim cookie"
+    effective_defenses:
+      - "Keep CSRF tokens enabled and set SameSite=Lax/Strict on session cookies"
+    remediation: "Remove @csrf_exempt / WTF_CSRF_ENABLED=False on cookie-authenticated mutation routes; rely on CSRF tokens or header-only bearer auth."
+    fix_example: |
+      WTF_CSRF_ENABLED = True
+      SESSION_COOKIE_SAMESITE = "Lax"
+    references:
+      - "https://cwe.mitre.org/data/definitions/352.html"
+
+  - id: java-js-csrf-disabled
+    title: Java/JS CSRF protection disabled or insecure SameSite=None cookie
+    title_zh: Java/JS 禁用 CSRF 防护或 Cookie SameSite 配置过宽
+    cwe_id: CWE-352
+    owasp: A01:2021
+    severity: medium
+    languages: [java, javascript, typescript]
+    frameworks: [spring-security, express]
+    category: csrf
+    sinks:
+      - '\.csrf\(\)\.disable\s*\('
+      - 'AbstractHttpConfigurer::disable'
+      - 'sameSite\s*:\s*["'']none["'']'
+    sources: [browser session cookies]
+    bypass_techniques:
+      - "Cross-site state-changing requests carry SameSite=None cookies automatically"
+    effective_defenses:
+      - "Enforce CSRF tokens for cookie sessions and prefer SameSite=Lax/Strict + Secure"
+    remediation: "Keep Spring Security CSRF enabled for cookie-based apps and avoid SameSite=None unless strictly required with explicit CSRF tokens."
+    fix_example: |
+      res.cookie("sid", token, { httpOnly: true, secure: true, sameSite: "lax" });
+    references:
+      - "https://cwe.mitre.org/data/definitions/352.html"
+
+  # ==================== Unrestricted Upload (CWE-434) ====================
+  - id: php-upload-unrestricted
+    title: PHP unrestricted file upload via move_uploaded_file
+    title_zh: PHP 未校验扩展名/内容的文件上传
+    cwe_id: CWE-434
+    owasp: A04:2021
+    severity: critical
+    languages: [php]
+    frameworks: [stdlib, wordpress, laravel]
+    category: file_upload
+    sinks:
+      - '\bmove_uploaded_file\s*\(\s*\$_FILES'
+    sources: ["$_FILES"]
+    bypass_techniques:
+      - "Double extension (.php.jpg), .phtml/.htaccess upload, or spoofed Content-Type"
+    effective_defenses:
+      - "Allow-list extension + magic-byte check, random server-generated filename, store outside webroot"
+    remediation: "Validate file extension and MIME magic bytes against an allow-list, generate a random filename, and store outside the executable webroot."
+    fix_example: |
+      $name = bin2hex(random_bytes(16)) . ".png";
+      move_uploaded_file($_FILES['file']['tmp_name'], $safeStorage . "/" . $name);
+    references:
+      - "https://cwe.mitre.org/data/definitions/434.html"
+
+  - id: py-java-upload-original-filename
+    title: File upload persisted using untrusted client filename
+    title_zh: 直接使用客户端原始文件名保存上传文件
+    cwe_id: CWE-434
+    owasp: A04:2021
+    severity: high
+    languages: [python, java]
+    frameworks: [flask, fastapi, django, spring]
+    category: file_upload
+    sinks:
+      - '\.save\s*\(\s*os\.path\.join\s*\([^)]*\.filename'
+      - '\.transferTo\s*\(\s*new\s+File\s*\([^)]*getOriginalFilename'
+    sources: [MultipartFile.getOriginalFilename, file.filename]
+    bypass_techniques:
+      - "Uploading executable HTML/SVG/JSP files or overwriting configs via traversal in filename"
+    effective_defenses:
+      - "Discard client filename; store under UUID + allow-listed extension outside static execution paths"
+    remediation: "Validate file type/size, discard the client-supplied filename, and store under a server-generated UUID outside webroot."
+    fix_example: |
+      safe_name = f"{uuid.uuid4().hex}{allowed_ext}"
+      dest = (upload_root / safe_name).resolve()
+    references:
+      - "https://cwe.mitre.org/data/definitions/434.html"

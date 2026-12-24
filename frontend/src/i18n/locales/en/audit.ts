@@ -351,5 +351,6 @@ export default {
   "patchHideLogs": "Hide logs",
   "patchStdout": "Stdout",
   "patchStderr": "Stderr",
-  "patchNoLogOutput": "No output captured."
+  "patchNoLogOutput": "No output captured.",
+  "legacyReconNotice": "Phase 0 Recon Modeling (entrypoints, dangerous sinks, authz anomalies, and offline vuln DB / CVE matching) is also injected into file-by-file review prompts when scanning a local workspace."
 };

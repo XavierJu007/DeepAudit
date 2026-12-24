@@ -856,7 +856,8 @@ async def test_agent_diff_base_expansion_and_postprocess_guarantees_context_and_
                     )
                 ]
             elif sys_prompt.startswith(prompts._HUNTER[:40]):
-                if len(messages) == 2:
+                slice_id = json.loads(messages[1]["content"])["slice"]["slice_id"]
+                if slice_id == "s1" and len(messages) == 2:
                     calls = [
                         tool(
                             "submit_candidate_finding",
@@ -896,7 +897,13 @@ async def test_agent_diff_base_expansion_and_postprocess_guarantees_context_and_
                         )
                     ]
                 else:
-                    calls = [tool("complete_slice", slice_id="s1", summary="Done.")]
+                    calls = [
+                        tool(
+                            "complete_slice",
+                            slice_id=slice_id,
+                            summary="Done.",
+                        )
+                    ]
             else:
                 calls = [
                     submit(

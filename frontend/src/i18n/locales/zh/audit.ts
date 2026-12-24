@@ -351,5 +351,6 @@ export default {
   "patchHideLogs": "收起日志",
   "patchStdout": "标准输出",
   "patchStderr": "标准错误",
-  "patchNoLogOutput": "无输出日志。"
+  "patchNoLogOutput": "无输出日志。",
+  "legacyReconNotice": "扫描本地工作区时，逐文件审查提示词同样会注入 Phase 0 侦察建模上下文（入口点、危险 Sink、鉴权异常与离线漏洞库 / CVE 匹配）。"
 };

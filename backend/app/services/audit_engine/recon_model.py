@@ -1,0 +1,608 @@
+"""Deterministic Phase 0 repository reconnaissance modeling.
+
+Aggregates route authorization anomalies, offline vulnerability database code
+and dependency matches, detected security defenses, and bounded
+entrypoint-to-sink candidate paths without LLM calls.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from collections.abc import Collection
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+from .grounding import RepoSymbolIndex, _is_test_or_dead_path, _line_is_entrypoint
+from .intelligence._detection import TEST_PATH
+from .intelligence.indexer import excluded_path, normalized_exclude_patterns
+from .intelligence.languages import LANGUAGE_BY_SUFFIX
+from .route_matrix import extract_route_matrix
+
+MAX_ENTRYPOINTS = 100
+MAX_ROUTE_ANOMALIES = 50
+MAX_OFFLINE_HITS = 100
+MAX_DEPENDENCY_CVES = 50
+MAX_DEFENSES = 40
+MAX_CANDIDATE_PATHS = 60
+MAX_KNOWLEDGE_CARDS = 12
+_MAX_HOPS = 3
+
+_SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+_PROTECTED_GUARD_STATUSES = frozenset({"explicit_authz", "authenticated_only", "router_inherited"})
+
+
+def _sanitize_text(value: Any, root: Path) -> str:
+    text = str(value or "")
+    for candidate in (str(root), str(root.resolve(strict=False))):
+        if candidate and candidate in text:
+            text = text.replace(candidate, "<repo>")
+    return text
+
+
+def _safe_rel(raw: str | None, root: Path) -> str:
+    """Convert a path to a normalized repo-relative POSIX path with no host prefix."""
+    if not raw:
+        return ""
+    text = str(raw).replace("\\", "/").strip()
+    if not text or "\x00" in text:
+        return ""
+    root_posix = str(root).replace("\\", "/").rstrip("/")
+    resolved_posix = str(root.resolve(strict=False)).replace("\\", "/").rstrip("/")
+    for prefix in (resolved_posix, root_posix):
+        if prefix and text.startswith(prefix + "/"):
+            text = text[len(prefix) + 1 :]
+            break
+    if text.startswith("/workspace/"):
+        text = text[len("/workspace/") :]
+    if PureWindowsPath(text).drive:
+        return ""
+    parsed = PurePosixPath(text)
+    if parsed.is_absolute():
+        return ""
+    parts = [p for p in parsed.parts if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return ""
+    return "/".join(parts)
+
+
+def _in_scope(
+    rel_path: str,
+    target_set: set[str] | None,
+    exclude_tuple: tuple[str, ...],
+) -> bool:
+    if not rel_path:
+        return False
+    if exclude_tuple:
+        parsed = PurePosixPath(rel_path)
+        if any(excluded_path(p.as_posix(), exclude_tuple) for p in (parsed, *parsed.parents)):
+            return False
+    if target_set is not None and rel_path not in target_set:
+        return False
+    return True
+
+
+def _severity_rank(value: Any) -> int:
+    return _SEVERITY_ORDER.get(str(value or "").strip().lower(), 0)
+
+
+def _sanitize_offline_hit(hit: dict[str, Any], root: Path) -> dict[str, Any]:
+    return {
+        "pattern_id": str(hit.get("pattern_id") or ""),
+        "title": _sanitize_text(hit.get("title"), root),
+        "title_zh": _sanitize_text(hit.get("title_zh"), root),
+        "cwe_id": hit.get("cwe_id"),
+        "severity": str(hit.get("severity") or "medium").lower(),
+        "category": str(hit.get("category") or ""),
+        "file_path": _safe_rel(hit.get("file_path"), root),
+        "line": int(hit.get("line") or 1),
+        "snippet": _sanitize_text(hit.get("snippet"), root)[:240],
+        "remediation": _sanitize_text(hit.get("remediation"), root)[:300],
+    }
+
+
+def _sanitize_cve(cve: dict[str, Any], root: Path) -> dict[str, Any]:
+    return {
+        "id": str(cve.get("id") or ""),
+        "ecosystem": str(cve.get("ecosystem") or ""),
+        "package": str(cve.get("package") or ""),
+        "installed_version": str(cve.get("installed_version") or ""),
+        "fixed_version": str(cve.get("fixed_version") or ""),
+        "severity": str(cve.get("severity") or "medium").lower(),
+        "cvss": cve.get("cvss"),
+        "cwe_ids": list(cve.get("cwe_ids") or ()),
+        "manifest_path": _safe_rel(cve.get("manifest_path"), root),
+        "summary": _sanitize_text(cve.get("summary"), root)[:280],
+        "remediation": _sanitize_text(cve.get("remediation"), root)[:280],
+    }
+
+
+def _sanitize_card(card: Any, root: Path) -> dict[str, Any]:
+    if hasattr(card, "model_dump"):
+        data = card.model_dump()
+    elif isinstance(card, dict):
+        data = dict(card)
+    else:
+        return {}
+    out: dict[str, Any] = {}
+    for key, val in data.items():
+        if isinstance(val, str):
+            out[key] = _sanitize_text(val, root)[:400]
+        elif isinstance(val, list):
+            out[key] = [
+                _sanitize_text(item, root)[:240] if isinstance(item, str) else item
+                for item in val[:12]
+            ]
+        else:
+            out[key] = val
+    return out
+
+
+def _trace_candidate_paths(
+    hits: list[dict[str, Any]],
+    entrypoint_by_file: dict[str, list[dict[str, Any]]],
+    repo_index: RepoSymbolIndex,
+    code_index: Any | None,
+) -> list[dict[str, Any]]:
+    """Correlate offline vuln DB hits to entrypoints using call hierarchy and caller BFS."""
+    seen: set[tuple[str, str, int, str]] = set()
+    paths: list[dict[str, Any]] = []
+    callers_cache: dict[str, list[Any]] = {}
+
+    def file_callers(rel_path: str) -> list[Any]:
+        if rel_path not in callers_cache:
+            if rel_path in repo_index.files:
+                ctx = repo_index.lookup_file_context(rel_path, max_callers=12, max_defenses=0)
+                callers_cache[rel_path] = [c for c in ctx.callers if not c.is_test]
+            else:
+                callers_cache[rel_path] = []
+        return callers_cache[rel_path]
+
+    def trace_via_code_index(sink_file: str, sink_line: int, sink_label: str):
+        if code_index is None:
+            return None
+        enclosing = None
+        for sym in code_index.get_file_outline(sink_file):
+            if sym.line_start <= sink_line <= sym.line_end:
+                if enclosing is None or sym.line_start >= enclosing.line_start:
+                    enclosing = sym
+        if enclosing is None:
+            return None
+        tree = code_index.get_call_hierarchy(
+            enclosing.name, sink_file, direction="incoming", depth=_MAX_HOPS, max_nodes=25
+        )
+        if not tree:
+            return None
+        queue = deque([(tree, [f"{tree['file_path']}:{tree['line_start']} {tree['name']}"])])
+        while queue:
+            node, chain = queue.popleft()
+            node_file = node["file_path"]
+            if node_file in entrypoint_by_file and node_file != sink_file:
+                ep = entrypoint_by_file[node_file][0]
+                hops = list(reversed(chain)) + [sink_label]
+                return ep["symbol"], ep["file_path"], hops
+            for parent in node.get("incoming", ()):
+                p_label = f"{parent['file_path']}:{parent['line_start']} {parent['name']}"
+                queue.append((parent, [*chain, p_label]))
+        return None
+
+    def trace_via_repo_index(sink_file: str, sink_label: str):
+        queue = deque([(sink_file, [sink_label])])
+        visited = {sink_file}
+        while queue:
+            current, chain = queue.popleft()
+            if len(chain) > _MAX_HOPS + 1:
+                continue
+            for caller in file_callers(current):
+                c_file = caller.file_path
+                if c_file in visited:
+                    continue
+                visited.add(c_file)
+                hop = f"{c_file}:{caller.line}"
+                next_chain = [hop, *chain]
+                if c_file in entrypoint_by_file:
+                    ep = entrypoint_by_file[c_file][0]
+                    return ep["symbol"], c_file, next_chain
+                if caller.is_entrypoint:
+                    return hop, c_file, next_chain
+                queue.append((c_file, next_chain))
+        return None
+
+    for hit in hits:
+        sink_file = hit["file_path"]
+        sink_line = hit["line"]
+        pattern_id = hit["pattern_id"]
+        if not sink_file or _is_test_or_dead_path(sink_file):
+            continue
+        sink_label = f"{sink_file}:{sink_line} {pattern_id}"
+        result = None
+        if sink_file in entrypoint_by_file:
+            ep = entrypoint_by_file[sink_file][0]
+            ep_hop = f"{ep['file_path']}:{ep['line']} {ep['symbol']}"
+            hops = [ep_hop] if ep["line"] == sink_line else [ep_hop, sink_label]
+            result = (ep["symbol"], ep["file_path"], hops)
+        if result is None:
+            result = trace_via_code_index(sink_file, sink_line, sink_label)
+        if result is None:
+            result = trace_via_repo_index(sink_file, sink_label)
+        if result is None:
+            continue
+        ep_symbol, ep_file, hops = result
+        key = (ep_symbol, sink_file, sink_line, pattern_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(
+            {
+                "entrypoint": ep_symbol,
+                "file_path": ep_file,
+                "sink_file": sink_file,
+                "sink_line": sink_line,
+                "pattern_id": pattern_id,
+                "cwe_id": hit.get("cwe_id"),
+                "hops": hops,
+            }
+        )
+    return paths
+
+
+def build_recon_model(
+    project_root: Path,
+    *,
+    exclude_patterns: Collection[str] | None = None,
+    target_files: Collection[str] | None = None,
+    code_index: Any | None = None,
+    store: Any | None = None,
+    max_files: int = 500,
+) -> dict[str, Any]:
+    """Build a bounded, host-path-free Phase 0 reconnaissance model."""
+    from .vuln_db import (
+        OfflineVulnDbStore,
+        scan_code_with_offline_db,
+        scan_dependencies_offline,
+    )
+
+    root = Path(project_root).resolve(strict=False)
+    exclude_list = list(exclude_patterns or ())
+    exclude_tuple = normalized_exclude_patterns(exclude_list)
+    target_set: set[str] | None = None
+    if target_files is not None:
+        target_set = {norm for raw in target_files if (norm := _safe_rel(raw, root))}
+
+    # 1. Symbol/defense index across the workspace (lightweight, pure Python).
+    repo_index = RepoSymbolIndex(root)
+    repo_index.build()
+
+    # 2. Route x Authz matrix.
+    route_matrix = extract_route_matrix(root, max_files=max_files)
+    in_scope_routes = [
+        r
+        for r in route_matrix.get("routes", ())
+        if _in_scope(_safe_rel(r.get("file_path"), root), target_set, exclude_tuple)
+    ]
+
+    # 3. Languages, frameworks, and indexed file count.
+    lang_counts: dict[str, int] = defaultdict(int)
+    frameworks_set: set[str] = set(route_matrix.get("frameworks", ()))
+    files_indexed = 0
+    if code_index is not None:
+        repo_map = code_index.get_repo_map(max_depth=0, top_risk_limit=0)
+        files_indexed = int(repo_map.indexed_files)
+        for lang, count in repo_map.languages.items():
+            lang_counts[str(lang)] += int(count)
+        frameworks_set.update(str(fw) for fw in repo_map.frameworks)
+    else:
+        for rel in repo_index.files:
+            if not _in_scope(rel, target_set, exclude_tuple):
+                continue
+            files_indexed += 1
+            lang = LANGUAGE_BY_SUFFIX.get(PurePosixPath(rel).suffix.lower())
+            if lang:
+                lang_counts[lang] += 1
+
+    languages = sorted(lang_counts, key=lambda lang: (-lang_counts[lang], lang))
+    frameworks = sorted(frameworks_set)
+
+    # 4. Entrypoints (CodeIndex + Route Matrix).
+    ep_seen: set[tuple[str, int, str]] = set()
+    all_entrypoints: list[dict[str, Any]] = []
+
+    def add_entrypoint(raw_path: str | None, line: int, symbol: str, kind: str) -> None:
+        rel = _safe_rel(raw_path, root)
+        if not rel or TEST_PATH.search(rel) or not _in_scope(rel, target_set, exclude_tuple):
+            return
+        clean_sym = _sanitize_text(symbol, root)[:120]
+        key = (rel, int(line), clean_sym)
+        if key in ep_seen:
+            return
+        ep_seen.add(key)
+        all_entrypoints.append(
+            {"file_path": rel, "line": int(line), "symbol": clean_sym, "kind": kind}
+        )
+
+    if code_index is not None:
+        for sym in code_index.list_entrypoints(limit=200):
+            add_entrypoint(sym.file_path, sym.line_start, sym.qualified_name, sym.kind)
+    for route in in_scope_routes:
+        handler = f"{route.get('method', 'ANY')} {route.get('path', '/')}"
+        add_entrypoint(route.get("file_path"), int(route.get("line") or 1), handler, "route")
+    all_entrypoints.sort(key=lambda e: (e["file_path"], e["line"], e["symbol"]))
+
+    # 5. Route authorization anomalies.
+    all_anomalies = [
+        {
+            "method": str(r.get("method") or ""),
+            "path": _sanitize_text(r.get("path"), root)[:160],
+            "file_path": _safe_rel(r.get("file_path"), root),
+            "line": int(r.get("line") or 1),
+            "guard_status": str(r.get("guard_status") or "missing_guard"),
+            "anomaly_reason": _sanitize_text(r.get("anomaly_reason"), root)[:240],
+        }
+        for r in in_scope_routes
+        if r.get("anomaly")
+    ]
+
+    # 6. Defenses & guards (RepoSymbolIndex + route matrix explicit/auth guards).
+    def_seen: set[tuple[str, int, str]] = set()
+    all_defenses: list[dict[str, Any]] = []
+
+    def add_defense(category: str, name: str, raw_path: str | None, line: int, scope: str) -> None:
+        rel = _safe_rel(raw_path, root)
+        if not rel or TEST_PATH.search(rel) or not _in_scope(rel, target_set, exclude_tuple):
+            return
+        key = (rel, int(line), category)
+        if key in def_seen:
+            return
+        def_seen.add(key)
+        all_defenses.append(
+            {
+                "category": category,
+                "name": name,
+                "file_path": rel,
+                "line": int(line),
+                "scope": _sanitize_text(scope, root)[:160],
+            }
+        )
+
+    for ref in repo_index.defenses:
+        add_defense(ref.kind, ref.kind, ref.file_path, ref.line, ref.snippet)
+    for route in in_scope_routes:
+        if route.get("guard_status") in _PROTECTED_GUARD_STATUSES:
+            guards = ", ".join(str(g) for g in (route.get("guards") or ())[:3])
+            add_defense(
+                str(route["guard_status"]),
+                guards or str(route["guard_status"]),
+                route.get("file_path"),
+                int(route.get("line") or 1),
+                f"{route.get('method', '')} {route.get('path', '')}".strip(),
+            )
+
+    # 7. Offline vuln DB scans (code patterns + dependency CVEs + knowledge cards).
+    vuln_store = store if store is not None else OfflineVulnDbStore()
+    raw_hits = scan_code_with_offline_db(
+        root,
+        exclude_patterns=exclude_list or None,
+        target_files=sorted(target_set) if target_set is not None else None,
+        store=vuln_store,
+        max_files=max_files,
+    )
+    all_hits = [
+        sanitized
+        for item in raw_hits
+        if (sanitized := _sanitize_offline_hit(item, root))["file_path"]
+        and _in_scope(sanitized["file_path"], target_set, exclude_tuple)
+    ]
+    all_hits.sort(
+        key=lambda h: (-_severity_rank(h["severity"]), h["file_path"], h["line"], h["pattern_id"])
+    )
+
+    raw_cves = scan_dependencies_offline(root, store=vuln_store)
+    all_cves = [_sanitize_cve(item, root) for item in raw_cves]
+    all_cves.sort(
+        key=lambda c: (-_severity_rank(c["severity"]), -(float(c.get("cvss") or 0)), c["id"])
+    )
+
+    cwes = list(
+        dict.fromkeys(
+            cwe
+            for cwe in (
+                *(h.get("cwe_id") for h in all_hits),
+                *(cid for c in all_cves for cid in c.get("cwe_ids", ())),
+            )
+            if cwe
+        )
+    )
+    matched_cards = [
+        sanitized
+        for card in vuln_store.match_knowledge_cards(
+            languages=tuple(languages),
+            frameworks=tuple(frameworks),
+            cwes=tuple(cwes),
+            limit=MAX_KNOWLEDGE_CARDS,
+        )
+        if (sanitized := _sanitize_card(card, root))
+    ]
+
+    # 8. Correlate entrypoints to offline hits (bounded candidate paths).
+    entrypoint_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ep in all_entrypoints:
+        entrypoint_by_file[ep["file_path"]].append(ep)
+    if not entrypoint_by_file:
+        for rel, indexed in repo_index.files.items():
+            if (
+                not indexed.is_test
+                and indexed.has_entrypoint_marker
+                and _in_scope(rel, target_set, exclude_tuple)
+            ):
+                for line_no in sorted(indexed.symbol_lines):
+                    if _line_is_entrypoint(indexed, line_no):
+                        entrypoint_by_file[rel].append(
+                            {
+                                "file_path": rel,
+                                "line": line_no,
+                                "symbol": f"{rel}:{line_no}",
+                                "kind": "entrypoint",
+                            }
+                        )
+                        break
+
+    all_paths = _trace_candidate_paths(all_hits, entrypoint_by_file, repo_index, code_index)
+
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "languages": languages,
+        "frameworks": frameworks,
+        "summary": {
+            "files_indexed": files_indexed,
+            "entrypoints_count": len(all_entrypoints),
+            "routes_count": len(in_scope_routes),
+            "authz_anomalies_count": len(all_anomalies),
+            "offline_hits_count": len(all_hits),
+            "cve_hits_count": len(all_cves),
+            "defenses_count": len(all_defenses),
+            "candidate_paths_count": len(all_paths),
+        },
+        "entrypoints": all_entrypoints[:MAX_ENTRYPOINTS],
+        "route_anomalies": all_anomalies[:MAX_ROUTE_ANOMALIES],
+        "offline_hits": all_hits[:MAX_OFFLINE_HITS],
+        "dependency_cves": all_cves[:MAX_DEPENDENCY_CVES],
+        "defenses": all_defenses[:MAX_DEFENSES],
+        "candidate_paths": all_paths[:MAX_CANDIDATE_PATHS],
+        "matched_knowledge_cards": matched_cards[:MAX_KNOWLEDGE_CARDS],
+    }
+
+
+def _prioritize_for_targets(
+    items: list[dict[str, Any]],
+    targets: set[str] | None,
+    file_keys: tuple[str, ...],
+    limit: int,
+) -> list[dict[str, Any]]:
+    if not items:
+        return []
+    if not targets:
+        return items[:limit]
+    matched = [item for item in items if any(item.get(k) in targets for k in file_keys)]
+    if matched:
+        return matched[:limit]
+    return items[: min(limit, 3)]
+
+
+def format_recon_prompt_context(
+    recon_model: dict[str, Any] | None,
+    *,
+    target_files: Collection[str] | None = None,
+    max_chars: int = 4500,
+) -> str:
+    """Format a compact Phase 0 recon context block bounded to max_chars."""
+    if not recon_model or max_chars <= 0:
+        return ""
+    targets: set[str] | None = None
+    if target_files is not None:
+        targets = {
+            str(p).replace("\\", "/").removeprefix("/workspace/").lstrip("./")
+            for p in target_files
+            if p
+        } or None
+
+    summary = recon_model.get("summary") or {}
+    languages = ", ".join(recon_model.get("languages") or ()) or "unknown"
+    frameworks = ", ".join(recon_model.get("frameworks") or ()) or "none detected"
+    lines = [
+        "## Phase 0 Recon Summary",
+        f"Languages: {languages} | Frameworks: {frameworks}",
+        (
+            f"Files: {summary.get('files_indexed', 0)}, "
+            f"Entrypoints: {summary.get('entrypoints_count', 0)}, "
+            f"Routes: {summary.get('routes_count', 0)}, "
+            f"Authz anomalies: {summary.get('authz_anomalies_count', 0)}, "
+            f"Offline hits: {summary.get('offline_hits_count', 0)}, "
+            f"CVEs: {summary.get('cve_hits_count', 0)}, "
+            f"Defenses: {summary.get('defenses_count', 0)}, "
+            f"Candidate paths: {summary.get('candidate_paths_count', 0)}"
+        ),
+    ]
+
+    anomalies = _prioritize_for_targets(
+        list(recon_model.get("route_anomalies") or ()), targets, ("file_path",), 10
+    )
+    if anomalies:
+        lines.append("\n### Authz Route Anomalies")
+        for item in anomalies:
+            lines.append(
+                f"- {item.get('method')} {item.get('path')} ({item.get('file_path')}:{item.get('line')}) "
+                f"[{item.get('guard_status')}]: {item.get('anomaly_reason')}"
+            )
+
+    paths = _prioritize_for_targets(
+        list(recon_model.get("candidate_paths") or ()), targets, ("file_path", "sink_file"), 10
+    )
+    if paths:
+        lines.append("\n### Candidate Entrypoint-to-Sink Paths")
+        for item in paths:
+            chain = " -> ".join(str(h) for h in (item.get("hops") or ())[:5])
+            lines.append(f"- [{item.get('cwe_id') or item.get('pattern_id')}] {chain}")
+
+    hits = _prioritize_for_targets(
+        list(recon_model.get("offline_hits") or ()), targets, ("file_path",), 12
+    )
+    if hits:
+        lines.append("\n### Offline Vuln DB Code Hits")
+        for item in hits:
+            lines.append(
+                f"- [{str(item.get('severity', '')).upper()}] {item.get('file_path')}:{item.get('line')} "
+                f"{item.get('pattern_id')} ({item.get('cwe_id') or 'N/A'}): {item.get('title')}"
+            )
+
+    cves = list(recon_model.get("dependency_cves") or ())[:8]
+    if cves:
+        lines.append("\n### Dependency CVEs")
+        for item in cves:
+            fixed = f" -> fix {item.get('fixed_version')}" if item.get("fixed_version") else ""
+            lines.append(
+                f"- [{str(item.get('severity', '')).upper()}] {item.get('id')} "
+                f"{item.get('package')}@{item.get('installed_version')}{fixed} "
+                f"({item.get('manifest_path')})"
+            )
+
+    entrypoints = _prioritize_for_targets(
+        list(recon_model.get("entrypoints") or ()), targets, ("file_path",), 10
+    )
+    if entrypoints:
+        lines.append("\n### Detected Entrypoints")
+        for item in entrypoints:
+            lines.append(
+                f"- {item.get('file_path')}:{item.get('line')} [{item.get('kind')}] {item.get('symbol')}"
+            )
+
+    defenses = _prioritize_for_targets(
+        list(recon_model.get("defenses") or ()), targets, ("file_path",), 8
+    )
+    if defenses:
+        lines.append("\n### Known Defenses & Guards")
+        for item in defenses:
+            lines.append(
+                f"- [{item.get('category')}] {item.get('file_path')}:{item.get('line')} "
+                f"{item.get('scope')}"
+            )
+
+    cards = list(recon_model.get("matched_knowledge_cards") or ())[:6]
+    if cards:
+        lines.append("\n### Matched Knowledge Cards")
+        for card in cards:
+            title = card.get("title") or card.get("name") or card.get("id") or "card"
+            cwe = card.get("cwe_id") or ""
+            guidance = card.get("remediation") or card.get("summary") or card.get("check") or ""
+            suffix = f" ({cwe})" if cwe else ""
+            lines.append(f"- {title}{suffix}: {str(guidance)[:140]}")
+
+    text = "\n".join(lines).strip()
+    if len(text) <= max_chars:
+        return text
+    cutoff = text.rfind("\n", 0, max(0, max_chars - 4))
+    if cutoff > max_chars // 2:
+        return text[:cutoff].rstrip() + "\n..."
+    return text[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+__all__ = ["build_recon_model", "format_recon_prompt_context"]

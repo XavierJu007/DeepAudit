@@ -49,12 +49,13 @@ import { toast } from "sonner";
 import { api } from "@/shared/config/database";
 import { getRuleSets, type AuditRuleSet } from "@/shared/api/rules";
 import { getPromptTemplates, type PromptTemplate } from "@/shared/api/prompts";
-import { createAgentTask, type EngineMode } from "@/shared/api/agentTasks";
+import { createAgentTask, type AuditProfile, type EngineMode } from "@/shared/api/agentTasks";
 
 import { useProjects } from "./hooks/useTaskForm";
 import { useZipFile, formatFileSize } from "./hooks/useZipFile";
 import FileSelectionDialog from "./FileSelectionDialog";
 import AgentModeSelector, { type AuditMode } from "@/components/agent/AgentModeSelector";
+import AuditDepthSelector from "@/components/agent/AuditDepthSelector";
 import { AgentEngineOptions, AgentMetadataFields } from "@/components/agent/AgentEngineOptions";
 
 import { runRepositoryAudit } from "@/features/projects/services/repoScan";
@@ -106,6 +107,7 @@ export default function CreateTaskDialog({
   const [uploading, setUploading] = useState(false);
 
   const [auditMode, setAuditMode] = useState<AuditMode>("agent");
+  const [auditProfile, setAuditProfile] = useState<AuditProfile>("standard");
   const [engineMode, setEngineMode] = useState<EngineMode>("standard");
   const [maxConcurrency, setMaxConcurrency] = useState("6");
   const [tokenBudget, setTokenBudget] = useState("0");
@@ -199,6 +201,7 @@ export default function CreateTaskDialog({
       }
       setSearchTerm("");
       setShowAdvanced(false);
+      setAuditProfile("standard");
       setEngineMode("standard");
       setMaxConcurrency("6");
       setTokenBudget("0");
@@ -273,6 +276,7 @@ export default function CreateTaskDialog({
           name: taskName.trim() || translate("agent:whiteBoxAudit", { name: selectedProject.name }),
           description: taskDescription.trim() || undefined,
           engine_mode: engineMode,
+          audit_profile: auditProfile,
           max_concurrency: parsedConcurrency,
           token_budget: parsedBudget,
           timeout_seconds: parsedTimeout,
@@ -518,22 +522,32 @@ export default function CreateTaskDialog({
 
                 {/* Agent 引擎与预算配置 - 与 Agent 审计页新建弹窗保持一致 */}
                 {auditMode === "agent" && (
-                  <AgentEngineOptions
-                    engine={engineMode}
-                    onEngineChange={setEngineMode}
-                    concurrency={maxConcurrency}
-                    onConcurrencyChange={setMaxConcurrency}
-                    budget={tokenBudget}
-                    onBudgetChange={setTokenBudget}
-                    timeout={timeoutSeconds}
-                    onTimeoutChange={setTimeoutSeconds}
-                    disabled={creating}
-                  />
+                  <>
+                    <AuditDepthSelector
+                      value={auditProfile}
+                      onChange={setAuditProfile}
+                      disabled={creating}
+                    />
+                    <AgentEngineOptions
+                      engine={engineMode}
+                      onEngineChange={setEngineMode}
+                      concurrency={maxConcurrency}
+                      onConcurrencyChange={setMaxConcurrency}
+                      budget={tokenBudget}
+                      onBudgetChange={setTokenBudget}
+                      timeout={timeoutSeconds}
+                      onTimeoutChange={setTimeoutSeconds}
+                      disabled={creating}
+                    />
+                  </>
                 )}
 
                 {/* 规则集和提示词选择 - 仅快速扫描模式显示 */}
                 {auditMode !== "agent" && (
                   <div className="p-3 border border-border rounded bg-violet-50 dark:bg-violet-950/20 space-y-3">
+                    <p className="border-l-2 border-primary/50 pl-2.5 text-xs leading-relaxed text-muted-foreground">
+                      {translate("audit:legacyReconNotice")}
+                    </p>
                     <div className="flex items-center gap-2 mb-2">
                       <FileCode2 className="w-4 h-4 text-violet-600 dark:text-violet-400" />
                       <span className="font-mono text-sm font-bold text-violet-700 dark:text-violet-300 uppercase">{translate("audit:auditSettings")}</span>

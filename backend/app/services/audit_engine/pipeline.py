@@ -35,6 +35,7 @@ class AuditPipelineConfig(BaseModel):
     target_files: list[str] | None = None
     target_vulnerabilities: list[str] | None = None
     use_sandbox: bool = True
+    use_offline_vuln_db: bool = True
     enable_verifier: bool = True
     verification_level: Literal["static", "sandbox"] = "sandbox"
     max_concurrency: int = Field(6, ge=1, le=16)

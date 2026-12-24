@@ -527,7 +527,7 @@ async def test_full_repository_with_optional_slice_cap_and_bounded_workers(tmp_p
 
     result = await run_standalone_audit(
         AuditPipelineConfig(
-            project_root=tmp_path, use_sandbox=False, audit_profile="quick", max_concurrency=2
+            project_root=tmp_path, use_sandbox=False, audit_profile="deep", max_concurrency=2
         ),
         ScriptedLLM(script),
     )
@@ -778,7 +778,10 @@ async def test_custom_taint_and_bounded_variant_expansion(tmp_path, resources, m
         ]
 
     result = await run_standalone_audit(
-        AuditPipelineConfig(project_root=tmp_path, engine_mode="deep_joern"), ScriptedLLM(script)
+        AuditPipelineConfig(
+            project_root=tmp_path, engine_mode="deep_joern", use_offline_vuln_db=False
+        ),
+        ScriptedLLM(script),
     )
     assert result.status == "completed", (result.error, result.warnings)
     backend.build.assert_awaited_once_with(resources[0], ["python"])
@@ -880,7 +883,7 @@ async def test_iteration_retry_grants_four_turns_and_requests_submission():
             assert "evidence already gathered" in messages[-1]["content"]
         return [tool("read_code", file_path=DB, start_line=turn + 1, end_line=turn + 1)]
     result = await run_standalone_audit(
-        AuditPipelineConfig(project_root=FIXTURE, target_files=[DB], audit_profile="quick", use_sandbox=False),
+        AuditPipelineConfig(project_root=FIXTURE, target_files=[DB], audit_profile="deep", use_sandbox=False),
         ScriptedLLM(script),
     )
     assert turns == list(range(54))

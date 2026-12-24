@@ -13,10 +13,11 @@ import { BranchSelector } from "@/components/ui/branch-selector";
 import FileSelectionDialog from "@/components/audit/FileSelectionDialog";
 import { useProjects } from "@/components/audit/hooks/useTaskForm";
 import { AgentEngineOptions, AgentMetadataFields } from "@/components/agent/AgentEngineOptions";
+import AuditDepthSelector from "@/components/agent/AuditDepthSelector";
 import { api } from "@/shared/config/database";
 import { validateZipFile } from "@/features/projects/services/repoZipScan";
 import { getZipFileInfo, type ZipFileMeta } from "@/shared/utils/zipStorage";
-import { createAgentTask, type CreateAgentTaskRequest, type EngineMode } from "@/shared/api/agentTasks";
+import { createAgentTask, type AuditProfile, type CreateAgentTaskRequest, type EngineMode } from "@/shared/api/agentTasks";
 import { isRepositoryProject } from "@/shared/utils/projectUtils";
 import { useAuth } from "@/shared/context/AuthContext";
 import { getProjectCapabilities } from "@/shared/utils/permissions";
@@ -61,6 +62,7 @@ function Configuration({
   const [archive, setArchive] = useState<ZipFileMeta | null>(null);
   const [replacement, setReplacement] = useState<File | null>(null);
   const [engine, setEngine] = useState<EngineMode>("standard");
+  const [auditProfile, setAuditProfile] = useState<AuditProfile>("standard");
   const [concurrency, setConcurrency] = useState("6");
   const [budget, setBudget] = useState("0");
   const [timeout, setTimeoutSeconds] = useState("0");
@@ -120,6 +122,7 @@ function Configuration({
         name: name.trim() || translate("agent:whiteBoxAudit", { name: project.name }),
         description: description.trim() || undefined,
         engine_mode: engine,
+        audit_profile: auditProfile,
         max_concurrency: Number(concurrency),
         token_budget: Number(budget),
         timeout_seconds: Number(timeout),
@@ -196,6 +199,12 @@ function Configuration({
             </p>}
           </div>
         )}
+
+        <AuditDepthSelector
+          value={auditProfile}
+          onChange={setAuditProfile}
+          disabled={saving}
+        />
 
         <AgentEngineOptions
           engine={engine}

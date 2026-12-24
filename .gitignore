@@ -175,6 +175,10 @@ secrets/
 # Agent checkpoints and data
 agent_checkpoints/
 data/
+!backend/app/data/
+backend/app/data/*
+!backend/app/data/vuln_db/
+!backend/app/data/vuln_db/**
 *.checkpoint
 
 # Scan result files (temporary)

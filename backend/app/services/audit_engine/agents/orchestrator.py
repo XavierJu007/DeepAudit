@@ -60,6 +60,7 @@ from ..pipeline import (
     _compact_agent_checkpoint,
     _steering_callback_var,
 )
+from ..recon_model import build_recon_model, format_recon_prompt_context
 from ..runtime import (
     AgentConfig,
     AgentRunner,
@@ -80,6 +81,7 @@ from .prompts import (
     ARCHITECT_SYSTEM_PROMPT,
     CRITIC_SYSTEM_PROMPT,
     HUNTER_SYSTEM_PROMPTS,
+    QUICK_REVIEW_SYSTEM_PROMPT,
     VERIFIER_SYSTEM_PROMPT,
 )
 from .slicer import MAX_VARIANT_SLICES, RiskWeightedSlicer
@@ -274,6 +276,7 @@ class AuditOrchestrator:
             list(config.target_files) if config.target_files is not None else None
         )
         self.in_scope_files: set[str] | None = None
+        self.recon_model: dict | None = None
         self.sandbox = None
         self.custom_rules = None
         self.taint_backend = None
@@ -455,6 +458,9 @@ class AuditOrchestrator:
         self.board = await AuditBlackboard.from_snapshot(state["blackboard"], self.task_dir)
         self._last_checkpoint_board = deepcopy(state["blackboard"])
         self.repo_stats = deepcopy(state.get("repo_stats", {}))
+        saved_recon = self.repo_stats.get("recon_model")
+        if isinstance(saved_recon, dict):
+            self.recon_model = saved_recon
         self.p0_signals = set(state.get("p0_signals", []))
         self.warnings = list(state.get("warnings", []))
         self.nodes.update(
@@ -601,6 +607,18 @@ class AuditOrchestrator:
             }
         else:
             await self._baseline_scans(languages)
+        if self.config.use_offline_vuln_db and self.recon_model is None:
+
+            def _run_recon(index):
+                return build_recon_model(
+                    self.root,
+                    exclude_patterns=self.config.exclude_patterns,
+                    target_files=self._effective_target_files,
+                    code_index=index,
+                )
+
+            self.recon_model = await self.index.read_in_thread(_run_recon)
+            self.repo_stats["recon_model"] = self.recon_model
         self.baseline_completed = True
         await self._save_orchestrator_checkpoint("phase", "baseline_complete")
 
@@ -1019,33 +1037,52 @@ class AuditOrchestrator:
                 await self.board.add_slice(slice_)
                 await self._event("slice_update", name, **slice_.model_dump())
 
+    async def _restore_resume_slices(self, snapshot: dict) -> None:
+        self.slices = sorted(
+            (AuditSlice.model_validate(s) for s in snapshot["slices"].values()),
+            key=lambda s: s.priority,
+        )
+        active = sum(s.status != "skipped_budget" for s in self.slices)
+        active_variants = sum(
+            s.status != "skipped_budget" and s.slice_type == "variant_expansion"
+            for s in self.slices
+        )
+        for item in self.slices:
+            if item.status in {"failed", "running"}:
+                item.status = "pending"
+            elif (
+                item.status == "skipped_budget"
+                and (self.slicer.cap is None or active < self.slicer.cap)
+                and (item.slice_type != "variant_expansion" or active_variants < MAX_VARIANT_SLICES)
+            ):
+                item.status = "pending"
+                active += 1
+                active_variants += item.slice_type == "variant_expansion"
+            await self.board.add_slice(item)
+
+    async def _plan_slices(self, snapshot: dict) -> None:
+        self.slices = await self.index.read_in_thread(
+            self.slicer.plan,
+            (SastSignal.model_validate(s) for s in snapshot["signals"].values()),
+            (AuditSlice.model_validate(s) for s in snapshot["slices"].values()),
+            p0_signals=self.p0_signals,
+            target_files=self.in_scope_files if self._effective_target_files is not None else None,
+            recon_model=self.recon_model,
+        )
+        if self.budget_limited:
+            for item in self.slices:
+                item.status = "skipped_budget"
+        # Replace the proposal set atomically between phases. Merged/renamed proposals must
+        # not survive as phantom pending work. Artifact handles remain in the same task directory.
+        snapshot["slices"] = {s.slice_id: s.model_dump() for s in self.slices}
+        artifacts = self.board.artifacts
+        self.board = await AuditBlackboard.from_snapshot(snapshot, self.task_dir)
+        self.board.artifacts = artifacts
+
     async def _architect(self):
         snapshot = await self.board.to_snapshot()
         if self.architect_completed and snapshot["slices"]:
-            self.slices = sorted(
-                (AuditSlice.model_validate(s) for s in snapshot["slices"].values()),
-                key=lambda s: s.priority,
-            )
-            active = sum(s.status != "skipped_budget" for s in self.slices)
-            active_variants = sum(
-                s.status != "skipped_budget" and s.slice_type == "variant_expansion"
-                for s in self.slices
-            )
-            for item in self.slices:
-                if item.status in {"failed", "running"}:
-                    item.status = "pending"
-                elif (
-                    item.status == "skipped_budget"
-                    and (self.slicer.cap is None or active < self.slicer.cap)
-                    and (
-                        item.slice_type != "variant_expansion"
-                        or active_variants < MAX_VARIANT_SLICES
-                    )
-                ):
-                    item.status = "pending"
-                    active += 1
-                    active_variants += item.slice_type == "variant_expansion"
-                await self.board.add_slice(item)
+            await self._restore_resume_slices(snapshot)
             await self._save_orchestrator_checkpoint("phase", "architect_complete")
             return
         architect = next(
@@ -1056,6 +1093,10 @@ class AuditOrchestrator:
             "languages": self.repo_stats["languages"],
             "sandbox_available": self.sandbox is not None,
         }
+        if self.recon_model:
+            recon_context = format_recon_prompt_context(self.recon_model, max_chars=4500)
+            if recon_context:
+                task["recon_context"] = recon_context
         if self.config.target_vulnerabilities:
             task["target_vulnerabilities"] = self.config.target_vulnerabilities
         if self.steering_directives:
@@ -1083,22 +1124,7 @@ class AuditOrchestrator:
                     await self.taint_backend.run_taint_analysis(self.sandbox, spec), custom=True
                 )
                 snapshot = await self.board.to_snapshot()
-        self.slices = await self.index.read_in_thread(
-            self.slicer.plan,
-            (SastSignal.model_validate(s) for s in snapshot["signals"].values()),
-            (AuditSlice.model_validate(s) for s in snapshot["slices"].values()),
-            p0_signals=self.p0_signals,
-            target_files=self.in_scope_files if self._effective_target_files is not None else None,
-        )
-        if self.budget_limited:
-            for item in self.slices:
-                item.status = "skipped_budget"
-        # Replace the proposal set atomically between phases. Merged/renamed proposals must
-        # not survive as phantom pending work. Artifact handles remain in the same task directory.
-        snapshot["slices"] = {s.slice_id: s.model_dump() for s in self.slices}
-        artifacts = self.board.artifacts
-        self.board = await AuditBlackboard.from_snapshot(snapshot, self.task_dir)
-        self.board.artifacts = artifacts
+        await self._plan_slices(snapshot)
         # The deterministic planner also produces a usable plan when an Architect falls back.
         self.architect_completed = not self.budget_limited and not self.cancel.is_set()
         await self._save_orchestrator_checkpoint("phase", "architect_complete")
@@ -1142,6 +1168,7 @@ class AuditOrchestrator:
 
     async def _hunters(self):
         snapshot = await self.board.to_snapshot()
+        is_quick = self.config.audit_profile == "quick"
 
         async def hunt(item):
             parent, slice_ = item
@@ -1155,13 +1182,22 @@ class AuditOrchestrator:
                 "entry_points": await self._packet(slice_.entry_points),
                 "signals": await self._packet(signals),
             }
+            if self.recon_model:
+                recon_context = format_recon_prompt_context(
+                    self.recon_model,
+                    target_files=slice_.target_files,
+                    max_chars=3500,
+                )
+                if recon_context:
+                    task["recon_context"] = recon_context
             if self.config.target_vulnerabilities:
                 task["target_vulnerabilities"] = self.config.target_vulnerabilities
             if self.steering_directives:
                 task["steering_directives"] = list(self.steering_directives)
-            resolved = self.external_pack.resolve_prompt(
-                f"hunter.{slice_.slice_type}", HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
+            base_prompt = (
+                QUICK_REVIEW_SYSTEM_PROMPT if is_quick else HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
             )
+            resolved = self.external_pack.resolve_prompt(f"hunter.{slice_.slice_type}", base_prompt)
             await self._agent(
                 ModelRole.HUNTER,
                 slice_.title,
@@ -1169,7 +1205,7 @@ class AuditOrchestrator:
                 task,
                 parent=parent,
                 slice_=slice_,
-                iterations=50,
+                iterations=4 if is_quick else 50,
                 resume_checkpoint=self.slice_checkpoints.get(slice_.slice_id),
                 is_external_prompt=resolved.is_external,
             )
@@ -1199,11 +1235,12 @@ class AuditOrchestrator:
             await self._pool(assignments, hunt_and_save)
 
         await hunt_group([("orchestrator", s) for s in self.slices if s.status == "pending"])
-        snapshot = await self.board.to_snapshot()
-        variants = await asyncio.to_thread(self.slicer.variants, snapshot, self.slices)
-        for _, item in variants:
-            await self.board.add_slice(item)
-        await hunt_group([(p, s) for p, s in variants if s.status == "pending"])
+        if self.config.audit_profile == "deep":
+            snapshot = await self.board.to_snapshot()
+            variants = await asyncio.to_thread(self.slicer.variants, snapshot, self.slices)
+            for _, item in variants:
+                await self.board.add_slice(item)
+            await hunt_group([(p, s) for p, s in variants if s.status == "pending"])
 
     async def _review(self, *, verify: bool):
         if verify and not self.config.enable_verifier:
@@ -1402,7 +1439,12 @@ class AuditOrchestrator:
             for warning in self.external_pack.warnings:
                 if warning not in self.warnings:
                     await self._warn(warning)
-        for phase in ("baseline", "architect", "hunting", "critic", "verification"):
+        phases: tuple[Phase, ...] = (
+            ("baseline", "hunting")
+            if self.config.audit_profile == "quick"
+            else ("baseline", "architect", "hunting", "critic", "verification")
+        )
+        for phase in phases:
             if self.cancel.is_set():
                 self.status = "cancelled"
                 return
@@ -1417,6 +1459,12 @@ class AuditOrchestrator:
             elif phase == "architect":
                 await self._architect()
             elif phase == "hunting":
+                if self.config.audit_profile == "quick":
+                    snapshot = await self.board.to_snapshot()
+                    if snapshot["slices"]:
+                        await self._restore_resume_slices(snapshot)
+                    else:
+                        await self._plan_slices(snapshot)
                 await self._hunters()
             else:
                 await self._review(verify=phase == "verification")
@@ -1548,7 +1596,11 @@ class AuditOrchestrator:
                 ):
                     cand.evidence_chain[-1].code_snippet = grounded.code_snippet
 
-            if cand.critic_verdict is not None or self.status == "completed":
+            if (
+                cand.critic_verdict is not None
+                or self.status == "completed"
+                or (self.config.audit_profile == "quick" and cand.hard_gate_passed)
+            ):
                 target_path = grounded.file_path or cand.file_path or ""
                 source_text = await asyncio.to_thread(_read_source, target_path)
                 cross_file_ctx = repo_index.lookup_file_context(target_path, source_text)
@@ -1603,6 +1655,17 @@ class AuditOrchestrator:
                     cand.critic_reasoning = _append_reasoning_notes(
                         cand.critic_reasoning, decision.notes
                     )
+
+            if (
+                self.config.audit_profile == "quick"
+                and cand.hard_gate_passed
+                and cand.critic_verdict != "rejected_fp"
+            ):
+                if cand.critic_verdict is None:
+                    cand.critic_verdict = "accepted"
+                cand.verification_tier = "tier_c_static"
+                if not cand.verification_status or cand.verification_status == "unverified":
+                    cand.verification_status = "static_reviewed"
 
             if cand.critic_verdict != "rejected_fp":
                 snippet = grounded.code_snippet or (

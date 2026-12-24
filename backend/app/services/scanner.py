@@ -34,6 +34,7 @@ from app.services.audit_engine.grounding import (
     ensure_remediation_and_diff,
     evaluate_balanced_fp_gate,
 )
+from app.services.audit_engine.recon_model import build_recon_model, format_recon_prompt_context
 from app.services.audit_engine.runtime.gateway import estimate_usage_cost_usd
 from app.services.audit_engine.workspace_loader import (
     cleanup_workspace,
@@ -633,6 +634,38 @@ def record_scan_failure(task, reason):
     task.scan_config = json.dumps({**config, "failure": reason}, ensure_ascii=False)
 
 
+def _merge_scan_config_json(raw: str | None, updates: dict[str, Any]) -> str:
+    try:
+        config = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        config = {}
+    config = config if isinstance(config, dict) else {}
+    return json.dumps({**config, **updates}, ensure_ascii=False)
+
+
+def build_file_audit_prompt_with_recon(
+    cross_file_context: str | None,
+    recon_model: dict[str, Any] | None,
+    file_path: str,
+    *,
+    max_chars: int = 1800,
+) -> str | None:
+    """Append compact Phase 0 recon context targeted to file_path onto cross-file context."""
+    base = (cross_file_context or "").strip()
+    recon_block = (
+        format_recon_prompt_context(
+            recon_model,
+            target_files=[file_path],
+            max_chars=max_chars,
+        ).strip()
+        if recon_model
+        else ""
+    )
+    if base and recon_block:
+        return f"{base}\n\n{recon_block}"
+    return base or recon_block or None
+
+
 def scan_quality(result):
     score = result.get("quality_score")
     if score is None:
@@ -1075,6 +1108,8 @@ async def run_file_scan(
 
     # P1-01 / P1-02: Build full-repo index BEFORE diff filtering so cross-file callers/defenses stay visible.
     repo_index: RepoSymbolIndex | None = None
+    recon_model: dict[str, Any] | None = None
+    recon_summary: dict[str, Any] | None = None
     commit_sha: str | None = None
     diff_info: dict[str, Any] | None = None
     filtered_total_files: int | None = None
@@ -1082,6 +1117,25 @@ async def run_file_scan(
         commit_sha = await asyncio.to_thread(resolve_git_commit_sha, repo_root)
         repo_index = RepoSymbolIndex(repo_root)
         await asyncio.to_thread(repo_index.build)
+        raw_excludes = getattr(task, "exclude_patterns", None)
+        exclude_patterns: list[str] | None = None
+        if isinstance(raw_excludes, str) and raw_excludes.strip():
+            try:
+                parsed = json.loads(raw_excludes)
+                if isinstance(parsed, list):
+                    exclude_patterns = [str(p) for p in parsed]
+            except ValueError:
+                exclude_patterns = None
+        recon_model = await asyncio.to_thread(
+            build_recon_model,
+            repo_root,
+            exclude_patterns=exclude_patterns,
+        )
+        recon_summary = {
+            **recon_model["summary"],
+            "languages": recon_model["languages"],
+            "frameworks": recon_model["frameworks"],
+        }
         diff_base = getattr(task, "diff_base", None)
         if diff_base:
             diff_scope = await asyncio.to_thread(resolve_git_diff_scope, repo_root, diff_base)
@@ -1112,7 +1166,9 @@ async def run_file_scan(
     provenance, model_name = _service_provenance(
         service, task, commit_sha=commit_sha, diff_info=diff_info
     )
-    # Persist provenance inside _save_scan_file / final commit so we never leave
+    if recon_summary is not None:
+        provenance["recon_summary"] = recon_summary
+    # Persist provenance and recon_summary inside _save_scan_file / final commit so we never leave
     # task dirty across autoflushed status checks while LLM calls are in flight.
 
     analyze = service.analyze_code
@@ -1208,6 +1264,12 @@ async def run_file_scan(
             ):
                 prompt_block = cross_file_ctx.to_prompt_block()
                 cross_file_prompt = prompt_block or None
+        cross_file_prompt = build_file_audit_prompt_with_recon(
+            cross_file_prompt,
+            recon_model,
+            file_info["path"],
+            max_chars=1800,
+        )
         try:
             extra = (
                 {"cross_file_context": cross_file_prompt}
@@ -1277,6 +1339,10 @@ async def run_file_scan(
                     await refresh_status(for_update=outcome is not None)
                     if outcome is not None:
                         lines, result, processed_issues, review_usage = outcome
+                        if recon_summary is not None:
+                            task.scan_config = _merge_scan_config_json(
+                                task.scan_config, {"recon_summary": recon_summary}
+                            )
                         totals = await _save_scan_file(
                             db,
                             task,
@@ -1327,6 +1393,10 @@ async def run_file_scan(
             if commit_sha:
                 task.commit_sha = commit_sha
             task.provenance = provenance
+            if recon_summary is not None:
+                task.scan_config = _merge_scan_config_json(
+                    task.scan_config, {"recon_summary": recon_summary}
+                )
             if failed_files:
                 record_scan_failure(
                     task, f"{failed_files} 个文件分析失败，最近一次错误为 {last_error}"

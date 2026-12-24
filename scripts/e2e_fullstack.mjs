@@ -504,7 +504,62 @@ def delete_item(item_id: str):
   assert(sqlIssue2 && sqlIssue2.needs_reconfirmation === true && sqlIssue2.historical_review?.to_status === "false_positive", `FP memory annotation missing: ${JSON.stringify(sqlIssue2)}`);
   console.log("[PASS] 8. Live v6 Research Workbench (Engine Doctor, MCP HTTP, Route Matrix + anomaly, Test Profiles, Patch Verify TESTS_PASSED, Steering, FP Memory)");
 
-  // === 9. Genuine 4-Theme Live Sweep at 1440x900 and 1280x800 ===
+  // === 9. Live v7 Offline Vulnerability DB + 3-Depth Audit Selector ===
+  const vdbStats = await apiJson("/vuln-db/stats", { token });
+  assert(vdbStats.status === 200 && vdbStats.json?.builtin_patterns >= 45 && vdbStats.json?.builtin_cves >= 40, `vuln-db stats failed: ${vdbStats.status} ${vdbStats.text}`);
+  const vdbPatterns = await apiJson("/vuln-db/patterns?language=python&limit=10", { token });
+  assert(vdbPatterns.status === 200 && vdbPatterns.json?.items?.length >= 1, "vuln-db patterns query failed");
+  const vdbCves = await apiJson("/vuln-db/cves?ecosystem=PyPI&limit=10", { token });
+  assert(vdbCves.status === 200 && vdbCves.json?.items?.length >= 1, "vuln-db cves query failed");
+
+  // Live admin OSV JSON bundle import -> verify search -> delete cleanup
+  const osvPayload = JSON.stringify({
+    id: "GHSA-e2e-v7-smoke-0001",
+    aliases: ["CVE-2099-00001"],
+    summary: "E2E smoke offline advisory for ShadowLens v7",
+    severity: [{ type: "CVSS_V3", score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }],
+    affected: [{
+      package: { ecosystem: "PyPI", name: "shadowlens-e2e-pkg" },
+      ranges: [{ type: "ECOSYSTEM", events: [{ introduced: "0" }, { fixed: "2.0.0" }] }],
+    }],
+  });
+  const osvForm = new FormData();
+  osvForm.append("file", new Blob([osvPayload], { type: "application/json" }), "e2e_osv_smoke.json");
+  const vdbImport = await fetch(`${API}/vuln-db/import`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: osvForm,
+  });
+  const vdbImportText = await vdbImport.text();
+  assert(vdbImport.status === 200, `vuln-db import failed: ${vdbImport.status} ${vdbImportText}`);
+  const vdbImportJson = JSON.parse(vdbImportText);
+  const bundleId = vdbImportJson?.bundle?.id;
+  assert(bundleId && vdbImportJson.imported_count === 1, `unexpected import result: ${vdbImportText}`);
+  const vdbSearchImported = await apiJson("/vuln-db/cves?package=shadowlens-e2e-pkg", { token });
+  assert(vdbSearchImported.status === 200 && vdbSearchImported.json?.items?.some((c) => c.id === "GHSA-e2e-v7-smoke-0001"), "imported OSV entry not searchable");
+  const vdbDel = await apiJson(`/vuln-db/bundles/${bundleId}`, { method: "DELETE", token });
+  assert(vdbDel.status === 200 && vdbDel.json?.deleted === true, "vuln-db bundle delete failed");
+
+  // UI: /audit-rules -> Offline Vulnerability Library tab
+  await page.goto(`${BASE}/audit-rules`, { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(800);
+  await page.getByRole("tab", { name: /offline vulnerability|离线漏洞库/i }).click();
+  await page.waitForTimeout(900);
+  const vdbText = await page.locator("body").innerText();
+  assert(vdbText.includes("CWE-89") || vdbText.includes("SQL"), "Offline Vuln DB UI missing code patterns");
+  const vdbDom = await auditDom(page);
+  assert(!vdbDom.docOverflow && vdbDom.cyberCards === 0 && vdbDom.issues.length === 0, `Offline Vuln DB layout issues: ${JSON.stringify(vdbDom)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, "live_offline_vuln_db.png") });
+
+  // UI: CreateAgentTaskDialog 3-Depth selector with Phase 0 Recon note
+  await page.goto(`${BASE}/agent-audit?projectId=${encodeURIComponent(seededIds.project_id)}`, { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(1000);
+  const dialogText = await page.locator("body").innerText();
+  assert(/quick|快审/i.test(dialogText) && /standard|重点精读/i.test(dialogText) && /deep|全量精读/i.test(dialogText), "CreateAgentTaskDialog missing 3-depth selector");
+  await page.screenshot({ path: path.join(OUT_DIR, "live_create_audit_depths.png") });
+  console.log(`[PASS] 9. Live v7 Offline Vuln DB (${vdbStats.json.builtin_patterns} patterns, ${vdbStats.json.builtin_cves} CVEs, import+search+delete OK) + 3-Depth Audit Selector UI`);
+
+  // === 10. Genuine 4-Theme Live Sweep at 1440x900 and 1280x800 ===
   const THEMES = ["nixie", "tactical", "arcade", "daylight"];
   const SWEEP_PAGES = [
     { path: "/dashboard", tag: "dashboard" },

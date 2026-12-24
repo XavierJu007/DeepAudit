@@ -49,6 +49,8 @@ import {
   type AuditRuleSetCreate,
   type AuditRuleCreate,
 } from '@/shared/api/rules';
+import OfflineVulnDbPanel from '@/components/rules/OfflineVulnDbPanel';
+import { cn } from '@/shared/utils/utils';
 
 const CATEGORIES = [
   { value: 'security', get label() { return i18n.t("rulesPrompts:security"); }, icon: Shield, color: 'text-rose-600 dark:text-rose-400' },
@@ -84,6 +86,7 @@ const RULE_TYPES = [
 export default function AuditRules() {
   const { t: translate } = useTranslation();
   const { isAdmin } = useAuth();
+  const [activeTab, setActiveTab] = useState<'rules' | 'vulnDb'>('rules');
   const [ruleSets, setRuleSets] = useState<AuditRuleSet[]>([]);
   const [loading, setLoading] = useState(true);
   const [expandedSets, setExpandedSets] = useState<Set<string>>(new Set());
@@ -236,17 +239,6 @@ export default function AuditRules() {
   const getCategoryInfo = (category: string) => CATEGORIES.find(c => c.value === category) || CATEGORIES[0];
   const getSeverityInfo = (severity: string) => SEVERITIES.find(s => s.value === severity) || SEVERITIES[2];
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen cyber-bg-elevated">
-        <div className="text-center space-y-4">
-          <div className="loading-spinner mx-auto" />
-          <p className="text-muted-foreground font-mono text-sm uppercase tracking-wider">{translate("common:loading")}</p>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6 p-6 lg:px-8 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
@@ -258,18 +250,63 @@ export default function AuditRules() {
           <Terminal className="w-5 h-5 text-primary shrink-0" />
           <h1 className="text-xl font-semibold tracking-tight text-foreground">{translate("rulesPrompts:auditRuleManagement")}</h1>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Button variant="outline" onClick={() => setShowImportDialog(true)} className="cyber-btn-outline h-9">
-            <Upload className="w-4 h-4 mr-2" />
-            {translate("rulesPrompts:importRuleSet")}
-          </Button>
-          <Button onClick={() => setShowCreateDialog(true)} className="cyber-btn-primary h-9">
-            <Plus className="w-4 h-4 mr-2" />
-            {translate("rulesPrompts:newRuleSet")}
-          </Button>
-        </div>
+        {activeTab === 'rules' && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button variant="outline" onClick={() => setShowImportDialog(true)} className="cyber-btn-outline h-9">
+              <Upload className="w-4 h-4 mr-2" />
+              {translate("rulesPrompts:importRuleSet")}
+            </Button>
+            <Button onClick={() => setShowCreateDialog(true)} className="cyber-btn-primary h-9">
+              <Plus className="w-4 h-4 mr-2" />
+              {translate("rulesPrompts:newRuleSet")}
+            </Button>
+          </div>
+        )}
       </div>
 
+      {/* Top underline tabs */}
+      <div role="tablist" aria-label={translate("rulesPrompts:auditRuleManagement")} className="relative z-10 flex flex-wrap gap-6 border-b border-border/60">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'rules'}
+          onClick={() => setActiveTab('rules')}
+          className={cn(
+            '-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors',
+            activeTab === 'rules'
+              ? 'border-primary text-foreground'
+              : 'border-transparent text-muted-foreground hover:text-foreground'
+          )}
+        >
+          {translate("rulesPrompts:ruleSetsTab")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'vulnDb'}
+          onClick={() => setActiveTab('vulnDb')}
+          className={cn(
+            '-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors',
+            activeTab === 'vulnDb'
+              ? 'border-primary text-foreground'
+              : 'border-transparent text-muted-foreground hover:text-foreground'
+          )}
+        >
+          {translate("rulesPrompts:offlineVulnDbTab")}
+        </button>
+      </div>
+
+      {activeTab === 'vulnDb' ? (
+        <OfflineVulnDbPanel />
+      ) : loading ? (
+        <div className="relative z-10 flex items-center justify-center py-24">
+          <div className="text-center space-y-4">
+            <div className="loading-spinner mx-auto" />
+            <p className="text-muted-foreground font-mono text-sm uppercase tracking-wider">{translate("common:loading")}</p>
+          </div>
+        </div>
+      ) : (
+        <>
       {/* Stats Summary */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-y-4 md:gap-y-0 md:divide-x md:divide-border/50 border-b border-border/60 pb-5 relative z-10">
         <div className="min-w-0 md:px-6 md:first:pl-0 md:last:pr-0">
@@ -430,6 +467,8 @@ export default function AuditRules() {
           ))
         )}
       </div>
+        </>
+      )}
 
       {/* Create Rule Set Dialog */}
       <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>

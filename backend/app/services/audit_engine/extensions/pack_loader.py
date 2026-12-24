@@ -13,7 +13,9 @@ Anti-leak guarantees:
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -197,6 +199,8 @@ class ExternalPack:
         mask_rule_ids: bool = True,
         prompts: dict[str, PromptOverride] | None = None,
         rules: tuple[ExternalRuleFile, ...] = (),
+        vuln_patterns: tuple[dict[str, Any], ...] = (),
+        vuln_cves: tuple[dict[str, Any], ...] = (),
         warnings: tuple[str, ...] = (),
     ):
         self.loaded = loaded
@@ -208,6 +212,8 @@ class ExternalPack:
         self.mask_rule_ids = mask_rule_ids
         self._prompts: dict[str, PromptOverride] = dict(prompts or {})
         self._rules: tuple[ExternalRuleFile, ...] = tuple(rules)
+        self._vuln_patterns: tuple[dict[str, Any], ...] = tuple(vuln_patterns)
+        self._vuln_cves: tuple[dict[str, Any], ...] = tuple(vuln_cves)
         self.warnings: tuple[str, ...] = tuple(warnings)
 
     @classmethod
@@ -256,6 +262,18 @@ class ExternalPack:
         if engine is None:
             return list(self._rules)
         return [rule for rule in self._rules if rule.engine == engine]
+
+    def external_vuln_patterns(self) -> list[dict[str, Any]]:
+        """Return defensive copies of loaded private offline vulnerability code patterns."""
+        if not self.loaded:
+            return []
+        return [copy.deepcopy(item) for item in self._vuln_patterns]
+
+    def external_vuln_cves(self) -> list[dict[str, Any]]:
+        """Return defensive copies of loaded private offline CVE/OSV advisories."""
+        if not self.loaded:
+            return []
+        return [copy.deepcopy(item) for item in self._vuln_cves]
 
     def status_summary(self) -> dict[str, Any]:
         """Return sanitized read-only metadata without prompt text, rule bodies, or host paths."""
@@ -504,6 +522,16 @@ def _load_pack_strict(raw_dir: str, *, fail_closed: bool = False) -> ExternalPac
                     )
                 )
 
+    # Parse optional offline vulnerability knowledge base overlay
+    raw_vuln_db = manifest.get("vuln_db")
+    if raw_vuln_db is None:
+        raw_vuln_db = {}
+    if not isinstance(raw_vuln_db, dict):
+        raise ExternalPackError("External pack manifest 'vuln_db' must be a mapping")
+
+    vuln_patterns = _load_vuln_patterns(pack_root, raw_vuln_db.get("patterns"))
+    vuln_cves = _load_vuln_cves(pack_root, raw_vuln_db.get("cves"))
+
     return ExternalPack(
         loaded=True,
         pack_id=pack_id,
@@ -514,7 +542,80 @@ def _load_pack_strict(raw_dir: str, *, fail_closed: bool = False) -> ExternalPac
         mask_rule_ids=mask_rule_ids,
         prompts=prompts,
         rules=tuple(loaded_rules),
+        vuln_patterns=tuple(vuln_patterns),
+        vuln_cves=tuple(vuln_cves),
     )
+
+
+def _normalize_vuln_db_paths(raw_paths: Any, field_name: str) -> list[str]:
+    if raw_paths is None:
+        return []
+    if isinstance(raw_paths, str):
+        return [raw_paths]
+    if isinstance(raw_paths, list) and all(isinstance(item, str) for item in raw_paths):
+        return list(raw_paths)
+    raise ExternalPackError(
+        f"External pack manifest 'vuln_db.{field_name}' must be a path string or list of strings"
+    )
+
+
+def _load_vuln_patterns(pack_root: Path, raw_paths: Any) -> list[dict[str, Any]]:
+    loaded: list[dict[str, Any]] = []
+    for rel_path in _normalize_vuln_db_paths(raw_paths, "patterns"):
+        resolved = _resolve_confined_path(pack_root, rel_path, expect_dir=False)
+        if resolved.suffix.lower() not in _YAML_SUFFIXES:
+            raise ExternalPackError("External vuln_db patterns file must be YAML")
+        try:
+            content = resolved.read_text(encoding="utf-8")
+            document = yaml.safe_load(content)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ExternalPackError("External vuln_db patterns file could not be parsed") from exc
+        if isinstance(document, dict):
+            entries = document.get("patterns")
+        elif isinstance(document, list):
+            entries = document
+        else:
+            entries = None
+        if not isinstance(entries, list):
+            raise ExternalPackError("External vuln_db patterns file requires a patterns list")
+        for item in entries:
+            if not isinstance(item, dict) or not str(item.get("id") or "").strip():
+                raise ExternalPackError("Each external vuln_db pattern requires an id")
+            loaded.append(copy.deepcopy(item))
+    return loaded
+
+
+def _load_vuln_cves(pack_root: Path, raw_paths: Any) -> list[dict[str, Any]]:
+    loaded: list[dict[str, Any]] = []
+    for rel_path in _normalize_vuln_db_paths(raw_paths, "cves"):
+        resolved = _resolve_confined_path(pack_root, rel_path, expect_dir=False)
+        if resolved.suffix.lower() != ".json":
+            raise ExternalPackError("External vuln_db cves file must be JSON")
+        try:
+            content = resolved.read_text(encoding="utf-8")
+            document = json.loads(content)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ExternalPackError("External vuln_db cves file could not be parsed") from exc
+        if isinstance(document, list):
+            entries = document
+        elif isinstance(document, dict):
+            if isinstance(document.get("advisories"), list):
+                entries = document["advisories"]
+            elif isinstance(document.get("vulns"), list):
+                entries = document["vulns"]
+            elif document.get("id"):
+                entries = [document]
+            else:
+                entries = None
+        else:
+            entries = None
+        if not isinstance(entries, list):
+            raise ExternalPackError("External vuln_db cves file has unsupported structure")
+        for item in entries:
+            if not isinstance(item, dict) or not str(item.get("id") or "").strip():
+                raise ExternalPackError("Each external vuln_db CVE entry requires an id")
+            loaded.append(copy.deepcopy(item))
+    return loaded
 
 
 def load_external_pack(settings: PackSettings | None = None) -> ExternalPack:
@@ -552,6 +653,18 @@ def external_rules(
     """Return external SAST rules from an active ``ExternalPack``."""
     active = pack if pack is not None else load_external_pack()
     return active.external_rules(engine)
+
+
+def external_vuln_patterns(*, pack: ExternalPack | None = None) -> list[dict[str, Any]]:
+    """Return external offline vulnerability code patterns from an active ``ExternalPack``."""
+    active = pack if pack is not None else load_external_pack()
+    return active.external_vuln_patterns()
+
+
+def external_vuln_cves(*, pack: ExternalPack | None = None) -> list[dict[str, Any]]:
+    """Return external offline CVE/OSV advisories from an active ``ExternalPack``."""
+    active = pack if pack is not None else load_external_pack()
+    return active.external_vuln_cves()
 
 
 def status_summary(*, pack: ExternalPack | None = None) -> dict[str, Any]:

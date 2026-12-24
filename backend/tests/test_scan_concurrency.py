@@ -457,6 +457,21 @@ async def test_zip_reads_overlap_off_the_event_loop(run_scan, monkeypatch):
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(
+        "app.services.scanner.build_recon_model",
+        lambda *args, **kwargs: {
+            "summary": {},
+            "languages": [],
+            "frameworks": [],
+            "entrypoints": [],
+            "route_anomalies": [],
+            "offline_hits": [],
+            "dependency_cves": [],
+            "defenses": [],
+            "candidate_paths": [],
+            "matched_knowledge_cards": [],
+        },
+    )
     monkeypatch.setattr(LLMService, "analyze_code", AsyncMock(return_value={"issues": []}))
     task, _ = await run_scan("zip", files)
     assert (task.status, task.scanned_files) == ("completed", 3)
