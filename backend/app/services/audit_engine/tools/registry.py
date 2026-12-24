@@ -14,7 +14,14 @@ from ..sast import CustomRuleRunner
 from .blackboard import BlackboardOpsTool, QuerySignalsTool, ReadArtifactTool
 from .rules import RunCustomRuleTool, TaintQueryTool
 from .sandbox import SandboxExecTool, SandboxHttpTool
-from .source import AstSearchTool, CodeSearchTool, ReadCodeTool, RepoMapTool, SymbolNavTool
+from .source import (
+    AstSearchTool,
+    CodeSearchTool,
+    ReadCodeTool,
+    RepoMapTool,
+    SymbolNavTool,
+    TraceCallChainTool,
+)
 from .submissions import SubmitArtifactTool
 
 
@@ -35,6 +42,8 @@ class AuditToolContext:
     # Registry construction is synchronous and must never start a sandbox probe.
     taint_backend_ready: bool | None = None
     in_scope_files: set[str] | None = None
+    call_supergraph: Any | None = None
+    tool_memo: Any | None = None
 
     tool_timeout_seconds: float | None = None
 
@@ -61,7 +70,7 @@ class AuditToolContext:
         return getattr(backend, "available", getattr(backend, "is_available", True)) is True
 
 
-_SOURCE = (RepoMapTool, CodeSearchTool, ReadCodeTool, SymbolNavTool)
+_SOURCE = (RepoMapTool, CodeSearchTool, ReadCodeTool, SymbolNavTool, TraceCallChainTool)
 _REVIEW = (*_SOURCE, AstSearchTool, QuerySignalsTool, BlackboardOpsTool)
 _BY_ROLE = {
     "architect": _REVIEW,

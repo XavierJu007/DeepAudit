@@ -26,7 +26,7 @@ MAX_DEPENDENCY_CVES = 50
 MAX_DEFENSES = 40
 MAX_CANDIDATE_PATHS = 60
 MAX_KNOWLEDGE_CARDS = 12
-_MAX_HOPS = 3
+_MAX_HOPS = 8
 
 _SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _PROTECTED_GUARD_STATUSES = frozenset({"explicit_authz", "authenticated_only", "router_inherited"})
@@ -143,11 +143,44 @@ def _trace_candidate_paths(
     entrypoint_by_file: dict[str, list[dict[str, Any]]],
     repo_index: RepoSymbolIndex,
     code_index: Any | None,
+    *,
+    call_supergraph: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Correlate offline vuln DB hits to entrypoints using call hierarchy and caller BFS."""
+    """Correlate offline vuln DB hits to entrypoints via CallSupergraph (<=8 hops) and fallbacks."""
     seen: set[tuple[str, str, int, str]] = set()
     paths: list[dict[str, Any]] = []
     callers_cache: dict[str, list[Any]] = {}
+
+    graph = call_supergraph
+    if graph is None and code_index is not None and hits:
+        from .call_chain_engine import CallSupergraph
+
+        graph = CallSupergraph.from_code_index(code_index)
+
+    if graph is not None and hits:
+        flat_eps = [ep for eps in entrypoint_by_file.values() for ep in eps]
+        chains = graph.trace_multi_hop_chains(
+            flat_eps, hits, max_hops=_MAX_HOPS, max_chains=MAX_CANDIDATE_PATHS
+        )
+        for chain in chains:
+            key = (chain.entrypoint_label, chain.sink_file, chain.sink_line, chain.pattern_id or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            hop_labels = [f"{h['file_path']}:{h['line']} {h['symbol']}" for h in chain.hops]
+            paths.append(
+                {
+                    "entrypoint": chain.entrypoint_label,
+                    "file_path": chain.entrypoint_file,
+                    "sink_file": chain.sink_file,
+                    "sink_line": chain.sink_line,
+                    "pattern_id": chain.pattern_id or "",
+                    "cwe_id": chain.cwe_id,
+                    "hops": hop_labels,
+                    "edge_kinds": list(chain.edge_kinds),
+                    "hop_count": chain.hop_count,
+                }
+            )
 
     def file_callers(rel_path: str) -> list[Any]:
         if rel_path not in callers_cache:
@@ -169,7 +202,7 @@ def _trace_candidate_paths(
         if enclosing is None:
             return None
         tree = code_index.get_call_hierarchy(
-            enclosing.name, sink_file, direction="incoming", depth=_MAX_HOPS, max_nodes=25
+            enclosing.name, sink_file, direction="incoming", depth=_MAX_HOPS, max_nodes=40
         )
         if not tree:
             return None
@@ -208,11 +241,14 @@ def _trace_candidate_paths(
                 queue.append((c_file, next_chain))
         return None
 
+    matched_sinks = {(p["sink_file"], p["sink_line"], p["pattern_id"]) for p in paths}
     for hit in hits:
         sink_file = hit["file_path"]
         sink_line = hit["line"]
         pattern_id = hit["pattern_id"]
         if not sink_file or _is_test_or_dead_path(sink_file):
+            continue
+        if (sink_file, sink_line, pattern_id) in matched_sinks:
             continue
         sink_label = f"{sink_file}:{sink_line} {pattern_id}"
         result = None
@@ -241,6 +277,8 @@ def _trace_candidate_paths(
                 "pattern_id": pattern_id,
                 "cwe_id": hit.get("cwe_id"),
                 "hops": hops,
+                "edge_kinds": ["direct"] * max(0, len(hops) - 1),
+                "hop_count": len(hops),
             }
         )
     return paths
@@ -252,6 +290,7 @@ def build_recon_model(
     exclude_patterns: Collection[str] | None = None,
     target_files: Collection[str] | None = None,
     code_index: Any | None = None,
+    call_supergraph: Any | None = None,
     store: Any | None = None,
     max_files: int = 500,
 ) -> dict[str, Any]:
@@ -446,7 +485,9 @@ def build_recon_model(
                         )
                         break
 
-    all_paths = _trace_candidate_paths(all_hits, entrypoint_by_file, repo_index, code_index)
+    all_paths = _trace_candidate_paths(
+        all_hits, entrypoint_by_file, repo_index, code_index, call_supergraph=call_supergraph
+    )
 
     return {
         "generated_at": datetime.now(UTC).isoformat(),

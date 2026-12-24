@@ -77,10 +77,12 @@ class CodeSearchTool(AuditTool[CodeSearchArgs]):
         except FileNotFoundError:
             if args.mode != "rg":
                 raise
-            return await self.output({
-                "matches": [],
-                "note": f"Path '{args.path}' does not exist in workspace. Search '.' or check repo_map for valid directories.",
-            })
+            return await self.output(
+                {
+                    "matches": [],
+                    "note": f"Path '{args.path}' does not exist in workspace. Search '.' or check repo_map for valid directories.",
+                }
+            )
         except InvalidSearchRegex as exc:
             return ToolExecutionResult.failure(
                 "invalid_regex",
@@ -123,7 +125,9 @@ class ReadCodeArgs(ToolArgs):
             and self.end_line is not None
             and self.end_line < (self.start_line or 1)
         ):
-            raise ValueError(f"end_line ({self.end_line}) must be at or after start_line ({self.start_line})")
+            raise ValueError(
+                f"end_line ({self.end_line}) must be at or after start_line ({self.start_line})"
+            )
         return self
 
 
@@ -191,3 +195,47 @@ class SymbolNavTool(AuditTool[SymbolNavArgs]):
 
     async def execute(self, args: SymbolNavArgs) -> ToolExecutionResult:
         return await self.output(await self.ctx.intelligence.symbol_nav(**args.model_dump()))
+
+
+class TraceCallChainArgs(ToolArgs):
+    symbol_name: NonEmpty
+    file_path: str | None = None
+    direction: Literal["incoming", "outgoing", "both"] = "both"
+    max_hops: int = Field(8, ge=1, le=12)
+    include_polymorphic: bool = True
+    max_nodes: int = Field(80, ge=1, le=200)
+
+
+class TraceCallChainTool(AuditTool[TraceCallChainArgs]):
+    name = "trace_call_chain"
+    description = (
+        "Trace multi-hop call chains across direct calls, polymorphic implementations, "
+        "DI bindings, middleware, and event topics."
+    )
+    args_model = TraceCallChainArgs
+
+    async def execute(self, args: TraceCallChainArgs) -> ToolExecutionResult:
+        supergraph = self.ctx.call_supergraph
+        if supergraph is None:
+            return await self.output(
+                {
+                    "available": False,
+                    "reason": "call_supergraph_unavailable",
+                    "nodes": [],
+                    "edges": [],
+                    "paths": [],
+                    "edge_kinds": [],
+                    "guards": [],
+                    "truncated": False,
+                }
+            )
+        return await self.output(
+            supergraph.trace_symbol(
+                args.symbol_name,
+                args.file_path,
+                direction=args.direction,
+                max_hops=args.max_hops,
+                include_polymorphic=args.include_polymorphic,
+                max_nodes=args.max_nodes,
+            )
+        )

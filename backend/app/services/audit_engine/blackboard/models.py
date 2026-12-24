@@ -54,7 +54,9 @@ class FunctionSummary(BaseModel):
 
 class AuditSlice(BaseModel):
     slice_id: str
-    slice_type: Literal["sast_cluster", "entrypoint_module", "sink_family", "variant_expansion"]
+    slice_type: Literal[
+        "sast_cluster", "entrypoint_module", "sink_family", "variant_expansion", "call_chain"
+    ]
     title: str
     priority: Literal["P0", "P1", "P2"]
     target_files: list[str] = Field(default_factory=list)
@@ -105,7 +107,9 @@ class CandidateFinding(BaseModel):
     fix_diff: str | None = None
     code_context: str | None = None
     grounding_status: str = "pending"
-    reachability: Literal["external_proven", "internal_unproven", "unreachable_or_guarded"] | None = None
+    reachability: (
+        Literal["external_proven", "internal_unproven", "unreachable_or_guarded"] | None
+    ) = None
     caller_checked: bool = False
     defense_checked: bool = False
     hard_gate_passed: bool = False

@@ -883,7 +883,7 @@ async def test_iteration_retry_grants_four_turns_and_requests_submission():
             assert "evidence already gathered" in messages[-1]["content"]
         return [tool("read_code", file_path=DB, start_line=turn + 1, end_line=turn + 1)]
     result = await run_standalone_audit(
-        AuditPipelineConfig(project_root=FIXTURE, target_files=[DB], audit_profile="deep", use_sandbox=False),
+        AuditPipelineConfig(project_root=FIXTURE, target_files=[DB], audit_profile="deep", use_sandbox=False, max_hunter_iterations=50),
         ScriptedLLM(script),
     )
     assert turns == list(range(54))

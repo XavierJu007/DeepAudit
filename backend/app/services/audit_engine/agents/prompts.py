@@ -59,6 +59,10 @@ HUNTER_SYSTEM_PROMPTS = {
     + "\nCheck callers of related sinks and where their arguments originate.",
     "variant_expansion": _HUNTER
     + "\nCheck the recorded static rule matches in the newly assigned files.",
+    "call_chain": _HUNTER
+    + "\nInspect the prefetched multi-hop call_chain_packets and compositional_summaries first, "
+    "use trace_call_chain for any missing cross-file or polymorphic hops, verify guards along the "
+    "entire chain from entrypoint to sink, and report the complete ordered evidence_chain.",
 }
 
 CRITIC_SYSTEM_PROMPT = """Review the assigned candidates in a fresh, independent context.

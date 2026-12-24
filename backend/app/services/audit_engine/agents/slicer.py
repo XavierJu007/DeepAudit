@@ -17,6 +17,7 @@ FILES_PER_SLICE = 10
 QUICK_FILES_PER_SLICE = 6
 MAX_SIGNALS_PER_SLICE = 30
 MAX_VARIANT_SLICES = 8
+MAX_CALL_CHAIN_SLICES = 20
 _FAMILIES = {
     "sql": "sql",
     "exec": "exec",
@@ -209,9 +210,33 @@ class RiskWeightedSlicer:
         p0_signals: Collection[str] = (),
         target_files: Collection[str] | None = None,
         recon_model: dict | None = None,
+        call_chains: Iterable[object] | None = None,
+        coverage_ledger: object | None = None,
     ) -> list[AuditSlice]:
         repo = index.get_repo_map(max_depth=0, top_risk_limit=maxsize)
-        risk = {f.file_path: f for f in repo.high_risk_files if not f.is_test}
+        indexed = (
+            index.file_paths()
+            if proposed
+            or target_files
+            or recon_model is not None
+            or call_chains is not None
+            or coverage_ledger is not None
+            else set()
+        )
+        required = indexed.intersection(target_files or ())
+
+        def _is_skippable(path: str) -> bool:
+            return (
+                coverage_ledger is not None
+                and path not in required
+                and bool(coverage_ledger.is_skippable(path))
+            )
+
+        risk = {
+            f.file_path: f
+            for f in repo.high_risk_files
+            if not f.is_test and not _is_skippable(f.file_path)
+        }
         interpolated_mappers = {
             path for path, record in risk.items() if "mybatis_sql_interpolation" in record.risk_tags
         }
@@ -221,6 +246,8 @@ class RiskWeightedSlicer:
         severity = defaultdict(int)
         for signal in signals:
             path = signal.file_path
+            if _is_skippable(path):
+                continue
             by_file[path].add(signal.signal_id)
             signal_groups[_module(path), signal.cwe_id or signal.rule_id][path].append(
                 signal.signal_id
@@ -241,21 +268,18 @@ class RiskWeightedSlicer:
         entries = defaultdict(list)
         entry_groups = defaultdict(set)
         for symbol in index.list_entrypoints(limit=repo.total_symbols):
-            if not TEST_PATH.search(symbol.file_path):
+            if not TEST_PATH.search(symbol.file_path) and not _is_skippable(symbol.file_path):
                 entries[symbol.file_path].append(
                     f"{symbol.file_path}:{symbol.line_start} {symbol.qualified_name}"
                 )
                 entry_groups[_module(symbol.file_path)].add(symbol.file_path)
 
-        indexed = (
-            index.file_paths() if proposed or target_files or recon_model is not None else set()
-        )
-        required = indexed.intersection(target_files or ())
         non_test_sources = (
             {
                 path
                 for path in indexed
                 if not TEST_PATH.search(path)
+                and not _is_skippable(path)
                 and PurePosixPath(path).suffix.lower() in LANGUAGE_BY_SUFFIX
             }
             if recon_model is not None
@@ -299,6 +323,7 @@ class RiskWeightedSlicer:
                 source = index.repo_root / path
                 if (
                     path in indexed
+                    and not _is_skippable(path)
                     and (path in required or not TEST_PATH.search(path))
                     and source.is_file()
                     and source.resolve() == source
@@ -313,6 +338,76 @@ class RiskWeightedSlicer:
                 hints=item.entry_points,
             )
         proposal_count = len(candidates)
+        proposal_file_sets = [set(item.target_files) for item in candidates[:proposal_count]]
+
+        def _chain_field(chain: object, name: str, default=None):
+            return (
+                chain.get(name, default)
+                if isinstance(chain, dict)
+                else getattr(chain, name, default)
+            )
+
+        # Synthesize P0 call_chain slices for multi-hop chains (>=3 hops, >=2 distinct files)
+        # not already fully contained in one Architect proposal slice.
+        call_chain_slices: list[AuditSlice] = []
+        if call_chains and self.audit_profile != "quick":
+            seen_chain_file_sets: set[tuple[str, ...]] = set()
+            for chain in call_chains:
+                if len(call_chain_slices) >= MAX_CALL_CHAIN_SLICES:
+                    break
+                hop_count = int(_chain_field(chain, "hop_count", 0) or 0)
+                if hop_count < 3:
+                    continue
+                raw_files = _chain_field(chain, "files", ()) or ()
+                valid_files: list[str] = []
+                for raw in raw_files:
+                    try:
+                        norm = workspace_path(str(raw))
+                    except ValueError:
+                        continue
+                    if (
+                        norm in indexed
+                        and not _is_skippable(norm)
+                        and (norm in required or not TEST_PATH.search(norm))
+                        and norm not in valid_files
+                    ):
+                        valid_files.append(norm)
+                if len(valid_files) < 2:
+                    continue
+                file_set = set(valid_files)
+                if any(file_set.issubset(pfs) for pfs in proposal_file_sets):
+                    continue
+                sorted_files = sorted(file_set)
+                set_key = tuple(sorted_files)
+                if set_key in seen_chain_file_sets:
+                    continue
+                seen_chain_file_sets.add(set_key)
+                chain_id = str(_chain_field(chain, "chain_id", "") or _key("chain", *sorted_files))
+                label = str(
+                    _chain_field(chain, "cwe_id", None)
+                    or _chain_field(chain, "pattern_id", None)
+                    or _chain_field(chain, "sink_file", "flow")
+                )
+                ep_label = str(_chain_field(chain, "entrypoint_label", "") or "").strip()
+                ep_file = str(_chain_field(chain, "entrypoint_file", "") or "").strip()
+                chain_entries = sorted(
+                    {
+                        *(e for p in sorted_files for e in entries[p]),
+                        *([f"{ep_file} {ep_label}".strip()] if ep_label else []),
+                    }
+                )
+                chain_sigs = sorted({s for p in sorted_files for s in by_file[p]})
+                call_chain_slices.append(
+                    AuditSlice(
+                        slice_id=_key("call_chain", chain_id, *sorted_files),
+                        slice_type="call_chain",
+                        title=f"Call chain ({hop_count}h): {label}",
+                        priority="P0",
+                        target_files=sorted_files,
+                        signal_ids=chain_sigs,
+                        entry_points=chain_entries,
+                    )
+                )
 
         def order(item):
             return (
@@ -457,19 +552,32 @@ class RiskWeightedSlicer:
                 for chunk in _chunks(paths, by_file):
                     add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
 
-        # Reserve architect assignments first. Overlapping deterministic assignments can
-        # raise their priority, and every file brings all its signals and entrypoints.
+        # Reserve architect assignments first, then multi-hop call_chain slices (kept intact
+        # and never coalesced), then deterministic slices for remaining unowned files.
         owners = {}
         architect, deterministic = [], []
+        chain_owned_files = {p for item in call_chain_slices for p in item.target_files}
 
         candidates[proposal_count:] = sorted(candidates[proposal_count:], key=order)
         for i, item in enumerate(candidates):
-            for path in item.target_files:
-                if path in owners:
-                    owners[path].priority = min(owners[path].priority, item.priority)
-            new = [p for p in item.target_files if p not in owners]
+            is_proposal = i < proposal_count
+            if is_proposal and chain_owned_files:
+                # Preserve non-chain files in partial proposals without splitting cross-dir chains.
+                for path in item.target_files:
+                    if path in owners:
+                        owners[path].priority = min(owners[path].priority, item.priority)
+                new = [
+                    p for p in item.target_files if p not in owners and p not in chain_owned_files
+                ]
+            else:
+                for path in item.target_files:
+                    if path in owners:
+                        owners[path].priority = min(owners[path].priority, item.priority)
+                new = [
+                    p for p in item.target_files if p not in owners and p not in chain_owned_files
+                ]
             if not new:
-                if item.entry_points:
+                if item.entry_points and item.target_files and item.target_files[0] in owners:
                     owner = owners[item.target_files[0]]
                     owner.entry_points = sorted(set(owner.entry_points).union(item.entry_points))
                 continue
@@ -478,9 +586,9 @@ class RiskWeightedSlicer:
             item.signal_ids = sorted({s for p in new for s in by_file[p]})
             item.entry_points = sorted({*item.entry_points, *(e for p in new for e in entries[p])})
             owners.update(dict.fromkeys(new, item))
-            (architect if i < proposal_count else deterministic).append(item)
+            (architect if is_proposal else deterministic).append(item)
 
-        result = architect + _coalesce(_coalesce(deterministic), mixed=True)
+        result = call_chain_slices + architect + _coalesce(_coalesce(deterministic), mixed=True)
         used_ids = set()
         for item in result:
             while item.slice_id in used_ids:

@@ -19,6 +19,7 @@ from app.models.project import Project, ProjectMember
 from app.models.task_control import TaskControlEvent
 from app.models.user import User
 from app.services.audit_engine.sandbox.analysis_cache import AnalysisCacheManager
+from app.services.audit_engine.semantic_cache import SemanticCache
 from app.services.audit_log_service import record_audit_event
 from app.services.zip_storage import stage_project_zip_deletions
 from sqlalchemy import and_, delete, func, select
@@ -255,6 +256,10 @@ async def execute_retention(
         await db.commit()
 
     cache_purge = AnalysisCacheManager().purge_expired()
+    semantic_max_age_days = thresholds.get("task_days")
+    if semantic_max_age_days is None:
+        semantic_max_age_days = 90
+    semantic_purge = SemanticCache().purge(max_age_days=semantic_max_age_days)
 
     return {
         "deleted": deleted,
@@ -262,4 +267,6 @@ async def execute_retention(
         "thresholds": thresholds,
         "analysis_cache_deleted_entries": cache_purge["deleted_entries"],
         "analysis_cache_freed_bytes": cache_purge["freed_bytes"],
+        "semantic_cache_deleted_entries": semantic_purge["deleted_entries"],
+        "semantic_cache_freed_bytes": semantic_purge["freed_bytes"],
     }

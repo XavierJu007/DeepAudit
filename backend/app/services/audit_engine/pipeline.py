@@ -52,6 +52,11 @@ class AuditPipelineConfig(BaseModel):
     raise_on_error: bool = False
     automatic_resume: bool = False
     require_engine: bool = False
+    audit_temperature: float = Field(0.0, ge=0.0, le=2.0)
+    max_hunter_iterations: int | None = Field(None, ge=1, le=200)
+    streaming_pipeline: bool = True
+    enable_arbitration: bool = True
+    enable_llm_summaries: bool = True
 
     @field_validator("timeout_seconds", mode="before")
     @classmethod

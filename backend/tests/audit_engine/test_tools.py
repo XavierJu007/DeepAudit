@@ -65,7 +65,7 @@ def data(result):
     return json.loads(result.content)
 
 
-SOURCE = {"repo_map", "code_search", "read_code", "symbol_nav", "read_artifact", "submit_artifact"}
+SOURCE = {"repo_map", "code_search", "read_code", "symbol_nav", "trace_call_chain", "read_artifact", "submit_artifact"}
 REVIEW = SOURCE | {"ast_search", "query_signals", "blackboard_ops"}
 
 

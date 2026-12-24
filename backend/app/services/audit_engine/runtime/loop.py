@@ -7,10 +7,11 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import aclosing
 from itertools import takewhile
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..evidence_prefetch import READ_ONLY_MEMO_TOOLS
 from .context import ContextManager
 from .events import EventType, RuntimeEvent, TaskEventBus
 from .gateway import BudgetExhaustedError, LLMGateway, ModelRole, is_recoverable_error
@@ -26,12 +27,14 @@ class AgentConfig(BaseModel):
     name: str
     system_prompt: str
     max_iterations: int = Field(50, ge=1)
+    max_extension_iterations: int = Field(0, ge=0, le=6)
     max_tool_concurrency: int = Field(6, ge=1)
     timeout_seconds: float = Field(1800, gt=0)
     stall_limit: int = Field(3, ge=1)
     require_terminal_tool: bool = False
     temperature: float | None = None
     max_tokens: int | None = Field(None, ge=1)
+    tool_memo: Any | None = None
 
 
 class AgentRunResult(BaseModel):
@@ -66,6 +69,33 @@ class _RunState(BaseModel):
     wrap_up_sent: bool = False
     terminal: bool = False
     duration_ms: int = 0
+    extensions_used: int = 0
+    seen_cross_file_hops: list[str] = Field(default_factory=list)
+
+
+def _extract_cross_file_paths(content: str) -> set[str]:
+    paths: set[str] = set()
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return paths
+
+    def walk(obj: Any, depth: int = 0) -> None:
+        if depth > 6 or len(paths) >= 64:
+            return
+        if isinstance(obj, dict):
+            fp = obj.get("file_path")
+            if isinstance(fp, str) and fp:
+                paths.add(fp)
+            for key in ("nodes", "results", "incoming", "outgoing", "root"):
+                if key in obj:
+                    walk(obj[key], depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:40]:
+                walk(item, depth + 1)
+
+    walk(parsed)
+    return paths
 
 
 def blackboard_arguments(call: dict) -> dict:
@@ -109,10 +139,18 @@ def _preview_tool_output(text: str | None, limit: int = 2000) -> str:
 
 
 class AgentRunner:
-    def __init__(self, config: AgentConfig, gateway: LLMGateway, event_bus: TaskEventBus,
-                 tools: Iterable[BaseAuditTool] = (), *, context: ContextManager | None = None,
-                 cancel_event: asyncio.Event | None = None, phase: str = "audit",
-                 on_checkpoint: Callable[[dict], Awaitable[None]] | None = None):
+    def __init__(
+        self,
+        config: AgentConfig,
+        gateway: LLMGateway,
+        event_bus: TaskEventBus,
+        tools: Iterable[BaseAuditTool] = (),
+        *,
+        context: ContextManager | None = None,
+        cancel_event: asyncio.Event | None = None,
+        phase: str = "audit",
+        on_checkpoint: Callable[[dict], Awaitable[None]] | None = None,
+    ):
         if event_bus.task_id != config.task_id:
             raise ValueError("The event bus must belong to this task")
         self.config = config
@@ -138,30 +176,52 @@ class AgentRunner:
         state = self._state.model_dump(mode="json")
         if self._started is not None:
             state["duration_ms"] += int((monotonic() - self._started) * 1000)
-        return {"version": 1, "task_id": self.config.task_id, "agent_id": self.config.agent_id,
-                "role": self.config.role.value, "status": self._status, "state": state,
-                "context": self.context.snapshot() if self.context is not None else None,
-                "budget": self.gateway.budget.snapshot(agent_id=self.config.agent_id)}
+        return {
+            "version": 1,
+            "task_id": self.config.task_id,
+            "agent_id": self.config.agent_id,
+            "role": self.config.role.value,
+            "status": self._status,
+            "state": state,
+            "context": self.context.snapshot() if self.context is not None else None,
+            "budget": self.gateway.budget.snapshot(agent_id=self.config.agent_id),
+        }
 
     async def _save(self):
         if self._on_checkpoint is not None:
             await self._on_checkpoint(self.checkpoint)
 
     async def _emit(self, kind: EventType, message: str = "", **payload):
-        await self.event_bus.publish(RuntimeEvent(
-            task_id=self.config.task_id, agent_id=self.config.agent_id, agent_role=self.config.role.value,
-            phase=self.phase, event_type=kind, message=message, payload=payload,
-        ))
+        await self.event_bus.publish(
+            RuntimeEvent(
+                task_id=self.config.task_id,
+                agent_id=self.config.agent_id,
+                agent_role=self.config.role.value,
+                phase=self.phase,
+                event_type=kind,
+                message=message,
+                payload=payload,
+            )
+        )
 
-    async def resume_from_checkpoint(self, checkpoint: dict, *, cancel_event: asyncio.Event | None = None,
-                                     allow_cap_increase: bool = False, wrap_up: bool = False,
-                                     skip_interrupted_write: bool = False,
-                                     pending_tools: Iterable[BaseAuditTool] = (),
-                                     ) -> AgentRunResult:
+    async def resume_from_checkpoint(
+        self,
+        checkpoint: dict,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        allow_cap_increase: bool = False,
+        wrap_up: bool = False,
+        skip_interrupted_write: bool = False,
+        pending_tools: Iterable[BaseAuditTool] = (),
+    ) -> AgentRunResult:
         if self._started is not None:
             raise RuntimeError("Agent is already running")
-        if (checkpoint["version"] != 1 or checkpoint["task_id"] != self.config.task_id
-                or checkpoint["agent_id"] != self.config.agent_id or checkpoint["role"] != self.config.role.value):
+        if (
+            checkpoint["version"] != 1
+            or checkpoint["task_id"] != self.config.task_id
+            or checkpoint["agent_id"] != self.config.agent_id
+            or checkpoint["role"] != self.config.role.value
+        ):
             raise ValueError("Checkpoint version or agent identity mismatch")
         self._state = _RunState.model_validate(checkpoint["state"])
         if self.context is None:
@@ -169,40 +229,61 @@ class AgentRunner:
         self.context.restore(checkpoint["context"])
         self.gateway.budget.restore(checkpoint["budget"], allow_cap_increase=allow_cap_increase)
         state = self._state
-        stalled = state.repeats >= self.config.stall_limit or "stalled" in (state.error or "").lower()
+        stalled = (
+            state.repeats >= self.config.stall_limit or "stalled" in (state.error or "").lower()
+        )
         truncated = "length" in (state.error or "").lower()
         state.repeats = 0
         state.last_signature = ""
         if skip_interrupted_write and state.in_flight_write and state.pending:
             call = state.pending[0]
             if call["id"] == state.in_flight_write:
-                await self.context.append_tool_result(call["function"]["name"], call["id"],
+                await self.context.append_tool_result(
+                    call["function"]["name"],
+                    call["id"],
                     "Interrupted write with unknown outcome. Do not replay this call. Check the blackboard before continuing.",
-                    preserve=True)
+                    preserve=True,
+                )
                 state.pending.pop(0)
                 state.in_flight_write = None
         # Retired tool declarations may finish calls already journaled by an older worker.
         # Only those call IDs can use them. New model turns see the current schemas.
         self._pending_tools = {
-            (call["id"], tool.name): tool for tool in pending_tools for call in state.pending
+            (call["id"], tool.name): tool
+            for tool in pending_tools
+            for call in state.pending
             if call["function"]["name"] == tool.name
         }
         if stalled and not state.pending:
-            self.context.messages.append({"role": "user", "content":
-                "Your previous attempt stalled on repeated identical tool calls. Do NOT repeat the same "
-                "tool call or arguments. Inspect the validation errors carefully, change your arguments "
-                f"or tool, or finish your assignment by calling {self._terminal_tool}."})
+            self.context.messages.append(
+                {
+                    "role": "user",
+                    "content": "Your previous attempt stalled on repeated identical tool calls. Do NOT repeat the same "
+                    "tool call or arguments. Inspect the validation errors carefully, change your arguments "
+                    f"or tool, or finish your assignment by calling {self._terminal_tool}.",
+                }
+            )
         elif truncated and not state.pending:
-            self.context.messages.append({"role": "user", "content":
-                "Your previous response exceeded the single-turn output token limit and was truncated. "
-                f"Keep your reasoning brief and emit ONE concise tool call now (e.g. call {self._terminal_tool})."})
+            self.context.messages.append(
+                {
+                    "role": "user",
+                    "content": "Your previous response exceeded the single-turn output token limit and was truncated. "
+                    f"Keep your reasoning brief and emit ONE concise tool call now (e.g. call {self._terminal_tool}).",
+                }
+            )
         elif wrap_up and not state.pending:
             state.wrap_up_sent = True
-            self.context.messages.append({"role": "user", "content":
-                f"Call {self._terminal_tool} now using the evidence already gathered."})
+            self.context.messages.append(
+                {
+                    "role": "user",
+                    "content": f"Call {self._terminal_tool} now using the evidence already gathered.",
+                }
+            )
         return await self.run(cancel_event=cancel_event)
 
-    async def run(self, initial_task_msg: str = "", *, cancel_event: asyncio.Event | None = None) -> AgentRunResult:
+    async def run(
+        self, initial_task_msg: str = "", *, cancel_event: asyncio.Event | None = None
+    ) -> AgentRunResult:
         if self._started is not None:
             raise RuntimeError("Agent is already running")
         if self.context is None:
@@ -215,7 +296,11 @@ class AgentRunner:
         state = self._state
         state.error = None
         state.retryable = True
-        deadline = asyncio.get_running_loop().time() + self.config.timeout_seconds - state.duration_ms / 1000
+        deadline = (
+            asyncio.get_running_loop().time()
+            + self.config.timeout_seconds
+            - state.duration_ms / 1000
+        )
         try:
             try:
                 status = await self._run_until_cancelled(event, deadline)
@@ -228,8 +313,11 @@ class AgentRunner:
             try:
                 async with asyncio.timeout_at(deadline):
                     await self._save()
-                    await self._emit("agent_error" if state.error else "agent_complete",
-                                     state.error or status, status=status)
+                    await self._emit(
+                        "agent_error" if state.error else "agent_complete",
+                        state.error or status,
+                        status=status,
+                    )
             except TimeoutError:
                 status, state.error = "failed", state.error or "Agent time limit exceeded"
             except Exception as exc:
@@ -244,11 +332,20 @@ class AgentRunner:
         self._status = status
         usage = self.gateway.budget.usage_for(self.config.agent_id)
         return AgentRunResult(
-            agent_id=self.config.agent_id, role=self.config.role, status=status, final_text=state.final_text,
-            submitted_artifacts=state.submitted_artifacts, iterations=state.iterations, tool_calls=state.tool_calls,
-            tokens_prompt=usage.prompt_tokens, tokens_completion=usage.completion_tokens,
-            tokens_cached=usage.cached_tokens, cost_usd=usage.cost_usd, duration_ms=state.duration_ms,
-            error=state.error, checkpoint=self.checkpoint,
+            agent_id=self.config.agent_id,
+            role=self.config.role,
+            status=status,
+            final_text=state.final_text,
+            submitted_artifacts=state.submitted_artifacts,
+            iterations=state.iterations,
+            tool_calls=state.tool_calls,
+            tokens_prompt=usage.prompt_tokens,
+            tokens_completion=usage.completion_tokens,
+            tokens_cached=usage.cached_tokens,
+            cost_usd=usage.cost_usd,
+            duration_ms=state.duration_ms,
+            error=state.error,
+            checkpoint=self.checkpoint,
         )
 
     async def _run_until_cancelled(self, event: asyncio.Event, deadline: float) -> RunStatus:
@@ -259,8 +356,11 @@ class AgentRunner:
         work = asyncio.create_task(self._drive(event))
         cancellation = asyncio.create_task(event.wait())
         try:
-            done, _ = await asyncio.wait((work, cancellation), return_when=asyncio.FIRST_COMPLETED,
-                                         timeout=deadline - asyncio.get_running_loop().time())
+            done, _ = await asyncio.wait(
+                (work, cancellation),
+                return_when=asyncio.FIRST_COMPLETED,
+                timeout=deadline - asyncio.get_running_loop().time(),
+            )
             if work in done:
                 return work.result()
             if event.is_set():
@@ -278,10 +378,17 @@ class AgentRunner:
     def _read_only(self, call: dict) -> bool:
         name = call["function"]["name"]
         if name == "blackboard_ops":
-            return blackboard_arguments(call).get("action") in ("read_digest", "get_function_summary")
+            return blackboard_arguments(call).get("action") in (
+                "read_digest",
+                "get_function_summary",
+            )
         tool = self._tools.get(name)
         return name not in {
-            "submit_artifact", "submit_candidate_finding", "complete_slice", "sandbox_exec", "sandbox_http",
+            "submit_artifact",
+            "submit_candidate_finding",
+            "complete_slice",
+            "sandbox_exec",
+            "sandbox_http",
         } and (tool is None or tool.read_only)
 
     def _signature(self, calls: list[dict]) -> str:
@@ -309,7 +416,9 @@ class AgentRunner:
             if cancel.is_set():
                 return "cancelled"
             if state.in_flight_write is not None:
-                raise RuntimeError(f"Interrupted write {state.in_flight_write} has an unconfirmed outcome")
+                raise RuntimeError(
+                    f"Interrupted write {state.in_flight_write} has an unconfirmed outcome"
+                )
             if state.pending:
                 if state.repeats >= self.config.stall_limit and state.repeats > 1:
                     await self._skip_pending("Repeated identical calls without progress")
@@ -319,12 +428,13 @@ class AgentRunner:
                 continue
             if state.terminal:
                 return "completed"
-            if state.iterations >= self.config.max_iterations:
+            effective_cap = self.config.max_iterations + state.extensions_used
+            if state.iterations >= effective_cap:
                 return "max_iterations"
             if (
                 self.config.require_terminal_tool
-                and self.config.max_iterations >= 4
-                and state.iterations == self.config.max_iterations - wrap_up_turns
+                and effective_cap >= 4
+                and state.iterations == effective_cap - wrap_up_turns
                 and not state.wrap_up_sent
             ):
                 state.wrap_up_sent = True
@@ -347,9 +457,15 @@ class AgentRunner:
             stream_kwargs = {}
             if state.text_nudges > 0 and schemas:
                 stream_kwargs["tool_choice"] = "required"
-            stream = self.gateway.stream(self.config.role, self.config.agent_id, self.context.messages,
-                                         tools=schemas, temperature=self.config.temperature,
-                                         max_tokens=self.config.max_tokens, **stream_kwargs)
+            stream = self.gateway.stream(
+                self.config.role,
+                self.config.agent_id,
+                self.context.messages,
+                tools=schemas,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+                **stream_kwargs,
+            )
             async with aclosing(stream):
                 async for chunk in stream:
                     kind = chunk["type"]
@@ -357,8 +473,16 @@ class AgentRunner:
                         event_type = "reasoning_delta" if kind == "reasoning" else "thinking_delta"
                         await self._emit(event_type, chunk["content"], content=chunk["content"])
                     elif kind == "error":
-                        message = chunk.get("user_message") or chunk.get("error") or "Model request failed"
-                        if chunk.get("error_type") in {"authentication", "quota_exceeded", "configuration"} or not is_recoverable_error(chunk.get("error") or message):
+                        message = (
+                            chunk.get("user_message")
+                            or chunk.get("error")
+                            or "Model request failed"
+                        )
+                        if chunk.get("error_type") in {
+                            "authentication",
+                            "quota_exceeded",
+                            "configuration",
+                        } or not is_recoverable_error(chunk.get("error") or message):
                             raise ValueError(message)
                         raise RuntimeError(message)
                     elif kind == "done":
@@ -429,15 +553,31 @@ class AgentRunner:
 
     async def _execute(self, call: dict) -> tuple[ToolExecutionResult, int]:
         fn = call["function"]
-        tool = self._tools.get(fn["name"]) or self._pending_tools.pop((call["id"], fn["name"]), None)
+        fn_name = fn["name"]
+        raw_args = fn.get("arguments", "{}")
+        tool = self._tools.get(fn_name) or self._pending_tools.pop((call["id"], fn_name), None)
         started = monotonic()
         if tool is None:
             return (
-                ToolExecutionResult.failure("unknown_tool", "Choose a declared tool.", tool=fn["name"]),
+                ToolExecutionResult.failure(
+                    "unknown_tool", "Choose a declared tool.", tool=fn_name
+                ),
                 0,
             )
+        memo = self.config.tool_memo
+        if memo is not None and fn_name in READ_ONLY_MEMO_TOOLS:
+            cached = memo.get(fn_name, raw_args)
+            if cached is not None:
+                return cached, 0
         async with self._semaphore:
-            result = await tool.run(fn.get("arguments", "{}"))
+            result = await tool.run(raw_args)
+        if (
+            memo is not None
+            and fn_name in READ_ONLY_MEMO_TOOLS
+            and not result.is_error
+            and not result.outcome_unknown
+        ):
+            memo.set(fn_name, raw_args, result)
         return result, round((monotonic() - started) * 1000)
 
     async def _dispatch(self, cancel: asyncio.Event) -> None:
@@ -468,10 +608,12 @@ class AgentRunner:
                     state.in_flight_write = None
                     return
             results = await asyncio.gather(*(self._execute(call) for call in group))
-            for call, (result, duration_ms) in zip(group, results):
+            for call, (result, duration_ms) in zip(group, results, strict=True):
                 await self._record(call, result, duration_ms=duration_ms)
 
-    async def _record(self, call: dict, result: ToolExecutionResult, *, duration_ms: int = 0) -> None:
+    async def _record(
+        self, call: dict, result: ToolExecutionResult, *, duration_ms: int = 0
+    ) -> None:
         state = self._state
         name = call["function"]["name"]
         if state.in_flight_write and result.outcome_unknown:
@@ -480,18 +622,39 @@ class AgentRunner:
         note = result.note if not result.is_error else None
         content = result.content
         if artifact is not None or note is not None:
-            content = json.dumps({"result": content, "artifact": artifact, "note": note}, ensure_ascii=False)
+            content = json.dumps(
+                {"result": content, "artifact": artifact, "note": note}, ensure_ascii=False
+            )
         if state.repeats >= 2 and len(state.pending) == 1 and not result.terminal:
             content = (
                 f"{content}\n\n[SYSTEM WARNING: Identical tool call repeated ({state.repeats}/"
                 f"{self.config.stall_limit}). Repeating the same arguments again will abort this agent. "
                 f"Change your arguments, fix any validation error above, or call {self._terminal_tool}.]"
             )
-        await self.context.append_tool_result(name, call["id"], content,
-                                              preserve=not self._read_only(call) or artifact is not None or note is not None)
+        await self.context.append_tool_result(
+            name,
+            call["id"],
+            content,
+            preserve=not self._read_only(call) or artifact is not None or note is not None,
+        )
         state.tool_calls += 1
         state.pending.pop(0)
         state.in_flight_write = None
+        if (
+            self.config.max_extension_iterations > 0
+            and name in {"trace_call_chain", "symbol_nav"}
+            and not result.is_error
+        ):
+            found = _extract_cross_file_paths(result.content)
+            known = set(state.seen_cross_file_hops)
+            new_paths = sorted(found - known)
+            if new_paths:
+                state.seen_cross_file_hops = sorted(known | set(new_paths))[:64]
+                cap_bonus = min(6, self.config.max_extension_iterations)
+                effective_cap = self.config.max_iterations + state.extensions_used
+                if state.iterations >= effective_cap - 2 and state.extensions_used < cap_bonus:
+                    state.extensions_used = min(cap_bonus, state.extensions_used + 2)
+                    state.wrap_up_sent = False
         if artifact is not None:
             state.submitted_artifacts.append(artifact)
         if result.terminal and not result.is_error:

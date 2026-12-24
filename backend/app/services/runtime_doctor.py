@@ -306,12 +306,24 @@ def _collect_analysis_cache_stats() -> dict[str, Any]:
     return AnalysisCacheManager().cache_stats()
 
 
+def _collect_semantic_cache_stats() -> dict[str, Any]:
+    from app.services.audit_engine.semantic_cache import SemanticCache
+
+    stats = dict(SemanticCache().get_stats())
+    raw_path = stats.get("db_path")
+    if isinstance(raw_path, str) and raw_path:
+        # Expose only the filename in runtime health and exported diagnostics (no host paths).
+        stats["db_path"] = Path(raw_path).name
+    return stats
+
+
 def collect_runtime_health() -> dict[str, Any]:
     """Collect runtime health diagnostics for Docker, sandbox profiles, CLI tools, packs, and cache."""
     docker_info, profiles, docker_recs = _probe_docker_and_profiles()
     cli_tools, cli_recs = _probe_cli_tools()
     extension_pack, pack_recs = _collect_extension_pack_summary()
     analysis_cache = _collect_analysis_cache_stats()
+    semantic_cache = _collect_semantic_cache_stats()
 
     profiles_ready = all(profile["status"] == "READY" for profile in profiles)
     cli_ready = all(tool["status"] == "READY" for tool in cli_tools)
@@ -327,6 +339,7 @@ def collect_runtime_health() -> dict[str, Any]:
         "cli_tools": cli_tools,
         "extension_pack": extension_pack,
         "analysis_cache": analysis_cache,
+        "semantic_cache": semantic_cache,
         "recommendations": [*docker_recs, *cli_recs, *pack_recs],
     }
 
@@ -354,11 +367,20 @@ def purge_analysis_cache(project_id: str | None = None) -> dict[str, Any]:
     if normalized_project:
         result = manager.purge_project_cache(normalized_project)
         scope = f"project:{normalized_project}"
-    else:
-        result = manager.purge_all_cache()
-        scope = "all"
+        return {
+            "deleted_entries": int(result.get("deleted_entries", 0)),
+            "freed_bytes": int(result.get("freed_bytes", 0)),
+            "scope": scope,
+        }
+
+    from app.services.audit_engine.semantic_cache import SemanticCache
+
+    result = manager.purge_all_cache()
+    semantic_result = SemanticCache().purge()
+    scope = "all"
     return {
         "deleted_entries": int(result.get("deleted_entries", 0)),
         "freed_bytes": int(result.get("freed_bytes", 0)),
         "scope": scope,
+        "semantic_cache": semantic_result,
     }

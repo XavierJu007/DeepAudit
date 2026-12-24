@@ -15,6 +15,7 @@ Prompt Caching 模块
 - 长对话（>30轮）: 多个缓存点，动态调整
 """
 
+import json
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
@@ -23,6 +24,65 @@ from enum import Enum
 from .tokenizer import TokenEstimator
 
 logger = logging.getLogger(__name__)
+
+_VOLATILE_PREFIX_KEYS: frozenset[str] = frozenset(
+    {"generated_at", "checked_at", "created_at", "updated_at", "timestamp"}
+)
+
+
+def _canonicalize_prefix_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(k): _canonicalize_prefix_value(v)
+            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+            if str(k) not in _VOLATILE_PREFIX_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_prefix_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        canonical_items = [_canonicalize_prefix_value(item) for item in value]
+        return sorted(
+            canonical_items,
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        )
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def build_stable_shared_prefix(
+    repo_overview: dict[str, Any] | None = None,
+    recon_summary: dict[str, Any] | None = None,
+    defenses: list[Any] | None = None,
+    vuln_cards: list[Any] | None = None,
+) -> str:
+    """Render a deterministic shared prompt prefix stripped of volatile timestamps."""
+    sections: list[str] = []
+    if repo_overview:
+        sections.append(
+            "## Repository Overview\n" + _canonical_json(_canonicalize_prefix_value(repo_overview))
+        )
+    if recon_summary:
+        sections.append(
+            "## Recon Summary\n" + _canonical_json(_canonicalize_prefix_value(recon_summary))
+        )
+    if defenses:
+        canonical_defenses = sorted(
+            (_canonicalize_prefix_value(item) for item in defenses),
+            key=_canonical_json,
+        )
+        sections.append("## Defenses\n" + _canonical_json(canonical_defenses))
+    if vuln_cards:
+        canonical_cards = sorted(
+            (_canonicalize_prefix_value(item) for item in vuln_cards),
+            key=_canonical_json,
+        )
+        sections.append("## Vulnerability Cards\n" + _canonical_json(canonical_cards))
+    return "\n\n".join(sections)
 
 
 class CacheStrategy(str, Enum):
@@ -105,26 +165,117 @@ class PromptCacheManager:
     def supports_caching(self, model: str, provider: str) -> bool:
         """
         检查模型是否支持缓存
-        
+
         Args:
             model: 模型名称
             provider: 提供商名称
-            
+
         Returns:
             是否支持缓存
         """
         if not self.config.enabled:
             return False
-        
-        # Anthropic Claude 支持缓存
-        if provider.lower() in ["anthropic", "claude"]:
-            # 检查模型名称
+
+        provider_l = (provider or "").lower()
+        model_l = (model or "").lower()
+        short_model = model_l.rsplit("/", 1)[-1]
+
+        # Anthropic Claude 支持显式 cache_control 断点缓存
+        if provider_l in ["anthropic", "claude"]:
             for known, enabled in self.CACHEABLE_MODELS.items():
-                if known in model.lower():
+                if known in model_l:
                     return enabled
-            return model.lower().rsplit("/", 1)[-1].startswith("claude-")
-        
+            return short_model.startswith("claude-")
+
+        # Preserve explicit False for legacy gpt-4-turbo/gpt-4o/gpt-4o-mini in message-mutation
+        # APIs (covered by existing tests); automatic prefix caching is surfaced via
+        # provider_cache_metadata().
+        for known, enabled in self.CACHEABLE_MODELS.items():
+            if known == short_model and not enabled:
+                return False
+
+        if provider_l in ["openai", "azure"] and short_model.startswith("gpt-5"):
+            return True
+        if provider_l == "deepseek" and short_model.startswith("deepseek"):
+            return True
+        if provider_l in ["google", "gemini", "vertex"] and short_model.startswith("gemini"):
+            return True
+
         return False
+
+    def provider_cache_metadata(
+        self,
+        model: str,
+        provider: str = "",
+        *,
+        prefix_key: str = "",
+    ) -> dict[str, Any]:
+        """Return provider-specific prompt-cache eligibility and request metadata."""
+        cache_key = prefix_key or None
+        if not self.config.enabled:
+            return {
+                "supports_caching": False,
+                "mode": "disabled",
+                "provider": (provider or "").lower() or "unknown",
+                "cache_key": cache_key,
+            }
+
+        provider_l = (provider or "").lower()
+        model_l = (model or "").lower()
+        short_model = model_l.rsplit("/", 1)[-1]
+
+        if provider_l in ["anthropic", "claude"] or (
+            not provider_l and short_model.startswith("claude-")
+        ):
+            supported = self.supports_caching(model, "anthropic")
+            if supported:
+                return {
+                    "supports_caching": True,
+                    "mode": "explicit_ephemeral",
+                    "provider": "anthropic",
+                    "cache_control": dict(self.ANTHROPIC_CACHE_CONTROL),
+                    "cache_key": cache_key,
+                }
+            return {
+                "supports_caching": False,
+                "mode": "none",
+                "provider": "anthropic",
+                "cache_key": cache_key,
+            }
+
+        if provider_l in ["openai", "azure"] or (
+            not provider_l and short_model.startswith(("gpt-4o", "gpt-5", "o1", "o3", "o4"))
+        ):
+            if short_model.startswith(("gpt-4o", "gpt-5", "o1", "o3", "o4")):
+                return {
+                    "supports_caching": True,
+                    "mode": "automatic_prefix",
+                    "provider": provider_l or "openai",
+                    "cache_key": cache_key,
+                }
+
+        if provider_l == "deepseek" or short_model.startswith("deepseek"):
+            return {
+                "supports_caching": True,
+                "mode": "automatic_prefix",
+                "provider": "deepseek",
+                "cache_key": cache_key,
+            }
+
+        if provider_l in ["google", "gemini", "vertex"] or short_model.startswith("gemini"):
+            return {
+                "supports_caching": True,
+                "mode": "automatic_prefix",
+                "provider": provider_l or "google",
+                "cache_key": cache_key,
+            }
+
+        return {
+            "supports_caching": False,
+            "mode": "none",
+            "provider": provider_l or "unknown",
+            "cache_key": cache_key,
+        }
 
     def mark_static_prefix(self, messages: List[Dict[str, Any]], model: str) -> List[Dict[str, Any]]:
         """Mark the shared system/task prefix with one Anthropic cache breakpoint."""
