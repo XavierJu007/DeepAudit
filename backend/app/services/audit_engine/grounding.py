@@ -344,6 +344,26 @@ _C_IMPORT_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 
 _REMEDIATION_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
+        ("ssti", "cwe-1336", "template injection", "jinja2", "ejs.render", "pug.render", "nunjucks", "handlebars", "freemarker", "velocity"),
+        "Never compile untrusted input as template source. Load static template files, pass user input strictly as template data variables with auto-escaping enabled, and add a defensive regression unit test asserting template expressions render literally or are rejected.",
+        "TODO: Pass untrusted input as template data variables instead of compiling it as template source",
+    ),
+    (
+        ("jndi", "spel", "ognl", "mvel", "cwe-917", "expression injection", "initialcontext"),
+        "Eliminate dynamic expression evaluation over untrusted input (in Spring SpEL, replace StandardEvaluationContext with SimpleEvaluationContext or static lookups). Never pass untrusted strings to InitialContext.lookup or JDBC URLs, and add a unit test rejecting untrusted expressions/URLs.",
+        "TODO: Replace dynamic expression/JNDI lookup with SimpleEvaluationContext or strict allowlist",
+    ),
+    (
+        ("code_eval", "cwe-94", "code injection", "vm.run", "importlib", "call_user_func", "eval("),
+        "Remove dynamic code evaluation and dynamic module/function dispatch on user-controlled strings; replace with a static allowlist dispatch map and add a unit test confirming unknown names are rejected.",
+        "TODO: Replace dynamic eval/dispatch with a static allowlist lookup map",
+    ),
+    (
+        ("archive_extract", "zip_slip", "zip slip", "tarfile", "extractall", "unpack_archive"),
+        "Validate the resolved canonical destination path (realpath/commonpath) for every archive member before extraction, reject symlinks or '..' traversals, and add a unit test asserting traversal member paths are blocked.",
+        "TODO: Validate canonical destination path for every archive member before extracting",
+    ),
+    (
         ("sql", "cwe-89", "sqli", "injection"),
         "Use parameterized queries / prepared statements with bind placeholders instead of string interpolation or concatenation, and allowlist any dynamic identifiers (e.g., ORDER BY columns).",
         "TODO: Replace dynamic SQL construction with parameterized query binding",
@@ -391,6 +411,26 @@ _REMEDIATION_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
 )
 
 _REMEDIATION_HINTS_ZH: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (
+        ("ssti", "cwe-1336", "template injection", "jinja2", "ejs.render", "pug.render", "nunjucks", "handlebars", "freemarker", "velocity"),
+        "禁止将不可信输入直接作为模板源码编译或渲染。应加载静态模板文件并将用户输入仅作为模板数据变量传入（开启自动转义），同时补充防御性回归单测，断言模板语法片段仅按纯文本输出或被拒绝。",
+        "TODO: 将不可信输入改为模板数据变量传入，禁止动态编译模板源码",
+    ),
+    (
+        ("jndi", "spel", "ognl", "mvel", "cwe-917", "expression injection", "initialcontext"),
+        "消除对不可信输入的动态表达式求值（Spring SpEL 应将 StandardEvaluationContext 替换为 SimpleEvaluationContext 或静态查找）。禁止将外部字符串传入 InitialContext.lookup 或 JDBC URL，并补充单元测试验证异常表达式/URL 被拒绝。",
+        "TODO: 将动态表达式/JNDI 查找替换为 SimpleEvaluationContext 或严格白名单",
+    ),
+    (
+        ("code_eval", "cwe-94", "code injection", "vm.run", "importlib", "call_user_func", "eval("),
+        "移除基于用户输入字符串的动态代码执行与动态模块/函数分发；改为静态白名单映射表查找，并补充单元测试验证未知名称被拒绝。",
+        "TODO: 将动态 eval/分发替换为静态白名单映射表",
+    ),
+    (
+        ("archive_extract", "zip_slip", "zip slip", "tarfile", "extractall", "unpack_archive"),
+        "解压归档时必须对每个成员的目标路径执行 canonical/realpath 与 commonpath 越界校验，拒绝符号链接及包含 '..' 的成员，并补充单元测试验证越界成员被拦截。",
+        "TODO: 解压前逐项校验每个归档成员的归一化目标路径是否位于目标目录内",
+    ),
     (
         ("sql", "cwe-89", "sqli", "injection"),
         "改用参数化查询 / PreparedStatement 并使用绑定占位符，禁止字符串拼接或插值；动态标识符（如 ORDER BY 列名）必须走白名单校验。",

@@ -83,30 +83,102 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cmd_exec",
         re.compile(
             r"\b(?:subprocess\.(?:Popen|run|call|check_output|check_call)|"
-            r"os\.(?:system|popen|exec\w*)|child_process\.(?:exec|execSync|spawn)|"
-            r"Runtime\.getRuntime\(\)\.exec|exec\.Command)\s*\("
+            r"os\.(?:system|popen|exec\w*)|"
+            r"child_process\.(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)|"
+            r"Runtime\.getRuntime\(\)\.exec|new\s+ProcessBuilder|ProcessBuilder|"
+            r"exec\.CommandContext|exec\.Command|syscall\.Exec|"
+            r"shell_exec|passthru|proc_open|pcntl_exec)\s*\("
         ),
     ),
-    ("code_eval", re.compile(r"\b(?:eval|exec|Function)\s*\(")),
     (
-        "sql_exec",
-        re.compile(r"\b(?:execute|executemany|raw|execQuery|query)\s*\("),
+        "code_eval",
+        re.compile(
+            r"\b(?:eval|exec|Function|compile|__import__|importlib\.import_module|"
+            r"vm\.(?:runInNewContext|runInThisContext|runInContext|Script|compileFunction)|"
+            r"ScriptEngine\.eval|GroovyShell\.evaluate|MVEL\.eval|"
+            r"Class\.forName|get(?:Declared)?Method|URLClassLoader|"
+            r"plugin\.Open|call_user_func_array|call_user_func|create_function|"
+            r"ReflectionFunction|ReflectionMethod|assert)\s*\("
+            r"|\.(?:evaluate|invoke)\s*\("
+        ),
+    ),
+    (
+        "ssti",
+        re.compile(
+            r"\b(?:render_template_string|jinja2\.Template|Environment\.from_string|from_string|"
+            r"ejs\.render|pug\.(?:render|compile)|handlebars\.compile|nunjucks\.renderString|"
+            r"lodash\.template|eta\.render|"
+            r"SpelExpressionParser|parseExpression|Ognl\.getValue|OgnlUtil\.getValue|"
+            r"Velocity\.evaluate|createTemplate)\s*\("
+        ),
     ),
     (
         "deser",
-        re.compile(r"\b(?:pickle\.loads?|yaml\.load|unserialize|ObjectInputStream)\s*\("),
+        re.compile(
+            r"\b(?:pickle\.loads?|marshal\.loads|shelve\.open|jsonpickle\.decode|"
+            r"dill\.loads|cloudpickle\.loads|"
+            r"yaml\.(?:load|unsafe_load|full_load)|js-yaml\.load|"
+            r"unserialize|ObjectInputStream|readObject|readUnshared|XMLDecoder|"
+            r"XStream\.fromXML|fromXML|Yaml\s*\(|JSON\.parseObject|HessianInput|readClassAndObject)\s*\("
+        ),
+    ),
+    (
+        "jndi",
+        re.compile(
+            r"\b(?:InitialContext|Context)\.lookup\s*\("
+            r"|\bDriverManager\.getConnection\s*\("
+            r"|\b(?:ctx|jndi|context)\.lookup\s*\("
+        ),
+    ),
+    (
+        "archive_extract",
+        re.compile(r"\b(?:tarfile\.open|shutil\.unpack_archive)\s*\(|\.extractall\s*\("),
+    ),
+    (
+        "sql_exec",
+        re.compile(r"\b(?:execute|executemany|raw|execQuery|query|mysqli_query|mysql_query)\s*\("),
     ),
     (
         "ssrf",
         re.compile(
-            r"\b(?:requests\.(?:get|post|put|request)|httpx\.|urllib\.request\.urlopen|fetch)\s*\("
+            r"\b(?:requests\.(?:get|post|put|request)|httpx\.(?:get|post|put|request)|"
+            r"urllib\.request\.urlopen|fetch|axios\.(?:get|post|put|request)|"
+            r"undici\.request|http\.(?:Get|Post|NewRequest|NewRequestWithContext)|"
+            r"WebClient|RestTemplate|URL\.openConnection|curl_exec)\s*\("
         ),
     ),
     (
         "path_io",
-        re.compile(r"\b(?:open|read_text|write_text|send_file|sendFile|os\.remove|unlink)\s*\("),
+        re.compile(
+            r"\b(?:open|read_text|write_text|send_file|sendFile|os\.remove|unlink|"
+            r"file_get_contents|file_put_contents|move_uploaded_file|fopen|readfile|"
+            r"Files\.(?:write|writeString)|FileOutputStream|os\.(?:Open|OpenFile|ReadFile|WriteFile|Create))\s*\("
+        ),
     ),
 )
+
+_SINK_FAMILY_META: dict[str, tuple[str, str]] = {
+    "cmd_exec": ("CWE-78", "critical"),
+    "code_eval": ("CWE-94", "critical"),
+    "ssti": ("CWE-1336", "critical"),
+    "deser": ("CWE-502", "critical"),
+    "jndi": ("CWE-917", "critical"),
+    "archive_extract": ("CWE-22", "high"),
+    "sql_exec": ("CWE-89", "high"),
+    "ssrf": ("CWE-918", "high"),
+    "path_io": ("CWE-22", "high"),
+}
+
+_SAFE_SINK_LINE_RE = re.compile(
+    r"(?:shell\s*=\s*False|SafeLoader|SafeConstructor|SimpleEvaluationContext|"
+    r"allowed_classes['\"]?\s*=>\s*false|ObjectInputFilter)",
+    re.I,
+)
+_SAFE_SQL_LINE_RE = re.compile(
+    r"""\b(?:execute|executemany|query|Query|Exec|QueryRow|QueryContext|ExecContext)\s*\(\s*['"][^'"{}]*['"]\s*(?:,|\))"""
+)
+_JINJA_IMPORT_RE = re.compile(r"\b(?:from\s+jinja2\b|import\s+jinja2\b)")
+_JINJA_BARE_TEMPLATE_RE = re.compile(r"\bTemplate\s*\(")
 
 _AUTH_GUARD_RE = re.compile(
     r"(?:require_auth|require_role|require_admin|verify_token|check_permission|"
@@ -119,12 +191,15 @@ _AUTH_GUARD_RE = re.compile(
 _SANITIZER_RE = re.compile(
     r"(?:shell\s*=\s*False|shlex\.(?:quote|split)|os\.path\.realpath|commonpath|"
     r"html\.escape|markupsafe\.escape|escapeHtml|parameterized|PreparedStatement|"
-    r"allowlist|whitelist|isinstance\s*\(|re\.fullmatch|json\.loads)",
+    r"allowlist|whitelist|isinstance\s*\(|re\.fullmatch|json\.loads|"
+    r"SimpleEvaluationContext|SafeConstructor|SafeLoader|"
+    r"allowed_classes['\"]?\s*=>\s*false|ObjectInputFilter)",
     re.I,
 )
 
 _DYNAMIC_DISPATCH_RE = re.compile(
-    r"(?:\bgetattr\s*\(|\bimportlib\b|\bReflect\.|\bcall_user_func\s*\()"
+    r"(?:\bgetattr\s*\(|\bimportlib\b|\bReflect\.|\bcall_user_func(?:_array)?\s*\(|"
+    r"\bClass\.forName\s*\(|\bget(?:Declared)?Method\s*\(|\.invoke\s*\()"
 )
 
 _PY_CLASS_RE = re.compile(r"^\s*class\s+([A-Za-z_]\w*)\s*\(([^)]*)\)")
@@ -160,7 +235,7 @@ _TS_ROUTE_ARGS_RE = re.compile(
 )
 
 _JVM_AUTOWIRED_RE = re.compile(
-    r"@(?:Autowired|Inject)\s*(?:\n\s*)*(?:private|protected|public)?\s*(?:final\s+)?([A-Za-z_]\w*)(?:<[^>]*>)?\s+([A-Za-z_]\w*)"
+    r"@(?:Autowired|Inject|Resource)\s*(?:\([^)]*\))?\s*(?:\n\s*)*(?:private|protected|public)?\s*(?:final\s+)?([A-Za-z_]\w*)(?:<[^>]*>)?\s+([A-Za-z_]\w*)"
 )
 _JVM_FIELD_RE = re.compile(
     r"\b(?:private|protected|public)\s+(?:final\s+)?([A-Za-z_]\w*)(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s*[;=]"
@@ -239,6 +314,30 @@ _FASTAPI_ROUTER_DEF_RE = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*APIRouter\s*\(")
 _FASTAPI_ROUTE_DEC_RE = re.compile(
     r"@([A-Za-z_]\w*)\.(?:get|post|put|patch|delete|api_route|websocket)\s*\("
 )
+_GO_STRUCT_FIELD_RE = re.compile(
+    r"^\s*([A-Za-z_]\w*)\s+\*?(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*(?:`[^`]*`)?\s*(?://.*)?$"
+)
+_GO_HTTP_HANDLE_RE = re.compile(
+    r"\b(?:http|mux|r|router)\.(?:HandleFunc|Handle)\s*\(\s*['\"][^'\"]+['\"]\s*,\s*([A-Za-z_][\w.]*)"
+)
+_NEST_ROUTE_RE = re.compile(r"@(?:Get|Post|Put|Patch|Delete|All)\s*\(")
+_NEST_MW_RE = re.compile(r"@(?:UseGuards|UseInterceptors|UsePipes)\s*\(([^)]+)\)")
+_NEXT_APP_ROUTE_RE = re.compile(r"(?:^|/)app/api/.+/route\.[cm]?[jt]sx?$")
+_NEXT_PAGES_API_RE = re.compile(r"(?:^|/)pages/api/.+\.[cm]?[jt]sx?$")
+_PY_BG_TASK_RE = re.compile(r"\badd_task\s*\(\s*([A-Za-z_][\w.]*)")
+_FLASK_BEFORE_REQ_RE = re.compile(r"@[A-Za-z_][\w.]*\.before_request\b")
+_DJANGO_URL_RE = re.compile(
+    r"\b(?:path|re_path|url)\s*\(\s*r?['\"][^'\"]*['\"]\s*,\s*([A-Za-z_][\w.]*)(?:\.as_view\s*\(\s*\))?"
+)
+_JVM_CTOR_ASSIGN_RE = re.compile(r"\bthis\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;")
+_JVM_ASYNC_METHOD_REF_RE = re.compile(
+    r"\b(?:CompletableFuture\.(?:supplyAsync|runAsync)|[A-Za-z_]\w*\.(?:submit|execute))\s*\(\s*([A-Za-z_]\w*)::([A-Za-z_]\w*)"
+)
+_LARAVEL_ROUTE_RE = re.compile(
+    r"\bRoute::(?:get|post|put|patch|delete|any|match)\s*\(([^;]+)"
+)
+_LARAVEL_MW_RE = re.compile(r"->middleware\s*\(([^)]+)\)")
+_PHP_WEB_SOURCE_RE = re.compile(r"\$_(?:GET|POST|REQUEST|FILES)\b")
 _SKIP_JS_CB_CALLEES = frozenset(
     {
         "then",
@@ -1404,15 +1503,69 @@ class CallSupergraph:
                 for m in _TS_ROUTE_ARGS_RE.finditer(source):
                     lineno = source.count("\n", 0, m.start()) + 1
                     args = [a.strip() for a in m.group(1).split(",") if a.strip()]
-                    if len(args) >= 2:
+                    if not args:
+                        continue
+                    handler_tok = args[-1].split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                    route_id = (
+                        self._find_preferred_symbol(rel, handler_tok)
+                        if re.match(r"^[A-Za-z_$][\w$]*$", handler_tok)
+                        else None
+                    )
+                    if route_id is not None:
+                        self.symbols[route_id].is_entrypoint = True
+                    else:
                         route_sym = self._enclosing_symbol(rel, lineno)
-                        if route_sym:
-                            for mw_arg in args[:-1]:
-                                mw_name = mw_arg.rsplit(".", 1)[-1]
-                                if re.match(r"^[A-Za-z_$][\w$]*$", mw_name):
-                                    self._link_middleware_target(
-                                        route_sym.symbol_id, rel, mw_name, lineno
-                                    )
+                        route_id = route_sym.symbol_id if route_sym else None
+                    if route_id and len(args) >= 2:
+                        for mw_arg in args[:-1]:
+                            mw_name = mw_arg.split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                            if re.match(r"^[A-Za-z_$][\w$]*$", mw_name):
+                                self._link_middleware_target(route_id, rel, mw_name, lineno)
+                # NestJS @Controller / @Get|@Post|... + @UseGuards/@UseInterceptors/@UsePipes
+                is_nest_app_route = bool(_NEXT_APP_ROUTE_RE.search(rel))
+                is_nest_pages_api = bool(_NEXT_PAGES_API_RE.search(rel))
+                for _cname, cid in local_classes.items():
+                    cnode = self.symbols[cid]
+                    c_dec_blob = " ".join(str(d) for d in cnode.decorators)
+                    c_header = "\n".join(
+                        lines[max(0, cnode.line_start - 3) : min(len(lines), cnode.line_start + 1)]
+                    )
+                    class_mws: list[str] = []
+                    for mw_match in _NEST_MW_RE.finditer(c_dec_blob + "\n" + c_header):
+                        for raw_mw in mw_match.group(1).split(","):
+                            tok = raw_mw.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                            if re.match(r"^[A-Za-z_$][\w$]*$", tok):
+                                class_mws.append(tok)
+                    for mlist in self.methods_by_class.get(cid, {}).values():
+                        for mid in mlist:
+                            msym = self.symbols[mid]
+                            m_blob = (
+                                " ".join(str(d) for d in msym.decorators)
+                                + "\n"
+                                + "\n".join(
+                                    lines[max(0, msym.line_start - 3) : min(len(lines), msym.line_start)]
+                                )
+                            )
+                            if _NEST_ROUTE_RE.search(m_blob):
+                                msym.is_entrypoint = True
+                                all_mws = list(class_mws)
+                                for mw_match in _NEST_MW_RE.finditer(m_blob):
+                                    for raw_mw in mw_match.group(1).split(","):
+                                        tok = raw_mw.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                                        if re.match(r"^[A-Za-z_$][\w$]*$", tok):
+                                            all_mws.append(tok)
+                                for mw_name in dict.fromkeys(all_mws):
+                                    self._link_middleware_target(mid, rel, mw_name, msym.line_start)
+                if is_nest_app_route or is_nest_pages_api:
+                    allowed_names = (
+                        {"GET", "POST", "PUT", "PATCH", "DELETE"}
+                        if is_nest_app_route
+                        else {"handler", "default"}
+                    )
+                    for sid in sids:
+                        sym = self.symbols[sid]
+                        if sym.kind in {"function", "method"} and sym.name in allowed_names:
+                            sym.is_entrypoint = True
             elif lang in {"java", "kotlin"}:
                 for _cname, cid in local_classes.items():
                     cnode = self.symbols[cid]
@@ -1423,6 +1576,38 @@ class CallSupergraph:
                         record_field(cid, fname, tname)
                     for tname, fname in _JVM_FIELD_RE.findall(chunk):
                         record_field(cid, fname, tname)
+                    # Constructor injection when field name differs from parameter name.
+                    for ctor_id in self.methods_by_class.get(cid, {}).get(cnode.name, ()):
+                        csym = self.symbols[ctor_id]
+                        if paren := re.search(r"\((.*)\)", csym.signature, re.S):
+                            param_types: dict[str, str] = {}
+                            for part in paren.group(1).split(","):
+                                toks = part.strip().split()
+                                if len(toks) >= 2:
+                                    param_types[toks[-1].rstrip(")")] = toks[-2]
+                            body_chunk = "\n".join(
+                                lines[max(0, csym.line_start - 1) : min(len(lines), csym.line_end)]
+                            )
+                            for fname, pname in _JVM_CTOR_ASSIGN_RE.findall(body_chunk):
+                                if pname in param_types:
+                                    record_field(cid, fname, param_types[pname])
+            elif lang == "go":
+                for _cname, cid in local_classes.items():
+                    cnode = self.symbols[cid]
+                    if cnode.kind != "struct":
+                        continue
+                    for bline in lines[
+                        max(0, cnode.line_start - 1) : min(len(lines), cnode.line_end)
+                    ]:
+                        if m := _GO_STRUCT_FIELD_RE.match(bline):
+                            fname, ftype = m.groups()
+                            if fname not in {"type", "struct", "func"}:
+                                record_field(cid, fname, ftype)
+                for sid in sids:
+                    sym = self.symbols[sid]
+                    if sym.kind in {"method", "function"}:
+                        if rm := re.search(r"\(\s*([A-Za-z_]\w*)\s+\*?([A-Za-z_]\w*)\s*\)", sym.signature):
+                            record_var(sid, rm.group(1), rm.group(2))
             elif lang == "php":
                 for _cname, cid in local_classes.items():
                     cnode = self.symbols[cid]
@@ -1431,6 +1616,14 @@ class CallSupergraph:
                     )
                     for tname, fname in _PHP_PROP_RE.findall(chunk):
                         record_field(cid, fname, _strip_php_type(tname))
+                for sid in sids:
+                    sym = self.symbols[sid]
+                    if sym.kind in {"function", "method"} and not sym.is_entrypoint:
+                        body_txt = "\n".join(
+                            lines[max(0, sym.line_start - 1) : min(len(lines), sym.line_end)]
+                        )
+                        if _PHP_WEB_SOURCE_RE.search(body_txt):
+                            sym.is_entrypoint = True
             elif lang == "rust":
                 for _cname, cid in local_classes.items():
                     cnode = self.symbols[cid]
@@ -1473,7 +1666,7 @@ class CallSupergraph:
                     if target_sid:
                         listeners[topic].append((target_sid, lineno))
 
-                # 3a. Python Celery task dispatch (.delay / .apply_async)
+                # 3a. Python Celery task dispatch (.delay / .apply_async) & FastAPI BackgroundTasks
                 if lang == "python":
                     for m in _PY_CELERY_CALL_RE.finditer(line_text):
                         caller = self._enclosing_symbol(rel, lineno)
@@ -1491,6 +1684,23 @@ class CallSupergraph:
                                 lineno,
                                 confidence=0.88,
                                 detail=f"celery_task:{task_name}",
+                            )
+                    for m in _PY_BG_TASK_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is None:
+                            continue
+                        task_name = m.group(1).rsplit(".", 1)[-1]
+                        if task_name in GENERIC_UTILITY_NAMES:
+                            continue
+                        dst_id = self._find_preferred_symbol(rel, task_name)
+                        if dst_id and dst_id != caller.symbol_id:
+                            self._upgrade_or_add_edge(
+                                caller.symbol_id,
+                                dst_id,
+                                "async_task",
+                                lineno,
+                                confidence=0.87,
+                                detail=f"bg_task:{task_name}",
                             )
 
                 # 3b. JS/TS promises, timers, and callback identifiers passed to helpers
@@ -1596,7 +1806,7 @@ class CallSupergraph:
                                 detail=f"goroutine:{fn_name}",
                             )
 
-                # 3d. Java/Kotlin Spring publishEvent(...)
+                # 3d. Java/Kotlin Spring publishEvent(...) & CompletableFuture/executor async refs
                 elif lang in {"java", "kotlin"}:
                     for m in _SPRING_PUB_NEW_RE.finditer(line_text):
                         caller = self._enclosing_symbol(rel, lineno)
@@ -1607,6 +1817,46 @@ class CallSupergraph:
                         if caller is not None:
                             for tname in var_types.get((caller.symbol_id, m.group(1)), ()):
                                 spring_emitters[tname].append((caller.symbol_id, lineno))
+                    for m in _JVM_ASYNC_METHOD_REF_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is None:
+                            continue
+                        target_owner, method_name = m.groups()
+                        dst_id: str | None = None
+                        if target_owner == "this" and caller.parent_name:
+                            cid = local_classes.get(caller.parent_name)
+                            if cid:
+                                mids = self.methods_by_class.get(cid, {}).get(method_name, ())
+                                dst_id = mids[0] if mids else None
+                        if dst_id is None:
+                            owner_types = var_types.get((caller.symbol_id, target_owner), [])
+                            if not owner_types and caller.parent_name in local_classes:
+                                owner_types = list(
+                                    self._di_field_types.get(
+                                        (local_classes[caller.parent_name], target_owner), ()
+                                    )
+                                )
+                            if not owner_types and target_owner in self.classes_by_name:
+                                owner_types = [target_owner]
+                            for ot in owner_types:
+                                for tid in self._resolve_type_ids(rel, ot, caller.family):
+                                    mids = self.methods_by_class.get(tid, {}).get(method_name, ())
+                                    if mids:
+                                        dst_id = mids[0]
+                                        break
+                                if dst_id:
+                                    break
+                        if dst_id is None:
+                            dst_id = self._find_preferred_symbol(rel, method_name)
+                        if dst_id and dst_id != caller.symbol_id:
+                            self._upgrade_or_add_edge(
+                                caller.symbol_id,
+                                dst_id,
+                                "async_task",
+                                lineno,
+                                confidence=0.88,
+                                detail=f"jvm_async:{target_owner}::{method_name}",
+                            )
 
             # 3e. File-level framework middleware & Spring @Async / @EventListener discovery.
             if lang == "python":
@@ -1644,45 +1894,149 @@ class CallSupergraph:
                             target_files.add(rel)
                         for tf in target_files:
                             fastapi_router_mws[tf].extend(deps)
+                # Flask @app.before_request / @bp.before_request hooks in this file
+                before_req_ids: list[str] = []
+                for sid in sids:
+                    sym = self.symbols[sid]
+                    if sym.kind in {"function", "method"}:
+                        dec_blob = (
+                            " ".join(str(d) for d in sym.decorators)
+                            + "\n"
+                            + (lines[sym.line_start - 2] if sym.line_start >= 2 else "")
+                        )
+                        if _FLASK_BEFORE_REQ_RE.search(dec_blob):
+                            before_req_ids.append(sid)
+                if before_req_ids:
+                    for sid in sids:
+                        sym = self.symbols[sid]
+                        if (sym.is_entrypoint or sym.kind == "route") and sid not in before_req_ids:
+                            for mw_id in before_req_ids:
+                                if self._add_edge(
+                                    SupergraphEdge(
+                                        src_id=sid,
+                                        dst_id=mw_id,
+                                        edge_kind="middleware",
+                                        line=sym.line_start,
+                                        confidence=0.84,
+                                        detail=f"flask_before_request:{self.symbols[mw_id].qualified_name}",
+                                    )
+                                ):
+                                    self._route_middleware[sid].append(mw_id)
+                # Django urls.py route registrations
+                if rel.endswith("urls.py") or "urlpatterns" in source:
+                    for um in _DJANGO_URL_RE.finditer(source):
+                        target_expr = um.group(1).strip()
+                        view_tok = target_expr.rsplit(".", 1)[-1]
+                        if not view_tok or view_tok in {"include", "RedirectView"}:
+                            continue
+                        vid = self._find_preferred_symbol(rel, view_tok)
+                        if vid is None and "." in target_expr:
+                            mod_alias = target_expr.split(".", 1)[0]
+                            for _mod, imp_name, alias, resolved in self.imports_by_file.get(rel, ()):
+                                if resolved and mod_alias in {imp_name, alias}:
+                                    for csid in self.by_file.get(resolved, ()):
+                                        if self.symbols[csid].name == view_tok:
+                                            vid = csid
+                                            break
+                        if vid is not None:
+                            self.symbols[vid].is_entrypoint = True
 
-            elif lang == "go" and (".Group(" in source or ".Use(" in source):
+            elif lang == "go":
                 group_mws: dict[str, list[str]] = defaultdict(list)
-                for m in _GIN_GROUP_RE.finditer(source):
-                    gvar, parent_var, raw_args = m.groups()
-                    inherited = list(group_mws.get(parent_var, ()))
-                    if raw_args:
+                if ".Group(" in source or ".Use(" in source:
+                    for m in _GIN_GROUP_RE.finditer(source):
+                        gvar, parent_var, raw_args = m.groups()
+                        inherited = list(group_mws.get(parent_var, ()))
+                        if raw_args:
+                            for part in raw_args.split(","):
+                                tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                                if (
+                                    re.match(r"^[A-Za-z_]\w*$", tok)
+                                    and tok not in GENERIC_UTILITY_NAMES
+                                ):
+                                    inherited.append(tok)
+                        group_mws[gvar] = list(dict.fromkeys(inherited))
+                    for m in _GIN_USE_RE.finditer(source):
+                        gvar, raw_args = m.groups()
                         for part in raw_args.split(","):
                             tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
-                            if (
-                                re.match(r"^[A-Za-z_]\w*$", tok)
-                                and tok not in GENERIC_UTILITY_NAMES
-                            ):
-                                inherited.append(tok)
-                    group_mws[gvar] = list(dict.fromkeys(inherited))
-                for m in _GIN_USE_RE.finditer(source):
-                    gvar, raw_args = m.groups()
-                    for part in raw_args.split(","):
-                        tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
-                        if re.match(r"^[A-Za-z_]\w*$", tok) and tok not in GENERIC_UTILITY_NAMES:
-                            if tok not in group_mws[gvar]:
-                                group_mws[gvar].append(tok)
+                            if re.match(r"^[A-Za-z_]\w*$", tok) and tok not in GENERIC_UTILITY_NAMES:
+                                if tok not in group_mws[gvar]:
+                                    group_mws[gvar].append(tok)
+
+                def _resolve_go_handler(expr: str, lineno: int) -> str | None:
+                    clean = expr.split("(", 1)[0].strip()
+                    if "." in clean:
+                        obj_name, meth_name = clean.rsplit(".", 1)
+                        encl = self._enclosing_symbol(rel, lineno)
+                        if encl is not None:
+                            for ot in var_types.get((encl.symbol_id, obj_name), ()):
+                                for tid in self._resolve_type_ids(rel, ot, "go"):
+                                    mids = self.methods_by_class.get(tid, {}).get(meth_name, ())
+                                    if mids:
+                                        return mids[0]
+                        return self._find_preferred_symbol(rel, meth_name)
+                    return self._find_preferred_symbol(rel, clean)
+
                 for m in _GIN_ROUTE_RE.finditer(source):
                     gvar, raw_args = m.groups()
-                    mws = group_mws.get(gvar)
-                    if not mws:
-                        continue
                     lineno = source.count("\n", 0, m.start()) + 1
                     args = [a.strip() for a in raw_args.split(",") if a.strip()]
                     if not args:
                         continue
-                    handler_tok = args[-1].split("(", 1)[0].strip().rsplit(".", 1)[-1]
-                    handler_id = self._find_preferred_symbol(rel, handler_tok)
-                    if handler_id is None:
+                    handler_id = _resolve_go_handler(args[-1], lineno)
+                    if handler_id is not None:
+                        self.symbols[handler_id].is_entrypoint = True
+                    else:
                         encl = self._enclosing_symbol(rel, lineno)
                         handler_id = encl.symbol_id if encl else None
-                    if handler_id is not None:
-                        for mw_name in mws:
+                    mws = list(group_mws.get(gvar, ()))
+                    if len(args) >= 2:
+                        for part in args[:-1]:
+                            tok = part.split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                            if re.match(r"^[A-Za-z_]\w*$", tok) and tok not in GENERIC_UTILITY_NAMES:
+                                mws.append(tok)
+                    if handler_id is not None and mws:
+                        for mw_name in dict.fromkeys(mws):
                             self._link_middleware_target(handler_id, rel, mw_name, lineno)
+
+                for m in _GO_HTTP_HANDLE_RE.finditer(source):
+                    lineno = source.count("\n", 0, m.start()) + 1
+                    handler_id = _resolve_go_handler(m.group(1), lineno)
+                    if handler_id is not None:
+                        self.symbols[handler_id].is_entrypoint = True
+
+            elif lang == "php" and "Route::" in source:
+                for rm in _LARAVEL_ROUTE_RE.finditer(source):
+                    stmt = rm.group(1)
+                    lineno = source.count("\n", 0, rm.start()) + 1
+                    route_id: str | None = None
+                    if arr_m := re.search(
+                        r"\[\s*\\?([A-Za-z_\\][\w\\]*)::class\s*,\s*['\"]([A-Za-z_]\w*)['\"]\s*\]",
+                        stmt,
+                    ):
+                        ctrl_name = _strip_php_type(arr_m.group(1))
+                        meth_name = arr_m.group(2)
+                        for cid in self.classes_by_name.get(ctrl_name, ()):
+                            mids = self.methods_by_class.get(cid, {}).get(meth_name, ())
+                            if mids:
+                                route_id = mids[0]
+                                break
+                    elif str_m := re.search(r"['\"]([A-Za-z_\\][\w\\]*)@([A-Za-z_]\w*)['\"]", stmt):
+                        ctrl_name = _strip_php_type(str_m.group(1))
+                        meth_name = str_m.group(2)
+                        for cid in self.classes_by_name.get(ctrl_name, ()):
+                            mids = self.methods_by_class.get(cid, {}).get(meth_name, ())
+                            if mids:
+                                route_id = mids[0]
+                                break
+                    if route_id is not None:
+                        self.symbols[route_id].is_entrypoint = True
+                        for mw_m in _LARAVEL_MW_RE.finditer(stmt):
+                            for raw_mw in re.findall(r"['\"]([A-Za-z_][\w.:-]*)['\"]", mw_m.group(1)):
+                                mw_tok = raw_mw.split(":", 1)[0].rsplit(".", 1)[-1]
+                                if mw_tok:
+                                    self._link_middleware_target(route_id, rel, mw_tok, lineno)
 
             elif lang in {"java", "kotlin"}:
                 for sid in sids:
@@ -1695,6 +2049,8 @@ class CallSupergraph:
                                 )
                     elif sym.kind in {"method", "function"}:
                         dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
+                        if _SPRING_ROUTE_DECORATOR_RE.search(dec_blob):
+                            sym.is_entrypoint = True
                         if "@Async" in dec_blob:
                             spring_async_ids.add(sid)
                         ev_m = _SPRING_EVENT_ANN_RE.search(dec_blob)
@@ -1916,6 +2272,16 @@ class CallSupergraph:
                     for cid in self.classes_by_name.get(caller.parent_name, ()):
                         if self.symbols[cid].file_path == caller_file:
                             inferred.extend(self._di_field_types.get((cid, var_name), ()))
+            elif "." in clean_qual:
+                # e.g. Go receiver field access (`h.svc`) or nested object field (`ctrl.service`).
+                parts = clean_qual.split(".", 1)
+                owner_var, field_name = parts[0], parts[1].split(".", 1)[0]
+                owner_types = list(var_types.get((caller_id, owner_var), ()))
+                if not owner_types and caller.parent_name:
+                    owner_types = [caller.parent_name]
+                for ot in owner_types:
+                    for tid in self._resolve_type_ids(caller_file, ot, caller.family):
+                        inferred.extend(self._di_field_types.get((tid, field_name), ()))
             return field_name, inferred
 
         # Wire unresolved calls via field / constructor / var DI types.
@@ -2155,6 +2521,64 @@ class CallSupergraph:
             "truncated": truncated,
         }
 
+    def discover_builtin_sinks(self, *, max_sinks: int = 120) -> list[dict[str, Any]]:
+        """Deterministically discover high-impact sinks across indexed non-test symbols."""
+        hits: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, str]] = set()
+        has_jinja_by_file: dict[str, bool] = {}
+        for sym in self.symbols.values():
+            if sym.kind not in {"function", "method", "route"} or TEST_PATH.search(sym.file_path):
+                continue
+            lines = self._read_lines(sym.file_path)
+            if not lines:
+                continue
+            if sym.file_path not in has_jinja_by_file:
+                has_jinja_by_file[sym.file_path] = bool(
+                    sym.language == "python" and _JINJA_IMPORT_RE.search("\n".join(lines))
+                )
+            file_has_jinja = has_jinja_by_file[sym.file_path]
+            start_idx = max(0, sym.line_start - 1)
+            end_idx = min(len(lines), sym.line_end)
+            for lineno in range(start_idx + 1, end_idx + 1):
+                line_text = lines[lineno - 1]
+                stripped = line_text.strip()
+                if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                    continue
+                if _SAFE_SINK_LINE_RE.search(line_text):
+                    continue
+                matched_families = [
+                    family_name for family_name, pat in _DANGEROUS_SINK_PATTERNS if pat.search(line_text)
+                ]
+                if file_has_jinja and _JINJA_BARE_TEMPLATE_RE.search(line_text):
+                    if "ssti" not in matched_families:
+                        matched_families.append("ssti")
+                for family_name in matched_families:
+                    if family_name == "sql_exec" and _SAFE_SQL_LINE_RE.search(line_text):
+                        continue
+                    key = (sym.file_path, lineno, family_name)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cwe_id, severity = _SINK_FAMILY_META.get(family_name, ("CWE-94", "high"))
+                    hits.append(
+                        {
+                            "file_path": sym.file_path,
+                            "line": lineno,
+                            "pattern_id": f"ast-{family_name}",
+                            "cwe_id": cwe_id,
+                            "severity": severity,
+                        }
+                    )
+        hits.sort(
+            key=lambda h: (
+                -_SEVERITY_RANK.get(h["severity"], 1),
+                h["file_path"],
+                h["line"],
+                h["pattern_id"],
+            )
+        )
+        return hits[:max_sinks]
+
     def trace_multi_hop_chains(
         self,
         entrypoints: Iterable[dict[str, Any] | str] = (),
@@ -2290,8 +2714,8 @@ class CallSupergraph:
                     if existing is None or rank_key < existing[0]:
                         best_by_key[dedup_key] = (rank_key, chain)
                     found_for_sink += 1
-                    if depth == 0:
-                        continue
+                    # Keep exploring incoming callers even when the sink symbol is also an entrypoint
+                    # (e.g., Java CompletableFuture / Spring async handler methods).
                 if depth >= max_hops:
                     continue
                 for edge in self.in_edges.get(cur, ()):
@@ -2611,6 +3035,38 @@ class CallSupergraph:
                     "tier": rec.tier,
                 }
             hop_packets.append(entry)
+        sanitized_hops: list[dict[str, Any]] = []
+        sink_has_taint = False
+        upstream_propagates = False
+        auth_guard_count = sum(
+            1 for g in chain.guards_along_chain if g.get("kind") == "auth_check"
+        )
+        for idx, entry in enumerate(hop_packets):
+            summary = entry.get("summary")
+            if not isinstance(summary, dict):
+                continue
+            sans = list(summary.get("sanitizers") or ())
+            if sans:
+                sanitized_hops.append(
+                    {
+                        "step": entry["step"],
+                        "symbol": entry["symbol"],
+                        "sanitizers": sans,
+                    }
+                )
+            if summary.get("auth_checks"):
+                auth_guard_count += len(summary["auth_checks"])
+            is_sink = idx == len(hop_packets) - 1
+            if is_sink and (summary.get("tainted_params_to_sink") or summary.get("sinks_reached")):
+                sink_has_taint = True
+            if not is_sink and (
+                summary.get("tainted_params_to_sink") or summary.get("tainted_params_to_return")
+            ):
+                upstream_propagates = True
+        if len(hop_packets) == 1:
+            taint_connected = sink_has_taint and not sanitized_hops
+        else:
+            taint_connected = sink_has_taint and upstream_propagates and not sanitized_hops
         return {
             "chain_id": chain.chain_id,
             "cwe_id": chain.cwe_id,
@@ -2621,6 +3077,9 @@ class CallSupergraph:
             "files": list(chain.files),
             "guards_along_chain": list(chain.guards_along_chain),
             "hops": hop_packets,
+            "taint_connected": taint_connected,
+            "sanitized_hops": sanitized_hops,
+            "auth_guard_count": auth_guard_count,
             "truncated": truncated,
         }
 

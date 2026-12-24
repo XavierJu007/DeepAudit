@@ -205,14 +205,35 @@ _PY_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "os.execvp": ("cmd_exec", None),
     "eval": ("code_eval", (0,)),
     "exec": ("code_eval", (0,)),
+    "compile": ("code_eval", (0,)),
+    "importlib.import_module": ("code_eval", (0,)),
+    "__import__": ("code_eval", (0,)),
     "yaml.load": ("deser", (0,)),
+    "yaml.unsafe_load": ("deser", (0,)),
+    "yaml.full_load": ("deser", (0,)),
     "pickle.loads": ("deser", (0,)),
     "pickle.load": ("deser", (0,)),
+    "marshal.loads": ("deser", (0,)),
+    "shelve.open": ("deser", (0,)),
+    "jsonpickle.decode": ("deser", (0,)),
+    "dill.loads": ("deser", (0,)),
+    "cloudpickle.loads": ("deser", (0,)),
     "render_template_string": ("ssti", (0,)),
+    "jinja2.Template": ("ssti", (0,)),
+    "Template": ("ssti", (0,)),
+    "Environment.from_string": ("ssti", (0,)),
+    "from_string": ("ssti", (0,)),
+    "tarfile.open": ("archive_extract", (0,)),
+    "extractall": ("archive_extract", (0,)),
+    "shutil.unpack_archive": ("archive_extract", (0,)),
     "requests.get": ("ssrf", (0,)),
     "requests.post": ("ssrf", (0,)),
     "requests.put": ("ssrf", (0,)),
     "requests.request": ("ssrf", (1,)),
+    "httpx.get": ("ssrf", (0,)),
+    "httpx.post": ("ssrf", (0,)),
+    "httpx.put": ("ssrf", (0,)),
+    "httpx.request": ("ssrf", (1,)),
     "urllib.request.urlopen": ("ssrf", (0,)),
     "open": ("path_io", (0,)),
     "send_file": ("path_io", (0,)),
@@ -223,16 +244,48 @@ _PY_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
 _JS_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "child_process.exec": ("cmd_exec", (0,)),
     "child_process.execSync": ("cmd_exec", (0,)),
+    "child_process.execFile": ("cmd_exec", (0, 1)),
+    "child_process.execFileSync": ("cmd_exec", (0, 1)),
     "child_process.spawn": ("cmd_exec", (0, 1)),
+    "child_process.spawnSync": ("cmd_exec", (0, 1)),
+    "child_process.fork": ("cmd_exec", (0, 1)),
     "exec": ("cmd_exec", (0,)),
     "execSync": ("cmd_exec", (0,)),
+    "execFile": ("cmd_exec", (0, 1)),
+    "execFileSync": ("cmd_exec", (0, 1)),
+    "spawn": ("cmd_exec", (0, 1)),
+    "spawnSync": ("cmd_exec", (0, 1)),
     "eval": ("code_eval", (0,)),
     "Function": ("code_eval", None),
+    "vm.runInNewContext": ("code_eval", (0,)),
+    "vm.runInThisContext": ("code_eval", (0,)),
+    "vm.runInContext": ("code_eval", (0,)),
+    "vm.Script": ("code_eval", (0,)),
+    "vm.compileFunction": ("code_eval", (0,)),
+    "runInNewContext": ("code_eval", (0,)),
+    "runInThisContext": ("code_eval", (0,)),
+    "runInContext": ("code_eval", (0,)),
+    "ejs.render": ("ssti", (0,)),
+    "pug.render": ("ssti", (0,)),
+    "pug.compile": ("ssti", (0,)),
+    "handlebars.compile": ("ssti", (0,)),
+    "nunjucks.renderString": ("ssti", (0,)),
+    "lodash.template": ("ssti", (0,)),
+    "eta.render": ("ssti", (0,)),
+    "node-serialize.unserialize": ("deser", (0,)),
+    "serialize.unserialize": ("deser", (0,)),
+    "unserialize": ("deser", (0,)),
+    "js-yaml.load": ("deser", (0,)),
+    "yaml.load": ("deser", (0,)),
     "res.redirect": ("redirect", (0,)),
     "response.redirect": ("redirect", (0,)),
     "fetch": ("ssrf", (0,)),
     "axios.get": ("ssrf", (0,)),
     "axios.post": ("ssrf", (0,)),
+    "axios.put": ("ssrf", (0,)),
+    "axios.request": ("ssrf", (0,)),
+    "got": ("ssrf", (0,)),
+    "undici.request": ("ssrf", (0,)),
     "fs.readFile": ("path_io", (0,)),
     "fs.readFileSync": ("path_io", (0,)),
     "fs.writeFile": ("path_io", (0,)),
@@ -245,18 +298,55 @@ _JS_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
 _JVM_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "Runtime.getRuntime().exec": ("cmd_exec", (0,)),
     "ProcessBuilder": ("cmd_exec", None),
+    "parseExpression": ("ssti", (0,)),
+    "SpelExpressionParser": ("ssti", (0,)),
+    "Ognl.getValue": ("ssti", (0,)),
+    "OgnlUtil.getValue": ("ssti", (0,)),
+    "MVEL.eval": ("code_eval", (0,)),
+    "ScriptEngine.eval": ("code_eval", (0,)),
+    "GroovyShell.evaluate": ("code_eval", (0,)),
+    "Velocity.evaluate": ("ssti", None),
     "ObjectInputStream": ("deser", (0,)),
+    "readObject": ("deser", (0,)),
+    "readUnshared": ("deser", (0,)),
+    "XMLDecoder": ("deser", (0,)),
+    "XStream.fromXML": ("deser", (0,)),
+    "fromXML": ("deser", (0,)),
+    "Yaml.load": ("deser", (0,)),
+    "JSON.parseObject": ("deser", (0,)),
+    "JSON.parse": ("deser", (0,)),
+    "HessianInput": ("deser", (0,)),
+    "readClassAndObject": ("deser", (0,)),
+    "InitialContext.lookup": ("jndi", (0,)),
+    "Context.lookup": ("jndi", (0,)),
+    "Class.forName": ("code_eval", (0,)),
+    "Method.invoke": ("code_eval", (0,)),
+    "URLClassLoader": ("code_eval", (0,)),
+    "DriverManager.getConnection": ("jndi", (0,)),
     "DocumentBuilderFactory": ("xxe", None),
+    "SAXParserFactory": ("xxe", None),
+    "XMLInputFactory": ("xxe", None),
     "RestTemplate": ("ssrf", None),
+    "WebClient": ("ssrf", None),
+    "URL.openConnection": ("ssrf", (0,)),
+    "Files.write": ("path_io", (0,)),
+    "Files.writeString": ("path_io", (0,)),
+    "FileOutputStream": ("path_io", (0,)),
 }
 
 _GO_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "plugin.Open": ("code_eval", (0,)),
+    "syscall.Exec": ("cmd_exec", (0, 1)),
     "http.Get": ("ssrf", (0,)),
     "http.Post": ("ssrf", (0,)),
+    "http.NewRequest": ("ssrf", (1,)),
+    "http.NewRequestWithContext": ("ssrf", (2,)),
     "os.Open": ("path_io", (0,)),
     "os.OpenFile": ("path_io", (0,)),
     "os.ReadFile": ("path_io", (0,)),
     "os.WriteFile": ("path_io", (0,)),
+    "ioutil.WriteFile": ("path_io", (0,)),
+    "os.Create": ("path_io", (0,)),
     "os.Remove": ("path_io", (0,)),
     "template.HTML": ("xss", (0,)),
     "template.JS": ("xss", (0,)),
@@ -269,8 +359,18 @@ _PHP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "passthru": ("cmd_exec", (0,)),
     "popen": ("cmd_exec", (0,)),
     "proc_open": ("cmd_exec", (0,)),
+    "pcntl_exec": ("cmd_exec", (0, 1)),
     "eval": ("code_eval", (0,)),
+    "assert": ("code_eval", (0,)),
+    "call_user_func": ("code_eval", (0,)),
+    "call_user_func_array": ("code_eval", (0,)),
+    "create_function": ("code_eval", (0,)),
+    "ReflectionFunction": ("code_eval", (0,)),
+    "ReflectionMethod": ("code_eval", (0,)),
+    "createTemplate": ("ssti", (0,)),
     "unserialize": ("deser", (0,)),
+    "simplexml_load_string": ("xxe", (0,)),
+    "curl_exec": ("ssrf", (0,)),
     "mysqli_query": ("sql_exec", (1,)),
     "mysql_query": ("sql_exec", (0,)),
     "include": ("path_io", (0,)),
@@ -279,9 +379,32 @@ _PHP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "require_once": ("path_io", (0,)),
     "file_get_contents": ("path_io", (0,)),
     "file_put_contents": ("path_io", (0,)),
+    "move_uploaded_file": ("path_io", (1,)),
+    "fopen": ("path_io", (0, 1)),
+    "copy": ("path_io", (0, 1)),
+    "rename": ("path_io", (0, 1)),
     "readfile": ("path_io", (0,)),
     "unlink": ("path_io", (0,)),
 }
+
+_PHP_SUPERGLOBALS = frozenset({"$_GET", "$_POST", "$_REQUEST", "$_COOKIE", "$_FILES"})
+_PY_REQUEST_ATTRS = frozenset(
+    {
+        "args",
+        "form",
+        "json",
+        "values",
+        "data",
+        "files",
+        "cookies",
+        "headers",
+        "GET",
+        "POST",
+        "BODY",
+        "body",
+        "query_params",
+    }
+)
 
 _C_UNSAFE_SINKS: dict[str, tuple[str, tuple[int, ...] | None, bool]] = {
     # name -> (label, tainted_arg_indices, always_flag_unsafe)
@@ -789,6 +912,7 @@ class _TaintAnalyzer:
                 self.env[alt] = {p}
 
         self.prepared_vars: set[str] = set()
+        self.safe_context_markers: set[str] = set()
         self.in_unsafe = False
         self.to_sink: dict[str, set[str]] = {}
         self.to_return: set[str] = set()
@@ -827,9 +951,14 @@ class _TaintAnalyzer:
     def _lookup_var(self, key: str) -> set[str]:
         if key in self.env:
             return set(self.env[key])
-        if self.lang == "php" and not key.startswith("$"):
-            if f"${key}" in self.env:
-                return set(self.env[f"${key}"])
+        if self.lang == "php":
+            if key in _PHP_SUPERGLOBALS:
+                return {key}
+            if not key.startswith("$"):
+                if f"${key}" in self.env:
+                    return set(self.env[f"${key}"])
+                if f"${key}" in _PHP_SUPERGLOBALS:
+                    return {f"${key}"}
         return set()
 
     def _find_callee_summary(self, callee: str) -> Any | None:
@@ -1167,23 +1296,78 @@ class _TaintAnalyzer:
                     self._add_unique(self.sanitizers, "SafeLoader")
                     return set()
 
-        # Go exec.Command("sh", "-c", ...) handling
-        if self.lang == "go" and callee == "exec.Command" and args:
-            cmd0 = _string_literal_value(args[0], "go")
-            if cmd0 in _SHELL_BINS and len(args) >= 3:
-                flag = _string_literal_value(args[1], "go")
-                if flag == "-c":
-                    origins = set()
-                    for a in args[2:]:
-                        origins.update(self._eval_expr(a))
+        # Go exec.Command / exec.CommandContext("sh", "-c", ...) handling
+        if self.lang == "go" and callee in {"exec.Command", "exec.CommandContext"} and args:
+            offset = 1 if callee == "exec.CommandContext" else 0
+            if len(args) > offset:
+                cmd0 = _string_literal_value(args[offset], "go")
+                if cmd0 in _SHELL_BINS and len(args) >= offset + 3:
+                    flag = _string_literal_value(args[offset + 1], "go")
+                    if flag == "-c":
+                        origins = set()
+                        for a in args[offset + 2 :]:
+                            origins.update(self._eval_expr(a))
+                        if origins:
+                            self._record_sink(line, callee, origins)
+                        return origins
+                elif cmd0 is None:
+                    origins = self._eval_expr(args[offset])
                     if origins:
-                        self._record_sink(line, "exec.Command", origins)
+                        self._record_sink(line, callee, origins)
                     return origins
-            elif cmd0 is None:
-                origins = self._eval_expr(args[0])
-                if origins:
-                    self._record_sink(line, "exec.Command", origins)
-                return origins
+                self._add_unique(self.sanitizers, "constant_argv")
+                return set()
+
+        # Node child_process spawn / spawnSync / execFile / execFileSync precision check
+        if self.lang in {"javascript", "typescript"} and bare in {
+            "spawn",
+            "spawnSync",
+            "execFile",
+            "execFileSync",
+        } and args:
+            cmd0 = _string_literal_value(args[0], self.lang)
+            opts_text = _node_text(args[2]) if len(args) >= 3 else ""
+            shell_true = bool(re.search(r"\bshell\s*:\s*true\b", opts_text))
+            if cmd0 is not None and cmd0 not in _SHELL_BINS and not shell_true:
+                self._add_unique(self.sanitizers, "constant_argv")
+                return set()
+            origins = set()
+            for a in args[:2]:
+                origins.update(self._eval_expr(a))
+            if origins:
+                self._record_sink(line, callee or bare, origins)
+            return origins
+
+        # Java / Kotlin safe deserialization & expression context markers
+        if self.lang in {"java", "kotlin"}:
+            call_text = _node_text(node)
+            if "SimpleEvaluationContext" in callee or "SimpleEvaluationContext" in call_text:
+                self.safe_context_markers.add("SimpleEvaluationContext")
+                if bare in {"parseExpression", "getValue"}:
+                    self._add_unique(self.sanitizers, "SimpleEvaluationContext")
+                    return set()
+            if "SafeConstructor" in callee or "SafeConstructor" in call_text:
+                self.safe_context_markers.add("SafeConstructor")
+                self._add_unique(self.sanitizers, "SafeConstructor")
+                return set()
+            if "ObjectInputFilter" in callee or "ObjectInputFilter" in call_text:
+                self.safe_context_markers.add("ObjectInputFilter")
+                self._add_unique(self.sanitizers, "ObjectInputFilter")
+            if bare in {"parseExpression", "getValue"} and "SimpleEvaluationContext" in self.safe_context_markers:
+                self._add_unique(self.sanitizers, "SimpleEvaluationContext")
+                return set()
+            if bare == "load" and "Yaml" in callee and "SafeConstructor" in self.safe_context_markers:
+                self._add_unique(self.sanitizers, "SafeConstructor")
+                return set()
+
+        # PHP safe unserialize(..., ['allowed_classes' => false])
+        if (
+            self.lang == "php"
+            and bare == "unserialize"
+            and len(args) >= 2
+            and re.search(r"allowed_classes['\"]?\s*=>\s*false", _node_text(args[1]), re.I)
+        ):
+            self._add_unique(self.sanitizers, "allowed_classes=false")
             return set()
 
         # Java StringBuilder.append / Rust String::push_str mutation propagation
@@ -1226,6 +1410,25 @@ class _TaintAnalyzer:
             sink_spec = _JVM_SINKS.get(callee) or _JVM_SINKS.get(bare)
             if sink_spec is None and bare == "exec" and "Runtime" in callee:
                 sink_spec = ("cmd_exec", (0,))
+            elif sink_spec is None and bare == "lookup" and receiver is not None:
+                recv_low = _node_text(receiver).lower()
+                if any(tok in recv_low for tok in ("context", "jndi", "ctx")):
+                    sink_spec = ("jndi", (0,))
+            elif sink_spec is None and bare == "evaluate" and receiver is not None:
+                recv_low = _node_text(receiver).lower()
+                if any(tok in recv_low for tok in ("groovy", "engine", "velocity", "mvel", "spel", "shell")):
+                    sink_spec = ("code_eval", (0,))
+            elif sink_spec is None and bare == "eval" and receiver is not None:
+                recv_low = _node_text(receiver).lower()
+                if any(tok in recv_low for tok in ("engine", "mvel", "script")):
+                    sink_spec = ("code_eval", (0,))
+            elif bare == "load" and receiver is not None:
+                recv_low = _node_text(receiver).lower()
+                if "yaml" in recv_low:
+                    if "SafeConstructor" in self.safe_context_markers:
+                        self._add_unique(self.sanitizers, "SafeConstructor")
+                        return set()
+                    sink_spec = ("deser", (0,))
         elif self.lang == "go":
             sink_spec = _GO_SINKS.get(callee)
         elif self.lang == "php":
@@ -1316,6 +1519,14 @@ class _TaintAnalyzer:
             key = _normalize_var_key(node, self.lang)
             if key and key in self.env:
                 return set(self.env[key])
+            if (
+                self.lang == "python"
+                and key
+                and key.startswith("request.")
+                and "request" not in self.env
+                and key.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
+            ):
+                return {"request"}
             # Also check receiver if field wasn't individually assigned.
             recv = (
                 node.child_by_field_name("object")
@@ -1595,6 +1806,11 @@ class _TaintAnalyzer:
             self._walk_stmt(child)
 
     def analyze_body(self, body: Node) -> MultiLangTaintResult:
+        if self.lang in {"java", "kotlin"}:
+            body_text = _node_text(body)
+            for marker in ("SimpleEvaluationContext", "SafeConstructor", "ObjectInputFilter"):
+                if marker in body_text:
+                    self.safe_context_markers.add(marker)
         children = [c for c in body.named_children if c.type not in _COMMENT_TYPES]
         for idx, stmt in enumerate(children):
             self._walk_stmt(stmt)

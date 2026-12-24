@@ -777,6 +777,16 @@ class AuditOrchestrator:
                     "severity": sig.get("severity", "high"),
                 }
             )
+        seen_sink_locs = {
+            (str(s.get("file_path") or "").replace("\\", "/"), int(s.get("line") or 0))
+            for s in sinks
+        }
+        builtin_sinks = await asyncio.to_thread(self.call_supergraph.discover_builtin_sinks)
+        for bs in builtin_sinks:
+            loc = (bs["file_path"], bs["line"])
+            if loc not in seen_sink_locs:
+                sinks.append(bs)
+                seen_sink_locs.add(loc)
         new_chains = await asyncio.to_thread(
             self.call_supergraph.trace_multi_hop_chains,
             entrypoints,

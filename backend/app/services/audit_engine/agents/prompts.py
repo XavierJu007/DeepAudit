@@ -137,9 +137,13 @@ HUNTER_SYSTEM_PROMPTS = {
     "variant_expansion": _HUNTER
     + "\nCheck the recorded static rule matches in the newly assigned files.",
     "call_chain": _HUNTER
-    + "\nInspect the prefetched multi-hop call_chain_packets and compositional_summaries first, "
-    "use trace_call_chain for any missing cross-file or polymorphic hops, verify guards along the "
-    "entire chain from entrypoint to sink, and report the complete ordered evidence_chain.",
+    + "\nInspect the prefetched multi-hop call_chain_packets (including taint_connected, "
+    "sanitized_hops, and auth_guard_count) and compositional_summaries first. Prioritize unbroken "
+    "high-impact chains (CWE-78, CWE-94, CWE-502, CWE-917, CWE-1336, CWE-22, CWE-89, CWE-918), "
+    "reject chains neutralized by verified sanitizers in sanitized_hops, use trace_call_chain for "
+    "any missing cross-file or polymorphic hops, verify guards along the entire chain from "
+    "entrypoint to sink, and report the complete ordered evidence_chain with minimal unified "
+    "fix_diff plus actionable defensive remediation and regression-test guidance.",
 }
 
 CRITIC_SYSTEM_PROMPT = """Review the assigned candidates in a fresh, independent context.

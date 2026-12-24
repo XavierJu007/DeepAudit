@@ -263,10 +263,20 @@ def _trace_candidate_paths(
 
         graph = CallSupergraph.from_code_index(code_index)
 
-    if graph is not None and hits:
+    if graph is not None:
+        merged_hits = list(hits)
+        seen_hit_locs = {
+            (str(h.get("file_path") or "").replace("\\", "/"), int(h.get("line") or 0))
+            for h in merged_hits
+        }
+        for bs in graph.discover_builtin_sinks():
+            loc = (bs["file_path"], bs["line"])
+            if loc not in seen_hit_locs:
+                merged_hits.append(bs)
+                seen_hit_locs.add(loc)
         flat_eps = [ep for eps in entrypoint_by_file.values() for ep in eps]
         chains = graph.trace_multi_hop_chains(
-            flat_eps, hits, max_hops=_MAX_HOPS, max_chains=MAX_CANDIDATE_PATHS
+            flat_eps, merged_hits, max_hops=_MAX_HOPS, max_chains=MAX_CANDIDATE_PATHS
         )
         for chain in chains:
             key = (chain.entrypoint_label, chain.sink_file, chain.sink_line, chain.pattern_id or "")
