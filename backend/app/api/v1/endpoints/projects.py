@@ -5,6 +5,7 @@ import shutil
 import uuid
 import zipfile
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import (
@@ -46,6 +47,12 @@ from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import MAX_ARCHIVE_BYTES
+from app.services.audit_engine.route_matrix import (
+    empty_route_matrix,
+    extract_route_matrix,
+    extract_route_matrix_from_zip,
+)
+from app.services.audit_engine.workspace_loader import cleanup_workspace, load_project_workspace
 from app.services.audit_log_service import record_audit_event
 from app.services.git_ssh_service import GitSSHOperations
 from app.services.scanner import (
@@ -72,6 +79,7 @@ from app.services.zip_storage import (
 )
 from app.utils.async_utils import prepare_in_thread
 from app.utils.git_transport import validate_git_url
+from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import repository_token
 
 router = APIRouter()
@@ -637,6 +645,97 @@ async def get_project_files(
             raise HTTPException(status_code=500, detail=f"无法获取仓库文件: {str(e)}") from e
 
     return files
+
+
+@router.get("/{id}/route-matrix")
+async def get_project_route_matrix(
+    id: str,
+    branch: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Extract deterministic Route x Authz matrix for a ZIP or repository project."""
+    project, _ = await require_project_permission(
+        db, id, current_user, ProjectPermission.VIEW, detail="无权查看此项目"
+    )
+
+    if project.source_type == "zip":
+        try:
+            async with open_project_zip(id, project.owner_id) as archive:
+                matrix = await asyncio.to_thread(extract_route_matrix_from_zip, archive)
+        except FileNotFoundError:
+            matrix = empty_route_matrix()
+        except (ValueError, zipfile.BadZipFile) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"ZIP 文件无效或包含不安全内容: {redact_secrets(str(exc))[:160]}",
+            ) from None
+        except Exception as exc:
+            print(f"Error extracting route matrix from zip: {redact_secrets(str(exc))}")
+            raise HTTPException(status_code=500, detail="无法提取项目路由矩阵") from None
+        return {"project_id": id, "source_type": project.source_type, **matrix}
+
+    if project.source_type == "repository":
+        if not project.repository_url:
+            return {
+                "project_id": id,
+                "source_type": project.source_type,
+                **empty_route_matrix(),
+            }
+        await _require_git_url(project.repository_url, project.repository_type)
+
+        result = await db.execute(select(UserConfig).where(UserConfig.user_id == current_user.id))
+        config = result.scalar_one_or_none()
+        other_config: dict[str, Any] = {}
+        ssh_private_key: str | None = None
+        if config and config.other_config:
+            other_config = decrypt_config(json.loads(config.other_config), SENSITIVE_OTHER_FIELDS)
+            if other_config.get("sshPrivateKey"):
+                ssh_private_key = decrypt_sensitive_data(other_config["sshPrivateKey"])
+
+        repo_type = project.repository_type or "other"
+        is_super = is_system_admin(current_user)
+        workspace_id = f"route-matrix-{uuid.uuid4().hex}"
+        try:
+            workspace_path = await load_project_workspace(
+                project,
+                workspace_id,
+                branch_name=branch,
+                github_token=repository_token("github", other_config, is_superuser=is_super)
+                if repo_type == "github"
+                else None,
+                gitlab_token=repository_token("gitlab", other_config, is_superuser=is_super)
+                if repo_type == "gitlab"
+                else None,
+                gitea_token=repository_token("gitea", other_config, is_superuser=is_super)
+                if repo_type == "gitea"
+                else None,
+                bitbucket_token=repository_token("bitbucket", other_config, is_superuser=is_super)
+                if repo_type == "bitbucket"
+                else None,
+                gitblit_token=repository_token("gitblit", other_config, is_superuser=is_super)
+                if repo_type == "gitblit"
+                else None,
+                ssh_private_key=ssh_private_key,
+                workspace_id=workspace_id,
+            )
+            matrix = await asyncio.to_thread(extract_route_matrix, Path(workspace_path))
+        except HTTPException:
+            raise
+        except RuntimeError as exc:
+            detail = redact_secrets(str(exc)).replace(workspace_id, "<workspace>")[:200]
+            if "/tmp/" in detail:
+                detail = "无法拉取仓库以提取路由矩阵"
+            raise HTTPException(status_code=502, detail=detail) from None
+        except Exception as exc:
+            print(f"Error extracting route matrix from repository: {redact_secrets(str(exc))}")
+            raise HTTPException(status_code=502, detail="无法拉取仓库以提取路由矩阵") from None
+        finally:
+            await asyncio.to_thread(cleanup_workspace, workspace_id)
+
+        return {"project_id": id, "source_type": project.source_type, **matrix}
+
+    return {"project_id": id, "source_type": project.source_type, **empty_route_matrix()}
 
 
 class ScanRequest(BaseModel):

@@ -49,6 +49,7 @@ import { useAuth } from "@/shared/context/AuthContext";
 import { getProjectCapabilities } from "@/shared/utils/permissions";
 import { ProjectMembersTab } from "@/pages/project-detail/components/ProjectMembersTab";
 import { ProjectIssuesTab } from "@/pages/project-detail/components/ProjectIssuesTab";
+import { RouteMatrixTab } from "@/pages/project-detail/components/RouteMatrixTab";
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
 import type { ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
 
@@ -659,18 +660,19 @@ export default function ProjectDetail() {
       {/* 主要内容 */}
       <Tabs value={activeTab} onValueChange={tab => tab === "settings" ? handleOpenSettings() : setActiveTab(tab)} className="w-full relative z-10">
         <div className="overflow-x-auto">
-          <TabsList className={`grid w-full min-w-max ${caps.can_edit ? "grid-cols-5" : "grid-cols-4"} bg-transparent border-0 border-b border-border/60 p-0 h-auto gap-2 rounded-none`}>
+          <TabsList className="flex w-full min-w-max items-center justify-start gap-4 bg-transparent border-0 border-b border-border/60 p-0 h-auto rounded-none">
             {[
               ["overview", "common:projectOverview"],
               ["tasks", "common:auditTasks"],
               ["issues", "projects:issueManagement"],
+              ["route-matrix", "projects:routeMatrix"],
               ["members", "projects:members"],
               ...(caps.can_edit ? [["settings", "projects:projectSettings"]] : []),
             ].map(([value, label]) => (
               <TabsTrigger
                 key={value}
                 value={value}
-                className="h-auto rounded-none border-0 border-b-2 border-transparent -mb-px px-3 pb-2.5 pt-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-nowrap"
+                className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px px-3 pb-2.5 pt-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-nowrap"
               >
                 {translate(label)}
               </TabsTrigger>
@@ -823,6 +825,10 @@ export default function ProjectDetail() {
             formatDate={formatDate}
             onStatusChange={caps.can_triage ? handleStatusChange : undefined}
           />
+        </TabsContent>
+
+        <TabsContent value="route-matrix" className="data-[state=active]:flex flex-col gap-6 mt-6">
+          <RouteMatrixTab projectId={project.id} />
         </TabsContent>
 
         <TabsContent value="members" className="mt-6">

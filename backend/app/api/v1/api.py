@@ -16,6 +16,7 @@ from app.api.v1.endpoints import (
     tasks,
     users,
 )
+from app.mcp import http_endpoint as mcp_http
 
 api_router = APIRouter()
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
@@ -32,3 +33,4 @@ api_router.include_router(agent_tasks.router, prefix="/agent-tasks", tags=["agen
 api_router.include_router(ssh_keys.router, prefix="/ssh-keys", tags=["ssh-keys"])
 api_router.include_router(audit_logs.router, prefix="/audit-logs", tags=["audit-logs"])
 api_router.include_router(system_health.router, prefix="/system", tags=["system"])
+api_router.include_router(mcp_http.router, prefix="/mcp", tags=["mcp"])
