@@ -94,3 +94,38 @@ class ArtifactStore:
                     return "".join(islice(file, offset_lines, offset_lines + limit_lines))
 
         return await asyncio.to_thread(read)
+
+    async def read_artifact_chars(
+        self,
+        artifact_id: str,
+        offset: int = 0,
+        limit: int = 6000,
+        *,
+        max_lines: int | None = None,
+    ) -> str:
+        """Return at most limit characters starting at a zero-based character offset."""
+        if not re.fullmatch(r"[a-f0-9]{32}", artifact_id):
+            raise ValueError("Invalid artifact ID")
+        if offset < 0 or limit < 0:
+            raise ValueError("Artifact offsets and limits must be nonnegative")
+        if self.checkpoint_outputs and artifact_id in self.checkpoint_outputs:
+            chunk = self.checkpoint_outputs[artifact_id][offset : offset + limit]
+        else:
+
+            def read() -> str:
+                with self._directory_fd() as directory:
+                    fd = os.open(
+                        f"{artifact_id}.txt",
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=directory,
+                    )
+                    with os.fdopen(fd, encoding="utf-8", newline="") as file:
+                        info = os.fstat(fd)
+                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            raise ValueError("Expected a regular task artifact")
+                        return file.read()[offset : offset + limit]
+
+            chunk = await asyncio.to_thread(read)
+        if max_lines is not None:
+            return "".join(chunk.splitlines(keepends=True)[:max_lines])
+        return chunk

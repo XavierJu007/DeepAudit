@@ -48,6 +48,7 @@ export const statusLabels: Record<string, string> = {
   get verifying() { return i18n.t("agent:verifying"); },
   get reporting() { return i18n.t("agent:generatingReport"); },
   get completed() { return i18n.t("common:completed"); },
+  get partial() { return i18n.t("common:partial"); },
   get failed() { return i18n.t("common:failed"); },
   get cancelled() { return i18n.t("common:cancelled"); },
   get paused() { return i18n.t("common:paused"); },
@@ -255,14 +256,14 @@ export const groupLabels: Record<FindingGroup, string> = {
 export function elapsedTime(task: Pick<AgentTask, "status" | "started_at" | "completed_at" | "active_duration_ms" | "run_started_at">, now: number) {
   let duration: number;
   const anchor = task.run_started_at ? Date.parse(task.run_started_at) : NaN;
-  if (task.active_duration_ms != null && ["completed", "cancelled", "failed", "paused"].includes(task.status)) {
+  if (task.active_duration_ms != null && ["completed", "partial", "cancelled", "failed", "paused"].includes(task.status)) {
     duration = task.active_duration_ms;
   } else if (task.active_duration_ms != null && task.status === "running" && Number.isFinite(anchor)) {
     duration = task.active_duration_ms + Math.max(0, now - anchor);
   } else {
     if (!task.started_at) return "—";
     const end = task.completed_at ? Date.parse(task.completed_at) : now;
-    if (!task.completed_at && ["completed", "cancelled", "failed"].includes(task.status)) return "—";
+    if (!task.completed_at && ["completed", "partial", "cancelled", "failed"].includes(task.status)) return "—";
     duration = end - Date.parse(task.started_at);
   }
   const seconds = Math.floor(duration / 1000);

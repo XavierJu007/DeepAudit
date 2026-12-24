@@ -98,7 +98,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   return <div className="audit-workbench flex min-h-screen min-w-0 flex-col bg-background text-foreground lg:h-dvh lg:min-h-0 lg:overflow-hidden">
     <ResourceView resource={audit.task} label={translate("common:auditTasks")}>{task => {
       const canResume = canScan && audit.v2 && !audit.running && (
-        ["failed", "cancelled", "paused"].includes(task.status) || Boolean(task.error_message) ||
+        ["partial", "failed", "cancelled", "paused"].includes(task.status) || Boolean(task.error_message) ||
         (audit.slices.data?.some(s => s.status === "failed") ?? false) ||
         (task.slices_total > 0 && task.slices_completed === 0)
       );

@@ -9,7 +9,7 @@ from itertools import takewhile
 from time import monotonic
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..evidence_prefetch import READ_ONLY_MEMO_TOOLS
 from .context import ContextManager
@@ -29,12 +29,22 @@ class AgentConfig(BaseModel):
     max_iterations: int = Field(50, ge=1)
     max_extension_iterations: int = Field(0, ge=0, le=6)
     max_tool_concurrency: int = Field(6, ge=1)
-    timeout_seconds: float = Field(1800, gt=0)
+    timeout_seconds: float | None = Field(1800, gt=0)
     stall_limit: int = Field(3, ge=1)
     require_terminal_tool: bool = False
     temperature: float | None = None
     max_tokens: int | None = Field(None, ge=1)
     tool_memo: Any | None = None
+
+    @field_validator("timeout_seconds", mode="before")
+    @classmethod
+    def _unlimited_timeout(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            value = float(stripped)
+        return None if value == 0 else value
 
 
 class AgentRunResult(BaseModel):
@@ -300,6 +310,8 @@ class AgentRunner:
             asyncio.get_running_loop().time()
             + self.config.timeout_seconds
             - state.duration_ms / 1000
+            if self.config.timeout_seconds is not None
+            else None
         )
         try:
             try:
@@ -348,18 +360,21 @@ class AgentRunner:
             checkpoint=self.checkpoint,
         )
 
-    async def _run_until_cancelled(self, event: asyncio.Event, deadline: float) -> RunStatus:
+    async def _run_until_cancelled(self, event: asyncio.Event, deadline: float | None) -> RunStatus:
         if event.is_set():
             return "cancelled"
-        if asyncio.get_running_loop().time() >= deadline:
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
             raise TimeoutError("Agent time limit exceeded")
         work = asyncio.create_task(self._drive(event))
         cancellation = asyncio.create_task(event.wait())
         try:
+            wait_timeout = (
+                deadline - asyncio.get_running_loop().time() if deadline is not None else None
+            )
             done, _ = await asyncio.wait(
                 (work, cancellation),
                 return_when=asyncio.FIRST_COMPLETED,
-                timeout=deadline - asyncio.get_running_loop().time(),
+                timeout=wait_timeout,
             )
             if work in done:
                 return work.result()

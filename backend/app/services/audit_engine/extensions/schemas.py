@@ -147,7 +147,7 @@ class RemoteAuditSubmitRequest(BaseModel):
     token_budget: int | None = Field(default=None, ge=0)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     tool_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
-    agent_timeout_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
+    agent_timeout_seconds: float | None = Field(default=1800.0, gt=0, allow_inf_nan=False)
     metadata: dict[str, Any] = Field(default_factory=dict)
     egress_policy: EgressPolicy | None = None
     privacy_metadata: dict[str, Any] | None = None

@@ -35,6 +35,7 @@ export default {
   "collapse": "折叠",
   "complete": "完成",
   "completed": "已完成",
+  "partial": "部分完成",
   "confirmDeletion": "确认删除",
   "copiedToClipboard": "已复制到剪贴板",
   "copy": "复制",

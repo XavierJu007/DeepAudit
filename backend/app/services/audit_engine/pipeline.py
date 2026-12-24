@@ -47,7 +47,7 @@ class AuditPipelineConfig(BaseModel):
     role_routing: dict[str, dict[str, str | None]] = Field(default_factory=dict)
     timeout_seconds: float | None = Field(None, gt=0, allow_inf_nan=False)
     tool_timeout_seconds: float = Field(60.0, gt=0, allow_inf_nan=False)
-    agent_timeout_seconds: float = Field(1800, gt=0, allow_inf_nan=False)
+    agent_timeout_seconds: float | None = Field(1800, gt=0, allow_inf_nan=False)
     resume_state: dict | None = None
     max_auto_retries: int = Field(1, ge=0, le=3)
     raise_on_error: bool = False
@@ -69,11 +69,14 @@ class AuditPipelineConfig(BaseModel):
     def _normalize_output_language(cls, value):
         return normalize_output_language(value)
 
-    @field_validator("timeout_seconds", mode="before")
+    @field_validator("timeout_seconds", "agent_timeout_seconds", mode="before")
     @classmethod
     def unlimited_timeout(cls, value):
         if isinstance(value, str):
-            value = float(value)
+            stripped = value.strip()
+            if not stripped:
+                return None
+            value = float(stripped)
         return None if value == 0 else value
 
     @field_validator("target_files")

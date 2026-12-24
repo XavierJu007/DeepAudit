@@ -1,11 +1,12 @@
 """Six-phase, task-local coordination of the v2 source audit."""
 
 import asyncio
+import hashlib
 import json
 import posixpath
 import re
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import asdict
@@ -706,7 +707,9 @@ class AuditOrchestrator:
 
             self.recon_model = await self.index.read_in_thread(_run_recon)
             self.repo_stats["recon_model"] = self.recon_model
-        await self._refresh_call_chains_and_summaries()
+        await self._refresh_call_chains_and_summaries(
+            allow_llm_summaries=not self.baseline_completed
+        )
         if self.config.diff_base and self.call_supergraph is not None:
             diff_scope = self._diff_scope
             if diff_scope is None and (self.root / ".git").exists():
@@ -754,7 +757,112 @@ class AuditOrchestrator:
         self.baseline_completed = True
         await self._save_orchestrator_checkpoint("phase", "baseline_complete")
 
-    async def _refresh_call_chains_and_summaries(self) -> None:
+    async def _seed_offline_signals(self, builtin_sinks: Sequence[dict]) -> int:
+        if (
+            self.sandbox is not None
+            or self.baseline_completed
+            or not self.config.use_offline_vuln_db
+        ):
+            return 0
+        existing_signals = (await self.board.to_snapshot()).get("signals") or {}
+        seen_locs = {
+            (
+                str(s.get("file_path") or "").replace("\\", "/"),
+                int(s.get("line_start") or 0),
+                str(s.get("cwe_id") or s.get("rule_id") or ""),
+            )
+            for s in existing_signals.values()
+        }
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+        candidates: list[dict] = []
+        for hit in (self.recon_model or {}).get("offline_hits") or ():
+            file_path = str(hit.get("file_path") or "").replace("\\", "/")
+            if not file_path or TEST_PATH.search(file_path):
+                continue
+            if self.in_scope_files is not None and file_path not in self.in_scope_files:
+                continue
+            candidates.append(
+                {
+                    "tool_name": "offline_vuln_db",
+                    "rule_id": str(hit.get("pattern_id") or "offline_pattern"),
+                    "cwe_id": hit.get("cwe_id"),
+                    "severity": str(hit.get("severity") or "medium").lower(),
+                    "file_path": file_path,
+                    "line": max(1, int(hit.get("line") or 1)),
+                    "message": str(hit.get("title") or hit.get("pattern_id") or "Offline vulnerability match"),
+                    "snippet": str(hit.get("snippet") or "")[:240],
+                }
+            )
+        for bs in builtin_sinks:
+            file_path = str(bs.get("file_path") or "").replace("\\", "/")
+            if not file_path or TEST_PATH.search(file_path):
+                continue
+            if self.in_scope_files is not None and file_path not in self.in_scope_files:
+                continue
+            rule_id = str(bs.get("pattern_id") or "builtin_sink")
+            candidates.append(
+                {
+                    "tool_name": "builtin_sink",
+                    "rule_id": rule_id,
+                    "cwe_id": bs.get("cwe_id"),
+                    "severity": str(bs.get("severity") or "high").lower(),
+                    "file_path": file_path,
+                    "line": max(1, int(bs.get("line") or 1)),
+                    "message": str(bs.get("title") or rule_id or "Built-in dangerous sink"),
+                    "snippet": str(bs.get("snippet") or "")[:240],
+                }
+            )
+        candidates.sort(
+            key=lambda item: (
+                -sev_rank.get(item["severity"], 0),
+                0 if item["tool_name"] == "offline_vuln_db" else 1,
+                item["file_path"],
+                item["line"],
+                item["rule_id"],
+            )
+        )
+        added = 0
+        tools_used: set[str] = set()
+        for item in candidates:
+            if added >= 120:
+                break
+            loc_key = (item["file_path"], item["line"], str(item["cwe_id"] or item["rule_id"]))
+            if loc_key in seen_locs:
+                continue
+            digest = hashlib.sha256(
+                f"{item['tool_name']}:{item['rule_id']}:{item['file_path']}:{item['line']}".encode()
+            ).hexdigest()[:16]
+            signal_id = f"off-{digest}"
+            if signal_id in existing_signals:
+                continue
+            seen_locs.add(loc_key)
+            existing_signals[signal_id] = item
+            sig = SastSignal(
+                signal_id=signal_id,
+                tool_name=item["tool_name"],
+                rule_id=item["rule_id"],
+                cwe_id=item["cwe_id"],
+                severity=item["severity"],
+                file_path=item["file_path"],
+                line_start=item["line"],
+                line_end=item["line"],
+                message=item["message"],
+                snippet=item["snippet"],
+                cluster_key=f"{item['cwe_id'] or item['rule_id']}:{item['file_path']}",
+            )
+            await self.board.add_signal(sig)
+            tools_used.add(item["tool_name"])
+            added += 1
+        if added > 0:
+            self.repo_stats["baseline_sast"] = {
+                "tools_executed": sorted(tools_used),
+                "skipped_reason": "No task sandbox (offline fallback signals seeded)",
+            }
+        return added
+
+    async def _refresh_call_chains_and_summaries(
+        self, *, allow_llm_summaries: bool = True
+    ) -> None:
         if self.call_supergraph is None:
             return
         max_hops = (
@@ -787,6 +895,7 @@ class AuditOrchestrator:
             if loc not in seen_sink_locs:
                 sinks.append(bs)
                 seen_sink_locs.add(loc)
+        await self._seed_offline_signals(builtin_sinks)
         new_chains = await asyncio.to_thread(
             self.call_supergraph.trace_multi_hop_chains,
             entrypoints,
@@ -811,7 +920,8 @@ class AuditOrchestrator:
             project_key=project_key,
         )
         if (
-            self.config.enable_llm_summaries
+            allow_llm_summaries
+            and self.config.enable_llm_summaries
             and self.config.audit_profile != "quick"
             and any(c.hop_count >= 2 for c in self.call_chains)
             and not self.budget_limited
@@ -819,23 +929,30 @@ class AuditOrchestrator:
         ):
             ambiguous = [
                 rec for rec in summaries.values() if rec.is_ambiguous_bridge and rec.tier != "llm"
-            ][:12]
-            for idx, rec in enumerate(ambiguous):
+            ][:8]
+            sem = asyncio.Semaphore(max(1, min(self.config.max_concurrency, 4)))
+
+            async def _run_summary(idx: int, rec):
                 if self.budget_limited or self.cancel.is_set():
-                    break
-                llm_out = await self._summarize_ambiguous_symbol(idx, rec)
-                if llm_out is not None:
-                    merged = _merge_llm_summary(rec, llm_out)
-                    summaries[rec.symbol_key] = merged
-                    await asyncio.to_thread(
-                        cache.put_summary,
-                        merged.symbol_key,
-                        merged.content_sha256,
-                        merged.to_dict(),
-                        merged.callee_summary_sha256,
-                        project_key=project_key,
-                        tier="llm",
-                    )
+                    return
+                async with sem:
+                    if self.budget_limited or self.cancel.is_set():
+                        return
+                    llm_out = await self._summarize_ambiguous_symbol(idx, rec)
+                    if llm_out is not None:
+                        merged = _merge_llm_summary(rec, llm_out)
+                        summaries[rec.symbol_key] = merged
+                        await asyncio.to_thread(
+                            cache.put_summary,
+                            merged.symbol_key,
+                            merged.content_sha256,
+                            merged.to_dict(),
+                            merged.callee_summary_sha256,
+                            project_key=project_key,
+                            tier="llm",
+                        )
+
+            await asyncio.gather(*(_run_summary(idx, rec) for idx, rec in enumerate(ambiguous)))
         self.compositional_summaries = summaries
         for rec in summaries.values():
             await self.board.put_function_summary(rec.to_blackboard_summary())
@@ -873,7 +990,7 @@ class AuditOrchestrator:
                 f"summarizer-{idx}",
                 messages,
                 temperature=self.config.audit_temperature,
-                max_tokens=400,
+                max_tokens=1200,
             ):
                 if chunk.get("type") == "done":
                     content = str(chunk.get("content") or "")
@@ -882,7 +999,14 @@ class AuditOrchestrator:
             stripped = content.strip()
             if stripped.startswith("```"):
                 stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.S).strip()
-            parsed = json.loads(stripped)
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                start = stripped.find("{")
+                end = stripped.rfind("}")
+                if start == -1 or end <= start:
+                    return None
+                parsed = json.loads(stripped[start : end + 1])
             return parsed if isinstance(parsed, dict) else None
         except (ValueError, RuntimeError):
             return None
@@ -1078,7 +1202,8 @@ class AuditOrchestrator:
         context = ContextManager(
             system_prompt,
             json.dumps(task, ensure_ascii=False),
-            max_context_tokens=128_000,
+            max_context_tokens=48_000,
+            recent_turns=3 if role == ModelRole.HUNTER else 4,
             max_inline_chars=MAX_INLINE_CHARS,
             max_inline_lines=MAX_INLINE_LINES,
         )
@@ -1239,6 +1364,8 @@ class AuditOrchestrator:
             )
             runner.config.timeout_seconds = (
                 self.config.agent_timeout_seconds + saved.get("duration_ms", 0) / 1000
+                if self.config.agent_timeout_seconds is not None
+                else None
             )
             # Keep the saved evidence and tool-call history, using this worker's
             # role instructions and the test inventory of the restored workspace.
@@ -1699,7 +1826,7 @@ class AuditOrchestrator:
             recon_context = format_recon_prompt_context(
                 self.recon_model,
                 target_files=slice_.target_files,
-                max_chars=3500,
+                max_chars=2000,
             )
             if recon_context:
                 task["recon_context"] = recon_context

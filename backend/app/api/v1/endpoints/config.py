@@ -213,7 +213,7 @@ def get_default_config() -> dict:
             "llmFirstTokenTimeout": getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 30),
             "llmStreamTimeout": getattr(settings, "LLM_STREAM_TIMEOUT", 60),
             "agentTimeout": settings.AGENT_TIMEOUT_SECONDS,
-            "subAgentTimeout": getattr(settings, "SUB_AGENT_TIMEOUT_SECONDS", 600),
+            "subAgentTimeout": getattr(settings, "SUB_AGENT_TIMEOUT_SECONDS", 0),
             "toolTimeout": getattr(settings, "TOOL_TIMEOUT_SECONDS", 60),
             # 平台专用配置
             "ollamaBaseUrl": settings.OLLAMA_BASE_URL or "http://localhost:11434/v1",

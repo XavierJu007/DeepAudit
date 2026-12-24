@@ -659,6 +659,13 @@ export default function TaskDetail() {
             {translate("common:complete")}
           </span>
         );
+      case 'partial':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+            {translate("common:partial")}
+          </span>
+        );
       case 'running':
         return (
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
@@ -693,6 +700,7 @@ export default function TaskDetail() {
   const getStatusIcon = (status: string) => {
     switch (status) {
       case 'completed': return <CheckCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
+      case 'partial': return <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
       case 'running': return <Activity className="w-4 h-4 text-sky-700 dark:text-sky-400" />;
       case 'failed': return <AlertTriangle className="w-4 h-4 text-rose-700 dark:text-rose-400" />;
       case 'cancelled': return <XCircle className="w-4 h-4 text-muted-foreground" />;

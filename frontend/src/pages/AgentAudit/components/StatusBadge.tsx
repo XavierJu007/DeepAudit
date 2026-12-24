@@ -43,6 +43,13 @@ const STATUS_CONFIG: Record<string, {
     text: "text-emerald-700 dark:text-emerald-300",
     label: "COMPLETED",
   },
+  partial: {
+    icon: <AlertCircle className="w-3.5 h-3.5" />,
+    iconSm: <AlertCircle className="w-3 h-3" />,
+    bg: "bg-amber-500/10 border-amber-500/40",
+    text: "text-amber-700 dark:text-amber-300",
+    label: "PARTIAL",
+  },
   failed: {
     icon: <XCircle className="w-3.5 h-3.5" />,
     iconSm: <XCircle className="w-3 h-3" />,

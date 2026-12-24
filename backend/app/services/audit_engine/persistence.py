@@ -124,8 +124,8 @@ _TERMINAL_EVENTS = {"task_complete", "task_cancel", "task_error", "task_end"}
 _STATUS_MAP = {
     "running": AgentTaskStatus.RUNNING,
     "completed": AgentTaskStatus.COMPLETED,
-    "partial": AgentTaskStatus.COMPLETED,
-    "budget_exhausted": AgentTaskStatus.COMPLETED,
+    "partial": AgentTaskStatus.PARTIAL,
+    "budget_exhausted": AgentTaskStatus.PARTIAL,
     "cancelled": AgentTaskStatus.CANCELLED,
     "timed_out": AgentTaskStatus.FAILED,
     "failed": AgentTaskStatus.FAILED,
@@ -1179,6 +1179,7 @@ async def sync_pipeline_state(
             task.status
             in {
                 AgentTaskStatus.COMPLETED,
+                AgentTaskStatus.PARTIAL,
                 AgentTaskStatus.FAILED,
                 AgentTaskStatus.CANCELLED,
             }
@@ -1536,6 +1537,7 @@ async def _claim_run(session_factory, task_id, run_id, *, resume, scheduled):
                         AgentTaskStatus.FAILED,
                         AgentTaskStatus.CANCELLED,
                         AgentTaskStatus.PAUSED,
+                        AgentTaskStatus.PARTIAL,
                         AgentTaskStatus.COMPLETED,
                     ]
                 ),
@@ -1931,7 +1933,7 @@ async def run_v2_task_worker(
                     }
                     await db.commit()
                 pipeline_cfg = AuditPipelineConfig(
-                    agent_timeout_seconds=timeouts["sub_agent_timeout"],
+                    agent_timeout_seconds=timeouts["sub_agent_timeout"] or None,
                     tool_timeout_seconds=timeouts["tool_timeout"],
                     project_root=Path(project_root),
                     task_id=task_id,

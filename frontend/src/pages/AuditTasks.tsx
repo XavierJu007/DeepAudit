@@ -277,6 +277,13 @@ export default function AuditTasks() {
             {translate("common:complete")}
           </span>
         );
+      case 'partial':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+            {translate("common:partial")}
+          </span>
+        );
       case 'running':
         return (
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
@@ -311,6 +318,7 @@ export default function AuditTasks() {
   const getStatusIcon = (status: string) => {
     switch (status) {
       case 'completed': return <CheckCircle className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />;
+      case 'partial': return <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
       case 'running': return <Activity className="w-4 h-4 text-sky-700 dark:text-sky-400" />;
       case 'failed': return <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />;
       case 'cancelled': return <XCircle className="w-4 h-4 text-muted-foreground" />;
@@ -478,6 +486,7 @@ export default function AuditTasks() {
             { key: "all", label: translate("audit:all"), activeClass: "border-primary text-foreground" },
             { key: "running", label: translate("common:running"), activeClass: "border-sky-500 text-sky-700 dark:text-sky-400" },
             { key: "completed", label: translate("common:completed"), activeClass: "border-emerald-500 text-emerald-700 dark:text-emerald-400" },
+            { key: "partial", label: translate("common:partial"), activeClass: "border-amber-500 text-amber-700 dark:text-amber-400" },
             { key: "failed", label: translate("common:failed"), activeClass: "border-rose-500 text-rose-700 dark:text-rose-400" },
           ].map(({ key, label, activeClass }) => {
             const active = statusFilter === key;
@@ -511,9 +520,10 @@ export default function AuditTasks() {
                   <div className="flex items-start justify-between gap-4">
                     <div className="flex items-start gap-2.5 min-w-0">
                       <Bot className={`w-4 h-4 mt-1 shrink-0 ${task.status === 'completed' ? 'text-emerald-700 dark:text-emerald-400' :
-                        task.status === 'running' ? 'text-sky-700 dark:text-sky-400' :
-                          task.status === 'failed' ? 'text-rose-600 dark:text-rose-400' :
-                            'text-muted-foreground'
+                        task.status === 'partial' ? 'text-amber-600 dark:text-amber-400' :
+                          task.status === 'running' ? 'text-sky-700 dark:text-sky-400' :
+                            task.status === 'failed' ? 'text-rose-600 dark:text-rose-400' :
+                              'text-muted-foreground'
                         }`} />
                       <div className="min-w-0">
                         <h3 className="font-semibold text-lg text-foreground tracking-tight truncate">
@@ -522,6 +532,11 @@ export default function AuditTasks() {
                         <p className="text-xs text-muted-foreground font-mono mt-0.5">
                           {task.current_phase || task.task_type}
                         </p>
+                        {(task.status === 'partial' || task.status === 'failed') && task.error_message && (
+                          <p className="text-xs text-amber-700 dark:text-amber-400 mt-1 truncate max-w-2xl" title={task.error_message}>
+                            {task.error_message}
+                          </p>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
@@ -577,7 +592,9 @@ export default function AuditTasks() {
                       <span className="font-medium uppercase">{translate("common:auditProgress")}</span>
                       <div className="flex items-center gap-3">
                         <span>
-                          {task.analyzed_files || 0} / {task.total_files || 0} {translate("common:files")}
+                          {task.slices_total > 0
+                            ? `${task.slices_completed || 0} / ${task.slices_total} ${translate("agent:slices")}`
+                            : `${task.analyzed_files || 0} / ${task.total_files || 0} ${translate("common:files")}`}
                         </span>
                         <span>
                           {(task.progress_percentage || 0).toFixed(0)}{translate("audit:complete")}
@@ -631,7 +648,7 @@ export default function AuditTasks() {
                           </Button>
                         </>
                       )}
-                      {(task.status === 'completed' || (task.findings_count != null && task.findings_count > 0)) && (
+                      {(task.status === 'completed' || task.status === 'partial' || (task.findings_count != null && task.findings_count > 0)) && (
                         <Button
                           variant="ghost"
                           size="sm"

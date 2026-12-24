@@ -35,6 +35,7 @@ export default {
   "collapse": "Collapse",
   "complete": "Complete",
   "completed": "Completed",
+  "partial": "Partial",
   "confirmDeletion": "Confirm deletion",
   "copiedToClipboard": "Copied to clipboard",
   "copy": "Copy",

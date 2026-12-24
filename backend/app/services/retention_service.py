@@ -25,7 +25,7 @@ from app.services.zip_storage import stage_project_zip_deletions
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "canceled")
+TERMINAL_TASK_STATUSES = ("completed", "partial", "failed", "cancelled", "canceled")
 
 
 def _thresholds(

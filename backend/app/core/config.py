@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     # Agent 流式超时配置（秒）
     LLM_FIRST_TOKEN_TIMEOUT: int = 30  # 等待首个Token的超时时间
     LLM_STREAM_TIMEOUT: int = 60  # 流式输出中两个Token之间的超时时间
-    SUB_AGENT_TIMEOUT_SECONDS: int = 600  # 子Agent超时时间（10分钟）
+    SUB_AGENT_TIMEOUT_SECONDS: int = 0  # 子Agent超时时间（秒，0 表示不限时长）
     TOOL_TIMEOUT_SECONDS: int = 60  # 工具执行默认超时时间
 
     # 各LLM提供商的API Key配置（兼容单独配置）
@@ -155,7 +155,7 @@ class Settings(BaseSettings):
     SSH_CONNECT_TIMEOUT: int = 10  # SSH连接超时时间（秒）
 
     # Agent 配置
-    AGENT_TIMEOUT_SECONDS: int = 1800  # Agent 超时时间（30分钟）
+    AGENT_TIMEOUT_SECONDS: int = 0  # Agent 总超时时间（秒，0 表示不限时长）
 
     # 数据脱敏策略（管理员级强制边界）
     SHADOWLENS_MASKING_MODE: Literal["default", "force", "disabled"] = "default"

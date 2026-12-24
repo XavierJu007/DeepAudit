@@ -12,7 +12,9 @@ import type { Project } from "@/shared/types";
 import { task, treeNodes } from "./fixtures";
 import AgentAuditPage from "../index";
 import { AgentTreeNodeItem } from "../components/AgentTreeNode";
-import { extractInterruptionReasons, statusLabels } from "../workbench";
+import { StatusBadge } from "../components/StatusBadge";
+import { isTaskComplete } from "../utils";
+import { elapsedTime, extractInterruptionReasons, statusLabels } from "../workbench";
 
 vi.mock("@/shared/context/AuthContext", () => ({ useAuth: () => ({ user: { id: "me", role: "member" } }) }));
 vi.mock("@/shared/api/database", () => ({ api: { getProjectById: vi.fn() } }));
@@ -211,5 +213,29 @@ describe("partial interruption reasons", () => {
     render(<AgentTreeNodeItem node={node} selectedId={null} onSelect={vi.fn()} />);
     expect(screen.getByText("达到迭代上限")).toBeVisible();
     expect(screen.getByText("达到最大迭代轮数上限（10/10 轮）")).toBeVisible();
+  });
+
+  it("renders partial status distinctly in Chinese and English and treats it as terminal", async () => {
+    await act(() => i18n.changeLanguage("zh"));
+    expect(statusLabels.partial).toBe("部分完成");
+    expect(isTaskComplete("partial")).toBe(true);
+    expect(
+      elapsedTime(
+        {
+          status: "partial",
+          started_at: "2026-12-24T00:00:00Z",
+          completed_at: "2026-12-24T00:02:00Z",
+          active_duration_ms: 120000,
+          run_started_at: null,
+        },
+        Date.parse("2026-12-24T00:10:00Z")
+      )
+    ).toBe("2m 0s");
+    const { rerender } = render(<StatusBadge status="partial" size="sm" />);
+    expect(screen.getByLabelText("部分完成")).toHaveTextContent("PARTIAL");
+    await act(() => i18n.changeLanguage("en"));
+    rerender(<StatusBadge status="partial" size="sm" />);
+    expect(statusLabels.partial).toBe("Partial");
+    expect(screen.getByLabelText("Partial")).toHaveTextContent("PARTIAL");
   });
 });

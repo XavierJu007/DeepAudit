@@ -166,8 +166,8 @@ class _ArtifactArgs(ReadArtifactArgs, ArtifactPage):
 
 class _ArtifactReader(ReadArtifactTool):
     description = (
-        "Read an artifact. Use offset_lines/limit_lines for shared source results and "
-        "offset/limit in characters for compacted conversation history."
+        "Read an artifact using either offset_lines/limit_lines (1-based lines) "
+        "or offset/limit (0-based characters) across shared and conversation artifacts."
     )
     args_model = _ArtifactArgs
 
@@ -176,9 +176,40 @@ class _ArtifactReader(ReadArtifactTool):
         self.context = context
 
     async def execute(self, args: _ArtifactArgs) -> ToolExecutionResult:
+        fields = args.model_fields_set
+        char_mode = ("offset" in fields or "limit" in fields) and not (
+            "offset_lines" in fields or "limit_lines" in fields
+        )
+        line_mode = ("offset_lines" in fields or "limit_lines" in fields) and not (
+            "offset" in fields or "limit" in fields
+        )
         try:
+            if line_mode:
+                page = await self.context.read_artifact_lines(
+                    args.artifact_id,
+                    args.offset_lines - 1,
+                    min(args.limit_lines, self.context.max_inline_lines),
+                )
+                return ToolExecutionResult(content=page[: self.context.max_inline_chars])
             return await self.context.artifact_reader.execute(args)
         except KeyError:
+            if char_mode:
+                try:
+                    page = await self.board.artifacts.read_artifact_chars(
+                        args.artifact_id,
+                        args.offset,
+                        min(args.limit, self.context.max_inline_chars),
+                        max_lines=self.context.max_inline_lines,
+                    )
+                except FileNotFoundError:
+                    return ToolExecutionResult.failure(
+                        "artifact_not_found",
+                        "Unknown artifact in this task.",
+                        artifact_id=args.artifact_id,
+                    )
+                except ValueError as exc:
+                    return ToolExecutionResult.failure("invalid_artifact", str(exc))
+                return ToolExecutionResult(content=page)
             return await super().execute(args)
 
 

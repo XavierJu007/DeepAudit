@@ -42,7 +42,7 @@ const defaultLlm: LLMSettings = {
   llmProvider: "openai", llmApiKey: "", llmModel: "", llmBaseUrl: "", ollamaBaseUrl: "",
   llmReasoningEffort: "", llmCustomHeaders: "", llmTimeout: 150000, llmTemperature: 0.1,
   llmTopP: null, llmMaxTokens: 4096, llmFirstTokenTimeout: 30, llmStreamTimeout: 60,
-  subAgentTimeout: 600, toolTimeout: 60, agentTimeout: 1800,
+  subAgentTimeout: 0, toolTimeout: 60, agentTimeout: 0,
   roleRouting: DEFAULT_ROLE_ROUTING, maxCostUsd: null, maxRetries: 1,
 };
 const defaultOther: OtherSettings = {
@@ -1096,6 +1096,7 @@ export function SystemConfig() {
                   <Label htmlFor="subAgentTimeout" className="text-xs text-muted-foreground uppercase">{translate("system:subAgentTimeoutArchitectHunterCriticVerifier")}</Label>
                   <Input id="subAgentTimeout"
                     type="number"
+                    min={0}
                     value={config.subAgentTimeout}
                     onChange={(e) => updateConfig('subAgentTimeout', Number(e.target.value))}
                     className="h-10 cyber-input"
@@ -1106,6 +1107,7 @@ export function SystemConfig() {
                   <Label htmlFor="agentTimeout" className="text-xs text-muted-foreground uppercase">{translate("system:totalTimeoutSeconds")}</Label>
                   <Input id="agentTimeout"
                     type="number"
+                    min={0}
                     value={config.agentTimeout}
                     onChange={(e) => updateConfig('agentTimeout', Number(e.target.value))}
                     className="h-10 cyber-input"

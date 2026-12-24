@@ -30,6 +30,7 @@ class AgentTaskStatus:
     VERIFYING = "verifying"       # 验证阶段
     REPORTING = "reporting"       # 报告生成
     COMPLETED = "completed"       # 已完成
+    PARTIAL = "partial"           # 部分完成（中途中断）
     FAILED = "failed"             # 失败
     CANCELLED = "cancelled"       # 已取消
     PAUSED = "paused"             # 已暂停
@@ -112,7 +113,7 @@ class AgentTask(Base):
     max_iterations = Column(Integer, default=50)  # 最大迭代次数
     token_budget = Column(Integer, default=100000)  # Token 预算
     max_cost_usd = Column(Float, nullable=True)
-    timeout_seconds = Column(Integer, default=1800)  # 超时时间（秒）
+    timeout_seconds = Column(Integer, default=None, nullable=True)  # 超时时间（秒，空或0表示不限）
 
     engine_version = Column(String(16), nullable=False, default="v2", server_default="v1", index=True)
     engine_mode = Column(String(32), nullable=False, default=EngineMode.STANDARD, server_default="standard")
@@ -192,6 +193,11 @@ class AgentTask(Base):
         """计算进度百分比"""
         if self.status == AgentTaskStatus.COMPLETED:
             return 100.0
+        if self.status == AgentTaskStatus.PARTIAL:
+            total = self.slices_total or 0
+            if total > 0:
+                completed = max(0, self.slices_completed or 0)
+                return round(min(99.0, max(0.0, (completed / total) * 100.0)), 1)
         if self.status in [AgentTaskStatus.FAILED, AgentTaskStatus.CANCELLED]:
             return 0.0
         

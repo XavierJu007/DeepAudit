@@ -74,6 +74,19 @@ class ToolResultMemo:
             }
 
 
+_STRIP_SUMMARY_KEYS = frozenset(
+    {"content_sha256", "callee_summary_sha256", "schema_version", "tier"}
+)
+
+
+def _compact_summary_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in raw.items()
+        if k not in _STRIP_SUMMARY_KEYS and not (isinstance(v, list) and not v)
+    }
+
+
 def build_slice_prefetch_packet(
     slice_: Any,
     call_supergraph: CallSupergraph | None,
@@ -82,8 +95,10 @@ def build_slice_prefetch_packet(
     signals: Sequence[dict[str, Any]] = (),
     recon_model: dict[str, Any] | None = None,
     *,
-    max_chains: int = 4,
-    max_chars: int = 14000,
+    max_chains: int = 3,
+    max_chars: int = 7000,
+    max_summary_chars: int = 2500,
+    max_summaries: int = 12,
 ) -> dict[str, Any]:
     """Assemble a compact Turn-1 packet of call-chain slices, summaries, and signal hints."""
     target_files = set(getattr(slice_, "target_files", ()) or ())
@@ -119,14 +134,31 @@ def build_slice_prefetch_packet(
             chain_packets.append(pkt)
             used_chars += pkt_size
 
+    hop_files = {
+        hop.get("file_path")
+        for _, ch in matched_chains[:max_chains]
+        for hop in ch.hops
+        if hop.get("file_path")
+    }
+    ordered_keys = [
+        *[key for key, rec in sum_map.items() if rec.file_path in hop_files],
+        *[
+            key
+            for key, rec in sum_map.items()
+            if rec.file_path in target_files and rec.file_path not in hop_files
+        ],
+    ]
     relevant_summaries: dict[str, dict[str, Any]] = {}
-    for key, rec in sum_map.items():
-        if rec.file_path in target_files or any(
-            hop.get("file_path") == rec.file_path
-            for _, ch in matched_chains[:max_chains]
-            for hop in ch.hops
-        ):
-            relevant_summaries[key] = rec.to_dict()
+    summary_chars = 0
+    for key in ordered_keys:
+        if len(relevant_summaries) >= max_summaries:
+            break
+        compact = _compact_summary_dict(sum_map[key].to_dict())
+        entry_size = len(json.dumps({key: compact}, ensure_ascii=False))
+        if relevant_summaries and summary_chars + entry_size > max_summary_chars:
+            break
+        relevant_summaries[key] = compact
+        summary_chars += entry_size
 
     signal_hints = [
         {

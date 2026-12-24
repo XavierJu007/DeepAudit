@@ -93,6 +93,23 @@ class ContextManager:
             return await self._read(artifact_id, offset, limit)
         raise KeyError(f"Unknown artifact {artifact_id}")
 
+    async def read_artifact_lines(
+        self, artifact_id: str, offset_lines: int = 0, limit_lines: int = 200
+    ) -> str:
+        """Return at most limit_lines starting at a zero-based line offset."""
+        if offset_lines < 0 or limit_lines < 0:
+            raise ValueError("Artifact offsets and limits must be nonnegative")
+        if artifact_id in self._local_artifacts:
+            return "".join(
+                self._local_artifacts[artifact_id].splitlines(keepends=True)[
+                    offset_lines : offset_lines + limit_lines
+                ]
+            )
+        if self._read is not None:
+            content = await self._read(artifact_id, 0, self.max_inline_chars * 8)
+            return "".join(content.splitlines(keepends=True)[offset_lines : offset_lines + limit_lines])
+        raise KeyError(f"Unknown artifact {artifact_id}")
+
     async def _save(self, name: str, call_id: str, content: str) -> str:
         if self._spill is not None:
             handle = await self._spill(name, call_id, content)

@@ -183,25 +183,31 @@ class LLMService:
             包含各种超时配置的字典
         """
         user_llm_config = self._user_config.get("llmConfig", {})
-        default_agent_timeout = getattr(settings, "AGENT_TIMEOUT_SECONDS", 1800)
-        default_sub_agent_timeout = getattr(settings, "SUB_AGENT_TIMEOUT_SECONDS", 600)
-        default_tool_timeout = getattr(settings, "TOOL_TIMEOUT_SECONDS", 120)
+        default_agent_timeout = max(0, int(getattr(settings, "AGENT_TIMEOUT_SECONDS", 0) or 0))
+        default_sub_agent_timeout = max(
+            0, int(getattr(settings, "SUB_AGENT_TIMEOUT_SECONDS", 0) or 0)
+        )
+        default_tool_timeout = max(1, int(getattr(settings, "TOOL_TIMEOUT_SECONDS", 60) or 60))
 
+        def _opt_timeout(raw: Any, fallback: int) -> int:
+            if raw is None or raw == "":
+                return fallback
+            return max(0, int(raw))
+
+        raw_tool = user_llm_config.get("toolTimeout")
+        tool_timeout = (
+            int(raw_tool) if raw_tool is not None and int(raw_tool) > 0 else default_tool_timeout
+        )
         return {
             "llm_first_token_timeout": user_llm_config.get("llmFirstTokenTimeout")
             or getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 30),
             "llm_stream_timeout": user_llm_config.get("llmStreamTimeout")
             or getattr(settings, "LLM_STREAM_TIMEOUT", 60),
-            "agent_timeout": min(
-                user_llm_config.get("agentTimeout") or default_agent_timeout, default_agent_timeout
+            "agent_timeout": _opt_timeout(user_llm_config.get("agentTimeout"), default_agent_timeout),
+            "sub_agent_timeout": _opt_timeout(
+                user_llm_config.get("subAgentTimeout"), default_sub_agent_timeout
             ),
-            "sub_agent_timeout": min(
-                user_llm_config.get("subAgentTimeout") or default_sub_agent_timeout,
-                default_sub_agent_timeout,
-            ),
-            "tool_timeout": min(
-                user_llm_config.get("toolTimeout") or default_tool_timeout, default_tool_timeout
-            ),
+            "tool_timeout": tool_timeout,
         }
 
     @property

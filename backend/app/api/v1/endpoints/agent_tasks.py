@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import Select, case, func, null, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -95,6 +95,7 @@ _scheduled_run_id: ContextVar[str | None] = ContextVar("scheduled_audit_run_id",
 
 _TERMINAL_TASK_STATUSES = {
     AgentTaskStatus.COMPLETED,
+    AgentTaskStatus.PARTIAL,
     AgentTaskStatus.FAILED,
     AgentTaskStatus.CANCELLED,
 }
@@ -225,6 +226,23 @@ class AgentTaskResponse(BaseModel):
     exclude_patterns: list[str] | None = None
     target_files: list[str] | None = None
     error_message: str | None = None
+
+    @model_validator(mode="after")
+    def _normalize_legacy_partial(self) -> AgentTaskResponse:
+        if self.engine_version == "v2" and self.status == AgentTaskStatus.COMPLETED:
+            has_reasons = bool((self.attack_surface_summary or {}).get("interruption_reasons"))
+            incomplete_slices = self.slices_total > 0 and self.slices_completed < self.slices_total
+            if self.error_message or has_reasons or incomplete_slices:
+                self.status = AgentTaskStatus.PARTIAL
+                if self.progress_percentage >= 100.0:
+                    if self.slices_total > 0:
+                        self.progress_percentage = round(
+                            min(99.0, max(0.0, (self.slices_completed / self.slices_total) * 100.0)),
+                            1,
+                        )
+                    else:
+                        self.progress_percentage = min(self.progress_percentage, 95.0)
+        return self
 
 
 class AgentFindingResponse(BaseModel):
@@ -951,6 +969,7 @@ async def resume_agent_task(
         ):
             raise HTTPException(status_code=400, detail="任务已完整完成，无需断点续跑")
     elif task.status not in {
+        AgentTaskStatus.PARTIAL,
         AgentTaskStatus.FAILED,
         AgentTaskStatus.CANCELLED,
         AgentTaskStatus.PAUSED,
@@ -973,7 +992,10 @@ async def resume_agent_task(
         budget = body.token_budget or None
     elif body.additional_token_budget is not None:
         budget = spent + body.additional_token_budget
-    elif task.token_budget and task.status == AgentTaskStatus.COMPLETED:
+    elif task.token_budget and task.status in {
+        AgentTaskStatus.PARTIAL,
+        AgentTaskStatus.COMPLETED,
+    }:
         # The public status also represents partial and budget-exhausted runs.
         outcome = await db.scalar(
             select(AgentTreeNode.status).where(
@@ -994,6 +1016,18 @@ async def resume_agent_task(
         "resume_requested": True,
         "requested_checkpoint_id": body.checkpoint_id,
     }
+    next_timeout = task.timeout_seconds
+    if "timeout_seconds" in body.model_fields_set:
+        next_timeout = body.timeout_seconds or None
+    elif (
+        task.status == AgentTaskStatus.FAILED
+        and task.error_message
+        and (
+            "秒上限" in task.error_message
+            or "timed out" in task.error_message.lower()
+        )
+    ):
+        next_timeout = None
     result = await db.execute(
         update(AgentTask)
         .where(AgentTask.id == task_id, AgentTask.status == task.status)
@@ -1003,9 +1037,7 @@ async def resume_agent_task(
             completed_at=None,
             audit_plan=queued,
             token_budget=budget,
-            timeout_seconds=(body.timeout_seconds or None)
-            if "timeout_seconds" in body.model_fields_set
-            else task.timeout_seconds,
+            timeout_seconds=next_timeout,
         )
     )
     if result.rowcount != 1:

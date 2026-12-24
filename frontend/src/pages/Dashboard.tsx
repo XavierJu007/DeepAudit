@@ -87,6 +87,7 @@ function buildRadarBlips(activeProjects: number, runningTasks: number, openIssue
 
 const statusIndicatorStyles = {
   success: { text: "text-success", dot: "bg-success" },
+  warning: { text: "text-amber-600 dark:text-amber-400", dot: "bg-amber-500" },
   info: { text: "text-brand-secondary", dot: "bg-brand-secondary" },
   danger: { text: "text-destructive", dot: "bg-destructive" },
   muted: { text: "text-muted-foreground", dot: "bg-muted-foreground/60" },
@@ -300,6 +301,8 @@ export default function Dashboard() {
     switch (status) {
       case 'completed':
         return renderStatus("success", translate("common:complete"));
+      case 'partial':
+        return renderStatus("warning", translate("common:partial"));
       case 'running':
       case 'initializing':
       case 'planning':
@@ -919,14 +922,17 @@ export default function Dashboard() {
                     ? ['running', 'initializing', 'planning', 'indexing', 'analyzing', 'verifying', 'reporting'].includes(task.status)
                     : task.status === 'running';
                   const isCompleted = task.status === 'completed';
+                  const isPartial = task.status === 'partial';
                   const isFailed = task.status === 'failed';
                   const taskIconClass = isCompleted
                     ? "text-success"
-                    : isRunning
-                      ? "text-brand-secondary"
-                      : isFailed
-                        ? "text-destructive"
-                        : "text-muted-foreground";
+                    : isPartial
+                      ? "text-amber-600 dark:text-amber-400"
+                      : isRunning
+                        ? "text-brand-secondary"
+                        : isFailed
+                          ? "text-destructive"
+                          : "text-muted-foreground";
 
                   return (
                     <Link
@@ -1071,14 +1077,17 @@ export default function Dashboard() {
                     ? ['running', 'initializing', 'planning', 'indexing', 'analyzing', 'verifying', 'reporting'].includes(task.status)
                     : task.status === 'running';
                   const isCompleted = task.status === 'completed';
+                  const isPartial = task.status === 'partial';
                   const isFailed = task.status === 'failed';
                   const activityDotClass = isCompleted
                     ? "bg-success"
-                    : isRunning
-                      ? "bg-brand-secondary"
-                      : isFailed
-                        ? "bg-destructive"
-                        : "bg-muted-foreground/60";
+                    : isPartial
+                      ? "bg-amber-500"
+                      : isRunning
+                        ? "bg-brand-secondary"
+                        : isFailed
+                          ? "bg-destructive"
+                          : "bg-muted-foreground/60";
 
                   const timeAgo = (() => {
                     const now = new Date();
@@ -1095,9 +1104,11 @@ export default function Dashboard() {
 
                   const statusText = isAgent
                     ? (isCompleted ? translate("dashboard:agentTaskCompleted") :
+                       isPartial ? translate("common:partial") :
                        isRunning ? translate("dashboard:agentTaskRunning") :
                        isFailed ? translate("dashboard:agentTaskFailed") : translate("dashboard:agentTaskPending"))
                     : (isCompleted ? translate("dashboard:taskCompleted") :
+                       isPartial ? translate("common:partial") :
                        isRunning ? translate("dashboard:taskRunning") :
                        isFailed ? translate("common:taskFailed") : translate("dashboard:taskPending"));
 

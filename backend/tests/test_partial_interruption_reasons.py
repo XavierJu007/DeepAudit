@@ -304,3 +304,58 @@ async def test_auto_resume_skipped_failed_node_records_reason_warning(tmp_path, 
         assert any("Upstream HTTP 502 Bad Gateway" in w for w in orch.warnings)
     finally:
         orch.index.close()
+
+
+async def test_partial_and_budget_exhausted_persist_as_partial_status_and_progress():
+    engine, factory, task_id = await _make_db()
+    try:
+        for outcome in ("partial", "budget_exhausted"):
+            snap = _make_snapshot(
+                task_id,
+                status=outcome,
+                total_tokens=4200,
+                slices_completed=2,
+                slices_total=19,
+            )
+            await sync_pipeline_state(factory, task_id, snap)
+            async with factory() as db:
+                row = await db.get(AgentTask, task_id)
+                assert row.status == AgentTaskStatus.PARTIAL
+                assert row.completed_at is not None
+                assert row.progress_percentage == 10.5
+    finally:
+        await engine.dispose()
+
+
+def test_agent_task_response_normalizes_legacy_completed_incomplete_rows():
+    from datetime import UTC, datetime
+    from app.api.v1.endpoints.agent_tasks import AgentTaskResponse
+
+    now = datetime.now(UTC)
+    resp = AgentTaskResponse(
+        id="legacy-1",
+        project_id="proj-1",
+        status=AgentTaskStatus.COMPLETED,
+        engine_version="v2",
+        slices_completed=2,
+        slices_total=19,
+        progress_percentage=100.0,
+        error_message="Token budget exhausted",
+        created_at=now,
+    )
+    assert resp.status == AgentTaskStatus.PARTIAL
+    assert resp.progress_percentage == 10.5
+
+    # Cleanly completed v2 task must remain completed at 100%.
+    clean = AgentTaskResponse(
+        id="clean-1",
+        project_id="proj-1",
+        status=AgentTaskStatus.COMPLETED,
+        engine_version="v2",
+        slices_completed=5,
+        slices_total=5,
+        progress_percentage=100.0,
+        created_at=now,
+    )
+    assert clean.status == AgentTaskStatus.COMPLETED
+    assert clean.progress_percentage == 100.0

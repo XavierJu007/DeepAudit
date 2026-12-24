@@ -155,7 +155,7 @@ export default function ProjectDetail() {
       .filter((t: AuditTask) => t.status === 'completed')
       .sort((a: AuditTask, b: AuditTask) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
     const completedAgentTasks = agentTasks
-      .filter((t: AgentTask) => t.status === 'completed')
+      .filter((t: AgentTask) => t.status === 'completed' || t.status === 'partial')
       .sort((a: AgentTask, b: AgentTask) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
     const limitedAuditTasks = completedAuditTasks.slice(0, ISSUES_MAX_TASKS);
@@ -505,7 +505,9 @@ export default function ProjectDetail() {
     const config =
       status === 'completed'
         ? { text: 'text-emerald-700 dark:text-emerald-400', dot: 'bg-emerald-500', label: translate("common:complete") }
-        : status === 'running'
+        : status === 'partial'
+          ? { text: 'text-amber-700 dark:text-amber-400', dot: 'bg-amber-500', label: translate("common:partial") }
+          : status === 'running'
           ? { text: 'text-sky-700 dark:text-sky-400', dot: 'bg-sky-500', label: translate("common:running") }
           : status === 'failed'
             ? { text: 'text-rose-700 dark:text-rose-400', dot: 'bg-rose-500', label: translate("common:failed") }
@@ -523,6 +525,7 @@ export default function ProjectDetail() {
   const getStatusIcon = (status: string) => {
     switch (status) {
       case 'completed': return <CheckCircle className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />;
+      case 'partial': return <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
       case 'running': return <Activity className="w-4 h-4 text-sky-700 dark:text-sky-400" />;
       case 'failed': return <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />;
       case 'cancelled': return <XCircle className="w-4 h-4 text-muted-foreground" />;
