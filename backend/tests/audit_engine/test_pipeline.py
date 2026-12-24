@@ -405,6 +405,8 @@ async def test_golden_pipeline_and_eval_adapter(resources, monkeypatch):
     assert states[1].blackboard_notes["defense_primitives"]["bind-id"] == DEFENSE
     assert "QueryBuilder.fetch_by_id" in result.blackboard_notes["function_summaries"]
     assert all(f.critic_verdict is None for f in states[2].findings)
+    from app.services.audit_engine.sandbox.models import SandboxProfile
+
     assert result.coverage.model_dump() == dict(
         slices_total=1,
         slices_completed=1,
@@ -413,6 +415,16 @@ async def test_golden_pipeline_and_eval_adapter(resources, monkeypatch):
         signals_triaged=len(result.signals),
         findings_confirmed=1,
         findings_rejected_fp=1,
+        degraded=False,
+        degraded_reason=None,
+        engine_selection=dict(
+            requested_profile="base",
+            actual_profile="base",
+            selected_image=SandboxProfile.BASE.image,
+            build_command=None,
+            degraded=False,
+            degraded_reason=None,
+        ),
     )
     by_id = {f.finding_id: f for f in result.findings}
     assert set(by_id) == {"department", "safe-id"} and all(

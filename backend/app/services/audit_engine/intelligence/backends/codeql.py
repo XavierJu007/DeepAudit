@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import logging
 import re
+import tarfile
 import time
 from collections.abc import Iterator
+from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 import regex
 
 from ...blackboard.models import SastSignal
 from ...sandbox import SandboxProtocol
+from ...sandbox.analysis_cache import AnalysisCacheManager
 from ...sast.normalizer import _sarif_path, normalize_sarif
 from ...sast.runner import check_result
 from ._codeql_models import LANGUAGE_IDS, MODEL_PACK, compile_mad_extension_pack, pack_language
@@ -25,9 +31,12 @@ from .base import (
     language_name,
 )
 
+logger = logging.getLogger(__name__)
+
 _ROOT = "/work/.codeql"
 _DATABASES = ".codeql/databases.json"
 _SARIF = ".codeql/results.sarif"
+_CACHE_BUNDLE = ".codeql/cache_bundle.tar.gz"
 _EMPTY_REPORT = '{"version":"2.1.0","runs":[]}'
 _COMPILED = {"cpp", "csharp", "java-kotlin", "go"}
 
@@ -129,6 +138,37 @@ def _sarif_paths(report: dict, warnings: list[str]) -> Iterator[tuple[list[FlowS
             warnings.append(f"Skipped {skipped} incomplete or unlocated CodeQL thread flow(s).")
 
 
+def _validate_cache_bundle(payload: bytes) -> bool:
+    """Reject tar bundles containing unsafe paths or non-regular/non-dir entries."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+            members = archive.getmembers()
+    except (tarfile.TarError, OSError, ValueError):
+        return False
+    if not members:
+        return False
+    for member in members:
+        if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+            return False
+        raw_name = member.name
+        parsed = PurePosixPath(raw_name)
+        if (
+            not parsed.parts
+            or parsed.is_absolute()
+            or ".." in parsed.parts
+            or "\\" in raw_name
+            or "\x00" in raw_name
+            or parsed.parts[0] != ".codeql"
+            or (
+                len(parsed.parts) >= 2
+                and parsed.parts[1] != "databases.json"
+                and not parsed.parts[1].startswith("db_")
+            )
+        ):
+            return False
+    return True
+
+
 class CodeQLBackend(TaintBackend):
     name = "codeql"
     binaries = ("codeql",)
@@ -138,6 +178,32 @@ class CodeQLBackend(TaintBackend):
         "Security license with Code Security entitlement. "
         "https://github.com/github/codeql-cli-binaries/blob/main/LICENSE.md"
     )
+
+    def __init__(
+        self,
+        *,
+        cache_manager: AnalysisCacheManager | None = None,
+        project_id: str = "",
+        source_tree_hash: str | None = None,
+    ) -> None:
+        self.cache_manager = cache_manager
+        self.project_id = project_id
+        self.source_tree_hash = source_tree_hash
+
+    async def _detect_version(self, sandbox: SandboxProtocol) -> str:
+        try:
+            run = await sandbox.exec(
+                ["codeql", "--version", "--format=terse"], workdir=_ROOT, timeout=5
+            )
+        except (OSError, RuntimeError):
+            return "unknown"
+        if run.exit_code != 0 or run.timed_out:
+            return "unknown"
+        for line in run.stdout.splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped
+        return "unknown"
 
     async def build(
         self,
@@ -158,6 +224,49 @@ class CodeQLBackend(TaintBackend):
                 result.warnings.append("No supported CodeQL database languages were detected.")
             if "kotlin" in names:
                 result.warnings.append("CodeQL no-build Java extraction excludes Kotlin source.")
+
+            use_cache = bool(ids and self.cache_manager is not None and self.source_tree_hash)
+            engine_version = "unknown"
+            query_pack_hash = ""
+            if use_cache:
+                assert self.cache_manager is not None and self.source_tree_hash is not None
+                query_pack_hash = hashlib.sha256(",".join(ids).encode("utf-8")).hexdigest()
+                engine_version = await self._detect_version(sandbox)
+                try:
+                    hit = self.cache_manager.lookup(
+                        self.name,
+                        engine_version,
+                        self.source_tree_hash,
+                        query_pack_hash=query_pack_hash,
+                        project_id=self.project_id,
+                    )
+                    if hit is not None:
+                        payload = hit.read_bytes()
+                        if not _validate_cache_bundle(payload):
+                            raise ValueError("Invalid CodeQL cache bundle")
+                        await sandbox.write_work_file(_CACHE_BUNDLE, payload)
+                        try:
+                            unpack = await sandbox.exec(
+                                ["tar", "-xzf", f"/work/{_CACHE_BUNDLE}", "-C", "/work"],
+                                workdir=_ROOT,
+                                timeout=timeout,
+                            )
+                            check_result("CodeQL cache restore", unpack)
+                            restored = json.loads(await sandbox.read_work_file(_DATABASES))
+                            if not isinstance(restored, list) or sorted(restored) != ids:
+                                raise ValueError("Restored CodeQL manifest mismatch")
+                        finally:
+                            await sandbox.exec(
+                                ["rm", "-f", f"/work/{_CACHE_BUNDLE}"],
+                                workdir=_ROOT,
+                                timeout=10,
+                            )
+                        result.built = True
+                        return
+                except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+                    logger.warning("CodeQL analysis cache restore skipped: %s", exc)
+                    await sandbox.write_work_file(_DATABASES, "[]")
+
             ready = []
             for lang in ids:
                 cmd = [
@@ -213,6 +322,43 @@ class CodeQLBackend(TaintBackend):
                 ready.append(lang)
                 await sandbox.write_work_file(_DATABASES, json.dumps(ready))
                 result.built = True
+
+            if use_cache and ready == ids:
+                assert self.cache_manager is not None and self.source_tree_hash is not None
+                try:
+                    pack_cmd = [
+                        "tar",
+                        "-czf",
+                        f"/work/{_CACHE_BUNDLE}",
+                        "-C",
+                        "/work",
+                        _DATABASES,
+                        *(f".codeql/db_{lang}" for lang in ready),
+                    ]
+                    pack_run = await sandbox.exec(pack_cmd, workdir=_ROOT, timeout=timeout)
+                    check_result("CodeQL cache archive", pack_run)
+                    payload = await sandbox.read_work_file(_CACHE_BUNDLE)
+                    if payload:
+                        self.cache_manager.store_bytes(
+                            self.name,
+                            engine_version,
+                            self.source_tree_hash,
+                            payload,
+                            filename="codeql_dbs.tar.gz",
+                            query_pack_hash=query_pack_hash,
+                            project_id=self.project_id,
+                        )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("CodeQL analysis cache store skipped: %s", exc)
+                finally:
+                    try:
+                        await sandbox.exec(
+                            ["rm", "-f", f"/work/{_CACHE_BUNDLE}"],
+                            workdir=_ROOT,
+                            timeout=10,
+                        )
+                    except (OSError, RuntimeError):
+                        pass
 
         return await self._run(sandbox, timeout, create)
 

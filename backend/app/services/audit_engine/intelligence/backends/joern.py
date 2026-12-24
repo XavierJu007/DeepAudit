@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import operator
 from pathlib import Path
 from string import Template
 
 from ...sandbox import SandboxProtocol
+from ...sandbox.analysis_cache import AnalysisCacheManager
 from ...sast.normalizer import make_signal
 from ...sast.runner import REPORT_BYTES, check_result
 from ..languages import EXTENSIONS
@@ -24,7 +27,10 @@ from .base import (
     language_name,
 )
 
+logger = logging.getLogger(__name__)
+
 _CPG = "/work/.joern/cpg.bin"
+_CPG_REL = ".joern/cpg.bin"
 _START = "__DEEPAUDIT_JOERN_JSON_START__"
 _END = "__DEEPAUDIT_JOERN_JSON_END__"
 _FRONTENDS = {
@@ -191,6 +197,30 @@ class JoernBackend(TaintBackend):
     license_notice = "Joern is licensed under the Apache License 2.0."
     binaries = ("joern-parse", "joern")
 
+    def __init__(
+        self,
+        *,
+        cache_manager: AnalysisCacheManager | None = None,
+        project_id: str = "",
+        source_tree_hash: str | None = None,
+    ) -> None:
+        self.cache_manager = cache_manager
+        self.project_id = project_id
+        self.source_tree_hash = source_tree_hash
+
+    async def _detect_version(self, sandbox: SandboxProtocol) -> str:
+        try:
+            run = await sandbox.exec(["joern", "--version"], workdir="/work", timeout=5)
+        except (OSError, RuntimeError):
+            return "unknown"
+        if run.exit_code != 0 or run.timed_out:
+            return "unknown"
+        for line in run.stdout.splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped
+        return "unknown"
+
     async def build(
         self,
         sandbox: SandboxProtocol,
@@ -201,11 +231,43 @@ class JoernBackend(TaintBackend):
             frontends = {_FRONTENDS.get(language_name(lang)) for lang in languages}
             cmd = ["joern-parse", "/workspace", "-o", _CPG]
             if len(frontends) == 1 and None not in frontends:
-                cmd.extend(["--language", frontends.pop()])
+                cmd.extend(["--language", next(iter(frontends))])
             elif len(frontends) > 1:
                 result.warnings.append(
                     "Joern auto-detection selects one frontend for this mixed-language CPG."
                 )
+
+            use_cache = bool(self.cache_manager is not None and self.source_tree_hash)
+            engine_version = "unknown"
+            query_pack_hash = ""
+            if use_cache:
+                assert self.cache_manager is not None and self.source_tree_hash is not None
+                query_pack_hash = hashlib.sha256(
+                    ",".join(sorted(f for f in frontends if f)).encode("utf-8")
+                ).hexdigest()
+                engine_version = await self._detect_version(sandbox)
+                try:
+                    hit = self.cache_manager.lookup(
+                        self.name,
+                        engine_version,
+                        self.source_tree_hash,
+                        query_pack_hash=query_pack_hash,
+                        project_id=self.project_id,
+                    )
+                    if hit is not None:
+                        payload = hit.read_bytes()
+                        if payload:
+                            await sandbox.write_work_file(_CPG_REL, payload)
+                            await sandbox.exec(
+                                ["rm", "-f", "/work/.joern/building"],
+                                workdir="/work",
+                                timeout=10,
+                            )
+                            result.built = True
+                            return
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("Joern analysis cache restore skipped: %s", exc)
+
             # A killed parser can leave a partially written binary.
             await sandbox.write_work_file(".joern/building", "")
             check_result(
@@ -214,6 +276,23 @@ class JoernBackend(TaintBackend):
             check_result("Joern CPG", await sandbox.exec(["test", "-s", _CPG]))
             check_result("Joern build marker", await sandbox.exec(["rm", "/work/.joern/building"]))
             result.built = True
+
+            if use_cache:
+                assert self.cache_manager is not None and self.source_tree_hash is not None
+                try:
+                    payload = await sandbox.read_work_file(_CPG_REL)
+                    if payload:
+                        self.cache_manager.store_bytes(
+                            self.name,
+                            engine_version,
+                            self.source_tree_hash,
+                            payload,
+                            filename="cpg.bin",
+                            query_pack_hash=query_pack_hash,
+                            project_id=self.project_id,
+                        )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("Joern analysis cache store skipped: %s", exc)
 
         return await self._run(sandbox, timeout, parse)
 

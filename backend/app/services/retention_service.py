@@ -17,6 +17,7 @@ from app.models.audit import AuditIssue, AuditTask
 from app.models.audit_log import SecurityAuditLog
 from app.models.project import Project, ProjectMember
 from app.models.user import User
+from app.services.audit_engine.sandbox.analysis_cache import AnalysisCacheManager
 from app.services.audit_log_service import record_audit_event
 from app.services.zip_storage import stage_project_zip_deletions
 from sqlalchemy import and_, delete, func, select
@@ -251,8 +252,12 @@ async def execute_retention(
     else:
         await db.commit()
 
+    cache_purge = AnalysisCacheManager().purge_expired()
+
     return {
         "deleted": deleted,
         "total_deleted": total_deleted,
         "thresholds": thresholds,
+        "analysis_cache_deleted_entries": cache_purge["deleted_entries"],
+        "analysis_cache_freed_bytes": cache_purge["freed_bytes"],
     }

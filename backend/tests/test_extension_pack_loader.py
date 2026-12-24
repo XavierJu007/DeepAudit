@@ -80,6 +80,8 @@ def test_unset_env_returns_inert_default_pack(monkeypatch):
     assert pack.status_summary() == {
         "pack_loaded": False,
         "pack_id": None,
+        "core_version": None,
+        "compatible": True,
         "prompt_override_count": 0,
         "external_rule_count": 0,
     }
@@ -123,6 +125,8 @@ def test_public_sample_pack_loads_strictly_and_sanitizes_summary():
     assert summary == {
         "pack_loaded": True,
         "pack_id": "shadowlens-sample-pack",
+        "core_version": None,
+        "compatible": True,
         "prompt_override_count": 1,
         "external_rule_count": 2,
     }
@@ -162,6 +166,8 @@ prompts:
     assert pack.status_summary() == {
         "pack_loaded": True,
         "pack_id": "test-prompts",
+        "core_version": None,
+        "compatible": True,
         "prompt_override_count": 2,
         "external_rule_count": 0,
     }

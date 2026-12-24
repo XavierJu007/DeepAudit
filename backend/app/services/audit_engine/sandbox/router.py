@@ -13,6 +13,18 @@ class SandboxImageSelection:
     profile: SandboxProfile
     fallback_notice: str | None = None
     selected_image: str | None = None
+    requested_profile: SandboxProfile | None = None
+    actual_profile: SandboxProfile | None = None
+    degraded: bool = False
+    degraded_reason: str | None = None
+    build_command: str | None = None
+    published_image: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.requested_profile is None:
+            object.__setattr__(self, "requested_profile", self.profile)
+        if self.actual_profile is None:
+            object.__setattr__(self, "actual_profile", self.profile)
 
     @property
     def image(self) -> str:
@@ -66,7 +78,21 @@ class SandboxImageRouter:
         if engine_mode == "deep_codeql":
             build += " --with-codeql"
         hint = f"Pull {published} or run" if published else "Run"
+        notice = (
+            f"Using {SandboxProfile.BASE.image}. {hint} {build} to enable {features} "
+            f"({profile.image})."
+        )
+        reason = (
+            f"Requested sandbox profile '{profile.value}' ({profile.image}) is not available "
+            f"locally; fell back to '{SandboxProfile.BASE.value}' ({SandboxProfile.BASE.image})."
+        )
         return SandboxImageSelection(
             SandboxProfile.BASE,
-            f"Using {SandboxProfile.BASE.image}. {hint} {build} to enable {features} ({profile.image}).",
+            notice,
+            requested_profile=profile,
+            actual_profile=SandboxProfile.BASE,
+            degraded=True,
+            degraded_reason=reason,
+            build_command=build,
+            published_image=published,
         )

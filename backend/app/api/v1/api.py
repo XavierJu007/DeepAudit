@@ -12,6 +12,7 @@ from app.api.v1.endpoints import (
     rules,
     scan,
     ssh_keys,
+    system_health,
     tasks,
     users,
 )
@@ -30,3 +31,4 @@ api_router.include_router(rules.router, prefix="/rules", tags=["rules"])
 api_router.include_router(agent_tasks.router, prefix="/agent-tasks", tags=["agent-tasks"])
 api_router.include_router(ssh_keys.router, prefix="/ssh-keys", tags=["ssh-keys"])
 api_router.include_router(audit_logs.router, prefix="/audit-logs", tags=["audit-logs"])
+api_router.include_router(system_health.router, prefix="/system", tags=["system"])

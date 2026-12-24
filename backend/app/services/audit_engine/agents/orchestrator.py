@@ -265,6 +265,9 @@ class AuditOrchestrator:
         self.custom_rules = None
         self.taint_backend = None
         self.taint_ready = False
+        self.engine_selection: dict | None = None
+        self.degraded = False
+        self.degraded_reason: str | None = None
         self.p0_signals: set[str] = set()
         self.budget_limited = False
         self.partial = False
@@ -334,6 +337,9 @@ class AuditOrchestrator:
             signals_triaged=sum(s["triage_status"] != "pending" for s in signals),
             findings_confirmed=sum(f["verification_status"] == "confirmed" for f in findings),
             findings_rejected_fp=sum(f["critic_verdict"] == "rejected_fp" for f in findings),
+            degraded=self.degraded,
+            degraded_reason=self.degraded_reason,
+            engine_selection=deepcopy(self.engine_selection),
         )
         accepted = [f for f in findings if f["critic_verdict"] in {"accepted", "downgraded"}]
         deductions = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 1}
@@ -511,7 +517,31 @@ class AuditOrchestrator:
                 selection = await asyncio.to_thread(
                     SandboxImageRouter().route, languages, self.config.engine_mode
                 )
-                if selection.fallback_notice:
+                requested = selection.requested_profile or selection.profile
+                actual = selection.actual_profile or selection.profile
+                self.engine_selection = {
+                    "requested_profile": requested.value,
+                    "actual_profile": actual.value,
+                    "selected_image": selection.image,
+                    "build_command": selection.build_command,
+                    "degraded": bool(selection.degraded),
+                    "degraded_reason": selection.degraded_reason,
+                }
+                self.degraded = bool(selection.degraded)
+                self.degraded_reason = selection.degraded_reason
+                if selection.degraded:
+                    notice = (
+                        selection.fallback_notice
+                        or selection.degraded_reason
+                        or f"Sandbox degraded from {requested.value} to {actual.value}."
+                    )
+                    await self._warn(notice)
+                    if self.config.require_engine:
+                        raise RuntimeError(
+                            f"Required engine profile '{requested.value}' is unavailable "
+                            f"({selection.degraded_reason or notice})"
+                        )
+                elif selection.fallback_notice:
                     await self._warn(selection.fallback_notice)
                 sandbox = PersistentSandbox(
                     SandboxSpec(
@@ -528,6 +558,8 @@ class AuditOrchestrator:
                 await sandbox.start(self.root)
                 self.sandbox = sandbox
             except (DockerException, OSError, RuntimeError) as exc:
+                if self.config.require_engine and self.degraded:
+                    raise
                 await self._warn(f"Sandbox unavailable. Continuing with the source index. {exc}")
         lsp = LSPBridge(self.sandbox, primary_languages=languages if self.sandbox else [])
         stack.push_async_callback(lsp.close)

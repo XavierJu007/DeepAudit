@@ -49,6 +49,7 @@ class AuditPipelineConfig(BaseModel):
     max_auto_retries: int = Field(1, ge=0, le=3)
     raise_on_error: bool = False
     automatic_resume: bool = False
+    require_engine: bool = False
 
     @field_validator("timeout_seconds", mode="before")
     @classmethod
@@ -110,6 +111,9 @@ class AuditCoverage(BaseModel):
     signals_triaged: int = 0
     findings_confirmed: int = 0
     findings_rejected_fp: int = 0
+    degraded: bool = False
+    degraded_reason: str | None = None
+    engine_selection: dict | None = None
 
 
 class AuditUsage(TokenTotals):

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -40,6 +41,107 @@ ALLOWED_PROMPT_ROLES: frozenset[str] = frozenset(
 
 _ALLOWED_PROMPT_MODES: frozenset[str] = frozenset({"append", "replace"})
 _YAML_SUFFIXES: frozenset[str] = frozenset({".yml", ".yaml"})
+_VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+][0-9A-Za-z.-]+)?$")
+_WILDCARD_RE = re.compile(r"^v?(\d+)(?:\.(\d+|\*|x|X))?(?:\.(\d+|\*|x|X))?$")
+_CLAUSE_OP_RE = re.compile(r"^(>=|<=|!=|==|=|>|<|\^|~)\s*(.+)$")
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, int, int] | None:
+    match = _VERSION_RE.match(raw.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0))
+
+
+def _parse_version_parts(raw: str) -> tuple[int, int | None, int | None] | None:
+    match = _VERSION_RE.match(raw.strip())
+    if not match:
+        return None
+    minor = int(match.group(2)) if match.group(2) is not None else None
+    patch = int(match.group(3)) if match.group(3) is not None else None
+    return (int(match.group(1)), minor, patch)
+
+
+def _current_core_version() -> str:
+    from app.core.config import settings as app_settings
+
+    value = getattr(app_settings, "SHADOWLENS_CORE_VERSION", None) or getattr(
+        app_settings, "APP_VERSION", "1.0.0"
+    )
+    return str(value).strip() or "1.0.0"
+
+
+def _evaluate_clause(core: tuple[int, int, int], clause: str) -> bool:
+    token = clause.strip()
+    if not token:
+        raise ExternalPackError("External pack manifest 'core_version' constraint is invalid")
+    if token in {"*", "x", "X"}:
+        return True
+
+    op_match = _CLAUSE_OP_RE.match(token)
+    if op_match:
+        op, rhs = op_match.group(1), op_match.group(2).strip()
+        parts = _parse_version_parts(rhs)
+        if parts is None:
+            raise ExternalPackError("External pack manifest 'core_version' constraint is invalid")
+        major, minor, patch = parts
+        target = (major, minor or 0, patch or 0)
+        if op == ">=":
+            return core >= target
+        if op == "<=":
+            return core <= target
+        if op == ">":
+            return core > target
+        if op == "<":
+            return core < target
+        if op in {"==", "="}:
+            return core == target
+        if op == "!=":
+            return core != target
+        if op == "^":
+            if major > 0:
+                upper = (major + 1, 0, 0)
+            elif minor is not None and minor > 0:
+                upper = (0, minor + 1, 0)
+            elif patch is not None:
+                upper = (0, 0, patch + 1)
+            elif minor is not None:
+                upper = (0, 1, 0)
+            else:
+                upper = (1, 0, 0)
+            return target <= core < upper
+        if op == "~":
+            upper = (major + 1, 0, 0) if minor is None else (major, minor + 1, 0)
+            return target <= core < upper
+
+    wildcard_match = _WILDCARD_RE.match(token)
+    if wildcard_match:
+        g1, g2, g3 = wildcard_match.groups()
+        if any(part in {"*", "x", "X"} for part in (g2, g3)):
+            if g2 in {"*", "x", "X"} and g3 is not None and g3 not in {"*", "x", "X"}:
+                raise ExternalPackError(
+                    "External pack manifest 'core_version' constraint is invalid"
+                )
+            if core[0] != int(g1):
+                return False
+            if g2 is not None and g2 not in {"*", "x", "X"} and core[1] != int(g2):
+                return False
+            return True
+
+    exact = _parse_version_tuple(token)
+    if exact is None:
+        raise ExternalPackError("External pack manifest 'core_version' constraint is invalid")
+    return core == exact
+
+
+def _check_core_version_constraint(constraint: str, core_version: str) -> bool:
+    core = _parse_version_tuple(core_version)
+    if core is None:
+        raise ExternalPackError("Unable to parse current core version")
+    clauses = constraint.split(",")
+    if not clauses or any(not item.strip() for item in clauses):
+        raise ExternalPackError("External pack manifest 'core_version' constraint is invalid")
+    return all(_evaluate_clause(core, item) for item in clauses)
 
 
 class ExternalPackError(ValueError):
@@ -90,6 +192,8 @@ class ExternalPack:
         pack_id: str | None = None,
         version: str | None = None,
         enabled: bool = False,
+        core_version: str | None = None,
+        compatible: bool = True,
         mask_rule_ids: bool = True,
         prompts: dict[str, PromptOverride] | None = None,
         rules: tuple[ExternalRuleFile, ...] = (),
@@ -99,6 +203,8 @@ class ExternalPack:
         self.pack_id = pack_id
         self.version = version
         self.enabled = enabled
+        self.core_version = core_version
+        self.compatible = compatible
         self.mask_rule_ids = mask_rule_ids
         self._prompts: dict[str, PromptOverride] = dict(prompts or {})
         self._rules: tuple[ExternalRuleFile, ...] = tuple(rules)
@@ -111,6 +217,8 @@ class ExternalPack:
         pack_id: str | None = None,
         version: str | None = None,
         enabled: bool = False,
+        core_version: str | None = None,
+        compatible: bool = True,
         warnings: tuple[str, ...] = (),
     ) -> ExternalPack:
         return cls(
@@ -118,6 +226,8 @@ class ExternalPack:
             pack_id=pack_id,
             version=version,
             enabled=enabled,
+            core_version=core_version,
+            compatible=compatible,
             mask_rule_ids=True,
             prompts={},
             rules=(),
@@ -152,6 +262,8 @@ class ExternalPack:
         return {
             "pack_loaded": self.loaded,
             "pack_id": self.pack_id,
+            "core_version": self.core_version,
+            "compatible": self.compatible,
             "prompt_override_count": len(self._prompts),
             "external_rule_count": len(self._rules),
         }
@@ -250,7 +362,7 @@ def _validate_rule_yaml(engine: Literal["semgrep", "ast_grep"], content: str) ->
             raise ExternalPackError("ast-grep rule document requires id, language, and rule")
 
 
-def _load_pack_strict(raw_dir: str) -> ExternalPack:
+def _load_pack_strict(raw_dir: str, *, fail_closed: bool = False) -> ExternalPack:
     try:
         pack_root = Path(raw_dir).resolve(strict=True)
     except OSError as exc:
@@ -289,6 +401,37 @@ def _load_pack_strict(raw_dir: str) -> ExternalPack:
         raise ExternalPackError("External pack manifest 'enabled' must be a boolean")
     if not enabled:
         return ExternalPack.inert(pack_id=pack_id, version=version, enabled=False)
+
+    raw_core_version = manifest.get("core_version")
+    core_version: str | None = None
+    if raw_core_version is not None:
+        if (
+            not isinstance(raw_core_version, str)
+            or not raw_core_version.strip()
+            or any(ch in raw_core_version for ch in "\r\n\x00")
+        ):
+            raise ExternalPackError(
+                "External pack manifest 'core_version' must be a non-empty string"
+            )
+        core_version = raw_core_version.strip()
+        current_version = _current_core_version()
+        if not _check_core_version_constraint(core_version, current_version):
+            reason = (
+                f"core_version '{core_version}' is incompatible with core version "
+                f"'{current_version}'"
+            )
+            if fail_closed:
+                raise ExternalPackError(reason)
+            warning = f"External pack disabled ({reason}); using built-in defaults."
+            logger.warning("%s", warning)
+            return ExternalPack.inert(
+                pack_id=pack_id,
+                version=version,
+                enabled=True,
+                core_version=core_version,
+                compatible=False,
+                warnings=(warning,),
+            )
 
     # Parse prompt overrides
     raw_prompts = manifest.get("prompts")
@@ -366,6 +509,8 @@ def _load_pack_strict(raw_dir: str) -> ExternalPack:
         pack_id=pack_id,
         version=version,
         enabled=True,
+        core_version=core_version,
+        compatible=True,
         mask_rule_ids=mask_rule_ids,
         prompts=prompts,
         rules=tuple(loaded_rules),
@@ -379,7 +524,7 @@ def load_external_pack(settings: PackSettings | None = None) -> ExternalPack:
     if not pack_dir:
         return ExternalPack.inert()
     try:
-        return _load_pack_strict(pack_dir)
+        return _load_pack_strict(pack_dir, fail_closed=cfg.SHADOWLENS_PACK_FAIL_CLOSED)
     except ExternalPackError as exc:
         if cfg.SHADOWLENS_PACK_FAIL_CLOSED:
             raise

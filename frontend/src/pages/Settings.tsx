@@ -6,8 +6,9 @@
 import { useTranslation } from "react-i18next";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DatabaseManager } from "@/components/database/DatabaseManager";
+import { EngineDoctorPanel } from "@/components/system/EngineDoctorPanel";
 import { SystemConfig } from "@/components/system/SystemConfig";
-import { Settings, Database, Terminal } from "lucide-react";
+import { Settings, Database, Terminal, Stethoscope } from "lucide-react";
 
 export default function SettingsPage() {
   const { t: translate } = useTranslation();
@@ -40,6 +41,13 @@ export default function SettingsPage() {
               <Database className="w-3.5 h-3.5" />
               {translate("system:personalData")}
             </TabsTrigger>
+            <TabsTrigger
+              value="doctor"
+              className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
+            >
+              <Stethoscope className="w-3.5 h-3.5" />
+              {translate("system:engineDoctor")}
+            </TabsTrigger>
           </TabsList>
 
           {/* System Config */}
@@ -50,6 +58,11 @@ export default function SettingsPage() {
           {/* Data Management */}
           <TabsContent value="data" className="space-y-6">
             <DatabaseManager />
+          </TabsContent>
+
+          {/* Engine Doctor */}
+          <TabsContent value="doctor" className="space-y-6">
+            <EngineDoctorPanel />
           </TabsContent>
         </Tabs>
       </div>
