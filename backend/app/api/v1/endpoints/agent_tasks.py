@@ -132,6 +132,7 @@ class AgentTaskCreate(BaseModel):
     token_budget: int | None = Field(None, ge=0)
     max_cost_usd: float | None = Field(default=None, ge=0)
     timeout_seconds: int | None = Field(None, ge=0, le=86400)
+    auto_dual_proof: bool = False
 
     @field_validator("audit_profile")
     @classmethod
@@ -754,6 +755,7 @@ async def create_agent_task(
         token_budget=request.token_budget or null(),
         max_cost_usd=request.max_cost_usd if request.max_cost_usd is not None else null(),
         timeout_seconds=request.timeout_seconds or null(),
+        audit_plan={"auto_dual_proof": True} if request.auto_dual_proof else None,
         security_score=None,
         created_by=current_user.id,
     )

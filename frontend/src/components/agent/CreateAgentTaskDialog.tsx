@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { Bot, FolderOpen, GitBranch, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import { FileUploadField } from "@/components/ui/FileUploadField";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -69,6 +70,7 @@ function Configuration({
   const [targets, setTargets] = useState("");
   const [patterns, setPatterns] = useState(excludes.join("\n"));
   const [files, setFiles] = useState(initialTargetFile || "");
+  const [autoDualProof, setAutoDualProof] = useState(false);
   const [filePicker, setFilePicker] = useState(false);
   const [saving, setSaving] = useState(false);
   const prevProjectIdRef = useRef<string | undefined>(initialProjectId);
@@ -130,6 +132,7 @@ function Configuration({
         exclude_patterns: lines(patterns),
         target_files: targetFiles.length ? targetFiles : undefined,
         target_vulnerabilities: vulnerabilities.length ? vulnerabilities : undefined,
+        ...(autoDualProof ? { auto_dual_proof: true } : {}),
       });
       close();
       navigate(`/agent-audit/${task.id}`);
@@ -248,6 +251,25 @@ function Configuration({
               <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
               {translate("agent:selectProjectFiles")}
             </Button>
+            <label className="flex cursor-pointer items-start gap-2.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+              <ChoiceIndicator
+                type="checkbox"
+                checked={autoDualProof}
+                disabled={saving}
+                onChange={e => setAutoDualProof(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span className="space-y-0.5">
+                <span className="block font-medium text-foreground">
+                  {translate("agent:autoDualProofLabel", { defaultValue: "Auto dual-proof verification" })}
+                </span>
+                <span className="block leading-relaxed">
+                  {translate("agent:autoDualProofDescription", {
+                    defaultValue: "Run each PoC before and after patch inside the isolated sandbox (opt-in, up to 5 confirmed findings with PoC and patch).",
+                  })}
+                </span>
+              </span>
+            </label>
           </div>
         </details>
       </div>

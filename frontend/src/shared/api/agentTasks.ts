@@ -182,6 +182,7 @@ export interface AgentFinding {
   is_verified: boolean;
   has_poc: boolean;
   poc_code: string | null;
+  poc_script?: string | null;
 
   suggestion: string | null;
   fix_code: string | null;
@@ -254,6 +255,7 @@ export interface CreateAgentTaskRequest {
   token_budget?: number;
   max_cost_usd?: number | null;
   timeout_seconds?: number;
+  auto_dual_proof?: boolean;
 }
 
 export interface AgentTaskSummary {

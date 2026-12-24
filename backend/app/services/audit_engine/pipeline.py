@@ -57,6 +57,7 @@ class AuditPipelineConfig(BaseModel):
     streaming_pipeline: bool = True
     enable_arbitration: bool = True
     enable_llm_summaries: bool = True
+    auto_dual_proof: bool = False
 
     @field_validator("timeout_seconds", mode="before")
     @classmethod

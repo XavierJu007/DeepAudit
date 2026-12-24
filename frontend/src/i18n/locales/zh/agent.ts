@@ -336,5 +336,7 @@ export default {
   "callChainHops": "{{count}} 跳",
   "callChainGuards": "{{count}} 处守卫",
   "callChainHopsHeading": "调用跳步",
-  "callChainGuardsHeading": "链路守卫"
+  "callChainGuardsHeading": "链路守卫",
+  "autoDualProofLabel": "自动双证验证",
+  "autoDualProofDescription": "在隔离沙箱中自动对修复前后执行 PoC 验证（可选，单任务最多 5 个同时具备 PoC 与补丁的确证发现）。"
 };

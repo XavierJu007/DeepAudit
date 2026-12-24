@@ -1535,6 +1535,7 @@ async def run_v2_task_worker(
                 else "sandbox",
                 "branch_name": task.branch_name,
                 "created_by": task.created_by,
+                "auto_dual_proof": bool((task.audit_plan or {}).get("auto_dual_proof", False)),
             }
 
         user_bundle = await _load_user_config_bundle(session_factory, task_meta["created_by"])
@@ -1690,6 +1691,7 @@ async def run_v2_task_worker(
                     target_vulnerabilities=task_meta["target_vulnerabilities"],
                     raise_on_error=True,
                     automatic_resume=automatic_resume,
+                    auto_dual_proof=task_meta["auto_dual_proof"],
                 )
                 await provider.run(
                     pipeline_cfg,

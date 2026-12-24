@@ -68,6 +68,13 @@ class PatchVerificationRun(Base):
     actor_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     source_tree_hash = Column(String(64), nullable=True)
     patch_sha256 = Column(String(64), nullable=True)
+    verification_mode = Column(
+        String(24), nullable=False, default="tests_only", server_default="tests_only"
+    )
+    poc_before_outcome = Column(String(32), nullable=True)
+    poc_after_outcome = Column(String(32), nullable=True)
+    poc_before_excerpt = Column(Text, nullable=True)
+    poc_after_excerpt = Column(Text, nullable=True)
     outcome = Column(String(48), nullable=False)
     exit_code = Column(Integer, nullable=True)
     duration_ms = Column(Integer, nullable=False, default=0, server_default="0")

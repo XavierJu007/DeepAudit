@@ -25,11 +25,22 @@ import type {
 const mockSendTaskControl = vi.fn();
 const mockGetTaskControlEvents = vi.fn();
 const mockVerifyProjectPatch = vi.fn();
+const mockVerifyDualProof = vi.fn();
+const mockExportTaskPatch = vi.fn();
 const mockGetProjectTestProfiles = vi.fn();
 const mockCreateProjectTestProfile = vi.fn();
 const mockDeleteProjectTestProfile = vi.fn();
 const mockUpdateAgentFinding = vi.fn();
 const mockGetAgentFindingReviews = vi.fn();
+const mockDownloadBlob = vi.fn();
+
+vi.mock("@/shared/utils/utils", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/shared/utils/utils")>();
+  return {
+    ...actual,
+    downloadBlob: (...args: unknown[]) => mockDownloadBlob(...args),
+  };
+});
 
 vi.mock("@/shared/api/researchWorkbench", async importOriginal => {
   const actual = await importOriginal<typeof import("@/shared/api/researchWorkbench")>();
@@ -38,6 +49,8 @@ vi.mock("@/shared/api/researchWorkbench", async importOriginal => {
     sendTaskControl: (...args: unknown[]) => mockSendTaskControl(...args),
     getTaskControlEvents: (...args: unknown[]) => mockGetTaskControlEvents(...args),
     verifyProjectPatch: (...args: unknown[]) => mockVerifyProjectPatch(...args),
+    verifyDualProof: (...args: unknown[]) => mockVerifyDualProof(...args),
+    exportTaskPatch: (...args: unknown[]) => mockExportTaskPatch(...args),
     getProjectTestProfiles: (...args: unknown[]) => mockGetProjectTestProfiles(...args),
     createProjectTestProfile: (...args: unknown[]) => mockCreateProjectTestProfile(...args),
     deleteProjectTestProfile: (...args: unknown[]) => mockDeleteProjectTestProfile(...args),
@@ -370,6 +383,185 @@ describe("FixDiffBlock patch verification", () => {
     await user.click(screen.getByRole("button", { name: "Hide logs" }));
     expect(screen.queryByText("42 passed [REDACTED]")).not.toBeInTheDocument();
   });
+
+  it("hides Dual-Proof PoC Verify when pocScript is empty or canVerify is false", () => {
+    const { rerender } = render(
+      <FixDiffBlock
+        filePath="src/auth.py"
+        fixDiff={sampleDiff}
+        projectId="proj-1"
+        canVerify
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Dual-Proof PoC Verify" })).not.toBeInTheDocument();
+
+    rerender(
+      <FixDiffBlock
+        filePath="src/auth.py"
+        fixDiff={sampleDiff}
+        pocScript="print('SHADOWLENS_VULN_CONFIRMED')"
+        projectId="proj-1"
+        canVerify={false}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Dual-Proof PoC Verify" })).not.toBeInTheDocument();
+  });
+
+  it("runs Dual-Proof verification, renders 3-step proof bar, and toggles redacted excerpts", async () => {
+    const user = userEvent.setup();
+    const poc = "print('SHADOWLENS_VULN_CONFIRMED')";
+    const run: PatchVerificationRun = {
+      id: "run-dp-1",
+      project_id: "proj-1",
+      finding_kind: "agent_finding",
+      finding_id: "f-dp-1",
+      task_id: "t-1",
+      profile_id: null,
+      profile_name: null,
+      actor_id: "u-1",
+      source_tree_hash: "def456",
+      patch_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      outcome: "VERIFIED_FIX",
+      verification_mode: "dual_proof",
+      poc_before_outcome: "BEFORE_VULNERABLE",
+      poc_after_outcome: "AFTER_BLOCKED",
+      poc_before_excerpt: "BEFORE: SHADOWLENS_VULN_CONFIRMED [REDACTED]",
+      poc_after_excerpt: "AFTER: SHADOWLENS_BLOCKED [REDACTED]",
+      exit_code: 0,
+      duration_ms: 2150,
+      summary: "Exploit reproduced before patch and blocked after patch.",
+      stdout_excerpt: null,
+      stderr_excerpt: null,
+      created_at: "2026-12-24T00:00:00Z",
+    };
+    mockVerifyDualProof.mockResolvedValue(run);
+
+    render(
+      <FixDiffBlock
+        filePath="src/auth.py"
+        fixDiff={sampleDiff}
+        pocScript={poc}
+        pocLanguage="python"
+        projectId="proj-1"
+        findingKind="agent_finding"
+        findingId="f-dp-1"
+        taskId="t-1"
+        canVerify
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Dual-Proof PoC Verify" }));
+
+    await waitFor(() => {
+      expect(mockVerifyDualProof).toHaveBeenCalledWith("proj-1", {
+        patch: sampleDiff,
+        poc_script: poc,
+        poc_language: "python",
+        finding_kind: "agent_finding",
+        finding_id: "f-dp-1",
+        task_id: "t-1",
+      });
+    });
+
+    expect(await screen.findByText("Verified fix")).toBeVisible();
+    const steps = screen.getAllByRole("listitem");
+    expect(steps).toHaveLength(3);
+    expect(steps[0]).toHaveTextContent("Before PoC");
+    expect(steps[0]).toHaveTextContent("Vulnerable");
+    expect(steps[1]).toHaveTextContent("Patch");
+    expect(steps[1]).toHaveTextContent("Applied");
+    expect(steps[2]).toHaveTextContent("After PoC / Tests");
+    expect(steps[2]).toHaveTextContent("Blocked");
+    expect(screen.queryByText("BEFORE: SHADOWLENS_VULN_CONFIRMED [REDACTED]")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show logs" }));
+    expect(screen.getByText("BEFORE: SHADOWLENS_VULN_CONFIRMED [REDACTED]")).toBeVisible();
+    expect(screen.getByText("AFTER: SHADOWLENS_BLOCKED [REDACTED]")).toBeVisible();
+  });
+
+  it("renders rose dot for FIX_INCOMPLETE and amber dot for POC_NOT_REPRODUCED", async () => {
+    const user = userEvent.setup();
+    const baseRun: PatchVerificationRun = {
+      id: "run-dp-2",
+      project_id: "proj-1",
+      finding_kind: "agent_finding",
+      finding_id: "f-dp-2",
+      task_id: "t-1",
+      profile_id: null,
+      profile_name: null,
+      actor_id: "u-1",
+      source_tree_hash: null,
+      patch_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      outcome: "FIX_INCOMPLETE",
+      verification_mode: "dual_proof",
+      poc_before_outcome: "BEFORE_VULNERABLE",
+      poc_after_outcome: "FIX_INCOMPLETE",
+      poc_before_excerpt: null,
+      poc_after_excerpt: null,
+      exit_code: 0,
+      duration_ms: 800,
+      summary: null,
+      stdout_excerpt: null,
+      stderr_excerpt: null,
+      created_at: "2026-12-24T00:00:00Z",
+    };
+    mockVerifyDualProof.mockResolvedValueOnce(baseRun).mockResolvedValueOnce({
+      ...baseRun,
+      outcome: "POC_NOT_REPRODUCED",
+      poc_before_outcome: "POC_NOT_REPRODUCED",
+      poc_after_outcome: null,
+    });
+
+    render(
+      <FixDiffBlock
+        filePath="src/auth.py"
+        fixDiff={sampleDiff}
+        pocScript="exit 0"
+        projectId="proj-1"
+        canVerify
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Dual-Proof PoC Verify" }));
+    const incompleteLabel = await screen.findByText("Fix incomplete");
+    expect(incompleteLabel.querySelector("span")).toHaveClass("bg-rose-500");
+    expect(screen.getByText("Still vulnerable")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Dual-Proof PoC Verify" }));
+    const notReproLabel = await screen.findByText("PoC not reproduced");
+    expect(notReproLabel.querySelector("span")).toHaveClass("bg-amber-500");
+    expect(screen.getByText("Not reproduced")).toBeVisible();
+  });
+
+  it("downloads patch via client Blob by default or calls onDownloadPatch when supplied", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <FixDiffBlock
+        filePath="src/auth.py"
+        findingId="finding-42"
+        fixDiff={sampleDiff}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Download .patch" }));
+    expect(mockDownloadBlob).toHaveBeenCalledTimes(1);
+    const [blob, filename] = mockDownloadBlob.mock.calls[0] as [Blob, string];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(filename).toBe("shadowlens-finding-42.patch");
+
+    const customDownload = vi.fn();
+    rerender(
+      <FixDiffBlock
+        filePath="src/auth.py"
+        findingId="finding-42"
+        fixDiff={sampleDiff}
+        onDownloadPatch={customDownload}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Download .patch" }));
+    expect(customDownload).toHaveBeenCalledTimes(1);
+    expect(mockDownloadBlob).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("TestProfilesSection", () => {
@@ -589,6 +781,72 @@ describe("FindingsPanel historical FP banner & wiring", () => {
       });
     });
     expect(refresh).toHaveBeenCalled();
+  });
+
+  it("passes poc_code to FixDiffBlock and exports .patch bundle from toolbar", async () => {
+    const user = userEvent.setup();
+    const patchBlob = new Blob([sampleDiff], { type: "text/x-patch" });
+    mockExportTaskPatch.mockResolvedValue({ blob: patchBlob, filename: "shadowlens-task-99.patch" });
+
+    const findingWithPoc: AgentFinding = {
+      id: "finding-dp-1",
+      task_id: "task-99",
+      vulnerability_type: "sql_injection",
+      severity: "high",
+      title: "SQL injection with PoC",
+      description: "Reproducible SQL injection.",
+      file_path: "src/auth.py",
+      line_start: 10,
+      line_end: 12,
+      code_snippet: null,
+      status: "needs_review",
+      is_verified: false,
+      has_poc: true,
+      poc_code: "print('SHADOWLENS_VULN_CONFIRMED')",
+      suggestion: "Use parameterized query",
+      fix_code: sampleDiff,
+      ai_explanation: null,
+      ai_confidence: 0.9,
+      cwe_id: "CWE-89",
+      original_severity: "high",
+      evidence_chain: null,
+      hard_gate_passed: true,
+      critic_verdict: "accepted",
+      critic_confidence: 0.85,
+      critic_reasoning: "Direct interpolation.",
+      counter_evidence: null,
+      attack_preconditions: null,
+      verification_tier: "tier_a_poc",
+      poc_output: null,
+      poc_steps: null,
+      slice_id: null,
+      signal_id: null,
+      fix_description: null,
+      created_at: "2026-12-24T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter>
+        <FindingsPanel
+          findings={[findingWithPoc]}
+          legacy={false}
+          canTriage
+          projectId="proj-1"
+          taskId="task-99"
+          canVerify
+          focusId={null}
+          refresh={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("button", { name: "Dual-Proof PoC Verify" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Export .patch" }));
+
+    await waitFor(() => {
+      expect(mockExportTaskPatch).toHaveBeenCalledWith("proj-1", "task-99");
+    });
+    expect(mockDownloadBlob).toHaveBeenCalledWith(patchBlob, "shadowlens-task-99.patch");
   });
 });
 

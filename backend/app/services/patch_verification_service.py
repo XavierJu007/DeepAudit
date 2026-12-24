@@ -12,7 +12,7 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -36,6 +36,12 @@ OUTCOME_SANDBOX_UNAVAILABLE = "SANDBOX_UNAVAILABLE"
 OUTCOME_PATCH_NOT_APPLICABLE = "PATCH_NOT_APPLICABLE"
 OUTCOME_NO_TEST_PROFILE = "NO_TEST_PROFILE"
 OUTCOME_PATCH_APPLIED_NO_TESTS = "PATCH_APPLIED_NO_TESTS"
+OUTCOME_VERIFIED_FIX = "VERIFIED_FIX"
+OUTCOME_FIX_INCOMPLETE = "FIX_INCOMPLETE"
+OUTCOME_POC_NOT_REPRODUCED = "POC_NOT_REPRODUCED"
+
+POC_BEFORE_VULNERABLE = "BEFORE_VULNERABLE"
+POC_AFTER_BLOCKED = "AFTER_BLOCKED"
 
 VALID_OUTCOMES = frozenset(
     {
@@ -46,8 +52,44 @@ VALID_OUTCOMES = frozenset(
         OUTCOME_PATCH_NOT_APPLICABLE,
         OUTCOME_NO_TEST_PROFILE,
         OUTCOME_PATCH_APPLIED_NO_TESTS,
+        OUTCOME_VERIFIED_FIX,
+        OUTCOME_FIX_INCOMPLETE,
+        OUTCOME_POC_NOT_REPRODUCED,
     }
 )
+
+_POC_RUNTIMES: dict[str, tuple[str, str, list[str]]] = {
+    "python": ("python:3.12-slim-bookworm", "poc.py", ["python3", "/shadowlens_poc/poc.py"]),
+    "python3": ("python:3.12-slim-bookworm", "poc.py", ["python3", "/shadowlens_poc/poc.py"]),
+    "node": ("node:20-slim", "poc.js", ["node", "/shadowlens_poc/poc.js"]),
+    "javascript": ("node:20-slim", "poc.js", ["node", "/shadowlens_poc/poc.js"]),
+    "js": ("node:20-slim", "poc.js", ["node", "/shadowlens_poc/poc.js"]),
+    "sh": ("python:3.12-slim-bookworm", "poc.sh", ["sh", "/shadowlens_poc/poc.sh"]),
+    "go": ("golang:1.22-alpine", "poc.go", ["go", "run", "/shadowlens_poc/poc.go"]),
+}
+
+_VULN_CONFIRMED_MARKER = "SHADOWLENS_VULN_CONFIRMED"
+_BLOCKED_MARKER = "SHADOWLENS_BLOCKED"
+
+
+@dataclass
+class DualProofResult:
+    """Result payload from a four-phase PoC + patch dual-proof verification run."""
+
+    outcome: str
+    verification_mode: str = "dual_proof"
+    poc_before_outcome: str | None = None
+    poc_after_outcome: str | None = None
+    poc_before_excerpt: str | None = None
+    poc_after_excerpt: str | None = None
+    exit_code: int | None = None
+    duration_ms: int = 0
+    summary: str = ""
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    source_tree_hash: str | None = None
+    patch_sha256: str | None = None
+
 
 MAX_ARGV_LEN = 32
 MAX_ARG_CHARS = 256
@@ -905,6 +947,585 @@ async def run_patch_verification(
             "outcome": outcome,
             "exit_code": exit_code,
             "duration_ms": duration_ms,
+        },
+        commit=False,
+    )
+    await db.commit()
+    await db.refresh(run)
+    return run
+
+
+def _combine_excerpts(stdout: str, stderr: str) -> str:
+    parts = [part for part in (stdout, stderr) if part]
+    if not parts:
+        return ""
+    return _truncate_and_redact_log("\n".join(parts))
+
+
+def _sanitize_header_id(finding_id: str) -> str:
+    cleaned = str(finding_id or "").strip()
+    if not cleaned or _has_control_chars(cleaned):
+        raise ValueError("Invalid finding identifier in patch bundle")
+    return cleaned
+
+
+def build_unified_patch_bundle(patches: Sequence[tuple[str, str]]) -> str:
+    """Validate every patch for path confinement and emit a git-apply-compatible .patch bundle."""
+    sections: list[str] = []
+    for finding_id, patch_text in patches:
+        safe_id = _sanitize_header_id(finding_id)
+        _parse_unified_diff(patch_text)
+        body = patch_text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        sections.append(f"# ShadowLens Finding: {safe_id}\n{body}\n")
+    return "\n".join(sections)
+
+
+def _resolve_dual_proof_test_spec(
+    test_profile: dict[str, Any] | None,
+    default_timeout: int,
+) -> tuple[str | None, list[str] | None, str, int]:
+    """Validate optional unit-test profile for phase 4; network is always disabled."""
+    if not test_profile:
+        return None, None, ".", default_timeout
+    preset_key = test_profile.get("preset")
+    preset_cfg = BUILTIN_TEST_PRESETS.get(preset_key) if preset_key else None
+    if preset_key and preset_cfg is None:
+        raise ValueError("Unknown test preset")
+
+    raw_argv = test_profile.get("command_argv")
+    if raw_argv is None and preset_cfg is not None:
+        raw_argv = list(preset_cfg["command_argv"])
+    subdir = validate_working_subdir(test_profile.get("working_subdir"))
+    raw_timeout = test_profile.get("timeout_seconds")
+    timeout = max(
+        MIN_TIMEOUT_SECONDS,
+        min(MAX_TIMEOUT_SECONDS, int(raw_timeout if raw_timeout is not None else default_timeout)),
+    )
+    if not raw_argv:
+        return None, None, subdir, timeout
+
+    raw_image = test_profile.get("docker_image")
+    if (raw_image is None or not str(raw_image).strip()) and preset_cfg is not None:
+        raw_image = preset_cfg["docker_image"]
+    image = validate_docker_image(str(raw_image or ""))
+    argv = validate_command_argv(list(raw_argv))
+    return image, argv, subdir, timeout
+
+
+def _run_isolated_container(
+    *,
+    image: str,
+    command_argv: list[str],
+    workspace_copy: Path,
+    working_subdir: str,
+    timeout_seconds: int,
+    docker_client_factory: Callable[[], Any],
+    purpose: str,
+    project_id: str | None = None,
+    poc_dir: Path | None = None,
+) -> tuple[str, int | None, int, str, str, str]:
+    """Execute command_argv in a strictly isolated container with networking unconditionally off."""
+    started = time.monotonic()
+    copy_root = workspace_copy.resolve(strict=True)
+    if working_subdir == ".":
+        container_workdir = "/workspace"
+    else:
+        try:
+            host_workdir = _safe_resolve_under_root(copy_root, working_subdir)
+        except ValueError as exc:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return (
+                "error",
+                None,
+                duration_ms,
+                f"Invalid working directory: {redact_secrets(str(exc))}",
+                "",
+                "",
+            )
+        if not host_workdir.is_dir():
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return (
+                "error",
+                None,
+                duration_ms,
+                "Configured working_subdir does not exist in workspace",
+                "",
+                "",
+            )
+        container_workdir = f"/workspace/{working_subdir}"
+
+    volumes: dict[str, dict[str, str]] = {str(copy_root): {"bind": "/workspace", "mode": "rw"}}
+    if poc_dir is not None:
+        volumes[str(poc_dir.resolve(strict=True))] = {"bind": "/shadowlens_poc", "mode": "ro"}
+
+    labels = {"shadowlens.managed": "true", "shadowlens.purpose": purpose}
+    if project_id:
+        labels["shadowlens.project_id"] = project_id
+
+    container_name = f"shadowlens-dual-proof-{uuid.uuid4().hex[:16]}"
+    run_kwargs: dict[str, Any] = {
+        "image": image,
+        "command": command_argv,
+        "name": container_name,
+        "detach": True,
+        "network_mode": "none",
+        "user": "65534:65534",
+        "mem_limit": "1g",
+        "nano_cpus": 2_000_000_000,
+        "pids_limit": 256,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "working_dir": container_workdir,
+        "volumes": volumes,
+        "tmpfs": {"/tmp": "size=128m,mode=1777"},
+        "environment": {
+            "HOME": "/tmp",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "XDG_CACHE_HOME": "/tmp",
+        },
+        "labels": labels,
+    }
+
+    client: Any = None
+    container: Any = None
+    try:
+        try:
+            client = docker_client_factory()
+            container = client.containers.run(**run_kwargs)
+        except (
+            docker.errors.ImageNotFound,
+            docker.errors.DockerException,
+            requests.exceptions.RequestException,
+            OSError,
+        ) as exc:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return (
+                "unavailable",
+                None,
+                duration_ms,
+                f"Docker sandbox unavailable: {redact_secrets(str(exc))[:200]}",
+                "",
+                "",
+            )
+
+        try:
+            wait_result = container.wait(timeout=timeout_seconds)
+        except Exception as exc:
+            stdout_excerpt = _truncate_and_redact_log(_safe_container_logs(container, stdout=True))
+            stderr_excerpt = _truncate_and_redact_log(_safe_container_logs(container, stdout=False))
+            duration_ms = int((time.monotonic() - started) * 1000)
+            if _is_wait_timeout_error(exc):
+                return (
+                    "timed_out",
+                    None,
+                    duration_ms,
+                    f"Verification timed out after {timeout_seconds}s",
+                    stdout_excerpt,
+                    stderr_excerpt,
+                )
+            return (
+                "unavailable",
+                None,
+                duration_ms,
+                f"Docker sandbox error while waiting: {redact_secrets(str(exc))[:200]}",
+                stdout_excerpt,
+                stderr_excerpt,
+            )
+
+        exit_code = int(wait_result.get("StatusCode", -1)) if isinstance(wait_result, dict) else -1
+        stdout_excerpt = _truncate_and_redact_log(_safe_container_logs(container, stdout=True))
+        stderr_excerpt = _truncate_and_redact_log(_safe_container_logs(container, stdout=False))
+        duration_ms = int((time.monotonic() - started) * 1000)
+        return "ok", exit_code, duration_ms, "", stdout_excerpt, stderr_excerpt
+    finally:
+        if container is not None:
+            try:
+                container.remove(force=True)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to remove dual-proof container %s: %s",
+                    container_name,
+                    redact_secrets(str(exc)),
+                )
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _copy_workspace(source_root: Path, dest_dir: Path) -> None:
+    shutil.copytree(
+        source_root,
+        dest_dir,
+        symlinks=True,
+        ignore=shutil.ignore_patterns(".git"),
+    )
+
+
+def run_dual_proof_verification(
+    workspace_dir: Path,
+    patch_text: str,
+    poc_script: str,
+    poc_language: str = "python",
+    *,
+    test_profile: dict[str, Any] | None = None,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    docker_image: str | None = None,
+    docker_client_factory: Callable[[], Any] = create_docker_client,
+) -> DualProofResult:
+    """Run four-phase PoC + patch dual-proof verification inside isolated Docker containers."""
+    lang_key = (poc_language or "").strip().lower()
+    runtime = _POC_RUNTIMES.get(lang_key)
+    if runtime is None:
+        raise ValueError(f"Unsupported PoC language: {poc_language}")
+    if not isinstance(poc_script, str) or not poc_script.strip():
+        raise ValueError("PoC script is empty")
+    if len(poc_script.encode("utf-8")) > MAX_PATCH_BYTES:
+        raise ValueError("PoC script exceeds maximum allowed size")
+
+    default_image, poc_filename, poc_argv = runtime
+    poc_image = validate_docker_image(docker_image) if docker_image else default_image
+    clamped_timeout = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, int(timeout_seconds)))
+    test_image, test_argv, test_subdir, test_timeout = _resolve_dual_proof_test_spec(
+        test_profile, clamped_timeout
+    )
+
+    source_root = Path(workspace_dir)
+    source_tree_hash = compute_source_tree_hash(source_root)
+    patch_sha256 = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+    started = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="shadowlens-dp-") as tmp_root:
+        tmp_path = Path(tmp_root)
+        poc_dir = tmp_path / "poc"
+        poc_dir.mkdir(mode=0o755)
+        poc_file = poc_dir / poc_filename
+        poc_file.write_text(poc_script, encoding="utf-8")
+        os.chmod(poc_dir, 0o755)
+        os.chmod(poc_file, 0o644)
+
+        # Phase 1: execute PoC against unmodified workspace copy.
+        before_copy = tmp_path / "before"
+        _copy_workspace(source_root, before_copy)
+        _chmod_workspace_copy(before_copy)
+        b_status, b_exit, _b_ms, b_msg, b_stdout, b_stderr = _run_isolated_container(
+            image=poc_image,
+            command_argv=poc_argv,
+            workspace_copy=before_copy,
+            working_subdir=".",
+            timeout_seconds=clamped_timeout,
+            docker_client_factory=docker_client_factory,
+            purpose="dual-proof-before",
+            poc_dir=poc_dir,
+        )
+        before_excerpt = _combine_excerpts(b_stdout, b_stderr)
+        if b_status != "ok":
+            outcome = OUTCOME_TIMED_OUT if b_status == "timed_out" else OUTCOME_SANDBOX_UNAVAILABLE
+            return DualProofResult(
+                outcome=outcome,
+                poc_before_excerpt=before_excerpt,
+                exit_code=b_exit,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=redact_secrets(b_msg)[:512],
+                stdout_excerpt=b_stdout,
+                stderr_excerpt=b_stderr,
+                source_tree_hash=source_tree_hash,
+                patch_sha256=patch_sha256,
+            )
+
+        before_combined = f"{b_stdout}\n{b_stderr}"
+        if b_exit != 0 and _VULN_CONFIRMED_MARKER not in before_combined:
+            return DualProofResult(
+                outcome=OUTCOME_POC_NOT_REPRODUCED,
+                poc_before_outcome=OUTCOME_POC_NOT_REPRODUCED,
+                poc_before_excerpt=before_excerpt,
+                exit_code=b_exit,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary="PoC did not reproduce vulnerability on unmodified source",
+                stdout_excerpt=b_stdout,
+                stderr_excerpt=b_stderr,
+                source_tree_hash=source_tree_hash,
+                patch_sha256=patch_sha256,
+            )
+
+        # Phase 2: strictly apply patch to a clean workspace copy.
+        after_copy = tmp_path / "after"
+        _copy_workspace(source_root, after_copy)
+        applied, patch_msg = apply_unified_patch_strict(after_copy, patch_text)
+        if not applied:
+            return DualProofResult(
+                outcome=OUTCOME_PATCH_NOT_APPLICABLE,
+                poc_before_outcome=POC_BEFORE_VULNERABLE,
+                poc_before_excerpt=before_excerpt,
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"Patch could not be applied: {patch_msg}",
+                source_tree_hash=source_tree_hash,
+                patch_sha256=patch_sha256,
+            )
+
+        # Phase 3: run exact same PoC on patched copy.
+        _chmod_workspace_copy(after_copy)
+        a_status, a_exit, _a_ms, a_msg, a_stdout, a_stderr = _run_isolated_container(
+            image=poc_image,
+            command_argv=poc_argv,
+            workspace_copy=after_copy,
+            working_subdir=".",
+            timeout_seconds=clamped_timeout,
+            docker_client_factory=docker_client_factory,
+            purpose="dual-proof-after",
+            poc_dir=poc_dir,
+        )
+        after_excerpt = _combine_excerpts(a_stdout, a_stderr)
+        if a_status != "ok":
+            outcome = OUTCOME_TIMED_OUT if a_status == "timed_out" else OUTCOME_SANDBOX_UNAVAILABLE
+            return DualProofResult(
+                outcome=outcome,
+                poc_before_outcome=POC_BEFORE_VULNERABLE,
+                poc_before_excerpt=before_excerpt,
+                poc_after_excerpt=after_excerpt,
+                exit_code=a_exit,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=redact_secrets(a_msg)[:512],
+                stdout_excerpt=a_stdout,
+                stderr_excerpt=a_stderr,
+                source_tree_hash=source_tree_hash,
+                patch_sha256=patch_sha256,
+            )
+
+        after_combined = f"{a_stdout}\n{a_stderr}"
+        after_blocked = (a_exit != 0) or (
+            _BLOCKED_MARKER in after_combined and _VULN_CONFIRMED_MARKER not in after_combined
+        )
+        if not after_blocked:
+            return DualProofResult(
+                outcome=OUTCOME_FIX_INCOMPLETE,
+                poc_before_outcome=POC_BEFORE_VULNERABLE,
+                poc_after_outcome=OUTCOME_FIX_INCOMPLETE,
+                poc_before_excerpt=before_excerpt,
+                poc_after_excerpt=after_excerpt,
+                exit_code=a_exit,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary="Patch applied, but PoC still succeeded on patched source",
+                stdout_excerpt=a_stdout,
+                stderr_excerpt=a_stderr,
+                source_tree_hash=source_tree_hash,
+                patch_sha256=patch_sha256,
+            )
+
+        # Phase 4: run optional unit tests on a clean patched copy.
+        if test_image and test_argv:
+            test_copy = tmp_path / "tests"
+            _copy_workspace(source_root, test_copy)
+            t_applied, t_patch_msg = apply_unified_patch_strict(test_copy, patch_text)
+            if not t_applied:
+                return DualProofResult(
+                    outcome=OUTCOME_PATCH_NOT_APPLICABLE,
+                    poc_before_outcome=POC_BEFORE_VULNERABLE,
+                    poc_after_outcome=POC_AFTER_BLOCKED,
+                    poc_before_excerpt=before_excerpt,
+                    poc_after_excerpt=after_excerpt,
+                    exit_code=None,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=f"Patch could not be applied for tests: {t_patch_msg}",
+                    source_tree_hash=source_tree_hash,
+                    patch_sha256=patch_sha256,
+                )
+            _chmod_workspace_copy(test_copy)
+            t_status, t_exit, _t_ms, t_msg, t_stdout, t_stderr = _run_isolated_container(
+                image=test_image,
+                command_argv=test_argv,
+                workspace_copy=test_copy,
+                working_subdir=test_subdir,
+                timeout_seconds=test_timeout,
+                docker_client_factory=docker_client_factory,
+                purpose="dual-proof-tests",
+            )
+            if t_status == "timed_out":
+                return DualProofResult(
+                    outcome=OUTCOME_TIMED_OUT,
+                    poc_before_outcome=POC_BEFORE_VULNERABLE,
+                    poc_after_outcome=POC_AFTER_BLOCKED,
+                    poc_before_excerpt=before_excerpt,
+                    poc_after_excerpt=after_excerpt,
+                    exit_code=t_exit,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=redact_secrets(t_msg)[:512],
+                    stdout_excerpt=t_stdout,
+                    stderr_excerpt=t_stderr,
+                    source_tree_hash=source_tree_hash,
+                    patch_sha256=patch_sha256,
+                )
+            if t_status == "unavailable":
+                return DualProofResult(
+                    outcome=OUTCOME_SANDBOX_UNAVAILABLE,
+                    poc_before_outcome=POC_BEFORE_VULNERABLE,
+                    poc_after_outcome=POC_AFTER_BLOCKED,
+                    poc_before_excerpt=before_excerpt,
+                    poc_after_excerpt=after_excerpt,
+                    exit_code=t_exit,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=redact_secrets(t_msg)[:512],
+                    stdout_excerpt=t_stdout,
+                    stderr_excerpt=t_stderr,
+                    source_tree_hash=source_tree_hash,
+                    patch_sha256=patch_sha256,
+                )
+            if t_status != "ok" or t_exit != 0:
+                return DualProofResult(
+                    outcome=OUTCOME_REGRESSION_DETECTED,
+                    poc_before_outcome=POC_BEFORE_VULNERABLE,
+                    poc_after_outcome=POC_AFTER_BLOCKED,
+                    poc_before_excerpt=before_excerpt,
+                    poc_after_excerpt=after_excerpt,
+                    exit_code=t_exit,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=redact_secrets(t_msg or f"PoC blocked, but test suite exited {t_exit}")[
+                        :512
+                    ],
+                    stdout_excerpt=t_stdout,
+                    stderr_excerpt=t_stderr,
+                    source_tree_hash=source_tree_hash,
+                    patch_sha256=patch_sha256,
+                )
+            return DualProofResult(
+                outcome=OUTCOME_VERIFIED_FIX,
+                poc_before_outcome=POC_BEFORE_VULNERABLE,
+                poc_after_outcome=POC_AFTER_BLOCKED,
+                poc_before_excerpt=before_excerpt,
+                poc_after_excerpt=after_excerpt,
+                exit_code=t_exit,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary="PoC reproduced before patch, blocked after patch, and test suite passed",
+                stdout_excerpt=t_stdout,
+                stderr_excerpt=t_stderr,
+                source_tree_hash=source_tree_hash,
+                patch_sha256=patch_sha256,
+            )
+
+        return DualProofResult(
+            outcome=OUTCOME_VERIFIED_FIX,
+            poc_before_outcome=POC_BEFORE_VULNERABLE,
+            poc_after_outcome=POC_AFTER_BLOCKED,
+            poc_before_excerpt=before_excerpt,
+            poc_after_excerpt=after_excerpt,
+            exit_code=a_exit,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary="PoC reproduced before patch and blocked after patch",
+            stdout_excerpt=a_stdout,
+            stderr_excerpt=a_stderr,
+            source_tree_hash=source_tree_hash,
+            patch_sha256=patch_sha256,
+        )
+
+
+async def persist_dual_proof_verification(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    workspace_dir: Path,
+    patch_text: str,
+    poc_script: str,
+    poc_language: str = "python",
+    actor: User | None = None,
+    profile: ProjectTestProfile | None = None,
+    preset: str | None = None,
+    finding_kind: str | None = None,
+    finding_id: str | None = None,
+    task_id: str | None = None,
+    docker_client_factory: Callable[[], Any] = create_docker_client,
+    ip_address: str | None = None,
+) -> PatchVerificationRun:
+    """Execute dual-proof verification in a worker thread, persist the run, and log an audit event."""
+    test_profile: dict[str, Any] | None = None
+    profile_name: str | None = None
+    timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+    if profile is not None and profile.enabled:
+        profile_name = profile.name
+        timeout_seconds = int(profile.timeout_seconds or DEFAULT_TIMEOUT_SECONDS)
+        test_profile = {
+            "docker_image": profile.docker_image,
+            "command_argv": list(profile.command_argv) if profile.command_argv is not None else [],
+            "working_subdir": profile.working_subdir,
+            "timeout_seconds": timeout_seconds,
+            "network_disabled": True,
+        }
+    elif preset is not None:
+        preset_cfg = BUILTIN_TEST_PRESETS.get(preset)
+        if preset_cfg is None:
+            raise ValueError("Unknown test preset")
+        profile_name = preset
+        test_profile = {
+            "preset": preset,
+            "docker_image": preset_cfg["docker_image"],
+            "command_argv": list(preset_cfg["command_argv"]),
+            "working_subdir": ".",
+            "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
+            "network_disabled": True,
+        }
+
+    result = await asyncio.to_thread(
+        run_dual_proof_verification,
+        Path(workspace_dir),
+        patch_text,
+        poc_script,
+        poc_language,
+        test_profile=test_profile,
+        timeout_seconds=timeout_seconds,
+        docker_client_factory=docker_client_factory,
+    )
+
+    run = PatchVerificationRun(
+        id=str(uuid.uuid4()),
+        project_id=project_id,
+        finding_kind=finding_kind,
+        finding_id=finding_id,
+        task_id=task_id,
+        profile_id=profile.id if (profile is not None and profile.enabled) else None,
+        profile_name=profile_name,
+        actor_id=actor.id if actor is not None else None,
+        source_tree_hash=result.source_tree_hash,
+        patch_sha256=result.patch_sha256,
+        verification_mode=result.verification_mode,
+        poc_before_outcome=result.poc_before_outcome,
+        poc_after_outcome=result.poc_after_outcome,
+        poc_before_excerpt=result.poc_before_excerpt,
+        poc_after_excerpt=result.poc_after_excerpt,
+        outcome=result.outcome,
+        exit_code=result.exit_code,
+        duration_ms=result.duration_ms,
+        summary=redact_secrets(result.summary)[:512],
+        stdout_excerpt=result.stdout_excerpt,
+        stderr_excerpt=result.stderr_excerpt,
+    )
+    db.add(run)
+    await db.flush()
+
+    await record_audit_event(
+        db,
+        action="patch.verify_dual_proof",
+        resource_type="project",
+        resource_id=project_id,
+        actor=actor,
+        status="success" if result.outcome == OUTCOME_VERIFIED_FIX else "failure",
+        ip_address=ip_address,
+        summary=f"Dual-proof verification finished with outcome {result.outcome}",
+        details={
+            "run_id": run.id,
+            "profile_id": run.profile_id,
+            "profile_name": profile_name,
+            "finding_kind": finding_kind,
+            "finding_id": finding_id,
+            "task_id": task_id,
+            "poc_language": poc_language,
+            "poc_before_outcome": result.poc_before_outcome,
+            "poc_after_outcome": result.poc_after_outcome,
+            "source_tree_hash": result.source_tree_hash,
+            "patch_sha256": result.patch_sha256,
+            "outcome": result.outcome,
+            "exit_code": result.exit_code,
+            "duration_ms": result.duration_ms,
         },
         commit=False,
     )

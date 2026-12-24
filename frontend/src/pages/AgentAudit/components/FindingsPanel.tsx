@@ -1,7 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { Check, ChevronDown, FileCode2, GitCompare, GitPullRequest, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, Download, FileCode2, GitCompare, GitPullRequest, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { toast } from "sonner";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
 import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
 import { FindingReviewTimeline } from "@/components/audit/FindingReviewTimeline";
@@ -11,8 +12,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { uiLocale } from "@/i18n";
 import { getAgentFindingReviews, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
-import type { HistoricalReview, ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
-import { cn } from "@/shared/utils/utils";
+import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
+import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
 import { findingGroup, groupLabels, locationLabel, orderedEvidence, severityLabels, statusLabels, tierLabel, verdictLabel, type FindingGroup } from "../workbench";
@@ -252,6 +253,7 @@ function VerificationCard({
       findingId={finding.id}
       taskId={finding.task_id}
       canVerify={canVerify}
+      pocScript={finding.poc_script ?? finding.poc_code}
       defaultExpanded
     />
     <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
@@ -297,6 +299,8 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const [filters, setFilters] = useState(emptyFilters);
   const [openId, setOpenId] = useState<string | null>();
   const [diffOpen, setDiffOpen] = useState(false);
+  const [exportingPatch, setExportingPatch] = useState(false);
+  const hasPatches = useMemo(() => findings.some(item => Boolean(item.fix_code?.trim())), [findings]);
   const { search, severity, vulnerabilityType, status } = filters;
   const keyword = search.trim().toLowerCase();
   const hasFilters = Boolean(keyword || severity || vulnerabilityType || status || chosenGroup);
@@ -311,6 +315,19 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     setFilters(emptyFilters);
     setGroup(null);
     setOpenId(undefined);
+  }
+  async function handleExportPatch() {
+    if (!projectId || !resolvedTaskId || exportingPatch) return;
+    setExportingPatch(true);
+    try {
+      const { blob, filename } = await exportTaskPatch(projectId, resolvedTaskId);
+      downloadBlob(blob, filename);
+      toast.success(translate("audit:patchExported", { defaultValue: "Patch bundle exported" }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : translate("audit:patchExportFailed", { defaultValue: "Could not export patch bundle" }));
+    } finally {
+      setExportingPatch(false);
+    }
   }
   const groups = useMemo(() => {
     const result: Record<FindingGroup, AgentFinding[]> = { confirmed: [], review: [], rejected: [] };
@@ -375,6 +392,21 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         ]}
       />
       {hasFilters && <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>{translate("agent:clearFilters")}</Button>}
+      {projectId && resolvedTaskId && hasPatches && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={exportingPatch}
+          onClick={() => void handleExportPatch()}
+          className="h-9 gap-1.5 border-border bg-transparent px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+        >
+          {exportingPatch ? <Loader2 className="size-3.5 motion-safe:animate-spin" /> : <Download className="size-3.5" />}
+          {exportingPatch
+            ? translate("audit:exportingPatch", { defaultValue: "Exporting .patch…" })
+            : translate("audit:exportPatch", { defaultValue: "Export .patch" })}
+        </Button>
+      )}
       {resolvedTaskId && (
         <Button
           type="button"

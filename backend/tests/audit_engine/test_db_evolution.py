@@ -881,8 +881,25 @@ def test_migration_015_round_trip_and_research_wb(database):
             for uq in inspector.get_unique_constraints("project_test_profiles")
         )
 
-        assert {c["name"] for c in inspector.get_columns("patch_verification_runs")} == {
-            c.name for c in PatchVerificationRun.__table__.columns
+        pvr_col_names = {c["name"] for c in inspector.get_columns("patch_verification_runs")}
+        assert pvr_col_names == {
+            "id",
+            "project_id",
+            "finding_kind",
+            "finding_id",
+            "task_id",
+            "profile_id",
+            "profile_name",
+            "actor_id",
+            "source_tree_hash",
+            "patch_sha256",
+            "outcome",
+            "exit_code",
+            "duration_ms",
+            "summary",
+            "stdout_excerpt",
+            "stderr_excerpt",
+            "created_at",
         }
         pvr_indexes = {
             idx["name"]: idx["column_names"]
@@ -923,26 +940,22 @@ def test_migration_015_round_trip_and_research_wb(database):
             action="STEER",
             payload={"directive": "Focus on auth"},
         )
-        run = PatchVerificationRun(
-            id="run-1",
-            project_id="project",
-            finding_kind="agent_finding",
-            finding_id="confirmed",
-            task_id="v1-task",
-            profile_id="prof-1",
-            profile_name="pytest-default",
-            actor_id="wb-actor",
-            source_tree_hash="a" * 64,
-            patch_sha256="b" * 64,
-            outcome="passed",
-            exit_code=0,
-            duration_ms=250,
-            summary="All tests passed",
-        )
         session.add(profile)
         session.flush()
-        session.add_all([control, run])
+        session.add(control)
         session.commit()
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO patch_verification_runs "
+                "(id, project_id, finding_kind, finding_id, task_id, profile_id, profile_name, "
+                "actor_id, source_tree_hash, patch_sha256, outcome, exit_code, duration_ms, summary) "
+                "VALUES ('run-1', 'project', 'agent_finding', 'confirmed', 'v1-task', 'prof-1', "
+                "'pytest-default', 'wb-actor', :tree, :patch, 'passed', 0, 250, 'All tests passed')"
+            ),
+            {"tree": "a" * 64, "patch": "b" * 64},
+        )
+    with Session(engine) as session:
 
         with pytest.raises(sa.exc.IntegrityError), session.begin_nested():
             session.add(

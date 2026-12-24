@@ -5,16 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -29,6 +32,7 @@ from app.core.permissions import (
     require_project_permission,
 )
 from app.db.session import get_db
+from app.models.agent_task import AgentFinding, AgentTask
 from app.models.patch_verification import PatchVerificationRun, ProjectTestProfile
 from app.models.user import User
 from app.models.user_config import UserConfig
@@ -39,7 +43,10 @@ from app.services.patch_verification_service import (
     BUILTIN_TEST_PRESETS,
     MAX_TIMEOUT_SECONDS,
     MIN_TIMEOUT_SECONDS,
+    OUTCOME_VERIFIED_FIX,
+    build_unified_patch_bundle,
     list_builtin_presets,
+    persist_dual_proof_verification,
     run_patch_verification,
     validate_command_argv,
     validate_docker_image,
@@ -108,6 +115,17 @@ class VerifyPatchRequest(BaseModel):
     task_id: str | None = Field(default=None, max_length=36)
 
 
+class VerifyDualProofRequest(BaseModel):
+    patch: str = Field(..., min_length=1, max_length=2_000_000)
+    poc_script: str = Field(..., min_length=1, max_length=2_000_000)
+    poc_language: str = Field(default="python", min_length=1, max_length=32)
+    profile_id: str | None = Field(default=None, max_length=36)
+    preset: str | None = Field(default=None, max_length=64)
+    finding_kind: str | None = Field(default=None, max_length=32)
+    finding_id: str | None = Field(default=None, max_length=36)
+    task_id: str | None = Field(default=None, max_length=36)
+
+
 class PatchVerificationRunResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -121,6 +139,11 @@ class PatchVerificationRunResponse(BaseModel):
     actor_id: str | None = None
     source_tree_hash: str | None = None
     patch_sha256: str | None = None
+    verification_mode: str = "tests_only"
+    poc_before_outcome: str | None = None
+    poc_after_outcome: str | None = None
+    poc_before_excerpt: str | None = None
+    poc_after_excerpt: str | None = None
     outcome: str
     exit_code: int | None = None
     duration_ms: int
@@ -323,54 +346,42 @@ async def delete_project_test_profile(
     return {"deleted": True, "id": profile_id}
 
 
-@router.post("/{project_id}/verify-patch", response_model=PatchVerificationRunResponse)
-async def verify_project_patch(
+async def _resolve_profile_and_preset(
+    db: AsyncSession,
     project_id: str,
-    payload: VerifyPatchRequest,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(deps.get_current_user),
-) -> Any:
-    """Apply a candidate patch to an isolated copy of the project and run allowlisted tests."""
-    project, _ = await require_project_permission(
-        db, project_id, current_user, ProjectPermission.TRIAGE, detail="无权验证此项目补丁"
-    )
-
+    profile_id: str | None,
+    preset: str | None,
+) -> ProjectTestProfile | None:
     profile: ProjectTestProfile | None = None
-    if payload.profile_id:
+    if profile_id:
         profile = (
             await db.execute(
                 select(ProjectTestProfile).where(
-                    ProjectTestProfile.id == payload.profile_id,
+                    ProjectTestProfile.id == profile_id,
                     ProjectTestProfile.project_id == project_id,
                 )
             )
         ).scalar_one_or_none()
         if profile is None:
             raise HTTPException(status_code=404, detail="测试配置不存在")
-
-    if payload.preset is not None and payload.preset not in BUILTIN_TEST_PRESETS:
+    if preset is not None and preset not in BUILTIN_TEST_PRESETS:
         raise HTTPException(status_code=400, detail="未知的测试预设")
+    return profile
 
+
+async def _run_with_project_workspace(
+    db: AsyncSession,
+    project: Any,
+    current_user: User,
+    runner: Callable[[Path], Awaitable[Any]],
+) -> Any:
     if project.source_type == "zip":
         try:
             with tempfile.TemporaryDirectory(prefix="shadowlens-pv-src-") as src_tmp:
                 async with open_project_zip(project.id, project.owner_id) as archive:
                     workspace_dir = await asyncio.to_thread(_extract_archive_file, archive, src_tmp)
                 try:
-                    return await run_patch_verification(
-                        db,
-                        project_id=project.id,
-                        workspace_dir=workspace_dir,
-                        patch_text=payload.patch,
-                        actor=current_user,
-                        profile=profile,
-                        preset=payload.preset,
-                        finding_kind=payload.finding_kind,
-                        finding_id=payload.finding_id,
-                        task_id=payload.task_id,
-                        ip_address=_client_ip(request),
-                    )
+                    return await runner(workspace_dir)
                 except ValueError as exc:
                     raise HTTPException(
                         status_code=400, detail=redact_secrets(str(exc))[:200]
@@ -427,19 +438,7 @@ async def verify_project_patch(
                 ssh_private_key=ssh_private_key,
                 workspace_id=workspace_id,
             )
-            return await run_patch_verification(
-                db,
-                project_id=project.id,
-                workspace_dir=Path(workspace_path),
-                patch_text=payload.patch,
-                actor=current_user,
-                profile=profile,
-                preset=payload.preset,
-                finding_kind=payload.finding_kind,
-                finding_id=payload.finding_id,
-                task_id=payload.task_id,
-                ip_address=_client_ip(request),
-            )
+            return await runner(Path(workspace_path))
         except HTTPException:
             raise
         except ValueError as exc:
@@ -453,6 +452,133 @@ async def verify_project_patch(
             await asyncio.to_thread(cleanup_workspace, workspace_id)
 
     raise HTTPException(status_code=400, detail="项目未配置可验证的源码")
+
+
+@router.post("/{project_id}/verify-patch", response_model=PatchVerificationRunResponse)
+async def verify_project_patch(
+    project_id: str,
+    payload: VerifyPatchRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Apply a candidate patch to an isolated copy of the project and run allowlisted tests."""
+    project, _ = await require_project_permission(
+        db, project_id, current_user, ProjectPermission.TRIAGE, detail="无权验证此项目补丁"
+    )
+    profile = await _resolve_profile_and_preset(db, project_id, payload.profile_id, payload.preset)
+    ip_address = _client_ip(request)
+
+    async def _run(workspace_dir: Path) -> PatchVerificationRun:
+        return await run_patch_verification(
+            db,
+            project_id=project.id,
+            workspace_dir=workspace_dir,
+            patch_text=payload.patch,
+            actor=current_user,
+            profile=profile,
+            preset=payload.preset,
+            finding_kind=payload.finding_kind,
+            finding_id=payload.finding_id,
+            task_id=payload.task_id,
+            ip_address=ip_address,
+        )
+
+    return await _run_with_project_workspace(db, project, current_user, _run)
+
+
+@router.post("/{project_id}/verify-dual-proof", response_model=PatchVerificationRunResponse)
+async def verify_project_dual_proof(
+    project_id: str,
+    payload: VerifyDualProofRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Run four-phase PoC + patch dual-proof verification inside isolated Docker sandboxes."""
+    project, _ = await require_project_permission(
+        db, project_id, current_user, ProjectPermission.SCAN, detail="无权执行双证验证"
+    )
+    profile = await _resolve_profile_and_preset(db, project_id, payload.profile_id, payload.preset)
+    ip_address = _client_ip(request)
+
+    async def _run(workspace_dir: Path) -> PatchVerificationRun:
+        return await persist_dual_proof_verification(
+            db,
+            project_id=project.id,
+            workspace_dir=workspace_dir,
+            patch_text=payload.patch,
+            poc_script=payload.poc_script,
+            poc_language=payload.poc_language,
+            actor=current_user,
+            profile=profile,
+            preset=payload.preset,
+            finding_kind=payload.finding_kind,
+            finding_id=payload.finding_id,
+            task_id=payload.task_id,
+            ip_address=ip_address,
+        )
+
+    return await _run_with_project_workspace(db, project, current_user, _run)
+
+
+@router.get("/{project_id}/tasks/{task_id}/export-patch")
+async def export_task_patch_bundle(
+    project_id: str,
+    task_id: str,
+    finding_id: str | None = Query(default=None, max_length=36),
+    verified_only: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Response:
+    """Export validated git-apply-compatible unified diffs for findings in an agent task."""
+    await require_project_permission(
+        db, project_id, current_user, ProjectPermission.VIEW, detail="无权导出项目补丁"
+    )
+    task = await db.get(AgentTask, task_id)
+    if task is None or task.project_id != project_id:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    stmt = select(AgentFinding).where(AgentFinding.task_id == task_id)
+    if finding_id:
+        stmt = stmt.where(AgentFinding.id == finding_id)
+    stmt = stmt.order_by(AgentFinding.created_at.asc(), AgentFinding.id.asc())
+    findings = (await db.execute(stmt)).scalars().all()
+    candidates = [f for f in findings if (f.fix_code or "").strip()]
+
+    if verified_only and candidates:
+        candidate_ids = [f.id for f in candidates]
+        verified_rows = (
+            (
+                await db.execute(
+                    select(PatchVerificationRun.finding_id).where(
+                        PatchVerificationRun.project_id == project_id,
+                        PatchVerificationRun.outcome == OUTCOME_VERIFIED_FIX,
+                        PatchVerificationRun.finding_id.in_(candidate_ids),
+                        or_(
+                            PatchVerificationRun.finding_kind.is_(None),
+                            PatchVerificationRun.finding_kind == "agent_finding",
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        verified_set = {fid for fid in verified_rows if fid}
+        candidates = [f for f in candidates if f.id in verified_set]
+
+    try:
+        bundle = build_unified_patch_bundle([(f.id, f.fix_code) for f in candidates])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))[:200]) from None
+
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", task_id[:8]) or "export"
+    return Response(
+        content=bundle,
+        media_type="text/x-patch",
+        headers={"Content-Disposition": f'attachment; filename="shadowlens-{safe_prefix}.patch"'},
+    )
 
 
 @router.get("/{project_id}/verification-runs", response_model=list[PatchVerificationRunResponse])

@@ -336,5 +336,7 @@ export default {
   "callChainHops": "{{count}} hops",
   "callChainGuards": "{{count}} guards",
   "callChainHopsHeading": "Call hops",
-  "callChainGuardsHeading": "Guards along chain"
+  "callChainGuardsHeading": "Guards along chain",
+  "autoDualProofLabel": "Auto dual-proof verification",
+  "autoDualProofDescription": "Run each PoC before and after patch inside the isolated sandbox (opt-in, up to 5 confirmed findings with PoC and patch)."
 };

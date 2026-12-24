@@ -22,6 +22,7 @@ from .analysis import InstantAnalysis
 from .audit import AuditIssue, AuditTask
 from .audit_log import SecurityAuditLog
 from .audit_rule import AuditRule, AuditRuleSet
+from .automation import ProjectSchedule, ProjectWebhook
 from .finding_review import FindingReview
 from .patch_verification import PatchVerificationRun, ProjectTestProfile
 from .project import Project, ProjectMember
@@ -55,7 +56,9 @@ __all__ = [
     "PatchVerificationRun",
     "Project",
     "ProjectMember",
+    "ProjectSchedule",
     "ProjectTestProfile",
+    "ProjectWebhook",
     "PromptTemplate",
     "SecurityAuditLog",
     "TaskControlEvent",

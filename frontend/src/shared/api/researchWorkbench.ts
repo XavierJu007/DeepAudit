@@ -93,7 +93,10 @@ export type PatchVerificationOutcome =
   | "PATCH_NOT_APPLICABLE"
   | "NO_TEST_PROFILE"
   | "SANDBOX_UNAVAILABLE"
-  | "TIMED_OUT";
+  | "TIMED_OUT"
+  | "VERIFIED_FIX"
+  | "FIX_INCOMPLETE"
+  | "POC_NOT_REPRODUCED";
 
 export interface TestProfilePreset {
   preset: string;
@@ -142,6 +145,27 @@ export interface VerifyPatchRequest {
   task_id?: string;
 }
 
+export interface VerifyDualProofRequest {
+  patch: string;
+  poc_script: string;
+  poc_language?: string;
+  profile_id?: string;
+  preset?: string;
+  finding_kind?: string;
+  finding_id?: string;
+  task_id?: string;
+}
+
+export interface ExportTaskPatchOptions {
+  finding_id?: string;
+  verified_only?: boolean;
+}
+
+export interface ExportTaskPatchResult {
+  blob: Blob;
+  filename: string;
+}
+
 export interface PatchVerificationRun {
   id: string;
   project_id: string;
@@ -154,6 +178,11 @@ export interface PatchVerificationRun {
   source_tree_hash: string | null;
   patch_sha256: string;
   outcome: PatchVerificationOutcome;
+  verification_mode?: "tests_only" | "dual_proof" | string;
+  poc_before_outcome?: string | null;
+  poc_after_outcome?: string | null;
+  poc_before_excerpt?: string | null;
+  poc_after_excerpt?: string | null;
   exit_code: number | null;
   duration_ms: number | null;
   summary: string | null;
@@ -203,6 +232,52 @@ export async function verifyProjectPatch(
     body,
   );
   return response.data;
+}
+
+export async function verifyDualProof(
+  projectId: string,
+  body: VerifyDualProofRequest,
+): Promise<PatchVerificationRun> {
+  const response = await apiClient.post<PatchVerificationRun>(
+    `/projects/${encodeURIComponent(projectId)}/verify-dual-proof`,
+    body,
+  );
+  return response.data;
+}
+
+function parsePatchFilename(contentDisposition: unknown, fallback: string): string {
+  if (typeof contentDisposition !== "string") return fallback;
+  const match = contentDisposition.match(/filename\*?=(?:UTF-8'')?["']?([^;"'\r\n]+)["']?/i);
+  if (!match || !match[1]) return fallback;
+  const cleaned = match[1].replace(/[/\\]/g, "_").trim();
+  return cleaned || fallback;
+}
+
+export async function exportTaskPatch(
+  projectId: string,
+  taskId: string,
+  options?: ExportTaskPatchOptions,
+): Promise<ExportTaskPatchResult> {
+  const response = await apiClient.get<Blob>(
+    `/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/export-patch`,
+    {
+      params: {
+        ...(options?.finding_id ? { finding_id: options.finding_id } : {}),
+        verified_only: options?.verified_only ?? false,
+      },
+      responseType: "blob",
+    },
+  );
+  const safeId = taskId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 8) || "task";
+  const filename = parsePatchFilename(
+    response.headers["content-disposition"],
+    `shadowlens-${safeId}.patch`,
+  );
+  const blob =
+    response.data instanceof Blob && response.data.type
+      ? response.data
+      : new Blob([response.data], { type: "text/x-patch" });
+  return { blob, filename };
 }
 
 export async function getProjectVerificationRuns(

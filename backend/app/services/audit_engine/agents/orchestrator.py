@@ -2298,6 +2298,85 @@ class AuditOrchestrator:
                         cand.fingerprint = self.board._state.findings[fid].fingerprint
                         self.board._state.findings[fid] = cand
 
+    async def _run_auto_dual_proof(self) -> None:
+        if not self.config.auto_dual_proof or self.sandbox is None or not hasattr(self, "board"):
+            return
+        snapshot = await self.board.to_snapshot()
+        raw_findings = snapshot.get("findings") or {}
+        eligible: list[CandidateFinding] = []
+        for raw in raw_findings.values():
+            cand = CandidateFinding.model_validate(raw)
+            if (
+                cand.critic_verdict != "rejected_fp"
+                and cand.verification_status == "confirmed"
+                and (cand.poc_script or "").strip()
+                and (cand.fix_diff or "").strip()
+            ):
+                eligible.append(cand)
+        if not eligible:
+            return
+
+        from app.services.patch_verification_service import (
+            OUTCOME_FIX_INCOMPLETE,
+            OUTCOME_PATCH_NOT_APPLICABLE,
+            OUTCOME_POC_NOT_REPRODUCED,
+            OUTCOME_VERIFIED_FIX,
+            run_dual_proof_verification,
+        )
+
+        def _detect_poc_language(file_path: str | None) -> str:
+            suffix = PurePosixPath(file_path or "").suffix.lower()
+            if suffix in {".js", ".ts", ".mjs", ".cjs"}:
+                return "node"
+            if suffix == ".go":
+                return "go"
+            if suffix == ".sh":
+                return "sh"
+            return "python"
+
+        results: list[dict] = []
+        for cand in eligible[:5]:
+            poc_lang = _detect_poc_language(cand.file_path)
+            try:
+                res = await asyncio.to_thread(
+                    run_dual_proof_verification,
+                    self.root,
+                    cand.fix_diff or "",
+                    cand.poc_script or "",
+                    poc_lang,
+                )
+                results.append(
+                    {
+                        "finding_id": cand.finding_id,
+                        "outcome": res.outcome,
+                        "poc_before_outcome": res.poc_before_outcome,
+                        "poc_after_outcome": res.poc_after_outcome,
+                        "duration_ms": res.duration_ms,
+                        "summary": res.summary[:240],
+                    }
+                )
+            except ValueError as exc:
+                results.append(
+                    {
+                        "finding_id": cand.finding_id,
+                        "outcome": OUTCOME_PATCH_NOT_APPLICABLE,
+                        "poc_before_outcome": None,
+                        "poc_after_outcome": None,
+                        "duration_ms": 0,
+                        "summary": redact_secrets(str(exc))[:240],
+                    }
+                )
+
+        self.repo_stats["dual_proof_summary"] = {
+            "attempted": len(results),
+            "verified_fix": sum(1 for r in results if r["outcome"] == OUTCOME_VERIFIED_FIX),
+            "fix_incomplete": sum(1 for r in results if r["outcome"] == OUTCOME_FIX_INCOMPLETE),
+            "poc_not_reproduced": sum(
+                1 for r in results if r["outcome"] == OUTCOME_POC_NOT_REPRODUCED
+            ),
+            "results": results,
+        }
+
     async def run(self) -> AuditPipelineResult:
         if self.started:
             raise RuntimeError("An audit orchestrator owns a single task run")
@@ -2351,6 +2430,7 @@ class AuditOrchestrator:
                     self.repo_stats["coverage_ledger"] = self.coverage_ledger.to_dict()
                 await self._postprocess_findings()
                 self.phase = "reporting"
+                await self._run_auto_dual_proof()
                 self.root_node.status = self.status
                 self.root_node.duration_ms = self._prior_duration_ms + round(
                     (monotonic() - self._run_started) * 1000
