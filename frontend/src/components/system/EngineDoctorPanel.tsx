@@ -6,6 +6,7 @@ import {
   Check,
   Container,
   Copy,
+  Database,
   Download,
   HardDrive,
   Lightbulb,
@@ -80,6 +81,18 @@ function StatusDot({ status }: { status: AnyStatus }) {
 function formatMb(bytes: number | null): string {
   if (bytes === null) return "—";
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatCacheSize(bytes: number | null): string {
+  if (bytes === null) return "—";
+  if (bytes < 1024 * 1024 * 0.1) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return formatMb(bytes);
+}
+
+function formatHitRate(rate: number): string {
+  return `${(rate * 100).toFixed(1)}%`;
 }
 
 function formatGb(bytes: number | null): string {
@@ -238,7 +251,15 @@ export function EngineDoctorPanel() {
 
   if (!report) return null;
 
-  const { docker, sandbox_profiles, cli_tools, extension_pack, analysis_cache, recommendations } = report;
+  const {
+    docker,
+    sandbox_profiles,
+    cli_tools,
+    extension_pack,
+    analysis_cache,
+    semantic_cache,
+    recommendations,
+  } = report;
   const platform = [docker.os_type, docker.architecture].filter(Boolean).join(" / ") || "—";
   const engineEntries = Object.entries(analysis_cache.by_engine);
   const packCounts =
@@ -633,6 +654,66 @@ export function EngineDoctorPanel() {
             </ul>
           )}
         </div>
+
+        {semantic_cache && (
+          <div className="pt-4 border-t border-border/50 space-y-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Database className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+              <h5 className="text-xs font-semibold uppercase tracking-wider text-foreground">
+                {translate("system:engineDoctorSemanticCacheTitle")}
+              </h5>
+              {semantic_cache.db_path && (
+                <span className="font-mono text-xs text-muted-foreground break-all">
+                  {semantic_cache.db_path}
+                </span>
+              )}
+              <div className="ml-auto">
+                {Object.prototype.hasOwnProperty.call(STATUS_STYLES, semantic_cache.status) ? (
+                  <StatusDot status={semantic_cache.status as AnyStatus} />
+                ) : (
+                  <span className="font-mono text-xs uppercase tracking-wider text-muted-foreground">
+                    {semantic_cache.status}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 sm:gap-y-0 sm:divide-x sm:divide-border/60">
+              <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+                <p className="text-xs text-muted-foreground">
+                  {translate("system:engineDoctorSemanticCacheEntries")}
+                </p>
+                <p className="font-mono text-sm font-medium text-foreground tabular-nums mt-1">
+                  {semantic_cache.entries.toLocaleString()}
+                </p>
+              </div>
+              <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+                <p className="text-xs text-muted-foreground">
+                  {translate("system:engineDoctorSemanticCacheSize")}
+                </p>
+                <p className="font-mono text-sm font-medium text-foreground tabular-nums mt-1">
+                  {formatCacheSize(semantic_cache.size_bytes)}
+                </p>
+              </div>
+              <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+                <p className="text-xs text-muted-foreground">
+                  {translate("system:engineDoctorSemanticCacheHitRate")}
+                </p>
+                <p className="font-mono text-sm font-medium text-foreground tabular-nums mt-1">
+                  {formatHitRate(semantic_cache.hit_rate)}
+                </p>
+              </div>
+              <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+                <p className="text-xs text-muted-foreground">
+                  {translate("system:engineDoctorSemanticCacheHitsMisses")}
+                </p>
+                <p className="font-mono text-sm font-medium text-foreground tabular-nums mt-1">
+                  {semantic_cache.hits.toLocaleString()} / {semantic_cache.misses.toLocaleString()}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 7. Recommendations (only when non-empty) */}

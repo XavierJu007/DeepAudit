@@ -84,9 +84,260 @@ interface ReconModel {
   candidate_paths?: ReconCandidatePath[];
 }
 
+interface CoverageLedger {
+  total_registered?: number;
+  first_party_analyzed?: number;
+  first_party_pending?: number;
+  deferred_by_budget?: number;
+  skipped_generated?: number;
+  skipped_vendor?: number;
+  skipped_test?: number;
+  skipped_asset?: number;
+  deferred_samples?: string[];
+  skipped_samples?: Record<string, string[]>;
+  reasons?: Record<string, string>;
+}
+
+interface CallChainHop {
+  symbol_id?: string;
+  symbol?: string;
+  name?: string;
+  label?: string;
+  file_path?: string;
+  line?: number;
+  line_start?: number;
+  line_end?: number;
+  edge_kind?: string;
+  [k: string]: unknown;
+}
+
+interface CallChainGuard {
+  file_path?: string;
+  line?: number;
+  symbol?: string;
+  kind?: string;
+  detail?: string;
+  [k: string]: unknown;
+}
+
+interface CallChain {
+  chain_id?: string;
+  entrypoint_label?: string;
+  entrypoint_file?: string;
+  sink_label?: string;
+  sink_file?: string;
+  sink_line?: number;
+  hops?: CallChainHop[];
+  files?: string[];
+  edge_kinds?: string[];
+  guards_along_chain?: Array<string | CallChainGuard>;
+  hop_count?: number;
+  cwe_id?: string | null;
+  pattern_id?: string | null;
+  severity?: string;
+}
+
 function asReconModel(value: unknown): ReconModel | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as ReconModel;
+}
+
+function asCoverageLedger(value: unknown): CoverageLedger | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as CoverageLedger;
+}
+
+function asCallChains(value: unknown): CallChain[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is CallChain => !!item && typeof item === "object" && !Array.isArray(item));
+}
+
+function CoverageLedgerSection({ ledger }: { ledger: CoverageLedger }) {
+  const { t: translate } = useTranslation();
+  const deferredSamples = Array.isArray(ledger.deferred_samples)
+    ? ledger.deferred_samples.filter((sample): sample is string => typeof sample === "string" && sample.length > 0)
+    : [];
+  const reasons = ledger.reasons && typeof ledger.reasons === "object" && !Array.isArray(ledger.reasons)
+    ? ledger.reasons
+    : {};
+  const stats = [
+    { label: translate("agent:coverageFirstPartyAnalyzed"), value: ledger.first_party_analyzed ?? 0 },
+    { label: translate("agent:coverageDeferredByBudget"), value: ledger.deferred_by_budget ?? 0 },
+    { label: translate("agent:coverageSkippedGenerated"), value: ledger.skipped_generated ?? 0 },
+    { label: translate("agent:coverageSkippedVendor"), value: ledger.skipped_vendor ?? 0 },
+    { label: translate("agent:coverageSkippedTest"), value: ledger.skipped_test ?? 0 },
+    { label: translate("agent:coverageSkippedAsset"), value: ledger.skipped_asset ?? 0 },
+  ];
+
+  return (
+    <section aria-label={translate("agent:coverageLedgerTitle")} className="space-y-3 border-b border-border/70 pb-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold text-foreground">{translate("agent:coverageLedgerTitle")}</h3>
+        {typeof ledger.total_registered === "number" && (
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+            {translate("agent:coverageTotalRegistered", { count: ledger.total_registered })}
+          </span>
+        )}
+      </div>
+
+      <dl className="grid grid-cols-2 gap-y-3 border-y border-border/60 py-3 sm:grid-cols-3 lg:grid-cols-6 lg:gap-y-0 lg:divide-x lg:divide-border/50">
+        {stats.map((item) => (
+          <div key={item.label} className="min-w-0 lg:px-3 lg:first:pl-0 lg:last:pr-0">
+            <dt className="truncate text-[11px] text-muted-foreground">{item.label}</dt>
+            <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">{item.value}</dd>
+          </div>
+        ))}
+      </dl>
+
+      {deferredSamples.length > 0 && (
+        <details className="space-y-2">
+          <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+            {translate("agent:coverageDeferredSamples", { count: deferredSamples.length })}
+          </summary>
+          <ul className="mt-2 divide-y divide-border/50 border-t border-border/50">
+            {deferredSamples.map((sample) => (
+              <li key={sample} className="flex flex-wrap items-baseline justify-between gap-2 py-1.5 font-mono text-[11px]">
+                <span className="break-all text-foreground">{sample}</span>
+                {typeof reasons[sample] === "string" && (
+                  <span className="text-muted-foreground">{reasons[sample]}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
+function CallChainsSection({ chains }: { chains: CallChain[] }) {
+  const { t: translate } = useTranslation();
+
+  return (
+    <section aria-label={translate("agent:callChainsTitle")} className="space-y-3 border-b border-border/70 pb-5">
+      <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+        {translate("agent:callChainsTitle")}
+        <Tag>{chains.length}</Tag>
+      </h3>
+
+      <ul className="divide-y divide-border/50 border-t border-border/50">
+        {chains.map((chain, i) => {
+          const hops = Array.isArray(chain.hops) ? chain.hops : [];
+          const edgeKinds = Array.isArray(chain.edge_kinds)
+            ? [...new Set(chain.edge_kinds.filter((kind): kind is string => typeof kind === "string" && kind.length > 0))]
+            : [];
+          const guards = Array.isArray(chain.guards_along_chain) ? chain.guards_along_chain : [];
+          const hopCount = typeof chain.hop_count === "number" ? chain.hop_count : hops.length;
+          const sinkLoc = locationLabel(
+            chain.sink_file ?? null,
+            typeof chain.sink_line === "number" ? chain.sink_line : null,
+          );
+          const key = chain.chain_id || `${chain.entrypoint_label ?? "ep"}-${chain.sink_file ?? "sink"}-${i}`;
+
+          return (
+            <li key={key} className="py-2.5 text-xs">
+              <details>
+                <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                    <Severity value={(chain.severity || "high").toLowerCase()} />
+                    <span className="font-mono tabular-nums text-muted-foreground">
+                      {translate("agent:callChainHops", { count: hopCount })}
+                    </span>
+                    <span className="inline-flex min-w-0 flex-wrap items-center gap-1 font-mono text-foreground">
+                      <span className="break-all">{chain.entrypoint_label || chain.entrypoint_file || "—"}</span>
+                      <ArrowRight className="inline size-3 shrink-0 text-muted-foreground" />
+                      <span className="break-all text-primary">{chain.sink_label || "—"}</span>
+                    </span>
+                    {edgeKinds.length > 0 && (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {edgeKinds.join(" · ")}
+                      </span>
+                    )}
+                    {guards.length > 0 && (
+                      <span className="text-[11px] text-muted-foreground">
+                        {translate("agent:callChainGuards", { count: guards.length })}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-muted-foreground">
+                    {chain.cwe_id && <span>{chain.cwe_id}</span>}
+                    {chain.pattern_id && <span>{chain.pattern_id}</span>}
+                    {sinkLoc && <span className="break-all">{sinkLoc}</span>}
+                  </div>
+                </summary>
+
+                {(hops.length > 0 || guards.length > 0) && (
+                  <div className="ml-1 mt-2.5 space-y-2.5 border-l-2 border-border pl-3">
+                    {hops.length > 0 && (
+                      <div className="space-y-1">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          {translate("agent:callChainHopsHeading")}
+                        </h4>
+                        <ol className="space-y-1 font-mono text-[11px]">
+                          {hops.map((hop, hopIdx) => {
+                            const hopLine = typeof hop.line === "number"
+                              ? hop.line
+                              : typeof hop.line_start === "number"
+                                ? hop.line_start
+                                : null;
+                            const hopLoc = locationLabel(hop.file_path ?? null, hopLine);
+                            const hopName = hop.symbol || hop.label || hop.name || "—";
+                            return (
+                              <li key={hop.symbol_id || `${hopName}-${hopIdx}`} className="flex flex-wrap items-baseline justify-between gap-2">
+                                <span className="flex flex-wrap items-baseline gap-2">
+                                  <span className="tabular-nums text-muted-foreground">{hopIdx + 1}.</span>
+                                  <span className="break-all text-foreground">{hopName}</span>
+                                  {typeof hop.edge_kind === "string" && hop.edge_kind.length > 0 && (
+                                    <span className="text-muted-foreground">{hop.edge_kind}</span>
+                                  )}
+                                </span>
+                                {hopLoc && <span className="break-all text-muted-foreground">{hopLoc}</span>}
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      </div>
+                    )}
+
+                    {guards.length > 0 && (
+                      <div className="space-y-1">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          {translate("agent:callChainGuardsHeading")}
+                        </h4>
+                        <ul className="space-y-1 font-mono text-[11px] text-muted-foreground">
+                          {guards.map((guard, guardIdx) => {
+                            if (typeof guard === "string") {
+                              return <li key={guardIdx} className="break-all">{guard}</li>;
+                            }
+                            const guardLoc = locationLabel(
+                              typeof guard.file_path === "string" ? guard.file_path : null,
+                              typeof guard.line === "number" ? guard.line : null,
+                            );
+                            const guardText = guard.detail || guard.symbol || guard.kind || "—";
+                            return (
+                              <li key={guardIdx} className="flex flex-wrap items-baseline justify-between gap-2">
+                                <span className="flex flex-wrap items-baseline gap-2">
+                                  {typeof guard.kind === "string" && guard.kind.length > 0 && (
+                                    <span className="text-foreground">{guard.kind}</span>
+                                  )}
+                                  <span className="break-all">{guardText}</span>
+                                </span>
+                                {guardLoc && <span className="break-all">{guardLoc}</span>}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </details>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
 }
 
 function ReconModelSection({ recon }: { recon: ReconModel }) {
@@ -358,6 +609,8 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
 }) {
   const { t: translate } = useTranslation();
   const reconModel = asReconModel(task.repo_stats?.recon_model) ?? asReconModel(task.attack_surface_summary?.recon_model);
+  const coverageLedger = asCoverageLedger(task.repo_stats?.coverage_ledger);
+  const callChains = asCallChains(task.repo_stats?.call_chains);
   const summary = { ...task.attack_surface_summary };
   const extracted = summary.entrypoints ?? summary.entry_points;
   if (Array.isArray(extracted)) {
@@ -368,8 +621,16 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
     delete summary.recon_model;
   }
   const repoStats = task.repo_stats ? { ...task.repo_stats } : null;
-  if (reconModel && repoStats && "recon_model" in repoStats) {
-    delete repoStats.recon_model;
+  if (repoStats) {
+    if (reconModel && "recon_model" in repoStats) {
+      delete repoStats.recon_model;
+    }
+    if (coverageLedger && "coverage_ledger" in repoStats) {
+      delete repoStats.coverage_ledger;
+    }
+    if (callChains.length > 0 && "call_chains" in repoStats) {
+      delete repoStats.call_chains;
+    }
   }
   const otherTypes = [...new Set(notes.map(n => n.note_type))].filter(type => type !== "entrypoint" && !categories.some(c => c.key === type));
   const sections = [...categories, ...otherTypes.map(key => ({ key, title: key, icon: Braces }))];
@@ -385,6 +646,8 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
 
   return <div className="space-y-4">
     {reconModel && <ReconModelSection recon={reconModel} />}
+    {coverageLedger && <CoverageLedgerSection ledger={coverageLedger} />}
+    {callChains.length > 0 && <CallChainsSection chains={callChains} />}
     {Object.keys(summary).length > 0 && <section className="rounded-lg border border-border p-4">
       <h3 className="mb-1 text-sm font-semibold">{translate("agent:attackSurfaceOverview")}</h3><RecordFields record={summary} />
     </section>}

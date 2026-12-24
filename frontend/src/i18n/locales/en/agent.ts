@@ -322,5 +322,19 @@ export default {
   "reconFixedVersion": "Fixed in {{version}}",
   "reconGuardStatus": "Guard: {{status}}",
   "reconGeneratedAt": "Generated {{time}}",
-  "reconNoFindings": "No signals recorded in this recon section."
+  "reconNoFindings": "No signals recorded in this recon section.",
+  "coverageLedgerTitle": "Coverage Ledger",
+  "coverageTotalRegistered": "{{count}} registered",
+  "coverageFirstPartyAnalyzed": "Analyzed",
+  "coverageDeferredByBudget": "Deferred (budget)",
+  "coverageSkippedGenerated": "Generated",
+  "coverageSkippedVendor": "Vendor",
+  "coverageSkippedTest": "Tests",
+  "coverageSkippedAsset": "Assets",
+  "coverageDeferredSamples": "Deferred sample paths ({{count}})",
+  "callChainsTitle": "Multi-Hop Call Chains",
+  "callChainHops": "{{count}} hops",
+  "callChainGuards": "{{count}} guards",
+  "callChainHopsHeading": "Call hops",
+  "callChainGuardsHeading": "Guards along chain"
 };

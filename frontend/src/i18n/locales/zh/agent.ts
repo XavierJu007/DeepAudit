@@ -322,5 +322,19 @@ export default {
   "reconFixedVersion": "修复版本 {{version}}",
   "reconGuardStatus": "守卫：{{status}}",
   "reconGeneratedAt": "生成于 {{time}}",
-  "reconNoFindings": "该侦察分区暂无记录。"
+  "reconNoFindings": "该侦察分区暂无记录。",
+  "coverageLedgerTitle": "覆盖台账",
+  "coverageTotalRegistered": "已登记 {{count}} 个",
+  "coverageFirstPartyAnalyzed": "已分析",
+  "coverageDeferredByBudget": "预算暂缓",
+  "coverageSkippedGenerated": "生成代码",
+  "coverageSkippedVendor": "第三方依赖",
+  "coverageSkippedTest": "测试文件",
+  "coverageSkippedAsset": "静态资源",
+  "coverageDeferredSamples": "暂缓文件示例（{{count}}）",
+  "callChainsTitle": "多跳调用链",
+  "callChainHops": "{{count}} 跳",
+  "callChainGuards": "{{count}} 处守卫",
+  "callChainHopsHeading": "调用跳步",
+  "callChainGuardsHeading": "链路守卫"
 };

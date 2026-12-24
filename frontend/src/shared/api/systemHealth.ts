@@ -62,6 +62,16 @@ export interface AnalysisCacheHealth {
   by_engine: Record<string, EngineCacheUsage>;
 }
 
+export interface SemanticCacheHealth {
+  status: string;
+  entries: number;
+  size_bytes: number;
+  hits: number;
+  misses: number;
+  hit_rate: number;
+  db_path?: string;
+}
+
 export interface RuntimeHealthReport {
   checked_at: string;
   overall_status: OverallRuntimeStatus;
@@ -70,6 +80,7 @@ export interface RuntimeHealthReport {
   cli_tools: CliToolHealth[];
   extension_pack: ExtensionPackHealth;
   analysis_cache: AnalysisCacheHealth;
+  semantic_cache?: SemanticCacheHealth;
   recommendations: string[];
 }
 

@@ -249,6 +249,53 @@ describe("EngineDoctorPanel", () => {
     expect(systemHealthApi.getRuntimeHealth).toHaveBeenCalledTimes(3);
   });
 
+  it("renders semantic_cache entries, KB/MB size, hit rate, and hits/misses when present and hides it when absent", async () => {
+    const user = userEvent.setup();
+    vi.mocked(systemHealthApi.getRuntimeHealth).mockResolvedValueOnce(
+      makeReport({
+        semantic_cache: {
+          status: "READY",
+          entries: 42,
+          size_bytes: 4096,
+          hits: 30,
+          misses: 10,
+          hit_rate: 0.75,
+          db_path: "semantic_cache.sqlite",
+        },
+      }),
+    );
+
+    render(<EngineDoctorPanel />);
+    const heading = await screen.findByText("Semantic cache");
+    const semanticBlock = heading.closest("div")?.parentElement;
+    expect(semanticBlock).not.toBeNull();
+    expect(within(semanticBlock!).getByText("semantic_cache.sqlite")).toBeInTheDocument();
+    expect(within(semanticBlock!).getByText("42")).toBeInTheDocument();
+    expect(within(semanticBlock!).getByText("4.0 KB")).toBeInTheDocument();
+    expect(within(semanticBlock!).getByText("75.0%")).toBeInTheDocument();
+    expect(within(semanticBlock!).getByText("30 / 10")).toBeInTheDocument();
+
+    vi.mocked(systemHealthApi.getRuntimeHealth).mockResolvedValueOnce(
+      makeReport({
+        semantic_cache: {
+          status: "READY",
+          entries: 120,
+          size_bytes: 2 * 1024 * 1024,
+          hits: 1,
+          misses: 3,
+          hit_rate: 0.25,
+        },
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("2.0 MB")).toBeInTheDocument();
+    expect(screen.getByText("25.0%")).toBeInTheDocument();
+
+    vi.mocked(systemHealthApi.getRuntimeHealth).mockResolvedValueOnce(makeReport());
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByText("Semantic cache")).toBeNull());
+  });
+
   it("keeps EN and ZH system locale key parity for engineDoctor* keys", () => {
     const enRecord = enSystem as Record<string, string>;
     const zhRecord = zhSystem as Record<string, string>;

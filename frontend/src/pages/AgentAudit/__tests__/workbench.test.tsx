@@ -768,4 +768,102 @@ describe("workbench route", () => {
     await waitFor(() => expect(result.current.trace.connection).toBe("history"));
     expect(result.current.trace.rows).toMatchObject([{ text: "start" }, { text: "once" }]);
   });
+
+  it("renders coverage ledger and expandable multi-hop call chains in SurfacePanel when present", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getAgentTask).mockResolvedValue(
+      task({
+        repo_stats: {
+          files_total: 20,
+          coverage_ledger: {
+            total_registered: 20,
+            first_party_analyzed: 11,
+            first_party_pending: 1,
+            deferred_by_budget: 2,
+            skipped_generated: 3,
+            skipped_vendor: 1,
+            skipped_test: 1,
+            skipped_asset: 1,
+            deferred_samples: ["src/big/worker.ts"],
+            reasons: { "src/big/worker.ts": "DEFERRED_BY_BUDGET" },
+          },
+          call_chains: [
+            {
+              chain_id: "chain-1",
+              entrypoint_label: "POST /api/exec",
+              entrypoint_file: "src/routes.ts",
+              sink_label: "child_process.exec",
+              sink_file: "src/runner.ts",
+              sink_line: 42,
+              hop_count: 3,
+              severity: "high",
+              cwe_id: "CWE-78",
+              pattern_id: "cmd_exec",
+              edge_kinds: ["di_binding", "polymorphic_impl"],
+              hops: [
+                { symbol_id: "s1", symbol: "execRoute", file_path: "src/routes.ts", line: 10, edge_kind: "entrypoint" },
+                { symbol_id: "s2", symbol: "RunnerService.run", file_path: "src/service.ts", line: 24, edge_kind: "di_binding" },
+                { symbol_id: "s3", symbol: "ShellRunner.exec", file_path: "src/runner.ts", line: 42, edge_kind: "polymorphic_impl" },
+              ],
+              guards_along_chain: [
+                { file_path: "src/routes.ts", line: 8, symbol: "execRoute", kind: "auth_check", detail: "require_auth(user)" },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    renderTask();
+    await user.click(await screen.findByRole("tab", { name: "攻击面与安全黑板" }));
+
+    const ledgerSection = screen.getByRole("region", { name: "覆盖台账" });
+    expect(within(ledgerSection).getByText("已登记 20 个")).toBeVisible();
+    expect(within(ledgerSection).getByText("11")).toBeVisible();
+    expect(within(ledgerSection).getByText("2")).toBeVisible();
+    expect(within(ledgerSection).getByText("3")).toBeVisible();
+    await user.click(within(ledgerSection).getByText("暂缓文件示例（1）"));
+    expect(within(ledgerSection).getByText("src/big/worker.ts")).toBeVisible();
+    expect(within(ledgerSection).getByText("DEFERRED_BY_BUDGET")).toBeVisible();
+
+    const chainSection = screen.getByRole("region", { name: "多跳调用链" });
+    const chainDetails = chainSection.querySelector("details");
+    const chainSummary = chainDetails?.querySelector("summary");
+    expect(chainDetails).not.toBeNull();
+    expect(chainSummary).not.toBeNull();
+    expect(chainDetails).not.toHaveAttribute("open");
+    expect(within(chainSummary!).getByText("3 跳")).toBeVisible();
+    expect(within(chainSummary!).getByText("POST /api/exec")).toBeVisible();
+    expect(within(chainSummary!).getByText("child_process.exec")).toBeVisible();
+    expect(within(chainSummary!).getByText("src/runner.ts:42")).toBeVisible();
+    expect(within(chainSummary!).getByText("di_binding · polymorphic_impl")).toBeVisible();
+    expect(within(chainSummary!).getByText("1 处守卫")).toBeVisible();
+    await user.click(within(chainSummary!).getByText("POST /api/exec"));
+    expect(chainDetails).toHaveAttribute("open");
+    expect(within(chainDetails!).getByText("RunnerService.run")).toBeVisible();
+    expect(within(chainDetails!).getByText("src/service.ts:24")).toBeVisible();
+    expect(within(chainDetails!).getByText("require_auth(user)")).toBeVisible();
+
+    const repoStatsDetails = screen.getByText("仓库统计").closest("details");
+    expect(repoStatsDetails).not.toBeNull();
+    expect(within(repoStatsDetails!).queryByText("coverage_ledger")).toBeNull();
+    expect(within(repoStatsDetails!).queryByText("call_chains")).toBeNull();
+  });
+
+  it("omits coverage ledger and multi-hop call chains sections when absent or empty", async () => {
+    vi.mocked(api.getAgentTask).mockResolvedValue(
+      task({
+        repo_stats: {
+          files_total: 5,
+          call_chains: [],
+        },
+      }),
+    );
+
+    renderTask();
+    await userEvent.click(await screen.findByRole("tab", { name: "攻击面与安全黑板" }));
+    expect(await screen.findByText("仓库统计")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "覆盖台账" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "多跳调用链" })).toBeNull();
+  });
 });
