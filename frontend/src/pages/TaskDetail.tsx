@@ -44,6 +44,7 @@ import { AUDIT_ISSUE_STATUSES, ISSUE_TYPES } from "@/shared/constants";
 import { useAuth } from "@/shared/context/AuthContext";
 import { useTaskPermissions } from "@/shared/utils/permissions";
 import { downloadTaskSarif } from "@/shared/api/diffAndSarif";
+import type { ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
 import { api } from "@/shared/config/database";
 import type { AuditTask, AuditIssue } from "@/shared/types";
 import { toast } from "sonner";
@@ -126,10 +127,17 @@ const severityTabs = [
   },
 ] as const;
 
-function IssuesList({ taskId, issues, onStatusChange }: {
+function IssuesList({ taskId, projectId, canVerify, issues, onStatusChange }: {
   taskId: string;
+  projectId?: string;
+  canVerify?: boolean;
   issues: AuditIssue[];
-  onStatusChange?: (issue: AuditIssue, newStatus: AuditIssue["status"], note?: string) => Promise<void> | void;
+  onStatusChange?: (
+    issue: AuditIssue,
+    newStatus: AuditIssue["status"],
+    note?: string,
+    options?: ReviewSubmitOptions,
+  ) => Promise<void> | void;
 }) {
   const { t: translate } = useTranslation();
   const [search, setSearch] = useState("");
@@ -223,6 +231,41 @@ function IssuesList({ taskId, issues, onStatusChange }: {
         </div>
       </div>
 
+      {issue.historical_review && (
+        <div
+          role="status"
+          className="mb-3 border-l-2 border-amber-500/70 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <ShieldAlert className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              {translate("audit:historicalFpBanner", { defaultValue: "Historical FP · Needs re-confirmation" })}
+            </span>
+            <span className="text-foreground/85">
+              {translate("audit:historicalFpPreviousStatus", {
+                status: issueStatusLabel(issue.historical_review.to_status),
+                defaultValue: `Previous review: ${issueStatusLabel(issue.historical_review.to_status)}`,
+              })}
+            </span>
+            {issue.historical_review.expires_at && (
+              <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
+                {translate("audit:historicalFpExpiresAt", {
+                  date: new Date(issue.historical_review.expires_at).toLocaleDateString(uiLocale()),
+                })}
+              </span>
+            )}
+          </div>
+          {issue.historical_review.note && (
+            <p className="mt-1 whitespace-pre-wrap text-foreground/90">{issue.historical_review.note}</p>
+          )}
+          {issue.historical_review.code_changed && (
+            <p className="mt-1 font-medium text-amber-700 dark:text-amber-300">
+              {translate("audit:historicalFpCodeChanged", { defaultValue: "Code changed since the previous review." })}
+            </p>
+          )}
+        </div>
+      )}
+
       {issue.description && (
         <div className="mb-3 space-y-1">
           <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -272,6 +315,11 @@ function IssuesList({ taskId, issues, onStatusChange }: {
             remediation={issue.suggestion}
             fixDiff={issue.fix_code}
             filePath={issue.file_path}
+            projectId={projectId}
+            findingKind="audit_issue"
+            findingId={issue.id}
+            taskId={taskId}
+            canVerify={canVerify}
             defaultExpanded
           />
         )}
@@ -279,9 +327,9 @@ function IssuesList({ taskId, issues, onStatusChange }: {
         <FindingReviewTimeline
           currentStatus={issue.status}
           statusOptions={TASK_ISSUE_STATUSES}
-          onSubmitReview={async (toStatus, note) => {
+          onSubmitReview={async (toStatus, note, options) => {
             if (!onStatusChange) return;
-            await onStatusChange(issue, toStatus as AuditIssue["status"], note);
+            await onStatusChange(issue, toStatus as AuditIssue["status"], note, options);
           }}
           loadReviews={() => api.getAuditIssueReviews(taskId, issue.id)}
           statusLabel={issueStatusLabel}
@@ -427,7 +475,7 @@ export default function TaskDetail() {
   const { id } = useParams<{ id: string }>();
   const [task, setTask] = useState<AuditTask | null>(null);
   const { user } = useAuth();
-  const { canCancel, canTriage } = useTaskPermissions(task?.id === id ? task : null, user);
+  const { canCancel, canScan, canTriage } = useTaskPermissions(task?.id === id ? task : null, user);
   const [issues, setIssues] = useState<AuditIssue[]>([]);
   const [loading, setLoading] = useState(true);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -578,17 +626,27 @@ export default function TaskDetail() {
     }
   };
 
-  const handleIssueStatusChange = async (issue: AuditIssue, newStatus: AuditIssue["status"], note?: string) => {
+  const handleIssueStatusChange = async (
+    issue: AuditIssue,
+    newStatus: AuditIssue["status"],
+    note?: string,
+    options?: ReviewSubmitOptions,
+  ) => {
     if (!id || !canTriage) return;
     try {
-      await api.updateAuditIssue(id, issue.id, note ? { status: newStatus, note } : { status: newStatus });
+      const payload: Partial<AuditIssue> & { note?: string; remember_fp?: boolean; memory_days?: number } = {
+        status: newStatus,
+        ...(note ? { note } : {}),
+        ...(options?.rememberFp ? { remember_fp: true, memory_days: options.memoryDays ?? 90 } : {}),
+      };
+      await api.updateAuditIssue(id, issue.id, payload);
       toast.success(translate("common:statusUpdated"));
       const issuesData = await api.getAuditIssues(id);
       setIssues(issuesData);
     } catch (error) {
       console.error("Failed to update issue status:", error);
       toast.error(translate("common:couldNotUpdateStatus"));
-      if (note !== undefined) throw error;
+      if (note !== undefined || options?.rememberFp) throw error;
     }
   };
 
@@ -958,7 +1016,13 @@ export default function TaskDetail() {
             <Bug className="w-4 h-4 text-amber-600 dark:text-amber-400" />
             <h3 className="text-sm font-semibold uppercase tracking-wider text-foreground">{translate("audit:issuesHeading")}{issues.length})</h3>
           </div>
-          <IssuesList taskId={task.id} issues={issues} onStatusChange={canTriage ? handleIssueStatusChange : undefined} />
+          <IssuesList
+            taskId={task.id}
+            projectId={task.project_id}
+            canVerify={canTriage || canScan}
+            issues={issues}
+            onStatusChange={canTriage ? handleIssueStatusChange : undefined}
+          />
         </section>
       )}
 

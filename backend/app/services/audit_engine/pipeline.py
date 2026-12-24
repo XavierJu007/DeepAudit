@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -139,6 +140,13 @@ class AuditPipelineResult(BaseModel):
 
 StateSync = Callable[[AuditPipelineResult], Awaitable[None]]
 CheckpointSaver = Callable[[dict], Awaitable[None]]
+SteeringCheck = Callable[[Phase], Awaitable[list[dict]]]
+
+# Task-scoped steering hook bound by background task runners that cannot change
+# external provider/persistence signatures.
+_steering_callback_var: ContextVar[tuple[str, SteeringCheck] | None] = ContextVar(
+    "audit_steering_callback", default=None
+)
 
 
 async def run_standalone_audit(
@@ -149,6 +157,7 @@ async def run_standalone_audit(
     cancel_event: asyncio.Event | None = None,
     on_state_sync: StateSync | None = None,
     on_checkpoint: CheckpointSaver | None = None,
+    on_steering_check: SteeringCheck | None = None,
 ) -> AuditPipelineResult:
     """Await on_state_sync(snapshot) at each phase boundary and after resource teardown.
 
@@ -164,4 +173,5 @@ async def run_standalone_audit(
         cancel_event=cancel_event,
         on_state_sync=on_state_sync,
         on_checkpoint=on_checkpoint,
+        on_steering_check=on_steering_check,
     ).run()

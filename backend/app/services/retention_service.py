@@ -16,6 +16,7 @@ from app.models.agent_task import (
 from app.models.audit import AuditIssue, AuditTask
 from app.models.audit_log import SecurityAuditLog
 from app.models.project import Project, ProjectMember
+from app.models.task_control import TaskControlEvent
 from app.models.user import User
 from app.services.audit_engine.sandbox.analysis_cache import AnalysisCacheManager
 from app.services.audit_log_service import record_audit_event
@@ -85,6 +86,7 @@ async def _delete_agent_tasks(db: AsyncSession, task_ids: list[str]) -> None:
         AuditBlackboardNote,
         AuditSlice,
         AuditSastSignal,
+        TaskControlEvent,
     ):
         await db.execute(delete(child_model).where(child_model.task_id.in_(task_ids)))
     await db.execute(delete(AgentTask).where(AgentTask.id.in_(task_ids)))

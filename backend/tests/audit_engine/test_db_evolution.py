@@ -24,7 +24,10 @@ from app.models import (
     CriticVerdict,
     EngineMode,
     FindingReview,
+    PatchVerificationRun,
+    ProjectTestProfile,
     SecurityAuditLog,
+    TaskControlEvent,
     User,
     VerificationTier,
 )
@@ -34,7 +37,8 @@ V1 = "009_encrypt_embedding_keys"
 V2 = "010_audit_v2_evolution"
 V12 = "012_add_user_token_version"
 V13 = "013_shadowlens_audit_quality"
-HEAD = "014_shadowlens_team_gov"
+V14 = "014_shadowlens_team_gov"
+HEAD = "015_shadowlens_research_wb"
 LEGACY_TABLES = (
     "agent_tasks",
     "agent_findings",
@@ -536,7 +540,18 @@ def test_migration_013_round_trip_and_finding_reviews(database):
         assert "finding_reviews" in inspector.get_table_names()
 
         fr_cols = {c["name"] for c in inspector.get_columns("finding_reviews")}
-        assert fr_cols == {c.name for c in FindingReview.__table__.columns}
+        assert fr_cols == {
+            "id",
+            "finding_kind",
+            "finding_id",
+            "task_id",
+            "project_id",
+            "reviewer_id",
+            "from_status",
+            "to_status",
+            "note",
+            "created_at",
+        }
         fr_fks = inspector.get_foreign_keys("finding_reviews")
         assert any(
             fk["constrained_columns"] == ["reviewer_id"]
@@ -623,19 +638,18 @@ def test_migration_013_round_trip_and_finding_reviews(database):
             provenance={"policy_version": "v1"},
             max_cost_usd=2.5,
         )
-        review = FindingReview(
-            id="rev-1",
-            finding_kind="audit_issue",
-            finding_id="issue-013",
-            task_id="scan-013",
-            project_id="project",
-            reviewer_id="reviewer",
-            from_status="open",
-            to_status="accepted_risk",
-            note="Accepted for v1",
-        )
-        session.add_all([new_scan, new_issue, new_agent, review])
+        session.add_all([new_scan, new_issue, new_agent])
         session.commit()
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO finding_reviews "
+                "(id, finding_kind, finding_id, task_id, project_id, reviewer_id, from_status, to_status, note) "
+                "VALUES ('rev-1', 'audit_issue', 'issue-013', 'scan-013', 'project', 'reviewer', "
+                "'open', 'accepted_risk', 'Accepted for v1')"
+            )
+        )
 
     with Session(engine) as session:
         assert session.get(AuditTask, "scan-013").commit_sha == "abc1234"
@@ -694,10 +708,10 @@ def test_migration_014_round_trip_and_team_governance(database):
             "SELECT id, email, hashed_password FROM users ORDER BY id"
         ).all()
 
-    command.upgrade(config, HEAD)
+    command.upgrade(config, V14)
     with engine.connect() as conn:
         inspector = sa.inspect(conn)
-        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert MigrationContext.configure(conn).get_current_revision() == V14
         assert "username" in {c["name"] for c in inspector.get_columns("users")}
         user_indexes = {idx["name"]: idx for idx in inspector.get_indexes("users")}
         assert "ix_users_username" in user_indexes
@@ -785,13 +799,200 @@ def test_migration_014_round_trip_and_team_governance(database):
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
 
     # Re-upgrade 013 -> 014 restores schema without losing existing users.
+    command.upgrade(config, V14)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == V14
+        assert "security_audit_logs" in inspector.get_table_names()
+        assert "username" in {c["name"] for c in inspector.get_columns("users")}
+        assert conn.exec_driver_sql("SELECT count(*) FROM users").scalar_one() == 3
+
+
+def test_migration_015_round_trip_and_research_wb(database):
+    engine, config = database
+    seed_v1(engine)
+    command.upgrade(config, V14)
+
+    new_tables = {
+        "task_control_events",
+        "project_test_profiles",
+        "patch_verification_runs",
+    }
+    fp_cols = {
+        "finding_fingerprint",
+        "reviewed_tree_hash",
+        "memory_enabled",
+        "memory_expires_at",
+    }
+    with engine.begin() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == V14
+        assert new_tables.isdisjoint(inspector.get_table_names())
+        old_fr_cols = [c["name"] for c in inspector.get_columns("finding_reviews")]
+        assert fp_cols.isdisjoint(old_fr_cols)
+        conn.execute(
+            sa.text(
+                "INSERT INTO finding_reviews "
+                "(id, finding_kind, finding_id, task_id, project_id, reviewer_id, from_status, to_status, note) "
+                "VALUES ('rev-legacy', 'agent_finding', 'confirmed', 'v1-task', 'project', 'owner', 'new', 'verified', 'Legacy review')"
+            )
+        )
+        fr_before = conn.exec_driver_sql(
+            "SELECT id, finding_kind, finding_id, task_id, project_id, reviewer_id, from_status, to_status, note "
+            "FROM finding_reviews WHERE id = 'rev-legacy'"
+        ).one()
+
     command.upgrade(config, HEAD)
     with engine.connect() as conn:
         inspector = sa.inspect(conn)
         assert MigrationContext.configure(conn).get_current_revision() == HEAD
-        assert "security_audit_logs" in inspector.get_table_names()
-        assert "username" in {c["name"] for c in inspector.get_columns("users")}
-        assert conn.exec_driver_sql("SELECT count(*) FROM users").scalar_one() == 3
+        assert new_tables.issubset(inspector.get_table_names())
+
+        fr_col_names = {c["name"] for c in inspector.get_columns("finding_reviews")}
+        assert fr_col_names == {c.name for c in FindingReview.__table__.columns}
+        fr_indexes = {
+            idx["name"]: idx["column_names"] for idx in inspector.get_indexes("finding_reviews")
+        }
+        assert fr_indexes["ix_finding_reviews_fp_lookup"] == [
+            "project_id",
+            "finding_fingerprint",
+            "memory_enabled",
+            "created_at",
+        ]
+
+        assert {c["name"] for c in inspector.get_columns("task_control_events")} == {
+            c.name for c in TaskControlEvent.__table__.columns
+        }
+        tc_indexes = {
+            idx["name"]: idx["column_names"] for idx in inspector.get_indexes("task_control_events")
+        }
+        assert tc_indexes["ix_task_control_events_task_status"] == [
+            "task_id",
+            "status",
+            "created_at",
+        ]
+
+        assert {c["name"] for c in inspector.get_columns("project_test_profiles")} == {
+            c.name for c in ProjectTestProfile.__table__.columns
+        }
+        assert any(
+            uq["name"] == "uq_project_test_profiles_project_name"
+            and uq["column_names"] == ["project_id", "name"]
+            for uq in inspector.get_unique_constraints("project_test_profiles")
+        )
+
+        assert {c["name"] for c in inspector.get_columns("patch_verification_runs")} == {
+            c.name for c in PatchVerificationRun.__table__.columns
+        }
+        pvr_indexes = {
+            idx["name"]: idx["column_names"]
+            for idx in inspector.get_indexes("patch_verification_runs")
+        }
+        assert pvr_indexes["ix_patch_verification_runs_project_created"] == [
+            "project_id",
+            "created_at",
+        ]
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    with Session(engine) as session:
+        legacy_rev = session.get(FindingReview, "rev-legacy")
+        assert legacy_rev is not None
+        assert legacy_rev.memory_enabled is False
+        assert legacy_rev.finding_fingerprint is None
+        assert legacy_rev.reviewed_tree_hash is None
+        assert legacy_rev.memory_expires_at is None
+
+        session.add(
+            User(id="wb-actor", email="wb@example.test", hashed_password="h", full_name="WB Actor")
+        )
+        session.flush()
+        profile = ProjectTestProfile(
+            id="prof-1",
+            project_id="project",
+            name="pytest-default",
+            preset="pytest",
+            docker_image="python:3.12-slim",
+            command_argv=["pytest", "-q"],
+            created_by="wb-actor",
+        )
+        control = TaskControlEvent(
+            id="ctrl-1",
+            task_id="v1-task",
+            project_id="project",
+            actor_id="wb-actor",
+            action="STEER",
+            payload={"directive": "Focus on auth"},
+        )
+        run = PatchVerificationRun(
+            id="run-1",
+            project_id="project",
+            finding_kind="agent_finding",
+            finding_id="confirmed",
+            task_id="v1-task",
+            profile_id="prof-1",
+            profile_name="pytest-default",
+            actor_id="wb-actor",
+            source_tree_hash="a" * 64,
+            patch_sha256="b" * 64,
+            outcome="passed",
+            exit_code=0,
+            duration_ms=250,
+            summary="All tests passed",
+        )
+        session.add(profile)
+        session.flush()
+        session.add_all([control, run])
+        session.commit()
+
+        with pytest.raises(sa.exc.IntegrityError), session.begin_nested():
+            session.add(
+                ProjectTestProfile(
+                    id="prof-dup",
+                    project_id="project",
+                    name="pytest-default",
+                    docker_image="python:3.12-slim",
+                    command_argv=["pytest"],
+                )
+            )
+            session.flush()
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM project_test_profiles WHERE id = 'prof-1'")
+        conn.exec_driver_sql("DELETE FROM users WHERE id = 'wb-actor'")
+        assert conn.exec_driver_sql(
+            "SELECT profile_id, actor_id FROM patch_verification_runs WHERE id = 'run-1'"
+        ).one() == (None, None)
+        assert (
+            conn.exec_driver_sql(
+                "SELECT actor_id FROM task_control_events WHERE id = 'ctrl-1'"
+            ).scalar_one()
+            is None
+        )
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Downgrade 015 -> 014 drops the 3 new tables and FP memory columns cleanly via batch_alter_table.
+    command.downgrade(config, V14)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == V14
+        assert new_tables.isdisjoint(inspector.get_table_names())
+        assert [c["name"] for c in inspector.get_columns("finding_reviews")] == old_fr_cols
+        fr_after = conn.exec_driver_sql(
+            "SELECT id, finding_kind, finding_id, task_id, project_id, reviewer_id, from_status, to_status, note "
+            "FROM finding_reviews WHERE id = 'rev-legacy'"
+        ).one()
+        assert fr_after == fr_before
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    # Re-upgrade 014 -> 015 restores the schema cleanly without losing rows.
+    command.upgrade(config, HEAD)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert MigrationContext.configure(conn).get_current_revision() == HEAD
+        assert new_tables.issubset(inspector.get_table_names())
+        assert fp_cols.issubset({c["name"] for c in inspector.get_columns("finding_reviews")})
+        assert conn.exec_driver_sql("SELECT count(*) FROM finding_reviews").scalar_one() == 1
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
 
 
 @pytest.mark.parametrize(

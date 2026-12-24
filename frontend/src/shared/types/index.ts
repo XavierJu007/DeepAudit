@@ -1,3 +1,4 @@
+import type { HistoricalReview } from "@/shared/api/researchWorkbench";
 import type { AUDIT_ISSUE_STATUSES } from "@/shared/constants";
 
 // 通用选项接口
@@ -147,6 +148,8 @@ export interface AuditIssue {
   confidence?: number | null;
   ai_explanation?: string;
   status: AuditIssueStatus;
+  historical_review?: HistoricalReview | null;
+  needs_reconfirmation?: boolean;
   resolved_by?: string;
   resolved_at?: string;
   created_at: string;

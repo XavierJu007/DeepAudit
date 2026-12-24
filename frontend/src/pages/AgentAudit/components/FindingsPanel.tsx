@@ -9,7 +9,9 @@ import { FixDiffBlock } from "@/components/audit/FixDiffBlock";
 import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { uiLocale } from "@/i18n";
 import { getAgentFindingReviews, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
+import type { HistoricalReview, ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
@@ -145,20 +147,82 @@ export function CriticReviewCard({ finding, hideCounterEvidence = false }: { fin
   </section>;
 }
 
-function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: AgentFinding; legacy: boolean; canTriage: boolean; refresh: () => void }) {
+function HistoricalFpBanner({
+  review,
+  formatStatus,
+}: {
+  review: HistoricalReview;
+  formatStatus: (status: string) => string;
+}) {
+  const { t: translate } = useTranslation();
+  return (
+    <div
+      role="status"
+      className="border-l-2 border-amber-500/70 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="inline-flex items-center gap-1.5 font-semibold">
+          <ShieldAlert className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          {translate("audit:historicalFpBanner", { defaultValue: "Historical FP · Needs re-confirmation" })}
+        </span>
+        <span className="text-foreground/85">
+          {translate("audit:historicalFpPreviousStatus", {
+            status: formatStatus(review.to_status),
+            defaultValue: `Previous review: ${formatStatus(review.to_status)}`,
+          })}
+        </span>
+        {review.expires_at && (
+          <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
+            {translate("audit:historicalFpExpiresAt", {
+              date: new Date(review.expires_at).toLocaleDateString(uiLocale()),
+            })}
+          </span>
+        )}
+      </div>
+      {review.note && (
+        <p className="mt-1 whitespace-pre-wrap text-foreground/90">{review.note}</p>
+      )}
+      {review.code_changed && (
+        <p className="mt-1 font-medium text-amber-700 dark:text-amber-300">
+          {translate("audit:historicalFpCodeChanged", { defaultValue: "Code changed since the previous review." })}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function VerificationCard({
+  finding,
+  legacy,
+  canTriage,
+  projectId,
+  canVerify,
+  refresh,
+}: {
+  finding: AgentFinding;
+  legacy: boolean;
+  canTriage: boolean;
+  projectId?: string;
+  canVerify?: boolean;
+  refresh: () => void;
+}) {
   const { t: translate } = useTranslation();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  async function triage(status: string, note?: string) {
+  async function triage(status: string, note?: string, options?: ReviewSubmitOptions) {
     if (saving || legacy || !canTriage) return;
     setSaving(true);
     setError("");
     try {
-      await updateAgentFinding(finding.task_id, finding.id, note ? { status, note } : { status });
+      await updateAgentFinding(finding.task_id, finding.id, {
+        status,
+        ...(note ? { note } : {}),
+        ...(options?.rememberFp ? { remember_fp: true, memory_days: options.memoryDays ?? 90 } : {}),
+      });
       refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : translate("agent:couldNotUpdateStatus"));
-      if (note !== undefined) throw err;
+      if (note !== undefined || options?.rememberFp) throw err;
     } finally {
       setSaving(false);
     }
@@ -183,6 +247,11 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
       remediation={finding.fix_description || finding.suggestion}
       fixDiff={finding.fix_code}
       filePath={finding.file_path}
+      projectId={projectId}
+      findingKind="agent_finding"
+      findingId={finding.id}
+      taskId={finding.task_id}
+      canVerify={canVerify}
       defaultExpanded
     />
     <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
@@ -196,7 +265,7 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
       <FindingReviewTimeline
         currentStatus={normalizedStatus}
         statusOptions={agentReviewStatuses}
-        onSubmitReview={(toStatus, note) => triage(toStatus, note)}
+        onSubmitReview={(toStatus, note, options) => triage(toStatus, note, options)}
         loadReviews={() => getAgentFindingReviews(finding.task_id, finding.id)}
         statusLabel={formatStatus}
         namespace="agent"
@@ -207,13 +276,15 @@ function VerificationCard({ finding, legacy, canTriage, refresh }: { finding: Ag
   </section>;
 }
 
-export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, baselineCandidates }: {
+export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, projectId, canVerify, baselineCandidates }: {
   findings: AgentFinding[];
   legacy: boolean;
   canTriage: boolean;
   focusId: string | null;
   refresh: () => void;
   taskId?: string;
+  projectId?: string;
+  canVerify?: boolean;
   baselineCandidates?: BaselineTaskCandidate[];
 }) {
   const { t: translate } = useTranslation();
@@ -329,6 +400,12 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                 <Severity value={item.severity} />
                 <strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong>
                 <GroundingPill status={item.grounding_status} />
+                {item.historical_review && (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                    {translate("audit:historicalFpBanner", { defaultValue: "Historical FP · Needs re-confirmation" })}
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 {item.cwe_id && <span>{item.cwe_id}</span>}
@@ -339,6 +416,12 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
             <ChevronDown className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground motion-safe:transition-transform", open && "rotate-180")} />
           </button>
           {open && <div id={`finding-${item.id}`} className="space-y-4 border-t border-border p-4 motion-safe:animate-in motion-safe:fade-in-0">
+            {item.historical_review && (
+              <HistoricalFpBanner
+                review={item.historical_review}
+                formatStatus={value => statusLabels[value] ?? issueStatusLabel(value)}
+              />
+            )}
             {item.description && <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.description}</p>}
             {prominentCounterEvidence && item.counter_evidence && <CounterEvidencePills items={item.counter_evidence} />}
             {(item.code_context || item.code_snippet) && (
@@ -355,7 +438,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
             )}
             {!!item.evidence_chain?.length && <EvidenceChainViewer steps={item.evidence_chain} />}
             {!legacy && <CriticReviewCard finding={item} hideCounterEvidence={prominentCounterEvidence} />}
-            <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} refresh={refresh} />
+            <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} projectId={projectId} canVerify={canVerify} refresh={refresh} />
           </div>}
         </article>;
       })}

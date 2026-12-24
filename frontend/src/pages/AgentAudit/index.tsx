@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
-import { useCallback, useMemo, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
 import { AlertTriangle, Fingerprint, ListFilter, ShieldCheck, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -15,6 +15,7 @@ import { AuditSidebar } from "./components/AuditSidebar";
 import { TraceSection } from "./components/LiveTrace";
 import { SurfacePanel } from "./components/SurfacePanel";
 import { SignalsPanel } from "./components/SignalsPanel";
+import { SteeringBar } from "./components/SteeringBar";
 import { ResourceView } from "./components/WorkbenchUI";
 import ReportExportDialog from "./components/LazyReportExportDialog";
 import { useAuth } from "@/shared/context/AuthContext";
@@ -96,6 +97,16 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
         {task.error_message && <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/5 px-4 py-1.5 text-xs text-destructive">
           <AlertTriangle className="size-3.5 shrink-0" /><span className="max-h-20 overflow-auto break-words">{task.error_message}</span>
         </div>}
+        {audit.v2 && (
+          <SteeringBar
+            taskId={taskId}
+            status={task.status}
+            engineMode={task.engine_mode}
+            running={audit.running}
+            canControl={canScan || canCancel}
+            onRefresh={audit.task.refresh}
+          />
+        )}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
           <Tabs value={tab} onValueChange={key => { setTab(key); setFocusId(null); setSignalId(null); }}
             className="audit-main min-h-0 min-w-0 flex-1 gap-0 border-border lg:overflow-hidden lg:border-r">
@@ -112,7 +123,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
               </div>
             </TraceSection>
             <TabsContent value="findings" className={content}>
-              <ResourceView resource={audit.findings} label={translate("agent:vulnerabilityFindings")}>{findings => <FindingsPanel key={focusId} findings={findings} legacy={!audit.v2} canTriage={canTriage} focusId={focusId} refresh={audit.findings.refresh} />}</ResourceView>
+              <ResourceView resource={audit.findings} label={translate("agent:vulnerabilityFindings")}>{findings => <FindingsPanel key={focusId} findings={findings} legacy={!audit.v2} canTriage={canTriage} projectId={task.project_id} canVerify={canTriage || canScan} focusId={focusId} refresh={audit.findings.refresh} />}</ResourceView>
             </TabsContent>
             {audit.v2 && <>
               <TabsContent value="surface" className={content}>
@@ -136,10 +147,31 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
 
 export default function AgentAuditPage() {
   const { taskId } = useParams<{ taskId: string }>();
-  const [creating, setCreating] = useState(false);
+  const [searchParams] = useSearchParams();
+  const prefillProjectId = searchParams.get("projectId") || undefined;
+  const prefillTargetFile = searchParams.get("targetFile") || undefined;
+  const hasPrefill = !taskId && Boolean(prefillProjectId || prefillTargetFile);
+  const prefillKey = hasPrefill ? `${prefillProjectId ?? ""}\0${prefillTargetFile ?? ""}` : "";
+  const [creating, setCreating] = useState(hasPrefill);
+  const autoOpenedKeyRef = useRef(hasPrefill ? prefillKey : "");
+
+  useEffect(() => {
+    if (prefillKey && autoOpenedKeyRef.current !== prefillKey) {
+      autoOpenedKeyRef.current = prefillKey;
+      setCreating(true);
+    }
+  }, [prefillKey]);
+
   const openCreate = () => setCreating(true);
   return <AgentErrorBoundary key={taskId} taskId={taskId} onRetry={() => window.location.reload()}>
     {taskId ? <Workbench taskId={taskId} onNew={openCreate} /> : <SplashScreen onComplete={openCreate} />}
-    {creating && <CreateAgentTaskDialog open={creating} onOpenChange={setCreating} />}
+    {creating && (
+      <CreateAgentTaskDialog
+        open={creating}
+        onOpenChange={setCreating}
+        initialProjectId={prefillProjectId}
+        initialTargetFile={prefillTargetFile}
+      />
+    )}
   </AgentErrorBoundary>;
 }

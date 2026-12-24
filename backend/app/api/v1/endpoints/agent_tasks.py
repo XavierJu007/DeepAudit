@@ -64,6 +64,7 @@ from app.services.audit_engine.persistence import (
     task_timeout_seconds,
     worker_identity,
 )
+from app.services.audit_engine.pipeline import _steering_callback_var
 from app.services.audit_engine.workspace_loader import (
     load_project_workspace,
     validate_branch_name,
@@ -71,8 +72,15 @@ from app.services.audit_engine.workspace_loader import (
 )
 from app.services.audit_log_service import record_audit_event
 from app.services.finding_diff import compute_task_diff, normalize_agent_finding
+from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
 from app.services.git_ssh_service import run_git_clone
 from app.services.sarif_export import export_task_sarif
+from app.services.task_steering_service import (
+    VALID_CONTROL_ACTIONS,
+    consume_pending_steering_events,
+    enqueue_control_event,
+    list_control_events,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -249,12 +257,37 @@ class AgentFindingResponse(BaseModel):
     slice_id: str | None = None
     signal_id: str | None = None
     fix_description: str | None = None
+    historical_review: dict[str, Any] | None = None
+    needs_reconfirmation: bool = False
     created_at: datetime
 
 
 class FindingUpdateRequest(BaseModel):
     status: str
     note: str | None = Field(default=None, max_length=2000)
+    remember_fp: bool = False
+    memory_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class TaskControlRequest(BaseModel):
+    action: str
+    directive: str | None = Field(default=None, max_length=2000)
+    engine: str | None = Field(default=None, max_length=64)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class TaskControlEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    task_id: str
+    project_id: str
+    actor_id: str | None = None
+    action: str
+    payload: dict[str, Any] | None = None
+    status: str
+    applied_at: datetime | None = None
+    created_at: datetime
 
 
 class FindingReviewResponse(BaseModel):
@@ -478,12 +511,18 @@ async def _execute_agent_task(
             return
         timeout_seconds = task_timeout_seconds(task)
 
+    async def _on_steering_check(_phase: str) -> list[dict[str, Any]]:
+        async with async_session_factory() as db:
+            return await consume_pending_steering_events(db, task_id)
+
     options = {"resume": True, "checkpoint_id": checkpoint_id} if resume else {}
     run_id = str(uuid4())
     token = _scheduled_run_id.set(run_id)
+    steering_token = _steering_callback_var.set((task_id, _on_steering_check))
     try:
         worker = asyncio.create_task(_run_agent_task(task_id, timeout_seconds, **options))
     finally:
+        _steering_callback_var.reset(steering_token)
         _scheduled_run_id.reset(token)
     try:
         done, _ = await asyncio.wait((worker,), timeout=timeout_seconds)
@@ -528,7 +567,15 @@ async def _get_authorized_task(
     return task, project
 
 
-def _serialize_finding(finding: AgentFinding) -> AgentFindingResponse:
+def _task_tree_hash(task: AgentTask) -> str | None:
+    plan = task.audit_plan if isinstance(task.audit_plan, dict) else {}
+    value = plan.get("source_fingerprint") or task.commit_sha
+    return str(value).strip()[:64] or None if value else None
+
+
+def _serialize_finding(
+    finding: AgentFinding, fp_annotation: dict[str, Any] | None = None
+) -> AgentFindingResponse:
     raw_steps = finding.poc_steps
     if isinstance(raw_steps, str):
         try:
@@ -590,6 +637,8 @@ def _serialize_finding(finding: AgentFinding) -> AgentFindingResponse:
         slice_id=finding.slice_id,
         signal_id=finding.signal_id,
         fix_description=finding.fix_description or finding.suggestion,
+        historical_review=(fp_annotation or {}).get("historical_review"),
+        needs_reconfirmation=bool((fp_annotation or {}).get("needs_reconfirmation", False)),
         created_at=finding.created_at or datetime.now(UTC),
     )
 
@@ -942,6 +991,60 @@ async def cancel_agent_task(
     return {"message": "任务已取消", "task_id": task_id}
 
 
+@router.post("/{task_id}/control", response_model=TaskControlEventResponse)
+async def create_agent_task_control(
+    task_id: str,
+    body: TaskControlRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> TaskControlEventResponse:
+    task, _ = await _get_authorized_task(
+        db, task_id, current_user, permission=ProjectPermission.SCAN
+    )
+    action = body.action.strip().upper()
+    if action not in VALID_CONTROL_ACTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无效的控制动作: {body.action} (允许: {', '.join(VALID_CONTROL_ACTIONS)})",
+        )
+    payload = {
+        key: value
+        for key, value in (
+            ("directive", body.directive),
+            ("engine", body.engine),
+            ("reason", body.reason),
+        )
+        if value is not None
+    }
+    local_cancel = _cancel_events.get(task_id)
+    event = await enqueue_control_event(
+        db,
+        task=task,
+        actor=current_user,
+        action=action,
+        payload=payload or None,
+    )
+    if (
+        event.action == "CANCEL"
+        and local_cancel is not None
+        and _cancel_events.get(task_id) is local_cancel
+    ):
+        request_task_cancel(task_id)
+    return TaskControlEventResponse.model_validate(event)
+
+
+@router.get("/{task_id}/control", response_model=list[TaskControlEventResponse])
+async def list_agent_task_controls(
+    task_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> list[TaskControlEventResponse]:
+    await _get_authorized_task(db, task_id, current_user, permission=ProjectPermission.VIEW)
+    events = await list_control_events(db, task_id, limit=limit)
+    return [TaskControlEventResponse.model_validate(ev) for ev in events]
+
+
 @router.delete("/{task_id}")
 async def delete_agent_task(
     task_id: str,
@@ -969,7 +1072,7 @@ async def list_agent_findings(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> list[AgentFindingResponse]:
-    await _get_authorized_task(db, task_id, current_user)
+    task, _ = await _get_authorized_task(db, task_id, current_user)
     stmt = select(AgentFinding).where(AgentFinding.task_id == task_id)
     if not include_rejected and critic_verdict != CriticVerdict.REJECTED_FP:
         stmt = stmt.where(
@@ -996,7 +1099,10 @@ async def list_agent_findings(
     )
     stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc()).offset(skip).limit(limit)
     rows = (await db.execute(stmt)).scalars().all()
-    return [_serialize_finding(r) for r in rows]
+    annotations = await annotate_findings_with_fp_memory(
+        db, task.project_id, rows, current_tree_hash=_task_tree_hash(task)
+    )
+    return [_serialize_finding(r, annotations.get(r.id)) for r in rows]
 
 
 @router.get("/{task_id}/findings/{finding_id}", response_model=AgentFindingResponse)
@@ -1006,11 +1112,14 @@ async def get_agent_finding(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> AgentFindingResponse:
-    await _get_authorized_task(db, task_id, current_user)
+    task, _ = await _get_authorized_task(db, task_id, current_user)
     finding = await db.get(AgentFinding, finding_id)
     if finding is None or finding.task_id != task_id:
         raise HTTPException(status_code=404, detail="发现不存在")
-    return _serialize_finding(finding)
+    annotations = await annotate_findings_with_fp_memory(
+        db, task.project_id, [finding], current_tree_hash=_task_tree_hash(task)
+    )
+    return _serialize_finding(finding, annotations.get(finding.id))
 
 
 @router.patch("/{task_id}/findings/{finding_id}", response_model=AgentFindingResponse)
@@ -1040,17 +1149,27 @@ async def update_agent_finding(
         finding.is_verified = False
 
     note = body.note.strip() if body.note and body.note.strip() else None
-    if body.status != previous_status or note:
+    project_id = task.project_id
+    tree_hash = _task_tree_hash(task)
+    if body.status != previous_status or note or body.remember_fp:
+        fp_fields = build_fp_memory_fields(
+            finding_item=finding,
+            to_status=finding.status,
+            remember_fp=body.remember_fp,
+            memory_days=body.memory_days,
+            tree_hash=tree_hash,
+        )
         db.add(
             FindingReview(
                 finding_kind="agent_finding",
                 finding_id=finding.id,
                 task_id=task_id,
-                project_id=task.project_id,
+                project_id=project_id,
                 reviewer_id=current_user.id,
                 from_status=previous_status,
                 to_status=finding.status,
                 note=note,
+                **fp_fields,
             )
         )
         await record_audit_event(
@@ -1063,10 +1182,11 @@ async def update_agent_finding(
             summary=f"复核发现 {finding.id}: {previous_status} -> {finding.status}",
             details={
                 "task_id": task_id,
-                "project_id": task.project_id,
+                "project_id": project_id,
                 "from_status": previous_status,
                 "to_status": finding.status,
                 "has_note": bool(note),
+                "memory_enabled": fp_fields["memory_enabled"],
             },
             commit=False,
         )
@@ -1088,7 +1208,10 @@ async def update_agent_finding(
     )
     await db.commit()
     await db.refresh(finding)
-    return _serialize_finding(finding)
+    annotations = await annotate_findings_with_fp_memory(
+        db, project_id, [finding], current_tree_hash=tree_hash
+    )
+    return _serialize_finding(finding, annotations.get(finding.id))
 
 
 @router.get("/{task_id}/findings/{finding_id}/reviews", response_model=list[FindingReviewResponse])

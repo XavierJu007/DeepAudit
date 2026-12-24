@@ -85,6 +85,7 @@ def _make_task(
     task.completed_at = datetime.now(UTC)
     task.created_by = created_by
     task.created_at = datetime.now(UTC)
+    task.commit_sha = None
     if with_project:
         task.project = MagicMock()
         task.project.id = project_id
@@ -99,8 +100,10 @@ def _make_issue(issue_id="issue-001", task_id=TASK_ID, status="open"):
     issue.id = issue_id
     issue.task_id = task_id
     issue.task.project_id = PROJECT_ID
+    issue.task.commit_sha = None
     issue.file_path = "src/main.py"
     issue.line_number = 42
+    issue.line_end = None
     issue.column_number = None
     issue.issue_type = "sql_injection"
     issue.severity = "high"
@@ -109,10 +112,17 @@ def _make_issue(issue_id="issue-001", task_id=TASK_ID, status="open"):
     issue.description = "Direct string interpolation in SQL query"
     issue.suggestion = "Use parameterized queries"
     issue.code_snippet = 'query = f"SELECT * FROM users WHERE id = {user_id}"'
+    issue.code_context = None
+    issue.fix_code = None
+    issue.counter_evidence = None
+    issue.grounding_status = None
+    issue.confidence = None
     issue.ai_explanation = None
     issue.status = status
     issue.resolved_by = None
     issue.resolved_at = None
+    issue.historical_review = None
+    issue.needs_reconfirmation = False
     issue.created_at = datetime.now(UTC)
     return issue
 
@@ -494,6 +504,7 @@ class TestReadTaskIssues:
         issue_result.scalars.return_value = issue_scalars
 
         db.execute.side_effect = [task_result, issue_result]
+        db.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
 
         user = _make_user()
         result = await read_task_issues(id=TASK_ID, db=db, current_user=user)
@@ -561,6 +572,7 @@ class TestUpdateIssue:
         issue_result.scalars.return_value = issue_scalars
         db.get.return_value = Project(id=PROJECT_ID, owner_id=USER_ID)
         db.execute.return_value = issue_result
+        db.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
 
         user = _make_user()
         update = IssueUpdateSchema(status="resolved")
@@ -583,6 +595,7 @@ class TestUpdateIssue:
         issue_result.scalars.return_value = issue_scalars
         db.get.return_value = Project(id=PROJECT_ID, owner_id=USER_ID)
         db.execute.return_value = issue_result
+        db.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
 
         user = _make_user()
         update = IssueUpdateSchema(status="resolved")
@@ -608,6 +621,7 @@ class TestUpdateIssue:
         issue_result.scalars.return_value = issue_scalars
         db.get.return_value = Project(id=PROJECT_ID, owner_id=USER_ID)
         db.execute.return_value = issue_result
+        db.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
 
         user = _make_user()
         update = IssueUpdateSchema(status="false_positive")

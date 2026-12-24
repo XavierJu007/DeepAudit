@@ -18,6 +18,7 @@ from typing import Literal
 from app.services.llm import LLMService
 from app.services.llm.types import FatalLLMError
 from app.utils.async_utils import prepare_in_thread
+from app.utils.redaction import redact_secrets
 from docker.errors import DockerException
 
 from ..blackboard import (
@@ -55,7 +56,9 @@ from ..pipeline import (
     CheckpointSaver,
     Phase,
     StateSync,
+    SteeringCheck,
     _compact_agent_checkpoint,
+    _steering_callback_var,
 )
 from ..runtime import (
     AgentConfig,
@@ -216,6 +219,7 @@ class AuditOrchestrator:
         cancel_event: asyncio.Event | None = None,
         on_state_sync: StateSync | None = None,
         on_checkpoint: CheckpointSaver | None = None,
+        on_steering_check: SteeringCheck | None = None,
     ):
         self.config = config
         self.root = config.project_root.resolve(strict=True)
@@ -226,6 +230,15 @@ class AuditOrchestrator:
         self.cancel = cancel_event if cancel_event is not None else asyncio.Event()
         self.on_state_sync = on_state_sync
         self.on_checkpoint = on_checkpoint
+        if on_steering_check is None:
+            bound = _steering_callback_var.get()
+            if bound is not None and bound[0] == config.task_id:
+                on_steering_check = bound[1]
+        self.on_steering_check = on_steering_check
+        self.steering_directives: list[str] = []
+        self.engine_overrides: dict[str, str] = {}
+        self._paused = False
+        self._pause_poll_interval = 0.2
         self.checkpoint_lock = asyncio.Lock()
         self._last_checkpoint_board: dict | None = None
         self._checkpoint_warning_count = 0
@@ -356,6 +369,10 @@ class AuditOrchestrator:
         usage = self.budget.usage.model_dump()
         if not self.budget.cost_known and not self.budget.has_observed_cost:
             usage["cost_usd"] = None
+        if self.steering_directives:
+            board["steering_directives"] = list(self.steering_directives)
+        if self.engine_overrides:
+            board["engine_overrides"] = dict(self.engine_overrides)
         return AuditPipelineResult(
             task_id=self.config.task_id,
             phase=self.phase,
@@ -570,12 +587,17 @@ class AuditOrchestrator:
             self.custom_rules = CustomRuleRunner(self.sandbox)
         if self.baseline_completed:
             # Deep analysis databases are sandbox-local, even when the baseline signals are durable.
-            if self.sandbox is not None:
+            if self.sandbox is not None and not self._taint_engine_skipped():
                 await self._prepare_taint(languages)
         elif self.sandbox is None:
             self.repo_stats["baseline_sast"] = {
                 "tools_executed": [],
                 "skipped_reason": "No task sandbox",
+            }
+        elif self._is_engine_skipped("baseline", "sast", "baseline_sast"):
+            self.repo_stats["baseline_sast"] = {
+                "tools_executed": [],
+                "skipped_reason": "Skipped by steering control",
             }
         else:
             await self._baseline_scans(languages)
@@ -601,11 +623,15 @@ class AuditOrchestrator:
                 await self.board.add_signal(signal)
         for warning in baseline.errors:
             await self._warn(warning)
+        if self._taint_engine_skipped():
+            return
         await self._prepare_taint(languages)
         if self.taint_ready:
             await self._ingest_taint(await self.taint_backend.run_taint_analysis(self.sandbox))
 
     async def _prepare_taint(self, languages):
+        if self._taint_engine_skipped():
+            return
         self.taint_backend = create_taint_backend(self.config.engine_mode)
         if self.taint_backend is not None:
             build = await self.taint_backend.build(self.sandbox, languages)
@@ -1032,6 +1058,8 @@ class AuditOrchestrator:
         }
         if self.config.target_vulnerabilities:
             task["target_vulnerabilities"] = self.config.target_vulnerabilities
+        if self.steering_directives:
+            task["steering_directives"] = list(self.steering_directives)
         if not any(n.role == "architect" and n.status == "completed" for n in self.nodes.values()):
             resolved = self.external_pack.resolve_prompt("architect", ARCHITECT_SYSTEM_PROMPT)
             await self._agent(
@@ -1129,6 +1157,8 @@ class AuditOrchestrator:
             }
             if self.config.target_vulnerabilities:
                 task["target_vulnerabilities"] = self.config.target_vulnerabilities
+            if self.steering_directives:
+                task["steering_directives"] = list(self.steering_directives)
             resolved = self.external_pack.resolve_prompt(
                 f"hunter.{slice_.slice_type}", HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
             )
@@ -1220,6 +1250,8 @@ class AuditOrchestrator:
                 "blackboard_digest": digest,
                 "findings": await self._packet(batch),
             }
+            if self.steering_directives:
+                task["steering_directives"] = list(self.steering_directives)
             if verify:
                 sandbox_dynamic = (
                     self.sandbox is not None and self.config.verification_level == "sandbox"
@@ -1306,6 +1338,65 @@ class AuditOrchestrator:
                 review_file_group,
             )
 
+    def _is_engine_skipped(self, *names: str) -> bool:
+        if not self.engine_overrides:
+            return False
+        return any(self.engine_overrides.get(name.lower()) == "SKIP_ENGINE" for name in names)
+
+    def _taint_engine_skipped(self) -> bool:
+        return self._is_engine_skipped("taint", "deep", "joern", "codeql", self.config.engine_mode)
+
+    async def _poll_steering(self, phase: Phase) -> None:
+        if self.on_steering_check is None:
+            return
+        while True:
+            events = await self.on_steering_check(phase)
+            for event in events or ():
+                if not isinstance(event, dict):
+                    continue
+                action = str(event.get("action") or "").strip().upper()
+                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                if action == "PAUSE":
+                    self._paused = True
+                    await self._event("note_recorded", "Audit paused by operator", action="PAUSE")
+                elif action == "RESUME":
+                    if self._paused:
+                        self._paused = False
+                        await self._event(
+                            "note_recorded", "Audit resumed by operator", action="RESUME"
+                        )
+                elif action == "STEER":
+                    directive = str(payload.get("directive") or payload.get("reason") or "").strip()
+                    if directive:
+                        directive = redact_secrets(directive)[:2000]
+                        self.steering_directives.append(directive)
+                        await self._event(
+                            "note_recorded",
+                            f"Steering directive: {directive[:120]}",
+                            action="STEER",
+                            directive=directive,
+                        )
+                elif action in {"RUN_ENGINE", "SKIP_ENGINE"}:
+                    engine = str(payload.get("engine") or "").strip().lower()
+                    if engine:
+                        self.engine_overrides[engine] = action
+                        await self._event(
+                            "note_recorded",
+                            f"Engine override {action}: {engine}",
+                            action=action,
+                            engine=engine,
+                        )
+                elif action == "CANCEL":
+                    self._paused = False
+                    self.cancel.set()
+                    await self._event(
+                        "note_recorded", "Audit cancelled by operator", action="CANCEL"
+                    )
+                    return
+            if not self._paused or self.cancel.is_set():
+                return
+            await asyncio.sleep(self._pause_poll_interval)
+
     async def _phases(self, stack, scratch):
         if not self.cancel.is_set():
             for warning in self.external_pack.warnings:
@@ -1316,6 +1407,10 @@ class AuditOrchestrator:
                 self.status = "cancelled"
                 return
             self.phase = phase
+            await self._poll_steering(phase)
+            if self.cancel.is_set():
+                self.status = "cancelled"
+                return
             await self._event("progress", phase)
             if phase == "baseline":
                 await self._baseline(stack, scratch)

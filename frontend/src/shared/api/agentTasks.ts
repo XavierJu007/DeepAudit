@@ -4,6 +4,7 @@
  */
 
 import i18n, { uiLocale } from "@/i18n";
+import type { HistoricalReview } from "./researchWorkbench";
 import type { FindingReview } from "@/shared/types";
 import { downloadBlob } from "@/shared/utils/utils";
 import { apiClient, getAccessToken, handleAuthExpired, SessionExpiredError } from "./serverClient";
@@ -176,6 +177,8 @@ export interface AgentFinding {
   reachability?: string | null;
 
   status: string;
+  historical_review?: HistoricalReview | null;
+  needs_reconfirmation?: boolean;
   is_verified: boolean;
   has_poc: boolean;
   poc_code: string | null;
@@ -418,7 +421,12 @@ export async function getAgentFinding(taskId: string, findingId: string): Promis
 export async function updateAgentFinding(
   taskId: string,
   findingId: string,
-  data: { status?: AgentFindingStatus | string; note?: string }
+  data: {
+    status?: AgentFindingStatus | string;
+    note?: string;
+    remember_fp?: boolean;
+    memory_days?: number;
+  }
 ): Promise<AgentFinding | { finding_id: string; status: string; message?: string }> {
   const url = `/agent-tasks/${taskId}/findings/${findingId}`;
   try {

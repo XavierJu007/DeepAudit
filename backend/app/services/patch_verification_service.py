@@ -1,0 +1,913 @@
+"""Isolated patch verification service using strict unified diffs and hardened Docker runs."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import shutil
+import stat
+import tempfile
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import docker.errors
+import requests.exceptions
+from app.models.patch_verification import PatchVerificationRun, ProjectTestProfile
+from app.models.user import User
+from app.services.audit_engine.sandbox.analysis_cache import compute_source_tree_hash
+from app.services.audit_engine.sandbox.client import create_docker_client
+from app.services.audit_log_service import record_audit_event
+from app.utils.redaction import redact_secrets
+from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
+
+OUTCOME_TESTS_PASSED = "TESTS_PASSED"
+OUTCOME_REGRESSION_DETECTED = "REGRESSION_DETECTED"
+OUTCOME_TIMED_OUT = "TIMED_OUT"
+OUTCOME_SANDBOX_UNAVAILABLE = "SANDBOX_UNAVAILABLE"
+OUTCOME_PATCH_NOT_APPLICABLE = "PATCH_NOT_APPLICABLE"
+OUTCOME_NO_TEST_PROFILE = "NO_TEST_PROFILE"
+OUTCOME_PATCH_APPLIED_NO_TESTS = "PATCH_APPLIED_NO_TESTS"
+
+VALID_OUTCOMES = frozenset(
+    {
+        OUTCOME_TESTS_PASSED,
+        OUTCOME_REGRESSION_DETECTED,
+        OUTCOME_TIMED_OUT,
+        OUTCOME_SANDBOX_UNAVAILABLE,
+        OUTCOME_PATCH_NOT_APPLICABLE,
+        OUTCOME_NO_TEST_PROFILE,
+        OUTCOME_PATCH_APPLIED_NO_TESTS,
+    }
+)
+
+MAX_ARGV_LEN = 32
+MAX_ARG_CHARS = 256
+MAX_PATCH_BYTES = 2 * 1024 * 1024
+MAX_LOG_BYTES = 16 * 1024
+MAX_RAW_LOG_READ_BYTES = 1024 * 1024
+TRUNCATION_SUFFIX = "\n...[truncated]"
+
+DEFAULT_TIMEOUT_SECONDS = 120
+MIN_TIMEOUT_SECONDS = 5
+MAX_TIMEOUT_SECONDS = 600
+
+BUILTIN_TEST_PRESETS: dict[str, dict[str, Any]] = {
+    "python-pytest": {
+        "docker_image": "python:3.12-slim-bookworm",
+        "command_argv": ["pytest", "-q"],
+        "description": "Python pytest suite",
+    },
+    "node-vitest": {
+        "docker_image": "node:20-slim",
+        "command_argv": ["npx", "vitest", "run"],
+        "description": "Node.js Vitest suite",
+    },
+    "go-test": {
+        "docker_image": "golang:1.22-alpine",
+        "command_argv": ["go", "test", "./..."],
+        "description": "Go test suite",
+    },
+    "java-maven": {
+        "docker_image": "maven:3.9-eclipse-temurin-21",
+        "command_argv": ["mvn", "-q", "test"],
+        "description": "Java Maven test suite",
+    },
+}
+
+_FORBIDDEN_SHELL_BASENAMES = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ash",
+        "ksh",
+        "fish",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "env",
+    }
+)
+
+_FORBIDDEN_EVAL_FLAGS = frozenset({"-c", "/c", "-command", "-e", "--eval"})
+_FORBIDDEN_EVAL_PREFIXES = ("-command=", "--eval=")
+_FORBIDDEN_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<")
+
+_DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+
+_FORBIDDEN_PATCH_HEADERS = (
+    "GIT binary patch",
+    "Binary files ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "similarity index ",
+)
+
+_BENIGN_DIFF_METADATA = (
+    "index ",
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+)
+
+
+def list_builtin_presets() -> list[dict[str, Any]]:
+    """Return detached copies of built-in test runner presets."""
+    return [
+        {
+            "preset": name,
+            "docker_image": cfg["docker_image"],
+            "command_argv": list(cfg["command_argv"]),
+            "description": cfg["description"],
+        }
+        for name, cfg in BUILTIN_TEST_PRESETS.items()
+    ]
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def validate_docker_image(image: str) -> str:
+    """Validate a Docker image reference without whitespace or control chars."""
+    if not isinstance(image, str):
+        raise ValueError("Docker image must be a string")
+    cleaned = image.strip()
+    if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+        raise ValueError("Docker image contains invalid characters")
+    if not _DOCKER_IMAGE_RE.fullmatch(cleaned):
+        raise ValueError("Docker image format is invalid")
+    return cleaned
+
+
+def validate_command_argv(argv: Any) -> list[str]:
+    """Validate an allowlisted command argv array, rejecting shell wrappers and injection tokens."""
+    if not isinstance(argv, list) or not argv:
+        raise ValueError("command_argv must be a non-empty list of strings")
+    if len(argv) > MAX_ARGV_LEN:
+        raise ValueError(f"command_argv exceeds maximum length of {MAX_ARGV_LEN}")
+
+    validated: list[str] = []
+    for index, token in enumerate(argv):
+        if not isinstance(token, str) or not token:
+            raise ValueError("command_argv entries must be non-empty strings")
+        if len(token) > MAX_ARG_CHARS:
+            raise ValueError(f"command_argv entry exceeds {MAX_ARG_CHARS} characters")
+        if _has_control_chars(token):
+            raise ValueError("command_argv entries must not contain control characters")
+
+        if index == 0:
+            if any(ch.isspace() for ch in token) or token.startswith("-"):
+                raise ValueError(
+                    "command_argv executable must not start with '-' or contain spaces"
+                )
+            basename = token.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+            if not basename or basename in _FORBIDDEN_SHELL_BASENAMES:
+                raise ValueError("Shell wrapper executables are forbidden in command_argv")
+
+        lowered = token.lower()
+        if lowered in _FORBIDDEN_EVAL_FLAGS or lowered.startswith(_FORBIDDEN_EVAL_PREFIXES):
+            raise ValueError("Inline evaluation flags are forbidden in command_argv")
+
+        if any(bad in token for bad in _FORBIDDEN_SHELL_TOKENS):
+            raise ValueError("Shell chaining or subshell tokens are forbidden in command_argv")
+
+        validated.append(token)
+    return validated
+
+
+def validate_working_subdir(subdir: str | None) -> str:
+    """Validate a safe relative POSIX working directory path."""
+    if subdir is None or not str(subdir).strip():
+        return "."
+    if not isinstance(subdir, str):
+        raise ValueError("working_subdir must be a string")
+    value = subdir.strip()
+    if _has_control_chars(value) or "\\" in value:
+        raise ValueError("working_subdir contains forbidden characters")
+    if value.startswith("/") or _DRIVE_LETTER_RE.match(value):
+        raise ValueError("working_subdir must be a relative POSIX path")
+    posix = PurePosixPath(value)
+    if posix.is_absolute() or ".." in posix.parts:
+        raise ValueError("working_subdir must not escape workspace root")
+    normalized = posix.as_posix()
+    return "." if normalized in {"", "."} else normalized
+
+
+@dataclass
+class _Hunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: list[tuple[str, str]]
+    old_trailing_nl: bool
+    new_trailing_nl: bool
+
+
+@dataclass
+class _FilePatch:
+    old_path: str | None
+    new_path: str | None
+    hunks: list[_Hunk]
+
+    @property
+    def target_path(self) -> str:
+        assert self.new_path is not None or self.old_path is not None
+        return self.new_path if self.new_path is not None else self.old_path  # type: ignore[return-value]
+
+
+def _validate_patch_rel_path(raw: str, *, strip_prefix: str | None) -> str | None:
+    cleaned = raw.split("\t", 1)[0].strip()
+    if cleaned == "/dev/null":
+        return None
+    if not cleaned or _has_control_chars(cleaned) or "\\" in cleaned:
+        raise ValueError("Patch contains an invalid file path")
+    if strip_prefix and cleaned.startswith(strip_prefix):
+        cleaned = cleaned[len(strip_prefix) :]
+    if not cleaned or cleaned.startswith("/") or _DRIVE_LETTER_RE.match(cleaned):
+        raise ValueError("Patch contains a non-relative file path")
+    posix = PurePosixPath(cleaned)
+    if posix.is_absolute() or ".." in posix.parts or ".git" in posix.parts or not posix.parts:
+        raise ValueError("Patch path escapes workspace root or targets forbidden path")
+    return posix.as_posix()
+
+
+def _parse_unified_diff(patch_text: str) -> list[_FilePatch]:
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        raise ValueError("Patch is empty")
+    if len(patch_text.encode("utf-8")) > MAX_PATCH_BYTES:
+        raise ValueError("Patch exceeds maximum allowed size")
+
+    raw_lines = patch_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    file_patches: list[_FilePatch] = []
+    seen_targets: set[str] = set()
+    idx = 0
+    total = len(raw_lines)
+
+    while idx < total:
+        line = raw_lines[idx]
+        if not line:
+            idx += 1
+            continue
+
+        if any(line.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+            raise ValueError("Binary diffs, renames, and copies are not supported")
+
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) != 4:
+                raise ValueError("Malformed diff --git header")
+            _validate_patch_rel_path(parts[2], strip_prefix="a/")
+            _validate_patch_rel_path(parts[3], strip_prefix="b/")
+            idx += 1
+            while idx < total and not raw_lines[idx].startswith("--- "):
+                meta = raw_lines[idx]
+                if any(meta.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+                    raise ValueError("Binary diffs, renames, and copies are not supported")
+                if "120000" in meta and "mode" in meta:
+                    raise ValueError("Symlink mode changes are forbidden in patches")
+                if not any(meta.startswith(prefix) for prefix in _BENIGN_DIFF_METADATA):
+                    raise ValueError("Unexpected diff metadata header")
+                idx += 1
+            if idx >= total:
+                raise ValueError("Incomplete diff header: missing file markers")
+            line = raw_lines[idx]
+
+        if not line.startswith("--- "):
+            raise ValueError("Malformed unified diff header")
+        old_path = _validate_patch_rel_path(line[4:], strip_prefix="a/")
+        idx += 1
+        if idx >= total or not raw_lines[idx].startswith("+++ "):
+            raise ValueError("Malformed unified diff header: missing +++ line")
+        new_path = _validate_patch_rel_path(raw_lines[idx][4:], strip_prefix="b/")
+        idx += 1
+
+        if old_path is None and new_path is None:
+            raise ValueError("Patch entry cannot have /dev/null as both source and target")
+        if old_path is not None and new_path is not None and old_path != new_path:
+            raise ValueError("File renames are not supported in patches")
+
+        target = new_path if new_path is not None else old_path
+        assert target is not None
+        if target in seen_targets:
+            raise ValueError("Duplicate target file entry in patch")
+        seen_targets.add(target)
+
+        hunks: list[_Hunk] = []
+        while idx < total and raw_lines[idx].startswith("@@ "):
+            match = _HUNK_HEADER_RE.match(raw_lines[idx])
+            if not match:
+                raise ValueError("Malformed unified diff hunk header")
+            old_start = int(match.group(1))
+            old_count = int(match.group(2)) if match.group(2) is not None else 1
+            new_start = int(match.group(3))
+            new_count = int(match.group(4)) if match.group(4) is not None else 1
+            idx += 1
+
+            hunk_lines: list[tuple[str, str]] = []
+            seen_old = 0
+            seen_new = 0
+            old_trailing_nl = True
+            new_trailing_nl = True
+            last_tag: str | None = None
+
+            while idx < total and (seen_old < old_count or seen_new < new_count):
+                hline = raw_lines[idx]
+                if hline.startswith("\\ No newline at end of file"):
+                    if last_tag == "-":
+                        old_trailing_nl = False
+                    elif last_tag == "+":
+                        new_trailing_nl = False
+                    elif last_tag == " ":
+                        old_trailing_nl = False
+                        new_trailing_nl = False
+                    idx += 1
+                    continue
+                if not hline or hline[0] not in {" ", "+", "-"}:
+                    raise ValueError("Malformed unified diff hunk body")
+                tag = hline[0]
+                text = hline[1:]
+                hunk_lines.append((tag, text))
+                last_tag = tag
+                if tag in {" ", "-"}:
+                    seen_old += 1
+                if tag in {" ", "+"}:
+                    seen_new += 1
+                idx += 1
+
+            if idx < total and raw_lines[idx].startswith("\\ No newline at end of file"):
+                if last_tag == "-":
+                    old_trailing_nl = False
+                elif last_tag == "+":
+                    new_trailing_nl = False
+                elif last_tag == " ":
+                    old_trailing_nl = False
+                    new_trailing_nl = False
+                idx += 1
+
+            if seen_old != old_count or seen_new != new_count:
+                raise ValueError("Hunk line counts do not match header")
+
+            hunks.append(
+                _Hunk(
+                    old_start=old_start,
+                    old_count=old_count,
+                    new_start=new_start,
+                    new_count=new_count,
+                    lines=hunk_lines,
+                    old_trailing_nl=old_trailing_nl,
+                    new_trailing_nl=new_trailing_nl,
+                )
+            )
+
+        if not hunks:
+            raise ValueError("File patch contains no hunks")
+        file_patches.append(_FilePatch(old_path=old_path, new_path=new_path, hunks=hunks))
+
+    if not file_patches:
+        raise ValueError("No valid unified diff hunks found")
+    return file_patches
+
+
+def _safe_resolve_under_root(root_resolved: Path, rel_posix: str) -> Path:
+    parts = PurePosixPath(rel_posix).parts
+    if not parts or ".." in parts:
+        raise ValueError("Patch path escapes workspace root")
+    current = root_resolved
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Patch path traverses or targets a symlink")
+    resolved = current.resolve(strict=False)
+    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+        raise ValueError("Patch path escapes workspace root")
+    return resolved
+
+
+def _apply_hunks_to_lines(
+    original_lines: list[str],
+    original_trailing_nl: bool,
+    hunks: list[_Hunk],
+) -> tuple[list[str], bool]:
+    result: list[str] = []
+    cursor = 0
+    trailing_nl = original_trailing_nl
+
+    for hunk in hunks:
+        start_idx = 0 if (hunk.old_start == 0 and hunk.old_count == 0) else hunk.old_start - 1
+        if start_idx < cursor or start_idx > len(original_lines):
+            raise ValueError("Hunk offset is out of range or overlaps a previous hunk")
+        result.extend(original_lines[cursor:start_idx])
+
+        pos = start_idx
+        for tag, text in hunk.lines:
+            if tag == " ":
+                if pos >= len(original_lines) or original_lines[pos] != text:
+                    raise ValueError("Hunk context line does not match target file")
+                result.append(text)
+                pos += 1
+            elif tag == "-":
+                if pos >= len(original_lines) or original_lines[pos] != text:
+                    raise ValueError("Hunk removal line does not match target file")
+                pos += 1
+            elif tag == "+":
+                result.append(text)
+
+        if pos == len(original_lines):
+            trailing_nl = hunk.new_trailing_nl
+        cursor = pos
+
+    result.extend(original_lines[cursor:])
+    return result, trailing_nl
+
+
+def apply_unified_patch_strict(workspace_dir: Path, patch_text: str) -> tuple[bool, str]:
+    """Strictly parse and apply a unified diff inside workspace_dir without shell/git calls.
+
+    All file patches and hunks are validated and applied in memory before writing to disk,
+    so failures never partially modify workspace_dir.
+    """
+    try:
+        root_resolved = Path(workspace_dir).resolve(strict=True)
+    except OSError:
+        return False, "Workspace directory does not exist"
+
+    try:
+        file_patches = _parse_unified_diff(patch_text)
+        planned_writes: list[tuple[Path, str | None]] = []
+
+        for fpatch in file_patches:
+            target = _safe_resolve_under_root(root_resolved, fpatch.target_path)
+
+            if fpatch.old_path is None:
+                # Creating a new file
+                if target.exists():
+                    raise ValueError("Target file already exists for new-file patch")
+                new_lines, new_trailing_nl = _apply_hunks_to_lines([], False, fpatch.hunks)
+                content = "\n".join(new_lines) + ("\n" if (new_lines and new_trailing_nl) else "")
+                planned_writes.append((target, content))
+                continue
+
+            if not target.exists() or not target.is_file():
+                raise ValueError("Target file does not exist")
+
+            raw_bytes = target.read_bytes()
+            if b"\x00" in raw_bytes:
+                raise ValueError("Binary target files cannot be patched")
+            original_text = raw_bytes.decode("utf-8")
+            line_sep = "\r\n" if "\r\n" in original_text else "\n"
+            normalized = original_text.replace("\r\n", "\n")
+            orig_trailing_nl = normalized.endswith("\n")
+            orig_lines = normalized.split("\n")
+            if orig_trailing_nl:
+                orig_lines.pop()
+            elif normalized == "":
+                orig_lines = []
+
+            updated_lines, updated_trailing_nl = _apply_hunks_to_lines(
+                orig_lines, orig_trailing_nl, fpatch.hunks
+            )
+
+            if fpatch.new_path is None:
+                if updated_lines:
+                    raise ValueError("Delete-file patch did not remove full file content")
+                planned_writes.append((target, None))
+            else:
+                content = line_sep.join(updated_lines) + (
+                    line_sep if (updated_lines and updated_trailing_nl) else ""
+                )
+                planned_writes.append((target, content))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return False, redact_secrets(str(exc))[:240]
+
+    for target, content in planned_writes:
+        if content is None:
+            target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    return True, f"Applied patch to {len(planned_writes)} file(s)"
+
+
+def _chmod_workspace_copy(workspace_copy: Path) -> None:
+    """Make an isolated temp workspace copy readable/writable by container uid 65534."""
+    for dirpath, dirnames, filenames in os.walk(workspace_copy, followlinks=False):
+        current = Path(dirpath)
+        if not current.is_symlink():
+            os.chmod(current, 0o777)
+        for dirname in list(dirnames):
+            child = current / dirname
+            if child.is_symlink():
+                dirnames.remove(dirname)
+        for filename in filenames:
+            fpath = current / filename
+            if fpath.is_symlink():
+                continue
+            try:
+                mode = stat.S_IMODE(fpath.stat().st_mode)
+                exec_bits = 0o111 if (mode & 0o100) else 0
+                os.chmod(fpath, 0o666 | exec_bits)
+            except OSError:
+                continue
+
+
+def _truncate_and_redact_log(raw: bytes | str | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        text = raw[:MAX_RAW_LOG_READ_BYTES].decode("utf-8", errors="replace")
+    else:
+        text = raw[:MAX_RAW_LOG_READ_BYTES]
+    cleaned = redact_secrets(text)
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= MAX_LOG_BYTES:
+        return cleaned
+    budget = MAX_LOG_BYTES - len(TRUNCATION_SUFFIX.encode("utf-8"))
+    clipped = encoded[:budget].decode("utf-8", errors="ignore")
+    return f"{clipped}{TRUNCATION_SUFFIX}"
+
+
+def _is_wait_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, requests.exceptions.Timeout)):
+        return True
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        msg = str(exc).lower()
+        return "timed out" in msg or "timeout" in msg
+    return False
+
+
+def _execute_in_temp_workspace(
+    *,
+    project_id: str,
+    source_root: Path,
+    patch_text: str,
+    docker_image: str | None,
+    command_argv: list[str] | None,
+    working_subdir: str,
+    timeout_seconds: int,
+    network_disabled: bool,
+    has_profile_or_preset: bool,
+    docker_client_factory: Callable[[], Any],
+) -> tuple[str, int | None, int, str, str, str]:
+    """Copy source to an isolated tempdir, apply patch, and execute allowlisted command in Docker."""
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="shadowlens-pv-") as tmp_root:
+        workspace_copy = Path(tmp_root) / "workspace"
+        shutil.copytree(
+            source_root,
+            workspace_copy,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".git"),
+        )
+
+        applied, patch_msg = apply_unified_patch_strict(workspace_copy, patch_text)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        if not applied:
+            return (
+                OUTCOME_PATCH_NOT_APPLICABLE,
+                None,
+                duration_ms,
+                f"Patch could not be applied: {patch_msg}",
+                "",
+                "",
+            )
+
+        if not has_profile_or_preset:
+            return (
+                OUTCOME_NO_TEST_PROFILE,
+                None,
+                duration_ms,
+                "Patch applied cleanly, but no enabled test profile or preset is configured",
+                "",
+                "",
+            )
+
+        if not command_argv:
+            return (
+                OUTCOME_PATCH_APPLIED_NO_TESTS,
+                None,
+                duration_ms,
+                "Patch applied cleanly, but profile defines no test command",
+                "",
+                "",
+            )
+
+        assert docker_image is not None
+        copy_root = workspace_copy.resolve(strict=True)
+        if working_subdir == ".":
+            container_workdir = "/workspace"
+        else:
+            try:
+                host_workdir = _safe_resolve_under_root(copy_root, working_subdir)
+            except ValueError as exc:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                return (
+                    OUTCOME_REGRESSION_DETECTED,
+                    None,
+                    duration_ms,
+                    f"Invalid working directory: {redact_secrets(str(exc))}",
+                    "",
+                    "",
+                )
+            if not host_workdir.is_dir():
+                duration_ms = int((time.monotonic() - started) * 1000)
+                return (
+                    OUTCOME_REGRESSION_DETECTED,
+                    None,
+                    duration_ms,
+                    "Configured working_subdir does not exist in workspace",
+                    "",
+                    "",
+                )
+            container_workdir = f"/workspace/{working_subdir}"
+
+        _chmod_workspace_copy(workspace_copy)
+
+        client: Any = None
+        container: Any = None
+        container_name = f"shadowlens-patch-verify-{uuid.uuid4().hex[:16]}"
+        run_kwargs: dict[str, Any] = {
+            "image": docker_image,
+            "command": command_argv,
+            "name": container_name,
+            "detach": True,
+            "user": "65534:65534",
+            "mem_limit": "1g",
+            "nano_cpus": 2_000_000_000,
+            "pids_limit": 256,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges"],
+            "working_dir": container_workdir,
+            "volumes": {str(copy_root): {"bind": "/workspace", "mode": "rw"}},
+            "tmpfs": {"/tmp": "size=128m,mode=1777"},
+            "environment": {
+                "HOME": "/tmp",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "XDG_CACHE_HOME": "/tmp",
+            },
+            "labels": {
+                "shadowlens.managed": "true",
+                "shadowlens.purpose": "patch-verify",
+                "shadowlens.project_id": project_id,
+            },
+        }
+        if network_disabled:
+            run_kwargs["network_mode"] = "none"
+
+        try:
+            try:
+                client = docker_client_factory()
+                container = client.containers.run(**run_kwargs)
+            except (
+                docker.errors.ImageNotFound,
+                docker.errors.DockerException,
+                requests.exceptions.RequestException,
+                OSError,
+            ) as exc:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                return (
+                    OUTCOME_SANDBOX_UNAVAILABLE,
+                    None,
+                    duration_ms,
+                    f"Docker sandbox unavailable: {redact_secrets(str(exc))[:200]}",
+                    "",
+                    "",
+                )
+
+            try:
+                wait_result = container.wait(timeout=timeout_seconds)
+            except Exception as exc:
+                stdout_excerpt = _truncate_and_redact_log(
+                    _safe_container_logs(container, stdout=True)
+                )
+                stderr_excerpt = _truncate_and_redact_log(
+                    _safe_container_logs(container, stdout=False)
+                )
+                duration_ms = int((time.monotonic() - started) * 1000)
+                if _is_wait_timeout_error(exc):
+                    return (
+                        OUTCOME_TIMED_OUT,
+                        None,
+                        duration_ms,
+                        f"Verification timed out after {timeout_seconds}s",
+                        stdout_excerpt,
+                        stderr_excerpt,
+                    )
+                return (
+                    OUTCOME_SANDBOX_UNAVAILABLE,
+                    None,
+                    duration_ms,
+                    f"Docker sandbox error while waiting: {redact_secrets(str(exc))[:200]}",
+                    stdout_excerpt,
+                    stderr_excerpt,
+                )
+
+            exit_code = (
+                int(wait_result.get("StatusCode", -1)) if isinstance(wait_result, dict) else -1
+            )
+            stdout_excerpt = _truncate_and_redact_log(_safe_container_logs(container, stdout=True))
+            stderr_excerpt = _truncate_and_redact_log(_safe_container_logs(container, stdout=False))
+            duration_ms = int((time.monotonic() - started) * 1000)
+
+            if exit_code == 0:
+                return (
+                    OUTCOME_TESTS_PASSED,
+                    exit_code,
+                    duration_ms,
+                    "Patch applied and test suite exited 0",
+                    stdout_excerpt,
+                    stderr_excerpt,
+                )
+            return (
+                OUTCOME_REGRESSION_DETECTED,
+                exit_code,
+                duration_ms,
+                f"Test suite exited with status {exit_code}",
+                stdout_excerpt,
+                stderr_excerpt,
+            )
+        finally:
+            if container is not None:
+                try:
+                    container.remove(force=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to remove patch verification container %s: %s",
+                        container_name,
+                        redact_secrets(str(exc)),
+                    )
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+
+def _safe_container_logs(container: Any, *, stdout: bool) -> bytes:
+    try:
+        data = container.logs(stdout=stdout, stderr=not stdout, tail=2000)
+        return data if isinstance(data, bytes) else str(data).encode("utf-8", errors="replace")
+    except Exception:
+        return b""
+
+
+def _resolve_execution_spec(
+    profile: ProjectTestProfile | None,
+    preset: str | None,
+) -> tuple[bool, str | None, str | None, list[str] | None, str, int, bool]:
+    """Resolve (has_profile_or_preset, profile_name, image, argv, subdir, timeout, network_disabled)."""
+    if profile is not None and profile.enabled:
+        raw_argv = list(profile.command_argv) if profile.command_argv is not None else None
+        subdir = validate_working_subdir(profile.working_subdir)
+        timeout = max(
+            MIN_TIMEOUT_SECONDS,
+            min(MAX_TIMEOUT_SECONDS, int(profile.timeout_seconds or DEFAULT_TIMEOUT_SECONDS)),
+        )
+        network_disabled = bool(profile.network_disabled)
+        if not raw_argv:
+            return True, profile.name, None, None, subdir, timeout, network_disabled
+        image = validate_docker_image(profile.docker_image)
+        argv = validate_command_argv(raw_argv)
+        return True, profile.name, image, argv, subdir, timeout, network_disabled
+
+    if preset is not None:
+        preset_cfg = BUILTIN_TEST_PRESETS.get(preset)
+        if preset_cfg is None:
+            raise ValueError("Unknown test preset")
+        raw_argv = (
+            list(preset_cfg["command_argv"]) if preset_cfg.get("command_argv") is not None else None
+        )
+        if not raw_argv:
+            return True, preset, None, None, ".", DEFAULT_TIMEOUT_SECONDS, True
+        image = validate_docker_image(preset_cfg["docker_image"])
+        argv = validate_command_argv(raw_argv)
+        return True, preset, image, argv, ".", DEFAULT_TIMEOUT_SECONDS, True
+
+    return False, None, None, None, ".", DEFAULT_TIMEOUT_SECONDS, True
+
+
+async def run_patch_verification(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    workspace_dir: Path,
+    patch_text: str,
+    actor: User | None = None,
+    profile: ProjectTestProfile | None = None,
+    preset: str | None = None,
+    finding_kind: str | None = None,
+    finding_id: str | None = None,
+    task_id: str | None = None,
+    docker_client_factory: Callable[[], Any] = create_docker_client,
+    ip_address: str | None = None,
+) -> PatchVerificationRun:
+    """Verify a unified patch in an isolated copy and hardened Docker container, persisting the run."""
+    (
+        has_profile_or_preset,
+        profile_name,
+        docker_image,
+        command_argv,
+        working_subdir,
+        timeout_seconds,
+        network_disabled,
+    ) = _resolve_execution_spec(profile, preset)
+
+    source_root = Path(workspace_dir)
+    source_tree_hash = await asyncio.to_thread(compute_source_tree_hash, source_root)
+    patch_sha256 = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+
+    (
+        outcome,
+        exit_code,
+        duration_ms,
+        summary,
+        stdout_excerpt,
+        stderr_excerpt,
+    ) = await asyncio.to_thread(
+        _execute_in_temp_workspace,
+        project_id=project_id,
+        source_root=source_root,
+        patch_text=patch_text,
+        docker_image=docker_image,
+        command_argv=command_argv,
+        working_subdir=working_subdir,
+        timeout_seconds=timeout_seconds,
+        network_disabled=network_disabled,
+        has_profile_or_preset=has_profile_or_preset,
+        docker_client_factory=docker_client_factory,
+    )
+
+    run = PatchVerificationRun(
+        id=str(uuid.uuid4()),
+        project_id=project_id,
+        finding_kind=finding_kind,
+        finding_id=finding_id,
+        task_id=task_id,
+        profile_id=profile.id if (profile is not None and profile.enabled) else None,
+        profile_name=profile_name,
+        actor_id=actor.id if actor is not None else None,
+        source_tree_hash=source_tree_hash,
+        patch_sha256=patch_sha256,
+        outcome=outcome,
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+        summary=redact_secrets(summary)[:512],
+        stdout_excerpt=stdout_excerpt,
+        stderr_excerpt=stderr_excerpt,
+    )
+    db.add(run)
+    await db.flush()
+
+    audit_status = (
+        "success"
+        if outcome
+        in {OUTCOME_TESTS_PASSED, OUTCOME_NO_TEST_PROFILE, OUTCOME_PATCH_APPLIED_NO_TESTS}
+        else "failure"
+    )
+    await record_audit_event(
+        db,
+        action="patch.verify",
+        resource_type="project",
+        resource_id=project_id,
+        actor=actor,
+        status=audit_status,
+        ip_address=ip_address,
+        summary=f"Patch verification finished with outcome {outcome}",
+        details={
+            "run_id": run.id,
+            "profile_id": run.profile_id,
+            "profile_name": profile_name,
+            "finding_kind": finding_kind,
+            "finding_id": finding_id,
+            "task_id": task_id,
+            "source_tree_hash": source_tree_hash,
+            "patch_sha256": patch_sha256,
+            "outcome": outcome,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+        },
+        commit=False,
+    )
+    await db.commit()
+    await db.refresh(run)
+    return run

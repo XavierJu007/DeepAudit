@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { Bot, FolderOpen, GitBranch, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -29,16 +29,30 @@ interface DialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   createStaticTask?: (request: CreateAgentTaskRequest) => Promise<{ id: string }>;
+  initialProjectId?: string;
+  initialTargetFile?: string;
 }
 
-function Configuration({ projects: available, loading, close, createStaticTask }: {
-  projects: Project[]; loading: boolean; close: () => void; createStaticTask: DialogProps["createStaticTask"];
+function Configuration({
+  projects: available,
+  loading,
+  close,
+  createStaticTask,
+  initialProjectId,
+  initialTargetFile,
+}: {
+  projects: Project[];
+  loading: boolean;
+  close: () => void;
+  createStaticTask: DialogProps["createStaticTask"];
+  initialProjectId?: string;
+  initialTargetFile?: string;
 }) {
   const { t: translate } = useTranslation();
   const navigate = useNavigate();
   const { user } = useAuth();
   const projects = available.filter(p => getProjectCapabilities(p, user).can_scan);
-  const [projectId, setProjectId] = useState("");
+  const [projectId, setProjectId] = useState(initialProjectId || "");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [branch, setBranch] = useState("");
@@ -52,16 +66,20 @@ function Configuration({ projects: available, loading, close, createStaticTask }
   const [timeout, setTimeoutSeconds] = useState("0");
   const [targets, setTargets] = useState("");
   const [patterns, setPatterns] = useState(excludes.join("\n"));
-  const [files, setFiles] = useState("");
+  const [files, setFiles] = useState(initialTargetFile || "");
   const [filePicker, setFilePicker] = useState(false);
   const [saving, setSaving] = useState(false);
+  const prevProjectIdRef = useRef<string | undefined>(initialProjectId);
   const project = !loading ? projects.find(item => item.id === projectId) : undefined;
   const canManageSource = getProjectCapabilities(project, user).can_manage_source;
   const repo = !!project && isRepositoryProject(project);
 
   useEffect(() => {
     let active = true;
-    setFiles("");
+    if (project && prevProjectIdRef.current !== undefined && project.id !== prevProjectIdRef.current) {
+      setFiles("");
+    }
+    if (project) prevProjectIdRef.current = project.id;
     setArchive(null);
     setReplacement(null);
     setBranches([]);
@@ -191,7 +209,7 @@ function Configuration({ projects: available, loading, close, createStaticTask }
           disabled={saving}
         />
 
-        <details className="rounded-lg border border-border bg-muted/30 p-3">
+        <details open={Boolean(initialTargetFile)} className="rounded-lg border border-border bg-muted/30 p-3">
           <summary className="cursor-pointer rounded font-mono text-xs font-bold uppercase text-muted-foreground hover:text-foreground">
             {translate("agent:taskDetailsAndAuditScope")}
           </summary>
@@ -246,7 +264,13 @@ function Configuration({ projects: available, loading, close, createStaticTask }
   );
 }
 
-export default function CreateAgentTaskDialog({ open, onOpenChange, createStaticTask = createAgentTask }: DialogProps) {
+export default function CreateAgentTaskDialog({
+  open,
+  onOpenChange,
+  createStaticTask = createAgentTask,
+  initialProjectId,
+  initialTargetFile,
+}: DialogProps) {
   const { t: translate } = useTranslation();
   const { projects, loading, loadProjects } = useProjects();
   useEffect(() => { if (open) void loadProjects(); }, [open, loadProjects]);
@@ -268,7 +292,17 @@ export default function CreateAgentTaskDialog({ open, onOpenChange, createStatic
             </div>
           </div>
         </DialogHeader>
-        {open && <Configuration projects={projects} loading={loading} close={() => onOpenChange(false)} createStaticTask={createStaticTask} />}
+        {open && (
+          <Configuration
+            key={`${initialProjectId ?? ""}\0${initialTargetFile ?? ""}`}
+            projects={projects}
+            loading={loading}
+            close={() => onOpenChange(false)}
+            createStaticTask={createStaticTask}
+            initialProjectId={initialProjectId}
+            initialTargetFile={initialTargetFile}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );

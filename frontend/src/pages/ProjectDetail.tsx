@@ -50,6 +50,7 @@ import { getProjectCapabilities } from "@/shared/utils/permissions";
 import { ProjectMembersTab } from "@/pages/project-detail/components/ProjectMembersTab";
 import { ProjectIssuesTab } from "@/pages/project-detail/components/ProjectIssuesTab";
 import { RouteMatrixTab } from "@/pages/project-detail/components/RouteMatrixTab";
+import { TestProfilesSection } from "@/pages/project-detail/components/TestProfilesSection";
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
 import type { ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
 
@@ -975,6 +976,8 @@ export default function ProjectDetail() {
                 </Button>
               </div>
             </div>
+
+            <TestProfilesSection projectId={project.id} />
           </div>
         </TabsContent>}
       </Tabs>

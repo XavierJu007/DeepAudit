@@ -23,8 +23,10 @@ from .audit import AuditIssue, AuditTask
 from .audit_log import SecurityAuditLog
 from .audit_rule import AuditRule, AuditRuleSet
 from .finding_review import FindingReview
+from .patch_verification import PatchVerificationRun, ProjectTestProfile
 from .project import Project, ProjectMember
 from .prompt_template import PromptTemplate
+from .task_control import TaskControlEvent
 from .user import User
 from .user_config import UserConfig
 
@@ -50,10 +52,13 @@ __all__ = [
     "FindingReview",
     "FindingStatus",
     "InstantAnalysis",
+    "PatchVerificationRun",
     "Project",
     "ProjectMember",
+    "ProjectTestProfile",
     "PromptTemplate",
     "SecurityAuditLog",
+    "TaskControlEvent",
     "User",
     "UserConfig",
     "VerificationTier",

@@ -4,12 +4,21 @@ import { ArrowRight, ChevronDown, ChevronRight, History, Loader2, Send } from "l
 import { uiLocale } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  MEMORY_DAYS_OPTIONS,
+  REMEMBER_FP_STATUSES,
+  type ReviewSubmitOptions,
+} from "@/shared/api/researchWorkbench";
 import type { FindingReview } from "@/shared/types";
 
 export interface FindingReviewTimelineProps {
   currentStatus: string;
   statusOptions: readonly string[];
-  onSubmitReview: (toStatus: string, note?: string) => Promise<void> | void;
+  onSubmitReview: (
+    toStatus: string,
+    note?: string,
+    options?: ReviewSubmitOptions,
+  ) => Promise<void> | void;
   loadReviews: () => Promise<FindingReview[]>;
   statusLabel?: (status: string) => string;
   namespace?: "audit" | "agent";
@@ -28,6 +37,8 @@ export function FindingReviewTimeline({
   const { t } = useTranslation();
   const [selectedStatus, setSelectedStatus] = useState(currentStatus);
   const [note, setNote] = useState("");
+  const [rememberFp, setRememberFp] = useState(false);
+  const [memoryDays, setMemoryDays] = useState<number>(90);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
 
@@ -36,9 +47,17 @@ export function FindingReviewTimeline({
   const [historyError, setHistoryError] = useState("");
   const [reviews, setReviews] = useState<FindingReview[] | null>(null);
 
+  const showRememberFp = REMEMBER_FP_STATUSES.has(selectedStatus);
+
   useEffect(() => {
     setSelectedStatus(currentStatus);
   }, [currentStatus]);
+
+  useEffect(() => {
+    if (!REMEMBER_FP_STATUSES.has(selectedStatus)) {
+      setRememberFp(false);
+    }
+  }, [selectedStatus]);
 
   const formatStatus = (status: string | null | undefined) => {
     if (!status) return "—";
@@ -70,12 +89,21 @@ export function FindingReviewTimeline({
     event.preventDefault();
     if (disabled || submitting) return;
     const trimmedNote = note.trim();
-    if (selectedStatus === currentStatus && !trimmedNote) return;
+    const shouldRemember = showRememberFp && rememberFp;
+    if (selectedStatus === currentStatus && !trimmedNote && !shouldRemember) return;
     setSubmitting(true);
     setSubmitError("");
     try {
-      await onSubmitReview(selectedStatus, trimmedNote || undefined);
+      if (shouldRemember) {
+        await onSubmitReview(selectedStatus, trimmedNote || undefined, {
+          rememberFp: true,
+          memoryDays,
+        });
+      } else {
+        await onSubmitReview(selectedStatus, trimmedNote || undefined);
+      }
       setNote("");
+      setRememberFp(false);
       if (historyOpen) {
         await fetchHistory();
       } else {
@@ -89,36 +117,64 @@ export function FindingReviewTimeline({
   }
 
   const options = statusOptions.includes(currentStatus) ? statusOptions : [currentStatus, ...statusOptions];
-  const canSubmit = !disabled && !submitting && (selectedStatus !== currentStatus || Boolean(note.trim()));
+  const canSubmit = !disabled && !submitting && (selectedStatus !== currentStatus || Boolean(note.trim()) || (showRememberFp && rememberFp));
 
   return (
-    <div className="space-y-2 rounded-lg border border-border bg-surface-sunken p-3">
+    <div className="space-y-2 border-t border-border/60 pt-3">
       {!disabled && (
-        <form onSubmit={e => void handleSubmit(e)} className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label={t("audit:reviewStatus", { defaultValue: "Review status" })}
-            value={selectedStatus}
-            onChange={e => setSelectedStatus(e.target.value)}
-            className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            {options.map(option => (
-              <option key={option} value={option}>
-                {formatStatus(option)}
-              </option>
-            ))}
-          </select>
-          <Input
-            type="text"
-            value={note}
-            onChange={e => setNote(e.target.value)}
-            placeholder={t("audit:reviewNotePlaceholder", { defaultValue: "Add a review note (optional)..." })}
-            className="h-8 min-w-[10rem] flex-1 bg-background text-xs"
-            maxLength={2000}
-          />
-          <Button type="submit" size="sm" className="h-8 gap-1 px-3 text-xs" disabled={!canSubmit}>
-            {submitting ? <Loader2 className="size-3 animate-spin" /> : <Send className="size-3" />}
-            {t("audit:submitReview", { defaultValue: "Submit Review" })}
-          </Button>
+        <form onSubmit={e => void handleSubmit(e)} className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={t("audit:reviewStatus", { defaultValue: "Review status" })}
+              value={selectedStatus}
+              onChange={e => setSelectedStatus(e.target.value)}
+              className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              {options.map(option => (
+                <option key={option} value={option}>
+                  {formatStatus(option)}
+                </option>
+              ))}
+            </select>
+            <Input
+              type="text"
+              value={note}
+              onChange={e => setNote(e.target.value)}
+              placeholder={t("audit:reviewNotePlaceholder", { defaultValue: "Add a review note (optional)..." })}
+              className="h-8 min-w-[10rem] flex-1 bg-background text-xs"
+              maxLength={2000}
+            />
+            <Button type="submit" size="sm" className="h-8 gap-1 px-3 text-xs" disabled={!canSubmit}>
+              {submitting ? <Loader2 className="size-3 animate-spin" /> : <Send className="size-3" />}
+              {t("audit:submitReview", { defaultValue: "Submit Review" })}
+            </Button>
+          </div>
+          {showRememberFp && (
+            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-foreground/90">
+                <input
+                  type="checkbox"
+                  checked={rememberFp}
+                  onChange={e => setRememberFp(e.target.checked)}
+                  className="size-3.5 rounded border-input accent-primary"
+                />
+                <span>{t("audit:rememberForProject", { defaultValue: "Remember for project" })}</span>
+              </label>
+              <select
+                aria-label={t("audit:memoryDuration", { defaultValue: "Memory duration" })}
+                value={memoryDays}
+                disabled={!rememberFp}
+                onChange={e => setMemoryDays(Number(e.target.value))}
+                className="h-7 rounded border border-input bg-background px-2 text-xs text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                {MEMORY_DAYS_OPTIONS.map(days => (
+                  <option key={days} value={days}>
+                    {t(`audit:memoryDays${days}`, { defaultValue: `${days} days` })}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </form>
       )}
       {submitError && (

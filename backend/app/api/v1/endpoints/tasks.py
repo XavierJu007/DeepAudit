@@ -25,6 +25,7 @@ from app.models.project import Project
 from app.models.user import User
 from app.services.audit_log_service import record_audit_event
 from app.services.finding_diff import compute_task_diff, normalize_audit_issue
+from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
 from app.services.report_generator import ReportGenerator
 from app.services.sarif_export import export_task_sarif
 from app.services.scanner import task_control
@@ -56,10 +57,26 @@ class AuditIssueSchema(BaseModel):
     status: str
     resolved_by: str | None = None
     resolved_at: datetime | None = None
+    historical_review: dict[str, Any] | None = None
+    needs_reconfirmation: bool = False
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+
+def _serialize_issue(
+    issue: AuditIssue, fp_annotation: dict[str, Any] | None = None
+) -> AuditIssueSchema:
+    base = AuditIssueSchema.model_validate(issue)
+    if not fp_annotation:
+        return base
+    return base.model_copy(
+        update={
+            "historical_review": fp_annotation.get("historical_review"),
+            "needs_reconfirmation": bool(fp_annotation.get("needs_reconfirmation", False)),
+        }
+    )
 
 
 class IssueUpdateSchema(BaseModel):
@@ -77,6 +94,8 @@ class IssueUpdateSchema(BaseModel):
         | None
     ) = None
     note: str | None = Field(default=None, max_length=2000)
+    remember_fp: bool = False
+    memory_days: int | None = Field(default=None, ge=1, le=365)
 
 
 class FindingReviewSchema(BaseModel):
@@ -392,7 +411,11 @@ async def read_task_issues(
     result = await db.execute(
         query.order_by(AuditIssue.severity.desc(), AuditIssue.created_at.desc())
     )
-    return result.scalars().all()
+    issues = result.scalars().all()
+    annotations = await annotate_findings_with_fp_memory(
+        db, task.project_id, issues, current_tree_hash=task.commit_sha
+    )
+    return [_serialize_issue(issue, annotations.get(issue.id)) for issue in issues]
 
 
 @router.patch("/{task_id}/issues/{issue_id}", response_model=AuditIssueSchema)
@@ -416,9 +439,9 @@ async def update_issue(
     if not issue:
         raise HTTPException(status_code=404, detail="问题不存在")
 
-    await require_project_permission(
-        db, issue.task.project_id, current_user, ProjectPermission.TRIAGE
-    )
+    project_id = issue.task.project_id
+    tree_hash = issue.task.commit_sha
+    await require_project_permission(db, project_id, current_user, ProjectPermission.TRIAGE)
     previous_status = issue.status
     if issue_update.status:
         issue.status = issue_update.status
@@ -427,23 +450,38 @@ async def update_issue(
             issue.resolved_at = datetime.now(UTC)
 
     note = issue_update.note.strip() if issue_update.note and issue_update.note.strip() else None
-    if (issue_update.status is not None and issue_update.status != previous_status) or note:
+    if (
+        (issue_update.status is not None and issue_update.status != previous_status)
+        or note
+        or issue_update.remember_fp
+    ):
+        fp_fields = build_fp_memory_fields(
+            finding_item=issue,
+            to_status=issue.status,
+            remember_fp=issue_update.remember_fp,
+            memory_days=issue_update.memory_days,
+            tree_hash=tree_hash,
+        )
         db.add(
             FindingReview(
                 finding_kind="audit_issue",
                 finding_id=issue.id,
                 task_id=task_id,
-                project_id=issue.task.project_id,
+                project_id=project_id,
                 reviewer_id=current_user.id,
                 from_status=previous_status,
                 to_status=issue.status,
                 note=note,
+                **fp_fields,
             )
         )
 
     await db.commit()
     await db.refresh(issue)
-    return issue
+    annotations = await annotate_findings_with_fp_memory(
+        db, project_id, [issue], current_tree_hash=tree_hash
+    )
+    return _serialize_issue(issue, annotations.get(issue.id))
 
 
 @router.get("/{task_id}/issues/{issue_id}/reviews", response_model=list[FindingReviewSchema])
