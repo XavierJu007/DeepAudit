@@ -10,6 +10,7 @@ from uuid import uuid4
 from app.services.llm import LLMService
 from pydantic import BaseModel, ConfigDict, DirectoryPath, Field, field_validator
 
+from .agents.prompts import normalize_output_language
 from .blackboard import AuditSlice, CandidateFinding, SastSignal
 from .runtime import TaskEventBus
 from .runtime.gateway import TokenTotals
@@ -58,6 +59,15 @@ class AuditPipelineConfig(BaseModel):
     enable_arbitration: bool = True
     enable_llm_summaries: bool = True
     auto_dual_proof: bool = False
+    output_language: Literal["zh-CN", "en-US"] | None = None
+    prompt_template_id: str | None = None
+    prompt_template_name: str | None = None
+    prompt_template_content: str | None = None
+
+    @field_validator("output_language", mode="before")
+    @classmethod
+    def _normalize_output_language(cls, value):
+        return normalize_output_language(value)
 
     @field_validator("timeout_seconds", mode="before")
     @classmethod

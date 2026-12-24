@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import Select, case, func, null, select, true, tuple_, update
@@ -47,10 +47,13 @@ from app.models.agent_task import (
 )
 from app.models.finding_review import FindingReview
 from app.models.project import Project
+from app.models.prompt_template import PromptTemplate
 from app.models.user import User
+from app.services.audit_engine.agents.prompts import normalize_output_language
 from app.services.audit_engine.persistence import (
     _TERMINAL_EVENTS,
     _cancel_events,
+    _load_user_config_bundle,
     _running_asyncio_tasks,
     build_json_report,
     build_markdown_report,
@@ -72,8 +75,10 @@ from app.services.audit_engine.workspace_loader import (
 )
 from app.services.audit_log_service import record_audit_event
 from app.services.finding_diff import compute_task_diff, normalize_agent_finding
+from app.services.finding_localization_service import localize_findings_with_llm
 from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
 from app.services.git_ssh_service import run_git_clone
+from app.services.llm import LLMService
 from app.services.sarif_export import export_task_sarif
 from app.services.task_steering_service import (
     VALID_CONTROL_ACTIONS,
@@ -133,6 +138,8 @@ class AgentTaskCreate(BaseModel):
     max_cost_usd: float | None = Field(default=None, ge=0)
     timeout_seconds: int | None = Field(None, ge=0, le=86400)
     auto_dual_proof: bool = False
+    output_language: str | None = Field(default=None, max_length=32)
+    prompt_template_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("audit_profile")
     @classmethod
@@ -260,7 +267,21 @@ class AgentFindingResponse(BaseModel):
     fix_description: str | None = None
     historical_review: dict[str, Any] | None = None
     needs_reconfirmation: bool = False
+    translations: dict[str, dict[str, Any]] | None = None
     created_at: datetime
+
+
+class FindingLocalizeRequest(BaseModel):
+    locale: str | None = Field(default=None, max_length=32)
+    finding_ids: list[str] | None = None
+    force: bool = False
+
+
+class FindingLocalizeResponse(BaseModel):
+    locale: str
+    translated_count: int
+    skipped_count: int
+    findings: list[AgentFindingResponse]
 
 
 class FindingUpdateRequest(BaseModel):
@@ -600,6 +621,12 @@ def _serialize_finding(
             raw_counter = None
 
     meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+    raw_translations = meta.get("translations")
+    translations = (
+        raw_translations
+        if isinstance(raw_translations, dict) and raw_translations
+        else None
+    )
     return AgentFindingResponse(
         id=finding.id,
         candidate_id=meta.get("candidate_id"),
@@ -640,6 +667,7 @@ def _serialize_finding(
         fix_description=finding.fix_description or finding.suggestion,
         historical_review=(fp_annotation or {}).get("historical_review"),
         needs_reconfirmation=bool((fp_annotation or {}).get("needs_reconfirmation", False)),
+        translations=translations,
         created_at=finding.created_at or datetime.now(UTC),
     )
 
@@ -723,12 +751,36 @@ async def create_agent_task(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
+    http_request: Request = None,
 ) -> Any:
     project, _ = await require_project_permission(
         db, request.project_id, current_user, ProjectPermission.SCAN
     )
     if request.branch_name and not validate_branch_name(request.branch_name):
         raise HTTPException(status_code=400, detail="无效的分支名称")
+
+    accept_language = http_request.headers.get("accept-language") if http_request is not None else None
+    resolved_output_language = normalize_output_language(
+        request.output_language
+    ) or normalize_output_language(accept_language)
+    audit_plan: dict[str, Any] = {}
+    if request.auto_dual_proof:
+        audit_plan["auto_dual_proof"] = True
+    if resolved_output_language:
+        audit_plan["output_language"] = resolved_output_language
+
+    selected_template: PromptTemplate | None = None
+    requested_template_id = (request.prompt_template_id or "").strip()
+    if requested_template_id:
+        selected_template = await db.scalar(
+            select(PromptTemplate).where(PromptTemplate.id == requested_template_id)
+        )
+        if selected_template is None or not selected_template.is_active:
+            raise HTTPException(status_code=404, detail="提示词模板不存在或未启用")
+        if not selected_template.is_system and selected_template.created_by != current_user.id:
+            raise HTTPException(status_code=403, detail="无权使用此提示词模板")
+        audit_plan["prompt_template_id"] = selected_template.id
+        audit_plan["prompt_template_name"] = selected_template.name
 
     task = AgentTask(
         id=str(uuid4()),
@@ -755,7 +807,7 @@ async def create_agent_task(
         token_budget=request.token_budget or null(),
         max_cost_usd=request.max_cost_usd if request.max_cost_usd is not None else null(),
         timeout_seconds=request.timeout_seconds or null(),
-        audit_plan={"auto_dual_proof": True} if request.auto_dual_proof else None,
+        audit_plan=audit_plan or None,
         security_score=None,
         created_by=current_user.id,
     )
@@ -773,6 +825,14 @@ async def create_agent_task(
             "project_id": project.id,
             "engine_mode": task.engine_mode,
             "audit_profile": task.audit_profile,
+            **(
+                {
+                    "prompt_template_id": selected_template.id,
+                    "prompt_template_name": selected_template.name,
+                }
+                if selected_template is not None
+                else {}
+            ),
         },
         commit=False,
     )
@@ -1105,6 +1165,71 @@ async def list_agent_findings(
         db, task.project_id, rows, current_tree_hash=_task_tree_hash(task)
     )
     return [_serialize_finding(r, annotations.get(r.id)) for r in rows]
+
+
+@router.post("/{task_id}/findings/localize", response_model=FindingLocalizeResponse)
+async def localize_agent_findings(
+    task_id: str,
+    body: FindingLocalizeRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> FindingLocalizeResponse:
+    task, _ = await _get_authorized_task(
+        db, task_id, current_user, permission=ProjectPermission.TRIAGE
+    )
+    target_locale = (
+        normalize_output_language(body.locale)
+        or normalize_output_language(http_request.headers.get("accept-language"))
+        or "zh-CN"
+    )
+    stmt = select(AgentFinding).where(AgentFinding.task_id == task_id)
+    if body.finding_ids:
+        stmt = stmt.where(AgentFinding.id.in_(body.finding_ids))
+    sev_rank = case(
+        (func.lower(AgentFinding.severity) == "critical", 1),
+        (func.lower(AgentFinding.severity) == "high", 2),
+        (func.lower(AgentFinding.severity) == "medium", 3),
+        (func.lower(AgentFinding.severity) == "low", 4),
+        else_=5,
+    )
+    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc())
+    rows = list((await db.execute(stmt)).scalars().all())
+    if not rows:
+        return FindingLocalizeResponse(
+            locale=target_locale,
+            translated_count=0,
+            skipped_count=0,
+            findings=[],
+        )
+
+    user_bundle = await _load_user_config_bundle(async_session_factory, current_user.id)
+    try:
+        llm_service = LLMService(user_config=user_bundle)
+        translated_count, skipped_count = await localize_findings_with_llm(
+            rows, llm_service, target_locale=target_locale, force=body.force
+        )
+    except Exception as exc:
+        logger.warning("Failed to localize findings for task %s: %s", task_id, exc)
+        raise HTTPException(
+            status_code=400,
+            detail=f"漏洞本地化翻译失败: {exc}",
+        ) from exc
+
+    if translated_count > 0:
+        await db.commit()
+        for row in rows:
+            await db.refresh(row)
+
+    annotations = await annotate_findings_with_fp_memory(
+        db, task.project_id, rows, current_tree_hash=_task_tree_hash(task)
+    )
+    return FindingLocalizeResponse(
+        locale=target_locale,
+        translated_count=translated_count,
+        skipped_count=skipped_count,
+        findings=[_serialize_finding(r, annotations.get(r.id)) for r in rows],
+    )
 
 
 @router.get("/{task_id}/findings/{finding_id}", response_model=AgentFindingResponse)

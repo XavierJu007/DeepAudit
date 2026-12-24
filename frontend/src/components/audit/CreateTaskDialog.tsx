@@ -51,6 +51,7 @@ import { toast } from "sonner";
 import { api } from "@/shared/config/database";
 import { getRuleSets, type AuditRuleSet } from "@/shared/api/rules";
 import { getPromptTemplates, type PromptTemplate } from "@/shared/api/prompts";
+import PromptTemplateSelector, { BUILTIN_PROMPT_TEMPLATE_VALUE } from "@/components/agent/PromptTemplateSelector";
 import { createAgentTask, type AuditProfile, type EngineMode } from "@/shared/api/agentTasks";
 
 import { useProjects } from "./hooks/useTaskForm";
@@ -288,6 +289,10 @@ export default function CreateTaskDialog({
           exclude_patterns: excludePatterns,
           target_files: selectedFiles,
           target_vulnerabilities: vulnerabilities.length ? vulnerabilities : undefined,
+          output_language: uiLocale(),
+          ...(selectedPromptTemplateId && selectedPromptTemplateId !== BUILTIN_PROMPT_TEMPLATE_VALUE
+            ? { prompt_template_id: selectedPromptTemplateId }
+            : {}),
         });
 
         onOpenChange(false);
@@ -304,6 +309,10 @@ export default function CreateTaskDialog({
       }
 
       if (isZipProject(selectedProject)) {
+        const fastScanPromptId =
+          selectedPromptTemplateId && selectedPromptTemplateId !== BUILTIN_PROMPT_TEMPLATE_VALUE
+            ? selectedPromptTemplateId
+            : undefined;
         if (zipState.useStoredZip && zipState.storedZipInfo?.has_file) {
           taskId = await scanStoredZipFile({
             projectId: selectedProject.id,
@@ -311,7 +320,7 @@ export default function CreateTaskDialog({
             createdBy: user?.id,
             filePaths: selectedFiles,
             ruleSetId: selectedRuleSetId || undefined,
-            promptTemplateId: selectedPromptTemplateId || undefined,
+            promptTemplateId: fastScanPromptId,
           });
         } else if (canManageSource && zipState.zipFile) {
           taskId = await scanZipFile({
@@ -320,7 +329,7 @@ export default function CreateTaskDialog({
             excludePatterns,
             createdBy: user?.id,
             ruleSetId: selectedRuleSetId || undefined,
-            promptTemplateId: selectedPromptTemplateId || undefined,
+            promptTemplateId: fastScanPromptId,
           });
         } else {
           toast.error(translate("audit:uploadAZipFile"));
@@ -331,6 +340,10 @@ export default function CreateTaskDialog({
           toast.error(translate("audit:repositoryUrlIsEmpty"));
           return;
         }
+        const fastScanPromptId =
+          selectedPromptTemplateId && selectedPromptTemplateId !== BUILTIN_PROMPT_TEMPLATE_VALUE
+            ? selectedPromptTemplateId
+            : undefined;
         taskId = await runRepositoryAudit({
           projectId: selectedProject.id,
           repoUrl: selectedProject.repository_url,
@@ -340,7 +353,7 @@ export default function CreateTaskDialog({
           createdBy: user?.id,
           filePaths: selectedFiles,
           ruleSetId: selectedRuleSetId || undefined,
-          promptTemplateId: selectedPromptTemplateId || undefined,
+          promptTemplateId: fastScanPromptId,
         });
       }
 
@@ -530,6 +543,16 @@ export default function CreateTaskDialog({
                       onChange={setAuditProfile}
                       disabled={creating}
                     />
+                    {promptTemplates.length > 0 && (
+                      <PromptTemplateSelector
+                        id="create-task-agent-prompt-template"
+                        templates={promptTemplates}
+                        value={selectedPromptTemplateId}
+                        onChange={setSelectedPromptTemplateId}
+                        disabled={creating}
+                        allowBuiltinDefault
+                      />
+                    )}
                     <AgentEngineOptions
                       engine={engineMode}
                       onEngineChange={setEngineMode}
@@ -572,7 +595,10 @@ export default function CreateTaskDialog({
                       </div>
                       <div>
                         <label className="block text-xs font-mono font-bold text-muted-foreground mb-1 uppercase">{translate("common:promptTemplate")}</label>
-                        <Select value={selectedPromptTemplateId} onValueChange={setSelectedPromptTemplateId}>
+                        <Select
+                          value={selectedPromptTemplateId === BUILTIN_PROMPT_TEMPLATE_VALUE ? "" : selectedPromptTemplateId}
+                          onValueChange={setSelectedPromptTemplateId}
+                        >
                           <SelectTrigger className="h-9 cyber-input text-xs">
                             <SelectValue placeholder={translate("audit:selectPromptTemplate")} />
                           </SelectTrigger>

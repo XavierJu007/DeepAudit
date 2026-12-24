@@ -541,6 +541,11 @@ async def init_db(db: AsyncSession) -> None:
     await reconcile_user_roles(db)
     await ensure_admin(db)
 
+    # 加载管理员配置的运行时模型端点白名单
+    from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
+
+    await load_runtime_allowed_endpoints(db)
+
     # 初始化系统模板和规则
     try:
         from app.services.init_templates import init_templates_and_rules

@@ -159,6 +159,16 @@ export interface AgentTask {
   error_message: string | null;
 }
 
+export interface FindingTranslation {
+  title?: string;
+  description?: string;
+  attack_preconditions?: string;
+  critic_reasoning?: string;
+  suggestion?: string;
+  evidence_explanations?: string[];
+  poc_steps?: string[];
+}
+
 export interface AgentFinding {
   id: string;
   candidate_id?: string | null;
@@ -203,6 +213,7 @@ export interface AgentFinding {
   slice_id: string | null;
   signal_id: string | null;
   fix_description: string | null;
+  translations?: Record<string, FindingTranslation> | null;
 
   created_at: string;
 }
@@ -256,6 +267,8 @@ export interface CreateAgentTaskRequest {
   max_cost_usd?: number | null;
   timeout_seconds?: number;
   auto_dual_proof?: boolean;
+  output_language?: string;
+  prompt_template_id?: string;
 }
 
 export interface AgentTaskSummary {
@@ -291,6 +304,24 @@ export interface AgentTaskSummary {
  */
 export async function createAgentTask(data: CreateAgentTaskRequest): Promise<AgentTask> {
   const response = await apiClient.post("/agent-tasks/", data);
+  return response.data;
+}
+
+export interface LocalizeFindingsResponse {
+  locale: string;
+  translated_count: number;
+  skipped_count: number;
+  findings: AgentFinding[];
+}
+
+export async function localizeAgentFindings(
+  taskId: string,
+  body?: { locale?: string; finding_ids?: string[]; force?: boolean }
+): Promise<LocalizeFindingsResponse> {
+  const response = await apiClient.post<LocalizeFindingsResponse>(
+    `/agent-tasks/${taskId}/findings/localize`,
+    body ?? {}
+  );
   return response.data;
 }
 
@@ -547,7 +578,16 @@ export interface AgentTreeNode {
   depth: number;
   task_description: string | null;
   knowledge_modules: string[] | null;
-  status: "created" | "running" | "completed" | "failed" | "waiting" | "superseded";
+  status:
+    | "created"
+    | "running"
+    | "completed"
+    | "failed"
+    | "waiting"
+    | "superseded"
+    | "max_iterations"
+    | "timed_out"
+    | "budget_exhausted";
   result_summary: string | null;
   findings_count: number;
   iterations: number;

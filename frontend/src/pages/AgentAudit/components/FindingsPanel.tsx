@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { Check, ChevronDown, Download, FileCode2, GitCompare, GitPullRequest, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, Download, FileCode2, GitCompare, GitPullRequest, Languages, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
 import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
@@ -11,12 +11,12 @@ import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { uiLocale } from "@/i18n";
-import { getAgentFindingReviews, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
+import { getAgentFindingReviews, localizeAgentFindings, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
 import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
 import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
-import { findingGroup, groupLabels, locationLabel, orderedEvidence, severityLabels, statusLabels, tierLabel, verdictLabel, type FindingGroup } from "../workbench";
+import { findingGroup, groupLabels, localizeFinding, locationLabel, needsFindingLocalization, orderedEvidence, severityLabels, statusLabels, tierLabel, verdictLabel, type FindingGroup } from "../workbench";
 
 const roles: Record<string, string> = {
   source: "Source", propagator: "Propagator", sanitizer_bypass: "Sanitizer Bypass", sink: "Sink",
@@ -289,10 +289,22 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   canVerify?: boolean;
   baselineCandidates?: BaselineTaskCandidate[];
 }) {
-  const { t: translate } = useTranslation();
+  const { t: translate, i18n } = useTranslation();
+  const activeLang: "zh" | "en" = i18n.resolvedLanguage === "en" ? "en" : "zh";
   const params = useParams<{ taskId?: string }>();
   const resolvedTaskId = taskId ?? findings[0]?.task_id ?? params.taskId;
-  const focused = focusId ? findings.find(item => item.id === focusId || item.candidate_id === focusId) : undefined;
+  const [localizedById, setLocalizedById] = useState<Record<string, AgentFinding>>({});
+  const [translating, setTranslating] = useState(false);
+  useEffect(() => { setLocalizedById({}); }, [findings]);
+  const mergedFindings = useMemo(
+    () => findings.map(item => localizeFinding(localizedById[item.id] ?? item, activeLang)),
+    [findings, localizedById, activeLang]
+  );
+  const untranslatedCount = useMemo(
+    () => mergedFindings.filter(item => needsFindingLocalization(item, activeLang)).length,
+    [mergedFindings, activeLang]
+  );
+  const focused = focusId ? mergedFindings.find(item => item.id === focusId || item.candidate_id === focusId) : undefined;
   const linked = useRef<HTMLElement>(null);
   useEffect(() => { linked.current?.scrollIntoView?.({ block: "nearest" }); }, [focused?.id]);
   const [chosenGroup, setGroup] = useState<FindingGroup | null>(null);
@@ -300,13 +312,13 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const [openId, setOpenId] = useState<string | null>();
   const [diffOpen, setDiffOpen] = useState(false);
   const [exportingPatch, setExportingPatch] = useState(false);
-  const hasPatches = useMemo(() => findings.some(item => Boolean(item.fix_code?.trim())), [findings]);
+  const hasPatches = useMemo(() => mergedFindings.some(item => Boolean(item.fix_code?.trim())), [mergedFindings]);
   const { search, severity, vulnerabilityType, status } = filters;
   const keyword = search.trim().toLowerCase();
   const hasFilters = Boolean(keyword || severity || vulnerabilityType || status || chosenGroup);
   const vulnerabilityTypes = useMemo(() => (
-    [...new Set(findings.map(finding => finding.vulnerability_type).filter(Boolean))].sort((a, b) => a.localeCompare(b))
-  ), [findings]);
+    [...new Set(mergedFindings.map(finding => finding.vulnerability_type).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+  ), [mergedFindings]);
   function changeFilter(key: keyof typeof filters, value: string) {
     setFilters(previous => ({ ...previous, [key]: value }));
     setOpenId(undefined);
@@ -329,9 +341,31 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       setExportingPatch(false);
     }
   }
+  async function handleLocalizeFindings() {
+    if (!resolvedTaskId || translating || legacy || !canTriage) return;
+    setTranslating(true);
+    try {
+      const res = await localizeAgentFindings(resolvedTaskId, { locale: uiLocale() });
+      const nextMap: Record<string, AgentFinding> = {};
+      for (const item of res.findings) {
+        nextMap[item.id] = item;
+      }
+      setLocalizedById(nextMap);
+      if (res.translated_count > 0) {
+        toast.success(translate("agent:findingsTranslated", { count: res.translated_count }));
+      } else {
+        toast.info(translate("agent:findingsAlreadyLocalized"));
+      }
+      refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : translate("agent:findingsTranslateFailed"));
+    } finally {
+      setTranslating(false);
+    }
+  }
   const groups = useMemo(() => {
     const result: Record<FindingGroup, AgentFinding[]> = { confirmed: [], review: [], rejected: [] };
-    for (const finding of findings) {
+    for (const finding of mergedFindings) {
       if (severity && severity !== finding.severity) continue;
       if (vulnerabilityType && vulnerabilityType !== finding.vulnerability_type) continue;
       if (status && status !== (finding.status === "open" ? "new" : finding.status)) continue;
@@ -340,7 +374,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       result[findingGroup(finding, legacy)].push(finding);
     }
     return result;
-  }, [findings, legacy, severity, vulnerabilityType, status, keyword]);
+  }, [mergedFindings, legacy, severity, vulnerabilityType, status, keyword]);
   const available: FindingGroup[] = legacy ? ["confirmed", "review"] : ["confirmed", "review", "rejected"];
   const group = chosenGroup ?? (focused && available.find(key => groups[key].includes(focused))) ?? available.find(key => groups[key].length) ?? "confirmed";
   const items = groups[group];
@@ -392,6 +426,21 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         ]}
       />
       {hasFilters && <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>{translate("agent:clearFilters")}</Button>}
+      {!legacy && canTriage && resolvedTaskId && untranslatedCount > 0 && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={translating}
+          onClick={() => void handleLocalizeFindings()}
+          className="h-9 gap-1.5 border-border bg-transparent px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+        >
+          {translating ? <Loader2 className="size-3.5 motion-safe:animate-spin" /> : <Languages className="size-3.5" />}
+          {translating
+            ? translate("agent:translatingFindings")
+            : translate(activeLang === "zh" ? "agent:translateFindingsToZh" : "agent:translateFindingsToEn")}
+        </Button>
+      )}
       {projectId && resolvedTaskId && hasPatches && (
         <Button
           type="button"
@@ -432,7 +481,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         className="border-t border-border/60 pt-4"
       />
     )}
-    {items.length === 0 && <Empty>{findings.length ? translate("agent:noFindingsMatchTheseFilters") : translate("agent:noFindingsYet")}</Empty>}
+    {items.length === 0 && <Empty>{mergedFindings.length ? translate("agent:noFindingsMatchTheseFilters") : translate("agent:noFindingsYet")}</Empty>}
     <div className="space-y-2">
       {items.map(item => {
         const open = expanded === item.id;

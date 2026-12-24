@@ -376,5 +376,22 @@ export default {
   "interactiveHtmlExported": "Interactive HTML report exported",
   "interactiveHtmlExportFailed": "Could not export interactive HTML report",
   "autoDualProofLabel": "Auto dual-proof verification",
-  "autoDualProofDescription": "Run each PoC before and after patch inside the isolated sandbox (opt-in, up to 5 confirmed findings with PoC and patch)."
+  "autoDualProofDescription": "Run each PoC before and after patch inside the isolated sandbox (opt-in, up to 5 confirmed findings with PoC and patch).",
+  "translateFindingsToZh": "Translate to CN",
+  "translateFindingsToEn": "Translate to EN",
+  "translatingFindings": "Translating…",
+  "findingsTranslated": "Translated {{count}} findings (technical terms preserved)",
+  "findingsTranslateFailed": "Could not translate findings",
+  "findingsAlreadyLocalized": "Findings are already localized",
+  "statusMaxIterations": "Max iterations",
+  "statusTimedOut": "Timed out",
+  "interruptionDetails": "Interruption details ({{count}})",
+  "hideInterruptionDetails": "Hide details",
+  "inspectFailedAgent": "Inspect agent",
+  "interruptionReasonInline": "Reason: {{reason}}",
+  "maxIterationsFallbackReason": "Reached max iterations ({{count}}) without completing submission",
+  "promptTemplateLabel": "Preset Prompt Template",
+  "promptTemplateBuiltin": "Built-in engine prompt only",
+  "promptTemplateBuiltinHint": "Run with the engine's built-in audit prompts without an extra preset overlay.",
+  "promptTemplateHint": "Guides audit focus using the selected preset while preserving tool-calling and evidence-chain gates."
 };

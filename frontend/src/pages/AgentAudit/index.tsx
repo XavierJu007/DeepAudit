@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
-import { AlertTriangle, Fingerprint, ListFilter, ShieldCheck, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, Fingerprint, ListFilter, ShieldCheck, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cancelAgentTask, resumeAgentTask } from "@/shared/api/agentTasks";
@@ -21,7 +21,23 @@ import ReportExportDialog from "./components/LazyReportExportDialog";
 import { useAuth } from "@/shared/context/AuthContext";
 import { useTaskPermissions } from "@/shared/utils/permissions";
 import { useAgentAuditState } from "./hooks/useAgentAuditState";
+import { extractInterruptionReasons, statusLabels } from "./workbench";
+import { formatTitle } from "./utils";
 import "./workbench.css";
+
+const LEGACY_PARTIAL_MSG = "审计尚未完整完成，可点击断点续跑继续审计。";
+
+const ROLE_DISPLAY_LABELS: Record<string, string> = {
+  architect: "Architect",
+  hunter: "Hunter",
+  critic: "Critic",
+  verifier: "Verifier",
+  orchestrator: "Orchestrator",
+};
+
+function formatRoleLabel(role: string): string {
+  return ROLE_DISPLAY_LABELS[role.toLowerCase()] ?? formatTitle(role);
+}
 
 function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const { t: translate } = useTranslation();
@@ -36,6 +52,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const [exportOpen, setExportOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [showInterruptDetails, setShowInterruptDetails] = useState(false);
   const selectAgent = useCallback((id: string) => {
     setAgent(id);
     setSideTab("tree");
@@ -91,11 +108,66 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
         ...(audit.v2 ? [{ key: "surface", label: translate("agent:attackSurfaceAndSharedBlackboard"), icon: Fingerprint },
           { key: "signals", label: translate("agent:sastSignalPool"), icon: ListFilter, count: audit.signals.data?.length ?? task.signals_total }] : []),
       ];
+      const interruptionReasons = extractInterruptionReasons(task, audit.treeNodes);
+      const isLegacyPartial = task.error_message === LEGACY_PARTIAL_MSG;
+      const primaryReason = interruptionReasons[0];
+      const displayErrorMessage =
+        isLegacyPartial && primaryReason
+          ? `${task.error_message} ${translate("agent:interruptionReasonInline", {
+              reason: primaryReason.agent_name
+                ? `[${formatTitle(primaryReason.agent_name)}] ${primaryReason.reason}`
+                : primaryReason.reason,
+            })}`
+          : task.error_message;
       return <>
         <Header task={task} isRunning={audit.running} canCancel={canCancel} isCancelling={cancelling} onCancel={cancel}
           canResume={canResume} isResuming={resuming} onResume={resume} onExport={() => setExportOpen(true)} onNewAudit={onNew} />
-        {task.error_message && <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/5 px-4 py-1.5 text-xs text-destructive">
-          <AlertTriangle className="size-3.5 shrink-0" /><span className="max-h-20 overflow-auto break-words">{task.error_message}</span>
+        {displayErrorMessage && <div role="alert" className="shrink-0 border-b border-destructive/30 bg-destructive/5 px-4 py-1.5 text-xs text-destructive">
+          <div className="flex flex-wrap items-center gap-2">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span className="max-h-20 min-w-0 flex-1 overflow-auto break-words">{displayErrorMessage}</span>
+            {interruptionReasons.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={showInterruptDetails}
+                onClick={() => setShowInterruptDetails(prev => !prev)}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-destructive/35 px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10"
+              >
+                <span>
+                  {showInterruptDetails
+                    ? translate("agent:hideInterruptionDetails")
+                    : translate("agent:interruptionDetails", { count: interruptionReasons.length })}
+                </span>
+                <ChevronDown className={`size-3 transition-transform ${showInterruptDetails ? "rotate-180" : ""}`} />
+              </button>
+            )}
+          </div>
+          {showInterruptDetails && interruptionReasons.length > 0 && (
+            <ul className="mt-2 space-y-1.5 border-t border-destructive/20 pt-2">
+              {interruptionReasons.map((item, idx) => (
+                <li key={`${item.agent_id ?? "warn"}-${idx}`} className="flex flex-wrap items-start gap-x-2 gap-y-1 text-[11px]">
+                  <span className="font-mono font-semibold text-destructive">
+                    {item.role ? `[${formatRoleLabel(item.role)}${item.agent_name ? ` · ${formatTitle(item.agent_name)}` : ""}]` : item.agent_name ? `[${formatTitle(item.agent_name)}]` : "•"}
+                  </span>
+                  {item.status && (
+                    <span className="font-mono text-destructive/80">
+                      {statusLabels[item.status] ?? item.status}
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1 break-words text-foreground/90">{item.reason}</span>
+                  {item.agent_id && (
+                    <button
+                      type="button"
+                      onClick={() => selectAgent(item.agent_id!)}
+                      className="shrink-0 rounded border border-destructive/30 px-1.5 py-0.5 font-mono text-[10px] text-destructive hover:bg-destructive/10"
+                    >
+                      {translate("agent:inspectFailedAgent")}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>}
         {audit.v2 && (
           <SteeringBar

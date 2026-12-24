@@ -92,6 +92,9 @@ from .prompts import (
     HUNTER_SYSTEM_PROMPTS,
     QUICK_REVIEW_SYSTEM_PROMPT,
     VERIFIER_SYSTEM_PROMPT,
+    apply_output_language_directive,
+    apply_prompt_template_guidance,
+    is_chinese_output,
 )
 from .slicer import MAX_VARIANT_SLICES, RiskWeightedSlicer
 
@@ -345,6 +348,26 @@ class AuditOrchestrator:
         self._streaming_critic_locks: dict[str, asyncio.Lock] = {}
         self._streaming_active = False
         self._used_streaming = False
+
+    def _localize_prompt(self, prompt: str, *, include_template: bool = True) -> str:
+        effective = (
+            apply_prompt_template_guidance(
+                prompt,
+                self.config.prompt_template_content,
+                self.config.prompt_template_name,
+            )
+            if include_template
+            else prompt
+        )
+        return apply_output_language_directive(effective, self.config.output_language)
+
+    def _prompt_template_meta(self) -> dict[str, str | None] | None:
+        if not self.config.prompt_template_id and not self.config.prompt_template_name:
+            return None
+        return {
+            "id": self.config.prompt_template_id,
+            "name": self.config.prompt_template_name,
+        }
 
     async def _event(self, kind, message, **payload):
         await self.bus.publish(
@@ -994,6 +1017,20 @@ class AuditOrchestrator:
                 or not resume_checkpoint["state"].get("retryable", True)
             ):
                 self.partial = True
+                prior_state = resume_checkpoint.get("state") or {}
+                prior_error = str(prior_state.get("error") or "").strip()
+                prior_iters = int(prior_state.get("iterations") or 0)
+                if prior_status == "max_iterations" and not prior_error:
+                    prior_error = (
+                        f"达到最大迭代轮数上限（{prior_iters} 轮），未在限定轮数内提交终态结果"
+                        if is_chinese_output(self.config.output_language)
+                        else f"Reached max iterations ({prior_iters}) without submitting terminal result"
+                    )
+                if previous is not None and not (previous.result_summary or "").strip() and prior_error:
+                    previous.result_summary = prior_error
+                warn_msg = f"{name}: {prior_error or prior_status}"
+                if warn_msg not in self.warnings:
+                    await self._warn(warn_msg)
                 if slice_:
                     slice_.status = "failed"
                     await self.board.add_slice(slice_)
@@ -1259,6 +1296,12 @@ class AuditOrchestrator:
                 result = await execute(checkpoint)
             node.status = result.status
             node.result_summary = result.error or result.final_text
+            if node.status == "max_iterations" and not (node.result_summary or "").strip():
+                node.result_summary = (
+                    f"达到最大迭代轮数上限（{node.iterations}/{runner.config.max_iterations} 轮），未在限定轮数内提交终态结果"
+                    if is_chinese_output(self.config.output_language)
+                    else f"Reached max iterations ({node.iterations}/{runner.config.max_iterations}) without submitting terminal result"
+                )
             if result.status == "failed" and self.gateway.fatal_error is not None:
                 raise self.gateway.fatal_error
             artifacts = result.submitted_artifacts
@@ -1387,6 +1430,10 @@ class AuditOrchestrator:
                 task["recon_context"] = recon_context
         if self.config.target_vulnerabilities:
             task["target_vulnerabilities"] = self.config.target_vulnerabilities
+        if self.config.output_language:
+            task["output_language"] = self.config.output_language
+        if template_meta := self._prompt_template_meta():
+            task["prompt_template"] = template_meta
         if self.steering_directives:
             task["steering_directives"] = list(self.steering_directives)
         if not any(n.role == "architect" and n.status == "completed" for n in self.nodes.values()):
@@ -1394,7 +1441,7 @@ class AuditOrchestrator:
             await self._agent(
                 ModelRole.ARCHITECT,
                 "Architect",
-                resolved.content,
+                self._localize_prompt(resolved.content),
                 task,
                 iterations=30,
                 resume_checkpoint=architect,
@@ -1544,13 +1591,16 @@ class AuditOrchestrator:
             "critic_reasoning": finding.get("critic_reasoning"),
             "counter_evidence": finding.get("counter_evidence"),
         }
+        if self.config.output_language:
+            task_payload["output_language"] = self.config.output_language
+        arbiter_prompt = self._localize_prompt(_ARBITER_SYSTEM_PROMPT, include_template=False)
         runner = AgentRunner(
             AgentConfig(
                 agent_id=agent_id,
                 task_id=self.config.task_id,
                 role=ModelRole.CRITIC,
                 name=f"Arbiter {fid}",
-                system_prompt=_ARBITER_SYSTEM_PROMPT,
+                system_prompt=arbiter_prompt,
                 max_iterations=6,
                 timeout_seconds=self.config.agent_timeout_seconds,
                 require_terminal_tool=True,
@@ -1561,7 +1611,7 @@ class AuditOrchestrator:
             self.bus,
             tools,
             context=ContextManager(
-                _ARBITER_SYSTEM_PROMPT,
+                arbiter_prompt,
                 json.dumps(task_payload, ensure_ascii=False),
                 max_context_tokens=64_000,
                 max_inline_chars=MAX_INLINE_CHARS,
@@ -1602,7 +1652,11 @@ class AuditOrchestrator:
         self.repo_stats["arbitrations"] = list(self._arbitrations)
         stored = await self.board.get_finding(fid)
         if stored is not None:
-            note = f"[Arbitration: {decision}] {reason}"
+            note = (
+                f"[仲裁裁决: {decision}] {reason}"
+                if is_chinese_output(self.config.output_language)
+                else f"[Arbitration: {decision}] {reason}"
+            )
             stored.critic_reasoning = (
                 f"{stored.critic_reasoning}\n{note}" if stored.critic_reasoning else note
             )
@@ -1651,6 +1705,10 @@ class AuditOrchestrator:
             task["prefetch_packet"] = prefetch
         if self.config.target_vulnerabilities:
             task["target_vulnerabilities"] = self.config.target_vulnerabilities
+        if self.config.output_language:
+            task["output_language"] = self.config.output_language
+        if template_meta := self._prompt_template_meta():
+            task["prompt_template"] = template_meta
         if self.steering_directives:
             task["steering_directives"] = list(self.steering_directives)
         slice_targets = set(slice_.target_files)
@@ -1694,6 +1752,10 @@ class AuditOrchestrator:
         }
         if self.shared_context_prefix and not verify:
             task["shared_context_prefix"] = self.shared_context_prefix
+        if self.config.output_language:
+            task["output_language"] = self.config.output_language
+        if not verify and (template_meta := self._prompt_template_meta()):
+            task["prompt_template"] = template_meta
         if self.steering_directives:
             task["steering_directives"] = list(self.steering_directives)
         if verify:
@@ -1707,7 +1769,7 @@ class AuditOrchestrator:
             await self._agent(
                 ModelRole.VERIFIER,
                 "Verify " + ids[0],
-                resolved.content,
+                self._localize_prompt(resolved.content, include_template=False),
                 task,
                 finding_ids=ids,
                 iterations=40,
@@ -1744,7 +1806,7 @@ class AuditOrchestrator:
             await self._agent(
                 ModelRole.CRITIC,
                 "Review " + ", ".join(ids),
-                resolved.content,
+                self._localize_prompt(resolved.content),
                 task,
                 finding_ids=ids,
                 iterations=max(30, 15 * len(ids)),
@@ -1860,7 +1922,7 @@ class AuditOrchestrator:
             await self._agent(
                 ModelRole.HUNTER,
                 slice_.title,
-                resolved.content,
+                self._localize_prompt(resolved.content),
                 task,
                 parent=parent,
                 slice_=slice_,
@@ -2277,6 +2339,7 @@ class AuditOrchestrator:
                     caller_checked=cand.caller_checked,
                     defense_checked=cand.defense_checked,
                     issue_type="security",
+                    output_language=self.config.output_language,
                 )
                 if decision.verdict == "rejected_fp":
                     cand.critic_verdict = "rejected_fp"
@@ -2325,6 +2388,7 @@ class AuditOrchestrator:
                     cand.remediation_guide,
                     cand.fix_diff,
                     cand.vulnerability_type,
+                    output_language=self.config.output_language,
                 )
                 cand.remediation_guide = remediation
                 cand.fix_diff = fix_diff

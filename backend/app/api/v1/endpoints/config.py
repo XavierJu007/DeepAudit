@@ -19,21 +19,33 @@ from app.core.encryption import (
     encrypt_config,
     without_embedding_key,
 )
+from app.core.permissions import is_system_admin
 from app.db.session import get_db
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.audit_log_service import record_audit_event
+from app.services.llm.allowlist_store import (
+    MODEL_ENDPOINT_ALLOWLIST_KEY,
+    load_runtime_allowed_endpoints,
+    save_runtime_allowed_endpoints,
+)
 from app.services.llm.factory import NATIVE_ONLY_PROVIDERS, LLMFactory
+from app.services.llm.model_discovery import fetch_provider_models
 from app.services.llm.service import LLMService, _clean_api_key
 from app.services.llm.types import (
     DEFAULT_BASE_URLS,
+    MAX_RUNTIME_ALLOWED_ENDPOINTS,
     LLMMessage,
     LLMProvider,
     LLMRequest,
     custom_endpoints_enabled,
+    explicit_endpoints,
+    get_runtime_allowed_endpoints,
     llm_error_status,
+    normalize_allowlist_endpoint,
     parse_custom_headers,
     sanitized_llm_detail,
+    set_runtime_allowed_endpoints,
     trusted_model_endpoint,
     validate_model_name,
 )
@@ -173,6 +185,8 @@ class UserConfigResponse(BaseModel):
     hasEnvApiKey: bool = False
     envProvider: str = ""
     allowCustomEndpoints: bool = True
+    allowedEndpoints: list[str] = Field(default_factory=list)
+    envAllowedEndpoints: list[str] = Field(default_factory=list)
     maskingEnforcement: dict[str, Any] = {}
 
     class Config:
@@ -240,6 +254,8 @@ def _env_metadata(llm_config: dict) -> dict:
         "hasEnvApiKey": has_env_key,
         "envProvider": settings.LLM_PROVIDER,
         "allowCustomEndpoints": custom_endpoints_enabled(),
+        "allowedEndpoints": get_runtime_allowed_endpoints(),
+        "envAllowedEndpoints": sorted(explicit_endpoints() - {"*"}),
     }
 
 
@@ -500,6 +516,175 @@ class LLMTestResponse(BaseModel):
     debug: dict | None = None
 
 
+def _resolve_effective_llm_config(
+    saved_llm_config: dict[str, Any],
+    *,
+    provider_name: str,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    reasoning_effort: str | None = None,
+    top_p_set: bool = False,
+    top_p: float | None = None,
+    custom_headers: str | None = None,
+) -> tuple[LLMProvider, dict[str, Any]]:
+    provider = LLMService._parse_provider(provider_name)
+    effective = saved_llm_config.copy()
+    saved_provider = effective.get("llmProvider") or settings.LLM_PROVIDER
+    try:
+        same_provider = provider == LLMService._parse_provider(saved_provider)
+    except ValueError:
+        same_provider = False
+    if not same_provider:
+        for field in ("llmApiKey", "llmModel", "llmBaseUrl", "llmCustomHeaders"):
+            effective.pop(field, None)
+    effective["llmProvider"] = provider.value
+    if _clean_api_key(api_key):
+        effective["llmApiKey"] = api_key
+    if top_p_set:
+        effective["llmTopP"] = top_p
+    for field, value in (
+        ("llmModel", model),
+        ("llmBaseUrl", base_url),
+        ("llmReasoningEffort", reasoning_effort),
+        ("llmCustomHeaders", custom_headers),
+    ):
+        if value is not None:
+            effective[field] = value
+    return provider, effective
+
+
+class LLMModelsFetchRequest(BaseModel):
+    """Fetch available models from a provider endpoint."""
+
+    provider: str
+    apiKey: str | None = ""
+    baseUrl: str | None = None
+    customHeaders: str | None = None
+
+    _check_headers = field_validator("customHeaders", mode="before")(_header_string)
+    _check_endpoint = field_validator("baseUrl")(trusted_model_endpoint)
+
+
+class LLMModelsFetchResponse(BaseModel):
+    success: bool
+    models: list[str] = Field(default_factory=list)
+    source: Literal["remote", "catalog"] = "remote"
+    message: str
+    endpoint: str | None = None
+
+
+class EndpointAllowlistResponse(BaseModel):
+    endpoints: list[str] = Field(default_factory=list)
+    envEndpoints: list[str] = Field(default_factory=list)
+    allowCustomEndpoints: bool = True
+    canManage: bool = False
+
+
+class EndpointAllowlistUpdateRequest(BaseModel):
+    endpoints: list[str] = Field(default_factory=list)
+
+    @field_validator("endpoints")
+    @classmethod
+    def validate_endpoints(cls, values: list[str]) -> list[str]:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            normalized = normalize_allowlist_endpoint(raw)
+            if normalized not in seen:
+                seen.add(normalized)
+                deduped.append(normalized)
+        if len(deduped) > MAX_RUNTIME_ALLOWED_ENDPOINTS:
+            raise ValueError(f"白名单地址数量不能超过 {MAX_RUNTIME_ALLOWED_ENDPOINTS} 个")
+        return deduped
+
+
+@router.post("/fetch-models", response_model=LLMModelsFetchResponse)
+async def fetch_llm_models_endpoint(
+    request: LLMModelsFetchRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """拉取指定 LLM 提供商与端点的可用模型列表"""
+    result = await db.execute(select(UserConfig).where(UserConfig.user_id == current_user.id))
+    user_config_record = result.scalar_one_or_none()
+    saved_llm_config = {}
+    if user_config_record and user_config_record.llm_config:
+        saved_llm_config = decrypt_config(
+            json.loads(user_config_record.llm_config), SENSITIVE_LLM_FIELDS
+        )
+
+    try:
+        _provider, effective = _resolve_effective_llm_config(
+            saved_llm_config,
+            provider_name=request.provider,
+            api_key=request.apiKey,
+            base_url=request.baseUrl,
+            custom_headers=request.customHeaders,
+        )
+    except ValueError:
+        return LLMModelsFetchResponse(
+            success=False, message=f"不支持的LLM提供商: {request.provider}"
+        )
+
+    config = LLMService({"llmConfig": effective}).config
+    discovery = await fetch_provider_models(config)
+    return LLMModelsFetchResponse(
+        success=discovery.success,
+        models=discovery.models,
+        source=discovery.source,
+        message=discovery.message,
+        endpoint=discovery.endpoint,
+    )
+
+
+@router.get("/endpoint-allowlist", response_model=EndpointAllowlistResponse)
+async def get_endpoint_allowlist(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """读取当前模型服务端点白名单（.env 固定项与管理员 UI 配置项）"""
+    endpoints = await load_runtime_allowed_endpoints(db)
+    return EndpointAllowlistResponse(
+        endpoints=endpoints,
+        envEndpoints=sorted(explicit_endpoints() - {"*"}),
+        allowCustomEndpoints=custom_endpoints_enabled(),
+        canManage=is_system_admin(current_user),
+    )
+
+
+@router.put("/endpoint-allowlist", response_model=EndpointAllowlistResponse)
+async def update_endpoint_allowlist(
+    payload: EndpointAllowlistUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_admin),
+) -> Any:
+    """更新运行时模型服务端点白名单（仅系统管理员）"""
+    normalized = await save_runtime_allowed_endpoints(
+        db, payload.endpoints, updated_by=current_user.id, commit=False
+    )
+    await record_audit_event(
+        db,
+        action="config.endpoint_allowlist.update",
+        resource_type="system_setting",
+        resource_id=MODEL_ENDPOINT_ALLOWLIST_KEY,
+        actor=current_user,
+        status="success",
+        summary="更新模型服务端点白名单",
+        details={"count": len(normalized), "endpoints": normalized},
+        commit=False,
+    )
+    await db.commit()
+    set_runtime_allowed_endpoints(normalized)
+    LLMFactory.clear_cache()
+    return EndpointAllowlistResponse(
+        endpoints=normalized,
+        envEndpoints=sorted(explicit_endpoints() - {"*"}),
+        allowCustomEndpoints=custom_endpoints_enabled(),
+        canManage=True,
+    )
+
+
 @router.post("/test-llm", response_model=LLMTestResponse)
 async def test_llm_connection(
     request: LLMTestRequest,
@@ -557,35 +742,22 @@ async def test_llm_connection(
     secrets = (request.apiKey,)
     try:
         try:
-            provider = LLMService._parse_provider(request.provider)
+            provider, effective = _resolve_effective_llm_config(
+                saved_llm_config,
+                provider_name=request.provider,
+                api_key=request.apiKey,
+                model=request.model,
+                base_url=request.baseUrl,
+                reasoning_effort=request.reasoningEffort,
+                top_p_set="topP" in request.model_fields_set,
+                top_p=request.topP,
+                custom_headers=request.customHeaders,
+            )
         except ValueError:
             debug_info["error_type"] = "unsupported_provider"
             return LLMTestResponse(
                 success=False, message=f"不支持的LLM提供商: {request.provider}", debug=debug_info
             )
-
-        effective = saved_llm_config.copy()
-        saved_provider = effective.get("llmProvider") or settings.LLM_PROVIDER
-        try:
-            same_provider = provider == LLMService._parse_provider(saved_provider)
-        except ValueError:
-            same_provider = False
-        if not same_provider:
-            for field in ("llmApiKey", "llmModel", "llmBaseUrl", "llmCustomHeaders"):
-                effective.pop(field, None)
-        effective["llmProvider"] = provider.value
-        if _clean_api_key(request.apiKey):
-            effective["llmApiKey"] = request.apiKey
-        if "topP" in request.model_fields_set:
-            effective["llmTopP"] = request.topP
-        for field, value in (
-            ("llmModel", request.model),
-            ("llmBaseUrl", request.baseUrl),
-            ("llmReasoningEffort", request.reasoningEffort),
-            ("llmCustomHeaders", request.customHeaders),
-        ):
-            if value is not None:
-                effective[field] = value
         config = LLMService({"llmConfig": effective}).config
         secrets = (config.api_key, *config.custom_headers.values())
         model = config.model

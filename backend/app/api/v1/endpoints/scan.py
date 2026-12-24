@@ -28,6 +28,7 @@ from app.models.project import Project
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import MAX_ARCHIVE_BYTES, ArchiveError, extract_zip
+from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.llm.service import LLMService
 from app.services.scanner import (
     ScanInputError,
@@ -366,6 +367,7 @@ class InstantAnalysisResponse(BaseModel):
 
 async def get_user_config_dict(db: AsyncSession, user_id: str) -> dict:
     """获取用户配置字典（包含解密敏感字段）"""
+    await load_runtime_allowed_endpoints(db)
     result = await db.execute(select(UserConfig).where(UserConfig.user_id == user_id))
     config = result.scalar_one_or_none()
     if not config:

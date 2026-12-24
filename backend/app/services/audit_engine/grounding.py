@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from .agents.prompts import is_chinese_output
 from .ast_context import (
     AstEnrichment,
     enrich_cross_file_context,
@@ -386,6 +387,54 @@ _REMEDIATION_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
         ("crypto", "cwe-327", "cwe-328", "md5", "sha1", "weak hash"),
         "Replace weak or deprecated cryptographic primitives with modern algorithms (e.g., SHA-256+, AES-GCM, or Argon2/bcrypt for passwords).",
         "TODO: Replace weak cryptographic algorithm with modern standard primitive",
+    ),
+)
+
+_REMEDIATION_HINTS_ZH: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (
+        ("sql", "cwe-89", "sqli", "injection"),
+        "改用参数化查询 / PreparedStatement 并使用绑定占位符，禁止字符串拼接或插值；动态标识符（如 ORDER BY 列名）必须走白名单校验。",
+        "TODO: 将动态 SQL 拼接改为参数化查询绑定",
+    ),
+    (
+        ("xss", "cwe-79", "cross-site scripting", "cross_site_scripting"),
+        "在输出到 HTML/JS 上下文前进行上下文转义或净化，避免直接写入危险 DOM Sink（如 innerHTML、v-html、dangerouslySetInnerHTML）。",
+        "TODO: 渲染前对不可信输入进行转义或净化（如 html.escape / DOMPurify.sanitize）",
+    ),
+    (
+        ("command", "cwe-78", "os command", "rce", "exec"),
+        "避免将不可信输入传入 Shell 执行；改为显式参数列表且设置 shell=False，并对允许的命令及参数执行严格白名单校验。",
+        "TODO: 改为 shell=False 的显式参数列表并校验命令/参数白名单",
+    ),
+    (
+        ("path traversal", "path_traversal", "cwe-22", "lfi", "directory traversal"),
+        "执行文件操作前先使用 realpath/resolve 归一化路径，并通过 commonpath/is_relative_to 强制约束在目标根目录内。",
+        "TODO: 归一化路径并校验其严格位于允许的根目录内",
+    ),
+    (
+        ("ssrf", "cwe-918", "server-side request forgery"),
+        "将出站请求限制在显式 scheme/host 白名单内；执行一次 DNS 解析并拦截私网、回环、link-local 与云元数据 IP，且禁用或重新校验重定向。",
+        "TODO: 对请求 URL 执行白名单校验并拦截私网/元数据 IP",
+    ),
+    (
+        ("idor", "cwe-639", "cwe-862", "cwe-306", "auth", "authorization", "access control"),
+        "在服务端严格校验当前已认证身份，并在读取或修改目标资源前强制执行对象级或角色级授权检查。",
+        "TODO: 补充服务端认证与资源归属/角色授权校验",
+    ),
+    (
+        ("deserial", "cwe-502", "pickle", "yaml.load", "unserialize"),
+        "将不安全反序列化替换为安全的数据格式（如 json.loads 或 yaml.safe_load），并对解析结果执行严格 Schema 校验。",
+        "TODO: 将不安全反序列化替换为安全解析器（如 json.loads / yaml.safe_load）",
+    ),
+    (
+        ("secret", "credential", "hardcoded", "cwe-798", "password", "token"),
+        "从源码中移除硬编码凭据，立即轮换已泄露的密钥，并改为从环境变量或密钥管理服务读取。",
+        "TODO: 改为从环境变量或密钥管理服务读取凭据",
+    ),
+    (
+        ("crypto", "cwe-327", "cwe-328", "md5", "sha1", "weak hash"),
+        "将弱哈希或已弃用的密码学原语替换为现代标准算法（如 SHA-256+、AES-GCM，密码哈希使用 Argon2/bcrypt）。",
+        "TODO: 将弱密码学算法替换为现代标准原语",
     ),
 )
 
@@ -1586,8 +1635,10 @@ def evaluate_balanced_fp_gate(
     defense_checked: bool = False,
     issue_type: str = "security",
     vulnerability_type: str | None = None,
+    output_language: str | None = None,
 ) -> FPDecision:
     """Apply Decision D2 balanced, traceable false-positive gating."""
+    zh = is_chinese_output(output_language)
     sev = (severity or "medium").strip().lower()
     kind = (issue_type or "security").strip().lower()
     is_security = kind == "security"
@@ -1606,9 +1657,11 @@ def evaluate_balanced_fp_gate(
                 formatted = guard.format_evidence()
                 if formatted not in evidence:
                     evidence.append(formatted)
+            defense_kinds = ", ".join(sorted({g.kind for g in matched_defenses}))
             notes.append(
-                f"concrete AST defense neutralizes {vulnerability_type}: "
-                + ", ".join(sorted({g.kind for g in matched_defenses}))
+                f"AST 防护机制已中和 {vulnerability_type}: {defense_kinds}"
+                if zh
+                else f"concrete AST defense neutralizes {vulnerability_type}: {defense_kinds}"
             )
             return FPDecision(
                 verdict="rejected_fp",
@@ -1622,7 +1675,9 @@ def evaluate_balanced_fp_gate(
                 if formatted not in evidence:
                     evidence.append(formatted)
             notes.append(
-                f"concrete AST defense observed for {vulnerability_type} while critic accepted"
+                f"检测到针对 {vulnerability_type} 的 AST 防护机制，但 Critic 判定保留"
+                if zh
+                else f"concrete AST defense observed for {vulnerability_type} while critic accepted"
             )
         elif ast_info.guards:
             # Record non-neutralizing guards (e.g. auth guard on SQLi) as context only.
@@ -1638,20 +1693,38 @@ def evaluate_balanced_fp_gate(
         or is_test_or_dead
     ):
         if is_test_or_dead:
-            notes.append(f"security finding is located in test/dead/fixture path ({file_path})")
-            marker = f"{file_path}:1 classified as test/dead/fixture path"
+            notes.append(
+                f"安全发现位于测试/死代码/fixture 路径 ({file_path})"
+                if zh
+                else f"security finding is located in test/dead/fixture path ({file_path})"
+            )
+            marker = (
+                f"{file_path}:1 被判定为测试/死代码/fixture 路径"
+                if zh
+                else f"{file_path}:1 classified as test/dead/fixture path"
+            )
             if not any(file_path in item for item in evidence):
                 evidence.append(marker)
         if reachability == "unreachable_or_guarded":
-            notes.append("finding marked unreachable_or_guarded")
+            notes.append(
+                "可达性标记为 unreachable_or_guarded"
+                if zh
+                else "finding marked unreachable_or_guarded"
+            )
         if critic_verdict == "rejected_fp":
-            notes.append("critic returned rejected_fp")
+            notes.append(
+                "Critic 判定为误报 (rejected_fp)" if zh else "critic returned rejected_fp"
+            )
         if cross_file_ctx and cross_file_ctx.defenses and not any(":" in item for item in evidence):
             for d in cross_file_ctx.defenses[:3]:
                 evidence.append(f"{d.file_path}:{d.line} [{d.kind}] {d.snippet[:120]}")
         if not evidence:
             reason = critic_verdict or reachability or "rejected_fp"
-            evidence.append(f"{file_path}:1 rejected by balanced FP gate ({reason})")
+            evidence.append(
+                f"{file_path}:1 由平衡误报门控拦截 ({reason})"
+                if zh
+                else f"{file_path}:1 rejected by balanced FP gate ({reason})"
+            )
         return FPDecision(
             verdict="rejected_fp",
             severity=sev,
@@ -1669,9 +1742,15 @@ def evaluate_balanced_fp_gate(
 
     review_reasons: list[str] = []
     if reachability == "internal_unproven":
-        review_reasons.append("reachability is internal_unproven")
+        review_reasons.append(
+            "可达性为 internal_unproven" if zh else "reachability is internal_unproven"
+        )
     if grounding_status == "ungrounded":
-        review_reasons.append("finding could not be grounded to disk source lines")
+        review_reasons.append(
+            "无法将该发现锚定到磁盘源码行"
+            if zh
+            else "finding could not be grounded to disk source lines"
+        )
     if (
         sev in {"critical", "high"}
         and reachability != "external_proven"
@@ -1679,12 +1758,18 @@ def evaluate_balanced_fp_gate(
         and not (cross_file_ctx and cross_file_ctx.has_external_entrypoint_caller)
     ):
         review_reasons.append(
-            f"{sev} security finding lacks proven external reachability or caller_checked confirmation"
+            f"{sev} 级安全发现缺乏外部可达性证明或 caller_checked 确认"
+            if zh
+            else f"{sev} security finding lacks proven external reachability or caller_checked confirmation"
         )
     if review_reasons:
         capped = "medium" if sev in {"critical", "high"} else sev
         if capped != sev:
-            review_reasons.append(f"severity capped from {sev} to {capped} pending verification")
+            review_reasons.append(
+                f"待进一步验证，严重度由 {sev} 降级为 {capped}"
+                if zh
+                else f"severity capped from {sev} to {capped} pending verification"
+            )
         if defense_checked:
             notes.append("defense_checked=True")
         notes.extend(review_reasons)
@@ -1721,11 +1806,22 @@ def _shift_hunk_headers(diff_lines: list[str], offset: int) -> list[str]:
     return shifted
 
 
-def _pick_remediation_template(vulnerability_type: str | None) -> tuple[str, str]:
+def _pick_remediation_template(
+    vulnerability_type: str | None,
+    *,
+    output_language: str | None = None,
+) -> tuple[str, str]:
     key = (vulnerability_type or "").lower()
-    for terms, guidance, todo in _REMEDIATION_HINTS:
+    zh = is_chinese_output(output_language)
+    hints = _REMEDIATION_HINTS_ZH if zh else _REMEDIATION_HINTS
+    for terms, guidance, todo in hints:
         if any(term in key for term in terms):
             return guidance, todo
+    if zh:
+        return (
+            "在边界处校验并约束不可信输入，强制执行最小权限授权，并将不安全 Sink 替换为安全的库 API。",
+            "TODO: 对标记代码应用安全的校验或 API 修复方案",
+        )
     return (
         "Validate and constrain untrusted inputs at the boundary, enforce least-privilege authorization, and replace the unsafe sink with a safe library API.",
         "TODO: Apply safe validation/API remediation for the flagged code",
@@ -1740,13 +1836,17 @@ def ensure_remediation_and_diff(
     suggestion: str | None,
     fix_code: str | None,
     vulnerability_type: str | None = None,
+    *,
+    output_language: str | None = None,
 ) -> tuple[str, str]:
     """Guarantee non-empty (remediation_text, unified_diff) per Decision D3."""
     rel = (file_path or "unknown").replace("\\", "/").removeprefix("/workspace/").lstrip(
         "./"
     ) or "unknown"
     start = max(1, line_start or 1)
-    default_guidance, default_todo = _pick_remediation_template(vulnerability_type)
+    default_guidance, default_todo = _pick_remediation_template(
+        vulnerability_type, output_language=output_language
+    )
     remediation_text = suggestion.strip() if suggestion and suggestion.strip() else default_guidance
 
     raw_fix = (fix_code or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")

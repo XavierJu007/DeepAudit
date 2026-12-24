@@ -1,5 +1,82 @@
 """System instructions for the native tool-calling audit roles."""
 
+from typing import Literal
+
+OutputLanguage = Literal["zh-CN", "en-US"]
+
+
+def normalize_output_language(value: str | None) -> OutputLanguage | None:
+    """Normalize a locale or Accept-Language header value into zh-CN or en-US."""
+    if not value:
+        return None
+    for part in str(value).split(","):
+        tag = part.split(";", 1)[0].strip().lower()
+        if not tag or tag == "*":
+            continue
+        primary = tag.replace("_", "-").split("-", 1)[0]
+        if primary in {"zh", "chinese"}:
+            return "zh-CN"
+        if primary in {"en", "english"}:
+            return "en-US"
+    return None
+
+
+def is_chinese_output(value: str | None) -> bool:
+    """Return True when the normalized output language is Simplified Chinese."""
+    return normalize_output_language(value) == "zh-CN"
+
+
+ZH_OUTPUT_LANGUAGE_DIRECTIVE = """## Output Language Requirement (简体中文)
+Write all human-readable narrative fields in natural, concise Simplified Chinese (简体中文):
+- vulnerability `title` (漏洞名称), `summary` (漏洞描述), `evidence_chain[].explanation` (证据链节点说明),
+  `attack_preconditions`, `critic_reasoning` / `reasoning`, `counter_evidence` explanations,
+  `remediation_guide`, `reproduction_steps`, slice `title`/`summary`, and `defense_primitives[].description`.
+Keep technical/security terms, identifiers, and verbatim source code untranslated:
+- Keep terms like SQL Injection / SQLi, XSS, SSRF, IDOR, RCE, CSRF, XXE, SSTI, JWT, OAuth, RBAC, CORS,
+  Path Traversal, Deserialization, CWE-xxx, CVE-xxxx, HTTP methods/headers, file paths, symbol names,
+  `code_snippet`, `fix_diff` code lines, `poc_script`, and schema enum values (such as severity, role,
+  verdict, verification_tier, verification_status, reachability, decision) in their original English/code form."""
+
+EN_OUTPUT_LANGUAGE_DIRECTIVE = """## Output Language Requirement (English)
+Write all human-readable narrative fields (`title`, `summary`, `evidence_chain[].explanation`,
+`attack_preconditions`, `critic_reasoning` / `reasoning`, `counter_evidence` explanations,
+`remediation_guide`, `reproduction_steps`, slice `title`/`summary`, and `defense_primitives[].description`)
+in concise, clear English. Keep code snippets, file paths, symbol names, CWE/CVE IDs, and schema enum values verbatim."""
+
+
+_MAX_PROMPT_TEMPLATE_CHARS = 6000
+
+
+def apply_prompt_template_guidance(
+    prompt: str,
+    template_content: str | None,
+    template_name: str | None = None,
+) -> str:
+    """Append a user-selected preset prompt template while preserving core engine gates."""
+    cleaned = (template_content or "").strip()
+    if not cleaned:
+        return prompt
+    if len(cleaned) > _MAX_PROMPT_TEMPLATE_CHARS:
+        cleaned = cleaned[:_MAX_PROMPT_TEMPLATE_CHARS].rstrip()
+    label = (template_name or "").strip() or "Custom Preset"
+    return (
+        f"{prompt.rstrip()}\n\n"
+        f"## Preset Audit Prompt Template ({label})\n"
+        "Apply the following user-selected audit focus and guidance while strictly preserving all "
+        "tool-calling, grounding, evidence_chain, HardGate, and terminal submission requirements above:\n\n"
+        f"{cleaned}"
+    )
+
+
+def apply_output_language_directive(prompt: str, output_language: str | None) -> str:
+    """Append the matching output-language directive, or return prompt unchanged if unset."""
+    normalized = normalize_output_language(output_language)
+    if normalized == "zh-CN":
+        return f"{prompt.rstrip()}\n\n{ZH_OUTPUT_LANGUAGE_DIRECTIVE}"
+    if normalized == "en-US":
+        return f"{prompt.rstrip()}\n\n{EN_OUTPUT_LANGUAGE_DIRECTIVE}"
+    return prompt
+
 ARCHITECT_SYSTEM_PROMPT = """Map the external entrypoints and security boundaries of the supplied source.
 Use repo_map, query_signals, read_code (outline and lines), and code_search. Inspect auth middleware,
 validators, ORM parameter binding, template auto-escaping, SSRF address/domain allowlists, and path

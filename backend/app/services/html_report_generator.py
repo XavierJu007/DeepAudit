@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from app.services.finding_localization_service import apply_translation_overlay
 from app.utils.redaction import redact_secrets
 
 HTML_REPORT_CSP = (
@@ -876,7 +877,10 @@ def _normalize_finding_record(
     raw: Mapping[str, Any],
     idx: int,
     dp_by_id: Mapping[str, str],
+    *,
+    locale: str = "zh",
 ) -> dict[str, Any]:
+    raw = apply_translation_overlay(dict(raw), locale)
     severity = _norm_severity(raw.get("severity"))
     cwe_id = _infer_cwe(raw)
     owasp_id, owasp_name = map_cwe_to_owasp(cwe_id)
@@ -1082,7 +1086,9 @@ def generate_interactive_html_report(
     dp_by_id = _build_dual_proof_index(stats)
     matrix = build_compliance_matrix(findings, repo_stats=stats)
 
-    normalized = [_normalize_finding_record(f, idx, dp_by_id) for idx, f in enumerate(findings)]
+    normalized = [
+        _normalize_finding_record(f, idx, dp_by_id, locale=locale) for idx, f in enumerate(findings)
+    ]
     normalized.sort(key=lambda item: (_SEVERITY_RANK.get(item["severity"], 9), item["index"]))
     for new_idx, item in enumerate(normalized):
         item["index"] = new_idx

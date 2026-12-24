@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 import socket
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
@@ -335,6 +336,57 @@ def validate_model_name(model: str) -> str:
 
 
 _ENDPOINT_ERROR = "模型服务地址未获部署者授权，请检查地址或联系管理员"
+_INVALID_ALLOWLIST_ENDPOINT_ERROR = "白名单地址必须是有效的 http:// 或 https:// URL，且不能包含通配符、账号密码、查询参数或片段"
+MAX_RUNTIME_ALLOWED_ENDPOINTS = 100
+
+_runtime_allowed_endpoints: tuple[str, ...] = ()
+_runtime_allowed_endpoints_set: frozenset[str] = frozenset()
+
+
+def normalize_allowlist_endpoint(value: str) -> str:
+    """Validate and canonicalize a single endpoint URL for the runtime allowlist."""
+    raw = value or ""
+    if any(c in raw for c in ("\t", "\r", "\n")):
+        raise ValueError(_INVALID_ALLOWLIST_ENDPOINT_ERROR)
+    cleaned = raw.strip(" ")
+    if (
+        not cleaned
+        or len(cleaned) > 512
+        or cleaned == "*"
+        or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned)
+        or any(c in cleaned for c in "\\?#*")
+    ):
+        raise ValueError(_INVALID_ALLOWLIST_ENDPOINT_ERROR)
+    url = urlsplit(cleaned)
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.port == 0
+    ):
+        raise ValueError(_INVALID_ALLOWLIST_ENDPOINT_ERROR)
+    return cleaned.rstrip("/")
+
+
+def get_runtime_allowed_endpoints() -> list[str]:
+    return list(_runtime_allowed_endpoints)
+
+
+def set_runtime_allowed_endpoints(endpoints: Iterable[str]) -> list[str]:
+    global _runtime_allowed_endpoints, _runtime_allowed_endpoints_set
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in endpoints:
+        normalized = normalize_allowlist_endpoint(raw)
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(normalized)
+    if len(deduped) > MAX_RUNTIME_ALLOWED_ENDPOINTS:
+        raise ValueError(f"白名单地址数量不能超过 {MAX_RUNTIME_ALLOWED_ENDPOINTS} 个")
+    _runtime_allowed_endpoints = tuple(deduped)
+    _runtime_allowed_endpoints_set = frozenset(deduped)
+    return list(_runtime_allowed_endpoints)
 
 
 def explicit_endpoints() -> set[str]:
@@ -358,7 +410,11 @@ def operator_endpoints() -> set[str]:
 
 def is_allowlisted_endpoint(value: str) -> bool:
     urls = (*DEFAULT_BASE_URLS.values(), *EMBEDDING_BASE_URLS.values(), settings.EMBEDDING_BASE_URL)
-    return value.rstrip("/") in operator_endpoints() | {url.rstrip("/") for url in urls if url}
+    return value.rstrip("/") in (
+        operator_endpoints()
+        | _runtime_allowed_endpoints_set
+        | {url.rstrip("/") for url in urls if url}
+    )
 
 
 def trusted_model_endpoint(value: str | None) -> str | None:

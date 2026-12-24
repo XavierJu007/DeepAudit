@@ -27,6 +27,7 @@ from .finding_review import FindingReview
 from .patch_verification import PatchVerificationRun, ProjectTestProfile
 from .project import Project, ProjectMember
 from .prompt_template import PromptTemplate
+from .system_setting import SystemSetting
 from .task_control import TaskControlEvent
 from .user import User
 from .user_config import UserConfig
@@ -61,6 +62,7 @@ __all__ = [
     "ProjectWebhook",
     "PromptTemplate",
     "SecurityAuditLog",
+    "SystemSetting",
     "TaskControlEvent",
     "User",
     "UserConfig",

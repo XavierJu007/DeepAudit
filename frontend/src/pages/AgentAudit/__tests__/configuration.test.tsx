@@ -78,6 +78,7 @@ describe("v2 task configuration", () => {
       engine_mode: "deep_codeql", audit_profile: "standard", max_concurrency: 6, token_budget: 0, timeout_seconds: 0,
       target_files: ["src/a,b.ts", "src/b.ts"], target_vulnerabilities: ["weak_crypto"],
       exclude_patterns: ["node_modules/**", ".git/**", "dist/**", "build/**", "*.log"],
+      output_language: "zh-CN",
     });
   });
 });

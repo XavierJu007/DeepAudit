@@ -1,5 +1,5 @@
 import i18n from "@/i18n";
-import type { AgentFinding, AgentTask, CriticVerdict, EvidenceStep, VerificationTier } from "@/shared/api/agentTasks";
+import type { AgentFinding, AgentTask, AgentTreeNode, CriticVerdict, EvidenceStep, VerificationTier } from "@/shared/api/agentTasks";
 
 export const phases = [
   ["baseline", "Baseline"], ["architect", "Architect"], ["hunting", "Parallel Hunt"],
@@ -63,7 +63,97 @@ export const statusLabels: Record<string, string> = {
   get verified() { return i18n.t("common:verified"); },
   get needs_review() { return i18n.t("agent:suspiciousNeedsReview"); },
   get wont_fix() { return i18n.t("agent:wontFix"); },
+  get max_iterations() { return i18n.t("agent:statusMaxIterations"); },
+  get timed_out() { return i18n.t("agent:statusTimedOut"); },
 };
+
+export interface InterruptionReasonItem {
+  agent_id?: string | null;
+  agent_name?: string | null;
+  role?: string | null;
+  status?: string | null;
+  slice_id?: string | null;
+  iterations?: number | null;
+  reason: string;
+}
+
+const INTERRUPTED_NODE_STATUSES = new Set([
+  "failed",
+  "max_iterations",
+  "timed_out",
+  "budget_exhausted",
+]);
+
+function flattenTreeNodes(nodes: AgentTreeNode[]): AgentTreeNode[] {
+  const out: AgentTreeNode[] = [];
+  const stack = [...nodes];
+  while (stack.length) {
+    const node = stack.shift()!;
+    out.push(node);
+    if (node.children?.length) {
+      stack.unshift(...node.children);
+    }
+  }
+  return out;
+}
+
+export function extractInterruptionReasons(
+  task: Pick<AgentTask, "attack_surface_summary">,
+  treeNodes: AgentTreeNode[]
+): InterruptionReasonItem[] {
+  const structured = task.attack_surface_summary?.interruption_reasons;
+  if (Array.isArray(structured) && structured.length > 0) {
+    const parsed: InterruptionReasonItem[] = [];
+    for (const raw of structured) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
+      if (!reason) continue;
+      parsed.push({
+        agent_id: typeof rec.agent_id === "string" ? rec.agent_id : null,
+        agent_name: typeof rec.agent_name === "string" ? rec.agent_name : null,
+        role: typeof rec.role === "string" ? rec.role : null,
+        status: typeof rec.status === "string" ? rec.status : null,
+        slice_id: typeof rec.slice_id === "string" ? rec.slice_id : null,
+        iterations: typeof rec.iterations === "number" ? rec.iterations : null,
+        reason,
+      });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+
+  const fromTree: InterruptionReasonItem[] = [];
+  for (const node of flattenTreeNodes(treeNodes)) {
+    const role = (node.role || node.agent_type || "").toLowerCase();
+    if (role === "orchestrator" || node.agent_id === "orchestrator") continue;
+    if (!INTERRUPTED_NODE_STATUSES.has(node.status)) continue;
+    const rawSummary = (node.result_summary || "").trim();
+    const reason =
+      rawSummary ||
+      (node.status === "max_iterations"
+        ? i18n.t("agent:maxIterationsFallbackReason", { count: node.iterations ?? 0 })
+        : statusLabels[node.status] ?? node.status);
+    fromTree.push({
+      agent_id: node.agent_id,
+      agent_name: node.agent_name || node.agent_id,
+      role: node.role || node.agent_type,
+      status: node.status,
+      slice_id: node.slice_id ?? null,
+      iterations: node.iterations ?? null,
+      reason,
+    });
+  }
+  if (fromTree.length > 0) return fromTree;
+
+  const warnings = task.attack_surface_summary?.warnings;
+  if (Array.isArray(warnings)) {
+    return warnings
+      .filter((w): w is string => typeof w === "string" && w.trim().length > 0)
+      .filter(w => !w.includes("自动断点重试"))
+      .map(reason => ({ reason: reason.trim() }));
+  }
+  return [];
+}
 
 const tiers: Record<VerificationTier, string> = {
   get tier_a_poc() { return i18n.t("agent:tierAPocReproduced"); },
@@ -86,6 +176,69 @@ export function verdictLabel(verdict: CriticVerdict | null) {
 }
 
 export type FindingGroup = "confirmed" | "review" | "rejected";
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+const LATIN_RE = /[A-Za-z]/;
+const ASCII_WORD_RE = /[A-Za-z]{2,}/g;
+
+function hasCjk(text?: string | null): boolean {
+  return Boolean(text && CJK_RE.test(text));
+}
+
+function looksLikeAsciiSentence(text?: string | null): boolean {
+  if (!text || hasCjk(text)) return false;
+  return (text.match(ASCII_WORD_RE)?.length ?? 0) >= 3;
+}
+
+export function needsFindingLocalization(finding: AgentFinding, lang: "zh" | "en"): boolean {
+  const cached = finding.translations?.[lang];
+  if (cached && Object.keys(cached).length > 0) return false;
+  const title = finding.title ?? "";
+  const description = finding.description ?? "";
+  const narratives = [
+    finding.attack_preconditions ?? "",
+    finding.critic_reasoning ?? "",
+    finding.suggestion ?? finding.fix_description ?? "",
+    ...(finding.evidence_chain ?? []).map(step => step.explanation ?? ""),
+    ...(finding.poc_steps ?? []),
+  ];
+  if (lang === "zh") {
+    if ((LATIN_RE.test(title) && !hasCjk(title)) || (LATIN_RE.test(description) && !hasCjk(description))) {
+      return true;
+    }
+    return narratives.some(text => looksLikeAsciiSentence(text));
+  }
+  return [title, description, ...narratives].some(text => hasCjk(text));
+}
+
+export function localizeFinding(finding: AgentFinding, lang: "zh" | "en"): AgentFinding {
+  const entry = finding.translations?.[lang];
+  if (!entry) return finding;
+  const translatedSuggestion = entry.suggestion?.trim() || undefined;
+  const evidenceExplanations = entry.evidence_explanations;
+  const evidenceChain =
+    Array.isArray(evidenceExplanations) && Array.isArray(finding.evidence_chain)
+      ? finding.evidence_chain.map((step, idx) => {
+          const text = evidenceExplanations[idx];
+          return typeof text === "string" && text.trim() ? { ...step, explanation: text } : step;
+        })
+      : finding.evidence_chain;
+  return {
+    ...finding,
+    title: entry.title?.trim() || finding.title,
+    description: entry.description?.trim() || finding.description,
+    attack_preconditions: entry.attack_preconditions?.trim() || finding.attack_preconditions,
+    critic_reasoning: entry.critic_reasoning?.trim() || finding.critic_reasoning,
+    suggestion: translatedSuggestion ?? finding.suggestion,
+    fix_description: translatedSuggestion ?? finding.fix_description,
+    poc_steps:
+      Array.isArray(entry.poc_steps) && entry.poc_steps.length > 0
+        ? entry.poc_steps.map(String)
+        : finding.poc_steps,
+    evidence_chain: evidenceChain,
+  };
+}
+
 export function findingGroup(finding: Pick<AgentFinding, "critic_verdict" | "verification_tier" | "is_verified">, legacy: boolean): FindingGroup {
   if (legacy) return finding.is_verified || finding.verification_tier === "legacy_verified" ? "confirmed" : "review";
   if (finding.critic_verdict === "rejected_fp") return "rejected";

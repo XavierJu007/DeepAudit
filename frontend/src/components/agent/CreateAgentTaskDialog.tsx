@@ -15,7 +15,10 @@ import FileSelectionDialog from "@/components/audit/FileSelectionDialog";
 import { useProjects } from "@/components/audit/hooks/useTaskForm";
 import { AgentEngineOptions, AgentMetadataFields } from "@/components/agent/AgentEngineOptions";
 import AuditDepthSelector from "@/components/agent/AuditDepthSelector";
+import PromptTemplateSelector, { BUILTIN_PROMPT_TEMPLATE_VALUE } from "@/components/agent/PromptTemplateSelector";
+import { getPromptTemplates, type PromptTemplate } from "@/shared/api/prompts";
 import { api } from "@/shared/config/database";
+import { uiLocale } from "@/i18n";
 import { validateZipFile } from "@/features/projects/services/repoZipScan";
 import { getZipFileInfo, type ZipFileMeta } from "@/shared/utils/zipStorage";
 import { createAgentTask, type AuditProfile, type CreateAgentTaskRequest, type EngineMode } from "@/shared/api/agentTasks";
@@ -71,9 +74,29 @@ function Configuration({
   const [patterns, setPatterns] = useState(excludes.join("\n"));
   const [files, setFiles] = useState(initialTargetFile || "");
   const [autoDualProof, setAutoDualProof] = useState(false);
+  const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
+  const [promptTemplateId, setPromptTemplateId] = useState("");
   const [filePicker, setFilePicker] = useState(false);
   const [saving, setSaving] = useState(false);
   const prevProjectIdRef = useRef<string | undefined>(initialProjectId);
+
+  useEffect(() => {
+    let active = true;
+    getPromptTemplates({ is_active: true })
+      .then(res => {
+        if (!active) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        setPromptTemplates(items);
+        if (items.length > 0) {
+          const preferred = items.find(pt => pt.is_default) ?? items[0];
+          setPromptTemplateId(prev => prev || preferred.id);
+        }
+      })
+      .catch(() => {
+        if (active) setPromptTemplates([]);
+      });
+    return () => { active = false; };
+  }, []);
   const project = !loading ? projects.find(item => item.id === projectId) : undefined;
   const canManageSource = getProjectCapabilities(project, user).can_manage_source;
   const repo = !!project && isRepositoryProject(project);
@@ -132,6 +155,10 @@ function Configuration({
         exclude_patterns: lines(patterns),
         target_files: targetFiles.length ? targetFiles : undefined,
         target_vulnerabilities: vulnerabilities.length ? vulnerabilities : undefined,
+        output_language: uiLocale(),
+        ...(promptTemplateId && promptTemplateId !== BUILTIN_PROMPT_TEMPLATE_VALUE
+          ? { prompt_template_id: promptTemplateId }
+          : {}),
         ...(autoDualProof ? { auto_dual_proof: true } : {}),
       });
       close();
@@ -211,6 +238,16 @@ function Configuration({
           onChange={setAuditProfile}
           disabled={saving}
         />
+
+        {promptTemplates.length > 0 && (
+          <PromptTemplateSelector
+            templates={promptTemplates}
+            value={promptTemplateId}
+            onChange={setPromptTemplateId}
+            disabled={saving}
+            allowBuiltinDefault
+          />
+        )}
 
         <AgentEngineOptions
           engine={engine}

@@ -162,6 +162,12 @@ class RemoteAuditSubmitRequest(BaseModel):
     ) -> RemoteAuditSubmitRequest:
         exclude_patterns = list(config.exclude_patterns)
         metadata: dict[str, Any] = {"automatic_resume": config.automatic_resume}
+        if config.output_language is not None:
+            metadata["output_language"] = config.output_language
+        if config.prompt_template_id is not None:
+            metadata["prompt_template_id"] = config.prompt_template_id
+        if config.prompt_template_name is not None:
+            metadata["prompt_template_name"] = config.prompt_template_name
         clean_privacy = dict(privacy_metadata) if privacy_metadata is not None else None
         if egress_policy == "mask_metadata":
             exclude_patterns = [redact_secrets(item) for item in exclude_patterns]

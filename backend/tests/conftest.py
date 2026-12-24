@@ -24,10 +24,16 @@ def mock_settings():
         ALGORITHM="HS256",
         ACCESS_TOKEN_EXPIRE_MINUTES=30,
     )
+    from app.services.llm.types import set_runtime_allowed_endpoints
+
+    set_runtime_allowed_endpoints(())
     with patch("app.core.config.settings", test_settings):
         with patch("app.core.security.settings", test_settings):
             with patch("app.core.encryption.settings", test_settings):
-                yield test_settings
+                try:
+                    yield test_settings
+                finally:
+                    set_runtime_allowed_endpoints(())
 
 
 @pytest.fixture

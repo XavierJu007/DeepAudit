@@ -224,5 +224,29 @@ export interface UserConfigResponse {
   hasEnvApiKey?: boolean;
   envProvider?: string;
   allowCustomEndpoints?: boolean;
+  allowedEndpoints?: string[];
+  envAllowedEndpoints?: string[];
   maskingEnforcement?: MaskingEnforcement;
+}
+
+export interface FetchModelsRequest {
+  provider: string;
+  apiKey?: string;
+  baseUrl?: string;
+  customHeaders?: string;
+}
+
+export interface FetchModelsResponse {
+  success: boolean;
+  models: string[];
+  source: "remote" | "catalog";
+  message: string;
+  endpoint?: string | null;
+}
+
+export interface EndpointAllowlistResponse {
+  endpoints: string[];
+  envEndpoints: string[];
+  allowCustomEndpoints: boolean;
+  canManage: boolean;
 }

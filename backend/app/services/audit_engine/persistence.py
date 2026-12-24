@@ -43,9 +43,12 @@ from app.models.agent_task import (
     VerificationTier,
 )
 from app.models.project import Project
+from app.models.prompt_template import PromptTemplate
 from app.models.user_config import UserConfig
+from app.services.finding_localization_service import localized_finding_attr
 from app.services.git_ssh_service import GitSSHOperations
 from app.services.llm import LLMError, LLMService
+from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.llm.factory import LLMFactory
 from app.services.llm.types import FatalLLMError
 from app.services.masking import resolve_effective_policy
@@ -54,6 +57,7 @@ from app.utils.redaction import redact_log_value, redact_secrets
 from app.utils.repo_utils import repository_token
 
 from .agents.budget import AuditTokenBudget
+from .agents.prompts import is_chinese_output, normalize_output_language
 from .blackboard import models as board_models
 from .blackboard.store import apply_blackboard_delta
 from .extensions import get_audit_engine_provider
@@ -667,6 +671,177 @@ async def _sync_notes(db, task_id, notes, delta):
             await db.delete(obsolete)
 
 
+_INTERRUPTED_AGENT_STATUSES = {"failed", "max_iterations", "timed_out", "budget_exhausted"}
+_MAX_INTERRUPTION_REASON_CHARS = 220
+_ROLE_LABELS = {
+    "architect": "Architect",
+    "hunter": "Hunter",
+    "critic": "Critic",
+    "verifier": "Verifier",
+    "orchestrator": "Orchestrator",
+}
+
+
+def _humanize_interruption_reason(
+    status: str,
+    raw_summary: str | None,
+    iterations: int = 0,
+    *,
+    zh: bool = True,
+) -> str:
+    """Normalize and redact an agent interruption summary for display."""
+    cleaned = re.sub(r"\s+", " ", redact_secrets((raw_summary or "").strip())).strip()
+    if len(cleaned) > _MAX_INTERRUPTION_REASON_CHARS:
+        cleaned = cleaned[: _MAX_INTERRUPTION_REASON_CHARS - 1].rstrip() + "…"
+
+    if status == "max_iterations" and (not cleaned or cleaned == "max_iterations"):
+        return (
+            f"达到最大迭代轮数上限（{iterations} 轮），未在限定轮数内完成提交"
+            if zh
+            else f"Reached max iterations ({iterations}) without completing submission"
+        )
+    if cleaned == "Agent time limit exceeded":
+        return (
+            "单 Agent 执行超时 (Agent time limit exceeded)"
+            if zh
+            else "Agent time limit exceeded"
+        )
+    if cleaned == "Agent stalled on repeated tool calls":
+        return (
+            "连续重复调用相同工具陷入停滞 (Agent stalled on repeated tool calls)"
+            if zh
+            else "Agent stalled on repeated tool calls"
+        )
+    if cleaned.startswith("Missing required "):
+        return f"未提交必需结果 ({cleaned})" if zh else cleaned
+    if cleaned.startswith("Interrupted write "):
+        return f"写入操作意外中断 ({cleaned})" if zh else cleaned
+    if cleaned:
+        return cleaned
+    if status == "timed_out":
+        return "执行超时" if zh else "Timed out"
+    if status == "budget_exhausted":
+        return "预算耗尽" if zh else "Budget exhausted"
+    return f"异常终止 ({status})" if zh else f"Interrupted ({status})"
+
+
+def _collect_interruption_reasons(
+    snapshot: AuditPipelineResult,
+    *,
+    zh: bool = True,
+) -> list[dict[str, Any]]:
+    """Extract structured, redacted interruption records from agent nodes, slices, or warnings."""
+    reasons: list[dict[str, Any]] = []
+    for node in snapshot.agent_nodes:
+        if node.role == "orchestrator" or node.agent_id == "orchestrator":
+            continue
+        if node.status not in _INTERRUPTED_AGENT_STATUSES:
+            continue
+        reasons.append(
+            {
+                "agent_id": node.agent_id,
+                "agent_name": node.name,
+                "role": node.role,
+                "status": node.status,
+                "slice_id": node.slice_id,
+                "iterations": int(node.iterations or 0),
+                "reason": _humanize_interruption_reason(
+                    node.status,
+                    node.result_summary,
+                    int(node.iterations or 0),
+                    zh=zh,
+                ),
+            }
+        )
+    if reasons or snapshot.status != "partial":
+        return reasons
+
+    for sl in snapshot.slices:
+        if sl.status == "failed":
+            reasons.append(
+                {
+                    "agent_id": sl.assigned_agent_id,
+                    "agent_name": sl.title or sl.slice_id,
+                    "role": "hunter",
+                    "status": "failed",
+                    "slice_id": sl.slice_id,
+                    "iterations": 0,
+                    "reason": (
+                        f"切片「{sl.title or sl.slice_id}」未完成"
+                        if zh
+                        else f"Slice '{sl.title or sl.slice_id}' failed"
+                    ),
+                }
+            )
+    for warning in snapshot.warnings:
+        text = str(warning or "").strip()
+        if not text or "自动断点重试" in text:
+            continue
+        reasons.append(
+            {
+                "agent_id": None,
+                "agent_name": None,
+                "role": None,
+                "status": "warning",
+                "slice_id": None,
+                "iterations": 0,
+                "reason": _humanize_interruption_reason("failed", text, zh=zh),
+            }
+        )
+    return reasons
+
+
+def _format_partial_error_message(
+    snapshot: AuditPipelineResult,
+    reasons: list[dict[str, Any]],
+    *,
+    zh: bool = True,
+) -> str:
+    """Build a concise partial-completion banner message that explains why the audit stopped."""
+    parts: list[str] = []
+    if snapshot.coverage.slices_total > 0:
+        parts.append(
+            f"已完成 {snapshot.coverage.slices_completed}/{snapshot.coverage.slices_total} 个切片"
+            if zh
+            else f"completed {snapshot.coverage.slices_completed}/{snapshot.coverage.slices_total} slices"
+        )
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for item in reasons:
+        role = _ROLE_LABELS.get(str(item.get("role") or ""), str(item.get("role") or ""))
+        name = str(item.get("agent_name") or "").strip()
+        reason_text = str(item.get("reason") or "").strip()
+        if not reason_text:
+            continue
+        if role and name:
+            label = f"[{role} · {name}] {reason_text}"
+        elif name:
+            label = f"[{name}] {reason_text}"
+        else:
+            label = reason_text
+        if label in seen:
+            continue
+        seen.add(label)
+        snippets.append(label)
+        if len(snippets) >= 2:
+            break
+    if snippets:
+        joined = "；".join(snippets) if zh else "; ".join(snippets)
+        if len(reasons) > 2:
+            joined = (
+                f"{joined} 等共 {len(reasons)} 项异常"
+                if zh
+                else f"{joined} (+{len(reasons) - 2} more)"
+            )
+        parts.append(f"中断原因：{joined}" if zh else f"Reason: {joined}")
+
+    if zh:
+        detail = f"（{'；'.join(parts)}）" if parts else ""
+        return f"审计尚未完整完成{detail}，可点击断点续跑继续审计。"
+    detail = f" ({'; '.join(parts)})" if parts else ""
+    return f"Audit finished partially{detail}. Click Resume to continue from the latest checkpoint."
+
+
 async def sync_pipeline_state(
     session_factory: Callable,
     task_id: str,
@@ -754,15 +929,27 @@ async def sync_pipeline_state(
             .all()
         }
         finding_id_map: dict[str, str] = {}
+        untitled_fallback = (
+            "未命名漏洞发现"
+            if is_chinese_output((task.audit_plan or {}).get("output_language"))
+            else "Untitled finding"
+        )
         for cand in snapshot.findings:
             row = existing_findings.get(cand.finding_id)
+            prev_title = row.title if row is not None else None
+            prev_description = row.description if row is not None else None
+            prev_meta = (
+                row.finding_metadata
+                if row is not None and isinstance(row.finding_metadata, dict)
+                else {}
+            )
             if row is None:
                 row = AgentFinding(
                     id=str(uuid4()),
                     task_id=task_id,
                     vulnerability_type=_clamp(cand.vulnerability_type, 100) or "other",
                     severity=_clamp(cand.severity.lower(), 20) or "medium",
-                    title=_clamp(cand.title, 500) or "Untitled finding",
+                    title=_clamp(cand.title, 500) or untitled_fallback,
                 )
                 db.add(row)
                 existing_findings[cand.finding_id] = row
@@ -799,7 +986,7 @@ async def sync_pipeline_state(
             row.vulnerability_type = _clamp(cand.vulnerability_type, 100) or "other"
             row.severity = _clamp(cand.severity.lower(), 20) or "medium"
             row.original_severity = _clamp((cand.original_severity or cand.severity).lower(), 20)
-            row.title = _clamp(cand.title, 500) or "Untitled finding"
+            row.title = _clamp(cand.title, 500) or untitled_fallback
             row.description = _clean_pg_value(cand.summary or cand.title)
             row.file_path = _clamp(cand.file_path, 500)
             row.line_start = cand.line_start
@@ -833,18 +1020,25 @@ async def sync_pipeline_state(
             row.slice_id = slice_id_map.get(cand.slice_id) if cand.slice_id else None
             row.signal_id = signal_id_map.get(cand.signal_id) if cand.signal_id else None
             row.fingerprint = _clamp(cand.fingerprint or row.generate_fingerprint(), 64)
-            row.finding_metadata = _clean_pg_value(
-                {
-                    "candidate_id": cand.finding_id,
-                    "author_agent_id": cand.author_agent_id,
-                    "verification_status": cand.verification_status,
-                    "hard_gate_errors": list(cand.hard_gate_errors),
-                    "grounding_status": cand.grounding_status,
-                    "reachability": cand.reachability,
-                    "caller_checked": cand.caller_checked,
-                    "defense_checked": cand.defense_checked,
-                }
-            )
+            next_meta: dict[str, Any] = {
+                "candidate_id": cand.finding_id,
+                "author_agent_id": cand.author_agent_id,
+                "verification_status": cand.verification_status,
+                "hard_gate_errors": list(cand.hard_gate_errors),
+                "grounding_status": cand.grounding_status,
+                "reachability": cand.reachability,
+                "caller_checked": cand.caller_checked,
+                "defense_checked": cand.defense_checked,
+            }
+            cached_translations = prev_meta.get("translations")
+            if (
+                isinstance(cached_translations, dict)
+                and cached_translations
+                and prev_title == row.title
+                and prev_description == row.description
+            ):
+                next_meta["translations"] = cached_translations
+            row.finding_metadata = _clean_pg_value(next_meta)
             if is_verified and row.verified_at is None:
                 row.verified_at = datetime.now(UTC)
             finding_id_map[cand.finding_id] = row.id
@@ -899,16 +1093,25 @@ async def sync_pipeline_state(
         }
         files_with_findings = {f.file_path for f in active_findings if f.file_path}
 
+        zh = normalize_output_language((task.audit_plan or {}).get("output_language")) != "en-US"
+        interruption_reasons = (
+            _collect_interruption_reasons(snapshot, zh=zh)
+            if snapshot.status in {"partial", "budget_exhausted", "failed", "timed_out"}
+            else []
+        )
         task.status = _STATUS_MAP.get(snapshot.status, AgentTaskStatus.RUNNING)
         task.current_phase = snapshot.phase
         task.current_step = f"阶段: {snapshot.phase}"
         task.repo_stats = _clean_pg_value(snapshot.repo_stats)
-        task.attack_surface_summary = {
+        summary_payload: dict[str, Any] = {
             "languages": (snapshot.repo_stats or {}).get("languages", {}),
             "entrypoints_count": sum(len(s.entry_points) for s in snapshot.slices),
             "defenses_count": len(defenses_map),
             "warnings": _clean_pg_value(list(snapshot.warnings)),
         }
+        if interruption_reasons:
+            summary_payload["interruption_reasons"] = _clean_pg_value(interruption_reasons)
+        task.attack_surface_summary = summary_payload
         task.total_files = int((snapshot.repo_stats or {}).get("total_files", 0) or 0)
         task.indexed_files = task.total_files
         task.analyzed_files = len(analyzed_files)
@@ -944,14 +1147,32 @@ async def sync_pipeline_state(
         if snapshot.error:
             task.error_message = _clean_pg_value(snapshot.error)
         elif snapshot.status == "budget_exhausted":
-            budget_cap = f" / {task.token_budget:,}" if task.token_budget else ""
-            task.error_message = (
-                f"Token 预算已耗尽（已消耗 {task.tokens_used:,}{budget_cap}），"
-                f"已完成 {task.slices_completed}/{task.slices_total} 个切片；"
-                "可点击断点续跑继续审计。"
-            )
+            cost_used = snapshot.usage.cost_usd or 0.0
+            if task.max_cost_usd is not None and cost_used >= task.max_cost_usd:
+                task.error_message = (
+                    f"费用预算已耗尽（已消耗 ${cost_used:.4f} / ${task.max_cost_usd:.4f}，"
+                    f"Token {task.tokens_used:,}），已完成 {task.slices_completed}/{task.slices_total} 个切片；"
+                    "可点击断点续跑继续审计。"
+                    if zh
+                    else f"Cost budget exhausted (${cost_used:.4f} / ${task.max_cost_usd:.4f}, "
+                    f"{task.tokens_used:,} tokens), completed {task.slices_completed}/{task.slices_total} slices. "
+                    "Click Resume to continue from the latest checkpoint."
+                )
+            else:
+                budget_cap = f" / {task.token_budget:,}" if task.token_budget else ""
+                task.error_message = (
+                    f"Token 预算已耗尽（已消耗 {task.tokens_used:,}{budget_cap}），"
+                    f"已完成 {task.slices_completed}/{task.slices_total} 个切片；"
+                    "可点击断点续跑继续审计。"
+                    if zh
+                    else f"Token budget exhausted ({task.tokens_used:,}{budget_cap} tokens), "
+                    f"completed {task.slices_completed}/{task.slices_total} slices. "
+                    "Click Resume to continue from the latest checkpoint."
+                )
         elif snapshot.status == "partial":
-            task.error_message = "审计尚未完整完成，可点击断点续跑继续审计。"
+            task.error_message = _clean_pg_value(
+                _format_partial_error_message(snapshot, interruption_reasons, zh=zh)
+            )
         else:
             task.error_message = None
         if (
@@ -1285,6 +1506,7 @@ async def _load_user_config_bundle(
     if not user_id:
         return {"llmConfig": {}, "otherConfig": {}}
     async with session_factory() as db:
+        await load_runtime_allowed_endpoints(db)
         result = await db.execute(select(UserConfig).where(UserConfig.user_id == user_id))
         row = result.scalar_one_or_none()
         if row is None:
@@ -1536,11 +1758,42 @@ async def run_v2_task_worker(
                 "branch_name": task.branch_name,
                 "created_by": task.created_by,
                 "auto_dual_proof": bool((task.audit_plan or {}).get("auto_dual_proof", False)),
+                "output_language": (task.audit_plan or {}).get("output_language"),
+                "prompt_template_id": (task.audit_plan or {}).get("prompt_template_id"),
             }
 
         user_bundle = await _load_user_config_bundle(session_factory, task_meta["created_by"])
         llm_cfg = user_bundle.get("llmConfig") or {}
         other_cfg = user_bundle.get("otherConfig", {})
+        effective_output_language = (
+            normalize_output_language(task_meta["output_language"])
+            or normalize_output_language(other_cfg.get("outputLanguage"))
+            or normalize_output_language(getattr(settings, "OUTPUT_LANGUAGE", "zh-CN"))
+            or "zh-CN"
+        )
+        prompt_template_id: str | None = None
+        prompt_template_name: str | None = None
+        prompt_template_content: str | None = None
+        requested_template_id = (task_meta["prompt_template_id"] or "").strip()
+        if requested_template_id:
+            async with session_factory() as db:
+                tmpl = await db.scalar(
+                    select(PromptTemplate).where(PromptTemplate.id == requested_template_id)
+                )
+            if (
+                tmpl is not None
+                and tmpl.is_active
+                and (tmpl.is_system or tmpl.created_by == task_meta["created_by"])
+            ):
+                resolved_body = (
+                    (tmpl.content_zh or tmpl.content_en)
+                    if is_chinese_output(effective_output_language)
+                    else (tmpl.content_en or tmpl.content_zh)
+                )
+                if resolved_body and resolved_body.strip():
+                    prompt_template_id = tmpl.id
+                    prompt_template_name = tmpl.name
+                    prompt_template_content = resolved_body.strip()
         ssh_private_key = None
         if project.repository_type == "gitblit" and GitSSHOperations.is_ssh_url(
             project.repository_url or ""
@@ -1650,6 +1903,15 @@ async def run_v2_task_worker(
                     "policy_version": "v1",
                     "engine_mode": task_meta["engine_mode"],
                     "audit_profile": task_meta["audit_profile"],
+                    "output_language": effective_output_language,
+                    **(
+                        {
+                            "prompt_template_id": prompt_template_id,
+                            "prompt_template_name": prompt_template_name,
+                        }
+                        if prompt_template_id is not None
+                        else {}
+                    ),
                 }
                 pack_summary = getattr(provider, "pack_summary", None)
                 if isinstance(pack_summary, dict):
@@ -1692,6 +1954,10 @@ async def run_v2_task_worker(
                     raise_on_error=True,
                     automatic_resume=automatic_resume,
                     auto_dual_proof=task_meta["auto_dual_proof"],
+                    output_language=effective_output_language,
+                    prompt_template_id=prompt_template_id,
+                    prompt_template_name=prompt_template_name,
+                    prompt_template_content=prompt_template_content,
                 )
                 await provider.run(
                     pipeline_cfg,
@@ -2123,9 +2389,14 @@ def build_markdown_report(
             loc = f"{f.file_path}:{span}"
         else:
             loc = f.file_path or "N/A"
+        f_title = localized_finding_attr(f, "title", locale) or f.title
+        f_description = localized_finding_attr(f, "description", locale)
+        f_reasoning = localized_finding_attr(f, "critic_reasoning", locale)
+        f_suggestion = localized_finding_attr(f, "suggestion", locale)
+        chain = localized_finding_attr(f, "evidence_chain", locale) or []
         lines.extend(
             [
-                f"### {idx}. [{(f.severity or 'low').upper()}] {f.title}",
+                f"### {idx}. [{(f.severity or 'low').upper()}] {f_title}",
                 "",
                 f"- **{t('类型 / CWE', 'Type / CWE')}**: `{f.vulnerability_type}`"
                 + (f" (`{f.cwe_id}`)" if f.cwe_id else ""),
@@ -2134,12 +2405,10 @@ def build_markdown_report(
                 "",
             ]
         )
-        if f.description:
-            lines.extend([f"**{t('漏洞说明', 'Description')}**: {f.description}", ""])
-        if f.critic_reasoning:
-            lines.extend(
-                [f"**{t('红蓝对抗审查结论', 'Adversarial Review')}**: {f.critic_reasoning}", ""]
-            )
+        if f_description:
+            lines.extend([f"**{t('漏洞说明', 'Description')}**: {f_description}", ""])
+        if f_reasoning:
+            lines.extend([f"**{t('红蓝对抗审查结论', 'Adversarial Review')}**: {f_reasoning}", ""])
         counter_ev = getattr(f, "counter_evidence", None)
         if counter_ev:
             safe_ev = redact_log_value(counter_ev)
@@ -2152,7 +2421,6 @@ def build_markdown_report(
                     "",
                 ]
             )
-        chain = f.evidence_chain or []
         if chain:
             lines.append(f"**{t('跨文件证据链', 'Cross-File Evidence Chain')}**:")
             lines.append("")
@@ -2169,8 +2437,8 @@ def build_markdown_report(
             lines.append("")
         elif f.code_snippet:
             lines.extend(["```", f.code_snippet, "```", ""])
-        if f.suggestion:
-            lines.extend([f"**{t('修复建议', 'Remediation')}**: {f.suggestion}", ""])
+        if f_suggestion:
+            lines.extend([f"**{t('修复建议', 'Remediation')}**: {f_suggestion}", ""])
         if f.fix_code:
             lines.extend(
                 [

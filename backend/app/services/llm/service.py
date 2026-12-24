@@ -1396,7 +1396,9 @@ Please analyze the following code:
                 if template:
                     output_language = self._get_output_language()
                     custom_prompt = (
-                        template.content_zh if output_language == "zh-CN" else template.content_en
+                        (template.content_zh or template.content_en)
+                        if output_language == "zh-CN"
+                        else (template.content_en or template.content_zh)
                     )
             elif use_default_template:
                 # 没有指定模板时，使用数据库中的默认模板
@@ -1411,7 +1413,9 @@ Please analyze the following code:
                 if template:
                     output_language = self._get_output_language()
                     custom_prompt = (
-                        template.content_zh if output_language == "zh-CN" else template.content_en
+                        (template.content_zh or template.content_en)
+                        if output_language == "zh-CN"
+                        else (template.content_en or template.content_zh)
                     )
                     logger.info(f"📋 使用默认提示词模板: {template.name}")
 

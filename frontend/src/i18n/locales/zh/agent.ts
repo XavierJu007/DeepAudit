@@ -376,5 +376,22 @@ export default {
   "interactiveHtmlExported": "交互式 HTML 报告已导出",
   "interactiveHtmlExportFailed": "导出交互式 HTML 报告失败",
   "autoDualProofLabel": "自动双证验证",
-  "autoDualProofDescription": "在隔离沙箱中自动对修复前后执行 PoC 验证（可选，单任务最多 5 个同时具备 PoC 与补丁的确证发现）。"
+  "autoDualProofDescription": "在隔离沙箱中自动对修复前后执行 PoC 验证（可选，单任务最多 5 个同时具备 PoC 与补丁的确证发现）。",
+  "translateFindingsToZh": "译为中文",
+  "translateFindingsToEn": "译为英文",
+  "translatingFindings": "翻译中…",
+  "findingsTranslated": "已翻译 {{count}} 条漏洞描述（术语已保留）",
+  "findingsTranslateFailed": "漏洞描述翻译失败",
+  "findingsAlreadyLocalized": "当前漏洞已是目标语言",
+  "statusMaxIterations": "达到迭代上限",
+  "statusTimedOut": "执行超时",
+  "interruptionDetails": "中断原因 ({{count}})",
+  "hideInterruptionDetails": "收起详情",
+  "inspectFailedAgent": "定位 Agent",
+  "interruptionReasonInline": "中断原因：{{reason}}",
+  "maxIterationsFallbackReason": "达到最大迭代轮数上限（{{count}} 轮），未在限定轮数内完成提交",
+  "promptTemplateLabel": "预设提示词模板",
+  "promptTemplateBuiltin": "仅使用引擎内置提示词",
+  "promptTemplateBuiltinHint": "不附加额外模板，按引擎默认安全审计策略执行。",
+  "promptTemplateHint": "在保留工具调用与证据链规范的前提下，按所选模板侧重审计。"
 };

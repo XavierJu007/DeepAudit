@@ -1,4 +1,5 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
+import { uiLocale } from '@/i18n';
 import { apiBaseUrl } from '../config/runtimeConfig';
 
 export const apiClient = axios.create({
@@ -53,6 +54,9 @@ apiClient.interceptors.request.use(
     const token = getAccessToken();
     if (token && !config.headers.Authorization) {
       config.headers.Authorization = `Bearer ${token}`;
+    }
+    if (config.headers && !config.headers['Accept-Language'] && !config.headers['accept-language']) {
+      config.headers['Accept-Language'] = uiLocale();
     }
     return config;
   },

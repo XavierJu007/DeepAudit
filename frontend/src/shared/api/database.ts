@@ -1,4 +1,7 @@
 import type {
+  EndpointAllowlistResponse,
+  FetchModelsRequest,
+  FetchModelsResponse,
   LLMProvider,
   MaskingPreviewRequest,
   MaskingPreviewResponse,
@@ -354,6 +357,21 @@ export const api = {
 
   async getLLMProviders(): Promise<{ providers: LLMProvider[] }> {
     const res = await apiClient.get('/config/llm-providers');
+    return res.data;
+  },
+
+  async fetchLLMModels(params: FetchModelsRequest): Promise<FetchModelsResponse> {
+    const res = await apiClient.post('/config/fetch-models', params);
+    return res.data;
+  },
+
+  async getEndpointAllowlist(): Promise<EndpointAllowlistResponse> {
+    const res = await apiClient.get('/config/endpoint-allowlist');
+    return res.data;
+  },
+
+  async updateEndpointAllowlist(endpoints: string[]): Promise<EndpointAllowlistResponse> {
+    const res = await apiClient.put('/config/endpoint-allowlist', { endpoints });
     return res.data;
   },
 

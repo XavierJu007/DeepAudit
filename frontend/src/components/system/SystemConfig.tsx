@@ -12,9 +12,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SelectGr
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   Settings, Save, RotateCcw, Eye, EyeOff, CheckCircle2, AlertCircle,
-  Info, Zap, Globe, PlayCircle, Key, Copy, Trash2, Terminal, ServerCrash, Shield
+  Info, Zap, Globe, PlayCircle, Key, Copy, Trash2, Terminal, ServerCrash, Shield,
+  RefreshCw, ShieldPlus, Plus
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/shared/context/AuthContext";
@@ -68,6 +70,50 @@ function headersValid(value: string) {
 }
 
 const endpoint = (url?: string) => (url ?? "").trim().replace(/\/+$/, "");
+
+function extractApiErrorMessage(error: unknown, fallback: string): string {
+  if (error && typeof error === "object") {
+    const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) {
+      return detail.trim().replace(/^Value error,\s*/i, "");
+    }
+    if (Array.isArray(detail) && detail.length > 0) {
+      const parts = detail
+        .map(item =>
+          item && typeof item === "object" && typeof (item as { msg?: unknown }).msg === "string"
+            ? (item as { msg: string }).msg.replace(/^Value error,\s*/i, "")
+            : ""
+        )
+        .filter(Boolean);
+      if (parts.length > 0) return parts.join("; ");
+    }
+    if (error instanceof Error && error.message.trim()) {
+      return error.message.trim();
+    }
+  }
+  return fallback;
+}
+
+function normalizeAllowlistInput(raw: string): string | null {
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned.length > 512 || /[\s\\?#*]/.test(cleaned)) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port === "0"
+    ) {
+      return null;
+    }
+    return cleaned.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
 const categories = ["international", "aggregator", "china", "local", "custom"] as const;
 const providerFields = { llmModel: "", llmBaseUrl: "", llmApiKey: "", llmCustomHeaders: "", llmReasoningEffort: "" as LLMSettings["llmReasoningEffort"] };
 
@@ -91,7 +137,7 @@ export function SystemConfig() {
   const hasChanges = dirtyLlm || dirtyOther;
   const [providers, setProviders] = useState(fallbackProviders);
   const drafts = useRef(new Map<string, typeof providerFields>());
-  const [metadata, setMetadata] = useState<Pick<UserConfigResponse, "hasEnvApiKey" | "envProvider" | "allowCustomEndpoints" | "maskingEnforcement">>({});
+  const [metadata, setMetadata] = useState<Pick<UserConfigResponse, "hasEnvApiKey" | "envProvider" | "allowCustomEndpoints" | "allowedEndpoints" | "envAllowedEndpoints" | "maskingEnforcement">>({});
   const [envEndpoint, setEnvEndpoint] = useState("");
   const [loading, setLoading] = useState(true);
   const [configLoadError, setConfigLoadError] = useState(false);
@@ -101,6 +147,14 @@ export function SystemConfig() {
   const [testingLLM, setTestingLLM] = useState(false);
   const [llmTestResult, setLlmTestResult] = useState<{ success: boolean; message: string; debug?: Record<string, unknown> } | null>(null);
   const [showDebugInfo, setShowDebugInfo] = useState(true);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchedModelsState, setFetchedModelsState] = useState<{ key: string; models: string[]; source: "remote" | "catalog"; message: string } | null>(null);
+  const [fetchModelsError, setFetchModelsError] = useState<{ key: string; message: string } | null>(null);
+  const [modelFilter, setModelFilter] = useState("");
+  const [allowlistDialogOpen, setAllowlistDialogOpen] = useState(false);
+  const [allowlistInput, setAllowlistInput] = useState("");
+  const [allowlistInputError, setAllowlistInputError] = useState<string | null>(null);
+  const [savingAllowlist, setSavingAllowlist] = useState(false);
 
   // SSH Key states
   const [sshKey, setSSHKey] = useState<{ has_key: boolean; public_key?: string; fingerprint?: string }>({ has_key: false });
@@ -127,6 +181,8 @@ export function SystemConfig() {
       hasEnvApiKey: data?.hasEnvApiKey,
       envProvider: data?.envProvider,
       allowCustomEndpoints: data?.allowCustomEndpoints,
+      allowedEndpoints: data?.allowedEndpoints ?? [],
+      envAllowedEndpoints: data?.envAllowedEndpoints ?? [],
       maskingEnforcement: data?.maskingEnforcement,
     });
     setLlmTestResult(null);
@@ -271,6 +327,30 @@ export function SystemConfig() {
   const invalidMaxCostUsd = llm.maxCostUsd != null && (!Number.isFinite(llm.maxCostUsd) || llm.maxCostUsd < 0);
   const invalidMaxRetries = llm.maxRetries != null && (!Number.isInteger(llm.maxRetries) || llm.maxRetries < 0 || llm.maxRetries > 5);
   const canTestLlm = isConfigured && !invalidHeaders && !invalidTopP;
+  const canFetchModels = !!currentProvider && !requiresUrl && !invalidHeaders
+    && (!currentProvider.requiresApiKey || !!llm.llmApiKey.trim() || serverKey);
+  const fetchKey = `${llm.llmProvider}|${url}`;
+  const activeFetched = fetchedModelsState?.key === fetchKey ? fetchedModelsState : null;
+  const activeFetchError = fetchModelsError?.key === fetchKey ? fetchModelsError.message : null;
+  const filteredFetchedModels = activeFetched
+    ? (modelFilter.trim()
+        ? activeFetched.models.filter(name => name.toLowerCase().includes(modelFilter.trim().toLowerCase()))
+        : activeFetched.models)
+    : [];
+  const activeModelSuggestions = activeFetched?.models.length
+    ? activeFetched.models
+    : (currentProvider?.models ?? []);
+  const uiAllowlist = metadata.allowedEndpoints ?? [];
+  const envAllowlist = metadata.envAllowedEndpoints ?? [];
+  const isUrlAllowlisted = Boolean(url) && (
+    url === officialUrl ||
+    url === envEndpoint ||
+    uiAllowlist.includes(url) ||
+    envAllowlist.includes(url)
+  );
+  const totalAllowlistCount = uiAllowlist.length + envAllowlist.length;
+  const needsQuickAllowlist = isAdmin && Boolean(url) && !isUrlAllowlisted && /^https?:\/\//i.test(url);
+  const showAllowlistButton = isAdmin || totalAllowlistCount > 0 || metadata.allowCustomEndpoints === false;
   const editedTopP = llm.llmTopP !== saved.llm.llmTopP ? llm.llmTopP : undefined;
 
   const saveConfig = async () => {
@@ -300,7 +380,7 @@ export function SystemConfig() {
       displayConfig(data);
       toast.success(translate("system:settingsSaved"));
     } catch (error) {
-      toast.error(translate("system:saveFailed", { value1: error instanceof Error ? error.message : translate("common:unknownError") }));
+      toast.error(translate("system:saveFailed", { value1: extractApiErrorMessage(error, translate("common:unknownError")) }));
     } finally {
       setSaving(false);
     }
@@ -368,12 +448,133 @@ export function SystemConfig() {
       if (result.success) toast.success(translate("system:connectedToModel", { model: result.model }));
       else toast.error(translate("system:connectionFailed", { message: result.message }));
     } catch (error) {
-      const msg = error instanceof Error ? error.message : translate("common:unknownError");
+      const msg = extractApiErrorMessage(error, translate("common:unknownError"));
       setLlmTestResult({ success: false, message: msg });
       toast.error(translate("system:connectionTestFailed", { msg }));
     } finally {
       setTestingLLM(false);
     }
+  };
+
+  const handleFetchModels = async () => {
+    if (!canFetchModels || fetchingModels) return;
+    const requestKey = fetchKey;
+    setFetchingModels(true);
+    setFetchModelsError(null);
+    setModelFilter("");
+    try {
+      const result = await api.fetchLLMModels({
+        provider: config.llmProvider,
+        apiKey: config.llmApiKey,
+        baseUrl,
+        customHeaders: config.llmCustomHeaders,
+      });
+      if (result.success && result.models.length > 0) {
+        setFetchedModelsState({
+          key: requestKey,
+          models: result.models,
+          source: result.source,
+          message: result.message,
+        });
+        toast.success(
+          result.source === "catalog"
+            ? translate("system:fetchedModelsCatalogFallback", { message: result.message, count: result.models.length })
+            : translate("system:fetchedModelsCount", { count: result.models.length })
+        );
+      } else {
+        const msg = result.message || translate("common:unknownError");
+        setFetchModelsError({ key: requestKey, message: msg });
+        toast.error(translate("system:fetchModelsFailed", { message: msg }));
+      }
+    } catch (error) {
+      const msg = extractApiErrorMessage(error, translate("common:unknownError"));
+      setFetchModelsError({ key: requestKey, message: msg });
+      toast.error(translate("system:fetchModelsFailed", { message: msg }));
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const openAllowlistDialog = async () => {
+    setAllowlistInputError(null);
+    setAllowlistDialogOpen(true);
+    try {
+      const data = await api.getEndpointAllowlist();
+      setMetadata(previous => ({
+        ...previous,
+        allowedEndpoints: data.endpoints,
+        envAllowedEndpoints: data.envEndpoints,
+        allowCustomEndpoints: data.allowCustomEndpoints,
+      }));
+    } catch {
+      /* Keep last known allowlist metadata if refresh fails. */
+    }
+  };
+
+  const persistAllowlist = async (nextEndpoints: string[], successMessage: string) => {
+    if (!isAdmin || savingAllowlist) return false;
+    setSavingAllowlist(true);
+    try {
+      const data = await api.updateEndpointAllowlist(nextEndpoints);
+      setMetadata(previous => ({
+        ...previous,
+        allowedEndpoints: data.endpoints,
+        envAllowedEndpoints: data.envEndpoints,
+        allowCustomEndpoints: data.allowCustomEndpoints,
+      }));
+      toast.success(successMessage);
+      return true;
+    } catch (error) {
+      toast.error(
+        translate("system:endpointAllowlistSaveFailed", {
+          message: extractApiErrorMessage(error, translate("common:unknownError")),
+        })
+      );
+      return false;
+    } finally {
+      setSavingAllowlist(false);
+    }
+  };
+
+  const handleQuickAddAllowlist = async () => {
+    const normalized = normalizeAllowlistInput(url);
+    if (!normalized) {
+      toast.error(translate("system:endpointAllowlistInvalidUrl"));
+      return;
+    }
+    if (uiAllowlist.includes(normalized) || envAllowlist.includes(normalized)) {
+      toast.info(translate("system:alreadyAllowlisted"));
+      return;
+    }
+    await persistAllowlist(
+      [...uiAllowlist, normalized],
+      translate("system:addedToAllowlist", { url: normalized })
+    );
+  };
+
+  const handleAddAllowlistEntry = async () => {
+    const normalized = normalizeAllowlistInput(allowlistInput);
+    if (!normalized) {
+      setAllowlistInputError(translate("system:endpointAllowlistInvalidUrl"));
+      return;
+    }
+    if (uiAllowlist.includes(normalized) || envAllowlist.includes(normalized)) {
+      setAllowlistInputError(translate("system:alreadyAllowlisted"));
+      return;
+    }
+    setAllowlistInputError(null);
+    const ok = await persistAllowlist(
+      [...uiAllowlist, normalized],
+      translate("system:endpointAllowlistSaved")
+    );
+    if (ok) setAllowlistInput("");
+  };
+
+  const handleRemoveAllowlistEntry = async (target: string) => {
+    await persistAllowlist(
+      uiAllowlist.filter(item => item !== target),
+      translate("system:endpointAllowlistSaved")
+    );
   };
 
   return (
@@ -486,16 +687,60 @@ export function SystemConfig() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label htmlFor="llm-model" className="text-xs font-bold text-muted-foreground uppercase">{translate("system:modelNameOptional")}</Label>
-                <Input
-                  id="llm-model"
-                  value={config.llmModel}
-                  onChange={(e) => updateConfig('llmModel', e.target.value)}
-                  placeholder={translate("system:default", { value1: currentProvider?.defaultModel || 'auto' })}
-                  className="h-10 cyber-input font-mono text-sm"
-                />
+                <div className="flex gap-2">
+                  <Input
+                    id="llm-model"
+                    value={config.llmModel}
+                    onChange={(e) => updateConfig('llmModel', e.target.value)}
+                    placeholder={translate("system:default", { value1: currentProvider?.defaultModel || 'auto' })}
+                    className="h-10 cyber-input font-mono text-sm flex-1 min-w-0"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={handleFetchModels}
+                    disabled={!canFetchModels || fetchingModels}
+                    className="h-10 shrink-0 cyber-btn-outline font-mono text-xs whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${fetchingModels ? "motion-safe:animate-spin" : ""}`} />
+                    {translate(fetchingModels ? "system:fetchingModels" : "system:fetchModels")}
+                  </Button>
+                </div>
               </div>
               <div className="space-y-2">
-                <Label htmlFor="llm-base-url" className="text-xs font-bold text-muted-foreground uppercase">{isOllama ? translate("system:ollamaUrl") : currentProvider?.requiresBaseUrl ? "API Base URL *" : translate("system:apiBaseUrlOptional")}</Label>
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="llm-base-url" className="text-xs font-bold text-muted-foreground uppercase">{isOllama ? translate("system:ollamaUrl") : currentProvider?.requiresBaseUrl ? "API Base URL *" : translate("system:apiBaseUrlOptional")}</Label>
+                  {(needsQuickAllowlist || showAllowlistButton) && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {needsQuickAllowlist && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={handleQuickAddAllowlist}
+                          disabled={savingAllowlist}
+                          className="h-6 px-2 text-[11px] font-mono border-primary/50 text-primary hover:bg-primary/10"
+                        >
+                          <ShieldPlus className="h-3 w-3 mr-1" />
+                          {translate(savingAllowlist ? "system:addingToAllowlist" : "system:addToAllowlist")}
+                        </Button>
+                      )}
+                      {showAllowlistButton && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={openAllowlistDialog}
+                          className="h-6 px-2 text-[11px] font-mono text-muted-foreground hover:text-foreground"
+                        >
+                          <Shield className="h-3 w-3 mr-1" />
+                          {translate("system:endpointAllowlistButton")}
+                          {totalAllowlistCount > 0 ? ` (${totalAllowlistCount})` : ""}
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
                 <Input
                   id="llm-base-url"
                   value={baseUrl}
@@ -513,7 +758,67 @@ export function SystemConfig() {
               </div>
             </div>
 
-            {currentProvider && currentProvider.models.length > 0 && (
+            {activeFetchError && (
+              <p role="alert" className="text-xs text-destructive font-mono break-words">
+                {activeFetchError}
+              </p>
+            )}
+
+            {activeFetched ? (
+              <div className="space-y-2 border-t border-border/50 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground font-mono">
+                  <span>
+                    {activeFetched.source === "catalog"
+                      ? translate("system:fetchedModelsCatalogFallback", {
+                          message: activeFetched.message,
+                          count: activeFetched.models.length,
+                        })
+                      : translate("system:fetchedModelsCount", { count: activeFetched.models.length })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => { setFetchedModelsState(null); setModelFilter(""); }}
+                    className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-2"
+                  >
+                    {translate("system:clearFetchedModels")}
+                  </button>
+                </div>
+                {activeFetched.models.length > 8 && (
+                  <Input
+                    value={modelFilter}
+                    onChange={e => setModelFilter(e.target.value)}
+                    aria-label={translate("system:filterFetchedModels")}
+                    placeholder={translate("system:filterFetchedModels")}
+                    className="h-8 max-w-xs cyber-input font-mono text-xs"
+                  />
+                )}
+                {filteredFetchedModels.length > 0 ? (
+                  <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                    {filteredFetchedModels.map(model => {
+                      const selected = (config.llmModel || currentProvider?.defaultModel) === model;
+                      return (
+                        <Button
+                          key={model}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className={`h-7 px-2.5 py-0 font-mono text-xs transition-colors ${
+                            selected
+                              ? "border-primary/60 bg-primary/15 text-primary hover:bg-primary/20"
+                              : "border-border bg-muted/40 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                          }`}
+                          onClick={() => updateConfig("llmModel", model)}
+                        >
+                          {model}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">{translate("system:noMatchingModels")}</p>
+                )}
+              </div>
+            ) : currentProvider && currentProvider.models.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 {currentProvider.models.slice(0, 6).map(model => {
                   const selected = (config.llmModel || currentProvider.defaultModel) === model;
@@ -536,6 +841,11 @@ export function SystemConfig() {
                 })}
               </div>
             )}
+            <datalist id="llm-model-suggestions">
+              {activeModelSuggestions.map(model => (
+                <option key={model} value={model} />
+              ))}
+            </datalist>
 
             <div className="space-y-1 text-xs text-muted-foreground">
               <p>{translate("system:publicRelayHelp")}</p>
@@ -833,6 +1143,7 @@ export function SystemConfig() {
                     </Label>
                     <Input
                       id={`role-model-${role}`}
+                      list="llm-model-suggestions"
                       value={entry.model}
                       onChange={event => updateRoleRouting(role, { model: event.target.value })}
                       placeholder={translate("system:inheritGlobalModel")}
@@ -1238,6 +1549,116 @@ export function SystemConfig() {
           </Button>
         </div>
       )}
+
+      {/* Model Endpoint Allowlist Dialog */}
+      <Dialog open={allowlistDialogOpen} onOpenChange={setAllowlistDialogOpen}>
+        <DialogContent className="cyber-dialog w-[min(94vw,34rem)] max-w-none">
+          <DialogHeader>
+            <DialogTitle className="font-mono text-base font-bold flex items-center gap-2 text-foreground">
+              <Shield className="h-4 w-4 text-primary" />
+              {translate("system:endpointAllowlistTitle")}
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed text-muted-foreground">
+              {translate("system:endpointAllowlistDescription")}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-1">
+            {envAllowlist.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-mono font-semibold uppercase text-muted-foreground">
+                  {translate("system:endpointAllowlistEnvSection")}
+                </p>
+                <ul className="divide-y divide-border/50 border-t border-b border-border/50">
+                  {envAllowlist.map(entry => (
+                    <li key={entry} className="py-1.5 font-mono text-xs text-muted-foreground break-all">
+                      {entry}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-mono font-semibold uppercase text-muted-foreground">
+                {translate("system:endpointAllowlistUiSection")}
+              </p>
+              {uiAllowlist.length > 0 ? (
+                <ul className="divide-y divide-border/50 border-t border-b border-border/50 max-h-48 overflow-y-auto">
+                  {uiAllowlist.map(entry => (
+                    <li key={entry} className="flex items-center justify-between gap-2 py-1.5">
+                      <span className="font-mono text-xs text-foreground break-all">{entry}</span>
+                      {isAdmin && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label={translate("system:endpointAllowlistRemove", { url: entry })}
+                          disabled={savingAllowlist}
+                          onClick={() => handleRemoveAllowlistEntry(entry)}
+                          className="h-7 w-7 shrink-0 text-muted-foreground hover:text-destructive"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="border-t border-b border-border/50 py-3 text-xs text-muted-foreground">
+                  {translate("system:endpointAllowlistEmpty")}
+                </p>
+              )}
+            </div>
+
+            {isAdmin ? (
+              <div className="space-y-1.5">
+                <div className="flex gap-2">
+                  <Input
+                    value={allowlistInput}
+                    onChange={e => { setAllowlistInput(e.target.value); setAllowlistInputError(null); }}
+                    onKeyDown={e => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleAddAllowlistEntry();
+                      }
+                    }}
+                    aria-label={translate("system:endpointAllowlistTitle")}
+                    placeholder={translate("system:endpointAllowlistPlaceholder")}
+                    className="h-9 cyber-input font-mono text-xs flex-1 min-w-0"
+                    disabled={savingAllowlist}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleAddAllowlistEntry}
+                    disabled={savingAllowlist || !allowlistInput.trim()}
+                    className="h-9 shrink-0 cyber-btn-primary font-mono text-xs"
+                  >
+                    <Plus className="h-3.5 w-3.5 mr-1" />
+                    {translate("system:endpointAllowlistAdd")}
+                  </Button>
+                </div>
+                {allowlistInputError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {allowlistInputError}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {translate("system:endpointAllowlistAdminOnly")}
+              </p>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setAllowlistDialogOpen(false)} className="cyber-btn-outline">
+              {translate("common:close")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Delete SSH Key Confirmation Dialog */}
       <AlertDialog open={showDeleteKeyDialog} onOpenChange={setShowDeleteKeyDialog}>
