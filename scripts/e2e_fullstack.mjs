@@ -152,6 +152,9 @@ from datetime import datetime, timedelta, UTC
 from sqlalchemy import delete
 from app.db.session import AsyncSessionLocal
 from app.models.audit import AuditTask, AuditIssue
+from app.models.agent_task import AgentTask
+from app.models.finding_review import FindingReview
+from app.models.task_control import TaskControlEvent
 from app.models.project import Project
 from app.models.user import User
 from sqlalchemy import select
@@ -166,7 +169,8 @@ async def main():
             now = datetime.now(UTC)
             t1 = AuditTask(id=str(uuid.uuid4()), project_id=proj.id, created_by=user.id, task_type="zip", status="completed", total_files=2, scanned_files=2, issues_count=2, created_at=now - timedelta(hours=2), completed_at=now - timedelta(hours=2))
             t2 = AuditTask(id=str(uuid.uuid4()), project_id=proj.id, created_by=user.id, task_type="zip", status="completed", total_files=2, scanned_files=2, issues_count=2, created_at=now - timedelta(hours=1), completed_at=now - timedelta(hours=1))
-            db.add_all([t1, t2])
+            at1 = AgentTask(id=str(uuid.uuid4()), project_id=proj.id, created_by=user.id, name="e2e-steering-task", status="running")
+            db.add_all([t1, t2, at1])
             await db.flush()
             # Persistent issue (shifted line number), Fixed issue, New issue (with synthetic secret to verify SARIF redaction)
             db.add_all([
@@ -176,9 +180,12 @@ async def main():
                 AuditIssue(task_id=t2.id, file_path="app/new.py", line_number=22, issue_type="security", severity="critical", title="Hardcoded token", message="Exposed AWS key AKIAIOSFODNN7EXAMPLE", code_snippet="token = 'AKIAIOSFODNN7EXAMPLE'", status="open"),
             ])
             await db.commit()
-            print(json.dumps({"project_id": proj.id, "t1": t1.id, "t2": t2.id}))
+            print(json.dumps({"project_id": proj.id, "t1": t1.id, "t2": t2.id, "at1": at1.id}))
         elif action == "cleanup":
             ids = json.loads(sys.argv[2])
+            await db.execute(delete(FindingReview).where(FindingReview.project_id == ids["project_id"]))
+            await db.execute(delete(TaskControlEvent).where(TaskControlEvent.task_id == ids["at1"]))
+            await db.execute(delete(AgentTask).where(AgentTask.id == ids["at1"]))
             await db.execute(delete(AuditIssue).where(AuditIssue.task_id.in_([ids["t1"], ids["t2"]])))
             await db.execute(delete(AuditTask).where(AuditTask.id.in_([ids["t1"], ids["t2"]])))
             await db.execute(delete(Project).where(Project.id == ids["project_id"]))
@@ -367,7 +374,137 @@ try {
   await page.screenshot({ path: path.join(OUT_DIR, "live_task_diff_nixie.png") });
   console.log("[PASS] 7. Live Task /diff (1 new / 1 fixed / 1 persistent) + redacted SARIF 2.1.0 + CI gate CLI (exit 2 / 0)");
 
-  // === 8. Genuine 4-Theme Live Sweep at 1440x900 and 1280x800 ===
+  // === 8. v6 Research Workbench (Engine Doctor, MCP, Route Matrix, Steering, FP Memory, Patch Verify) ===
+  const doctorRes = await apiJson("/system/runtime-health", { token });
+  assert(doctorRes.status === 200 && doctorRes.json?.docker?.available === true, `runtime-health failed: ${doctorRes.status}`);
+  assert(Array.isArray(doctorRes.json?.sandbox_profiles) && doctorRes.json.sandbox_profiles.length === 4, "expected 4 sandbox profiles");
+
+  const mcpInit = await apiJson("/mcp", {
+    method: "POST",
+    token,
+    body: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "e2e", version: "1.0" } } },
+  });
+  assert(mcpInit.status === 200 && mcpInit.json?.result?.protocolVersion === "2025-03-26", "MCP initialize failed");
+  const mcpTools = await apiJson("/mcp", {
+    method: "POST",
+    token,
+    body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
+  });
+  assert(mcpTools.status === 200 && mcpTools.json?.result?.tools?.length === 7, "MCP tools/list expected 7 tools");
+
+  await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(800);
+  await page.getByRole("tab", { name: /engine doctor|运行环境/i }).click();
+  await page.waitForTimeout(900);
+  const doctorDom = await auditDom(page);
+  assert(!doctorDom.docOverflow && doctorDom.cyberCards === 0 && doctorDom.issues.length === 0, `Engine Doctor layout issues: ${JSON.stringify(doctorDom)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, "live_engine_doctor.png") });
+
+  await page.getByRole("tab", { name: /mcp/i }).click();
+  await page.waitForTimeout(700);
+  const mcpDom = await auditDom(page);
+  assert(!mcpDom.docOverflow && mcpDom.cyberCards === 0 && mcpDom.issues.length === 0, `MCP Settings layout issues: ${JSON.stringify(mcpDom)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, "live_mcp_settings.png") });
+
+  // Create ZIP fixture for live Route Matrix + Test Profile + Patch Verify API
+  const zipTmpPath = path.join(OUT_DIR, "v6_route_smoke.zip");
+  execFileSync("python3", ["-c", `
+import zipfile, sys
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("api.py", '''from fastapi import APIRouter, Depends
+
+router = APIRouter(prefix="/api/v1/items")
+
+def get_current_user():
+    return {"id": "u1"}
+
+def require_admin():
+    return {"role": "admin"}
+
+@router.get("/")
+def list_items(user=Depends(get_current_user)):
+    return []
+
+@router.post("/")
+def create_item(user=Depends(require_admin)):
+    return {"ok": True}
+
+@router.delete("/{item_id}")
+def delete_item(item_id: str):
+    return {"deleted": item_id}
+''')
+    zf.writestr("calc.py", "def add(a, b):\\n    return a + b\\n")
+    zf.writestr("test_calc.py", "import unittest\\nfrom calc import add\\nclass T(unittest.TestCase):\\n    def test_add(self):\\n        self.assertEqual(add(2, 3), 5)\\n")
+`, zipTmpPath]);
+  const zipBytes = fs.readFileSync(zipTmpPath);
+  const formData = new FormData();
+  formData.append("file", new Blob([zipBytes], { type: "application/zip" }), "v6_route_smoke.zip");
+  const upZip = await fetch(`${API}/projects/${seededIds.project_id}/zip`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: formData,
+  });
+  assert(upZip.status === 200, `ZIP upload for Route Matrix failed: ${upZip.status}`);
+  fs.unlinkSync(zipTmpPath);
+
+  const rmRes = await apiJson(`/projects/${seededIds.project_id}/route-matrix`, { token });
+  assert(rmRes.status === 200 && rmRes.json?.summary?.total_routes === 3, `route-matrix failed: ${rmRes.status} ${rmRes.text}`);
+  assert(rmRes.json.summary.anomalies >= 1, `expected missing_guard anomaly in route matrix: ${rmRes.text}`);
+
+  await page.goto(`${BASE}/projects/${seededIds.project_id}`, { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(800);
+  await page.getByRole("tab", { name: /route.*authz|route matrix|路由权限|路由矩阵/i }).click();
+  await page.waitForTimeout(1000);
+  const rmText = await page.locator("body").innerText();
+  assert(rmText.includes("/api/v1/items"), "Route Matrix UI missing extracted routes");
+  const rmDom = await auditDom(page);
+  assert(!rmDom.docOverflow && rmDom.cyberCards === 0 && rmDom.issues.length === 0, `Route Matrix layout issues: ${JSON.stringify(rmDom)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, "live_route_matrix.png") });
+
+  // Test Profile CRUD + Patch Verify API
+  const profCreate = await apiJson(`/projects/${seededIds.project_id}/test-profiles`, {
+    method: "POST",
+    token,
+    body: { name: "e2e-py-unit", docker_image: "python:3.12-slim-bookworm", command_argv: ["python3", "-m", "unittest", "discover", "-s", "."], working_subdir: ".", timeout_seconds: 60, network_disabled: true },
+  });
+  assert(profCreate.status === 200 || profCreate.status === 201, `test-profile create failed: ${profCreate.status} ${profCreate.text}`);
+  const profId = profCreate.json.id;
+  const profList = await apiJson(`/projects/${seededIds.project_id}/test-profiles`, { token });
+  assert(profList.status === 200 && profList.json.profiles.some((p) => p.id === profId), "created profile missing");
+  const verifyRes = await apiJson(`/projects/${seededIds.project_id}/verify-patch`, {
+    method: "POST",
+    token,
+    body: { patch: "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a + b\n+    return int(a) + int(b)\n", profile_id: profId },
+  });
+  assert(verifyRes.status === 200 && verifyRes.json?.outcome === "TESTS_PASSED", `verify-patch failed: ${verifyRes.status} ${verifyRes.text}`);
+  const profDel = await apiJson(`/projects/${seededIds.project_id}/test-profiles/${profId}`, { method: "DELETE", token });
+  assert(profDel.status === 200 && profDel.json?.deleted === true, "test-profile delete failed");
+
+  // Steering Control API
+  const ctrlPost = await apiJson(`/agent-tasks/${seededIds.at1}/control`, {
+    method: "POST",
+    token,
+    body: { action: "STEER", directive: "Prioritize authz bypass checks on delete_item" },
+  });
+  assert(ctrlPost.status === 200 || ctrlPost.status === 201, `steering POST failed: ${ctrlPost.status} ${ctrlPost.text}`);
+  const ctrlList = await apiJson(`/agent-tasks/${seededIds.at1}/control`, { token });
+  assert(ctrlList.status === 200 && ctrlList.json.length >= 1 && ctrlList.json[0].action === "STEER", "steering GET mismatch");
+
+  // FP Memory review API (never hides finding!)
+  const t1Issues = await apiJson(`/tasks/${seededIds.t1}/issues`, { token });
+  const sqlIssue1 = t1Issues.json.find((i) => i.title === "Raw SQL query");
+  const fpReview = await apiJson(`/tasks/${seededIds.t1}/issues/${sqlIssue1.id}`, {
+    method: "PATCH",
+    token,
+    body: { status: "false_positive", note: "E2E parameterized wrapper", remember_fp: true, memory_days: 90 },
+  });
+  assert(fpReview.status === 200 && fpReview.json?.status === "false_positive", "FP review PATCH failed");
+  const t2Issues = await apiJson(`/tasks/${seededIds.t2}/issues`, { token });
+  const sqlIssue2 = t2Issues.json.find((i) => i.title === "Raw SQL query");
+  assert(sqlIssue2 && sqlIssue2.needs_reconfirmation === true && sqlIssue2.historical_review?.to_status === "false_positive", `FP memory annotation missing: ${JSON.stringify(sqlIssue2)}`);
+  console.log("[PASS] 8. Live v6 Research Workbench (Engine Doctor, MCP HTTP, Route Matrix + anomaly, Test Profiles, Patch Verify TESTS_PASSED, Steering, FP Memory)");
+
+  // === 9. Genuine 4-Theme Live Sweep at 1440x900 and 1280x800 ===
   const THEMES = ["nixie", "tactical", "arcade", "daylight"];
   const SWEEP_PAGES = [
     { path: "/dashboard", tag: "dashboard" },
