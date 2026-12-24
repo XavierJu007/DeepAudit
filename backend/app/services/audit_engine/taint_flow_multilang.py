@@ -1,0 +1,1687 @@
+"""Fast intra-procedural multi-language Tree-sitter taint flow analysis.
+
+Covers 7 language families (10 Tree-sitter grammars):
+- python
+- javascript / typescript
+- java / kotlin
+- go
+- php
+- c / cpp
+- rust
+
+Performs sequential AST-based def-use tracking, variable aliasing, object-field
+propagation, string concat/interpolation tracking, return flow, sanitizer
+killing, C/C++ memory/format unsafe construct detection, Rust unsafe/Command
+analysis, and optional bottom-up ``callee_summaries`` propagation.
+"""
+
+from __future__ import annotations
+
+import re
+import textwrap
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+from tree_sitter import Node, Parser
+from tree_sitter_language_pack import get_parser
+
+_THREAD_LOCAL = threading.local()
+
+_LANG_MAP: dict[str, str] = {
+    "python": "python",
+    "py": "python",
+    "javascript": "javascript",
+    "js": "javascript",
+    "jsx": "javascript",
+    "mjs": "javascript",
+    "cjs": "javascript",
+    "vue": "javascript",
+    "typescript": "typescript",
+    "ts": "typescript",
+    "tsx": "typescript",
+    "java": "java",
+    "kotlin": "kotlin",
+    "kt": "kotlin",
+    "kts": "kotlin",
+    "go": "go",
+    "golang": "go",
+    "php": "php",
+    "c": "c",
+    "h": "c",
+    "cpp": "cpp",
+    "cc": "cpp",
+    "cxx": "cpp",
+    "hpp": "cpp",
+    "hh": "cpp",
+    "hxx": "cpp",
+    "rust": "rust",
+    "rs": "rust",
+}
+
+_COMMENT_TYPES = frozenset(
+    {"comment", "line_comment", "block_comment", "multiline_comment", "doc_comment"}
+)
+
+_SHELL_BINS = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "/bin/sh",
+        "/bin/bash",
+        "/usr/bin/sh",
+        "/usr/bin/bash",
+    }
+)
+
+_AUTH_CHECK_RE = re.compile(
+    r"(?:require_auth|require_role|require_admin|verify_token|check_permission|"
+    r"has_permission|is_authenticated|authorize|login_required|permission_required|"
+    r"current_user|rbac|authz|HTTPException\s*\([^)]*(?:401|403)|"
+    r"status_code\s*=\s*(?:401|403)|PermissionError|Unauthorized|Forbidden|"
+    r"@PreAuthorize|@Secured|@RolesAllowed|hasAuthority|hasRole|"
+    r"SecurityContextHolder|AuthMiddleware)",
+    re.I,
+)
+
+_PATH_CHECK_RE = re.compile(
+    r"(?:commonpath|realpath|filepath\.Clean|path\.resolve|normalize\s*\(|"
+    r"startsWith\s*\(|startswith\s*\(|strings\.HasPrefix|os\.path\.abspath)",
+)
+
+_BOUNDS_CHECK_RE = re.compile(r"(?:sizeof\s*\(|MAX_[A-Z0-9_]+|BUF_[A-Z0-9_]+|\bBUFSIZ\b)")
+_UNBOUNDED_SCANF_RE = re.compile(r"(?<!\d)%s")
+
+_FUNC_NODE_TYPES = frozenset(
+    {
+        "function_definition",
+        "method_declaration",
+        "function_declaration",
+        "function_item",
+        "method_definition",
+        "arrow_function",
+        "function_expression",
+        "anonymous_function_creation_expression",
+    }
+)
+
+_BODY_FIELD_NAMES = ("body", "function_body")
+_BLOCK_NODE_TYPES = frozenset({"block", "statement_block", "compound_statement", "function_body"})
+
+_IF_NODE_TYPES = frozenset({"if_statement", "if_expression"})
+_EARLY_EXIT_TYPES = frozenset(
+    {
+        "return_statement",
+        "raise_statement",
+        "throw_statement",
+        "break_statement",
+        "continue_statement",
+    }
+)
+
+# Common expression-level sanitizers -> canonical sanitizer label.
+_SANITIZER_CALLS: dict[str, tuple[str, str]] = {
+    # Numeric / strict coercions
+    "int": ("all", "int()"),
+    "float": ("all", "float()"),
+    "bool": ("all", "bool()"),
+    "len": ("all", "len()"),
+    "Number": ("all", "Number()"),
+    "parseInt": ("all", "parseInt()"),
+    "parseFloat": ("all", "parseFloat()"),
+    "Integer.parseInt": ("all", "Integer.parseInt()"),
+    "Long.parseLong": ("all", "Long.parseLong()"),
+    "strconv.Atoi": ("all", "strconv.Atoi()"),
+    "strconv.ParseInt": ("all", "strconv.ParseInt()"),
+    "strconv.ParseUint": ("all", "strconv.ParseUint()"),
+    "intval": ("all", "intval()"),
+    "floatval": ("all", "floatval()"),
+    # Shell escaping
+    "shlex.quote": ("all", "shlex.quote"),
+    "shlex.split": ("all", "shlex.split"),
+    "escapeshellarg": ("all", "shell_escape"),
+    "escapeshellcmd": ("all", "shell_escape"),
+    "shell_escape": ("all", "shell_escape"),
+    "shell_escape::escape": ("all", "shell_escape"),
+    "shell_escape::unix::escape": ("all", "shell_escape"),
+    # HTML escaping
+    "html.escape": ("all", "html_escape"),
+    "markupsafe.escape": ("all", "html_escape"),
+    "escapeHtml": ("all", "html_escape"),
+    "DOMPurify.sanitize": ("all", "html_escape"),
+    "htmlspecialchars": ("all", "html_escape"),
+    "htmlentities": ("all", "html_escape"),
+    "html.EscapeString": ("all", "html_escape"),
+    "template.HTMLEscapeString": ("all", "html_escape"),
+    # Path normalization / basename
+    "os.path.realpath": ("all", "realpath"),
+    "os.path.commonpath": ("all", "commonpath"),
+    "os.path.basename": ("all", "basename"),
+    "path.basename": ("all", "basename"),
+    "filepath.Base": ("all", "basename"),
+    "filepath.Clean": ("all", "filepath.Clean"),
+    "basename": ("all", "basename"),
+    # URL encoding / validation
+    "urllib.parse.quote": ("all", "url_encode"),
+    "encodeURIComponent": ("all", "url_encode"),
+    "urlencode": ("all", "url_encode"),
+    "re.fullmatch": ("all", "allowlist"),
+    "validator.escape": ("all", "validator"),
+    "validator.isAlphanumeric": ("all", "validator"),
+    "validator.isInt": ("all", "validator"),
+    "validator.isUUID": ("all", "validator"),
+}
+
+_SANITIZER_METHOD_SUFFIXES: dict[str, str] = {
+    "safeParse": "zod",
+    "parse": "zod",  # only treated as zod when receiver references z/zod/schema
+    "normalize": "path_normalize",
+    "isInt": "validator",
+    "isUUID": "validator",
+    "isEmail": "validator",
+    "isAlphanumeric": "validator",
+    "escape": "validator",
+}
+
+# Language sink maps: callee_key -> (kind, arg_indices_to_check)
+# arg_indices=None means check all args (excluding kwargs like shell=...).
+_PY_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "subprocess.Popen": ("cmd_exec", (0,)),
+    "subprocess.run": ("cmd_exec", (0,)),
+    "subprocess.call": ("cmd_exec", (0,)),
+    "subprocess.check_output": ("cmd_exec", (0,)),
+    "subprocess.check_call": ("cmd_exec", (0,)),
+    "os.system": ("cmd_exec", (0,)),
+    "os.popen": ("cmd_exec", (0,)),
+    "os.execl": ("cmd_exec", None),
+    "os.execv": ("cmd_exec", None),
+    "os.execvp": ("cmd_exec", None),
+    "eval": ("code_eval", (0,)),
+    "exec": ("code_eval", (0,)),
+    "yaml.load": ("deser", (0,)),
+    "pickle.loads": ("deser", (0,)),
+    "pickle.load": ("deser", (0,)),
+    "render_template_string": ("ssti", (0,)),
+    "requests.get": ("ssrf", (0,)),
+    "requests.post": ("ssrf", (0,)),
+    "requests.put": ("ssrf", (0,)),
+    "requests.request": ("ssrf", (1,)),
+    "urllib.request.urlopen": ("ssrf", (0,)),
+    "open": ("path_io", (0,)),
+    "send_file": ("path_io", (0,)),
+    "os.remove": ("path_io", (0,)),
+    "os.unlink": ("path_io", (0,)),
+}
+
+_JS_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "child_process.exec": ("cmd_exec", (0,)),
+    "child_process.execSync": ("cmd_exec", (0,)),
+    "child_process.spawn": ("cmd_exec", (0, 1)),
+    "exec": ("cmd_exec", (0,)),
+    "execSync": ("cmd_exec", (0,)),
+    "eval": ("code_eval", (0,)),
+    "Function": ("code_eval", None),
+    "res.redirect": ("redirect", (0,)),
+    "response.redirect": ("redirect", (0,)),
+    "fetch": ("ssrf", (0,)),
+    "axios.get": ("ssrf", (0,)),
+    "axios.post": ("ssrf", (0,)),
+    "fs.readFile": ("path_io", (0,)),
+    "fs.readFileSync": ("path_io", (0,)),
+    "fs.writeFile": ("path_io", (0,)),
+    "fs.writeFileSync": ("path_io", (0,)),
+    "fs.unlink": ("path_io", (0,)),
+    "res.sendFile": ("path_io", (0,)),
+    "document.write": ("xss", (0,)),
+}
+
+_JVM_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "Runtime.getRuntime().exec": ("cmd_exec", (0,)),
+    "ProcessBuilder": ("cmd_exec", None),
+    "ObjectInputStream": ("deser", (0,)),
+    "DocumentBuilderFactory": ("xxe", None),
+    "RestTemplate": ("ssrf", None),
+}
+
+_GO_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "http.Get": ("ssrf", (0,)),
+    "http.Post": ("ssrf", (0,)),
+    "os.Open": ("path_io", (0,)),
+    "os.OpenFile": ("path_io", (0,)),
+    "os.ReadFile": ("path_io", (0,)),
+    "os.WriteFile": ("path_io", (0,)),
+    "os.Remove": ("path_io", (0,)),
+    "template.HTML": ("xss", (0,)),
+    "template.JS": ("xss", (0,)),
+}
+
+_PHP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "shell_exec": ("cmd_exec", (0,)),
+    "exec": ("cmd_exec", (0,)),
+    "system": ("cmd_exec", (0,)),
+    "passthru": ("cmd_exec", (0,)),
+    "popen": ("cmd_exec", (0,)),
+    "proc_open": ("cmd_exec", (0,)),
+    "eval": ("code_eval", (0,)),
+    "unserialize": ("deser", (0,)),
+    "mysqli_query": ("sql_exec", (1,)),
+    "mysql_query": ("sql_exec", (0,)),
+    "include": ("path_io", (0,)),
+    "include_once": ("path_io", (0,)),
+    "require": ("path_io", (0,)),
+    "require_once": ("path_io", (0,)),
+    "file_get_contents": ("path_io", (0,)),
+    "file_put_contents": ("path_io", (0,)),
+    "readfile": ("path_io", (0,)),
+    "unlink": ("path_io", (0,)),
+}
+
+_C_UNSAFE_SINKS: dict[str, tuple[str, tuple[int, ...] | None, bool]] = {
+    # name -> (label, tainted_arg_indices, always_flag_unsafe)
+    "strcpy": ("strcpy", (1,), True),
+    "strcat": ("strcat", (1,), True),
+    "sprintf": ("sprintf", None, True),
+    "vsprintf": ("vsprintf", None, True),
+    "gets": ("gets", (0,), True),
+    "memcpy": ("memcpy", (1, 2), True),
+    "memmove": ("memmove", (1, 2), False),
+    "system": ("system", (0,), True),
+    "popen": ("popen", (0,), True),
+    "execl": ("exec", None, True),
+    "execlp": ("exec", None, True),
+    "execle": ("exec", None, True),
+    "execv": ("exec", None, True),
+    "execvp": ("exec", None, True),
+    "execve": ("exec", None, True),
+}
+
+_C_SANITIZING_COPY = frozenset({"strncpy", "strlcpy", "strlcat"})
+_C_FORMAT_FUNCS: dict[str, int] = {"printf": 0, "fprintf": 1, "syslog": 1, "vprintf": 0}
+_C_SCANF_FUNCS: dict[str, int] = {"scanf": 0, "fscanf": 1, "sscanf": 1}
+
+_SQL_METHOD_NAMES = frozenset(
+    {
+        "execute",
+        "executemany",
+        "raw",
+        "query",
+        "execQuery",
+        "executeQuery",
+        "executeUpdate",
+        "createQuery",
+        "Query",
+        "Exec",
+        "QueryRow",
+        "QueryContext",
+        "ExecContext",
+        "QueryRowContext",
+    }
+)
+
+
+@dataclass(slots=True)
+class MultiLangTaintResult:
+    """Intra-procedural taint flow summary for a single function or method."""
+
+    tainted_params_to_sink: dict[str, list[str]] = field(default_factory=dict)
+    tainted_params_to_return: list[str] = field(default_factory=list)
+    sanitizers: list[str] = field(default_factory=list)
+    unsafe_constructs: list[str] = field(default_factory=list)
+    sinks_reached: list[str] = field(default_factory=list)
+    auth_checks: list[str] = field(default_factory=list)
+
+
+def _normalize_lang(language: str) -> str | None:
+    return _LANG_MAP.get((language or "").strip().lower())
+
+
+def _get_parser(lang: str) -> Parser:
+    cache: dict[str, Parser] | None = getattr(_THREAD_LOCAL, "parsers", None)
+    if cache is None:
+        cache = {}
+        _THREAD_LOCAL.parsers = cache
+    parser = cache.get(lang)
+    if parser is None:
+        parser = get_parser(lang)
+        cache[lang] = parser
+    return parser
+
+
+def _count_errors(root: Node) -> int:
+    count = 0
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "ERROR" or node.is_missing:
+            count += 1
+            continue
+        if node.has_error:
+            stack.extend(node.children)
+    return count
+
+
+def _parse_fragment(lang: str, source: str) -> tuple[Node, int, bool]:
+    """Parse ``source`` with minimal wrapper fallback, returning ``(root, line_offset, wrapped_fn)``."""
+    parser = _get_parser(lang)
+    dedented = textwrap.dedent(source)
+    candidates: list[tuple[str, int, bool]] = []
+
+    if lang == "python":
+        candidates.append((dedented, 0, False))
+        indented = textwrap.indent(dedented, "    ")
+        candidates.append((f"def __sl_w__():\n{indented}\n", 1, True))
+    elif lang == "php":
+        if "<?" in dedented:
+            candidates.append((dedented, 0, False))
+        else:
+            candidates.append((f"<?php\n{dedented}\n", 1, False))
+            candidates.append((f"<?php\nclass __SLW__ {{\n{dedented}\n}}\n", 2, False))
+            candidates.append((f"<?php\nfunction __sl_w__() {{\n{dedented}\n}}\n", 2, True))
+    elif lang == "java":
+        candidates.append((dedented, 0, False))
+        candidates.append((f"class __SLW__ {{\n{dedented}\n}}\n", 1, False))
+        candidates.append((f"class __SLW__ {{ void __sl_w__() {{\n{dedented}\n}} }}\n", 1, True))
+    elif lang == "kotlin":
+        candidates.append((dedented, 0, False))
+        candidates.append((f"class __SLW__ {{\n{dedented}\n}}\n", 1, False))
+        candidates.append((f"fun __sl_w__() {{\n{dedented}\n}}\n", 1, True))
+    elif lang == "go":
+        if re.search(r"^\s*package\s+", dedented, re.M):
+            candidates.append((dedented, 0, False))
+        else:
+            candidates.append((f"package __slp__\n{dedented}\n", 1, False))
+            candidates.append((f"package __slp__\nfunc __sl_w__() {{\n{dedented}\n}}\n", 2, True))
+    elif lang in {"javascript", "typescript"}:
+        candidates.append((dedented, 0, False))
+        candidates.append((f"class __SLW__ {{\n{dedented}\n}}\n", 1, False))
+        candidates.append((f"function __sl_w__() {{\n{dedented}\n}}\n", 1, True))
+    elif lang in {"c", "cpp"}:
+        candidates.append((dedented, 0, False))
+        candidates.append((f"void __sl_w__() {{\n{dedented}\n}}\n", 1, True))
+        candidates.append((f"class __SLW__ {{\npublic:\n{dedented}\n}};\n", 2, False))
+    elif lang == "rust":
+        candidates.append((dedented, 0, False))
+        candidates.append((f"impl __SLW__ {{\n{dedented}\n}}\n", 1, False))
+        candidates.append((f"fn __sl_w__() {{\n{dedented}\n}}\n", 1, True))
+    else:
+        candidates.append((dedented, 0, False))
+
+    best: tuple[Node, int, bool, int] | None = None
+    for code, offset, wrapped_fn in candidates:
+        tree = parser.parse(code.encode("utf-8", errors="replace"))
+        root = tree.root_node
+        if not root.has_error:
+            return root, offset, wrapped_fn
+        errs = _count_errors(root)
+        if best is None or errs < best[3]:
+            best = (root, offset, wrapped_fn, errs)
+    assert best is not None
+    return best[0], best[1], best[2]
+
+
+def _node_text(node: Node | None) -> str:
+    if node is None:
+        return ""
+    return node.text.decode("utf-8", errors="replace")
+
+
+def _extract_params_from_sig(signature: str) -> list[str]:
+    m = re.search(r"func\s*\([^)]*\)\s*[A-Za-z_]\w*\s*\(([^)]*)\)", signature)
+    if not m:
+        # Skip leading Java/Kotlin annotations with parens on earlier lines.
+        cleaned = re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", signature)
+        m = re.search(r"\(([^)]*)\)", cleaned)
+    if not m:
+        return []
+    params: list[str] = []
+    for raw in m.group(1).split(","):
+        tok = raw.strip()
+        if not tok or tok in {"*", "/", "void", "..."}:
+            continue
+        if "=" in tok:
+            tok = tok.split("=", 1)[0].strip()
+        tok = re.sub(r"\[[^\]]*\]$", "", tok).strip()
+        if ":" in tok:
+            name = tok.split(":", 1)[0].strip().lstrip("*&").split()[-1]
+        elif tok.startswith("$"):
+            name = tok.split()[0]
+        else:
+            parts = tok.split()
+            if not parts:
+                continue
+            # Go style `name type` vs C/Java style `type name`.
+            if (
+                len(parts) >= 2
+                and parts[0].isidentifier()
+                and parts[0]
+                not in {
+                    "const",
+                    "final",
+                    "mut",
+                    "var",
+                    "val",
+                    "unsigned",
+                    "signed",
+                    "struct",
+                    "enum",
+                    "char",
+                    "int",
+                    "long",
+                    "short",
+                    "float",
+                    "double",
+                    "void",
+                    "bool",
+                    "byte",
+                    "string",
+                    "String",
+                    "Object",
+                    "size_t",
+                }
+            ):
+                if re.match(r"^[A-Z]", parts[0]) and re.match(r"^[a-z]", parts[-1]):
+                    name = parts[-1].lstrip("*&")
+                else:
+                    name = parts[0].lstrip("*&")
+            else:
+                name = parts[-1].lstrip("*&")
+        name = name.lstrip("*&").strip()
+        if name in {"self", "cls", "this", "void", ""}:
+            continue
+        if re.match(r"^[A-Za-z_$][\w$]*$", name):
+            params.append(name)
+    return params
+
+
+def _summary_get(summary: Any, key: str, default: Any = None) -> Any:
+    if isinstance(summary, dict):
+        return summary.get(key, default)
+    return getattr(summary, key, default)
+
+
+def _is_string_literal_node(node: Node | None, lang: str) -> bool:
+    if node is None:
+        return False
+    if node.type in {"raw_string_literal", "character_literal", "interpreted_string_literal"}:
+        return True
+    if node.type in {"string_literal", "string"}:
+        # Check for Python f-string / Kotlin string interpolation.
+        for child in node.named_children:
+            if child.type in {
+                "interpolation",
+                "interpolated_identifier",
+                "interpolated_expression",
+                "variable_name",
+                "template_substitution",
+            }:
+                return False
+        if lang == "python":
+            txt = _node_text(node).lstrip()
+            if txt.startswith(('f"', "f'", 'F"', "F'", 'fr"', "fr'", 'rf"', "rf'")):
+                return False
+        return True
+    if node.type == "template_string":
+        return not any(c.type == "template_substitution" for c in node.named_children)
+    if node.type == "encapsed_string":
+        return not any(c.type == "variable_name" for c in node.named_children)
+    if node.type == "parenthesized_expression" and len(node.named_children) == 1:
+        return _is_string_literal_node(node.named_children[0], lang)
+    if node.type == "argument" and len(node.named_children) == 1:
+        return _is_string_literal_node(node.named_children[0], lang)
+    return False
+
+
+def _string_literal_value(node: Node | None, lang: str) -> str | None:
+    if not _is_string_literal_node(node, lang) or node is None:
+        return None
+    txt = _node_text(node).strip()
+    if len(txt) >= 2 and txt[0] in {"'", '"', "`"} and txt[-1] == txt[0]:
+        return txt[1:-1]
+    if txt.startswith(('r#"', 'r"')) and txt.endswith(('"#', '"')):
+        return txt.strip('r#"')
+    return txt
+
+
+def _normalize_var_key(node: Node, lang: str) -> str | None:
+    ntype = node.type
+    if ntype in {"identifier", "simple_identifier", "variable_name"}:
+        return _node_text(node).strip()
+    if ntype in {
+        "attribute",
+        "member_expression",
+        "field_expression",
+        "selector_expression",
+        "navigation_expression",
+        "member_access_expression",
+    }:
+        txt = re.sub(r"\s+", "", _node_text(node)).replace("->", ".")
+        if re.match(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$", txt):
+            return txt
+        return None
+    if ntype in {
+        "pointer_declarator",
+        "array_declarator",
+        "reference_declarator",
+        "parenthesized_declarator",
+        "parenthesized_expression",
+        "argument",
+    }:
+        for child in node.named_children:
+            key = _normalize_var_key(child, lang)
+            if key:
+                return key
+    if ntype in {"subscript", "subscript_expression", "index_expression"}:
+        obj = (
+            node.child_by_field_name("value")
+            or node.child_by_field_name("object")
+            or (node.named_children[0] if node.named_children else None)
+        )
+        if obj is not None:
+            return _normalize_var_key(obj, lang)
+    return None
+
+
+def _call_target_and_args(
+    node: Node, lang: str
+) -> tuple[str, Node | None, list[Node], dict[str, Node]]:
+    """Return ``(callee_text, receiver_node, positional_args, keyword_args)`` for a call node."""
+    pos_args: list[Node] = []
+    kw_args: dict[str, Node] = {}
+    receiver: Node | None = None
+
+    if node.type == "macro_invocation":
+        macro = node.child_by_field_name("macro") or (
+            node.named_children[0] if node.named_children else None
+        )
+        name = _node_text(macro).strip()
+        if name and not name.endswith("!"):
+            name += "!"
+        tree = node.child_by_field_name("token_tree") or next(
+            (c for c in node.named_children if c.type == "token_tree"), None
+        )
+        if tree is not None:
+            pos_args = [c for c in tree.named_children if c.type not in _COMMENT_TYPES]
+        return name, None, pos_args, kw_args
+
+    if node.type == "object_creation_expression":
+        typ = node.child_by_field_name("type")
+        callee = _node_text(typ).strip()
+        args_node = node.child_by_field_name("arguments")
+        if args_node:
+            pos_args = [c for c in args_node.named_children if c.type not in _COMMENT_TYPES]
+        return callee, None, pos_args, kw_args
+
+    if node.type == "new_expression":
+        ctor = node.child_by_field_name("constructor")
+        callee = _node_text(ctor).strip()
+        args_node = node.child_by_field_name("arguments")
+        if args_node:
+            pos_args = [c for c in args_node.named_children if c.type not in _COMMENT_TYPES]
+        return callee, None, pos_args, kw_args
+
+    if node.type == "method_invocation":
+        obj = node.child_by_field_name("object")
+        name_node = node.child_by_field_name("name")
+        receiver = obj
+        mname = _node_text(name_node).strip()
+        callee = f"{_node_text(obj).strip()}.{mname}" if obj is not None else mname
+        args_node = node.child_by_field_name("arguments")
+        if args_node:
+            pos_args = [c for c in args_node.named_children if c.type not in _COMMENT_TYPES]
+        return callee, receiver, pos_args, kw_args
+
+    if node.type == "member_call_expression":
+        obj = node.child_by_field_name("object")
+        name_node = node.child_by_field_name("name")
+        receiver = obj
+        mname = _node_text(name_node).strip()
+        callee = f"{_node_text(obj).strip()}->{mname}" if obj is not None else mname
+        args_node = node.child_by_field_name("arguments")
+        if args_node:
+            for c in args_node.named_children:
+                if c.type in _COMMENT_TYPES:
+                    continue
+                pos_args.append(
+                    c.named_children[0]
+                    if c.type == "argument" and len(c.named_children) == 1
+                    else c
+                )
+        return callee, receiver, pos_args, kw_args
+
+    if node.type == "scoped_call_expression":
+        scope = node.child_by_field_name("scope")
+        name_node = node.child_by_field_name("name")
+        callee = (
+            f"{_node_text(scope).strip()}::{_node_text(name_node).strip()}"
+            if scope
+            else _node_text(name_node).strip()
+        )
+        args_node = node.child_by_field_name("arguments")
+        if args_node:
+            for c in args_node.named_children:
+                if c.type in _COMMENT_TYPES:
+                    continue
+                pos_args.append(
+                    c.named_children[0]
+                    if c.type == "argument" and len(c.named_children) == 1
+                    else c
+                )
+        return callee, None, pos_args, kw_args
+
+    func = node.child_by_field_name("function") or (
+        node.named_children[0] if node.named_children else None
+    )
+    args_node = node.child_by_field_name("arguments")
+    if args_node is None and lang == "kotlin":
+        for c in node.named_children:
+            if c.type == "call_suffix":
+                for sub in c.named_children:
+                    if sub.type == "value_arguments":
+                        args_node = sub
+                        break
+
+    if func is not None and func.type in {
+        "attribute",
+        "member_expression",
+        "field_expression",
+        "selector_expression",
+        "navigation_expression",
+    }:
+        receiver = (
+            func.child_by_field_name("object")
+            or func.child_by_field_name("value")
+            or func.child_by_field_name("operand")
+            or (func.named_children[0] if func.named_children else None)
+        )
+    callee = re.sub(r"\s+", "", _node_text(func)) if func is not None else ""
+    if lang == "rust":
+        callee = re.sub(r"::<[^>]*>", "", callee)
+
+    if args_node is not None:
+        for child in args_node.named_children:
+            if child.type in _COMMENT_TYPES:
+                continue
+            if child.type == "keyword_argument":
+                k = child.child_by_field_name("name")
+                v = child.child_by_field_name("value")
+                if k is not None and v is not None:
+                    kw_args[_node_text(k).strip()] = v
+            elif child.type in {"argument", "value_argument"} and child.named_children:
+                pos_args.append(child.named_children[-1])
+            else:
+                pos_args.append(child)
+    return callee, receiver, pos_args, kw_args
+
+
+def _extract_rust_command_chain(node: Node) -> tuple[str | None, bool, list[Node]]:
+    """If ``node`` is a ``Command::new(...).arg(...)`` chain, return ``(cmd_bin, has_dash_c, arg_nodes)``."""
+    arg_nodes: list[Node] = []
+    has_dash_c = False
+    cur: Node | None = node
+    while cur is not None and cur.type == "call_expression":
+        callee, recv, args, _ = _call_target_and_args(cur, "rust")
+        bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        if bare == "new" and ("Command::new" in callee or callee == "Command.new"):
+            cmd_bin = _string_literal_value(args[0], "rust") if args else None
+            if cmd_bin is None and args:
+                return "__dynamic__", has_dash_c, [*args, *arg_nodes]
+            return cmd_bin, has_dash_c, arg_nodes
+        if bare in {"arg", "args"} and recv is not None:
+            for a in args:
+                val = _string_literal_value(a, "rust")
+                if val in {"-c", "/c", "/C", "-Command"}:
+                    has_dash_c = True
+                else:
+                    arg_nodes.append(a)
+            cur = recv
+            continue
+        break
+    return None, False, []
+
+
+def _extract_rust_sqlx_chain(node: Node) -> tuple[bool, Node | None]:
+    """Return ``(has_bind, sqlx_query_node)`` if ``node`` is a ``sqlx::query(...).bind(...)`` chain."""
+    has_bind = False
+    cur: Node | None = node
+    while cur is not None and cur.type == "call_expression":
+        callee, recv, _args, _ = _call_target_and_args(cur, "rust")
+        bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        if bare == "bind" and recv is not None:
+            has_bind = True
+            cur = recv
+            continue
+        if bare in {"query", "query_as", "query_scalar"} and "sqlx" in callee:
+            return has_bind, cur
+        break
+    return False, None
+
+
+class _TaintAnalyzer:
+    def __init__(
+        self,
+        lang: str,
+        param_names: list[str],
+        line_offset: int,
+        callee_summaries: dict[str, Any] | None,
+    ):
+        self.lang = lang
+        self.line_offset = line_offset
+        self.callee_summaries = callee_summaries or {}
+        # Map lookup key (including bare name without $ for PHP) -> canonical param name.
+        self.param_lookup: dict[str, str] = {}
+        self.env: dict[str, set[str]] = {}
+        for raw in param_names:
+            p = raw.strip()
+            if not p:
+                continue
+            self.param_lookup[p] = p
+            self.env[p] = {p}
+            if lang == "php":
+                alt = p[1:] if p.startswith("$") else f"${p}"
+                self.param_lookup[alt] = p
+                self.env[alt] = {p}
+
+        self.prepared_vars: set[str] = set()
+        self.in_unsafe = False
+        self.to_sink: dict[str, set[str]] = {}
+        self.to_return: set[str] = set()
+        self.sanitizers: list[str] = []
+        self.unsafe_constructs: list[str] = []
+        self.sinks_reached: list[str] = []
+        self.auth_checks: list[str] = []
+
+    def _line(self, node: Node) -> int:
+        return max(1, node.start_point.row + 1 - self.line_offset)
+
+    def _add_unique(self, target: list[str], value: str) -> None:
+        if value and value not in target:
+            target.append(value)
+
+    def _record_sink(self, line: int, label: str, origins: set[str]) -> None:
+        sink_ref = f"{line}:{label}"
+        self._add_unique(self.sinks_reached, sink_ref)
+        for origin in origins:
+            self.to_sink.setdefault(origin, set()).add(sink_ref)
+
+    def _assign(self, lhs_key: str | None, origins: set[str]) -> None:
+        if not lhs_key:
+            return
+        if origins:
+            self.env[lhs_key] = set(origins)
+        else:
+            self.env.pop(lhs_key, None)
+        if self.lang == "php" and lhs_key.startswith("$"):
+            bare = lhs_key[1:]
+            if origins:
+                self.env[bare] = set(origins)
+            else:
+                self.env.pop(bare, None)
+
+    def _lookup_var(self, key: str) -> set[str]:
+        if key in self.env:
+            return set(self.env[key])
+        if self.lang == "php" and not key.startswith("$"):
+            if f"${key}" in self.env:
+                return set(self.env[f"${key}"])
+        return set()
+
+    def _find_callee_summary(self, callee: str) -> Any | None:
+        if not self.callee_summaries or not callee:
+            return None
+        bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
+        for candidate in (callee, callee.replace("->", "."), bare):
+            if candidate in self.callee_summaries:
+                return self.callee_summaries[candidate]
+        for key, val in self.callee_summaries.items():
+            if key.endswith((f"::{bare}", f".{bare}")):
+                return val
+        return None
+
+    def _match_sanitizer(self, callee: str, receiver: Node | None) -> str | None:
+        bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
+        if callee in _SANITIZER_CALLS:
+            return _SANITIZER_CALLS[callee][1]
+        if bare in _SANITIZER_CALLS and bare not in {"escape", "parse"}:
+            return _SANITIZER_CALLS[bare][1]
+        if self.lang in {"javascript", "typescript"} and bare in _SANITIZER_METHOD_SUFFIXES:
+            recv_txt = _node_text(receiver).lower()
+            if bare in {"parse", "safeParse"}:
+                if any(tok in recv_txt for tok in ("z.", "zod", "schema")):
+                    return "zod"
+                return None
+            if bare == "normalize":
+                return None
+            return _SANITIZER_METHOD_SUFFIXES[bare]
+        if self.lang in {"java", "kotlin"} and bare == "normalize":
+            recv_txt = _node_text(receiver)
+            if "Path" in recv_txt or "Paths" in recv_txt or "path" in recv_txt.lower():
+                return "path_normalize"
+        if self.lang == "python" and bare in {"quote", "split"} and "shlex" in callee:
+            return f"shlex.{bare}"
+        if (
+            self.lang == "python"
+            and bare == "escape"
+            and ("html" in callee or "markupsafe" in callee)
+        ):
+            return "html_escape"
+        if self.lang == "go" and bare == "Clean" and "filepath" in callee:
+            return "filepath.Clean"
+        if self.lang == "go" and bare == "Atoi" and "strconv" in callee:
+            return "strconv.Atoi()"
+        return None
+
+    def _check_auth_text(self, text: str) -> None:
+        m = _AUTH_CHECK_RE.search(text)
+        if m:
+            self._add_unique(self.auth_checks, text.strip()[:120])
+
+    def _check_guard_condition(
+        self, cond_text: str, cond_node: Node | None
+    ) -> tuple[list[str], set[str]]:
+        """Inspect an ``if`` condition for sanitizer/allowlist/path/bounds checks."""
+        found_sanitizers: list[str] = []
+        checked_vars: set[str] = set()
+        self._check_auth_text(cond_text)
+        if _PATH_CHECK_RE.search(cond_text):
+            found_sanitizers.append("realpath/commonpath")
+        if re.search(r"\b(?:ALLOWED|ALLOWLIST|WHITELIST|VALID_)\w*\b", cond_text, re.I) or (
+            self.lang == "python" and re.search(r"\b(?:in|not\s+in)\s*[\(\[\{]", cond_text)
+        ):
+            found_sanitizers.append("allowlist")
+        if self.lang == "python" and re.search(r"\bisinstance\s*\(", cond_text):
+            found_sanitizers.append("isinstance")
+        if (
+            self.lang in {"c", "cpp"}
+            and _BOUNDS_CHECK_RE.search(cond_text)
+            and re.search(r"[<>]=?", cond_text)
+        ):
+            found_sanitizers.append("bounds_check")
+        if found_sanitizers and cond_node is not None:
+            for sub in self._iter_identifiers(cond_node):
+                if sub in self.env or sub in self.param_lookup:
+                    checked_vars.add(sub)
+        return found_sanitizers, checked_vars
+
+    def _iter_identifiers(self, node: Node) -> list[str]:
+        out: list[str] = []
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in _COMMENT_TYPES:
+                continue
+            if cur.type == "pair_pattern":
+                val = cur.child_by_field_name("value")
+                if val is not None:
+                    stack.append(val)
+                continue
+            if cur.type in {
+                "identifier",
+                "simple_identifier",
+                "variable_name",
+                "shorthand_property_identifier_pattern",
+            }:
+                out.append(_node_text(cur).strip())
+            else:
+                stack.extend(cur.named_children)
+        return out
+
+    def _has_early_exit(self, block: Node | None) -> bool:
+        if block is None:
+            return False
+        stack = [block]
+        while stack:
+            cur = stack.pop()
+            if cur.type in _EARLY_EXIT_TYPES:
+                return True
+            if cur.type == "call_expression":
+                txt = _node_text(cur)
+                if re.search(r"\b(?:abort|exit|panic!|Err)\s*\(", txt):
+                    return True
+            if cur.type not in _IF_NODE_TYPES:
+                stack.extend(cur.named_children)
+        return False
+
+    def _is_negative_guard(self, cond_text: str) -> bool:
+        return bool(
+            re.search(
+                r"(?:^\s*(?:not\b|!)|\bnot\s+in\b|!=|>=|>|==\s*(?:NULL|null|None))",
+                cond_text.strip(),
+            )
+        )
+
+    def _eval_sql_call(
+        self,
+        line: int,
+        callee: str,
+        receiver: Node | None,
+        args: list[Node],
+    ) -> set[str]:
+        bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
+        if self.lang == "go" and bare in {"QueryContext", "ExecContext", "QueryRowContext"}:
+            sql_idx = 1
+        elif self.lang == "php" and bare == "mysqli_query":
+            sql_idx = 1
+        else:
+            sql_idx = 0
+        if sql_idx >= len(args):
+            return set()
+        sql_arg = args[sql_idx]
+        sql_val = _string_literal_value(sql_arg, self.lang)
+        has_extra = len(args) > sql_idx + 1
+        recv_key = _normalize_var_key(receiver, self.lang) if receiver is not None else None
+        if bare == "execute" and recv_key in self.prepared_vars:
+            self._add_unique(self.sanitizers, "parameterized_sql")
+            return set()
+        if (
+            sql_val is not None
+            and has_extra
+            and ("?" in sql_val or "%s" in sql_val or re.search(r"\$\d+", sql_val))
+        ):
+            self._add_unique(self.sanitizers, "parameterized_sql")
+            return set()
+        sql_taint = self._eval_expr(sql_arg)
+        if sql_taint:
+            self._record_sink(line, callee or bare, sql_taint)
+        return sql_taint
+
+    def _eval_call(self, node: Node) -> set[str]:
+        callee, receiver, args, kw_args = _call_target_and_args(node, self.lang)
+        bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
+        line = self._line(node)
+
+        # Rust sqlx::query(...).bind(...) chain
+        if self.lang == "rust":
+            has_bind, query_node = _extract_rust_sqlx_chain(node)
+            if query_node is not None:
+                q_callee, _, q_args, _ = _call_target_and_args(query_node, "rust")
+                if q_args:
+                    q_taint = self._eval_expr(q_args[0])
+                    if q_taint:
+                        self._record_sink(
+                            self._line(query_node), q_callee or "sqlx::query", q_taint
+                        )
+                    elif has_bind:
+                        self._add_unique(self.sanitizers, "parameterized_sql")
+                if has_bind:
+                    self._add_unique(self.sanitizers, "parameterized_sql")
+                    return set()
+                return set()
+            cmd_bin, has_dash_c, cmd_args = _extract_rust_command_chain(node)
+            if cmd_bin is not None:
+                is_shell = cmd_bin == "__dynamic__" or cmd_bin in _SHELL_BINS
+                if is_shell:
+                    if cmd_bin in _SHELL_BINS and has_dash_c:
+                        self._add_unique(self.unsafe_constructs, f'Command::new("{cmd_bin}")')
+                    arg_origins: set[str] = set()
+                    for a in cmd_args:
+                        arg_origins.update(self._eval_expr(a))
+                    if arg_origins and (cmd_bin == "__dynamic__" or has_dash_c):
+                        self._add_unique(
+                            self.unsafe_constructs,
+                            f'Command::new("{cmd_bin}")'
+                            if cmd_bin != "__dynamic__"
+                            else "Command::new(var)",
+                        )
+                        self._record_sink(line, "Command::new", arg_origins)
+                    return arg_origins
+                # Constant non-shell Command::new("echo").arg(x) is safe from shell injection.
+                self._add_unique(self.sanitizers, "constant_argv")
+                return set()
+            if bare == "transmute" and ("mem::transmute" in callee or callee == "transmute"):
+                self._add_unique(self.unsafe_constructs, "transmute")
+                origins = set()
+                for a in args:
+                    origins.update(self._eval_expr(a))
+                if origins:
+                    self._record_sink(line, "transmute", origins)
+                return origins
+            if bare in {"from_raw_parts", "from_raw_parts_mut"}:
+                self._add_unique(self.unsafe_constructs, "from_raw_parts")
+                origins = set()
+                for a in args:
+                    origins.update(self._eval_expr(a))
+                if origins:
+                    self._record_sink(line, bare, origins)
+                return origins
+
+        # Sanitizer call check (kills taint immediately).
+        san_label = self._match_sanitizer(callee, receiver)
+        if san_label is not None:
+            self._add_unique(self.sanitizers, san_label)
+            return set()
+
+        # Prepared statement creation (Java / PHP).
+        if bare in {"prepareStatement", "prepare"} and args:
+            sql_taint = self._eval_expr(args[0])
+            if sql_taint:
+                self._record_sink(line, callee, sql_taint)
+            else:
+                self._add_unique(self.sanitizers, "parameterized_sql")
+            return set()
+
+        # C/C++ specialized handling.
+        if self.lang in {"c", "cpp"}:
+            if bare in _C_SANITIZING_COPY:
+                self._add_unique(self.sanitizers, bare)
+                if args:
+                    dst_key = _normalize_var_key(args[0], self.lang)
+                    self._assign(dst_key, set())
+                return set()
+            if bare in {"snprintf", "vsnprintf"}:
+                self._add_unique(self.sanitizers, bare)
+                if args:
+                    dst_key = _normalize_var_key(args[0], self.lang)
+                    self._assign(dst_key, set())
+                if len(args) >= 3 and not _is_string_literal_node(args[2], self.lang):
+                    fmt_taint = self._eval_expr(args[2])
+                    if fmt_taint:
+                        self._add_unique(self.unsafe_constructs, f"{bare}(var)")
+                        self._record_sink(line, bare, fmt_taint)
+                return set()
+            if bare in _C_FORMAT_FUNCS:
+                fmt_idx = _C_FORMAT_FUNCS[bare]
+                if fmt_idx < len(args) and not _is_string_literal_node(args[fmt_idx], self.lang):
+                    fmt_taint = self._eval_expr(args[fmt_idx])
+                    if fmt_taint:
+                        self._add_unique(self.unsafe_constructs, f"{bare}(var)")
+                        self._record_sink(line, bare, fmt_taint)
+                return set()
+            if bare in _C_SCANF_FUNCS:
+                fmt_idx = _C_SCANF_FUNCS[bare]
+                if fmt_idx < len(args):
+                    fmt_val = _string_literal_value(args[fmt_idx], self.lang) or ""
+                    if _UNBOUNDED_SCANF_RE.search(fmt_val):
+                        self._add_unique(self.unsafe_constructs, f"{bare}(%s)")
+                        self._add_unique(self.sinks_reached, f"{line}:{bare}")
+                return set()
+            if bare in _C_UNSAFE_SINKS:
+                u_label, arg_idxs, always_flag = _C_UNSAFE_SINKS[bare]
+                if always_flag:
+                    self._add_unique(self.unsafe_constructs, u_label)
+                    self._add_unique(self.sinks_reached, f"{line}:{bare}")
+                if bare in {"strcpy", "strcat"} and len(args) >= 2:
+                    src_taint = self._eval_expr(args[1])
+                    dst_key = _normalize_var_key(args[0], self.lang)
+                    if src_taint:
+                        self._assign(dst_key, src_taint)
+                        self._record_sink(line, bare, src_taint)
+                    return src_taint
+                if bare in {"memcpy", "memmove"} and len(args) >= 3:
+                    src_taint = self._eval_expr(args[1])
+                    len_taint = self._eval_expr(args[2])
+                    dst_key = _normalize_var_key(args[0], self.lang)
+                    if src_taint:
+                        self._assign(dst_key, src_taint)
+                    combined = src_taint | len_taint
+                    if combined:
+                        self._record_sink(line, bare, combined)
+                    return src_taint
+                if bare in {"sprintf", "vsprintf"} and len(args) >= 2:
+                    all_taint: set[str] = set()
+                    for a in args[1:]:
+                        all_taint.update(self._eval_expr(a))
+                    dst_key = _normalize_var_key(args[0], self.lang)
+                    if all_taint:
+                        self._assign(dst_key, all_taint)
+                        self._record_sink(line, bare, all_taint)
+                    return all_taint
+                origins: set[str] = set()
+                chosen = args if arg_idxs is None else [args[i] for i in arg_idxs if i < len(args)]
+                for a in chosen:
+                    origins.update(self._eval_expr(a))
+                if origins:
+                    self._record_sink(line, bare, origins)
+                return origins
+
+        # Python subprocess shell=False handling + yaml.load(SafeLoader)
+        if self.lang == "python":
+            if callee.startswith("subprocess.") and bare in {
+                "Popen",
+                "run",
+                "call",
+                "check_output",
+                "check_call",
+            }:
+                shell_kw = kw_args.get("shell")
+                shell_txt = _node_text(shell_kw).strip() if shell_kw is not None else ""
+                if shell_txt == "False":
+                    self._add_unique(self.sanitizers, "shell=False")
+                    return set()
+                if args:
+                    if shell_txt == "True" or args[0].type != "list":
+                        origins = self._eval_expr(args[0])
+                        if origins:
+                            self._record_sink(line, callee, origins)
+                        return origins
+                    return set()
+            if callee == "yaml.load":
+                loader_kw = kw_args.get("Loader")
+                if loader_kw and "SafeLoader" in _node_text(loader_kw):
+                    self._add_unique(self.sanitizers, "SafeLoader")
+                    return set()
+
+        # Go exec.Command("sh", "-c", ...) handling
+        if self.lang == "go" and callee == "exec.Command" and args:
+            cmd0 = _string_literal_value(args[0], "go")
+            if cmd0 in _SHELL_BINS and len(args) >= 3:
+                flag = _string_literal_value(args[1], "go")
+                if flag == "-c":
+                    origins = set()
+                    for a in args[2:]:
+                        origins.update(self._eval_expr(a))
+                    if origins:
+                        self._record_sink(line, "exec.Command", origins)
+                    return origins
+            elif cmd0 is None:
+                origins = self._eval_expr(args[0])
+                if origins:
+                    self._record_sink(line, "exec.Command", origins)
+                return origins
+            return set()
+
+        # Java StringBuilder.append / Rust String::push_str mutation propagation
+        if bare in {"append", "push_str", "WriteString"} and receiver is not None and args:
+            recv_key = _normalize_var_key(receiver, self.lang)
+            arg_taint = set()
+            for a in args:
+                arg_taint.update(self._eval_expr(a))
+            if recv_key and arg_taint:
+                merged = self._lookup_var(recv_key) | arg_taint
+                self._assign(recv_key, merged)
+                return merged
+            return self._eval_expr(receiver) | arg_taint
+
+        # SQL execution sinks
+        if bare in _SQL_METHOD_NAMES or callee in {"mysqli_query", "mysql_query"}:
+            return self._eval_sql_call(line, callee or bare, receiver, args)
+
+        # Java PreparedStatement setString/setInt marks parameterized_sql.
+        if self.lang in {"java", "kotlin"} and bare in {
+            "setString",
+            "setInt",
+            "setLong",
+            "setObject",
+        }:
+            self._add_unique(self.sanitizers, "parameterized_sql")
+            return set()
+
+        # Language-specific sink table lookup.
+        sink_spec: tuple[str, tuple[int, ...] | None] | None = None
+        if self.lang == "python":
+            sink_spec = _PY_SINKS.get(callee) or _PY_SINKS.get(bare)
+        elif self.lang in {"javascript", "typescript"}:
+            sink_spec = _JS_SINKS.get(callee) or _JS_SINKS.get(bare)
+            if sink_spec and bare in {"exec", "execSync"} and receiver is not None:
+                recv_txt = _node_text(receiver)
+                if "re" in recv_txt.lower() or "regex" in recv_txt.lower():
+                    sink_spec = None
+        elif self.lang in {"java", "kotlin"}:
+            sink_spec = _JVM_SINKS.get(callee) or _JVM_SINKS.get(bare)
+            if sink_spec is None and bare == "exec" and "Runtime" in callee:
+                sink_spec = ("cmd_exec", (0,))
+        elif self.lang == "go":
+            sink_spec = _GO_SINKS.get(callee)
+        elif self.lang == "php":
+            sink_spec = _PHP_SINKS.get(callee) or _PHP_SINKS.get(bare)
+
+        if sink_spec is not None:
+            _, arg_idxs = sink_spec
+            chosen = args if arg_idxs is None else [args[i] for i in arg_idxs if i < len(args)]
+            origins = set()
+            for a in chosen:
+                origins.update(self._eval_expr(a))
+            if origins:
+                self._record_sink(line, callee or bare, origins)
+            return origins
+
+        # Bottom-up callee_summaries lookup.
+        summary = self._find_callee_summary(callee)
+        if summary is not None:
+            sum_to_sink = set(_summary_get(summary, "tainted_params_to_sink", ()) or ())
+            sum_to_ret = set(_summary_get(summary, "tainted_params_to_return", ()) or ())
+            sum_sig = str(_summary_get(summary, "signature", "") or "")
+            sum_params = _extract_params_from_sig(sum_sig) if sum_sig else []
+            ret_origins: set[str] = set()
+            for idx, arg in enumerate(args):
+                arg_taint = self._eval_expr(arg)
+                if not arg_taint:
+                    continue
+                pname = sum_params[idx] if idx < len(sum_params) else None
+                if sum_to_sink and (pname in sum_to_sink if pname else True):
+                    self._record_sink(line, bare or callee, arg_taint)
+                if sum_to_ret and (pname in sum_to_ret if pname else True):
+                    ret_origins.update(arg_taint)
+            for kname, kval in kw_args.items():
+                arg_taint = self._eval_expr(kval)
+                if not arg_taint:
+                    continue
+                if kname in sum_to_sink:
+                    self._record_sink(line, bare or callee, arg_taint)
+                if kname in sum_to_ret:
+                    ret_origins.update(arg_taint)
+            return ret_origins
+
+        # Default conservative propagation for unsummarized helper calls (e.g. fmt.Sprintf, format!, trim).
+        origins = set()
+        if receiver is not None and node.type not in {
+            "object_creation_expression",
+            "new_expression",
+        }:
+            origins.update(self._eval_expr(receiver))
+        for a in args:
+            origins.update(self._eval_expr(a))
+        for kval in kw_args.values():
+            origins.update(self._eval_expr(kval))
+        return origins
+
+    def _eval_expr(self, node: Node | None) -> set[str]:
+        if node is None or node.type in _COMMENT_TYPES:
+            return set()
+        ntype = node.type
+
+        if ntype in {
+            "call_expression",
+            "call",
+            "method_invocation",
+            "function_call_expression",
+            "member_call_expression",
+            "scoped_call_expression",
+            "macro_invocation",
+            "object_creation_expression",
+            "new_expression",
+        }:
+            return self._eval_call(node)
+
+        if ntype in {"identifier", "simple_identifier", "variable_name", "interpolated_identifier"}:
+            txt = _node_text(node).strip()
+            if txt.startswith("$") and ntype == "interpolated_identifier":
+                txt = txt[1:]
+            return self._lookup_var(txt)
+
+        if ntype in {
+            "attribute",
+            "member_expression",
+            "field_expression",
+            "selector_expression",
+            "navigation_expression",
+            "member_access_expression",
+        }:
+            key = _normalize_var_key(node, self.lang)
+            if key and key in self.env:
+                return set(self.env[key])
+            # Also check receiver if field wasn't individually assigned.
+            recv = (
+                node.child_by_field_name("object")
+                or node.child_by_field_name("value")
+                or node.child_by_field_name("operand")
+                or (node.named_children[0] if node.named_children else None)
+            )
+            if recv is not None and _node_text(recv) not in {"self", "this", "$this"}:
+                return self._eval_expr(recv)
+            return set()
+
+        if ntype == "unary_expression" and self.lang == "rust":
+            op = _node_text(node.children[0]) if node.children else ""
+            if op == "*":
+                operand = node.child_by_field_name("value") or (
+                    node.named_children[0] if node.named_children else None
+                )
+                taint = self._eval_expr(operand)
+                if self.in_unsafe or taint:
+                    self._add_unique(self.unsafe_constructs, "raw_ptr_deref")
+                    if taint:
+                        self._record_sink(self._line(node), "raw_ptr_deref", taint)
+                return taint
+
+        if _is_string_literal_node(node, self.lang):
+            return set()
+
+        if ntype in {
+            "integer",
+            "integer_literal",
+            "decimal_integer_literal",
+            "number_literal",
+            "float",
+            "true",
+            "false",
+            "null",
+            "none",
+            "boolean",
+        }:
+            return set()
+
+        # Check auth expressions inside arbitrary exprs (e.g. Python raise/call).
+        if ntype == "string_content" or ntype == "string_fragment":
+            return set()
+
+        origins: set[str] = set()
+        for child in node.named_children:
+            origins.update(self._eval_expr(child))
+        return origins
+
+    def _walk_assignment(self, node: Node) -> None:
+        ntype = node.type
+        if ntype == "assignment":
+            lhs = node.child_by_field_name("left")
+            rhs = node.child_by_field_name("right")
+        elif ntype == "assignment_expression":
+            lhs = node.child_by_field_name("left")
+            rhs = node.child_by_field_name("right")
+        elif ntype == "augmented_assignment":
+            lhs = node.child_by_field_name("left")
+            rhs = node.child_by_field_name("right")
+            if lhs is not None and rhs is not None:
+                lkey = _normalize_var_key(lhs, self.lang)
+                merged = self._lookup_var(lkey or "") | self._eval_expr(rhs)
+                self._assign(lkey, merged)
+            return
+        elif ntype in {"variable_declarator", "init_declarator"}:
+            lhs = node.child_by_field_name("name") or node.child_by_field_name("declarator")
+            rhs = node.child_by_field_name("value")
+        elif ntype == "let_declaration":
+            lhs = node.child_by_field_name("pattern")
+            rhs = node.child_by_field_name("value")
+        elif ntype == "property_declaration":
+            # Kotlin: val s = expr
+            lhs = next((c for c in node.named_children if c.type == "variable_declaration"), None)
+            if lhs is not None:
+                lhs = lhs.named_children[0] if lhs.named_children else lhs
+            rhs = node.named_children[-1] if len(node.named_children) >= 2 else None
+        elif ntype in {"short_var_declaration", "assignment_statement"}:
+            lhs = node.child_by_field_name("left")
+            rhs = node.child_by_field_name("right")
+            if lhs is not None and rhs is not None:
+                lefts = lhs.named_children if lhs.type == "expression_list" else [lhs]
+                rights = rhs.named_children if rhs.type == "expression_list" else [rhs]
+                for i, lnode in enumerate(lefts):
+                    rnode = rights[i] if i < len(rights) else rights[0] if rights else None
+                    taint = self._eval_expr(rnode)
+                    self._assign(_normalize_var_key(lnode, self.lang), taint)
+                return
+            return
+        else:
+            return
+
+        if lhs is None or rhs is None:
+            return
+
+        # JS/TS JSX/DOM innerHTML / outerHTML / dangerouslySetInnerHTML assignment sinks.
+        if self.lang in {"javascript", "typescript"}:
+            lhs_txt = _node_text(lhs).strip()
+            if lhs_txt.endswith((".innerHTML", ".outerHTML")) or lhs_txt in {
+                "innerHTML",
+                "outerHTML",
+            }:
+                rhs_taint = self._eval_expr(rhs)
+                if rhs_taint:
+                    self._record_sink(self._line(lhs), lhs_txt.rsplit(".", 1)[-1], rhs_taint)
+                return
+
+        # Check augmented assignment operators (+=, .=)
+        op_node = node.child_by_field_name("operator")
+        is_aug = op_node is not None and _node_text(op_node).strip() in {"+=", ".="}
+
+        # Track PHP/Java prepared statement variables.
+        if rhs.type in {"call_expression", "method_invocation", "member_call_expression"}:
+            rcallee, _, rargs, _ = _call_target_and_args(rhs, self.lang)
+            rbare = rcallee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
+            if rbare in {"prepare", "prepareStatement"} and rargs and not self._eval_expr(rargs[0]):
+                lkey = _normalize_var_key(lhs, self.lang)
+                if lkey:
+                    self.prepared_vars.add(lkey)
+
+        # Destructuring (JS/TS object_pattern / array_pattern, Python tuple_pattern / list_pattern).
+        if lhs.type in {
+            "object_pattern",
+            "array_pattern",
+            "tuple_pattern",
+            "list_pattern",
+            "pattern_list",
+        }:
+            rhs_taint = self._eval_expr(rhs)
+            for name in self._iter_identifiers(lhs):
+                self._assign(name, rhs_taint)
+            return
+
+        # C/C++ `char *p = input;`
+        lkey = _normalize_var_key(lhs, self.lang)
+        rhs_taint = self._eval_expr(rhs)
+        if is_aug and lkey:
+            rhs_taint = self._lookup_var(lkey) | rhs_taint
+        self._assign(lkey, rhs_taint)
+
+    def _walk_stmt(self, node: Node) -> None:
+        if node.type in _COMMENT_TYPES:
+            return
+        ntype = node.type
+        if ntype in {"raise_statement", "throw_statement"}:
+            self._check_auth_text(_node_text(node))
+            return
+
+        if ntype == "unsafe_block" and self.lang == "rust":
+            self._add_unique(self.unsafe_constructs, "unsafe_block")
+            prev = self.in_unsafe
+            self.in_unsafe = True
+            for child in node.named_children:
+                self._walk_stmt(child)
+            self.in_unsafe = prev
+            return
+
+        if ntype in _IF_NODE_TYPES:
+            cond = node.child_by_field_name("condition")
+            conseq = node.child_by_field_name("consequence")
+            alt = node.child_by_field_name("alternative")
+            cond_txt = _node_text(cond)
+            found_sans, checked_vars = self._check_guard_condition(cond_txt, cond)
+            for s in found_sans:
+                self._add_unique(self.sanitizers, s)
+            if found_sans and checked_vars and self._has_early_exit(conseq):
+                if self._is_negative_guard(cond_txt):
+                    for v in checked_vars:
+                        self._assign(v, set())
+                return
+            if found_sans and checked_vars and not self._is_negative_guard(cond_txt):
+                saved = {k: set(v) for k, v in self.env.items()}
+                for v in checked_vars:
+                    self._assign(v, set())
+                if conseq is not None:
+                    self._walk_stmt(conseq)
+                self.env = saved
+                if alt is not None:
+                    self._walk_stmt(alt)
+                return
+            if conseq is not None:
+                self._walk_stmt(conseq)
+            if alt is not None:
+                self._walk_stmt(alt)
+            return
+
+        if ntype == "match_expression" and self.lang == "rust":
+            val_node = node.child_by_field_name("value")
+            body = node.child_by_field_name("body")
+            val_key = _normalize_var_key(val_node, "rust") if val_node else None
+            body_txt = _node_text(body)
+            if (
+                val_key
+                and '"' in body_txt
+                and re.search(r"_\s*=>\s*(?:return|panic!|Err)", body_txt)
+            ):
+                self._add_unique(self.sanitizers, "allowlist")
+                self._assign(val_key, set())
+            if body is not None:
+                for child in body.named_children:
+                    self._walk_stmt(child)
+            return
+
+        if ntype == "echo_statement" and self.lang == "php":
+            for child in node.named_children:
+                taint = self._eval_expr(child)
+                if taint:
+                    self._record_sink(self._line(node), "echo", taint)
+            return
+
+        if ntype == "return_statement":
+            for child in node.named_children:
+                self.to_return.update(self._eval_expr(child))
+            return
+
+        if ntype in {
+            "assignment",
+            "augmented_assignment",
+            "assignment_expression",
+            "variable_declarator",
+            "init_declarator",
+            "let_declaration",
+            "property_declaration",
+            "short_var_declaration",
+            "assignment_statement",
+        }:
+            self._walk_assignment(node)
+            return
+
+        if ntype in {
+            "lexical_declaration",
+            "variable_declaration",
+            "local_variable_declaration",
+            "declaration",
+        }:
+            for child in node.named_children:
+                if child.type in {"variable_declarator", "init_declarator"}:
+                    self._walk_assignment(child)
+                else:
+                    self._eval_expr(child)
+            return
+
+        if ntype == "expression_statement":
+            for child in node.named_children:
+                self._walk_stmt(child)
+            return
+
+        if ntype in {
+            "call_expression",
+            "call",
+            "method_invocation",
+            "function_call_expression",
+            "member_call_expression",
+            "scoped_call_expression",
+            "macro_invocation",
+            "object_creation_expression",
+            "new_expression",
+        }:
+            self._eval_call(node)
+            return
+
+        if ntype == "decorator":
+            self._check_auth_text(_node_text(node))
+            return
+
+        # Check JSX dangerouslySetInnerHTML attribute.
+        if self.lang in {"javascript", "typescript"} and ntype == "jsx_attribute":
+            txt = _node_text(node)
+            if "dangerouslySetInnerHTML" in txt:
+                taint = self._eval_expr(node)
+                if taint:
+                    self._record_sink(self._line(node), "dangerouslySetInnerHTML", taint)
+            return
+
+        for child in node.named_children:
+            self._walk_stmt(child)
+
+    def analyze_body(self, body: Node) -> MultiLangTaintResult:
+        children = [c for c in body.named_children if c.type not in _COMMENT_TYPES]
+        for idx, stmt in enumerate(children):
+            self._walk_stmt(stmt)
+            # Rust implicit tail return expression (no trailing semicolon).
+            if (
+                self.lang == "rust"
+                and idx == len(children) - 1
+                and stmt.type
+                not in {
+                    "expression_statement",
+                    "let_declaration",
+                    "return_statement",
+                    "if_expression",
+                    "match_expression",
+                    "unsafe_block",
+                }
+            ):
+                self.to_return.update(self._eval_expr(stmt))
+        return MultiLangTaintResult(
+            tainted_params_to_sink={k: sorted(v) for k, v in sorted(self.to_sink.items()) if v},
+            tainted_params_to_return=sorted(self.to_return),
+            sanitizers=self.sanitizers[:16],
+            unsafe_constructs=self.unsafe_constructs[:16],
+            sinks_reached=self.sinks_reached[:24],
+            auth_checks=self.auth_checks[:12],
+        )
+
+
+def _find_body_node(root: Node, wrapped_fn: bool) -> Node:
+    if wrapped_fn:
+        stack = [root]
+        while stack:
+            cur = stack.pop(0)
+            if cur.type in _FUNC_NODE_TYPES:
+                for field_name in _BODY_FIELD_NAMES:
+                    b = cur.child_by_field_name(field_name)
+                    if b is not None:
+                        return b
+                for child in cur.named_children:
+                    if child.type in _BLOCK_NODE_TYPES:
+                        return child
+            stack.extend(cur.named_children)
+        return root
+
+    stack = [root]
+    while stack:
+        cur = stack.pop(0)
+        if cur.type in _FUNC_NODE_TYPES:
+            for field_name in _BODY_FIELD_NAMES:
+                b = cur.child_by_field_name(field_name)
+                if b is not None:
+                    return b
+            for child in cur.named_children:
+                if child.type in _BLOCK_NODE_TYPES:
+                    return child
+        stack.extend(cur.named_children)
+    return root
+
+
+def analyze_function_taint(
+    language: str,
+    source: str,
+    param_names: list[str],
+    *,
+    callee_summaries: dict[str, Any] | None = None,
+) -> MultiLangTaintResult:
+    """Analyze intra-procedural taint flow for a function/method in any supported language."""
+    lang = _normalize_lang(language)
+    if lang is None or not source or not source.strip():
+        return MultiLangTaintResult()
+
+    root, line_offset, wrapped_fn = _parse_fragment(lang, source)
+    analyzer = _TaintAnalyzer(
+        lang=lang,
+        param_names=list(param_names),
+        line_offset=line_offset,
+        callee_summaries=callee_summaries,
+    )
+    # Inspect decorators/annotations preceding the body for auth guards.
+    for child in root.named_children:
+        if child.type in {"decorated_definition", "modifiers", "annotation", "marker_annotation"}:
+            analyzer._check_auth_text(_node_text(child))
+    body = _find_body_node(root, wrapped_fn)
+    return analyzer.analyze_body(body)
+
+
+__all__ = [
+    "MultiLangTaintResult",
+    "analyze_function_taint",
+]

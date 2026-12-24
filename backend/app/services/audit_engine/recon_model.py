@@ -7,6 +7,7 @@ entrypoint-to-sink candidate paths without LLM calls.
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict, deque
 from collections.abc import Collection
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from .intelligence._detection import TEST_PATH
 from .intelligence.indexer import excluded_path, normalized_exclude_patterns
 from .intelligence.languages import LANGUAGE_BY_SUFFIX
 from .route_matrix import extract_route_matrix
+from .vuln_db.iac_secrets import redact_secret_text
 
 MAX_ENTRYPOINTS = 100
 MAX_ROUTE_ANOMALIES = 50
@@ -26,7 +28,25 @@ MAX_DEPENDENCY_CVES = 50
 MAX_DEFENSES = 40
 MAX_CANDIDATE_PATHS = 60
 MAX_KNOWLEDGE_CARDS = 12
+MAX_IAC_FINDINGS = 80
+MAX_SECRET_FINDINGS = 80
 _MAX_HOPS = 8
+_IAC_SECRET_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "target",
+        "coverage",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
 
 _SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _PROTECTED_GUARD_STATUSES = frozenset({"explicit_authz", "authenticated_only", "router_inherited"})
@@ -96,8 +116,94 @@ def _sanitize_offline_hit(hit: dict[str, Any], root: Path) -> dict[str, Any]:
         "category": str(hit.get("category") or ""),
         "file_path": _safe_rel(hit.get("file_path"), root),
         "line": int(hit.get("line") or 1),
-        "snippet": _sanitize_text(hit.get("snippet"), root)[:240],
+        "snippet": _sanitize_text(redact_secret_text(str(hit.get("snippet") or "")), root)[:240],
         "remediation": _sanitize_text(hit.get("remediation"), root)[:300],
+        "engine": str(hit.get("engine") or "regex"),
+    }
+
+
+def _collect_iac_and_secret_paths(
+    root: Path,
+    target_set: set[str] | None,
+    exclude_tuple: tuple[str, ...],
+    max_files: int,
+) -> list[str]:
+    if not root.is_dir():
+        return []
+    if target_set is not None:
+        return [
+            rel
+            for rel in sorted(target_set)
+            if _in_scope(rel, target_set, exclude_tuple)
+            and not any(part in _IAC_SECRET_SKIP_DIRS for part in PurePosixPath(rel).parts)
+        ]
+
+    priority_iac: list[str] = []
+    regular: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        kept: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in _IAC_SECRET_SKIP_DIRS:
+                continue
+            child = current / dirname
+            if child.is_symlink():
+                continue
+            rel_dir = child.relative_to(root).as_posix()
+            if exclude_tuple and excluded_path(rel_dir, exclude_tuple):
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+
+        for filename in sorted(filenames):
+            fpath = current / filename
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            rel_posix = _safe_rel(fpath.relative_to(root).as_posix(), root)
+            if not rel_posix or not _in_scope(rel_posix, target_set, exclude_tuple):
+                continue
+            lower_rel = rel_posix.lower()
+            lower_name = filename.lower()
+            is_iac_hint = (
+                lower_name == "dockerfile"
+                or lower_name.startswith(("dockerfile.", "docker-compose", "compose"))
+                or lower_name.endswith((".dockerfile", ".tf", ".yml", ".yaml"))
+                or ".github/workflows/" in lower_rel
+            )
+            if is_iac_hint:
+                priority_iac.append(rel_posix)
+            elif len(regular) < max(1, max_files):
+                regular.append(rel_posix)
+    return [*priority_iac, *regular]
+
+
+def _sanitize_iac_finding(item: dict[str, Any], root: Path) -> dict[str, Any]:
+    return {
+        "rule_id": str(item.get("rule_id") or ""),
+        "title": _sanitize_text(item.get("title"), root)[:200],
+        "cwe_id": item.get("cwe_id"),
+        "severity": str(item.get("severity") or "medium").lower(),
+        "category": str(item.get("category") or ""),
+        "file_path": _safe_rel(item.get("file_path"), root),
+        "line": int(item.get("line") or 1),
+        "snippet": _sanitize_text(item.get("snippet"), root)[:200],
+        "remediation": _sanitize_text(item.get("remediation"), root)[:280],
+    }
+
+
+def _sanitize_secret_finding(item: dict[str, Any], root: Path) -> dict[str, Any]:
+    return {
+        "rule_id": str(item.get("rule_id") or ""),
+        "title": _sanitize_text(item.get("title"), root)[:200],
+        "cwe_id": item.get("cwe_id") or "CWE-798",
+        "severity": str(item.get("severity") or "high").lower(),
+        "category": "secrets",
+        "file_path": _safe_rel(item.get("file_path"), root),
+        "line": int(item.get("line") or 1),
+        "match_preview": _sanitize_text(item.get("match_preview"), root)[:64],
+        "entropy": item.get("entropy"),
+        "snippet": _sanitize_text(item.get("snippet"), root)[:200],
+        "remediation": _sanitize_text(item.get("remediation"), root)[:280],
     }
 
 
@@ -399,7 +505,7 @@ def build_recon_model(
                 "name": name,
                 "file_path": rel,
                 "line": int(line),
-                "scope": _sanitize_text(scope, root)[:160],
+                "scope": _sanitize_text(redact_secret_text(scope), root)[:160],
             }
         )
 
@@ -462,7 +568,27 @@ def build_recon_model(
         if (sanitized := _sanitize_card(card, root))
     ]
 
-    # 8. Correlate entrypoints to offline hits (bounded candidate paths).
+    # 8. IaC misconfiguration and redacted secret scan (kept separate from board.signals).
+    from .vuln_db.iac_secrets import scan_iac_and_secrets
+
+    iac_secret_paths = _collect_iac_and_secret_paths(root, target_set, exclude_tuple, max_files)
+    raw_iac, raw_secrets = scan_iac_and_secrets(
+        root, iac_secret_paths, max_findings=MAX_IAC_FINDINGS
+    )
+    iac_findings = [
+        sanitized
+        for item in raw_iac
+        if (sanitized := _sanitize_iac_finding(item, root))["file_path"]
+        and _in_scope(sanitized["file_path"], target_set, exclude_tuple)
+    ]
+    secret_findings = [
+        sanitized
+        for item in raw_secrets
+        if (sanitized := _sanitize_secret_finding(item, root))["file_path"]
+        and _in_scope(sanitized["file_path"], target_set, exclude_tuple)
+    ]
+
+    # 9. Correlate entrypoints to offline hits (bounded candidate paths).
     entrypoint_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for ep in all_entrypoints:
         entrypoint_by_file[ep["file_path"]].append(ep)
@@ -502,6 +628,8 @@ def build_recon_model(
             "cve_hits_count": len(all_cves),
             "defenses_count": len(all_defenses),
             "candidate_paths_count": len(all_paths),
+            "iac_findings_count": len(iac_findings),
+            "secret_findings_count": len(secret_findings),
         },
         "entrypoints": all_entrypoints[:MAX_ENTRYPOINTS],
         "route_anomalies": all_anomalies[:MAX_ROUTE_ANOMALIES],
@@ -510,6 +638,8 @@ def build_recon_model(
         "defenses": all_defenses[:MAX_DEFENSES],
         "candidate_paths": all_paths[:MAX_CANDIDATE_PATHS],
         "matched_knowledge_cards": matched_cards[:MAX_KNOWLEDGE_CARDS],
+        "iac_findings": iac_findings[:MAX_IAC_FINDINGS],
+        "secret_findings": secret_findings[:MAX_SECRET_FINDINGS],
     }
 
 
@@ -560,7 +690,9 @@ def format_recon_prompt_context(
             f"Offline hits: {summary.get('offline_hits_count', 0)}, "
             f"CVEs: {summary.get('cve_hits_count', 0)}, "
             f"Defenses: {summary.get('defenses_count', 0)}, "
-            f"Candidate paths: {summary.get('candidate_paths_count', 0)}"
+            f"Candidate paths: {summary.get('candidate_paths_count', 0)}, "
+            f"IaC: {summary.get('iac_findings_count', 0)}, "
+            f"Secrets: {summary.get('secret_findings_count', 0)}"
         ),
     ]
 
@@ -636,6 +768,28 @@ def format_recon_prompt_context(
             guidance = card.get("remediation") or card.get("summary") or card.get("check") or ""
             suffix = f" ({cwe})" if cwe else ""
             lines.append(f"- {title}{suffix}: {str(guidance)[:140]}")
+
+    iac_items = _prioritize_for_targets(
+        list(recon_model.get("iac_findings") or ()), targets, ("file_path",), 6
+    )
+    if iac_items:
+        lines.append("\n### IaC Misconfigurations")
+        for item in iac_items:
+            lines.append(
+                f"- [{str(item.get('severity', '')).upper()}] {item.get('file_path')}:{item.get('line')} "
+                f"{item.get('rule_id')}: {item.get('title')}"
+            )
+
+    secret_items = _prioritize_for_targets(
+        list(recon_model.get("secret_findings") or ()), targets, ("file_path",), 6
+    )
+    if secret_items:
+        lines.append("\n### Redacted Secret Findings")
+        for item in secret_items:
+            lines.append(
+                f"- [{str(item.get('severity', '')).upper()}] {item.get('file_path')}:{item.get('line')} "
+                f"{item.get('rule_id')} ({item.get('match_preview') or '****'})"
+            )
 
     text = "\n".join(lines).strip()
     if len(text) <= max_chars:

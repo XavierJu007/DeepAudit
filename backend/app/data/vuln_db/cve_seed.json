@@ -2,776 +2,4734 @@
   "advisories": [
     {
       "id": "CVE-2021-44228",
-      "aliases": ["GHSA-jfh8-c2jp-5v3q"],
+      "aliases": [
+        "GHSA-jfh8-c2jp-5v3q"
+      ],
       "ecosystem": "Maven",
       "package": "org.apache.logging.log4j:log4j-core",
-      "affected_ranges": [{"introduced": "2.0", "fixed": "2.15.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "2.0",
+          "fixed": "2.15.0"
+        }
+      ],
       "fixed_version": "2.17.1",
       "severity": "critical",
       "cvss": 10.0,
-      "cwe_ids": ["CWE-502", "CWE-917"],
+      "cwe_ids": [
+        "CWE-502",
+        "CWE-917"
+      ],
       "summary": "Apache Log4j2 JNDI lookup injection (Log4Shell) allows unauthenticated remote code execution.",
       "remediation": "Upgrade log4j-core to 2.17.1 or later."
     },
     {
       "id": "CVE-2021-45046",
-      "aliases": ["GHSA-7rjr-3q55-vv33"],
+      "aliases": [
+        "GHSA-7rjr-3q55-vv33"
+      ],
       "ecosystem": "Maven",
       "package": "org.apache.logging.log4j:log4j-core",
-      "affected_ranges": [{"introduced": "2.0", "fixed": "2.16.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "2.0",
+          "fixed": "2.16.0"
+        }
+      ],
       "fixed_version": "2.16.0",
       "severity": "critical",
       "cvss": 9.0,
-      "cwe_ids": ["CWE-502"],
+      "cwe_ids": [
+        "CWE-502"
+      ],
       "summary": "Incomplete fix for CVE-2021-44228 in Log4j2 2.15.0 allows Thread Context Lookup RCE/DoS.",
       "remediation": "Upgrade log4j-core to 2.17.1 or later."
     },
     {
       "id": "CVE-2022-22965",
-      "aliases": ["GHSA-36p3-wjmg-h94x"],
+      "aliases": [
+        "GHSA-36p3-wjmg-h94x"
+      ],
       "ecosystem": "Maven",
       "package": "org.springframework:spring-beans",
       "affected_ranges": [
-        {"introduced": "5.3.0", "fixed": "5.3.18"},
-        {"introduced": "5.2.0", "fixed": "5.2.20"}
+        {
+          "introduced": "5.3.0",
+          "fixed": "5.3.18"
+        },
+        {
+          "introduced": "5.2.0",
+          "fixed": "5.2.20"
+        }
       ],
       "fixed_version": "5.3.18",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-94"],
+      "cwe_ids": [
+        "CWE-94"
+      ],
       "summary": "Spring Framework RCE via Data Binding on JDK 9+ (Spring4Shell).",
       "remediation": "Upgrade Spring Framework to 5.3.18+ or 5.2.20+."
     },
     {
       "id": "CVE-2022-42889",
-      "aliases": ["GHSA-599f-7c49-w659"],
+      "aliases": [
+        "GHSA-599f-7c49-w659"
+      ],
       "ecosystem": "Maven",
       "package": "org.apache.commons:commons-text",
-      "affected_ranges": [{"introduced": "1.5", "fixed": "1.10.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "1.5",
+          "fixed": "1.10.0"
+        }
+      ],
       "fixed_version": "1.10.0",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-94"],
+      "cwe_ids": [
+        "CWE-94"
+      ],
       "summary": "Apache Commons Text StringSubstitutor variable interpolation RCE (Text4Shell).",
       "remediation": "Upgrade org.apache.commons:commons-text to 1.10.0 or later."
     },
     {
       "id": "CVE-2022-42003",
-      "aliases": ["GHSA-jjjh-jjxp-wpff"],
+      "aliases": [
+        "GHSA-jjjh-jjxp-wpff"
+      ],
       "ecosystem": "Maven",
       "package": "com.fasterxml.jackson.core:jackson-databind",
-      "affected_ranges": [{"introduced": "2.0.0", "fixed": "2.13.4.2"}],
+      "affected_ranges": [
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.13.4.2"
+        }
+      ],
       "fixed_version": "2.13.4.2",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-502"],
+      "cwe_ids": [
+        "CWE-502"
+      ],
       "summary": "Resource exhaustion via deeply nested JSON arrays in jackson-databind.",
       "remediation": "Upgrade jackson-databind to 2.13.4.2 or later."
     },
     {
       "id": "CVE-2020-36518",
-      "aliases": ["GHSA-57j2-w4cx-62h2"],
+      "aliases": [
+        "GHSA-57j2-w4cx-62h2"
+      ],
       "ecosystem": "Maven",
       "package": "com.fasterxml.jackson.core:jackson-databind",
-      "affected_ranges": [{"introduced": "2.0.0", "fixed": "2.13.2.1"}],
+      "affected_ranges": [
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.13.2.1"
+        }
+      ],
       "fixed_version": "2.13.2.1",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-787"],
+      "cwe_ids": [
+        "CWE-787"
+      ],
       "summary": "Java StackOverflow exception and DoS in jackson-databind with deeply nested input.",
       "remediation": "Upgrade jackson-databind to 2.13.2.1 or later."
     },
     {
       "id": "CVE-2022-25845",
-      "aliases": ["GHSA-pv8c-p6j9-v35x"],
+      "aliases": [
+        "GHSA-pv8c-p6j9-v35x"
+      ],
       "ecosystem": "Maven",
       "package": "com.alibaba:fastjson",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.2.83"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.2.83"
+        }
+      ],
       "fixed_version": "1.2.83",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-502"],
+      "cwe_ids": [
+        "CWE-502"
+      ],
       "summary": "Fastjson AutoType deserialization bypass enables remote code execution.",
       "remediation": "Upgrade fastjson to 1.2.83+ (or migrate to fastjson2 / Jackson)."
     },
     {
       "id": "CVE-2022-1471",
-      "aliases": ["GHSA-mjmj-j48q-9wg2"],
+      "aliases": [
+        "GHSA-mjmj-j48q-9wg2"
+      ],
       "ecosystem": "Maven",
       "package": "org.yaml:snakeyaml",
-      "affected_ranges": [{"introduced": "0", "fixed": "2.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.0"
+        }
+      ],
       "fixed_version": "2.0",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-502"],
+      "cwe_ids": [
+        "CWE-502"
+      ],
       "summary": "SnakeYAML Constructor allows arbitrary class instantiation during YAML parsing.",
       "remediation": "Upgrade org.yaml:snakeyaml to 2.0+ or use SafeConstructor."
     },
     {
       "id": "CVE-2023-20861",
-      "aliases": ["GHSA-3355-3x93-355q"],
+      "aliases": [
+        "GHSA-3355-3x93-355q"
+      ],
       "ecosystem": "Maven",
       "package": "org.springframework:spring-expression",
       "affected_ranges": [
-        {"introduced": "6.0.0", "fixed": "6.0.7"},
-        {"introduced": "5.3.0", "fixed": "5.3.26"}
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.0.7"
+        },
+        {
+          "introduced": "5.3.0",
+          "fixed": "5.3.26"
+        }
       ],
       "fixed_version": "6.0.7",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "Spring Expression Language (SpEL) specially crafted expression causes denial of service.",
       "remediation": "Upgrade spring-expression to 6.0.7+ or 5.3.26+."
     },
     {
       "id": "CVE-2023-34034",
-      "aliases": ["GHSA-f83x-345q-v7ff"],
+      "aliases": [
+        "GHSA-f83x-345q-v7ff"
+      ],
       "ecosystem": "Maven",
       "package": "org.springframework.security:spring-security-webflux",
       "affected_ranges": [
-        {"introduced": "6.1.0", "fixed": "6.1.2"},
-        {"introduced": "6.0.0", "fixed": "6.0.5"}
+        {
+          "introduced": "6.1.0",
+          "fixed": "6.1.2"
+        },
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.0.5"
+        }
       ],
       "fixed_version": "6.1.2",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-863"],
+      "cwe_ids": [
+        "CWE-863"
+      ],
       "summary": "Spring Security WebFlux wildcard authorization bypass with double-slash/relative path mismatch.",
       "remediation": "Upgrade spring-security-webflux to 6.1.2+ or 6.0.5+."
     },
     {
       "id": "CVE-2020-14343",
-      "aliases": ["GHSA-8q59-q68h-6hv4"],
+      "aliases": [
+        "GHSA-8q59-q68h-6hv4"
+      ],
       "ecosystem": "PyPI",
       "package": "pyyaml",
-      "affected_ranges": [{"introduced": "0", "fixed": "5.4"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "5.4"
+        }
+      ],
       "fixed_version": "5.4",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-502"],
+      "cwe_ids": [
+        "CWE-502"
+      ],
       "summary": "PyYAML FullLoader allows arbitrary code execution via crafted YAML tags.",
       "remediation": "Upgrade pyyaml to 5.4+ and prefer yaml.safe_load()."
     },
     {
       "id": "CVE-2023-32681",
-      "aliases": ["GHSA-j8r2-6x86-q33q"],
+      "aliases": [
+        "GHSA-j8r2-6x86-q33q"
+      ],
       "ecosystem": "PyPI",
       "package": "requests",
-      "affected_ranges": [{"introduced": "2.3.0", "fixed": "2.31.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "2.3.0",
+          "fixed": "2.31.0"
+        }
+      ],
       "fixed_version": "2.31.0",
       "severity": "medium",
       "cvss": 6.1,
-      "cwe_ids": ["CWE-200"],
+      "cwe_ids": [
+        "CWE-200"
+      ],
       "summary": "Requests leaks Proxy-Authorization headers to destination servers on redirects.",
       "remediation": "Upgrade requests to 2.31.0 or later."
     },
     {
       "id": "CVE-2024-35195",
-      "aliases": ["GHSA-9wx4-h78v-vm56"],
+      "aliases": [
+        "GHSA-9wx4-h78v-vm56"
+      ],
       "ecosystem": "PyPI",
       "package": "requests",
-      "affected_ranges": [{"introduced": "0", "fixed": "2.32.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.32.0"
+        }
+      ],
       "fixed_version": "2.32.0",
       "severity": "medium",
       "cvss": 5.6,
-      "cwe_ids": ["CWE-295"],
+      "cwe_ids": [
+        "CWE-295"
+      ],
       "summary": "Requests Session may skip TLS verification on subsequent requests after verify=False.",
       "remediation": "Upgrade requests to 2.32.0 or later."
     },
     {
       "id": "CVE-2024-22195",
-      "aliases": ["GHSA-h5c8-rqwp-cp95"],
+      "aliases": [
+        "GHSA-h5c8-rqwp-cp95"
+      ],
       "ecosystem": "PyPI",
       "package": "jinja2",
-      "affected_ranges": [{"introduced": "0", "fixed": "3.1.3"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.3"
+        }
+      ],
       "fixed_version": "3.1.3",
       "severity": "medium",
       "cvss": 6.1,
-      "cwe_ids": ["CWE-79"],
+      "cwe_ids": [
+        "CWE-79"
+      ],
       "summary": "Jinja2 xmlattr filter allows HTML attribute injection via spaces in attribute keys.",
       "remediation": "Upgrade jinja2 to 3.1.3 or later."
     },
     {
       "id": "CVE-2024-34064",
-      "aliases": ["GHSA-h75v-3vvj-5mfj"],
+      "aliases": [
+        "GHSA-h75v-3vvj-5mfj"
+      ],
       "ecosystem": "PyPI",
       "package": "jinja2",
-      "affected_ranges": [{"introduced": "0", "fixed": "3.1.4"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.4"
+        }
+      ],
       "fixed_version": "3.1.4",
       "severity": "medium",
       "cvss": 6.1,
-      "cwe_ids": ["CWE-79"],
+      "cwe_ids": [
+        "CWE-79"
+      ],
       "summary": "Jinja2 xmlattr filter accepts keys with non-attribute characters enabling XSS.",
       "remediation": "Upgrade jinja2 to 3.1.4 or later."
     },
     {
       "id": "CVE-2023-30861",
-      "aliases": ["GHSA-m2qf-hxjv-5gpq"],
+      "aliases": [
+        "GHSA-m2qf-hxjv-5gpq"
+      ],
       "ecosystem": "PyPI",
       "package": "flask",
-      "affected_ranges": [{"introduced": "0", "fixed": "2.3.2"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.3.2"
+        }
+      ],
       "fixed_version": "2.3.2",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-539"],
+      "cwe_ids": [
+        "CWE-539"
+      ],
       "summary": "Flask may disclose permanent session cookie when Vary: Cookie header is omitted.",
       "remediation": "Upgrade flask to 2.3.2 or later."
     },
     {
       "id": "CVE-2024-42005",
-      "aliases": ["GHSA-8f57-f6h7-8687"],
+      "aliases": [
+        "GHSA-8f57-f6h7-8687"
+      ],
       "ecosystem": "PyPI",
       "package": "django",
       "affected_ranges": [
-        {"introduced": "5.0", "fixed": "5.0.8"},
-        {"introduced": "4.2", "fixed": "4.2.15"}
+        {
+          "introduced": "5.0",
+          "fixed": "5.0.8"
+        },
+        {
+          "introduced": "4.2",
+          "fixed": "4.2.15"
+        }
       ],
       "fixed_version": "4.2.15",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-89"],
+      "cwe_ids": [
+        "CWE-89"
+      ],
       "summary": "Django QuerySet.values() and values_list() SQL injection via crafted JSON field keys.",
       "remediation": "Upgrade Django to 5.0.8+ or 4.2.15+."
     },
     {
       "id": "CVE-2023-41164",
-      "aliases": ["GHSA-984p-879j-w539"],
+      "aliases": [
+        "GHSA-984p-879j-w539"
+      ],
       "ecosystem": "PyPI",
       "package": "django",
       "affected_ranges": [
-        {"introduced": "4.2", "fixed": "4.2.5"},
-        {"introduced": "3.2", "fixed": "3.2.21"}
+        {
+          "introduced": "4.2",
+          "fixed": "4.2.5"
+        },
+        {
+          "introduced": "3.2",
+          "fixed": "3.2.21"
+        }
       ],
       "fixed_version": "4.2.5",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "Django encoding.uri_to_iri() DoS via inputs containing excessive Unicode characters.",
       "remediation": "Upgrade Django to 4.2.5+ or 3.2.21+."
     },
     {
       "id": "CVE-2024-28219",
-      "aliases": ["GHSA-44wm-f244-xhp3"],
+      "aliases": [
+        "GHSA-44wm-f244-xhp3"
+      ],
       "ecosystem": "PyPI",
       "package": "pillow",
-      "affected_ranges": [{"introduced": "0", "fixed": "10.3.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "10.3.0"
+        }
+      ],
       "fixed_version": "10.3.0",
       "severity": "high",
       "cvss": 7.8,
-      "cwe_ids": ["CWE-120"],
+      "cwe_ids": [
+        "CWE-120"
+      ],
       "summary": "Pillow buffer overflow in _imagingcms.c when handling crafted ICC profiles.",
       "remediation": "Upgrade pillow to 10.3.0 or later."
     },
     {
       "id": "CVE-2023-50447",
-      "aliases": ["GHSA-3f63-hfp8-52jq"],
+      "aliases": [
+        "GHSA-3f63-hfp8-52jq"
+      ],
       "ecosystem": "PyPI",
       "package": "pillow",
-      "affected_ranges": [{"introduced": "0", "fixed": "10.2.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "10.2.0"
+        }
+      ],
       "fixed_version": "10.2.0",
       "severity": "high",
       "cvss": 8.1,
-      "cwe_ids": ["CWE-94"],
+      "cwe_ids": [
+        "CWE-94"
+      ],
       "summary": "Pillow ImageMath.eval arbitrary code execution via environment parameter.",
       "remediation": "Upgrade pillow to 10.2.0 or later."
     },
     {
       "id": "CVE-2024-24762",
-      "aliases": ["GHSA-2jv5-9r88-3w3p"],
+      "aliases": [
+        "GHSA-2jv5-9r88-3w3p"
+      ],
       "ecosystem": "PyPI",
       "package": "python-multipart",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.0.7"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.0.7"
+        }
+      ],
       "fixed_version": "0.0.7",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-1333"],
+      "cwe_ids": [
+        "CWE-1333"
+      ],
       "summary": "python-multipart ReDoS in Content-Type header parsing affecting FastAPI/Starlette.",
       "remediation": "Upgrade python-multipart to 0.0.7 or later."
     },
     {
       "id": "CVE-2024-47874",
-      "aliases": ["GHSA-f96h-pmfr-66vw"],
+      "aliases": [
+        "GHSA-f96h-pmfr-66vw"
+      ],
       "ecosystem": "PyPI",
       "package": "starlette",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.40.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.40.0"
+        }
+      ],
       "fixed_version": "0.40.0",
       "severity": "high",
       "cvss": 8.7,
-      "cwe_ids": ["CWE-770"],
+      "cwe_ids": [
+        "CWE-770"
+      ],
       "summary": "Starlette unbounded multipart form parsing allows memory exhaustion DoS.",
       "remediation": "Upgrade starlette to 0.40.0 or later."
     },
     {
       "id": "CVE-2023-43804",
-      "aliases": ["GHSA-v845-jxx5-vc9f"],
+      "aliases": [
+        "GHSA-v845-jxx5-vc9f"
+      ],
       "ecosystem": "PyPI",
       "package": "urllib3",
       "affected_ranges": [
-        {"introduced": "2.0.0", "fixed": "2.0.7"},
-        {"introduced": "0", "fixed": "1.26.17"}
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.0.7"
+        },
+        {
+          "introduced": "0",
+          "fixed": "1.26.17"
+        }
       ],
       "fixed_version": "2.0.7",
       "severity": "high",
       "cvss": 8.1,
-      "cwe_ids": ["CWE-200"],
+      "cwe_ids": [
+        "CWE-200"
+      ],
       "summary": "urllib3 does not strip Cookie headers on cross-origin HTTP redirects.",
       "remediation": "Upgrade urllib3 to 2.0.7+ or 1.26.17+."
     },
     {
       "id": "CVE-2024-37891",
-      "aliases": ["GHSA-34jh-p97f-mpxf"],
+      "aliases": [
+        "GHSA-34jh-p97f-mpxf"
+      ],
       "ecosystem": "PyPI",
       "package": "urllib3",
       "affected_ranges": [
-        {"introduced": "2.0.0", "fixed": "2.2.2"},
-        {"introduced": "0", "fixed": "1.26.19"}
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.2.2"
+        },
+        {
+          "introduced": "0",
+          "fixed": "1.26.19"
+        }
       ],
       "fixed_version": "2.2.2",
       "severity": "medium",
       "cvss": 4.4,
-      "cwe_ids": ["CWE-200"],
+      "cwe_ids": [
+        "CWE-200"
+      ],
       "summary": "urllib3 fails to strip Proxy-Authorization header on cross-origin redirects.",
       "remediation": "Upgrade urllib3 to 2.2.2+ or 1.26.19+."
     },
     {
       "id": "CVE-2023-49083",
-      "aliases": ["GHSA-jfhm-5ghh-2f97"],
+      "aliases": [
+        "GHSA-jfhm-5ghh-2f97"
+      ],
       "ecosystem": "PyPI",
       "package": "cryptography",
-      "affected_ranges": [{"introduced": "0", "fixed": "41.0.6"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "41.0.6"
+        }
+      ],
       "fixed_version": "41.0.6",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-476"],
+      "cwe_ids": [
+        "CWE-476"
+      ],
       "summary": "cryptography NULL pointer dereference when loading crafted PKCS7 certificates.",
       "remediation": "Upgrade cryptography to 41.0.6 or later."
     },
     {
       "id": "CVE-2024-34069",
-      "aliases": ["GHSA-2g68-c3qc-8985"],
+      "aliases": [
+        "GHSA-2g68-c3qc-8985"
+      ],
       "ecosystem": "PyPI",
       "package": "werkzeug",
-      "affected_ranges": [{"introduced": "0", "fixed": "3.0.3"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.0.3"
+        }
+      ],
       "fixed_version": "3.0.3",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-94"],
+      "cwe_ids": [
+        "CWE-94"
+      ],
       "summary": "Werkzeug interactive debugger PIN/CSRF bypass enables RCE when debug mode is reachable.",
       "remediation": "Upgrade werkzeug to 3.0.3+ and never expose debug mode in production."
     },
     {
       "id": "CVE-2024-3651",
-      "aliases": ["GHSA-jjg7-2v4v-x38h"],
+      "aliases": [
+        "GHSA-jjg7-2v4v-x38h"
+      ],
       "ecosystem": "PyPI",
       "package": "idna",
-      "affected_ranges": [{"introduced": "0", "fixed": "3.7"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.7"
+        }
+      ],
       "fixed_version": "3.7",
       "severity": "medium",
       "cvss": 6.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "idna.encode() quadratic complexity allows resource exhaustion DoS via crafted domain names.",
       "remediation": "Upgrade idna to 3.7 or later."
     },
     {
       "id": "CVE-2019-7548",
-      "aliases": ["GHSA-7344-r3v5-652w"],
+      "aliases": [
+        "GHSA-7344-r3v5-652w"
+      ],
       "ecosystem": "PyPI",
       "package": "sqlalchemy",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.2.18"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.2.18"
+        }
+      ],
       "fixed_version": "1.2.18",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-89"],
+      "cwe_ids": [
+        "CWE-89"
+      ],
       "summary": "SQLAlchemy group_by parameter SQL injection when given unvalidated user input.",
       "remediation": "Upgrade SQLAlchemy to 1.2.18+ (2.x recommended) and allow-list dynamic columns."
     },
     {
       "id": "CVE-2023-48795",
-      "aliases": ["GHSA-45x7-px36-x8w8"],
+      "aliases": [
+        "GHSA-45x7-px36-x8w8"
+      ],
       "ecosystem": "PyPI",
       "package": "paramiko",
-      "affected_ranges": [{"introduced": "0", "fixed": "3.4.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.4.0"
+        }
+      ],
       "fixed_version": "3.4.0",
       "severity": "medium",
       "cvss": 5.9,
-      "cwe_ids": ["CWE-354"],
+      "cwe_ids": [
+        "CWE-354"
+      ],
       "summary": "SSH prefix truncation attack (Terrapin) weakens integrity of SSH handshake extensions.",
       "remediation": "Upgrade paramiko to 3.4.0 or later."
     },
     {
       "id": "CVE-2021-23337",
-      "aliases": ["GHSA-35jh-r3h4-6jhm"],
+      "aliases": [
+        "GHSA-35jh-r3h4-6jhm"
+      ],
       "ecosystem": "npm",
       "package": "lodash",
-      "affected_ranges": [{"introduced": "0", "fixed": "4.17.21"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.17.21"
+        }
+      ],
       "fixed_version": "4.17.21",
       "severity": "high",
       "cvss": 7.2,
-      "cwe_ids": ["CWE-94"],
+      "cwe_ids": [
+        "CWE-94"
+      ],
       "summary": "Lodash template() command injection via crafted variable option.",
       "remediation": "Upgrade lodash to 4.17.21 or later."
     },
     {
       "id": "CVE-2020-8203",
-      "aliases": ["GHSA-p6mc-m468-83gw"],
+      "aliases": [
+        "GHSA-p6mc-m468-83gw"
+      ],
       "ecosystem": "npm",
       "package": "lodash",
-      "affected_ranges": [{"introduced": "0", "fixed": "4.17.19"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.17.19"
+        }
+      ],
       "fixed_version": "4.17.19",
       "severity": "high",
       "cvss": 7.4,
-      "cwe_ids": ["CWE-1321"],
+      "cwe_ids": [
+        "CWE-1321"
+      ],
       "summary": "Lodash zipObjectDeep prototype pollution allows modifying Object.prototype.",
       "remediation": "Upgrade lodash to 4.17.19 or later (4.17.21 recommended)."
     },
     {
       "id": "CVE-2023-45857",
-      "aliases": ["GHSA-wf5p-g6vw-rhxx"],
+      "aliases": [
+        "GHSA-wf5p-g6vw-rhxx"
+      ],
       "ecosystem": "npm",
       "package": "axios",
-      "affected_ranges": [{"introduced": "0.8.1", "fixed": "1.6.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0.8.1",
+          "fixed": "1.6.0"
+        }
+      ],
       "fixed_version": "1.6.0",
       "severity": "medium",
       "cvss": 6.5,
-      "cwe_ids": ["CWE-352"],
+      "cwe_ids": [
+        "CWE-352"
+      ],
       "summary": "Axios inadvertently leaks XSRF-TOKEN cookie values to third-party origins.",
       "remediation": "Upgrade axios to 1.6.0 or later."
     },
     {
       "id": "CVE-2024-39338",
-      "aliases": ["GHSA-8hc4-vh64-cxmj"],
+      "aliases": [
+        "GHSA-8hc4-vh64-cxmj"
+      ],
       "ecosystem": "npm",
       "package": "axios",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.7.4"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.7.4"
+        }
+      ],
       "fixed_version": "1.7.4",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-918"],
+      "cwe_ids": [
+        "CWE-918"
+      ],
       "summary": "Axios protocol-relative URL handling enables SSRF and credential leakage.",
       "remediation": "Upgrade axios to 1.7.4 or later."
     },
     {
       "id": "CVE-2024-29041",
-      "aliases": ["GHSA-rv95-896h-c2vc"],
+      "aliases": [
+        "GHSA-rv95-896h-c2vc"
+      ],
       "ecosystem": "npm",
       "package": "express",
-      "affected_ranges": [{"introduced": "0", "fixed": "4.19.2"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.19.2"
+        }
+      ],
       "fixed_version": "4.19.2",
       "severity": "medium",
       "cvss": 6.1,
-      "cwe_ids": ["CWE-601"],
+      "cwe_ids": [
+        "CWE-601"
+      ],
       "summary": "Express res.redirect() open redirect bypass using malformed URLs.",
       "remediation": "Upgrade express to 4.19.2 or later."
     },
     {
       "id": "CVE-2022-23529",
-      "aliases": ["GHSA-27h2-hvpr-p74q"],
+      "aliases": [
+        "GHSA-27h2-hvpr-p74q"
+      ],
       "ecosystem": "npm",
       "package": "jsonwebtoken",
-      "affected_ranges": [{"introduced": "0", "fixed": "9.0.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "9.0.0"
+        }
+      ],
       "fixed_version": "9.0.0",
       "severity": "high",
       "cvss": 7.6,
-      "cwe_ids": ["CWE-20"],
+      "cwe_ids": [
+        "CWE-20"
+      ],
       "summary": "jsonwebtoken insecure secretOrPublicKey handling can allow arbitrary code execution.",
       "remediation": "Upgrade jsonwebtoken to 9.0.0 or later."
     },
     {
       "id": "CVE-2024-34351",
-      "aliases": ["GHSA-fr5h-rqp8-mj6g"],
+      "aliases": [
+        "GHSA-fr5h-rqp8-mj6g"
+      ],
       "ecosystem": "npm",
       "package": "next",
-      "affected_ranges": [{"introduced": "13.4.0", "fixed": "14.1.1"}],
+      "affected_ranges": [
+        {
+          "introduced": "13.4.0",
+          "fixed": "14.1.1"
+        }
+      ],
       "fixed_version": "14.1.1",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-918"],
+      "cwe_ids": [
+        "CWE-918"
+      ],
       "summary": "Next.js Server Actions SSRF via forged Host header redirects.",
       "remediation": "Upgrade next to 14.1.1 or later."
     },
     {
       "id": "CVE-2021-44906",
-      "aliases": ["GHSA-xvch-5gv4-984h"],
+      "aliases": [
+        "GHSA-xvch-5gv4-984h"
+      ],
       "ecosystem": "npm",
       "package": "minimist",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.2.6"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.2.6"
+        }
+      ],
       "fixed_version": "1.2.6",
       "severity": "critical",
       "cvss": 9.8,
-      "cwe_ids": ["CWE-1321"],
+      "cwe_ids": [
+        "CWE-1321"
+      ],
       "summary": "minimist prototype pollution via crafted CLI flag keys.",
       "remediation": "Upgrade minimist to 1.2.6 or later."
     },
     {
       "id": "CVE-2022-25883",
-      "aliases": ["GHSA-c2qf-rxjj-qqgw"],
+      "aliases": [
+        "GHSA-c2qf-rxjj-qqgw"
+      ],
       "ecosystem": "npm",
       "package": "semver",
       "affected_ranges": [
-        {"introduced": "7.0.0", "fixed": "7.5.2"},
-        {"introduced": "6.0.0", "fixed": "6.3.1"},
-        {"introduced": "0", "fixed": "5.7.2"}
+        {
+          "introduced": "7.0.0",
+          "fixed": "7.5.2"
+        },
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.3.1"
+        },
+        {
+          "introduced": "0",
+          "fixed": "5.7.2"
+        }
       ],
       "fixed_version": "7.5.2",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-1333"],
+      "cwe_ids": [
+        "CWE-1333"
+      ],
       "summary": "semver Regular Expression Denial of Service (ReDoS) on untrusted version strings.",
       "remediation": "Upgrade semver to 7.5.2+, 6.3.1+, or 5.7.2+."
     },
     {
       "id": "CVE-2022-24999",
-      "aliases": ["GHSA-hrpp-h998-j3pp"],
+      "aliases": [
+        "GHSA-hrpp-h998-j3pp"
+      ],
       "ecosystem": "npm",
       "package": "qs",
-      "affected_ranges": [{"introduced": "6.0.0", "fixed": "6.10.3"}],
+      "affected_ranges": [
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.10.3"
+        }
+      ],
       "fixed_version": "6.10.3",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-1321"],
+      "cwe_ids": [
+        "CWE-1321"
+      ],
       "summary": "qs prototype pollution allows crashing Express apps via __proto__ query parameter.",
       "remediation": "Upgrade qs to 6.10.3 or later."
     },
     {
       "id": "CVE-2024-4068",
-      "aliases": ["GHSA-grv7-fg5c-xmjg"],
+      "aliases": [
+        "GHSA-grv7-fg5c-xmjg"
+      ],
       "ecosystem": "npm",
       "package": "braces",
-      "affected_ranges": [{"introduced": "0", "fixed": "3.0.3"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.0.3"
+        }
+      ],
       "fixed_version": "3.0.3",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "braces unbounded expansion causes memory exhaustion DoS on malicious glob patterns.",
       "remediation": "Upgrade braces to 3.0.3 or later."
     },
     {
       "id": "CVE-2023-26136",
-      "aliases": ["GHSA-72xf-g2v4-qvf3"],
+      "aliases": [
+        "GHSA-72xf-g2v4-qvf3"
+      ],
       "ecosystem": "npm",
       "package": "tough-cookie",
-      "affected_ranges": [{"introduced": "0", "fixed": "4.1.3"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.1.3"
+        }
+      ],
       "fixed_version": "4.1.3",
       "severity": "medium",
       "cvss": 6.5,
-      "cwe_ids": ["CWE-1321"],
+      "cwe_ids": [
+        "CWE-1321"
+      ],
       "summary": "tough-cookie prototype pollution when parsing cookies with __proto__ domain keys.",
       "remediation": "Upgrade tough-cookie to 4.1.3 or later."
     },
     {
       "id": "CVE-2024-45590",
-      "aliases": ["GHSA-qwcr-r2fm-qrc7"],
+      "aliases": [
+        "GHSA-qwcr-r2fm-qrc7"
+      ],
       "ecosystem": "npm",
       "package": "body-parser",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.20.3"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.20.3"
+        }
+      ],
       "fixed_version": "1.20.3",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "body-parser denial of service when URL encoding is enabled with crafted payloads.",
       "remediation": "Upgrade body-parser to 1.20.3 or later."
     },
     {
       "id": "CVE-2023-44487",
-      "aliases": ["GHSA-qppj-fm5r-hxr3"],
+      "aliases": [
+        "GHSA-qppj-fm5r-hxr3"
+      ],
       "ecosystem": "Go",
       "package": "golang.org/x/net",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.17.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.17.0"
+        }
+      ],
       "fixed_version": "0.17.0",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "HTTP/2 Rapid Reset attack causes severe resource exhaustion DoS.",
       "remediation": "Upgrade golang.org/x/net to 0.17.0 or later."
     },
     {
       "id": "CVE-2024-45338",
-      "aliases": ["GO-2024-3333"],
+      "aliases": [
+        "GO-2024-3333"
+      ],
       "ecosystem": "Go",
       "package": "golang.org/x/net",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.33.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.33.0"
+        }
+      ],
       "fixed_version": "0.33.0",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "Non-linear HTML parsing complexity in golang.org/x/net/html causes DoS.",
       "remediation": "Upgrade golang.org/x/net to 0.33.0 or later."
     },
     {
       "id": "CVE-2023-48795",
-      "aliases": ["GO-2023-2402"],
+      "aliases": [
+        "GO-2023-2402"
+      ],
       "ecosystem": "Go",
       "package": "golang.org/x/crypto",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.17.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.17.0"
+        }
+      ],
       "fixed_version": "0.17.0",
       "severity": "medium",
       "cvss": 5.9,
-      "cwe_ids": ["CWE-354"],
+      "cwe_ids": [
+        "CWE-354"
+      ],
       "summary": "Terrapin SSH prefix truncation vulnerability in golang.org/x/crypto/ssh.",
       "remediation": "Upgrade golang.org/x/crypto to 0.17.0 or later."
     },
     {
       "id": "CVE-2024-45337",
-      "aliases": ["GO-2024-3321"],
+      "aliases": [
+        "GO-2024-3321"
+      ],
       "ecosystem": "Go",
       "package": "golang.org/x/crypto",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.31.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.31.0"
+        }
+      ],
       "fixed_version": "0.31.0",
       "severity": "critical",
       "cvss": 9.1,
-      "cwe_ids": ["CWE-287"],
+      "cwe_ids": [
+        "CWE-287"
+      ],
       "summary": "Misuse of ServerConfig.PublicKeyCallback in golang.org/x/crypto/ssh can bypass authorization.",
       "remediation": "Upgrade golang.org/x/crypto to 0.31.0 or later."
     },
     {
       "id": "CVE-2024-24786",
-      "aliases": ["GO-2024-2611"],
+      "aliases": [
+        "GO-2024-2611"
+      ],
       "ecosystem": "Go",
       "package": "google.golang.org/protobuf",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.33.0"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.33.0"
+        }
+      ],
       "fixed_version": "1.33.0",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-835"],
+      "cwe_ids": [
+        "CWE-835"
+      ],
       "summary": "protojson.Unmarshal infinite loop when parsing crafted invalid JSON input.",
       "remediation": "Upgrade google.golang.org/protobuf to 1.33.0 or later."
     },
     {
       "id": "CVE-2022-32149",
-      "aliases": ["GO-2022-1059"],
+      "aliases": [
+        "GO-2022-1059"
+      ],
       "ecosystem": "Go",
       "package": "golang.org/x/text",
-      "affected_ranges": [{"introduced": "0", "fixed": "0.3.8"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.3.8"
+        }
+      ],
       "fixed_version": "0.3.8",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "Accept-Language header parsing in golang.org/x/text/language triggers DoS.",
       "remediation": "Upgrade golang.org/x/text to 0.3.8 or later."
     },
     {
       "id": "CVE-2024-51744",
-      "aliases": ["GHSA-29wx-vh33-7x7r"],
+      "aliases": [
+        "GHSA-29wx-vh33-7x7r"
+      ],
       "ecosystem": "Go",
       "package": "github.com/golang-jwt/jwt/v4",
-      "affected_ranges": [{"introduced": "4.0.0", "fixed": "4.5.1"}],
+      "affected_ranges": [
+        {
+          "introduced": "4.0.0",
+          "fixed": "4.5.1"
+        }
+      ],
       "fixed_version": "4.5.1",
       "severity": "low",
       "cvss": 3.7,
-      "cwe_ids": ["CWE-347"],
+      "cwe_ids": [
+        "CWE-347"
+      ],
       "summary": "Misleading error codes in jwt.Parse when both signature and claim checks fail.",
       "remediation": "Upgrade github.com/golang-jwt/jwt/v4 to 4.5.1 or later."
     },
     {
       "id": "CVE-2021-32714",
-      "aliases": ["GHSA-5h46-h7hh-c6x9"],
+      "aliases": [
+        "GHSA-5h46-h7hh-c6x9"
+      ],
       "ecosystem": "crates.io",
       "package": "hyper",
-      "affected_ranges": [{"introduced": "0.14.0", "fixed": "0.14.10"}],
+      "affected_ranges": [
+        {
+          "introduced": "0.14.0",
+          "fixed": "0.14.10"
+        }
+      ],
       "fixed_version": "0.14.10",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-444"],
+      "cwe_ids": [
+        "CWE-444"
+      ],
       "summary": "hyper HTTP/1.1 request smuggling via ambiguous Transfer-Encoding headers.",
       "remediation": "Upgrade hyper to 0.14.10 or later."
     },
     {
       "id": "CVE-2021-32715",
-      "aliases": ["GHSA-f39c-f545-23p8"],
+      "aliases": [
+        "GHSA-f39c-f545-23p8"
+      ],
       "ecosystem": "crates.io",
       "package": "hyper",
-      "affected_ranges": [{"introduced": "0.14.0", "fixed": "0.14.10"}],
+      "affected_ranges": [
+        {
+          "introduced": "0.14.0",
+          "fixed": "0.14.10"
+        }
+      ],
       "fixed_version": "0.14.10",
       "severity": "medium",
       "cvss": 6.5,
-      "cwe_ids": ["CWE-444"],
+      "cwe_ids": [
+        "CWE-444"
+      ],
       "summary": "hyper accepts URI fragments in HTTP/1.1 request targets enabling smuggling.",
       "remediation": "Upgrade hyper to 0.14.10 or later."
     },
     {
       "id": "CVE-2021-45710",
-      "aliases": ["RUSTSEC-2021-0124"],
+      "aliases": [
+        "RUSTSEC-2021-0124"
+      ],
       "ecosystem": "crates.io",
       "package": "tokio",
-      "affected_ranges": [{"introduced": "1.0.0", "fixed": "1.13.1"}],
+      "affected_ranges": [
+        {
+          "introduced": "1.0.0",
+          "fixed": "1.13.1"
+        }
+      ],
       "fixed_version": "1.13.1",
       "severity": "high",
       "cvss": 7.0,
-      "cwe_ids": ["CWE-362"],
+      "cwe_ids": [
+        "CWE-362"
+      ],
       "summary": "Tokio data race in oneshot channel synchronization causing memory unsafety.",
       "remediation": "Upgrade tokio to 1.13.1 or later."
     },
     {
       "id": "CVE-2023-22466",
-      "aliases": ["GHSA-545f-375f-5x67"],
+      "aliases": [
+        "GHSA-545f-375f-5x67"
+      ],
       "ecosystem": "crates.io",
       "package": "tokio",
       "affected_ranges": [
-        {"introduced": "1.21.0", "fixed": "1.24.2"},
-        {"introduced": "1.0.0", "fixed": "1.20.4"}
+        {
+          "introduced": "1.21.0",
+          "fixed": "1.24.2"
+        },
+        {
+          "introduced": "1.0.0",
+          "fixed": "1.20.4"
+        }
       ],
       "fixed_version": "1.24.2",
       "severity": "high",
       "cvss": 7.8,
-      "cwe_ids": ["CWE-284"],
+      "cwe_ids": [
+        "CWE-284"
+      ],
       "summary": "Tokio Windows named pipe server misconfiguration ignores reject_remote_clients_flag.",
       "remediation": "Upgrade tokio to 1.24.2+ or 1.20.4+."
     },
     {
       "id": "CVE-2022-24713",
-      "aliases": ["RUSTSEC-2022-0013"],
+      "aliases": [
+        "RUSTSEC-2022-0013"
+      ],
       "ecosystem": "crates.io",
       "package": "regex",
-      "affected_ranges": [{"introduced": "0", "fixed": "1.5.5"}],
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.5.5"
+        }
+      ],
       "fixed_version": "1.5.5",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-400"],
+      "cwe_ids": [
+        "CWE-400"
+      ],
       "summary": "Rust regex crate compilation DoS when parsing untrusted empty-subexpression patterns.",
       "remediation": "Upgrade regex to 1.5.5 or later."
     },
     {
       "id": "CVE-2020-26235",
-      "aliases": ["RUSTSEC-2020-0071"],
+      "aliases": [
+        "RUSTSEC-2020-0071"
+      ],
       "ecosystem": "crates.io",
       "package": "time",
-      "affected_ranges": [{"introduced": "0.2.0", "fixed": "0.2.23"}],
+      "affected_ranges": [
+        {
+          "introduced": "0.2.0",
+          "fixed": "0.2.23"
+        }
+      ],
       "fixed_version": "0.2.23",
       "severity": "medium",
       "cvss": 6.2,
-      "cwe_ids": ["CWE-362"],
+      "cwe_ids": [
+        "CWE-362"
+      ],
       "summary": "Rust time crate unsound localtime_r call may cause segfaults in multi-threaded apps.",
       "remediation": "Upgrade time to 0.2.23+ (or 0.3.x)."
     },
     {
       "id": "CVE-2024-27308",
-      "aliases": ["RUSTSEC-2024-0019"],
+      "aliases": [
+        "RUSTSEC-2024-0019"
+      ],
       "ecosystem": "crates.io",
       "package": "mio",
-      "affected_ranges": [{"introduced": "0.8.0", "fixed": "0.8.11"}],
+      "affected_ranges": [
+        {
+          "introduced": "0.8.0",
+          "fixed": "0.8.11"
+        }
+      ],
       "fixed_version": "0.8.11",
       "severity": "medium",
       "cvss": 5.5,
-      "cwe_ids": ["CWE-416"],
+      "cwe_ids": [
+        "CWE-416"
+      ],
       "summary": "mio Windows named pipe token handling can lead to invalid memory access.",
       "remediation": "Upgrade mio to 0.8.11 or later."
     },
     {
       "id": "CVE-2024-32650",
-      "aliases": ["RUSTSEC-2024-0336"],
+      "aliases": [
+        "RUSTSEC-2024-0336"
+      ],
       "ecosystem": "crates.io",
       "package": "rustls",
       "affected_ranges": [
-        {"introduced": "0.23.0", "fixed": "0.23.5"},
-        {"introduced": "0.22.0", "fixed": "0.22.4"},
-        {"introduced": "0.21.0", "fixed": "0.21.11"}
+        {
+          "introduced": "0.23.0",
+          "fixed": "0.23.5"
+        },
+        {
+          "introduced": "0.22.0",
+          "fixed": "0.22.4"
+        },
+        {
+          "introduced": "0.21.0",
+          "fixed": "0.21.11"
+        }
       ],
       "fixed_version": "0.23.5",
       "severity": "high",
       "cvss": 7.5,
-      "cwe_ids": ["CWE-835"],
+      "cwe_ids": [
+        "CWE-835"
+      ],
       "summary": "rustls infinite loop when processing malformed TLS close_notify messages.",
       "remediation": "Upgrade rustls to 0.23.5+, 0.22.4+, or 0.21.11+."
+    },
+    {
+      "id": "CVE-2024-23334",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "aiohttp",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.9.2"
+        }
+      ],
+      "fixed_version": "3.9.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "aiohttp static resource follow_symlinks=True allows directory traversal.",
+      "remediation": "Upgrade aiohttp to 3.9.2 or later."
+    },
+    {
+      "id": "CVE-2024-23829",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "aiohttp",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.9.2"
+        }
+      ],
+      "fixed_version": "3.9.2",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "aiohttp HTTP request parser smuggling discrepancy.",
+      "remediation": "Upgrade aiohttp to 3.9.2 or later."
+    },
+    {
+      "id": "CVE-2024-39689",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "certifi",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2024.7.4"
+        }
+      ],
+      "fixed_version": "2024.7.4",
+      "severity": "medium",
+      "cvss": 5.0,
+      "cwe_ids": [
+        "CWE-295"
+      ],
+      "summary": "certifi retains revoked GLOBALTRUST root certificate.",
+      "remediation": "Upgrade certifi to 2024.7.4 or later."
+    },
+    {
+      "id": "CVE-2023-37920",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "certifi",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2023.7.22"
+        }
+      ],
+      "fixed_version": "2023.7.22",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-295"
+      ],
+      "summary": "certifi includes compromised e-Tugra root certificates.",
+      "remediation": "Upgrade certifi to 2023.7.22 or later."
+    },
+    {
+      "id": "CVE-2024-6345",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "setuptools",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "70.0.0"
+        }
+      ],
+      "fixed_version": "70.0.0",
+      "severity": "high",
+      "cvss": 8.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "setuptools package_index remote code execution via crafted download URL.",
+      "remediation": "Upgrade setuptools to 70.0.0 or later."
+    },
+    {
+      "id": "CVE-2022-40897",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "setuptools",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "65.5.1"
+        }
+      ],
+      "fixed_version": "65.5.1",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "setuptools ReDoS in package_index HTML parsing.",
+      "remediation": "Upgrade setuptools to 65.5.1 or later."
+    },
+    {
+      "id": "CVE-2024-4340",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "sqlparse",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.5.0"
+        }
+      ],
+      "fixed_version": "0.5.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-674"
+      ],
+      "summary": "sqlparse RecursionError DoS on deeply nested SQL lists.",
+      "remediation": "Upgrade sqlparse to 0.5.0 or later."
+    },
+    {
+      "id": "CVE-2023-30608",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "sqlparse",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.4.4"
+        }
+      ],
+      "fixed_version": "0.4.4",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "sqlparse ReDoS in SQL comment/whitespace stripping regex.",
+      "remediation": "Upgrade sqlparse to 0.4.4 or later."
+    },
+    {
+      "id": "CVE-2024-52804",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "tornado",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.4.2"
+        }
+      ],
+      "fixed_version": "6.4.2",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-407"
+      ],
+      "summary": "tornado quadratic HTTP cookie parsing DoS.",
+      "remediation": "Upgrade tornado to 6.4.2 or later."
+    },
+    {
+      "id": "CVE-2023-28370",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "tornado",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.3.2"
+        }
+      ],
+      "fixed_version": "6.3.2",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-601"
+      ],
+      "summary": "tornado StaticFileHandler open redirect via crafted URL.",
+      "remediation": "Upgrade tornado to 6.3.2 or later."
+    },
+    {
+      "id": "CVE-2024-21503",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "black",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "24.3.0"
+        }
+      ],
+      "fixed_version": "24.3.0",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "black ReDoS in lines_with_leading_tabs_expanded.",
+      "remediation": "Upgrade black to 24.3.0 or later."
+    },
+    {
+      "id": "CVE-2024-49768",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "waitress",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.0.1"
+        }
+      ],
+      "fixed_version": "3.0.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "waitress request queue race allows HTTP request smuggling.",
+      "remediation": "Upgrade waitress to 3.0.1 or later."
+    },
+    {
+      "id": "CVE-2022-39348",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "twisted",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "22.10.0"
+        }
+      ],
+      "fixed_version": "22.10.0",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "Twisted Web reflected XSS in Host header error responses.",
+      "remediation": "Upgrade twisted to 22.10.0 or later."
+    },
+    {
+      "id": "CVE-2023-46136",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "twisted",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "23.10.0"
+        }
+      ],
+      "fixed_version": "23.10.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "Twisted HTTP pipelining request smuggling vulnerability.",
+      "remediation": "Upgrade twisted to 23.10.0 or later."
+    },
+    {
+      "id": "CVE-2023-25399",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "scipy",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.10.0"
+        }
+      ],
+      "fixed_version": "1.10.0",
+      "severity": "medium",
+      "cvss": 5.5,
+      "cwe_ids": [
+        "CWE-416"
+      ],
+      "summary": "SciPy refcounting issue in Py_FindObjects causes memory corruption.",
+      "remediation": "Upgrade scipy to 1.10.0 or later."
+    },
+    {
+      "id": "CVE-2021-41496",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "numpy",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.22.0"
+        }
+      ],
+      "fixed_version": "1.22.0",
+      "severity": "medium",
+      "cvss": 5.5,
+      "cwe_ids": [
+        "CWE-787"
+      ],
+      "summary": "NumPy buffer overflow in array_from_pyobj.",
+      "remediation": "Upgrade numpy to 1.22.0 or later."
+    },
+    {
+      "id": "CVE-2023-47163",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "transformers",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.36.0"
+        }
+      ],
+      "fixed_version": "4.36.0",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "summary": "Hugging Face Transformers unsafe deserialization in model loading.",
+      "remediation": "Upgrade transformers to 4.36.0 or later."
+    },
+    {
+      "id": "CVE-2024-3568",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "transformers",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.38.0"
+        }
+      ],
+      "fixed_version": "4.38.0",
+      "severity": "high",
+      "cvss": 8.8,
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "summary": "Transformers load_repo_checkpoint unsafe pickle deserialization.",
+      "remediation": "Upgrade transformers to 4.38.0 or later."
+    },
+    {
+      "id": "CVE-2024-2744",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "langchain-core",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.1.35"
+        }
+      ],
+      "fixed_version": "0.1.35",
+      "severity": "high",
+      "cvss": 8.0,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "langchain-core path traversal in load_prompt.",
+      "remediation": "Upgrade langchain-core to 0.1.35 or later."
+    },
+    {
+      "id": "CVE-2024-37052",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "mlflow",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.11.3"
+        }
+      ],
+      "fixed_version": "2.11.3",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "summary": "MLflow unsafe deserialization in pmdarima model loader.",
+      "remediation": "Upgrade mlflow to 2.11.3 or later."
+    },
+    {
+      "id": "CVE-2024-1561",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "gradio",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.13.0"
+        }
+      ],
+      "fixed_version": "4.13.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Gradio local file read via component_server path traversal.",
+      "remediation": "Upgrade gradio to 4.13.0 or later."
+    },
+    {
+      "id": "CVE-2024-4786",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "gradio",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.31.3"
+        }
+      ],
+      "fixed_version": "4.31.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "summary": "Gradio SSRF through queue/file proxy URL handling.",
+      "remediation": "Upgrade gradio to 4.31.3 or later."
+    },
+    {
+      "id": "CVE-2022-29217",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "pyjwt",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.4.0"
+        }
+      ],
+      "fixed_version": "2.4.0",
+      "severity": "high",
+      "cvss": 7.4,
+      "cwe_ids": [
+        "CWE-347"
+      ],
+      "summary": "PyJWT key confusion with asymmetric public keys.",
+      "remediation": "Upgrade pyjwt to 2.4.0 or later."
+    },
+    {
+      "id": "CVE-2024-33663",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "python-jose",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.4.0"
+        }
+      ],
+      "fixed_version": "3.4.0",
+      "severity": "critical",
+      "cvss": 9.3,
+      "cwe_ids": [
+        "CWE-347"
+      ],
+      "summary": "python-jose algorithm confusion using OpenSSH ECDSA public keys.",
+      "remediation": "Upgrade python-jose to 3.4.0 or later."
+    },
+    {
+      "id": "CVE-2024-33664",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "python-jose",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.4.0"
+        }
+      ],
+      "fixed_version": "3.4.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "python-jose JWE decompression bomb DoS.",
+      "remediation": "Upgrade python-jose to 3.4.0 or later."
+    },
+    {
+      "id": "CVE-2021-23980",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "bleach",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.3.0"
+        }
+      ],
+      "fixed_version": "3.3.0",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "bleach mutation XSS via math/svg/style tags.",
+      "remediation": "Upgrade bleach to 3.3.0 or later."
+    },
+    {
+      "id": "CVE-2022-2309",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "lxml",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.9.1"
+        }
+      ],
+      "fixed_version": "4.9.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-476"
+      ],
+      "summary": "lxml NULL pointer dereference via crafted XML namespaces.",
+      "remediation": "Upgrade lxml to 4.9.1 or later."
+    },
+    {
+      "id": "CVE-2023-45805",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "gitpython",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.41"
+        }
+      ],
+      "fixed_version": "3.1.41",
+      "severity": "high",
+      "cvss": 7.8,
+      "cwe_ids": [
+        "CWE-78"
+      ],
+      "summary": "GitPython symlink command/argument injection during clone.",
+      "remediation": "Upgrade gitpython to 3.1.41 or later."
+    },
+    {
+      "id": "CVE-2024-1135",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "gunicorn",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "22.0.0"
+        }
+      ],
+      "fixed_version": "22.0.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "gunicorn HTTP request smuggling via invalid Transfer-Encoding.",
+      "remediation": "Upgrade gunicorn to 22.0.0 or later."
+    },
+    {
+      "id": "CVE-2023-36464",
+      "aliases": [],
+      "ecosystem": "PyPI",
+      "package": "pypdf",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.16.2"
+        }
+      ],
+      "fixed_version": "3.16.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-835"
+      ],
+      "summary": "pypdf infinite loop DoS when parsing malformed PDF streams.",
+      "remediation": "Upgrade pypdf to 3.16.2 or later."
+    },
+    {
+      "id": "CVE-2024-45296",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "path-to-regexp",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "8.0.0"
+        }
+      ],
+      "fixed_version": "8.0.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "path-to-regexp ReDoS backtracking on crafted route URLs.",
+      "remediation": "Upgrade path-to-regexp to 8.0.0 or later."
+    },
+    {
+      "id": "CVE-2024-43799",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "send",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.19.0"
+        }
+      ],
+      "fixed_version": "0.19.0",
+      "severity": "medium",
+      "cvss": 4.7,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "send template literal redirect XSS vulnerability.",
+      "remediation": "Upgrade send to 0.19.0 or later."
+    },
+    {
+      "id": "CVE-2024-43800",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "serve-static",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.16.0"
+        }
+      ],
+      "fixed_version": "1.16.0",
+      "severity": "medium",
+      "cvss": 4.7,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "serve-static redirect handling XSS vulnerability.",
+      "remediation": "Upgrade serve-static to 1.16.0 or later."
+    },
+    {
+      "id": "CVE-2024-47764",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "cookie",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.7.0"
+        }
+      ],
+      "fixed_version": "0.7.0",
+      "severity": "low",
+      "cvss": 3.7,
+      "cwe_ids": [
+        "CWE-20"
+      ],
+      "summary": "cookie accepts out-of-bounds characters in name/path/domain.",
+      "remediation": "Upgrade cookie to 0.7.0 or later."
+    },
+    {
+      "id": "CVE-2024-28849",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "follow-redirects",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.15.6"
+        }
+      ],
+      "fixed_version": "1.15.6",
+      "severity": "medium",
+      "cvss": 6.5,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "follow-redirects leaks Proxy-Authorization header on redirects.",
+      "remediation": "Upgrade follow-redirects to 1.15.6 or later."
+    },
+    {
+      "id": "CVE-2024-28863",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "tar",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.2.1"
+        }
+      ],
+      "fixed_version": "6.2.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "node-tar unbounded folder depth DoS.",
+      "remediation": "Upgrade tar to 6.2.1 or later."
+    },
+    {
+      "id": "CVE-2021-37701",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "tar",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.1.7"
+        }
+      ],
+      "fixed_version": "6.1.7",
+      "severity": "high",
+      "cvss": 8.6,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "node-tar arbitrary file overwrite via symlink collision.",
+      "remediation": "Upgrade tar to 6.1.7 or later."
+    },
+    {
+      "id": "CVE-2022-0235",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "node-fetch",
+      "affected_ranges": [
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.6.7"
+        }
+      ],
+      "fixed_version": "2.6.7",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "node-fetch leaks authorization headers on cross-origin redirects.",
+      "remediation": "Upgrade node-fetch to 2.6.7 or later."
+    },
+    {
+      "id": "CVE-2022-33987",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "got",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "11.8.5"
+        }
+      ],
+      "fixed_version": "11.8.5",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-601"
+      ],
+      "summary": "got allows redirect to UNIX sockets.",
+      "remediation": "Upgrade got to 11.8.5 or later."
+    },
+    {
+      "id": "CVE-2024-30260",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "undici",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.11.1"
+        }
+      ],
+      "fixed_version": "6.11.1",
+      "severity": "medium",
+      "cvss": 6.0,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "undici leaks Authorization/Cookie headers on cross-origin redirects.",
+      "remediation": "Upgrade undici to 6.11.1 or later."
+    },
+    {
+      "id": "CVE-2024-37890",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "ws",
+      "affected_ranges": [
+        {
+          "introduced": "8.0.0",
+          "fixed": "8.17.1"
+        }
+      ],
+      "fixed_version": "8.17.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-476"
+      ],
+      "summary": "ws crash DoS on HTTP request with excessive headers.",
+      "remediation": "Upgrade ws to 8.17.1 or later."
+    },
+    {
+      "id": "CVE-2024-38355",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "socket.io",
+      "affected_ranges": [
+        {
+          "introduced": "4.0.0",
+          "fixed": "4.6.2"
+        }
+      ],
+      "fixed_version": "4.6.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-755"
+      ],
+      "summary": "socket.io uncaught exception crashes server on crafted packet.",
+      "remediation": "Upgrade socket.io to 4.6.2 or later."
+    },
+    {
+      "id": "CVE-2021-23369",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "handlebars",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.7.7"
+        }
+      ],
+      "fixed_version": "4.7.7",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "Handlebars remote code execution via crafted templates.",
+      "remediation": "Upgrade handlebars to 4.7.7 or later."
+    },
+    {
+      "id": "CVE-2022-29078",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "ejs",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.7"
+        }
+      ],
+      "fixed_version": "3.1.7",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "EJS server-side template injection RCE via outputFunctionName.",
+      "remediation": "Upgrade ejs to 3.1.7 or later."
+    },
+    {
+      "id": "CVE-2023-29017",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "vm2",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.9.15"
+        }
+      ],
+      "fixed_version": "3.9.15",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "vm2 sandbox escape leading to remote code execution.",
+      "remediation": "Upgrade vm2 to 3.9.15 or later."
+    },
+    {
+      "id": "CVE-2020-7660",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "serialize-javascript",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.0"
+        }
+      ],
+      "fixed_version": "3.1.0",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "serialize-javascript RCE via serialized RegExp flags.",
+      "remediation": "Upgrade serialize-javascript to 3.1.0 or later."
+    },
+    {
+      "id": "CVE-2021-42740",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "shell-quote",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.7.3"
+        }
+      ],
+      "fixed_version": "1.7.3",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-78"
+      ],
+      "summary": "shell-quote command injection on crafted object input.",
+      "remediation": "Upgrade shell-quote to 1.7.3 or later."
+    },
+    {
+      "id": "CVE-2024-48948",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "elliptic",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.5.7"
+        }
+      ],
+      "fixed_version": "6.5.7",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-347"
+      ],
+      "summary": "elliptic ECDSA missing signature range validation.",
+      "remediation": "Upgrade elliptic to 6.5.7 or later."
+    },
+    {
+      "id": "CVE-2024-28176",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "jose",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.15.5"
+        }
+      ],
+      "fixed_version": "4.15.5",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "jose JWE flattened zip decompression bomb DoS.",
+      "remediation": "Upgrade jose to 4.15.5 or later."
+    },
+    {
+      "id": "CVE-2024-2928",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "vite",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.2.8"
+        }
+      ],
+      "fixed_version": "5.2.8",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Vite dev server fs.deny bypass allows reading local files.",
+      "remediation": "Upgrade vite to 5.2.8 or later."
+    },
+    {
+      "id": "CVE-2024-45811",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "vite",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.4.6"
+        }
+      ],
+      "fixed_version": "5.4.6",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Vite fs.deny bypass using ?raw and trailing slash.",
+      "remediation": "Upgrade vite to 5.4.6 or later."
+    },
+    {
+      "id": "CVE-2023-28154",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "webpack",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.76.0"
+        }
+      ],
+      "fixed_version": "5.76.0",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "webpack importParserPlugin cross-realm object handling.",
+      "remediation": "Upgrade webpack to 5.76.0 or later."
+    },
+    {
+      "id": "CVE-2024-43788",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "webpack",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.94.0"
+        }
+      ],
+      "fixed_version": "5.94.0",
+      "severity": "medium",
+      "cvss": 5.4,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "webpack AutoPublicPathRuntimeModule DOM clobbering XSS.",
+      "remediation": "Upgrade webpack to 5.94.0 or later."
+    },
+    {
+      "id": "CVE-2024-47875",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "dompurify",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.3"
+        }
+      ],
+      "fixed_version": "3.1.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "DOMPurify mXSS nesting bypass enables XSS.",
+      "remediation": "Upgrade dompurify to 3.1.3 or later."
+    },
+    {
+      "id": "CVE-2024-45801",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "dompurify",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.1.3"
+        }
+      ],
+      "fixed_version": "3.1.3",
+      "severity": "high",
+      "cvss": 7.3,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "DOMPurify prototype pollution weakens sanitization.",
+      "remediation": "Upgrade dompurify to 3.1.3 or later."
+    },
+    {
+      "id": "CVE-2022-21680",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "marked",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.0.10"
+        }
+      ],
+      "fixed_version": "4.0.10",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "marked ReDoS vulnerability in block.def regex.",
+      "remediation": "Upgrade marked to 4.0.10 or later."
+    },
+    {
+      "id": "CVE-2022-39353",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "@xmldom/xmldom",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.8.4"
+        }
+      ],
+      "fixed_version": "0.8.4",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-20"
+      ],
+      "summary": "xmldom parses malformed XML into multiple root nodes.",
+      "remediation": "Upgrade @xmldom/xmldom to 0.8.4 or later."
+    },
+    {
+      "id": "CVE-2024-41818",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "fast-xml-parser",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.4.1"
+        }
+      ],
+      "fixed_version": "4.4.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "fast-xml-parser ReDoS in entity decoding regex.",
+      "remediation": "Upgrade fast-xml-parser to 4.4.1 or later."
+    },
+    {
+      "id": "CVE-2024-21538",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "cross-spawn",
+      "affected_ranges": [
+        {
+          "introduced": "7.0.0",
+          "fixed": "7.0.5"
+        }
+      ],
+      "fixed_version": "7.0.5",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1333"
+      ],
+      "summary": "cross-spawn ReDoS in Windows argument escaping.",
+      "remediation": "Upgrade cross-spawn to 7.0.5 or later."
+    },
+    {
+      "id": "CVE-2024-29415",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "ip",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.0.1"
+        }
+      ],
+      "fixed_version": "2.0.1",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "summary": "ip package misclassifies private IPv4/octal addresses enabling SSRF.",
+      "remediation": "Upgrade ip to 2.0.1 or later."
+    },
+    {
+      "id": "CVE-2024-28180",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "jose",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.2.3"
+        }
+      ],
+      "fixed_version": "5.2.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "jose v5 decompression bomb DoS in JWE handling.",
+      "remediation": "Upgrade jose to 5.2.3 or later."
+    },
+    {
+      "id": "CVE-2022-46175",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "json5",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.2.2"
+        }
+      ],
+      "fixed_version": "2.2.2",
+      "severity": "high",
+      "cvss": 7.1,
+      "cwe_ids": [
+        "CWE-1321"
+      ],
+      "summary": "JSON5 prototype pollution via __proto__ keys in parse().",
+      "remediation": "Upgrade json5 to 2.2.2 or later."
+    },
+    {
+      "id": "CVE-2023-20860",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.springframework.security:spring-security-config",
+      "affected_ranges": [
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.0.3"
+        }
+      ],
+      "fixed_version": "6.0.3",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-863"
+      ],
+      "summary": "Spring Security mvcRequestMatcher authz bypass.",
+      "remediation": "Upgrade org.springframework.security:spring-security-config to 6.0.3 or later."
+    },
+    {
+      "id": "CVE-2024-22243",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.springframework:spring-web",
+      "affected_ranges": [
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.0.17"
+        }
+      ],
+      "fixed_version": "6.0.17",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "summary": "Spring UriComponentsBuilder open redirect and SSRF bypass.",
+      "remediation": "Upgrade org.springframework:spring-web to 6.0.17 or later."
+    },
+    {
+      "id": "CVE-2024-22259",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.springframework:spring-web",
+      "affected_ranges": [
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.0.18"
+        }
+      ],
+      "fixed_version": "6.0.18",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "summary": "Spring UriComponentsBuilder incomplete fix for URL validation bypass.",
+      "remediation": "Upgrade org.springframework:spring-web to 6.0.18 or later."
+    },
+    {
+      "id": "CVE-2024-38816",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.springframework:spring-webmvc",
+      "affected_ranges": [
+        {
+          "introduced": "6.1.0",
+          "fixed": "6.1.13"
+        }
+      ],
+      "fixed_version": "6.1.13",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Spring WebMvc functional web framework path traversal.",
+      "remediation": "Upgrade org.springframework:spring-webmvc to 6.1.13 or later."
+    },
+    {
+      "id": "CVE-2024-38820",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.springframework:spring-core",
+      "affected_ranges": [
+        {
+          "introduced": "6.1.0",
+          "fixed": "6.1.14"
+        }
+      ],
+      "fixed_version": "6.1.14",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-178"
+      ],
+      "summary": "Spring DataBinder disallowedFields locale case bypass.",
+      "remediation": "Upgrade org.springframework:spring-core to 6.1.14 or later."
+    },
+    {
+      "id": "CVE-2024-50379",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.tomcat.embed:tomcat-embed-core",
+      "affected_ranges": [
+        {
+          "introduced": "10.1.0",
+          "fixed": "10.1.34"
+        }
+      ],
+      "fixed_version": "10.1.34",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-367"
+      ],
+      "summary": "Apache Tomcat TOCTOU race condition enables JSP RCE.",
+      "remediation": "Upgrade org.apache.tomcat.embed:tomcat-embed-core to 10.1.34 or later."
+    },
+    {
+      "id": "CVE-2023-44487",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.tomcat.embed:tomcat-embed-core",
+      "affected_ranges": [
+        {
+          "introduced": "10.1.0",
+          "fixed": "10.1.14"
+        }
+      ],
+      "fixed_version": "10.1.14",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Tomcat HTTP/2 Rapid Reset resource exhaustion DoS.",
+      "remediation": "Upgrade org.apache.tomcat.embed:tomcat-embed-core to 10.1.14 or later."
+    },
+    {
+      "id": "CVE-2023-36478",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.eclipse.jetty:jetty-http",
+      "affected_ranges": [
+        {
+          "introduced": "11.0.0",
+          "fixed": "11.0.17"
+        }
+      ],
+      "fixed_version": "11.0.17",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Jetty HPACK integer overflow DoS.",
+      "remediation": "Upgrade org.eclipse.jetty:jetty-http to 11.0.17 or later."
+    },
+    {
+      "id": "CVE-2023-34462",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "io.netty:netty-handler",
+      "affected_ranges": [
+        {
+          "introduced": "4.1.0",
+          "fixed": "4.1.94.Final"
+        }
+      ],
+      "fixed_version": "4.1.94.Final",
+      "severity": "medium",
+      "cvss": 6.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Netty SniHandler unbounded ClientHello buffering DoS.",
+      "remediation": "Upgrade io.netty:netty-handler to 4.1.94.Final or later."
+    },
+    {
+      "id": "CVE-2024-29025",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "io.netty:netty-codec-http",
+      "affected_ranges": [
+        {
+          "introduced": "4.1.0",
+          "fixed": "4.1.108.Final"
+        }
+      ],
+      "fixed_version": "4.1.108.Final",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "summary": "Netty HttpPostRequestDecoder unbounded memory allocation DoS.",
+      "remediation": "Upgrade io.netty:netty-codec-http to 4.1.108.Final or later."
+    },
+    {
+      "id": "CVE-2022-25647",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "com.google.code.gson:gson",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.8.9"
+        }
+      ],
+      "fixed_version": "2.8.9",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "summary": "Gson writeReplace deserialization DoS in LinkedTreeMap.",
+      "remediation": "Upgrade com.google.code.gson:gson to 2.8.9 or later."
+    },
+    {
+      "id": "CVE-2022-41966",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "com.thoughtworks.xstream:xstream",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.4.20"
+        }
+      ],
+      "fixed_version": "1.4.20",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-674"
+      ],
+      "summary": "XStream stack overflow DoS via recursive hashCode.",
+      "remediation": "Upgrade com.thoughtworks.xstream:xstream to 1.4.20 or later."
+    },
+    {
+      "id": "CVE-2015-7501",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "commons-collections:commons-collections",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.2.2"
+        }
+      ],
+      "fixed_version": "3.2.2",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "summary": "Commons Collections InvokerTransformer deserialization RCE.",
+      "remediation": "Upgrade commons-collections:commons-collections to 3.2.2 or later."
+    },
+    {
+      "id": "CVE-2023-24998",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "commons-fileupload:commons-fileupload",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.5"
+        }
+      ],
+      "fixed_version": "1.5",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "summary": "Apache Commons FileUpload unbounded multipart parts DoS.",
+      "remediation": "Upgrade commons-fileupload:commons-fileupload to 1.5 or later."
+    },
+    {
+      "id": "CVE-2024-47554",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "commons-io:commons-io",
+      "affected_ranges": [
+        {
+          "introduced": "2.0",
+          "fixed": "2.14.0"
+        }
+      ],
+      "fixed_version": "2.14.0",
+      "severity": "medium",
+      "cvss": 4.3,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Commons IO XmlStreamReader uncontrolled resource consumption.",
+      "remediation": "Upgrade commons-io:commons-io to 2.14.0 or later."
+    },
+    {
+      "id": "CVE-2024-25710",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.commons:commons-compress",
+      "affected_ranges": [
+        {
+          "introduced": "1.3",
+          "fixed": "1.26.0"
+        }
+      ],
+      "fixed_version": "1.26.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-835"
+      ],
+      "summary": "Commons Compress infinite loop in DUMP archive parsing.",
+      "remediation": "Upgrade org.apache.commons:commons-compress to 1.26.0 or later."
+    },
+    {
+      "id": "CVE-2022-45047",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.shiro:shiro-core",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.10.1"
+        }
+      ],
+      "fixed_version": "1.10.1",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-863"
+      ],
+      "summary": "Apache Shiro authentication bypass with Spring path matching.",
+      "remediation": "Upgrade org.apache.shiro:shiro-core to 1.10.1 or later."
+    },
+    {
+      "id": "CVE-2023-34050",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.shiro:shiro-core",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.12.0"
+        }
+      ],
+      "fixed_version": "1.12.0",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-287"
+      ],
+      "summary": "Apache Shiro rememberMe/path handling bypass.",
+      "remediation": "Upgrade org.apache.shiro:shiro-core to 1.12.0 or later."
+    },
+    {
+      "id": "CVE-2024-29857",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.bouncycastle:bcprov-jdk15on",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.78"
+        }
+      ],
+      "fixed_version": "1.78",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "BouncyCastle excessive CPU in EC certificate parsing.",
+      "remediation": "Upgrade org.bouncycastle:bcprov-jdk15on to 1.78 or later."
+    },
+    {
+      "id": "CVE-2022-23221",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "com.h2database:h2",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.1.210"
+        }
+      ],
+      "fixed_version": "2.1.210",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "H2 Console JDBC URL ignore_unknown_settings RCE.",
+      "remediation": "Upgrade com.h2database:h2 to 2.1.210 or later."
+    },
+    {
+      "id": "CVE-2022-21363",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "mysql:mysql-connector-java",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "8.0.28"
+        }
+      ],
+      "fixed_version": "8.0.28",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-502"
+      ],
+      "summary": "MySQL Connector/J unsafe deserialization via JDBC URL.",
+      "remediation": "Upgrade mysql:mysql-connector-java to 8.0.28 or later."
+    },
+    {
+      "id": "CVE-2024-1597",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.postgresql:postgresql",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "42.7.2"
+        }
+      ],
+      "fixed_version": "42.7.2",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-89"
+      ],
+      "summary": "pgjdbc SQL injection in PreferQueryMode.SIMPLE.",
+      "remediation": "Upgrade org.postgresql:postgresql to 42.7.2 or later."
+    },
+    {
+      "id": "CVE-2022-31197",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.postgresql:postgresql",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "42.4.1"
+        }
+      ],
+      "fixed_version": "42.4.1",
+      "severity": "high",
+      "cvss": 8.0,
+      "cwe_ids": [
+        "CWE-89"
+      ],
+      "summary": "pgjdbc SQL injection in ResultSet.refreshRow().",
+      "remediation": "Upgrade org.postgresql:postgresql to 42.4.1 or later."
+    },
+    {
+      "id": "CVE-2023-44483",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.freemarker:freemarker",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.3.32"
+        }
+      ],
+      "fixed_version": "2.3.32",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1336"
+      ],
+      "summary": "FreeMarker template sandbox bypass considerations.",
+      "remediation": "Upgrade org.freemarker:freemarker to 2.3.32 or later."
+    },
+    {
+      "id": "CVE-2022-37865",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.poi:poi",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "5.2.3"
+        }
+      ],
+      "fixed_version": "5.2.3",
+      "severity": "medium",
+      "cvss": 5.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Apache POI resource exhaustion on malformed OOXML files.",
+      "remediation": "Upgrade org.apache.poi:poi to 5.2.3 or later."
+    },
+    {
+      "id": "CVE-2022-41704",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.apache.xmlgraphics:batik-bridge",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.16"
+        }
+      ],
+      "fixed_version": "1.16",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "Apache Batik SVG script execution RCE.",
+      "remediation": "Upgrade org.apache.xmlgraphics:batik-bridge to 1.16 or later."
+    },
+    {
+      "id": "CVE-2023-31582",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "org.bitbucket.b_c:jose4j",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.9.3"
+        }
+      ],
+      "fixed_version": "0.9.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-326"
+      ],
+      "summary": "jose4j PBES2 allows excessively low iteration counts.",
+      "remediation": "Upgrade org.bitbucket.b_c:jose4j to 0.9.3 or later."
+    },
+    {
+      "id": "CVE-2023-52428",
+      "aliases": [],
+      "ecosystem": "Maven",
+      "package": "com.nimbusds:nimbus-jose-jwt",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "9.37.2"
+        }
+      ],
+      "fixed_version": "9.37.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "nimbus-jose-jwt large p2c header DoS vulnerability.",
+      "remediation": "Upgrade com.nimbusds:nimbus-jose-jwt to 9.37.2 or later."
+    },
+    {
+      "id": "CVE-2023-39325",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/net",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.17.0"
+        }
+      ],
+      "fixed_version": "0.17.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Go HTTP/2 Rapid Reset DoS vulnerability.",
+      "remediation": "Upgrade golang.org/x/net to 0.17.0 or later."
+    },
+    {
+      "id": "CVE-2022-27664",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/net",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.0.0-20220906165146"
+        }
+      ],
+      "fixed_version": "0.1.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "HTTP/2 server DoS on excessive RST_STREAM frames.",
+      "remediation": "Upgrade golang.org/x/net to 0.1.0 or later."
+    },
+    {
+      "id": "CVE-2022-29153",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/sys",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.0.0-20220422013727"
+        }
+      ],
+      "fixed_version": "0.1.0",
+      "severity": "medium",
+      "cvss": 5.5,
+      "cwe_ids": [
+        "CWE-426"
+      ],
+      "summary": "golang.org/x/sys/unix syscall wrapper edge case.",
+      "remediation": "Upgrade golang.org/x/sys to 0.1.0 or later."
+    },
+    {
+      "id": "CVE-2025-22868",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/oauth2",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.27.0"
+        }
+      ],
+      "fixed_version": "0.27.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "summary": "golang.org/x/oauth2 unbounded response read DoS.",
+      "remediation": "Upgrade golang.org/x/oauth2 to 0.27.0 or later."
+    },
+    {
+      "id": "CVE-2023-44487",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "google.golang.org/grpc",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.56.3"
+        }
+      ],
+      "fixed_version": "1.56.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "grpc-go HTTP/2 Rapid Reset DoS.",
+      "remediation": "Upgrade google.golang.org/grpc to 1.56.3 or later."
+    },
+    {
+      "id": "CVE-2023-29400",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/gin-gonic/gin",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.9.1"
+        }
+      ],
+      "fixed_version": "1.9.1",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-290"
+      ],
+      "summary": "Gin trusted proxies misconfiguration spoofs ClientIP.",
+      "remediation": "Upgrade github.com/gin-gonic/gin to 1.9.1 or later."
+    },
+    {
+      "id": "CVE-2024-36129",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "go.opentelemetry.io/collector/config/confighttp",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.102.0"
+        }
+      ],
+      "fixed_version": "0.102.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-409"
+      ],
+      "summary": "OpenTelemetry Collector confighttp unsafe decompression DoS.",
+      "remediation": "Upgrade go.opentelemetry.io/collector/config/confighttp to 0.102.0 or later."
+    },
+    {
+      "id": "CVE-2023-45128",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/gofiber/fiber/v2",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.50.0"
+        }
+      ],
+      "fixed_version": "2.50.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-352"
+      ],
+      "summary": "Fiber CSRF token reuse vulnerability.",
+      "remediation": "Upgrade github.com/gofiber/fiber/v2 to 2.50.0 or later."
+    },
+    {
+      "id": "CVE-2020-27813",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/gorilla/websocket",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.4.1"
+        }
+      ],
+      "fixed_version": "1.4.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-190"
+      ],
+      "summary": "gorilla/websocket integer overflow causes panic DoS.",
+      "remediation": "Upgrade github.com/gorilla/websocket to 1.4.1 or later."
+    },
+    {
+      "id": "CVE-2025-30204",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/golang-jwt/jwt/v5",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.2.2"
+        }
+      ],
+      "fixed_version": "5.2.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "summary": "golang-jwt excessive memory allocation on malformed Bearer tokens.",
+      "remediation": "Upgrade github.com/golang-jwt/jwt/v5 to 5.2.2 or later."
+    },
+    {
+      "id": "CVE-2020-26160",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/dgrijalva/jwt-go",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.0.0"
+        }
+      ],
+      "fixed_version": "4.0.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-863"
+      ],
+      "summary": "dgrijalva/jwt-go aud claim bypass when slice provided.",
+      "remediation": "Upgrade github.com/dgrijalva/jwt-go to 4.0.0 or later."
+    },
+    {
+      "id": "CVE-2023-25153",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/containerd/containerd",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.6.18"
+        }
+      ],
+      "fixed_version": "1.6.18",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "summary": "containerd OCI image importer memory exhaustion DoS.",
+      "remediation": "Upgrade github.com/containerd/containerd to 1.6.18 or later."
+    },
+    {
+      "id": "CVE-2024-21626",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/opencontainers/runc",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.1.12"
+        }
+      ],
+      "fixed_version": "1.1.12",
+      "severity": "high",
+      "cvss": 8.6,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "runc Leaky Vessels fd leak container escape.",
+      "remediation": "Upgrade github.com/opencontainers/runc to 1.1.12 or later."
+    },
+    {
+      "id": "CVE-2024-41110",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/docker/docker",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "27.1.1"
+        }
+      ],
+      "fixed_version": "27.1.1",
+      "severity": "critical",
+      "cvss": 10.0,
+      "cwe_ids": [
+        "CWE-863"
+      ],
+      "summary": "Docker Engine AuthZ plugin bypass via Content-Length 0.",
+      "remediation": "Upgrade github.com/docker/docker to 27.1.1 or later."
+    },
+    {
+      "id": "CVE-2024-24557",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/moby/moby",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "24.0.9"
+        }
+      ],
+      "fixed_version": "24.0.9",
+      "severity": "medium",
+      "cvss": 6.5,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "Moby classic builder cache poisoning.",
+      "remediation": "Upgrade github.com/moby/moby to 24.0.9 or later."
+    },
+    {
+      "id": "CVE-2023-3978",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/net",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.13.0"
+        }
+      ],
+      "fixed_version": "0.13.0",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "golang.org/x/net/html improper rendering of text nodes.",
+      "remediation": "Upgrade golang.org/x/net to 0.13.0 or later."
+    },
+    {
+      "id": "CVE-2022-41723",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/net",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.7.0"
+        }
+      ],
+      "fixed_version": "0.7.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "HTTP/2 quadratic HPACK header decoding DoS.",
+      "remediation": "Upgrade golang.org/x/net to 0.7.0 or later."
+    },
+    {
+      "id": "CVE-2021-42576",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/microcosm-cc/bluemonday",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.0.16"
+        }
+      ],
+      "fixed_version": "1.0.16",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "bluemonday XSS bypass on select/style/option elements.",
+      "remediation": "Upgrade github.com/microcosm-cc/bluemonday to 1.0.16 or later."
+    },
+    {
+      "id": "CVE-2024-28180",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/go-jose/go-jose/v3",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.0.3"
+        }
+      ],
+      "fixed_version": "3.0.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "go-jose decompression bomb DoS in JWE.",
+      "remediation": "Upgrade github.com/go-jose/go-jose/v3 to 3.0.3 or later."
+    },
+    {
+      "id": "CVE-2023-29406",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/prometheus/client_golang",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.11.1"
+        }
+      ],
+      "fixed_version": "1.11.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Prometheus HTTP handler DoS via crafted headers.",
+      "remediation": "Upgrade github.com/prometheus/client_golang to 1.11.1 or later."
+    },
+    {
+      "id": "CVE-2022-28948",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "gopkg.in/yaml.v3",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.0.1"
+        }
+      ],
+      "fixed_version": "3.0.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "go-yaml v3 infinite loop DoS parsing malicious alias/document.",
+      "remediation": "Upgrade gopkg.in/yaml.v3 to 3.0.1 or later."
+    },
+    {
+      "id": "CVE-2022-3064",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "gopkg.in/yaml.v2",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.2.8"
+        }
+      ],
+      "fixed_version": "2.2.8",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "go-yaml v2 excessive resource consumption DoS.",
+      "remediation": "Upgrade gopkg.in/yaml.v2 to 2.2.8 or later."
+    },
+    {
+      "id": "CVE-2023-45288",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "golang.org/x/net",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.23.0"
+        }
+      ],
+      "fixed_version": "0.23.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "HTTP/2 CONTINUATION flood memory exhaustion DoS.",
+      "remediation": "Upgrade golang.org/x/net to 0.23.0 or later."
+    },
+    {
+      "id": "CVE-2024-36129",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "go.opentelemetry.io/collector/config/configgrpc",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.102.1"
+        }
+      ],
+      "fixed_version": "0.102.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-409"
+      ],
+      "summary": "OpenTelemetry Collector configgrpc unsafe decompression DoS.",
+      "remediation": "Upgrade go.opentelemetry.io/collector/config/configgrpc to 0.102.1 or later."
+    },
+    {
+      "id": "CVE-2024-27304",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/jackc/pgx/v5",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.5.4"
+        }
+      ],
+      "fixed_version": "5.5.4",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-89"
+      ],
+      "summary": "pgx SQL injection via crafted integer overflow in protocol encoding.",
+      "remediation": "Upgrade github.com/jackc/pgx/v5 to 5.5.4 or later."
+    },
+    {
+      "id": "CVE-2024-27304",
+      "aliases": [],
+      "ecosystem": "Go",
+      "package": "github.com/jackc/pgx/v4",
+      "affected_ranges": [
+        {
+          "introduced": "4.0.0",
+          "fixed": "4.18.2"
+        }
+      ],
+      "fixed_version": "4.18.2",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-89"
+      ],
+      "summary": "pgx v4 SQL injection via integer overflow in protocol message size.",
+      "remediation": "Upgrade github.com/jackc/pgx/v4 to 4.18.2 or later."
+    },
+    {
+      "id": "CVE-2021-38191",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "hyper",
+      "affected_ranges": [
+        {
+          "introduced": "0.14.0",
+          "fixed": "0.14.12"
+        }
+      ],
+      "fixed_version": "0.14.12",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "hyper incorrect handling of HTTP/1.1 Transfer-Encoding.",
+      "remediation": "Upgrade hyper to 0.14.12 or later."
+    },
+    {
+      "id": "RUSTSEC-2023-0071",
+      "aliases": [
+        "CVE-2023-49092"
+      ],
+      "ecosystem": "crates.io",
+      "package": "rsa",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.9.6"
+        }
+      ],
+      "fixed_version": "0.9.6",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-208"
+      ],
+      "summary": "RustCrypto rsa crate Marvin timing side-channel attack.",
+      "remediation": "Upgrade rsa to 0.9.6 or later."
+    },
+    {
+      "id": "CVE-2024-21661",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "openssl",
+      "affected_ranges": [
+        {
+          "introduced": "0.10.0",
+          "fixed": "0.10.60"
+        }
+      ],
+      "fixed_version": "0.10.60",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-416"
+      ],
+      "summary": "rust-openssl soundness issue in X509/ASN1 bindings.",
+      "remediation": "Upgrade openssl to 0.10.60 or later."
+    },
+    {
+      "id": "CVE-2024-41957",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "git2",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.18.3"
+        }
+      ],
+      "fixed_version": "0.18.3",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-78"
+      ],
+      "summary": "libgit2/git2 command/hook execution via malicious repository.",
+      "remediation": "Upgrade git2 to 0.18.3 or later."
+    },
+    {
+      "id": "RUSTSEC-2024-0363",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "sqlx",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.8.1"
+        }
+      ],
+      "fixed_version": "0.8.1",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-190"
+      ],
+      "summary": "sqlx binary protocol misinterpretation via truncating/overflowing casts.",
+      "remediation": "Upgrade sqlx to 0.8.1 or later."
+    },
+    {
+      "id": "RUSTSEC-2024-0332",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "h2",
+      "affected_ranges": [
+        {
+          "introduced": "0.3.0",
+          "fixed": "0.3.26"
+        }
+      ],
+      "fixed_version": "0.3.26",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Rust h2 crate HTTP/2 CONTINUATION flood DoS.",
+      "remediation": "Upgrade h2 to 0.3.26 or later."
+    },
+    {
+      "id": "RUSTSEC-2023-0034",
+      "aliases": [
+        "CVE-2023-26964"
+      ],
+      "ecosystem": "crates.io",
+      "package": "h2",
+      "affected_ranges": [
+        {
+          "introduced": "0.3.0",
+          "fixed": "0.3.17"
+        }
+      ],
+      "fixed_version": "0.3.17",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Rust h2 crate HEADERS/RST_STREAM queue OOM DoS.",
+      "remediation": "Upgrade h2 to 0.3.17 or later."
+    },
+    {
+      "id": "RUSTSEC-2024-0003",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "h2",
+      "affected_ranges": [
+        {
+          "introduced": "0.3.0",
+          "fixed": "0.3.24"
+        }
+      ],
+      "fixed_version": "0.3.24",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Rust h2 crate HTTP/2 reset frame resource exhaustion DoS.",
+      "remediation": "Upgrade h2 to 0.3.24 or later."
+    },
+    {
+      "id": "RUSTSEC-2022-0043",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "tower-http",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.3.5"
+        }
+      ],
+      "fixed_version": "0.3.5",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "tower-http ServeDir Windows path traversal vulnerability.",
+      "remediation": "Upgrade tower-http to 0.3.5 or later."
+    },
+    {
+      "id": "CVE-2023-48224",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "actix-http",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.4.0"
+        }
+      ],
+      "fixed_version": "3.4.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "actix-http request smuggling via header parsing.",
+      "remediation": "Upgrade actix-http to 3.4.0 or later."
+    },
+    {
+      "id": "CVE-2024-27280",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "wasmtime",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "17.0.2"
+        }
+      ],
+      "fixed_version": "17.0.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-787"
+      ],
+      "summary": "Wasmtime sandbox memory safety bug in Wasm codegen.",
+      "remediation": "Upgrade wasmtime to 17.0.2 or later."
+    },
+    {
+      "id": "CVE-2024-39680",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "quinn-proto",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.11.6"
+        }
+      ],
+      "fixed_version": "0.11.6",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "quinn-proto QUIC frame processing DoS.",
+      "remediation": "Upgrade quinn-proto to 0.11.6 or later."
+    },
+    {
+      "id": "CVE-2024-28189",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "rustls-webpki",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.102.2"
+        }
+      ],
+      "fixed_version": "0.102.2",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-295"
+      ],
+      "summary": "rustls-webpki certificate parsing panic DoS.",
+      "remediation": "Upgrade rustls-webpki to 0.102.2 or later."
+    },
+    {
+      "id": "CVE-2023-46728",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "chrono",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.4.31"
+        }
+      ],
+      "fixed_version": "0.4.31",
+      "severity": "low",
+      "cvss": 3.7,
+      "cwe_ids": [
+        "CWE-755"
+      ],
+      "summary": "chrono localtime_r soundness fix on Unix platforms.",
+      "remediation": "Upgrade chrono to 0.4.31 or later."
+    },
+    {
+      "id": "CVE-2024-32651",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "tar",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.4.41"
+        }
+      ],
+      "fixed_version": "0.4.41",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Rust tar unpack symlink traversal hardening.",
+      "remediation": "Upgrade tar to 0.4.41 or later."
+    },
+    {
+      "id": "CVE-2024-37095",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "zip",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.1.3"
+        }
+      ],
+      "fixed_version": "2.1.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Rust zip crate decompression bomb memory exhaustion.",
+      "remediation": "Upgrade zip to 2.1.3 or later."
+    },
+    {
+      "id": "CVE-2021-45708",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "crossbeam-channel",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.5.1"
+        }
+      ],
+      "fixed_version": "0.5.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-362"
+      ],
+      "summary": "crossbeam-channel data race on drop.",
+      "remediation": "Upgrade crossbeam-channel to 0.5.1 or later."
+    },
+    {
+      "id": "CVE-2022-21658",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "tokio",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.18.4"
+        }
+      ],
+      "fixed_version": "1.18.4",
+      "severity": "medium",
+      "cvss": 5.5,
+      "cwe_ids": [
+        "CWE-367"
+      ],
+      "summary": "tokio fs::remove_dir_all TOCTOU symlink race.",
+      "remediation": "Upgrade tokio to 1.18.4 or later."
+    },
+    {
+      "id": "CVE-2021-29922",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "smallvec",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.6.1"
+        }
+      ],
+      "fixed_version": "1.6.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-787"
+      ],
+      "summary": "smallvec double-free/unsoundness in insert_many.",
+      "remediation": "Upgrade smallvec to 1.6.1 or later."
+    },
+    {
+      "id": "CVE-2020-36323",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "bumpalo",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.11.1"
+        }
+      ],
+      "fixed_version": "3.11.1",
+      "severity": "medium",
+      "cvss": 5.5,
+      "cwe_ids": [
+        "CWE-787"
+      ],
+      "summary": "bumpalo soundness bug in Vec::set_len.",
+      "remediation": "Upgrade bumpalo to 3.11.1 or later."
+    },
+    {
+      "id": "CVE-2024-32879",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "reqwest",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.12.4"
+        }
+      ],
+      "fixed_version": "0.12.4",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "reqwest redirect header stripping update.",
+      "remediation": "Upgrade reqwest to 0.12.4 or later."
+    },
+    {
+      "id": "CVE-2023-26964",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "image",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.24.7"
+        }
+      ],
+      "fixed_version": "0.24.7",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-770"
+      ],
+      "summary": "image crate unbounded allocation decoding crafted images.",
+      "remediation": "Upgrade image to 0.24.7 or later."
+    },
+    {
+      "id": "CVE-2024-34342",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "tonic",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "0.11.0"
+        }
+      ],
+      "fixed_version": "0.11.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "tonic gRPC HTTP/2 DoS protection upgrade.",
+      "remediation": "Upgrade tonic to 0.11.0 or later."
+    },
+    {
+      "id": "CVE-2021-28032",
+      "aliases": [],
+      "ecosystem": "crates.io",
+      "package": "hyper",
+      "affected_ranges": [
+        {
+          "introduced": "0.14.0",
+          "fixed": "0.14.5"
+        }
+      ],
+      "fixed_version": "0.14.5",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-444"
+      ],
+      "summary": "hyper HTTP parsing multiple Transfer-Encoding headers.",
+      "remediation": "Upgrade hyper to 0.14.5 or later."
+    },
+    {
+      "id": "CVE-2023-46734",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/twig-bridge",
+      "affected_ranges": [
+        {
+          "introduced": "5.4.0",
+          "fixed": "5.4.31"
+        }
+      ],
+      "fixed_version": "5.4.31",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "Symfony Twig bridge escaping bypass leads to XSS.",
+      "remediation": "Upgrade symfony/twig-bridge to 5.4.31 or later."
+    },
+    {
+      "id": "CVE-2024-45411",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "twig/twig",
+      "affected_ranges": [
+        {
+          "introduced": "3.12.0",
+          "fixed": "3.14.0"
+        },
+        {
+          "introduced": "3.0.0",
+          "fixed": "3.11.1"
+        },
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.16.1"
+        },
+        {
+          "introduced": "0",
+          "fixed": "1.44.8"
+        }
+      ],
+      "fixed_version": "3.14.0",
+      "severity": "high",
+      "cvss": 8.8,
+      "cwe_ids": [
+        "CWE-1336"
+      ],
+      "summary": "Twig sandbox security check bypass via include().",
+      "remediation": "Upgrade twig/twig to 3.14.0 or later."
+    },
+    {
+      "id": "CVE-2024-51754",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "twig/twig",
+      "affected_ranges": [
+        {
+          "introduced": "3.12.0",
+          "fixed": "3.14.1"
+        },
+        {
+          "introduced": "3.0.0",
+          "fixed": "3.11.2"
+        }
+      ],
+      "fixed_version": "3.14.1",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1336"
+      ],
+      "summary": "Twig unguarded __toString() call inside sandbox.",
+      "remediation": "Upgrade twig/twig to 3.14.1 or later."
+    },
+    {
+      "id": "CVE-2023-46733",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/security-http",
+      "affected_ranges": [
+        {
+          "introduced": "5.4.0",
+          "fixed": "5.4.31"
+        }
+      ],
+      "fixed_version": "5.4.31",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-287"
+      ],
+      "summary": "Symfony security-http authentication/session handling issue.",
+      "remediation": "Upgrade symfony/security-http to 5.4.31 or later."
+    },
+    {
+      "id": "CVE-2022-24894",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/http-kernel",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.4.20"
+        }
+      ],
+      "fixed_version": "5.4.20",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "Symfony HttpKernel caches cookies in HttpCache store.",
+      "remediation": "Upgrade symfony/http-kernel to 5.4.20 or later."
+    },
+    {
+      "id": "CVE-2021-41116",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/http-foundation",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.3.10"
+        }
+      ],
+      "fixed_version": "5.3.10",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-601"
+      ],
+      "summary": "Symfony HttpFoundation request validation hardening.",
+      "remediation": "Upgrade symfony/http-foundation to 5.3.10 or later."
+    },
+    {
+      "id": "CVE-2021-21263",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/security-http",
+      "affected_ranges": [
+        {
+          "introduced": "4.4.0",
+          "fixed": "4.4.19"
+        }
+      ],
+      "fixed_version": "4.4.19",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-287"
+      ],
+      "summary": "Symfony RememberMe cookie authentication bypass edge case.",
+      "remediation": "Upgrade symfony/security-http to 4.4.19 or later."
+    },
+    {
+      "id": "CVE-2021-3129",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "facade/ignition",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.5.2"
+        }
+      ],
+      "fixed_version": "2.5.2",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "Laravel Ignition unauthenticated RCE via PHAR deserialization.",
+      "remediation": "Upgrade facade/ignition to 2.5.2 or later."
+    },
+    {
+      "id": "CVE-2022-31090",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "guzzlehttp/guzzle",
+      "affected_ranges": [
+        {
+          "introduced": "7.0.0",
+          "fixed": "7.4.5"
+        }
+      ],
+      "fixed_version": "7.4.5",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "Guzzle leaks Authorization header on cross-origin redirects.",
+      "remediation": "Upgrade guzzlehttp/guzzle to 7.4.5 or later."
+    },
+    {
+      "id": "CVE-2022-31042",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "guzzlehttp/guzzle",
+      "affected_ranges": [
+        {
+          "introduced": "7.0.0",
+          "fixed": "7.4.4"
+        }
+      ],
+      "fixed_version": "7.4.4",
+      "severity": "medium",
+      "cvss": 6.5,
+      "cwe_ids": [
+        "CWE-200"
+      ],
+      "summary": "Guzzle Cookie header leakage on redirect.",
+      "remediation": "Upgrade guzzlehttp/guzzle to 7.4.4 or later."
+    },
+    {
+      "id": "CVE-2023-29197",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "guzzlehttp/psr7",
+      "affected_ranges": [
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.5.0"
+        }
+      ],
+      "fixed_version": "2.5.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-113"
+      ],
+      "summary": "guzzlehttp/psr7 improper HTTP header validation enables CRLF injection.",
+      "remediation": "Upgrade guzzlehttp/psr7 to 2.5.0 or later."
+    },
+    {
+      "id": "CVE-2021-3603",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "phpmailer/phpmailer",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.5.0"
+        }
+      ],
+      "fixed_version": "6.5.0",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "PHPMailer validateAddress executes arbitrary global functions.",
+      "remediation": "Upgrade phpmailer/phpmailer to 6.5.0 or later."
+    },
+    {
+      "id": "CVE-2024-24821",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "composer/composer",
+      "affected_ranges": [
+        {
+          "introduced": "2.3.0",
+          "fixed": "2.7.0"
+        },
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.2.23"
+        }
+      ],
+      "fixed_version": "2.7.0",
+      "severity": "high",
+      "cvss": 7.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "Composer InstalledVersions.php code execution / privilege escalation.",
+      "remediation": "Upgrade composer/composer to 2.7.0 or later."
+    },
+    {
+      "id": "CVE-2023-43655",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "composer/composer",
+      "affected_ranges": [
+        {
+          "introduced": "2.3.0",
+          "fixed": "2.6.4"
+        },
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.2.22"
+        }
+      ],
+      "fixed_version": "2.6.4",
+      "severity": "high",
+      "cvss": 8.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "Composer PHAR RCE when web-accessible with register_argc_argv.",
+      "remediation": "Upgrade composer/composer to 2.6.4 or later."
+    },
+    {
+      "id": "CVE-2021-32708",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "league/flysystem",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.1.4"
+        }
+      ],
+      "fixed_version": "1.1.4",
+      "severity": "high",
+      "cvss": 8.1,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Flysystem path normalization whitespace bypass allows traversal.",
+      "remediation": "Upgrade league/flysystem to 1.1.4 or later."
+    },
+    {
+      "id": "CVE-2023-23924",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "dompdf/dompdf",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.0.2"
+        }
+      ],
+      "fixed_version": "2.0.2",
+      "severity": "high",
+      "cvss": 7.8,
+      "cwe_ids": [
+        "CWE-918"
+      ],
+      "summary": "dompdf SSRF and PHAR deserialization via SVG/HTML URI.",
+      "remediation": "Upgrade dompdf/dompdf to 2.0.2 or later."
+    },
+    {
+      "id": "CVE-2022-28368",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "dompdf/dompdf",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.0.0"
+        }
+      ],
+      "fixed_version": "2.0.0",
+      "severity": "critical",
+      "cvss": 9.8,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "dompdf remote code execution via crafted CSS font URL.",
+      "remediation": "Upgrade dompdf/dompdf to 2.0.0 or later."
+    },
+    {
+      "id": "CVE-2024-22414",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "phpoffice/phpspreadsheet",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "1.29.1"
+        }
+      ],
+      "fixed_version": "1.29.1",
+      "severity": "high",
+      "cvss": 8.8,
+      "cwe_ids": [
+        "CWE-611"
+      ],
+      "summary": "PhpSpreadsheet XXE vulnerability in XLSX/ODS reader.",
+      "remediation": "Upgrade phpoffice/phpspreadsheet to 1.29.1 or later."
+    },
+    {
+      "id": "CVE-2024-25613",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "phpoffice/phpspreadsheet",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "2.1.0"
+        }
+      ],
+      "fixed_version": "2.1.0",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "PhpSpreadsheet HTML writer XSS vulnerability.",
+      "remediation": "Upgrade phpoffice/phpspreadsheet to 2.1.0 or later."
+    },
+    {
+      "id": "CVE-2022-39252",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "firebase/php-jwt",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "6.3.1"
+        }
+      ],
+      "fixed_version": "6.3.1",
+      "severity": "medium",
+      "cvss": 5.9,
+      "cwe_ids": [
+        "CWE-347"
+      ],
+      "summary": "firebase/php-jwt JWK/key verification hardening.",
+      "remediation": "Upgrade firebase/php-jwt to 6.3.1 or later."
+    },
+    {
+      "id": "CVE-2022-24895",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/security-http",
+      "affected_ranges": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.4.20"
+        }
+      ],
+      "fixed_version": "5.4.20",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-384"
+      ],
+      "summary": "Symfony session identifier fixation vulnerability.",
+      "remediation": "Upgrade symfony/security-http to 5.4.20 or later."
+    },
+    {
+      "id": "CVE-2020-15094",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/http-client",
+      "affected_ranges": [
+        {
+          "introduced": "4.3.0",
+          "fixed": "4.4.11"
+        }
+      ],
+      "fixed_version": "4.4.11",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-94"
+      ],
+      "summary": "Symfony HttpClient stream caching vulnerability.",
+      "remediation": "Upgrade symfony/http-client to 4.4.11 or later."
+    },
+    {
+      "id": "CVE-2020-15400",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "cakephp/cakephp",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "4.0.9"
+        }
+      ],
+      "fixed_version": "4.0.9",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-352"
+      ],
+      "summary": "CakePHP CsrfProtectionMiddleware token validation bypass.",
+      "remediation": "Upgrade cakephp/cakephp to 4.0.9 or later."
+    },
+    {
+      "id": "CVE-2022-29209",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "twig/twig",
+      "affected_ranges": [
+        {
+          "introduced": "3.0.0",
+          "fixed": "3.3.10"
+        }
+      ],
+      "fixed_version": "3.3.10",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-1336"
+      ],
+      "summary": "Twig sandbox source() function reads arbitrary template files.",
+      "remediation": "Upgrade twig/twig to 3.3.10 or later."
+    },
+    {
+      "id": "CVE-2022-39261",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "twig/twig",
+      "affected_ranges": [
+        {
+          "introduced": "3.0.0",
+          "fixed": "3.4.3"
+        }
+      ],
+      "fixed_version": "3.4.3",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Twig filesystem loader path traversal via namespace.",
+      "remediation": "Upgrade twig/twig to 3.4.3 or later."
+    },
+    {
+      "id": "CVE-2021-40100",
+      "aliases": [],
+      "ecosystem": "Packagist",
+      "package": "symfony/yaml",
+      "affected_ranges": [
+        {
+          "introduced": "4.4.0",
+          "fixed": "4.4.30"
+        }
+      ],
+      "fixed_version": "4.4.30",
+      "severity": "medium",
+      "cvss": 5.3,
+      "cwe_ids": [
+        "CWE-400"
+      ],
+      "summary": "Symfony YAML parser resource consumption hardening.",
+      "remediation": "Upgrade symfony/yaml to 4.4.30 or later."
+    },
+    {
+      "id": "CVE-2020-11022",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "jquery",
+      "affected_ranges": [
+        {
+          "introduced": "1.2.0",
+          "fixed": "3.5.0"
+        }
+      ],
+      "fixed_version": "3.5.0",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "jQuery htmlPrefilter XSS vulnerability on untrusted HTML.",
+      "remediation": "Upgrade jquery to 3.5.0 or later."
+    },
+    {
+      "id": "CVE-2020-11023",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "jquery",
+      "affected_ranges": [
+        {
+          "introduced": "1.0.3",
+          "fixed": "3.5.0"
+        }
+      ],
+      "fixed_version": "3.5.0",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-79"
+      ],
+      "summary": "jQuery option/HTML parsing XSS vulnerability.",
+      "remediation": "Upgrade jquery to 3.5.0 or later."
+    },
+    {
+      "id": "CVE-2019-11358",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "jquery",
+      "affected_ranges": [
+        {
+          "introduced": "0",
+          "fixed": "3.4.0"
+        }
+      ],
+      "fixed_version": "3.4.0",
+      "severity": "medium",
+      "cvss": 6.1,
+      "cwe_ids": [
+        "CWE-1321"
+      ],
+      "summary": "jQuery.extend() prototype pollution vulnerability.",
+      "remediation": "Upgrade jquery to 3.4.0 or later."
+    },
+    {
+      "id": "CVE-2022-24785",
+      "aliases": [],
+      "ecosystem": "npm",
+      "package": "moment",
+      "affected_ranges": [
+        {
+          "introduced": "2.0.0",
+          "fixed": "2.29.2"
+        }
+      ],
+      "fixed_version": "2.29.2",
+      "severity": "high",
+      "cvss": 7.5,
+      "cwe_ids": [
+        "CWE-22"
+      ],
+      "summary": "Moment.js path traversal via user-provided locale string.",
+      "remediation": "Upgrade moment to 2.29.2 or later."
     }
   ]
 }

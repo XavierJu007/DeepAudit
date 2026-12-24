@@ -14,6 +14,8 @@ from typing import Any
 import yaml
 from defusedxml import ElementTree as SafeET
 
+from .ast_rules import scan_file_with_ast_rules
+from .iac_secrets import redact_secret_text
 from .store import OfflineVulnDbStore
 
 _SKIP_DIRS: frozenset[str] = frozenset(
@@ -51,9 +53,12 @@ _EXT_TO_LANG: dict[str, str] = {
     ".mts": "typescript",
     ".cts": "typescript",
     ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
     ".go": "go",
     ".php": "php",
     ".phtml": "php",
+    ".rs": "rust",
     ".c": "c",
     ".h": "c",
     ".cc": "cpp",
@@ -310,22 +315,30 @@ def _iter_source_files(
     return results
 
 
-def scan_code_with_offline_db(
-    project_root: Path,
-    *,
-    exclude_patterns: Collection[str] | None = None,
-    target_files: Collection[str] | None = None,
-    store: OfflineVulnDbStore | None = None,
-    max_files: int = 600,
-) -> list[dict[str, Any]]:
-    """Scan source files deterministically against offline code vulnerability sink regexes."""
-    root = Path(project_root).resolve(strict=True)
-    if not root.is_dir():
-        return []
-    active_store = store if store is not None else OfflineVulnDbStore()
+_COMPILED_PATTERNS_CACHE: dict[
+    tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...],
+    dict[str, list[tuple[dict[str, Any], list[re.Pattern[str]]]]],
+] = {}
+_MAX_COMPILED_CACHE_ENTRIES = 8
+
+
+def _get_compiled_patterns_by_lang(
+    patterns: list[dict[str, Any]],
+) -> dict[str, list[tuple[dict[str, Any], list[re.Pattern[str]]]]]:
+    cache_key = tuple(
+        (
+            str(p.get("id") or ""),
+            tuple(str(s) for s in (p.get("sinks") or ())),
+            tuple(str(lang).lower() for lang in (p.get("languages") or ())),
+        )
+        for p in patterns
+    )
+    cached = _COMPILED_PATTERNS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     compiled_by_lang: dict[str, list[tuple[dict[str, Any], list[re.Pattern[str]]]]] = {}
-    for pattern in active_store.all_patterns():
+    for pattern in patterns:
         compiled_sinks: list[re.Pattern[str]] = []
         for raw_regex in pattern.get("sinks", []):
             try:
@@ -338,8 +351,29 @@ def scan_code_with_offline_db(
             lang_key = str(lang).lower()
             compiled_by_lang.setdefault(lang_key, []).append((pattern, compiled_sinks))
 
+    if len(_COMPILED_PATTERNS_CACHE) >= _MAX_COMPILED_CACHE_ENTRIES:
+        _COMPILED_PATTERNS_CACHE.clear()
+    _COMPILED_PATTERNS_CACHE[cache_key] = compiled_by_lang
+    return compiled_by_lang
+
+
+def scan_code_with_offline_db(
+    project_root: Path,
+    *,
+    exclude_patterns: Collection[str] | None = None,
+    target_files: Collection[str] | None = None,
+    store: OfflineVulnDbStore | None = None,
+    max_files: int = 600,
+) -> list[dict[str, Any]]:
+    """Scan source files using Tree-sitter AST rules plus pre-compiled offline sink regexes."""
+    root = Path(project_root).resolve(strict=True)
+    if not root.is_dir():
+        return []
+    active_store = store if store is not None else OfflineVulnDbStore()
+    compiled_by_lang = _get_compiled_patterns_by_lang(active_store.all_patterns())
+
     hits: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, int]] = set()
+    seen_cwe: set[tuple[str, int, str]] = set()
     files = _iter_source_files(
         root,
         exclude_patterns=exclude_patterns,
@@ -348,9 +382,6 @@ def scan_code_with_offline_db(
     )
 
     for rel_posix, target, lang in files:
-        patterns = compiled_by_lang.get(lang)
-        if not patterns:
-            continue
         try:
             if target.stat().st_size > _MAX_CODE_FILE_BYTES:
                 continue
@@ -360,15 +391,35 @@ def scan_code_with_offline_db(
         if b"\x00" in raw_bytes[:4096]:
             continue
         text = raw_bytes.decode("utf-8", errors="ignore")
+
+        # 1. Tree-sitter structural AST rules take priority per (file_path, line, cwe_id).
+        for ast_hit in scan_file_with_ast_rules(rel_posix, text, lang):
+            dedup_key = (
+                ast_hit["file_path"],
+                int(ast_hit["line"]),
+                str(ast_hit.get("cwe_id") or ast_hit["pattern_id"]),
+            )
+            if dedup_key in seen_cwe:
+                continue
+            seen_cwe.add(dedup_key)
+            ast_hit["snippet"] = redact_secret_text(str(ast_hit.get("snippet") or ""))[
+                :_MAX_SNIPPET_CHARS
+            ]
+            hits.append(ast_hit)
+
+        # 2. Pre-compiled YAML regex patterns fill coverage gaps across all sinks.
+        patterns = compiled_by_lang.get(lang)
+        if not patterns:
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if _is_single_line_comment(lang, line):
                 continue
             for pattern, regexes in patterns:
-                key = (pattern["id"], rel_posix, lineno)
-                if key in seen:
+                dedup_key = (rel_posix, lineno, str(pattern.get("cwe_id") or pattern["id"]))
+                if dedup_key in seen_cwe:
                     continue
                 if any(regex.search(line) for regex in regexes):
-                    seen.add(key)
+                    seen_cwe.add(dedup_key)
                     hits.append(
                         {
                             "pattern_id": pattern["id"],
@@ -379,8 +430,9 @@ def scan_code_with_offline_db(
                             "category": pattern.get("category", ""),
                             "file_path": rel_posix,
                             "line": lineno,
-                            "snippet": line.strip()[:_MAX_SNIPPET_CHARS],
+                            "snippet": redact_secret_text(line.strip())[:_MAX_SNIPPET_CHARS],
                             "remediation": pattern.get("remediation", ""),
+                            "engine": "regex",
                         }
                     )
 
@@ -616,6 +668,28 @@ def _parse_cargo_lock(text: str) -> list[tuple[str, str, str]]:
     return deps
 
 
+def _parse_composer_lock(text: str) -> list[tuple[str, str, str]]:
+    deps: list[tuple[str, str, str]] = []
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        return deps
+    if not isinstance(doc, dict):
+        return deps
+    for section in ("packages", "packages-dev"):
+        entries = doc.get(section)
+        if not isinstance(entries, list):
+            continue
+        for pkg in entries:
+            if not isinstance(pkg, dict):
+                continue
+            name = pkg.get("name")
+            ver = pkg.get("version")
+            if isinstance(name, str) and isinstance(ver, str) and name.strip() and ver.strip():
+                deps.append(("Packagist", name.strip(), ver.strip()))
+    return deps
+
+
 _MANIFEST_PARSERS = {
     "requirements.txt": _parse_requirements_txt,
     "pyproject.toml": _parse_pyproject_toml,
@@ -625,6 +699,7 @@ _MANIFEST_PARSERS = {
     "go.mod": _parse_go_mod,
     "pom.xml": _parse_pom_xml,
     "Cargo.lock": _parse_cargo_lock,
+    "composer.lock": _parse_composer_lock,
 }
 
 

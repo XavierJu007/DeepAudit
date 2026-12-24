@@ -25,6 +25,7 @@ from typing import Any, Literal
 from .blackboard.models import FunctionSummary
 from .intelligence._detection import TEST_PATH
 from .intelligence._resolution import family
+from .taint_flow_multilang import analyze_function_taint
 
 EdgeKind = Literal[
     "direct",
@@ -32,6 +33,8 @@ EdgeKind = Literal[
     "di_binding",
     "middleware",
     "event_topic",
+    "async_task",
+    "callback",
     "ambiguous_candidate",
 ]
 
@@ -67,6 +70,8 @@ _EDGE_COST: dict[str, float] = {
     "middleware": 1.0,
     "di_binding": 1.05,
     "polymorphic_impl": 1.1,
+    "async_task": 1.15,
+    "callback": 1.15,
     "event_topic": 1.25,
     "ambiguous_candidate": 1.6,
 }
@@ -164,6 +169,106 @@ _JVM_FIELD_RE = re.compile(
 _EVENT_EMIT_RE = re.compile(r"\b(?:emit|publish|dispatch)\s*\(\s*['\"]([^'\"]{1,120})['\"]")
 _EVENT_LISTEN_RE = re.compile(
     r"\b(?:on|subscribe|addEventListener)\s*\(\s*['\"]([^'\"]{1,120})['\"](?:\s*,\s*([A-Za-z_$][\w.$]*))?"
+)
+
+_RUST_IMPL_TRAIT_RE = re.compile(
+    r"\bimpl(?:<[^>]*>)?\s+([A-Za-z_][\w:<>]*)\s+for\s+([A-Za-z_][\w:<>]*)"
+)
+_RUST_PARAM_RE = re.compile(r"^(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(.+)$", re.S)
+_RUST_LET_ANN_RE = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*([^=;]+)=")
+_RUST_LET_INIT_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*=\s*"
+    r"(?:(?:Box|Arc|Rc)::new\s*\(\s*)?"
+    r"([A-Za-z_][\w:]*)\s*(?:;|::|\{|\()"
+)
+_RUST_STRUCT_FIELD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:\s*([^,}\n]+)")
+_PHP_CLASS_RE = re.compile(
+    r"\b(?:class|interface)\s+([A-Za-z_]\w*)"
+    r"(?:\s+extends\s+([^{]+?))?(?:\s+implements\s+([^{]+))?\s*(?:\{|$)"
+)
+_PHP_PARAM_TYPE_RE = re.compile(
+    r"(?:(?:private|protected|public|readonly)\s+)*\??([A-Za-z_\\][\w\\]*)\s+\$([A-Za-z_]\w*)"
+)
+_PHP_PROP_RE = re.compile(
+    r"\b(?:private|protected|public|var)\s+(?:readonly\s+)?(?:static\s+)?"
+    r"\??([A-Za-z_\\][\w\\]*)\s+\$([A-Za-z_]\w*)\s*[;=]"
+)
+_PHP_THIS_ASSIGN_RE = re.compile(
+    r"\$this->([A-Za-z_]\w*)\s*=\s*(?:new\s+\\?([A-Za-z_\\][\w\\]*)\s*\(|\$([A-Za-z_]\w*))"
+)
+_CPP_CLASS_RE = re.compile(
+    r"\b(?:class|struct)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*([^{;]+?)\s*(?:\{|$)"
+)
+_C_HEADER_EXTS = frozenset({".h", ".hh", ".hpp", ".hxx"})
+_C_FNPTR_INIT_RE = re.compile(r"\.([A-Za-z_]\w*)\s*=\s*&?([A-Za-z_]\w*)")
+_C_FNPTR_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z_]\w*)(?:\.|->)([A-Za-z_]\w*)\s*=\s*&?([A-Za-z_]\w*)\s*;"
+)
+
+_PY_CELERY_CALL_RE = re.compile(r"\b([A-Za-z_][\w.]*)\.(?:delay|apply_async)\s*\(")
+_DJANGO_MW_BLOCK_RE = re.compile(
+    r"\bMIDDLEWARE\s*=\s*(?:\[([^\]]*)\]|\(([^)]*)\))",
+    re.S,
+)
+_SPRING_PUB_NEW_RE = re.compile(r"\bpublishEvent\s*\(\s*new\s+([A-Za-z_]\w*)\s*\(")
+_SPRING_PUB_VAR_RE = re.compile(r"\bpublishEvent\s*\(\s*([A-Za-z_]\w*)\s*\)")
+_SPRING_EVENT_ANN_RE = re.compile(
+    r"@(?:Transactional)?EventListener\s*(?:\(\s*([A-Za-z_]\w*)\.class)?"
+)
+_SPRING_FILTER_BASE_RE = re.compile(
+    r"\b(?:HandlerInterceptor|AsyncHandlerInterceptor|OncePerRequestFilter|"
+    r"GenericFilterBean|AbstractAuthenticationProcessingFilter)\b"
+)
+_SPRING_ROUTE_DECORATOR_RE = re.compile(
+    r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping)\b"
+)
+_JS_THEN_RE = re.compile(r"\.(?:then|catch|finally)\s*\(\s*([A-Za-z_$][\w.$]*)\s*[,)]")
+_JS_TIMER_RE = re.compile(
+    r"\b(?:setTimeout|setInterval|setImmediate|queueMicrotask|process\.nextTick)\s*\(\s*([A-Za-z_$][\w.$]*)\s*[,)]"
+)
+_JS_CALL_RE = re.compile(r"\b([A-Za-z_$][\w.$]*)\s*\(([^()\n]{1,200})\)")
+_GO_LAUNCH_RE = re.compile(r"\bgo\s+(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)\s*\(")
+_GIN_GROUP_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*:?=\s*([A-Za-z_]\w*)\.Group\s*\(\s*['\"][^'\"]*['\"](?:\s*,([^)]*))?\)"
+)
+_GIN_USE_RE = re.compile(r"\b([A-Za-z_]\w*)\.Use\s*\(([^)]+)\)")
+_GIN_ROUTE_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\.(?:GET|POST|PUT|PATCH|DELETE|Any|Handle)\s*\(\s*['\"][^'\"]*['\"]\s*,([^)]+)\)"
+)
+_FASTAPI_ROUTER_DEF_RE = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*APIRouter\s*\(")
+_FASTAPI_ROUTE_DEC_RE = re.compile(
+    r"@([A-Za-z_]\w*)\.(?:get|post|put|patch|delete|api_route|websocket)\s*\("
+)
+_SKIP_JS_CB_CALLEES = frozenset(
+    {
+        "then",
+        "catch",
+        "finally",
+        "setTimeout",
+        "setInterval",
+        "setImmediate",
+        "queueMicrotask",
+        "nextTick",
+        "use",
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "all",
+        "on",
+        "subscribe",
+        "addEventListener",
+        "if",
+        "for",
+        "while",
+        "switch",
+        "return",
+        "new",
+        "typeof",
+        "await",
+        "require",
+    }
 )
 
 
@@ -347,26 +452,98 @@ class _SymbolNode:
     is_entrypoint: bool
 
 
+def _extract_balanced_call_args(text: str, open_paren_idx: int) -> str:
+    depth = 0
+    buf: list[str] = []
+    for ch in text[open_paren_idx:]:
+        if ch == "(":
+            depth += 1
+            if depth == 1:
+                continue
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        if depth >= 1:
+            buf.append(ch)
+    return "".join(buf)
+
+
+def _strip_rust_path(name: str) -> str:
+    cleaned = re.sub(r"<[^>]*>", "", name).strip()
+    return cleaned.rsplit("::", 1)[-1].strip()
+
+
+def _strip_php_type(name: str) -> str:
+    cleaned = name.strip().lstrip("?")
+    return cleaned.rsplit("\\", 1)[-1].strip()
+
+
+def _strip_rust_type(raw: str) -> str:
+    text = raw.strip()
+    text = re.sub(r"^(?:&\s*(?:'[A-Za-z_]\w*\s+)?(?:mut\s+)?)+", "", text)
+    text = re.sub(r"^(?:dyn|impl)\s+", "", text)
+    while m := re.match(
+        r"^(?:(?:std|alloc|core)::)?(?:[A-Za-z_]\w*::)*"
+        r"(?:Box|Arc|Rc|RefCell|Mutex|RwLock|Option|Result)\s*<(.+)>$",
+        text,
+    ):
+        inner = m.group(1).split(",", 1)[0].strip()
+        text = re.sub(r"^(?:&\s*(?:'[A-Za-z_]\w*\s+)?(?:mut\s+)?)+", "", inner)
+        text = re.sub(r"^(?:dyn|impl)\s+", "", text)
+    text = text.split("+", 1)[0].strip()
+    return _strip_rust_path(text)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in text:
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def _extract_param_names(signature: str, language: str) -> list[str]:
-    match = re.search(r"\(([^)]*)\)", signature)
+    if language == "go":
+        match = re.search(r"func\s*\([^)]*\)\s*[A-Za-z_]\w*\s*\(([^)]*)\)", signature)
+        if not match:
+            match = re.search(r"func\s+[A-Za-z_]\w*\s*\(([^)]*)\)", signature)
+    else:
+        cleaned = re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", signature)
+        match = re.search(r"\(([^)]*)\)", cleaned)
     if not match:
         return []
     params: list[str] = []
     for raw in match.group(1).split(","):
         token = raw.strip()
-        if not token or token in {"*", "/"}:
+        if not token or token in {"*", "/", "void", "..."}:
             continue
         if "=" in token:
             token = token.split("=", 1)[0].strip()
+        token = re.sub(r"\[[^\]]*\]$", "", token).strip()
         if language == "go":
             parts = token.split()
             name = parts[0] if parts else ""
         else:
             name = token.split(":", 1)[0].strip()
             name = name.lstrip("*&").split()[-1] if name else ""
-        if name in {"self", "cls", "this", "request", "req", "res", "resp"}:
-            if name in {"self", "cls", "this"}:
-                continue
+        name = name.lstrip("*&").strip()
+        if name in {"self", "cls", "this", "void"}:
+            continue
         if re.match(r"^[A-Za-z_$][\w$]*$", name):
             params.append(name)
     return params
@@ -425,6 +602,8 @@ class CallSupergraph:
         self._file_lines: dict[str, list[str]] = {}
         self._di_field_types: dict[tuple[str, str], list[str]] = defaultdict(list)
         self._route_middleware: dict[str, list[str]] = defaultdict(list)
+        self._c_fnptr_targets: dict[str, list[str]] = defaultdict(list)
+        self._c_fnptr_var_targets: dict[tuple[str, str], list[str]] = defaultdict(list)
 
     def _add_edge(self, edge: SupergraphEdge) -> bool:
         if edge.src_id == edge.dst_id:
@@ -438,6 +617,45 @@ class CallSupergraph:
         self.out_edges[edge.src_id].append(edge)
         self.in_edges[edge.dst_id].append(edge)
         return True
+
+    def _upgrade_or_add_edge(
+        self,
+        src_id: str,
+        dst_id: str,
+        edge_kind: EdgeKind,
+        line: int,
+        confidence: float = 0.88,
+        detail: str = "",
+    ) -> bool:
+        if src_id == dst_id or src_id not in self.symbols or dst_id not in self.symbols:
+            return False
+        upgraded = False
+        for edge in self.out_edges.get(src_id, ()):
+            if edge.dst_id == dst_id and edge.edge_kind == "direct":
+                edge.edge_kind = edge_kind
+                if detail:
+                    edge.detail = detail
+                edge.confidence = max(edge.confidence, confidence)
+                upgraded = True
+        if upgraded:
+            for edge in self.in_edges.get(dst_id, ()):
+                if edge.src_id == src_id and edge.edge_kind == "direct":
+                    edge.edge_kind = edge_kind
+                    if detail:
+                        edge.detail = detail
+                    edge.confidence = max(edge.confidence, confidence)
+            self._edge_keys.add((src_id, dst_id, edge_kind))
+            return True
+        return self._add_edge(
+            SupergraphEdge(
+                src_id=src_id,
+                dst_id=dst_id,
+                edge_kind=edge_kind,
+                line=line,
+                confidence=confidence,
+                detail=detail,
+            )
+        )
 
     def _read_lines(self, rel_path: str) -> list[str]:
         if rel_path in self._file_lines:
@@ -635,7 +853,8 @@ class CallSupergraph:
                         )
                     )
                     if qualifier and (
-                        qualifier.startswith(("self.", "this.")) or "." not in qualifier
+                        qualifier.startswith(("self.", "this.", "$this->", "this->"))
+                        or ("." not in qualifier and "->" not in qualifier)
                     ):
                         resolved_qualified_edges.append(
                             (caller_id, caller_file, resolved_id, qualifier, line)
@@ -697,6 +916,23 @@ class CallSupergraph:
                     base_names.extend(_split_type_list(m.group(2)))
                     base_names.extend(_split_type_list(m.group(3)))
                     base_names.extend(_split_type_list(m.group(4)))
+            elif node.language in {"cpp", "c"}:
+                if m := _CPP_CLASS_RE.search(header):
+                    for part in m.group(2).split(","):
+                        cleaned = re.sub(r"\b(?:public|protected|private|virtual)\b", "", part)
+                        cleaned = cleaned.strip().rsplit("::", 1)[-1]
+                        cleaned = _strip_generics(cleaned)
+                        if cleaned and re.match(r"^[A-Za-z_]\w*$", cleaned):
+                            base_names.append(cleaned)
+            elif node.language == "php":
+                if m := _PHP_CLASS_RE.search(header):
+                    for raw_list in (m.group(2), m.group(3)):
+                        if not raw_list:
+                            continue
+                        for part in raw_list.split(","):
+                            cleaned = _strip_php_type(part)
+                            if cleaned and re.match(r"^[A-Za-z_]\w*$", cleaned):
+                                base_names.append(cleaned)
 
             if not base_names:
                 continue
@@ -746,6 +982,46 @@ class CallSupergraph:
                         if matched >= max_impls_per_interface:
                             break
 
+        # 2b. Rust `impl Trait for Struct`.
+        for rel, sids in self.by_file.items():
+            if not rel.endswith(".rs") or not sids:
+                continue
+            lines = self._read_lines(rel)
+            if not lines:
+                continue
+            imported_files = {res for _, _, _, res in self.imports_by_file.get(rel, ()) if res}
+            for m in _RUST_IMPL_TRAIT_RE.finditer("\n".join(lines)):
+                trait_name = _strip_rust_path(m.group(1))
+                struct_name = _strip_rust_path(m.group(2))
+                if not trait_name or not struct_name:
+                    continue
+                trait_cands = [
+                    cid
+                    for cid in self.classes_by_name.get(trait_name, ())
+                    if self.symbols[cid].language == "rust"
+                ]
+                pref_traits = [
+                    cid
+                    for cid in trait_cands
+                    if self.symbols[cid].file_path == rel
+                    or self.symbols[cid].file_path in imported_files
+                ]
+                struct_cands = [
+                    cid
+                    for cid in self.classes_by_name.get(struct_name, ())
+                    if self.symbols[cid].language == "rust"
+                ]
+                pref_structs = [
+                    cid
+                    for cid in struct_cands
+                    if self.symbols[cid].file_path == rel
+                    or self.symbols[cid].file_path in imported_files
+                ]
+                for tid in (pref_traits or trait_cands)[:max_impls_per_interface]:
+                    for sid in (pref_structs or struct_cands)[:max_impls_per_interface]:
+                        if tid != sid:
+                            direct_subclasses[tid].add(sid)
+
         # 3. Transitive closure + base.method -> concrete_impl.method edges.
         for base_id in list(direct_subclasses):
             visited: list[str] = []
@@ -789,6 +1065,82 @@ class CallSupergraph:
                                 added += 1
                                 if added >= max_impls_per_interface:
                                     break
+
+        # 4. C/C++ header-to-source declaration -> definition binding & function-pointer bindings.
+        include_users: dict[str, set[str]] = defaultdict(set)
+        for src_file, imps in self.imports_by_file.items():
+            for _, _, _, res in imps:
+                if res and posixpath.splitext(res)[1].lower() in _C_HEADER_EXTS:
+                    include_users[res].add(src_file)
+
+        c_defs_by_key: dict[tuple[str, str], list[str]] = defaultdict(list)
+        c_fn_names: dict[str, list[str]] = defaultdict(list)
+        for sid, sym in self.symbols.items():
+            if sym.family != "native" or sym.kind not in {"function", "method"}:
+                continue
+            if not sym.is_declaration:
+                c_defs_by_key[(sym.name, sym.parent_name or "")].append(sid)
+                if sym.name not in GENERIC_UTILITY_NAMES:
+                    c_fn_names[sym.name].append(sid)
+
+        for sid, sym in self.symbols.items():
+            if (
+                sym.family != "native"
+                or not sym.is_declaration
+                or sym.kind not in {"function", "method"}
+            ):
+                continue
+            ext = posixpath.splitext(sym.file_path)[1].lower()
+            if ext not in _C_HEADER_EXTS:
+                continue
+            header_stem = posixpath.splitext(sym.file_path)[0]
+            users = include_users.get(sym.file_path, set())
+            added = 0
+            for def_id in c_defs_by_key.get((sym.name, sym.parent_name or ""), ()):
+                def_node = self.symbols[def_id]
+                if def_node.file_path == sym.file_path:
+                    continue
+                if posixpath.splitext(def_node.file_path)[0] == header_stem or (
+                    def_node.file_path in users
+                ):
+                    if self._add_edge(
+                        SupergraphEdge(
+                            src_id=sid,
+                            dst_id=def_id,
+                            edge_kind="polymorphic_impl",
+                            line=def_node.line_start,
+                            confidence=0.92,
+                            detail=f"header_impl:{sym.file_path}->{def_node.file_path}",
+                        )
+                    ):
+                        added += 1
+                        if added >= max_impls_per_interface:
+                            break
+
+        if c_fn_names:
+            for rel, sids in self.by_file.items():
+                if not sids or self.symbols[sids[0]].family != "native":
+                    continue
+                lines = self._read_lines(rel)
+                if not lines:
+                    continue
+                source = "\n".join(lines)
+                for m in _C_FNPTR_ASSIGN_RE.finditer(source):
+                    var_name, field_name, fn_name = m.groups()
+                    if field_name in GENERIC_UTILITY_NAMES or fn_name not in c_fn_names:
+                        continue
+                    for target_id in c_fn_names[fn_name][:4]:
+                        if target_id not in self._c_fnptr_var_targets[(var_name, field_name)]:
+                            self._c_fnptr_var_targets[(var_name, field_name)].append(target_id)
+                        if target_id not in self._c_fnptr_targets[field_name]:
+                            self._c_fnptr_targets[field_name].append(target_id)
+                for m in _C_FNPTR_INIT_RE.finditer(source):
+                    field_name, fn_name = m.groups()
+                    if field_name in GENERIC_UTILITY_NAMES or fn_name not in c_fn_names:
+                        continue
+                    for target_id in c_fn_names[fn_name][:4]:
+                        if target_id not in self._c_fnptr_targets[field_name]:
+                            self._c_fnptr_targets[field_name].append(target_id)
 
     def _resolve_type_ids(self, file_path: str, type_name: str, lang_family: str) -> list[str]:
         clean = _strip_generics(type_name)
@@ -861,6 +1213,13 @@ class CallSupergraph:
     ) -> None:
         emitters: dict[str, list[tuple[str, int]]] = defaultdict(list)
         listeners: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        spring_emitters: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        spring_listeners: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        spring_async_ids: set[str] = set()
+        spring_filter_mids: list[str] = []
+        django_mw_targets: list[tuple[str, str]] = []
+        fastapi_router_mws: dict[str, list[str]] = defaultdict(list)  # router_file -> [mw_name]
+        fastapi_local_router_mws: dict[tuple[str, str], list[str]] = defaultdict(list)
         var_types: dict[tuple[str, str], list[str]] = defaultdict(
             list
         )  # (caller_symbol_id, var) -> types
@@ -977,13 +1336,52 @@ class CallSupergraph:
                                         )
                     elif lang == "go":
                         if paren := re.search(
-                            r"\(([^)]*)\)\s*\(([^)]*)\)|^[A-Za-z_]+\s*\(([^)]*)\)", sym.signature
+                            r"\bfunc\s*(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(([^)]*)\)|^\s*[A-Za-z_]\w*\s*\(([^)]*)\)",
+                            sym.signature,
                         ):
-                            sig_params = paren.group(2) or paren.group(3) or ""
+                            sig_params = paren.group(1) or paren.group(2) or ""
                             for part in sig_params.split(","):
                                 toks = part.strip().split()
                                 if len(toks) >= 2:
                                     record_var(sid, toks[0], toks[-1].lstrip("*"))
+                    elif lang == "php":
+                        param_type_map = {}
+                        if paren := re.search(r"\((.*)\)", sym.signature, re.S):
+                            for tname, pname in _PHP_PARAM_TYPE_RE.findall(paren.group(1)):
+                                clean_t = _strip_php_type(tname)
+                                param_type_map[pname] = clean_t
+                                record_var(sid, pname, clean_t)
+                                if sym.parent_name in local_classes and sym.name == "__construct":
+                                    record_field(local_classes[sym.parent_name], pname, clean_t)
+                        body_lines = lines[
+                            max(0, sym.line_start - 1) : min(len(lines), sym.line_end)
+                        ]
+                        for bline in body_lines:
+                            for fname, ctor, rhs_var in _PHP_THIS_ASSIGN_RE.findall(bline):
+                                inferred = (
+                                    _strip_php_type(ctor)
+                                    if ctor
+                                    else (param_type_map.get(rhs_var or "") if rhs_var else None)
+                                )
+                                if inferred and sym.parent_name in local_classes:
+                                    record_field(local_classes[sym.parent_name], fname, inferred)
+                    elif lang == "rust":
+                        open_idx = sym.signature.find("(")
+                        if open_idx >= 0:
+                            sig_params = _extract_balanced_call_args(sym.signature, open_idx)
+                            for part in _split_top_level_commas(sig_params):
+                                if m := _RUST_PARAM_RE.match(part):
+                                    pname, raw_t = m.groups()
+                                    if pname != "self":
+                                        record_var(sid, pname, _strip_rust_type(raw_t))
+                        body_lines = lines[
+                            max(0, sym.line_start - 1) : min(len(lines), sym.line_end)
+                        ]
+                        for bline in body_lines:
+                            for vname, raw_t in _RUST_LET_ANN_RE.findall(bline):
+                                record_var(sid, vname, _strip_rust_type(raw_t))
+                            for vname, ctor in _RUST_LET_INIT_RE.findall(bline):
+                                record_var(sid, vname, _strip_rust_path(ctor))
 
             # 2. Class-level field annotations (TS/JS, Java/Kotlin).
             if lang in {"typescript", "javascript"}:
@@ -1025,6 +1423,25 @@ class CallSupergraph:
                         record_field(cid, fname, tname)
                     for tname, fname in _JVM_FIELD_RE.findall(chunk):
                         record_field(cid, fname, tname)
+            elif lang == "php":
+                for _cname, cid in local_classes.items():
+                    cnode = self.symbols[cid]
+                    chunk = "\n".join(
+                        lines[max(0, cnode.line_start - 1) : min(len(lines), cnode.line_end)]
+                    )
+                    for tname, fname in _PHP_PROP_RE.findall(chunk):
+                        record_field(cid, fname, _strip_php_type(tname))
+            elif lang == "rust":
+                for _cname, cid in local_classes.items():
+                    cnode = self.symbols[cid]
+                    if cnode.kind != "struct":
+                        continue
+                    for bline in lines[
+                        max(0, cnode.line_start - 1) : min(len(lines), cnode.line_end)
+                    ]:
+                        if m := _RUST_STRUCT_FIELD_RE.match(bline):
+                            fname, raw_t = m.groups()
+                            record_field(cid, fname, _strip_rust_type(raw_t))
 
             # Link file-level middleware to routes in same file.
             if mw_by_file.get(rel):
@@ -1034,7 +1451,7 @@ class CallSupergraph:
                         for mw_name in mw_by_file[rel]:
                             self._link_middleware_target(sid, rel, mw_name, sym.line_start)
 
-            # 3. Literal event bus emit/subscribe pairs.
+            # 3. Literal event bus emit/subscribe pairs + async/callback/framework middleware.
             for lineno, line_text in enumerate(lines, 1):
                 for m in _EVENT_EMIT_RE.finditer(line_text):
                     topic = m.group(1).strip()
@@ -1056,6 +1473,244 @@ class CallSupergraph:
                     if target_sid:
                         listeners[topic].append((target_sid, lineno))
 
+                # 3a. Python Celery task dispatch (.delay / .apply_async)
+                if lang == "python":
+                    for m in _PY_CELERY_CALL_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is None:
+                            continue
+                        task_name = m.group(1).rsplit(".", 1)[-1]
+                        if task_name in GENERIC_UTILITY_NAMES:
+                            continue
+                        dst_id = self._find_preferred_symbol(rel, task_name)
+                        if dst_id and dst_id != caller.symbol_id:
+                            self._upgrade_or_add_edge(
+                                caller.symbol_id,
+                                dst_id,
+                                "async_task",
+                                lineno,
+                                confidence=0.88,
+                                detail=f"celery_task:{task_name}",
+                            )
+
+                # 3b. JS/TS promises, timers, and callback identifiers passed to helpers
+                elif lang in {"javascript", "typescript"}:
+                    caller = self._enclosing_symbol(rel, lineno)
+                    if caller is not None:
+                        for m in _JS_THEN_RE.finditer(line_text):
+                            cb_name = m.group(1).rsplit(".", 1)[-1]
+                            if cb_name in GENERIC_UTILITY_NAMES or cb_name in {"function", "async"}:
+                                continue
+                            dst_id = self._find_preferred_symbol(rel, cb_name)
+                            if (
+                                dst_id
+                                and dst_id != caller.symbol_id
+                                and self.symbols[dst_id].kind in {"function", "method"}
+                            ):
+                                self._upgrade_or_add_edge(
+                                    caller.symbol_id,
+                                    dst_id,
+                                    "callback",
+                                    lineno,
+                                    confidence=0.85,
+                                    detail=f"promise_cb:{cb_name}",
+                                )
+                        for m in _JS_TIMER_RE.finditer(line_text):
+                            cb_name = m.group(1).rsplit(".", 1)[-1]
+                            if cb_name in GENERIC_UTILITY_NAMES or cb_name in {"function", "async"}:
+                                continue
+                            dst_id = self._find_preferred_symbol(rel, cb_name)
+                            if (
+                                dst_id
+                                and dst_id != caller.symbol_id
+                                and self.symbols[dst_id].kind in {"function", "method"}
+                            ):
+                                self._upgrade_or_add_edge(
+                                    caller.symbol_id,
+                                    dst_id,
+                                    "async_task",
+                                    lineno,
+                                    confidence=0.85,
+                                    detail=f"js_timer:{cb_name}",
+                                )
+                        imported_js = {
+                            res for _, _, _, res in self.imports_by_file.get(rel, ()) if res
+                        }
+                        for m in _JS_CALL_RE.finditer(line_text):
+                            callee_bare = m.group(1).rsplit(".", 1)[-1]
+                            if callee_bare in _SKIP_JS_CB_CALLEES:
+                                continue
+                            for raw_arg in m.group(2).split(","):
+                                arg_tok = raw_arg.strip()
+                                if (
+                                    not re.match(r"^[A-Za-z_$][\w$]*$", arg_tok)
+                                    or arg_tok in GENERIC_UTILITY_NAMES
+                                    or arg_tok in {"req", "res", "next", "err", "error", "data"}
+                                ):
+                                    continue
+                                for cand in self.by_name.get(arg_tok, ()):
+                                    csym = self.symbols[cand]
+                                    if (
+                                        cand != caller.symbol_id
+                                        and csym.kind in {"function", "method"}
+                                        and csym.family == caller.family
+                                        and (csym.file_path == rel or csym.file_path in imported_js)
+                                    ):
+                                        self._upgrade_or_add_edge(
+                                            caller.symbol_id,
+                                            cand,
+                                            "callback",
+                                            lineno,
+                                            confidence=0.72,
+                                            detail=f"callback:{arg_tok}",
+                                        )
+                                        break
+
+                # 3c. Go goroutine dispatch (`go fn(...)` / `go obj.Method(...)`)
+                elif lang == "go":
+                    for m in _GO_LAUNCH_RE.finditer(line_text):
+                        qual, fn_name = m.groups()
+                        if fn_name == "func" or fn_name in GENERIC_UTILITY_NAMES:
+                            continue
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is None:
+                            continue
+                        dst_id = None
+                        if qual:
+                            inferred = var_types.get((caller.symbol_id, qual), [])
+                            if inferred:
+                                for tid in self._resolve_type_ids(rel, inferred[0], caller.family):
+                                    mids = self.methods_by_class.get(tid, {}).get(fn_name, ())
+                                    if mids:
+                                        dst_id = mids[0]
+                                        break
+                        if dst_id is None:
+                            dst_id = self._find_preferred_symbol(rel, fn_name)
+                        if dst_id and dst_id != caller.symbol_id:
+                            self._upgrade_or_add_edge(
+                                caller.symbol_id,
+                                dst_id,
+                                "async_task",
+                                lineno,
+                                confidence=0.88,
+                                detail=f"goroutine:{fn_name}",
+                            )
+
+                # 3d. Java/Kotlin Spring publishEvent(...)
+                elif lang in {"java", "kotlin"}:
+                    for m in _SPRING_PUB_NEW_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is not None:
+                            spring_emitters[m.group(1)].append((caller.symbol_id, lineno))
+                    for m in _SPRING_PUB_VAR_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is not None:
+                            for tname in var_types.get((caller.symbol_id, m.group(1)), ()):
+                                spring_emitters[tname].append((caller.symbol_id, lineno))
+
+            # 3e. File-level framework middleware & Spring @Async / @EventListener discovery.
+            if lang == "python":
+                if "MIDDLEWARE" in source:
+                    for m in _DJANGO_MW_BLOCK_RE.finditer(source):
+                        block = m.group(1) or m.group(2) or ""
+                        for entry in re.findall(r"['\"]([A-Za-z_][\w.]*)['\"]", block):
+                            cls_name = entry.rsplit(".", 1)[-1]
+                            if cls_name and cls_name not in GENERIC_UTILITY_NAMES:
+                                django_mw_targets.append((cls_name, entry))
+                if "include_router" in source or "APIRouter" in source:
+                    local_router_mws: dict[str, list[str]] = defaultdict(list)
+                    for m in _FASTAPI_ROUTER_DEF_RE.finditer(source):
+                        rvar = m.group(1)
+                        args_txt = _extract_balanced_call_args(source, m.end() - 1)
+                        for dep in _PY_DEPENDS_RE.findall(args_txt):
+                            dep_name = dep.rsplit(".", 1)[-1]
+                            local_router_mws[rvar].append(dep_name)
+                            fastapi_local_router_mws[(rel, rvar)].append(dep_name)
+                    for m in re.finditer(r"\binclude_router\s*\(", source):
+                        args_txt = _extract_balanced_call_args(source, m.end() - 1)
+                        first_arg = args_txt.split(",", 1)[0].strip()
+                        rvar = first_arg.rsplit(".", 1)[-1]
+                        deps = [d.rsplit(".", 1)[-1] for d in _PY_DEPENDS_RE.findall(args_txt)]
+                        if not deps:
+                            continue
+                        # Find the file where rvar was imported from (or local file).
+                        target_files: set[str] = set()
+                        for _mod, imp_name, alias, resolved in self.imports_by_file.get(rel, ()):
+                            if resolved and rvar in {imp_name, alias}:
+                                target_files.add(resolved)
+                        if not target_files and rvar in local_router_mws:
+                            fastapi_local_router_mws[(rel, rvar)].extend(deps)
+                        elif not target_files:
+                            target_files.add(rel)
+                        for tf in target_files:
+                            fastapi_router_mws[tf].extend(deps)
+
+            elif lang == "go" and (".Group(" in source or ".Use(" in source):
+                group_mws: dict[str, list[str]] = defaultdict(list)
+                for m in _GIN_GROUP_RE.finditer(source):
+                    gvar, parent_var, raw_args = m.groups()
+                    inherited = list(group_mws.get(parent_var, ()))
+                    if raw_args:
+                        for part in raw_args.split(","):
+                            tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                            if (
+                                re.match(r"^[A-Za-z_]\w*$", tok)
+                                and tok not in GENERIC_UTILITY_NAMES
+                            ):
+                                inherited.append(tok)
+                    group_mws[gvar] = list(dict.fromkeys(inherited))
+                for m in _GIN_USE_RE.finditer(source):
+                    gvar, raw_args = m.groups()
+                    for part in raw_args.split(","):
+                        tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                        if re.match(r"^[A-Za-z_]\w*$", tok) and tok not in GENERIC_UTILITY_NAMES:
+                            if tok not in group_mws[gvar]:
+                                group_mws[gvar].append(tok)
+                for m in _GIN_ROUTE_RE.finditer(source):
+                    gvar, raw_args = m.groups()
+                    mws = group_mws.get(gvar)
+                    if not mws:
+                        continue
+                    lineno = source.count("\n", 0, m.start()) + 1
+                    args = [a.strip() for a in raw_args.split(",") if a.strip()]
+                    if not args:
+                        continue
+                    handler_tok = args[-1].split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                    handler_id = self._find_preferred_symbol(rel, handler_tok)
+                    if handler_id is None:
+                        encl = self._enclosing_symbol(rel, lineno)
+                        handler_id = encl.symbol_id if encl else None
+                    if handler_id is not None:
+                        for mw_name in mws:
+                            self._link_middleware_target(handler_id, rel, mw_name, lineno)
+
+            elif lang in {"java", "kotlin"}:
+                for sid in sids:
+                    sym = self.symbols[sid]
+                    if sym.kind in {"class", "interface"}:
+                        if _SPRING_FILTER_BASE_RE.search(sym.signature):
+                            for mname in ("preHandle", "doFilterInternal", "doFilter"):
+                                spring_filter_mids.extend(
+                                    self.methods_by_class.get(sid, {}).get(mname, ())
+                                )
+                    elif sym.kind in {"method", "function"}:
+                        dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
+                        if "@Async" in dec_blob:
+                            spring_async_ids.add(sid)
+                        ev_m = _SPRING_EVENT_ANN_RE.search(dec_blob)
+                        if ev_m:
+                            ev_type = ev_m.group(1)
+                            if not ev_type:
+                                if paren := re.search(
+                                    r"\(([^)]*)\)",
+                                    re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", sym.signature),
+                                ):
+                                    first_param = paren.group(1).split(",", 1)[0].strip().split()
+                                    if first_param:
+                                        ev_type = _strip_generics(first_param[0])
+                            if ev_type and re.match(r"^[A-Z][A-Za-z0-9_]*$", ev_type):
+                                spring_listeners[ev_type].append((sid, sym.line_start))
+
         # Wire literal event_topic edges.
         for topic, emits in emitters.items():
             subs = listeners.get(topic)
@@ -1074,26 +1729,201 @@ class CallSupergraph:
                         )
                     )
 
-        # Wire unresolved calls via field / constructor / var DI types.
-        for caller_id, caller_file, callee_name, qualifier, line in unresolved_edges:
-            if not qualifier:
+        # Wire Spring @EventListener <-> publishEvent edges.
+        for ev_type, emits in spring_emitters.items():
+            subs = spring_listeners.get(ev_type)
+            if not subs:
                 continue
+            for src_id, lineno in emits:
+                for dst_id, _ in subs[:max_impls_per_interface]:
+                    self._add_edge(
+                        SupergraphEdge(
+                            src_id=src_id,
+                            dst_id=dst_id,
+                            edge_kind="event_topic",
+                            line=lineno,
+                            confidence=0.86,
+                            detail=f"spring_event:{ev_type}",
+                        )
+                    )
+
+        # Upgrade calls targeting Spring @Async methods to async_task.
+        if spring_async_ids:
+            for async_id in spring_async_ids:
+                for edge in list(self.in_edges.get(async_id, ())):
+                    if edge.edge_kind == "direct":
+                        self._upgrade_or_add_edge(
+                            edge.src_id,
+                            async_id,
+                            "async_task",
+                            edge.line,
+                            confidence=0.9,
+                            detail="spring_async",
+                        )
+
+        # Wire Spring global HandlerInterceptor / OncePerRequestFilter to controller entrypoints.
+        if spring_filter_mids:
+            jvm_entries = [
+                sid
+                for sid, sym in self.symbols.items()
+                if sym.language in {"java", "kotlin"}
+                and sym.kind in {"method", "function", "route"}
+                and (
+                    sym.is_entrypoint
+                    or sym.kind == "route"
+                    or _SPRING_ROUTE_DECORATOR_RE.search(
+                        " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
+                    )
+                )
+            ][:40]
+            for ep_id in jvm_entries:
+                ep_sym = self.symbols[ep_id]
+                for mw_id in spring_filter_mids[:8]:
+                    if ep_id != mw_id and self._add_edge(
+                        SupergraphEdge(
+                            src_id=ep_id,
+                            dst_id=mw_id,
+                            edge_kind="middleware",
+                            line=ep_sym.line_start,
+                            confidence=0.82,
+                            detail=f"spring_filter:{self.symbols[mw_id].qualified_name}",
+                        )
+                    ):
+                        self._route_middleware[ep_id].append(mw_id)
+
+        # Wire Django MIDDLEWARE classes to Python view entrypoints.
+        if django_mw_targets:
+            resolved_django_mws: list[tuple[str, str]] = []
+            for cls_name, dotted in django_mw_targets:
+                cands = [
+                    cid
+                    for cid in self.classes_by_name.get(cls_name, ())
+                    if self.symbols[cid].language == "python"
+                ]
+                if not cands:
+                    continue
+                mod_suffix = dotted.rsplit(".", 1)[0].replace(".", "/")
+                chosen = next(
+                    (cid for cid in cands if mod_suffix in self.symbols[cid].file_path),
+                    cands[0],
+                )
+                target_id = chosen
+                for mname in ("__call__", "process_request", "process_view"):
+                    mids = self.methods_by_class.get(chosen, {}).get(mname, ())
+                    if mids:
+                        target_id = mids[0]
+                        break
+                resolved_django_mws.append((cls_name, target_id))
+            if resolved_django_mws:
+                py_entries = [
+                    sid
+                    for sid, sym in self.symbols.items()
+                    if sym.language == "python"
+                    and (sym.is_entrypoint or sym.kind == "route")
+                    and sym.kind in {"function", "method", "route"}
+                ][:40]
+                for ep_id in py_entries:
+                    ep_sym = self.symbols[ep_id]
+                    for cls_name, mw_id in resolved_django_mws:
+                        if ep_id != mw_id and self._add_edge(
+                            SupergraphEdge(
+                                src_id=ep_id,
+                                dst_id=mw_id,
+                                edge_kind="middleware",
+                                line=ep_sym.line_start,
+                                confidence=0.84,
+                                detail=f"django_middleware:{cls_name}",
+                            )
+                        ):
+                            self._route_middleware[ep_id].append(mw_id)
+
+        # Wire FastAPI include_router / APIRouter(dependencies=[Depends(mw)]).
+        for router_file, mw_names in fastapi_router_mws.items():
+            dedup_mws = list(dict.fromkeys(mw_names))
+            for sid in self.by_file.get(router_file, ()):
+                sym = self.symbols[sid]
+                if sym.is_entrypoint or sym.kind == "route":
+                    for mw_name in dedup_mws:
+                        self._link_middleware_target(sid, router_file, mw_name, sym.line_start)
+        for (router_file, rvar), mw_names in fastapi_local_router_mws.items():
+            dedup_mws = list(dict.fromkeys(mw_names))
+            rlines = self._read_lines(router_file)
+            for idx, ltxt in enumerate(rlines, 1):
+                if m := _FASTAPI_ROUTE_DEC_RE.search(ltxt):
+                    if m.group(1) == rvar:
+                        # Handler def follows decorator.
+                        encl = self._enclosing_symbol(router_file, idx + 1)
+                        if encl is not None:
+                            for mw_name in dedup_mws:
+                                self._link_middleware_target(
+                                    encl.symbol_id, router_file, mw_name, idx
+                                )
+
+        # Wire C/C++ function-pointer calls to bound target functions.
+        if self._c_fnptr_targets:
+            for caller_id, _caller_file, callee_name, qualifier, line in unresolved_edges:
+                caller = self.symbols[caller_id]
+                if caller.family != "native" or callee_name in GENERIC_UTILITY_NAMES:
+                    continue
+                targets: list[str] = []
+                if qualifier:
+                    q_var = qualifier.split(".", 1)[0].split("->", 1)[0].strip()
+                    targets.extend(self._c_fnptr_var_targets.get((q_var, callee_name), ()))
+                if not targets:
+                    targets.extend(self._c_fnptr_targets.get(callee_name, ()))
+                for dst_id in targets[:max_impls_per_interface]:
+                    self._add_edge(
+                        SupergraphEdge(
+                            src_id=caller_id,
+                            dst_id=dst_id,
+                            edge_kind="polymorphic_impl",
+                            line=line,
+                            confidence=0.8,
+                            detail=f"fnptr:{callee_name}",
+                        )
+                    )
+
+        def infer_qualifier_types(
+            caller_id: str, caller_file: str, qualifier: str
+        ) -> tuple[str | None, list[str]]:
             caller = self.symbols[caller_id]
             clean_qual = qualifier.strip()
-            inferred_types: list[str] = []
+            inferred: list[str] = []
+            field_name: str | None = None
             # self.foo / this.foo
             if clean_qual.startswith(("self.", "this.")):
                 field_name = clean_qual.split(".", 1)[1].split(".", 1)[0]
                 if caller.parent_name:
                     for cid in self.classes_by_name.get(caller.parent_name, ()):
                         if self.symbols[cid].file_path == caller_file:
-                            inferred_types.extend(self._di_field_types.get((cid, field_name), ()))
-            elif "." not in clean_qual:
-                inferred_types.extend(var_types.get((caller_id, clean_qual), ()))
+                            inferred.extend(self._di_field_types.get((cid, field_name), ()))
+            # $this->foo / this->foo (PHP)
+            elif clean_qual.startswith(("$this->", "this->")):
+                field_name = clean_qual.split("->", 1)[1].split("->", 1)[0]
                 if caller.parent_name:
                     for cid in self.classes_by_name.get(caller.parent_name, ()):
                         if self.symbols[cid].file_path == caller_file:
-                            inferred_types.extend(self._di_field_types.get((cid, clean_qual), ()))
+                            inferred.extend(self._di_field_types.get((cid, field_name), ()))
+            elif "." not in clean_qual and "->" not in clean_qual:
+                var_name = (
+                    clean_qual[1:]
+                    if caller.language == "php" and clean_qual.startswith("$")
+                    else clean_qual
+                )
+                field_name = var_name
+                inferred.extend(var_types.get((caller_id, var_name), ()))
+                if caller.parent_name:
+                    for cid in self.classes_by_name.get(caller.parent_name, ()):
+                        if self.symbols[cid].file_path == caller_file:
+                            inferred.extend(self._di_field_types.get((cid, var_name), ()))
+            return field_name, inferred
+
+        # Wire unresolved calls via field / constructor / var DI types.
+        for caller_id, caller_file, callee_name, qualifier, line in unresolved_edges:
+            if not qualifier:
+                continue
+            caller = self.symbols[caller_id]
+            _field_name, inferred_types = infer_qualifier_types(caller_id, caller_file, qualifier)
             if inferred_types:
                 self._link_member_call(
                     caller_id,
@@ -1105,19 +1935,12 @@ class CallSupergraph:
                     max_impls_per_interface,
                 )
 
-        # Upgrade resolved member calls on explicit DI fields (self.x / this.x) to di_binding
-        # so multi-hop chain provenance accurately marks injected dispatch.
+        # Upgrade resolved member calls on explicit DI fields/params (self.x / this.x / $this->x
+        # / bare Java fields & Go interface params) to di_binding so multi-hop chain provenance
+        # accurately marks injected dispatch.
         for caller_id, caller_file, dst_id, qualifier, line in resolved_qualified_edges:
-            if not qualifier.startswith(("self.", "this.")):
-                continue
-            caller = self.symbols[caller_id]
-            field_name = qualifier.split(".", 1)[1].split(".", 1)[0]
-            inferred_types: list[str] = []
-            if caller.parent_name:
-                for cid in self.classes_by_name.get(caller.parent_name, ()):
-                    if self.symbols[cid].file_path == caller_file:
-                        inferred_types.extend(self._di_field_types.get((cid, field_name), ()))
-            if not inferred_types:
+            field_name, inferred_types = infer_qualifier_types(caller_id, caller_file, qualifier)
+            if not inferred_types or not field_name:
                 continue
             for edge in self.out_edges.get(caller_id, ()):
                 if edge.dst_id == dst_id and edge.line == line and edge.edge_kind == "direct":
@@ -1654,37 +2477,69 @@ class CallSupergraph:
     ) -> CompositionalSummaryRecord:
         params = _extract_param_names(sym.signature, sym.language)
         local_sinks = [name for name, pat in _DANGEROUS_SINK_PATTERNS if pat.search(raw_body)]
-        sinks_reached = list(
-            dict.fromkeys([*local_sinks, *(s for c in callee_summaries for s in c.sinks_reached)])
-        )
 
-        sanitizers: list[str] = []
-        auth_checks: list[str] = []
+        regex_sanitizers: list[str] = []
+        regex_auth_checks: list[str] = []
         for line in raw_body.splitlines():
             if _AUTH_GUARD_RE.search(line):
-                auth_checks.append(line.strip()[:120])
+                regex_auth_checks.append(line.strip()[:120])
             if _SANITIZER_RE.search(line):
-                sanitizers.append(line.strip()[:120])
+                regex_sanitizers.append(line.strip()[:120])
+
+        callee_map: dict[str, Any] = {}
+        for c in callee_summaries:
+            callee_map[c.symbol_key] = c
+            short_qual = c.symbol_key.split("::", 1)[-1]
+            callee_map.setdefault(short_qual, c)
+            callee_map.setdefault(short_qual.rsplit(".", 1)[-1], c)
 
         tainted_to_sink: list[str] = []
         tainted_to_return: list[str] = []
-        if sym.language == "python" and raw_body.strip():
-            py_t_sink, py_t_ret = _analyze_python_param_flow(raw_body, params, sinks_reached)
-            tainted_to_sink.extend(py_t_sink)
-            tainted_to_return.extend(py_t_ret)
-        else:
-            for p in params:
-                pat = re.compile(rf"\b{re.escape(p)}\b")
-                if sinks_reached and pat.search(raw_body):
-                    tainted_to_sink.append(p)
-                if re.search(rf"\breturn\b[^;\n]*\b{re.escape(p)}\b", raw_body):
-                    tainted_to_return.append(p)
+        ml_sinks: list[str] = []
+        ml_unsafe: list[str] = []
+        ml_sans: list[str] = []
+        ml_auth: list[str] = []
 
-        # Propagate sink taint if caller forwards param to a callee that has tainted_params_to_sink.
-        if any(c.tainted_params_to_sink for c in callee_summaries):
-            for p in params:
-                if p not in tainted_to_sink and re.search(rf"\b{re.escape(p)}\b", raw_body):
-                    tainted_to_sink.append(p)
+        if raw_body.strip():
+            ml = analyze_function_taint(
+                sym.language,
+                raw_body,
+                params,
+                callee_summaries=callee_map or None,
+            )
+            tainted_to_sink.extend(ml.tainted_params_to_sink.keys())
+            tainted_to_return.extend(ml.tainted_params_to_return)
+            ml_sinks.extend(ml.sinks_reached)
+            ml_unsafe.extend(f"unsafe:{u}" for u in ml.unsafe_constructs)
+            ml_sans.extend(ml.sanitizers)
+            ml_auth.extend(ml.auth_checks)
+
+            # Retain _analyze_python_param_flow strictly as fallback when Tree-sitter
+            # found no taint, no sanitizer, and regex still detected a local sink.
+            if (
+                sym.language == "python"
+                and not tainted_to_sink
+                and not tainted_to_return
+                and not ml_sans
+                and local_sinks
+                and not callee_summaries
+            ):
+                py_t_sink, py_t_ret = _analyze_python_param_flow(raw_body, params, local_sinks)
+                tainted_to_sink.extend(py_t_sink)
+                tainted_to_return.extend(py_t_ret)
+
+        sinks_reached = list(
+            dict.fromkeys(
+                [
+                    *local_sinks,
+                    *ml_sinks,
+                    *ml_unsafe,
+                    *(s for c in callee_summaries for s in c.sinks_reached),
+                ]
+            )
+        )
+        sanitizers = list(dict.fromkeys([*ml_sans, *regex_sanitizers]))
+        auth_checks = list(dict.fromkeys([*ml_auth, *regex_auth_checks]))
 
         return CompositionalSummaryRecord(
             symbol_key=sym_key,
@@ -1696,9 +2551,9 @@ class CallSupergraph:
             callee_summary_sha256=callee_sha,
             tainted_params_to_sink=sorted(set(tainted_to_sink)),
             tainted_params_to_return=sorted(set(tainted_to_return)),
-            sanitizers=list(dict.fromkeys(sanitizers))[:8],
-            auth_checks=list(dict.fromkeys(auth_checks))[:8],
-            sinks_reached=sinks_reached[:12],
+            sanitizers=sanitizers[:10],
+            auth_checks=auth_checks[:10],
+            sinks_reached=sinks_reached[:16],
             tier="ast",
             is_ambiguous_bridge=is_ambiguous,
         )
