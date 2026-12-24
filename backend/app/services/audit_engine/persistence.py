@@ -775,7 +775,7 @@ def _collect_interruption_reasons(
             )
     for warning in snapshot.warnings:
         text = str(warning or "").strip()
-        if not text or "自动断点重试" in text:
+        if not text or "自动断点重试" in text or "自动续跑" in text:
             continue
         reasons.append(
             {
@@ -1678,6 +1678,40 @@ async def _pin_source(session_factory, task_id, run_id, fingerprint, resume_stat
         return resume_state, warning
 
 
+def _should_auto_resume_partial(
+    pipeline_result: AuditPipelineResult | None,
+    *,
+    cancel_event: asyncio.Event,
+    auto_resume_enabled: bool,
+    auto_resume_rounds: int,
+    max_rounds: int,
+) -> tuple[bool, int, tuple[str, ...]]:
+    """Return whether a partial v2 audit run should automatically resume from its checkpoint."""
+    if (
+        pipeline_result is None
+        or pipeline_result.status != "partial"
+        or cancel_event.is_set()
+        or not auto_resume_enabled
+        or auto_resume_rounds >= max_rounds
+    ):
+        return False, 0, ()
+    for node in pipeline_result.agent_nodes:
+        if node.status == "failed" and not is_recoverable_error(node.result_summary or ""):
+            return False, 0, ()
+    unfinished_slices = [
+        s for s in pipeline_result.slices if s.status in {"failed", "running", "pending"}
+    ]
+    unfinished_reviews = [
+        f
+        for f in pipeline_result.findings
+        if getattr(f, "hard_gate_passed", False) and getattr(f, "critic_verdict", None) is None
+    ]
+    if not unfinished_slices and not unfinished_reviews:
+        return False, 0, ()
+    sig = tuple(sorted(s.slice_id for s in unfinished_slices))
+    return True, len(unfinished_slices), sig
+
+
 async def _authorized_worker_project(
     db: AsyncSession, project_id: str, creator_id: str
 ) -> tuple[Project, bool]:
@@ -1742,11 +1776,13 @@ async def run_v2_task_worker(
                 db, task.project_id, task.created_by
             )
             auto_retry_count = task.audit_plan["auto_retry_count"]
+            auto_resume_enabled = bool((task.audit_plan or {}).get("auto_resume", True))
+            auto_resume_rounds = int((task.audit_plan or {}).get("auto_resume_rounds") or 0)
 
             task_meta = {
                 "engine_mode": task.engine_mode or "standard",
                 "audit_profile": task.audit_profile or "deep",
-                "max_concurrency": task.max_concurrency or 6,
+                "max_concurrency": task.max_concurrency or 2,
                 "token_budget": task.token_budget,
                 "max_cost_usd": task.max_cost_usd,
                 "diff_base": task.diff_base,
@@ -1850,6 +1886,10 @@ async def run_v2_task_worker(
             latest = await load_resume_state(session_factory, task_id)
             resume_state = _keep_committed_progress(resume_state, latest)
         automatic_resume = False
+        stalled_rounds = 0
+        last_failed_signature: tuple[str, ...] | None = None
+        last_completed_count = -1
+        max_auto_resume_rounds = settings.AGENT_AUTO_RESUME_MAX_ROUNDS
         while True:
             try:
                 if cancel_event.is_set():
@@ -1948,6 +1988,11 @@ async def run_v2_task_worker(
                     commit_sha=commit_sha,
                     role_routing=role_routing,
                     max_auto_retries=effective_max_auto_retries,
+                    auto_retry_backoff_seconds=(
+                        0.0
+                        if "PYTEST_CURRENT_TEST" in os.environ
+                        else min(60.0, settings.AGENT_AUTO_RESUME_COOLDOWN_SECONDS)
+                    ),
                     timeout_seconds=task_meta["timeout_seconds"],
                     resume_state=resume_state,
                     exclude_patterns=task_meta["exclude_patterns"],
@@ -1961,7 +2006,7 @@ async def run_v2_task_worker(
                     prompt_template_name=prompt_template_name,
                     prompt_template_content=prompt_template_content,
                 )
-                await provider.run(
+                pipeline_result = await provider.run(
                     pipeline_cfg,
                     llm_service,
                     event_bus=bus,
@@ -1969,7 +2014,77 @@ async def run_v2_task_worker(
                     on_state_sync=on_sync,
                     on_checkpoint=on_checkpoint,
                 )
-                break
+                should_resume, remaining, failed_sig = _should_auto_resume_partial(
+                    pipeline_result,
+                    cancel_event=cancel_event,
+                    auto_resume_enabled=auto_resume_enabled,
+                    auto_resume_rounds=auto_resume_rounds,
+                    max_rounds=max_auto_resume_rounds,
+                )
+                if not should_resume:
+                    break
+                completed_now = sum(1 for s in pipeline_result.slices if s.status == "completed")
+                if (
+                    last_failed_signature is not None
+                    and failed_sig == last_failed_signature
+                    and completed_now <= last_completed_count
+                ):
+                    stalled_rounds += 1
+                    if stalled_rounds >= 2:
+                        break
+                else:
+                    stalled_rounds = 0
+                last_failed_signature = failed_sig
+                last_completed_count = completed_now
+                auto_resume_rounds += 1
+                automatic_resume = True
+                async with session_factory() as db:
+                    task = await locked_run_task(
+                        db,
+                        task_id,
+                        run_id,
+                        statuses=(AgentTaskStatus.RUNNING, AgentTaskStatus.PARTIAL),
+                    )
+                    if task is None:
+                        raise asyncio.CancelledError
+                    task.audit_plan = {
+                        **(task.audit_plan or {}),
+                        "auto_resume_rounds": auto_resume_rounds,
+                        "run_started_at": datetime.now(UTC).isoformat(),
+                        "resumable": True,
+                    }
+                    task.status, task.error_message, task.completed_at = (
+                        AgentTaskStatus.RUNNING,
+                        None,
+                        None,
+                    )
+                    await db.commit()
+                await bus.publish(
+                    RuntimeEvent(
+                        task_id=task_id,
+                        agent_id="orchestrator",
+                        agent_role="orchestrator",
+                        phase="hunting",
+                        event_type="warning",
+                        message=(
+                            f"检测到 {remaining} 个未完成切片（可恢复中断），"
+                            f"正在从最近检查点自动续跑 ({auto_resume_rounds}/{max_auto_resume_rounds})..."
+                        ),
+                    )
+                )
+                cooldown = (
+                    0.0
+                    if "PYTEST_CURRENT_TEST" in os.environ
+                    else min(30.0, settings.AGENT_AUTO_RESUME_COOLDOWN_SECONDS * auto_resume_rounds)
+                )
+                if cooldown > 0:
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=cooldown)
+                        raise asyncio.CancelledError
+                    except TimeoutError:
+                        pass
+                resume_state = await load_resume_state(session_factory, task_id)
+                continue
             except Exception as exc:
                 if cancel_event.is_set():
                     raise asyncio.CancelledError from exc
@@ -1982,7 +2097,12 @@ async def run_v2_task_worker(
                 auto_retry_count += 1
                 automatic_resume = True
                 async with session_factory() as db:
-                    task = await locked_run_task(db, task_id, run_id)
+                    task = await locked_run_task(
+                        db,
+                        task_id,
+                        run_id,
+                        statuses=(AgentTaskStatus.RUNNING, AgentTaskStatus.PARTIAL),
+                    )
                     if task is None:
                         raise asyncio.CancelledError from exc
                     task.audit_plan = {**(task.audit_plan or {}), "auto_retry_count": 1}

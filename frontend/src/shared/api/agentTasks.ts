@@ -95,6 +95,7 @@ export interface AgentTask {
   engine_mode: EngineMode;
   audit_profile: AuditProfile;
   max_concurrency: number;
+  auto_resume?: boolean;
   token_budget?: number | null;
   max_cost_usd?: number | null;
   timeout_seconds?: number | null;
@@ -267,6 +268,7 @@ export interface CreateAgentTaskRequest {
   max_cost_usd?: number | null;
   timeout_seconds?: number;
   auto_dual_proof?: boolean;
+  auto_resume?: boolean;
   output_language?: string;
   prompt_template_id?: string;
 }

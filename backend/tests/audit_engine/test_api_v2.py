@@ -844,7 +844,7 @@ async def test_create_unlimited_defaults_and_legacy_profiles(api_env, options, p
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["audit_profile"] == profile and data["max_concurrency"] == 6
+    assert data["audit_profile"] == profile and data["max_concurrency"] == 2
     assert data["token_budget"] is data["timeout_seconds"] is None
     async with factory() as db:
         row = await db.get(AgentTask, data["id"])
@@ -884,7 +884,7 @@ async def test_supervisor_preserves_unlimited_timeout(api_env, monkeypatch, stor
 @pytest.mark.parametrize(
     ("outcome", "spent", "expected"),
     [
-        ("budget_exhausted", 100, 20_000_100),  # The next prompt could not fit.
+        ("budget_exhausted", 100, None),  # Clear exhausted budget to unlimited.
         ("partial", 950, 1000),
     ],
 )
@@ -1079,7 +1079,7 @@ async def test_checkpoint_journal_and_manual_resume(api_env, monkeypatch):
         await client.post(url + "/resume", json={"checkpoint_id": "missing"})
     ).status_code == 404
     resp = await client.post(url + "/resume")
-    assert resp.status_code == 200 and resp.json()["token_budget"] == 20_009_500
+    assert resp.status_code == 200 and resp.json()["token_budget"] is None
     dup = await client.post(url + "/resume")
     assert dup.status_code == 409
     execute.assert_awaited_once_with(task_id, resume=True, checkpoint_id=None)

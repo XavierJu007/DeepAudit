@@ -51,7 +51,7 @@ describe("v2 task configuration", () => {
     expect(screen.queryByText("审计档位")).toBeNull();
     expect(screen.getByText("默认整仓库深度扫描（含变体扩扫）；Token 预算与超时填 0 表示不限")).toBeVisible();
     const concurrency = screen.getByLabelText("最大并发数");
-    expect(concurrency).toHaveValue(6);
+    expect(concurrency).toHaveValue(2);
     expect(concurrency).toHaveAttribute("min", "1");
     expect(concurrency).toHaveAttribute("max", "16");
     const budget = screen.getByLabelText("Token 预算");
@@ -75,10 +75,11 @@ describe("v2 task configuration", () => {
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0][0]).toEqual({
       project_id: "project", name: "Example Agent 审计", description: undefined, branch_name: "release",
-      engine_mode: "deep_codeql", audit_profile: "standard", max_concurrency: 6, token_budget: 0, timeout_seconds: 0,
+      engine_mode: "deep_codeql", audit_profile: "standard", max_concurrency: 2, token_budget: 0, timeout_seconds: 0,
       target_files: ["src/a,b.ts", "src/b.ts"], target_vulnerabilities: ["weak_crypto"],
       exclude_patterns: ["node_modules/**", ".git/**", "dist/**", "build/**", "*.log"],
       output_language: "zh-CN",
+      auto_resume: true,
     });
   });
 });

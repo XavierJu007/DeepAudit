@@ -24,6 +24,8 @@ interface AgentEngineOptionsProps {
   onBudgetChange: (value: string) => void;
   timeout: string;
   onTimeoutChange: (value: string) => void;
+  autoResume?: boolean;
+  onAutoResumeChange?: (value: boolean) => void;
   disabled?: boolean;
 }
 
@@ -36,6 +38,8 @@ export function AgentEngineOptions({
   onBudgetChange,
   timeout,
   onTimeoutChange,
+  autoResume,
+  onAutoResumeChange,
   disabled = false,
 }: AgentEngineOptionsProps) {
   const { t: translate } = useTranslation();
@@ -169,6 +173,25 @@ export function AgentEngineOptions({
         <p className="mt-1 font-mono text-xs leading-relaxed text-muted-foreground/85">
           {translate("agent:tokenBudgetReferenceHint")}
         </p>
+        {onAutoResumeChange && (
+          <label className="mt-3 flex cursor-pointer items-start gap-2.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+            <ChoiceIndicator
+              type="checkbox"
+              checked={Boolean(autoResume)}
+              disabled={disabled}
+              onChange={(e) => onAutoResumeChange(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-foreground">
+                {translate("agent:autoResumeLabel")}
+              </span>
+              <span className="block leading-relaxed">
+                {translate("agent:autoResumeDescription")}
+              </span>
+            </span>
+          </label>
+        )}
       </fieldset>
     </div>
   );

@@ -393,5 +393,8 @@ export default {
   "promptTemplateLabel": "Preset Prompt Template",
   "promptTemplateBuiltin": "Built-in engine prompt only",
   "promptTemplateBuiltinHint": "Run with the engine's built-in audit prompts without an extra preset overlay.",
-  "promptTemplateHint": "Guides audit focus using the selected preset while preserving tool-calling and evidence-chain gates."
+  "promptTemplateHint": "Guides audit focus using the selected preset while preserving tool-calling and evidence-chain gates.",
+  "autoResumeLabel": "Auto-resume on interruption",
+  "autoResumeDescription": "Automatically resumes from the latest checkpoint after recoverable timeouts or backend restarts (up to 3 rounds by default).",
+  "taskAlreadyRunningSynced": "Task is already running; synced latest state"
 };

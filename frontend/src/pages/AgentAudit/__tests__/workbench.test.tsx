@@ -866,4 +866,63 @@ describe("workbench route", () => {
     expect(screen.queryByRole("region", { name: "覆盖台账" })).toBeNull();
     expect(screen.queryByRole("region", { name: "多跳调用链" })).toBeNull();
   });
+
+  it("syncs state and shows info toast instead of failure when resume returns HTTP 409", async () => {
+    const { AxiosError, AxiosHeaders } = await import("axios");
+    const { toast } = await import("sonner");
+    const infoSpy = vi.spyOn(toast, "info").mockImplementation(() => "" as never);
+    const errorSpy = vi.spyOn(toast, "error").mockImplementation(() => "" as never);
+    try {
+      vi.mocked(api.getAgentTask).mockResolvedValue(task({ status: "cancelled" }));
+      vi.mocked(api.resumeAgentTask).mockImplementation(async () => {
+        vi.mocked(api.getAgentTask).mockResolvedValue(task({ status: "running", completed_at: null }));
+        throw new AxiosError(
+          "Conflict",
+          "ERR_BAD_REQUEST",
+          { headers: new AxiosHeaders() },
+          undefined,
+          {
+            status: 409,
+            statusText: "Conflict",
+            headers: {},
+            config: { headers: new AxiosHeaders() },
+            data: { detail: "任务已在运行中或已提交恢复请求" },
+          },
+        );
+      });
+      vi.mocked(api.streamAgentEvents).mockImplementation(async function* (_id, _cursor, signal, onOpen) {
+        onOpen?.();
+        await new Promise(resolve => signal?.addEventListener("abort", resolve, { once: true }));
+      });
+      renderTask();
+      const resumeBtn = await screen.findByRole("button", { name: "断点续跑" });
+      await userEvent.click(resumeBtn);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "断点续跑" })).toBeNull());
+      expect(infoSpy).toHaveBeenCalledWith("任务已在运行中，已同步最新进度");
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("refreshes a stopped v2 task on window focus and reconnects to live streaming", async () => {
+    vi.mocked(api.getAgentTask).mockResolvedValue(task({ status: "cancelled" }));
+    vi.mocked(api.streamAgentEvents).mockImplementation(async function* (_id, _cursor, signal, onOpen) {
+      onOpen?.();
+      yield recorded(1, "自动恢复后实时日志");
+      await new Promise(resolve => signal?.addEventListener("abort", resolve, { once: true }));
+    });
+    const { result } = renderHook(() => useAgentAuditState("task"));
+    await waitFor(() => expect(result.current.trace.connection).toBe("history"));
+    expect(result.current.running).toBe(false);
+
+    vi.mocked(api.getAgentTask).mockResolvedValue(task({ status: "running", completed_at: null }));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await waitFor(() => expect(result.current.trace.connection).toBe("live"));
+    await waitFor(() => expect(result.current.trace.rows.some(r => "text" in r && r.text === "自动恢复后实时日志")).toBe(true));
+  });
 });

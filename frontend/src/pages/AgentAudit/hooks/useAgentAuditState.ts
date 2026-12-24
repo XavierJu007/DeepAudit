@@ -287,11 +287,46 @@ export function useAgentAuditState(taskId: string) {
   }, [refreshTask, refreshTree, refreshFindings, refreshSlices, refreshSignals, refreshNotes]);
 
   const trace = useTrace(taskId, !ready ? "loading" : running ? "live" : "history", onChanges);
+  const taskStatus = task.data?.status ?? "";
+  const runAnchor = task.data?.run_started_at ?? null;
+  const lastRunAnchorRef = useRef<string | null>(null);
+  const retryTrace = trace.retry;
+
   useEffect(() => {
     if (!running) return;
     const timer = setInterval(() => { refreshTask(); refreshTree(); }, 5000);
     return () => clearInterval(timer);
   }, [running, refreshTask, refreshTree]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const handleSync = () => {
+      if (document.visibilityState !== "hidden") refreshTask();
+    };
+    window.addEventListener("focus", handleSync);
+    document.addEventListener("visibilitychange", handleSync);
+    return () => {
+      window.removeEventListener("focus", handleSync);
+      document.removeEventListener("visibilitychange", handleSync);
+    };
+  }, [ready, refreshTask]);
+
+  useEffect(() => {
+    if (!v2 || running || !["partial", "failed", "paused", "cancelled"].includes(taskStatus)) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "hidden") refreshTask();
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [v2, running, taskStatus, refreshTask]);
+
+  useEffect(() => {
+    if (!runAnchor) return;
+    const prev = lastRunAnchorRef.current;
+    lastRunAnchorRef.current = runAnchor;
+    if (running && trace.connection === "history" && prev !== null && prev !== runAnchor) {
+      retryTrace();
+    }
+  }, [running, trace.connection, runAnchor, retryTrace]);
 
   // A final REST read also covers tasks that finish while the stream is disconnected.
   const wasRunning = useRef(false);

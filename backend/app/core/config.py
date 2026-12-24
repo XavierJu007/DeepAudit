@@ -156,6 +156,9 @@ class Settings(BaseSettings):
 
     # Agent 配置
     AGENT_TIMEOUT_SECONDS: int = 0  # Agent 总超时时间（秒，0 表示不限时长）
+    AGENT_AUTO_RESUME_MAX_ROUNDS: int = Field(default=3, ge=0, le=10)
+    AGENT_AUTO_RESUME_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0, le=120.0)
+    AGENT_AUTO_RESUME_ON_STARTUP: bool = True
 
     # 数据脱敏策略（管理员级强制边界）
     SHADOWLENS_MASKING_MODE: Literal["default", "force", "disabled"] = "default"

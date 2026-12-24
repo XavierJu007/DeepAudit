@@ -393,5 +393,8 @@ export default {
   "promptTemplateLabel": "预设提示词模板",
   "promptTemplateBuiltin": "仅使用引擎内置提示词",
   "promptTemplateBuiltinHint": "不附加额外模板，按引擎默认安全审计策略执行。",
-  "promptTemplateHint": "在保留工具调用与证据链规范的前提下，按所选模板侧重审计。"
+  "promptTemplateHint": "在保留工具调用与证据链规范的前提下，按所选模板侧重审计。",
+  "autoResumeLabel": "中断自动续跑",
+  "autoResumeDescription": "遇到模型输出超时或服务重启等可恢复中断时，自动从最近检查点续跑（默认最多 3 轮）。",
+  "taskAlreadyRunningSynced": "任务已在运行中，已同步最新进度"
 };

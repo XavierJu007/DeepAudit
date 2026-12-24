@@ -119,6 +119,7 @@ async def recover_interrupted_v2_tasks(db, *, first_worker=True):
                         live[owner] = True
         return live[owner]
 
+    auto_resume_ids: list[str] = []
     for model in (AgentTask, AuditTask):
         query = select(model).where(
             or_(
@@ -139,8 +140,16 @@ async def recover_interrupted_v2_tasks(db, *, first_worker=True):
                     or await owner_alive(plan)
                 ):
                     continue
+                was_running = task.status == "running"
                 match.append(AgentTask.audit_plan["run_id"].as_string() == plan.get("run_id"))
                 values["error_message"] = "服务重启导致任务中断，可点击断点续跑从最近检查点恢复"
+                if (
+                    was_running
+                    and plan.get("auto_resume", True) is True
+                    and int(plan.get("startup_auto_resume_count") or 0)
+                    < settings.AGENT_AUTO_RESUME_MAX_ROUNDS
+                ):
+                    auto_resume_ids.append(task.id)
             else:
                 plan = _scan_config(task)
                 if task_control.is_active(task.id):
@@ -160,6 +169,64 @@ async def recover_interrupted_v2_tasks(db, *, first_worker=True):
                 db.expunge(task)
             await db.execute(update(model).where(*match).values(**values))
     await db.commit()
+    return auto_resume_ids
+
+
+async def _auto_resume_recovered_tasks(
+    task_ids: list[str],
+    session_factory=AsyncSessionLocal,
+    *,
+    runner=None,
+) -> list[str]:
+    """Sequentially auto-resume orphaned running v2 tasks after backend restart."""
+    from app.services.audit_engine.persistence import run_v2_task_worker
+
+    exec_runner = runner or run_v2_task_worker
+    resumed: list[str] = []
+    for tid in task_ids:
+        async with session_factory() as db:
+            task = await db.get(AgentTask, tid)
+            if task is None or task.engine_version != "v2" or task.status != "failed":
+                continue
+            plan = dict(task.audit_plan or {})
+            if plan.get("auto_resume", True) is not True:
+                continue
+            startup_count = int(plan.get("startup_auto_resume_count") or 0)
+            if startup_count >= settings.AGENT_AUTO_RESUME_MAX_ROUNDS:
+                continue
+            next_plan = {
+                **plan,
+                **worker_identity(),
+                "startup_auto_resume_count": startup_count + 1,
+                "auto_retry_count": 0,
+                "auto_resume_rounds": 0,
+                "run_id": None,
+                "run_started_at": datetime.now(UTC).isoformat(),
+                "resume_requested": True,
+                "requested_checkpoint_id": None,
+            }
+            res = await db.execute(
+                update(AgentTask)
+                .where(AgentTask.id == tid, AgentTask.status == "failed")
+                .values(
+                    status="running",
+                    error_message=None,
+                    completed_at=None,
+                    audit_plan=next_plan,
+                )
+            )
+            if res.rowcount != 1:
+                continue
+            await db.commit()
+        logger.info("Auto-resuming interrupted v2 task %s after backend restart", tid)
+        resumed.append(tid)
+        try:
+            await exec_runner(tid, session_factory, resume=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Auto-resume failed for interrupted v2 task %s", tid)
+    return resumed
 
 
 async def _scheduler_loop(interval_seconds: float = 60.0) -> None:
@@ -183,21 +250,31 @@ async def lifespan(app: FastAPI):
 
     # 先完成凭据升级，再开始接受请求。
     scheduler_task: asyncio.Task[None] | None = None
+    resume_task: asyncio.Task[list[str]] | None = None
     async with AsyncSessionLocal() as db, worker_presence(db) as first_worker:
         await init_db(db)
-        await recover_interrupted_v2_tasks(db, first_worker=first_worker)
+        recovered_ids = await recover_interrupted_v2_tasks(db, first_worker=first_worker)
         await _log_startup_services()
         if (
             os.getenv("SHADOWLENS_DISABLE_SCHEDULER") != "1"
             and "PYTEST_CURRENT_TEST" not in os.environ
         ):
             scheduler_task = asyncio.create_task(_scheduler_loop())
+        if (
+            recovered_ids
+            and settings.AGENT_AUTO_RESUME_ON_STARTUP
+            and "PYTEST_CURRENT_TEST" not in os.environ
+            and os.getenv("SHADOWLENS_DISABLE_AUTO_RESUME") != "1"
+        ):
+            resume_task = asyncio.create_task(_auto_resume_recovered_tasks(recovered_ids))
         try:
             yield
         finally:
-            if scheduler_task is not None:
-                scheduler_task.cancel()
-                await asyncio.gather(scheduler_task, return_exceptions=True)
+            pending_tasks = [t for t in (scheduler_task, resume_task) if t is not None]
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     logger.info("DeepAudit 后端服务已关闭")
 

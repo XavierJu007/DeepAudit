@@ -143,11 +143,12 @@ class RemoteAuditSubmitRequest(BaseModel):
     use_sandbox: bool = True
     enable_verifier: bool = True
     verification_level: Literal["static", "sandbox"] = "sandbox"
-    max_concurrency: int = Field(default=6, ge=1, le=16)
+    max_concurrency: int = Field(default=2, ge=1, le=16)
     token_budget: int | None = Field(default=None, ge=0)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     tool_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     agent_timeout_seconds: float | None = Field(default=1800.0, gt=0, allow_inf_nan=False)
+    auto_retry_backoff_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
     egress_policy: EgressPolicy | None = None
     privacy_metadata: dict[str, Any] | None = None
@@ -161,7 +162,10 @@ class RemoteAuditSubmitRequest(BaseModel):
         privacy_metadata: dict[str, Any] | None = None,
     ) -> RemoteAuditSubmitRequest:
         exclude_patterns = list(config.exclude_patterns)
-        metadata: dict[str, Any] = {"automatic_resume": config.automatic_resume}
+        metadata: dict[str, Any] = {
+            "automatic_resume": config.automatic_resume,
+            "auto_retry_backoff_seconds": config.auto_retry_backoff_seconds,
+        }
         if config.output_language is not None:
             metadata["output_language"] = config.output_language
         if config.prompt_template_id is not None:

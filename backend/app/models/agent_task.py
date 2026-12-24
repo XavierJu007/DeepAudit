@@ -111,14 +111,14 @@ class AgentTask(Base):
     # Agent 配置
     agent_config = Column(JSON, nullable=True)  # Agent 特定配置
     max_iterations = Column(Integer, default=50)  # 最大迭代次数
-    token_budget = Column(Integer, default=100000)  # Token 预算
+    token_budget = Column(Integer, default=None, nullable=True)  # Token 预算（空或0表示不限）
     max_cost_usd = Column(Float, nullable=True)
     timeout_seconds = Column(Integer, default=None, nullable=True)  # 超时时间（秒，空或0表示不限）
 
     engine_version = Column(String(16), nullable=False, default="v2", server_default="v1", index=True)
     engine_mode = Column(String(32), nullable=False, default=EngineMode.STANDARD, server_default="standard")
     audit_profile = Column(String(32), nullable=False, default=AuditProfile.STANDARD, server_default="standard")
-    max_concurrency = Column(Integer, nullable=False, default=6, server_default="4")
+    max_concurrency = Column(Integer, nullable=False, default=2, server_default="2")
     repo_stats = Column(JSON, nullable=True)
     attack_surface_summary = Column(JSON, nullable=True)
     

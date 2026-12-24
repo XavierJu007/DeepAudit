@@ -67,9 +67,10 @@ function Configuration({
   const [replacement, setReplacement] = useState<File | null>(null);
   const [engine, setEngine] = useState<EngineMode>("standard");
   const [auditProfile, setAuditProfile] = useState<AuditProfile>("standard");
-  const [concurrency, setConcurrency] = useState("6");
+  const [concurrency, setConcurrency] = useState("2");
   const [budget, setBudget] = useState("0");
   const [timeout, setTimeoutSeconds] = useState("0");
+  const [autoResume, setAutoResume] = useState(true);
   const [targets, setTargets] = useState("");
   const [patterns, setPatterns] = useState(excludes.join("\n"));
   const [files, setFiles] = useState(initialTargetFile || "");
@@ -151,6 +152,7 @@ function Configuration({
         max_concurrency: Number(concurrency),
         token_budget: Number(budget),
         timeout_seconds: Number(timeout),
+        auto_resume: autoResume,
         branch_name: repo ? branch : undefined,
         exclude_patterns: lines(patterns),
         target_files: targetFiles.length ? targetFiles : undefined,
@@ -258,6 +260,8 @@ function Configuration({
           onBudgetChange={setBudget}
           timeout={timeout}
           onTimeoutChange={setTimeoutSeconds}
+          autoResume={autoResume}
+          onAutoResumeChange={setAutoResume}
           disabled={saving}
         />
 

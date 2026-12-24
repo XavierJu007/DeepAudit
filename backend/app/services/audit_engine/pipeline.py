@@ -39,7 +39,7 @@ class AuditPipelineConfig(BaseModel):
     use_offline_vuln_db: bool = True
     enable_verifier: bool = True
     verification_level: Literal["static", "sandbox"] = "sandbox"
-    max_concurrency: int = Field(6, ge=1, le=16)
+    max_concurrency: int = Field(2, ge=1, le=16)
     token_budget: int | None = Field(None, ge=0)
     max_cost_usd: float | None = Field(None, ge=0)
     diff_base: str | None = None
@@ -50,6 +50,7 @@ class AuditPipelineConfig(BaseModel):
     agent_timeout_seconds: float | None = Field(1800, gt=0, allow_inf_nan=False)
     resume_state: dict | None = None
     max_auto_retries: int = Field(1, ge=0, le=3)
+    auto_retry_backoff_seconds: float = Field(3.0, ge=0.0, le=60.0)
     raise_on_error: bool = False
     automatic_resume: bool = False
     require_engine: bool = False

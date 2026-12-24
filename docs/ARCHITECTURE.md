@@ -1,5 +1,7 @@
 # DeepAudit v4.0.0 系统架构
 
+> **ShadowLens 当前架构入口**：本文保留上游 DeepAudit v4.0.0 基线说明；包含双仓隔离、多跳调用链图谱（DI / AOP / Quartz）、离线漏洞库、两级自动续跑与前端 SSE 自愈时序的最新架构梳理请优先阅读 [ShadowLens 系统架构与技术全景导读](architecture/SHADOWLENS_ARCHITECTURE_OVERVIEW.md)。
+
 一次 Agent 审计从项目所有者选择仓库或 ZIP 开始。FastAPI 创建任务，审计引擎建立源码索引并分配切片，PostgreSQL 保存证据、进度和事件。终端工作台可以在任务执行中订阅事件，也可以在任务结束后重新打开同一份记录。
 
 ## 组件与数据流
@@ -35,6 +37,8 @@
 
 | 读者要做的事 | 文档 |
 | :--- | :--- |
+| 查看 ShadowLens 最新全景架构与流程图 | [ShadowLens 系统架构与技术全景导读](architecture/SHADOWLENS_ARCHITECTURE_OVERVIEW.md) |
+| 查看私有扩展 / Sidecar 隔离协议 | [扩展协议说明](architecture/extension-protocol.md) |
 | 创建、观察和恢复审计，下载报告 | [Agent 审计用户指南](AGENT_AUDIT.md) |
 | 跟踪切片、证据校验、裁决和检查点的实现 | [Agent 引擎架构](AGENT_AUDIT_ARCHITECTURE.md) |
 | 部署或升级实例，选择沙箱镜像 | [部署指南](DEPLOYMENT.md)、[部署验收清单](AGENT_DEPLOYMENT_CHECKLIST.md) |

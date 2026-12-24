@@ -152,7 +152,15 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:open|read_text|write_text|send_file|sendFile|os\.remove|unlink|"
             r"file_get_contents|file_put_contents|move_uploaded_file|fopen|readfile|"
-            r"Files\.(?:write|writeString)|FileOutputStream|os\.(?:Open|OpenFile|ReadFile|WriteFile|Create))\s*\("
+            r"Files\.(?:readAllBytes|readString|readAllLines|newInputStream|newOutputStream|"
+            r"newBufferedReader|newBufferedWriter|write|writeString|copy|move|delete|deleteIfExists)|"
+            r"FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile|"
+            r"FileCopyUtils\.copy|"
+            r"FileUtils\.(?:writeBytes|deleteFile|readFileToByteArray|readFileToString|"
+            r"writeByteArrayToFile|writeStringToFile|copyFile|forceDelete)|"
+            r"FileSystemResource|PathResource|ResourceUtils\.getFile|"
+            r"os\.(?:Open|OpenFile|ReadFile|WriteFile|Create))\s*\("
+            r"|\.transferTo\s*\("
         ),
     ),
 )
@@ -296,6 +304,47 @@ _SPRING_FILTER_BASE_RE = re.compile(
 )
 _SPRING_ROUTE_DECORATOR_RE = re.compile(
     r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping)\b"
+)
+_SPRING_ASPECT_ANN_RE = re.compile(r"@Aspect\b")
+_SPRING_POINTCUT_RE = re.compile(r'@Pointcut\s*\(\s*(?:value\s*=\s*)?"([^"]+)"')
+_SPRING_ADVICE_RE = re.compile(
+    r'@(?:Before|Around|After|AfterReturning|AfterThrowing)\s*\(\s*(?:(?:value|pointcut)\s*=\s*)?"([^"]+)"'
+)
+_SPRING_ANN_EXPR_RE = re.compile(r"@annotation\s*\(\s*([A-Za-z_][\w.$]*)\s*\)")
+_JAVA_METHOD_ANN_RE = re.compile(r"@([A-Z][A-Za-z0-9_]*)\b")
+_NON_AOP_JAVA_ANNS = frozenset(
+    {
+        "Override",
+        "SuppressWarnings",
+        "Deprecated",
+        "Bean",
+        "Autowired",
+        "Resource",
+        "Inject",
+        "RequestMapping",
+        "GetMapping",
+        "PostMapping",
+        "PutMapping",
+        "DeleteMapping",
+        "PatchMapping",
+        "ResponseBody",
+        "Transactional",
+        "Pointcut",
+        "Before",
+        "Around",
+        "After",
+        "AfterReturning",
+        "AfterThrowing",
+    }
+)
+_QUARTZ_JOB_BASE_RE = re.compile(
+    r"\b(?:implements|extends)\b[^{]*\b(?:Job|QuartzJobBean|InterruptableJob)\b"
+)
+_QUARTZ_NEW_JOB_RE = re.compile(r"\bJobBuilder\.newJob\s*\(\s*([A-Za-z_]\w*(?:\.class)?)\s*\)")
+_QUARTZ_SCHEDULE_RE = re.compile(r"\b[A-Za-z_]\w*\.scheduleJob\s*\(")
+_JAVA_CLASS_LITERAL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.class\b")
+_JVM_NEW_TASK_RE = re.compile(
+    r"\b(?:submit|execute|schedule|scheduleAtFixedRate|scheduleWithFixedDelay|Thread)\s*\(\s*new\s+([A-Z][A-Za-z0-9_]*)\s*\("
 )
 _JS_THEN_RE = re.compile(r"\.(?:then|catch|finally)\s*\(\s*([A-Za-z_$][\w.$]*)\s*[,)]")
 _JS_TIMER_RE = re.compile(
@@ -1316,6 +1365,11 @@ class CallSupergraph:
         spring_listeners: dict[str, list[tuple[str, int]]] = defaultdict(list)
         spring_async_ids: set[str] = set()
         spring_filter_mids: list[str] = []
+        spring_aspect_advices: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        jvm_annotated_methods: dict[str, list[str]] = defaultdict(list)
+        quartz_job_classes: set[str] = set()
+        quartz_callers: list[tuple[str, str, int, list[str]]] = []
+        jvm_task_callers: list[tuple[str, str, int, str]] = []
         django_mw_targets: list[tuple[str, str]] = []
         fastapi_router_mws: dict[str, list[str]] = defaultdict(list)  # router_file -> [mw_name]
         fastapi_local_router_mws: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -1857,6 +1911,51 @@ class CallSupergraph:
                                 confidence=0.88,
                                 detail=f"jvm_async:{target_owner}::{method_name}",
                             )
+                    for m in _QUARTZ_NEW_JOB_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is None:
+                            continue
+                        arg = m.group(1)
+                        hints: list[str] = []
+                        if arg.endswith(".class"):
+                            hints.append(arg[:-6])
+                        else:
+                            # Trace local variable assignment like `jobClass = getQuartzJobClass(...)`
+                            c_body = "\n".join(
+                                lines[max(0, caller.line_start - 1) : min(len(lines), caller.line_end)]
+                            )
+                            assign_m = re.search(
+                                rf"\b{re.escape(arg)}\s*=\s*([A-Za-z_]\w*)\s*\(", c_body
+                            )
+                            if assign_m:
+                                helper_name = assign_m.group(1)
+                                helper_sids = (
+                                    self.methods_by_class.get(
+                                        local_classes.get(caller.parent_name or "", ""), {}
+                                    ).get(helper_name, ())
+                                )
+                                for hsid in helper_sids:
+                                    hsym = self.symbols[hsid]
+                                    h_body = "\n".join(
+                                        lines[
+                                            max(0, hsym.line_start - 1) : min(len(lines), hsym.line_end)
+                                        ]
+                                    )
+                                    for cls_lit in _JAVA_CLASS_LITERAL_RE.findall(h_body):
+                                        if cls_lit not in hints:
+                                            hints.append(cls_lit)
+                            for cls_lit in _JAVA_CLASS_LITERAL_RE.findall(c_body):
+                                if cls_lit not in hints:
+                                    hints.append(cls_lit)
+                        quartz_callers.append((caller.symbol_id, rel, lineno, hints))
+                    if _QUARTZ_SCHEDULE_RE.search(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is not None:
+                            quartz_callers.append((caller.symbol_id, rel, lineno, []))
+                    for m in _JVM_NEW_TASK_RE.finditer(line_text):
+                        caller = self._enclosing_symbol(rel, lineno)
+                        if caller is not None:
+                            jvm_task_callers.append((caller.symbol_id, rel, lineno, m.group(1)))
 
             # 3e. File-level framework middleware & Spring @Async / @EventListener discovery.
             if lang == "python":
@@ -2042,17 +2141,64 @@ class CallSupergraph:
                 for sid in sids:
                     sym = self.symbols[sid]
                     if sym.kind in {"class", "interface"}:
+                        c_dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
                         if _SPRING_FILTER_BASE_RE.search(sym.signature):
                             for mname in ("preHandle", "doFilterInternal", "doFilter"):
                                 spring_filter_mids.extend(
                                     self.methods_by_class.get(sid, {}).get(mname, ())
                                 )
+                        if _QUARTZ_JOB_BASE_RE.search(sym.signature):
+                            quartz_job_classes.add(sid)
+                            quartz_job_classes.update(self.class_impls.get(sid, ()))
+                        if _SPRING_ASPECT_ANN_RE.search(c_dec_blob):
+                            pointcut_anns: dict[str, set[str]] = {}
+                            class_methods = [
+                                self.symbols[mid]
+                                for mlist in self.methods_by_class.get(sid, {}).values()
+                                for mid in mlist
+                            ]
+                            for ms in class_methods:
+                                m_blob = " ".join(str(d) for d in ms.decorators) + "\n" + ms.signature
+                                for pc_m in _SPRING_POINTCUT_RE.finditer(m_blob):
+                                    anns = {
+                                        tok.rsplit(".", 1)[-1]
+                                        for tok in _SPRING_ANN_EXPR_RE.findall(pc_m.group(1))
+                                        if tok
+                                    }
+                                    if anns:
+                                        pointcut_anns[ms.name] = anns
+                            for ms in class_methods:
+                                m_blob = " ".join(str(d) for d in ms.decorators) + "\n" + ms.signature
+                                for adv_m in _SPRING_ADVICE_RE.finditer(m_blob):
+                                    expr = adv_m.group(1)
+                                    matched_anns: set[str] = set()
+                                    for tok in _SPRING_ANN_EXPR_RE.findall(expr):
+                                        if "." in tok or tok[:1].isupper():
+                                            matched_anns.add(tok.rsplit(".", 1)[-1])
+                                        else:
+                                            pm = re.search(
+                                                rf"\b([A-Z][A-Za-z0-9_]*)\s+{re.escape(tok)}\b",
+                                                ms.signature,
+                                            )
+                                            if pm:
+                                                matched_anns.add(pm.group(1))
+                                    for ref_name in re.findall(r"\b([A-Za-z_]\w*)\s*\(\s*\)", expr):
+                                        matched_anns.update(pointcut_anns.get(ref_name, ()))
+                                    for ann_name in matched_anns:
+                                        spring_aspect_advices[ann_name].append(
+                                            (ms.symbol_id, ms.line_start)
+                                        )
                     elif sym.kind in {"method", "function"}:
                         dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
                         if _SPRING_ROUTE_DECORATOR_RE.search(dec_blob):
                             sym.is_entrypoint = True
                         if "@Async" in dec_blob:
                             spring_async_ids.add(sid)
+                        for ann_name in _JAVA_METHOD_ANN_RE.findall(
+                            " ".join(str(d) for d in sym.decorators)
+                        ):
+                            if ann_name not in _NON_AOP_JAVA_ANNS:
+                                jvm_annotated_methods[ann_name].append(sid)
                         ev_m = _SPRING_EVENT_ANN_RE.search(dec_blob)
                         if ev_m:
                             ev_type = ev_m.group(1)
@@ -2116,6 +2262,146 @@ class CallSupergraph:
                             confidence=0.9,
                             detail="spring_async",
                         )
+
+        # Wire Spring AOP @Aspect advice edges to annotated JVM methods.
+        for ann_name, advices in spring_aspect_advices.items():
+            targets = jvm_annotated_methods.get(ann_name)
+            if not targets:
+                continue
+            for target_sid in targets[:80]:
+                target_sym = self.symbols[target_sid]
+                for advice_sid, _ in advices[:max_impls_per_interface]:
+                    if target_sid != advice_sid:
+                        self._add_edge(
+                            SupergraphEdge(
+                                src_id=target_sid,
+                                dst_id=advice_sid,
+                                edge_kind="middleware",
+                                line=target_sym.line_start,
+                                confidence=0.88,
+                                detail=f"spring_aop:@{ann_name}",
+                            )
+                        )
+
+        # Wire Quartz JobBuilder / scheduleJob async bridges.
+        if quartz_callers and quartz_job_classes:
+            super_map: dict[str, list[str]] = defaultdict(list)
+            for base_cid, impls in self.class_impls.items():
+                for impl_cid in impls:
+                    super_map[impl_cid].append(base_cid)
+
+            def _job_entry_methods(job_cid: str) -> list[str]:
+                entries: list[str] = []
+                for mname in ("execute", "executeInternal"):
+                    for mid in self.methods_by_class.get(job_cid, {}).get(mname, ()):
+                        if not self.symbols[mid].is_declaration:
+                            entries.append(mid)
+                if not entries:
+                    for base_cid in super_map.get(job_cid, ()):
+                        for mname in ("execute", "executeInternal"):
+                            for mid in self.methods_by_class.get(base_cid, {}).get(mname, ()):
+                                if not self.symbols[mid].is_declaration:
+                                    entries.append(mid)
+                if not entries:
+                    for mid in self.methods_by_class.get(job_cid, {}).get("doExecute", ()):
+                        if not self.symbols[mid].is_declaration:
+                            entries.append(mid)
+                return list(dict.fromkeys(entries))
+
+            # Ensure abstract execute() bridges to concrete doExecute() when lacking out-edges.
+            for job_cid in quartz_job_classes:
+                for exec_mid in self.methods_by_class.get(job_cid, {}).get("execute", ()):
+                    exec_sym = self.symbols[exec_mid]
+                    if exec_sym.is_declaration:
+                        continue
+                    has_do_edge = any(
+                        self.symbols[e.dst_id].name == "doExecute"
+                        for e in self.out_edges.get(exec_mid, ())
+                    )
+                    if not has_do_edge:
+                        for sub_cid in self.class_impls.get(job_cid, ())[:max_impls_per_interface]:
+                            for do_mid in self.methods_by_class.get(sub_cid, {}).get("doExecute", ()):
+                                if not self.symbols[do_mid].is_declaration:
+                                    self._add_edge(
+                                        SupergraphEdge(
+                                            src_id=exec_mid,
+                                            dst_id=do_mid,
+                                            edge_kind="polymorphic_impl",
+                                            line=self.symbols[do_mid].line_start,
+                                            confidence=0.86,
+                                            detail="quartz_do_execute",
+                                        )
+                                    )
+
+            linked_quartz_callers: set[str] = set()
+            # Process explicit/hinted JobBuilder.newJob callers first.
+            for caller_id, rel, lineno, hints in quartz_callers:
+                if not hints:
+                    continue
+                matched_cids: list[tuple[str, float, str]] = []
+                for hint in hints:
+                    for cid in self.classes_by_name.get(hint, ()):
+                        if cid in quartz_job_classes:
+                            conf = 0.9 if len(hints) == 1 else 0.88
+                            matched_cids.append((cid, conf, f"quartz_job:{hint}"))
+                if matched_cids:
+                    for cid, conf, detail in matched_cids[:max_impls_per_interface]:
+                        for entry_mid in _job_entry_methods(cid):
+                            if caller_id != entry_mid:
+                                self._add_edge(
+                                    SupergraphEdge(
+                                        src_id=caller_id,
+                                        dst_id=entry_mid,
+                                        edge_kind="async_task",
+                                        line=lineno,
+                                        confidence=conf,
+                                        detail=detail,
+                                    )
+                                )
+                                linked_quartz_callers.add(caller_id)
+            # Fallback for unresolved JobBuilder.newJob / scheduler.scheduleJob callers.
+            for caller_id, rel, lineno, _hints in quartz_callers:
+                if caller_id in linked_quartz_callers:
+                    continue
+                caller_mod = rel.split("/", 1)[0] if "/" in rel else ""
+                ordered_jobs = sorted(
+                    quartz_job_classes,
+                    key=lambda cid: (
+                        0 if self.symbols[cid].file_path.split("/", 1)[0] == caller_mod else 1,
+                        self.symbols[cid].file_path,
+                    ),
+                )
+                for cid in ordered_jobs[:max_impls_per_interface]:
+                    for entry_mid in _job_entry_methods(cid):
+                        if caller_id != entry_mid:
+                            self._add_edge(
+                                SupergraphEdge(
+                                    src_id=caller_id,
+                                    dst_id=entry_mid,
+                                    edge_kind="async_task",
+                                    line=lineno,
+                                    confidence=0.82,
+                                    detail="quartz_schedule",
+                                )
+                            )
+                            linked_quartz_callers.add(caller_id)
+
+        # Wire Java executor/Thread inline task instantiations (`submit(new MyRunnable())`).
+        for caller_id, rel, lineno, task_cls in jvm_task_callers:
+            for cid in self.classes_by_name.get(task_cls, ())[:max_impls_per_interface]:
+                for mname in ("run", "call"):
+                    for mid in self.methods_by_class.get(cid, {}).get(mname, ()):
+                        if caller_id != mid and not self.symbols[mid].is_declaration:
+                            self._add_edge(
+                                SupergraphEdge(
+                                    src_id=caller_id,
+                                    dst_id=mid,
+                                    edge_kind="async_task",
+                                    line=lineno,
+                                    confidence=0.88,
+                                    detail=f"jvm_task:{task_cls}",
+                                )
+                            )
 
         # Wire Spring global HandlerInterceptor / OncePerRequestFilter to controller entrypoints.
         if spring_filter_mids:

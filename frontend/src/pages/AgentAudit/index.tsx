@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
+import { isAxiosError } from "axios";
 import { AlertTriangle, ChevronDown, Fingerprint, ListFilter, ShieldCheck, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -91,7 +92,24 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
       await resumeAgentTask(taskId);
       toast.success(translate("agent:auditResumedFromTheLatestCheckpoint"));
       audit.task.refresh();
-    } catch { toast.error(translate("agent:couldNotResumeFromCheckpoint")); }
+    } catch (error) {
+      audit.task.refresh();
+      audit.tree.refresh();
+      audit.slices.refresh();
+      if (isAxiosError(error) && error.response?.status === 409) {
+        toast.info(translate("agent:taskAlreadyRunningSynced"));
+      } else {
+        const detail =
+          isAxiosError(error) && typeof error.response?.data?.detail === "string"
+            ? error.response.data.detail.trim()
+            : "";
+        toast.error(
+          detail
+            ? `${translate("agent:couldNotResumeFromCheckpoint")}: ${detail}`
+            : translate("agent:couldNotResumeFromCheckpoint"),
+        );
+      }
+    }
     finally { setResuming(false); }
   }
   const content = "custom-scrollbar min-h-0 min-w-0 overflow-y-auto p-4 lg:p-5";

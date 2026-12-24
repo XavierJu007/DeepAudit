@@ -126,7 +126,7 @@ class AgentTaskCreate(BaseModel):
     description: str | None = Field(None, description="任务描述")
     engine_mode: Literal["standard", "deep_joern", "deep_codeql"] = EngineMode.STANDARD
     audit_profile: Literal["quick", "standard", "deep"] | None = AuditProfile.DEEP
-    max_concurrency: int = Field(6, ge=1, le=16)
+    max_concurrency: int = Field(2, ge=1, le=16)
     audit_scope: dict[str, Any] | None = None
     target_vulnerabilities: list[str] | None = None
     verification_level: str = Field("sandbox")
@@ -139,6 +139,7 @@ class AgentTaskCreate(BaseModel):
     max_cost_usd: float | None = Field(default=None, ge=0)
     timeout_seconds: int | None = Field(None, ge=0, le=86400)
     auto_dual_proof: bool = False
+    auto_resume: bool = True
     output_language: str | None = Field(default=None, max_length=32)
     prompt_template_id: str | None = Field(default=None, max_length=64)
 
@@ -170,7 +171,11 @@ class AgentTaskResponse(BaseModel):
     engine_version: str = "v2"
     engine_mode: str = EngineMode.STANDARD
     audit_profile: str = AuditProfile.STANDARD
-    max_concurrency: int = 6
+    max_concurrency: int = 2
+    auto_resume: bool = Field(
+        True,
+        validation_alias=AliasChoices("auto_resume", AliasPath("audit_plan", "auto_resume")),
+    )
     token_budget: int | None = None
     max_cost_usd: float | None = None
     timeout_seconds: int | None = None
@@ -781,7 +786,7 @@ async def create_agent_task(
     resolved_output_language = normalize_output_language(
         request.output_language
     ) or normalize_output_language(accept_language)
-    audit_plan: dict[str, Any] = {}
+    audit_plan: dict[str, Any] = {"auto_resume": request.auto_resume}
     if request.auto_dual_proof:
         audit_plan["auto_dual_proof"] = True
     if resolved_output_language:
@@ -1006,11 +1011,13 @@ async def resume_agent_task(
         if outcome == "budget_exhausted" or (
             outcome is None and (task.error_message or "").startswith("Token 预算已耗尽")
         ):
-            budget = spent + 20_000_000
+            budget = None
     queued = {
         **plan,
         **worker_identity(),
         "auto_retry_count": 0,
+        "auto_resume_rounds": 0,
+        "startup_auto_resume_count": 0,
         "run_id": None,
         "run_started_at": datetime.now(UTC).isoformat(),
         "resume_requested": True,

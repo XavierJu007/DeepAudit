@@ -150,7 +150,7 @@ export function extractInterruptionReasons(
   if (Array.isArray(warnings)) {
     return warnings
       .filter((w): w is string => typeof w === "string" && w.trim().length > 0)
-      .filter(w => !w.includes("自动断点重试"))
+      .filter(w => !w.includes("自动断点重试") && !w.includes("自动续跑"))
       .map(reason => ({ reason: reason.trim() }));
   }
   return [];

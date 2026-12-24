@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import posixpath
 import re
 from collections import defaultdict
@@ -1415,6 +1416,12 @@ class AuditOrchestrator:
             await save(checkpoint)
             state = checkpoint["state"]
             if (
+                self.config.automatic_resume
+                and resume_checkpoint
+                and resume_checkpoint.get("status") in {"failed", "max_iterations"}
+            ):
+                attempt = 0
+            if (
                 result.status in {"failed", "max_iterations"}
                 and not attempt
                 and self.config.max_auto_retries >= 1
@@ -1430,6 +1437,19 @@ class AuditOrchestrator:
                 await self._warn(
                     f"{name}: 执行中断 ({result.error or result.status})，正在从检查点自动断点重试 (1/1)"
                 )
+                if (
+                    self.config.auto_retry_backoff_seconds > 0
+                    and "PYTEST_CURRENT_TEST" not in os.environ
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            self.cancel.wait(), timeout=self.config.auto_retry_backoff_seconds
+                        )
+                    except TimeoutError:
+                        pass
+                if self.cancel.is_set():
+                    node.status, node.result_summary = "cancelled", "Interrupted"
+                    raise asyncio.CancelledError
                 result = await execute(checkpoint)
             node.status = result.status
             node.result_summary = result.error or result.final_text

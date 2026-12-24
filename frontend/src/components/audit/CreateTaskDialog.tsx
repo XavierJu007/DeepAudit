@@ -112,7 +112,7 @@ export default function CreateTaskDialog({
   const [auditMode, setAuditMode] = useState<AuditMode>("agent");
   const [auditProfile, setAuditProfile] = useState<AuditProfile>("standard");
   const [engineMode, setEngineMode] = useState<EngineMode>("standard");
-  const [maxConcurrency, setMaxConcurrency] = useState("6");
+  const [maxConcurrency, setMaxConcurrency] = useState("2");
   const [tokenBudget, setTokenBudget] = useState("0");
   const [timeoutSeconds, setTimeoutSeconds] = useState("0");
   const [diffBase, setDiffBase] = useState("");
