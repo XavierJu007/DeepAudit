@@ -50,6 +50,7 @@ import { getProjectCapabilities } from "@/shared/utils/permissions";
 import { ProjectMembersTab } from "@/pages/project-detail/components/ProjectMembersTab";
 import { ProjectIssuesTab } from "@/pages/project-detail/components/ProjectIssuesTab";
 import { RouteMatrixTab } from "@/pages/project-detail/components/RouteMatrixTab";
+import { AutomationTab } from "@/pages/project-detail/components/AutomationTab";
 import { TestProfilesSection } from "@/pages/project-detail/components/TestProfilesSection";
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
 import type { ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
@@ -667,6 +668,7 @@ export default function ProjectDetail() {
               ["tasks", "common:auditTasks"],
               ["issues", "projects:issueManagement"],
               ["route-matrix", "projects:routeMatrix"],
+              ["automation", "projects:automationTab"],
               ["members", "projects:members"],
               ...(caps.can_edit ? [["settings", "projects:projectSettings"]] : []),
             ].map(([value, label]) => (
@@ -830,6 +832,14 @@ export default function ProjectDetail() {
 
         <TabsContent value="route-matrix" className="data-[state=active]:flex flex-col gap-6 mt-6">
           <RouteMatrixTab projectId={project.id} />
+        </TabsContent>
+
+        <TabsContent value="automation" className="data-[state=active]:flex flex-col gap-6 mt-6">
+          <AutomationTab
+            projectId={project.id}
+            canManage={caps.can_edit}
+            defaultBranch={project.default_branch}
+          />
         </TabsContent>
 
         <TabsContent value="members" className="mt-6">

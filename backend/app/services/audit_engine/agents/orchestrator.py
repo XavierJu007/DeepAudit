@@ -49,6 +49,7 @@ from ..grounding import (
     evaluate_balanced_fp_gate,
     expand_diff_with_callers,
 )
+from ..impact_cone import compute_impact_cone
 from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create_taint_backend
@@ -82,7 +83,7 @@ from ..semantic_cache import SemanticCache
 from ..tools import AuditToolContext
 from ..tools._base import NonEmpty, ToolArgs
 from ..tools.source import CodeSearchTool, ReadCodeTool, SymbolNavTool, TraceCallChainTool
-from ..workspace_loader import resolve_git_diff_scope
+from ..workspace_loader import DiffScope, resolve_git_diff_scope
 from .assignments import _AssignedSubmission, assignment_tools
 from .budget import AuditGateway, AuditTokenBudget
 from .prompts import (
@@ -335,6 +336,7 @@ class AuditOrchestrator:
         self._prior_duration_ms = 0
         self.coverage_ledger = None
         self.call_supergraph: CallSupergraph | None = None
+        self._diff_scope: DiffScope | None = None
         self.call_chains: list[TracedCallChain] = []
         self.compositional_summaries: dict[str, object] = {}
         self.tool_memo = ToolResultMemo()
@@ -682,6 +684,25 @@ class AuditOrchestrator:
             self.recon_model = await self.index.read_in_thread(_run_recon)
             self.repo_stats["recon_model"] = self.recon_model
         await self._refresh_call_chains_and_summaries()
+        if self.config.diff_base and self.call_supergraph is not None:
+            diff_scope = self._diff_scope
+            if diff_scope is None and (self.root / ".git").exists():
+                diff_scope = await asyncio.to_thread(
+                    resolve_git_diff_scope, self.root, self.config.diff_base
+                )
+                self._diff_scope = diff_scope
+            if diff_scope is not None and diff_scope.changed_files:
+                total_indexed = self.repo_stats.get("indexed_files") or len(self.index.file_paths())
+                impact_cone = await asyncio.to_thread(
+                    compute_impact_cone,
+                    diff_scope,
+                    self.call_supergraph,
+                    total_indexed_files=total_indexed,
+                    chains=self.call_chains,
+                )
+                self.repo_stats["impact_cone"] = impact_cone.to_dict()
+                if self.in_scope_files is not None and self.config.target_files is None:
+                    self.in_scope_files.update(impact_cone.impacted_files)
         self.shared_context_prefix = build_stable_shared_prefix(
             repo_overview={
                 "languages": self.repo_stats.get("languages", {}),
@@ -2117,6 +2138,25 @@ class AuditOrchestrator:
         saved_scope = self.repo_stats.get("diff_scope")
         if self.config.resume_state and isinstance(saved_scope, dict):
             expanded = saved_scope.get("expanded_files")
+            saved_changed = saved_scope.get("changed_files")
+            if isinstance(saved_changed, list) and saved_changed:
+                saved_lines = saved_scope.get("changed_lines")
+                parsed_lines: dict[str, list[tuple[int, int]]] = {}
+                if isinstance(saved_lines, dict):
+                    for k, pairs in saved_lines.items():
+                        if isinstance(pairs, list):
+                            parsed_lines[str(k)] = [
+                                (int(p[0]), int(p[1]))
+                                for p in pairs
+                                if isinstance(p, (list, tuple)) and len(p) >= 2
+                            ]
+                self._diff_scope = DiffScope(
+                    diff_base=str(saved_scope.get("diff_base") or self.config.diff_base),
+                    commit_sha=saved_scope.get("commit_sha"),
+                    changed_files=[str(p) for p in saved_changed],
+                    changed_lines=parsed_lines,
+                    warning=saved_scope.get("warning"),
+                )
             if isinstance(expanded, list) and (
                 not saved_scope.get("warning") or saved_scope.get("changed_files")
             ):
@@ -2130,6 +2170,7 @@ class AuditOrchestrator:
         diff_scope = await asyncio.to_thread(
             resolve_git_diff_scope, self.root, self.config.diff_base
         )
+        self._diff_scope = diff_scope
         expanded = await asyncio.to_thread(
             expand_diff_with_callers, self.root, diff_scope.changed_files
         )

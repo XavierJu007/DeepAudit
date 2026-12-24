@@ -18,6 +18,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +56,11 @@ from app.services.audit_engine.route_matrix import (
 from app.services.audit_engine.workspace_loader import cleanup_workspace, load_project_workspace
 from app.services.audit_log_service import record_audit_event
 from app.services.git_ssh_service import GitSSHOperations
+from app.services.sbom_service import (
+    build_empty_cyclonedx_sbom,
+    generate_cyclonedx_sbom,
+    safe_sbom_filename,
+)
 from app.services.scanner import (
     get_bitbucket_branches,
     get_bitbucket_files,
@@ -736,6 +742,104 @@ async def get_project_route_matrix(
         return {"project_id": id, "source_type": project.source_type, **matrix}
 
     return {"project_id": id, "source_type": project.source_type, **empty_route_matrix()}
+
+
+def _sbom_json_response(bom: dict[str, Any], project_name: str) -> JSONResponse:
+    safe_name = safe_sbom_filename(project_name)
+    return JSONResponse(
+        content=bom,
+        media_type="application/vnd.cyclonedx+json",
+        headers={
+            "Content-Disposition": f'attachment; filename="shadowlens-{safe_name}-sbom.cdx.json"',
+            "X-SBOM-Components": str(len(bom.get("components", []))),
+            "X-SBOM-Vulnerabilities": str(len(bom.get("vulnerabilities", []))),
+        },
+    )
+
+
+@router.get("/{id}/sbom")
+async def get_project_sbom(
+    id: str,
+    branch: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> JSONResponse:
+    """Export deterministic CycloneDX 1.5 JSON SBOM + VEX for a project."""
+    project, _ = await require_project_permission(
+        db, id, current_user, ProjectPermission.VIEW, detail="无权查看此项目"
+    )
+
+    if project.source_type not in {"zip", "repository"}:
+        return _sbom_json_response(build_empty_cyclonedx_sbom(project.name), project.name)
+
+    if project.source_type == "repository":
+        if not project.repository_url:
+            return _sbom_json_response(build_empty_cyclonedx_sbom(project.name), project.name)
+        await _require_git_url(project.repository_url, project.repository_type)
+        result = await db.execute(select(UserConfig).where(UserConfig.user_id == current_user.id))
+        config = result.scalar_one_or_none()
+        other_config: dict[str, Any] = {}
+        ssh_private_key: str | None = None
+        if config and config.other_config:
+            other_config = decrypt_config(json.loads(config.other_config), SENSITIVE_OTHER_FIELDS)
+            if other_config.get("sshPrivateKey"):
+                ssh_private_key = decrypt_sensitive_data(other_config["sshPrivateKey"])
+        repo_type = project.repository_type or "other"
+        is_super = is_system_admin(current_user)
+        loader_kwargs: dict[str, Any] = {
+            "branch_name": branch,
+            "github_token": repository_token("github", other_config, is_superuser=is_super)
+            if repo_type == "github"
+            else None,
+            "gitlab_token": repository_token("gitlab", other_config, is_superuser=is_super)
+            if repo_type == "gitlab"
+            else None,
+            "gitea_token": repository_token("gitea", other_config, is_superuser=is_super)
+            if repo_type == "gitea"
+            else None,
+            "bitbucket_token": repository_token("bitbucket", other_config, is_superuser=is_super)
+            if repo_type == "bitbucket"
+            else None,
+            "gitblit_token": repository_token("gitblit", other_config, is_superuser=is_super)
+            if repo_type == "gitblit"
+            else None,
+            "ssh_private_key": ssh_private_key,
+        }
+    else:
+        loader_kwargs = {}
+
+    workspace_id = f"sbom-{uuid.uuid4().hex}"
+    try:
+        try:
+            workspace_path = await load_project_workspace(
+                project,
+                workspace_id,
+                workspace_id=workspace_id,
+                **loader_kwargs,
+            )
+        except RuntimeError as exc:
+            if project.source_type == "zip" and "项目 ZIP 文件不存在" in str(exc):
+                return _sbom_json_response(build_empty_cyclonedx_sbom(project.name), project.name)
+            detail = redact_secrets(str(exc)).replace(workspace_id, "<workspace>")[:200]
+            if project.source_type == "zip":
+                raise HTTPException(
+                    status_code=400, detail=detail or "无法解压项目文件以生成 SBOM"
+                ) from None
+            if "/tmp/" in detail:
+                detail = "无法拉取仓库以生成 SBOM"
+            raise HTTPException(status_code=502, detail=detail) from None
+        bom = await asyncio.to_thread(generate_cyclonedx_sbom, Path(workspace_path), project.name)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Error generating SBOM for project: {redact_secrets(str(exc))}")
+        status_code = 400 if project.source_type == "zip" else 502
+        msg = "无法生成项目 SBOM"
+        raise HTTPException(status_code=status_code, detail=msg) from None
+    finally:
+        await asyncio.to_thread(cleanup_workspace, workspace_id)
+
+    return _sbom_json_response(bom, project.name)
 
 
 class ScanRequest(BaseModel):

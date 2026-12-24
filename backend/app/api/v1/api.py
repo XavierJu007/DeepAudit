@@ -4,6 +4,7 @@ from app.api.v1.endpoints import (
     agent_tasks,
     audit_logs,
     auth,
+    automation,
     config,
     database,
     members,
@@ -28,6 +29,7 @@ api_router.include_router(members.router, prefix="/projects", tags=["members"])
 api_router.include_router(
     patch_verification.router, prefix="/projects", tags=["patch-verification"]
 )
+api_router.include_router(automation.router, tags=["automation"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(scan.router, prefix="/scan", tags=["scan"])
 api_router.include_router(config.router, prefix="/config", tags=["config"])

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from app.services.audit_engine.persistence import (
     worker_presence,
 )
 from app.services.scanner import record_scan_failure, task_control
+from app.services.schedule_service import tick_due_schedules
 
 # 配置日志
 logging.basicConfig(level=logging.INFO)
@@ -160,6 +162,17 @@ async def recover_interrupted_v2_tasks(db, *, first_worker=True):
     await db.commit()
 
 
+async def _scheduler_loop(interval_seconds: float = 60.0) -> None:
+    while True:
+        try:
+            await tick_due_schedules(AsyncSessionLocal)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Scheduled audit tick failed")
+        await asyncio.sleep(interval_seconds)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -169,11 +182,22 @@ async def lifespan(app: FastAPI):
     logger.info("DeepAudit 后端服务启动中...")
 
     # 先完成凭据升级，再开始接受请求。
+    scheduler_task: asyncio.Task[None] | None = None
     async with AsyncSessionLocal() as db, worker_presence(db) as first_worker:
         await init_db(db)
         await recover_interrupted_v2_tasks(db, first_worker=first_worker)
         await _log_startup_services()
-        yield
+        if (
+            os.getenv("SHADOWLENS_DISABLE_SCHEDULER") != "1"
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            scheduler_task = asyncio.create_task(_scheduler_loop())
+        try:
+            yield
+        finally:
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                await asyncio.gather(scheduler_task, return_exceptions=True)
 
     logger.info("DeepAudit 后端服务已关闭")
 

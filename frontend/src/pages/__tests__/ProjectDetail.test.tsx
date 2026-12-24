@@ -51,7 +51,7 @@ it.each([
   expect(!!screen.queryByRole("button", { name: "Start audit" })).toBe(contributor);
   expect(!!screen.queryByRole("button", { name: "Edit" })).toBe(manager);
   expect(!!screen.queryByRole("tab", { name: "Project settings" })).toBe(manager);
-  expect(screen.getAllByRole("tab")).toHaveLength(manager ? 6 : 5);
+  expect(screen.getAllByRole("tab")).toHaveLength(manager ? 7 : 6);
   expect(screen.getByRole("tablist")).toHaveClass("flex", "min-w-max");
 
   await user.click(screen.getByRole("tab", { name: "Members" }));

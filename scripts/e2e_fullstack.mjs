@@ -506,7 +506,7 @@ def delete_item(item_id: str):
 
   // === 9. Live v7 Offline Vulnerability DB + 3-Depth Audit Selector ===
   const vdbStats = await apiJson("/vuln-db/stats", { token });
-  assert(vdbStats.status === 200 && vdbStats.json?.builtin_patterns >= 45 && vdbStats.json?.builtin_cves >= 40, `vuln-db stats failed: ${vdbStats.status} ${vdbStats.text}`);
+  assert(vdbStats.status === 200 && vdbStats.json?.builtin_patterns >= 210 && vdbStats.json?.builtin_cves >= 210, `vuln-db stats failed: ${vdbStats.status} ${vdbStats.text}`);
   const vdbPatterns = await apiJson("/vuln-db/patterns?language=python&limit=10", { token });
   assert(vdbPatterns.status === 200 && vdbPatterns.json?.items?.length >= 1, "vuln-db patterns query failed");
   const vdbCves = await apiJson("/vuln-db/cves?ecosystem=PyPI&limit=10", { token });
@@ -558,6 +558,58 @@ def delete_item(item_id: str):
   assert(/quick|快审/i.test(dialogText) && /standard|重点精读/i.test(dialogText) && /deep|全量精读/i.test(dialogText), "CreateAgentTaskDialog missing 3-depth selector");
   await page.screenshot({ path: path.join(OUT_DIR, "live_create_audit_depths.png") });
   console.log(`[PASS] 9. Live v7 Offline Vuln DB (${vdbStats.json.builtin_patterns} patterns, ${vdbStats.json.builtin_cves} CVEs, import+search+delete OK) + 3-Depth Audit Selector UI`);
+
+  // === 9b. Live v9 Platform Upgrade (HTML Report, CycloneDX SBOM, Webhook HMAC, Schedule CRUD, Automation UI) ===
+  const htmlRep = await fetch(`${API}/agent-tasks/${seededIds.at1}/report?format=html`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const htmlText = await htmlRep.text();
+  assert(htmlRep.status === 200 && (htmlRep.headers.get("content-type") || "").includes("text/html"), `HTML report failed: ${htmlRep.status}`);
+  assert((htmlRep.headers.get("content-security-policy") || "").includes("default-src 'none'"), "HTML report missing strict CSP");
+  assert(htmlText.includes("shadowlens-data") && !/<script[^>]+src=["']https?:/i.test(htmlText), "HTML report not offline self-contained");
+
+  const sbomRes = await fetch(`${API}/projects/${seededIds.project_id}/sbom`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const sbomJson = await sbomRes.json();
+  assert(sbomRes.status === 200 && sbomJson.bomFormat === "CycloneDX" && sbomJson.specVersion === "1.5", `SBOM failed: ${sbomRes.status}`);
+
+  const whCreate = await apiJson(`/projects/${seededIds.project_id}/webhooks`, {
+    method: "POST",
+    token,
+    body: { provider: "github", name: "e2e-wh", secret: "e2e-test-hmac-secret-12345", audit_profile: "standard" },
+  });
+  assert(whCreate.status === 200 || whCreate.status === 201, `webhook create failed: ${whCreate.status} ${whCreate.text}`);
+  assert(whCreate.json.auto_comment_pr === false && !JSON.stringify(whCreate.json).includes("e2e-test-hmac-secret-12345"), "webhook leaked secret or defaulted auto_comment_pr true");
+  const badHook = await fetch(`${API}/webhooks/github/${seededIds.project_id}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-GitHub-Event": "ping", "X-Hub-Signature-256": "sha256=deadbeef" },
+    body: JSON.stringify({ zen: "nope" }),
+  });
+  assert(badHook.status === 401, `bad HMAC webhook should return 401, got ${badHook.status}`);
+  const whDel = await apiJson(`/projects/${seededIds.project_id}/webhooks/${whCreate.json.id}`, { method: "DELETE", token });
+  assert(whDel.status === 200 || whDel.status === 204, "webhook delete failed");
+
+  const schedCreate = await apiJson(`/projects/${seededIds.project_id}/schedules`, {
+    method: "POST",
+    token,
+    body: { name: "e2e-nightly", cron_expr: "0 2 * * *", audit_profile: "standard", enabled: true },
+  });
+  assert(schedCreate.status === 200 || schedCreate.status === 201, `schedule create failed: ${schedCreate.status} ${schedCreate.text}`);
+  assert(Boolean(schedCreate.json.next_run_at), "schedule missing next_run_at");
+  const schedDel = await apiJson(`/projects/${seededIds.project_id}/schedules/${schedCreate.json.id}`, { method: "DELETE", token });
+  assert(schedDel.status === 200 || schedDel.status === 204, "schedule delete failed");
+
+  await page.goto(`${BASE}/projects/${seededIds.project_id}`, { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(800);
+  await page.getByRole("tab", { name: /automation|自动化/i }).click();
+  await page.waitForTimeout(800);
+  const autoText = await page.locator("body").innerText();
+  assert(/webhook/i.test(autoText) && /sbom|cyclonedx/i.test(autoText), "Automation tab missing expected sections");
+  const autoDom = await auditDom(page);
+  assert(!autoDom.docOverflow && autoDom.cyberCards === 0 && autoDom.issues.length === 0, `Automation tab layout issues: ${JSON.stringify(autoDom)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, "live_automation_ci.png") });
+  console.log("[PASS] 9b. Live v9 Platform (Offline HTML OWASP/CWE report + CSP, CycloneDX 1.5 SBOM, Webhook HMAC 401/CRUD, Schedule CRUD, Automation UI)");
 
   // === 10. Genuine 4-Theme Live Sweep at 1440x900 and 1280x800 ===
   const THEMES = ["nixie", "tactical", "arcade", "daylight"];
