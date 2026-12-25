@@ -17,6 +17,10 @@ Usage: ${0##*/} [base|jvm-go|native|deep|all|legacy] [options]
   --tag-legacy  Also tag base as deepaudit/sandbox:latest (base or all).
   --with-codeql Include the separately licensed CodeQL bundle (deep or all).
   --platform    Target linux/amd64, linux/arm64, or a comma-separated list.
+  --mirror      Registry prefix for base images (e.g. docker.m.daocloud.io/library).
+  --python-base Override PYTHON_BASE_IMAGE for Dockerfile.base.
+  --node-base   Override NODE_BASE_IMAGE for Dockerfile.base.
+  --alpine-base Override ALPINE_BASE_IMAGE for Dockerfile.base.
   -h, --help    Show this help.
 
 An extension builds its base if missing locally. Images are loaded into Docker
@@ -35,6 +39,10 @@ profile=
 platforms=${DOCKER_DEFAULT_PLATFORM:-}
 tag_legacy=false
 with_codeql=false
+mirror=
+python_base=
+node_base=
+alpine_base=
 while (( $# )); do
     case "$1" in
         base|jvm-go|native|deep|all|legacy)
@@ -47,6 +55,26 @@ while (( $# )); do
             platforms=$2
             shift ;;
         --platform=?*) platforms=${1#*=} ;;
+        --mirror)
+            [[ $# -gt 1 && -n $2 && $2 != -* ]] || fail "--mirror requires a registry prefix."
+            mirror=$2
+            shift ;;
+        --mirror=?*) mirror=${1#*=} ;;
+        --python-base)
+            [[ $# -gt 1 && -n $2 && $2 != -* ]] || fail "--python-base requires an image reference."
+            python_base=$2
+            shift ;;
+        --python-base=?*) python_base=${1#*=} ;;
+        --node-base)
+            [[ $# -gt 1 && -n $2 && $2 != -* ]] || fail "--node-base requires an image reference."
+            node_base=$2
+            shift ;;
+        --node-base=?*) node_base=${1#*=} ;;
+        --alpine-base)
+            [[ $# -gt 1 && -n $2 && $2 != -* ]] || fail "--alpine-base requires an image reference."
+            alpine_base=$2
+            shift ;;
+        --alpine-base=?*) alpine_base=${1#*=} ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1" ;;
     esac
@@ -59,6 +87,18 @@ fi
 if [[ $with_codeql == true && $profile != deep && $profile != all ]]; then
     fail "--with-codeql applies to deep or all."
 fi
+if [[ $profile == legacy && ( -n $mirror || -n $python_base || -n $node_base || -n $alpine_base ) ]]; then
+    fail "--mirror and --*-base do not apply to legacy."
+fi
+if [[ -n $mirror ]]; then
+    while [[ $mirror == */ ]]; do
+        mirror=${mirror%/}
+    done
+    [[ -n $mirror ]] || fail "--mirror requires a non-empty registry prefix."
+    python_base=${python_base:-${mirror}/python:3.12-slim-bookworm}
+    node_base=${node_base:-${mirror}/node:20.20.2-bookworm-slim}
+    alpine_base=${alpine_base:-${mirror}/alpine:3.23}
+fi
 platforms=${platforms:-$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')}
 IFS=, read -r -a targets <<< "$platforms"
 
@@ -70,6 +110,15 @@ build_profile() {
         base)
             if [[ $tag_legacy == true ]]; then
                 args+=(-t deepaudit/sandbox:latest)
+            fi
+            if [[ -n $python_base ]]; then
+                args+=(--build-arg "PYTHON_BASE_IMAGE=$python_base")
+            fi
+            if [[ -n $node_base ]]; then
+                args+=(--build-arg "NODE_BASE_IMAGE=$node_base")
+            fi
+            if [[ -n $alpine_base ]]; then
+                args+=(--build-arg "ALPINE_BASE_IMAGE=$alpine_base")
             fi
             ;;
         legacy)

@@ -57,6 +57,19 @@ class BaselineScanReport:
     tools_skipped: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     duration_ms: int = 0
+    source: str = "sandbox"
+
+
+def filter_baseline_signals(signals: Iterable[SastSignal]) -> list[SastSignal]:
+    return [
+        item
+        for item in signals
+        if not (
+            SKIP_DIRS.intersection(PurePosixPath(item.file_path).parts)
+            or TEST_PATH.search(item.file_path)
+            or item.file_path.endswith(".min.js")
+        )
+    ]
 
 
 def _diagnostics(report: dict) -> list[str]:
@@ -197,15 +210,7 @@ class BaselineSastRunner:
 
     @staticmethod
     def _filter_signals(signals: Iterable[SastSignal]) -> list[SastSignal]:
-        return [
-            item
-            for item in signals
-            if not (
-                SKIP_DIRS.intersection(PurePosixPath(item.file_path).parts)
-                or TEST_PATH.search(item.file_path)
-                or item.file_path.endswith(".min.js")
-            )
-        ]
+        return filter_baseline_signals(signals)
 
     async def _cleanup_external_rules(self) -> None:
         task = asyncio.create_task(

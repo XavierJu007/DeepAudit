@@ -39,6 +39,8 @@ from ..tools.submissions import (
 _PYTEST_RAN = re.compile(r"\b[1-9]\d* (?:passed|failed)\b")
 _NODE_TEST_RAN = re.compile(r"(?m)^(?:[#ℹ]\s+)?(?:pass|fail) [1-9]\d*\s*$")
 _MAX_OBSERVATION_CHARS = 16_000
+_MAX_COMMANDS_RUN = 10
+_MAX_COMMAND_CHARS = 240
 
 
 def _bounded_output(text: str) -> str:
@@ -252,8 +254,9 @@ class _ArtifactReader(ReadArtifactTool):
 class _SandboxEvidence:
     """Tracks real dynamic sandbox observations produced by a Verifier run."""
 
-    def __init__(self, context: ContextManager | None = None):
+    def __init__(self, context: ContextManager | None = None, sandbox: Any = None):
         self.context = context
+        self.sandbox = sandbox
         self.exec_observations: list[dict[str, Any]] = []
         self.http_observations: list[dict[str, Any]] = []
         self.last_script: str | None = None
@@ -263,9 +266,16 @@ class _SandboxEvidence:
         self._synced_context = False
 
     def _record_command(self, label: str) -> None:
-        cleaned = label.strip()
-        if cleaned and cleaned not in self.commands_run and len(self.commands_run) < 10:
-            self.commands_run.append(cleaned)
+        cleaned = " ".join(label.split())
+        if not cleaned:
+            return
+        if len(cleaned) > _MAX_COMMAND_CHARS:
+            cleaned = cleaned[: _MAX_COMMAND_CHARS - 3] + "..."
+        if self.commands_run and self.commands_run[-1] == cleaned:
+            return
+        self.commands_run.append(cleaned)
+        if len(self.commands_run) > _MAX_COMMANDS_RUN:
+            del self.commands_run[:-_MAX_COMMANDS_RUN]
 
     def record_exec(
         self, args: SandboxExecArgs, record: dict[str, Any], *, test_path: str | None = None
@@ -312,6 +322,7 @@ class _SandboxEvidence:
             }
         )
         self.last_output = output
+        self.last_exit_code = 0
         self._record_command(probe)
 
     def _sync_from_context(self) -> None:
@@ -360,6 +371,7 @@ class _SandboxEvidence:
                         output = _bounded_output(f"{probe}\n{content}")
                         self.http_observations.append({"kind": "http", "output": output})
                         self.last_output = output
+                        self.last_exit_code = 0
                         self._record_command(probe)
                 elif name == "sandbox_exec":
                     raw_test = call_args.get("test_path")
@@ -425,21 +437,33 @@ class _SandboxEvidence:
         self._sync_from_context()
         return self.last_script
 
-    def build_provenance(self, sandbox: Any) -> dict[str, Any] | None:
+    def provenance_summary(self, sandbox: Any = None) -> dict[str, Any]:
         self._sync_from_context()
-        provenance: dict[str, Any] = {}
-        spec = getattr(sandbox, "spec", None)
-        image = getattr(spec, "image", None)
-        if isinstance(image, str) and image.strip():
-            provenance["image"] = image.strip()
-        network_mode = getattr(spec, "network_mode", None)
-        if isinstance(network_mode, str) and network_mode.strip():
-            provenance["network_mode"] = network_mode.strip()
-        if self.last_exit_code is not None:
-            provenance["exit_code"] = self.last_exit_code
-        if self.commands_run:
-            provenance["commands_run"] = list(self.commands_run)
-        return provenance or None
+        target = sandbox if sandbox is not None else self.sandbox
+        spec = getattr(target, "spec", None)
+
+        def _non_empty_str(value: Any) -> str | None:
+            return value.strip() if isinstance(value, str) and value.strip() else None
+
+        image = _non_empty_str(getattr(target, "image", None)) or _non_empty_str(
+            getattr(spec, "image", None)
+        )
+        image_digest = _non_empty_str(getattr(target, "image_digest", None))
+        network_mode = (
+            _non_empty_str(getattr(target, "network_mode", None))
+            or _non_empty_str(getattr(spec, "network_mode", None))
+            or "unknown"
+        )
+        return {
+            "image": image,
+            "image_digest": image_digest,
+            "exit_code": self.last_exit_code,
+            "network_mode": network_mode,
+            "commands_run": list(self.commands_run[-_MAX_COMMANDS_RUN:]),
+        }
+
+    def build_provenance(self, sandbox: Any = None) -> dict[str, Any]:
+        return self.provenance_summary(sandbox)
 
 
 class _ObservedSandboxExec(SandboxExecTool):
@@ -643,7 +667,11 @@ class _AssignedSubmission(SubmitArtifactTool):
                     provenance = (
                         None
                         if not_executed or self.evidence is None
-                        else self.evidence.build_provenance(self.ctx.sandbox)
+                        else (
+                            self.evidence.provenance_summary()
+                            if self.evidence.sandbox is not None
+                            else self.evidence.provenance_summary(self.ctx.sandbox)
+                        )
                     )
                     payload.verification_artifact = build_verification_artifact(
                         preview,
@@ -737,7 +765,7 @@ def assignment_tools(
     evidence = None
     if ctx.role == "verifier":
         if ctx.sandbox is not None and allow_sandbox:
-            evidence = _SandboxEvidence(context)
+            evidence = _SandboxEvidence(context, sandbox=ctx.sandbox)
             tools["sandbox_exec"] = _ObservedSandboxExec(ctx, evidence)
             tools["sandbox_http"] = _ObservedSandboxHttp(ctx, evidence)
         else:

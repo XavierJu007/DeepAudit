@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
-FROM node:20.20.2-bookworm-slim AS javascript
+ARG PYTHON_BASE_IMAGE=python:3.12-slim-bookworm
+ARG NODE_BASE_IMAGE=node:20.20.2-bookworm-slim
+ARG ALPINE_BASE_IMAGE=alpine:3.23
+
+FROM ${NODE_BASE_IMAGE} AS javascript
 
 # Stage just the runtime and its two global tools. npm stays in the builder.
 RUN npm install --global --prefix /opt/node --no-audit --no-fund \
@@ -7,7 +11,7 @@ RUN npm install --global --prefix /opt/node --no-audit --no-fund \
     && cp /usr/local/bin/node /opt/node/bin/node \
     && rm -rf /root/.npm
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM ${PYTHON_BASE_IMAGE} AS runtime
 
 ENV VIRTUAL_ENV=/opt/audit-venv \
     PATH="/opt/audit-venv/bin:${PATH}" \
@@ -35,7 +39,7 @@ RUN python -m venv "$VIRTUAL_ENV" \
     && mkdir "$node_wheel/bin" \
     && ln -s /usr/local/bin/node "$node_wheel/bin/node"
 
-FROM alpine:3.23 AS compact-venv
+FROM ${ALPINE_BASE_IMAGE} AS compact-venv
 RUN apk add --no-cache upx
 COPY --from=python-tools /opt/audit-venv/ /opt/audit-venv/
 

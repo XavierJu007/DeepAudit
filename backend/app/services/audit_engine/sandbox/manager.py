@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, Self, runtime_checkable
 
-from docker.errors import NotFound
+from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
 from docker.types import Mount
 from docker.utils import socket as docker_socket
@@ -89,6 +89,45 @@ class _Output:
 def _remove(container: Container) -> None:
     with suppress(NotFound):
         container.remove(force=True, v=True)
+
+
+def _short_image_id(raw: str) -> str:
+    cleaned = raw.strip()
+    if ":" in cleaned:
+        algo, _, hex_digest = cleaned.partition(":")
+        return f"{algo}:{hex_digest[:12]}" if len(hex_digest) > 12 else cleaned
+    return cleaned[:12]
+
+
+def _resolve_image_digest(container: Container) -> str | None:
+    """Return the first RepoDigest or short image ID without failing on mock containers."""
+    image_obj = None
+    try:
+        image_obj = getattr(container, "image", None)
+    except (DockerException, AttributeError, KeyError):
+        image_obj = None
+    if image_obj is not None:
+        img_attrs = getattr(image_obj, "attrs", None)
+        if isinstance(img_attrs, dict):
+            repo_digests = img_attrs.get("RepoDigests")
+            if isinstance(repo_digests, list):
+                for entry in repo_digests:
+                    if isinstance(entry, str) and entry.strip():
+                        return entry.strip()
+        image_id = getattr(image_obj, "id", None)
+        if isinstance(image_id, str) and image_id.strip():
+            return _short_image_id(image_id)
+    attrs = getattr(container, "attrs", None)
+    if isinstance(attrs, dict):
+        repo_digests = attrs.get("RepoDigests")
+        if isinstance(repo_digests, list):
+            for entry in repo_digests:
+                if isinstance(entry, str) and entry.strip():
+                    return entry.strip()
+        raw_image = attrs.get("Image")
+        if isinstance(raw_image, str) and raw_image.strip():
+            return _short_image_id(raw_image)
+    return None
 
 
 def _exit_code(container: Container, exec_id: str) -> int:
@@ -176,7 +215,21 @@ class PersistentSandbox:
         self._client = client
         self._owns_client = client is None
         self._container: Container | None = None
+        self._image: str = self.spec.image
+        self._image_digest: str | None = None
         self._lifecycle = asyncio.Lock()
+
+    @property
+    def image(self) -> str:
+        return self._image
+
+    @property
+    def image_digest(self) -> str | None:
+        return self._image_digest
+
+    @property
+    def network_mode(self) -> str:
+        return self.spec.network_mode
 
     async def __aenter__(self) -> Self:
         if self._root is not None:
@@ -236,6 +289,8 @@ class PersistentSandbox:
             if actual.get("VolumeOptions", {}).get("Subpath") != subpath or not actual["ReadOnly"]:
                 raise RuntimeError("Docker did not accept the read-only project subdirectory mount")
         container.start()
+        self._image = spec.image
+        self._image_digest = _resolve_image_digest(container)
         if not spec.workspace_volume:
             with project_archive(root, spec.exclude_patterns) as archive:
                 if not container.put_archive("/workspace", archive):

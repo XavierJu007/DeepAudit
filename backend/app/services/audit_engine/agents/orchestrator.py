@@ -88,6 +88,7 @@ from ..runtime.loop import blackboard_arguments
 from ..runtime.tool_protocol import BaseAuditTool, ToolExecutionResult
 from ..sandbox import PersistentSandbox, SandboxImageRouter, SandboxSpec
 from ..sast import BaselineSastRunner, CustomRuleRunner
+from ..sast.local_fallback import is_host_sast_fallback_enabled, run_host_static_fallback
 from ..semantic_cache import SemanticCache
 from ..tools import AuditToolContext
 from ..tools._base import NonEmpty, ToolArgs
@@ -1074,10 +1075,38 @@ class AuditOrchestrator:
             if self.sandbox is not None and not self._taint_engine_skipped():
                 await self._prepare_taint(languages)
         elif self.sandbox is None:
-            self.repo_stats["baseline_sast"] = {
-                "tools_executed": [],
-                "skipped_reason": "No task sandbox",
-            }
+            if (
+                not self._is_engine_skipped("baseline", "sast", "baseline_sast")
+                and is_host_sast_fallback_enabled()
+            ):
+                fallback = await run_host_static_fallback(
+                    self.root,
+                    languages=languages,
+                    exclude_patterns=self.config.exclude_patterns,
+                    external_rules=self.external_pack.external_rules(),
+                )
+                self.repo_stats["baseline_scan_source"] = fallback.source
+                self.repo_stats["baseline_sast"] = {
+                    "source": fallback.source,
+                    "tools_executed": fallback.tools_executed,
+                    "tools_skipped": fallback.tools_skipped,
+                    "errors": fallback.errors,
+                    "duration_ms": fallback.duration_ms,
+                }
+                for signal in fallback.signals:
+                    if self.in_scope_files is None or signal.file_path in self.in_scope_files:
+                        await self.board.add_signal(signal)
+                await self._warn(
+                    "Docker sandbox unavailable; ran opt-in read-only host static SAST fallback "
+                    "(dynamic sandbox verification remains disabled)."
+                )
+                for warning in fallback.errors:
+                    await self._warn(warning)
+            else:
+                self.repo_stats["baseline_sast"] = {
+                    "tools_executed": [],
+                    "skipped_reason": "No task sandbox",
+                }
         elif self._is_engine_skipped("baseline", "sast", "baseline_sast"):
             self.repo_stats["baseline_sast"] = {
                 "tools_executed": [],
@@ -1255,7 +1284,7 @@ class AuditOrchestrator:
             await self.board.add_signal(sig)
             tools_used.add(item["tool_name"])
             added += 1
-        if added > 0:
+        if added > 0 and self.repo_stats.get("baseline_scan_source") != "host_static_fallback":
             self.repo_stats["baseline_sast"] = {
                 "tools_executed": sorted(tools_used),
                 "skipped_reason": "No task sandbox (offline fallback signals seeded)",
