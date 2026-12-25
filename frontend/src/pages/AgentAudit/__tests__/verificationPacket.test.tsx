@@ -240,7 +240,7 @@ describe("VerificationPacketCard", () => {
     render(<VerificationPacketCard finding={sandboxFinding} />);
 
     expect(screen.getByText("沙箱动态实测")).toBeVisible();
-    expect(screen.getByText(/python:3\.12-slim/)).toBeVisible();
+    expect(screen.getByText("python:3.12-slim@sha256:abcdef123456")).toBeVisible();
     expect(screen.getByText("none")).toBeVisible();
     expect(screen.getByText("沙箱实测输出")).toBeVisible();
     expect(screen.getByText("VULN_CONFIRMED: uid=0")).toBeVisible();
@@ -251,8 +251,20 @@ describe("VerificationPacketCard", () => {
 
     cleanup();
     await i18n.changeLanguage("en");
-    render(<VerificationPacketCard finding={sandboxFinding} />);
+    const repoDigestFinding = finding({
+      ...sandboxFinding,
+      verification_artifact: {
+        ...SANDBOX_ARTIFACT,
+        sandbox_provenance: {
+          ...SANDBOX_ARTIFACT.sandbox_provenance!,
+          image: "deepaudit/sandbox:latest",
+          image_digest: "ghcr.io/lintsinghua/deepaudit-sandbox@sha256:f1bb2d3594bd9999",
+        },
+      },
+    });
+    render(<VerificationPacketCard finding={repoDigestFinding} />);
     expect(screen.getByText("Sandbox Executed")).toBeVisible();
+    expect(screen.getByText("deepaudit/sandbox:latest@sha256:f1bb2d3594bd")).toBeVisible();
     expect(screen.getByText("Sandbox Output")).toBeVisible();
   });
 });

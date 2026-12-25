@@ -381,7 +381,7 @@ export function StagePipelineHeader({
                           <span className="relative inline-flex size-2 rounded-full bg-primary" />
                         </span>
                       ) : (
-                        <span className={cn(isSelected ? "text-primary" : "text-muted-foreground/70")}>
+                        <span className={cn(isSelected ? "text-primary" : "text-muted-foreground")}>
                           {idx + 1}
                         </span>
                       )}

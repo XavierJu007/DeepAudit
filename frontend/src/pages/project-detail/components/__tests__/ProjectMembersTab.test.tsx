@@ -15,7 +15,7 @@ const project: Project = {
 };
 const admin: ProjectMember = {
   id: "admin-row", project_id: "code", user_id: "admin", role: "admin",
-  joined_at: "2026-01-02", created_at: "2026-01-02", user: { id: "admin", full_name: "Manager", email: "admin@example.org" },
+  joined_at: "2026-01-02T12:00:00Z", created_at: "2026-01-02T12:00:00Z", user: { id: "admin", full_name: "Manager", email: "admin@example.org" },
 };
 const member: ProjectMember = {
   ...admin, id: "member-row", user_id: "member", role: "member",

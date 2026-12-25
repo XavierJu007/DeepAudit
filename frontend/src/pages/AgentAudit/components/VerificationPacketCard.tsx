@@ -119,6 +119,18 @@ export function extractVerificationTemplates(
   };
 }
 
+function formatImageDigestShort(rawDigest: string): string {
+  const trimmed = rawDigest.trim();
+  if (!trimmed) return "";
+  const atIdx = trimmed.lastIndexOf("@");
+  const digestPart = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
+  const colonIdx = digestPart.indexOf(":");
+  if (colonIdx > 0) {
+    return `@${digestPart.slice(0, colonIdx)}:${digestPart.slice(colonIdx + 1, colonIdx + 13)}`;
+  }
+  return `@${digestPart.slice(0, 12)}`;
+}
+
 export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
   const { t: translate } = useTranslation();
   const [activeTab, setActiveTab] = useState<"curl" | "http_raw">("curl");
@@ -160,7 +172,7 @@ export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
   const provenanceMeta: Array<{ label: string; value: string }> = [];
   if (isSandbox && provenance) {
     if (provenance.image) {
-      const digestShort = provenance.image_digest ? `@${provenance.image_digest.slice(0, 12)}` : "";
+      const digestShort = provenance.image_digest ? formatImageDigestShort(provenance.image_digest) : "";
       provenanceMeta.push({
         label: translate("agent:verificationProvenanceImage"),
         value: `${provenance.image}${digestShort}`,

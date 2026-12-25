@@ -853,7 +853,7 @@ export function StageCriticView({
               const counterEvidence = item.counter_evidence ?? [];
 
               return (
-                <article key={item.id} className="space-y-2.5 py-4 first:pt-1">
+                <article key={item.id} className="min-w-0 space-y-2.5 py-4 first:pt-1">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -902,13 +902,13 @@ export function StageCriticView({
                   </div>
 
                   {item.critic_reasoning && (
-                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground/90">
+                    <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-foreground/90">
                       {item.critic_reasoning}
                     </p>
                   )}
 
                   {item.attack_preconditions && (
-                    <p className="text-xs text-muted-foreground">
+                    <p className="break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">
                       <span className="font-medium text-foreground/80">
                         {translate("agent:attackPrerequisites", { defaultValue: "攻击前置条件" })}:{" "}
                       </span>
@@ -932,7 +932,7 @@ export function StageCriticView({
                                   {ceLoc}
                                 </span>
                               )}
-                              <span className="break-words">{text}</span>
+                              <span className="break-words [overflow-wrap:anywhere]">{text}</span>
                             </li>
                           );
                         })}
@@ -1401,9 +1401,9 @@ export function StageReportingView({
       >
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:divide-x lg:divide-border/50">
           {/* Security Score */}
-          <div className="flex items-baseline justify-between gap-4 lg:col-span-3 lg:flex-col lg:justify-start lg:pr-5">
+          <div className="flex items-baseline justify-between gap-4 lg:col-span-2 lg:flex-col lg:justify-start lg:pr-5">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <ShieldCheck className="size-3.5 text-primary" />
+              <ShieldCheck className="size-3.5 shrink-0 text-primary" />
               {translate("common:securityScore", { defaultValue: "安全评分" })}
             </span>
             <div className="flex items-baseline gap-1 font-mono tabular-nums">
@@ -1445,25 +1445,25 @@ export function StageReportingView({
           </div>
 
           {/* Yield Metrics */}
-          <dl className="grid grid-cols-3 gap-3 lg:col-span-4 lg:pl-5">
-            <div className="min-w-0">
-              <dt className="truncate text-[11px] text-muted-foreground">
+          <dl className="grid grid-cols-3 gap-3 lg:col-span-5 lg:pl-5">
+            <div className="flex min-w-0 flex-col justify-between">
+              <dt className="break-words text-[11px] leading-snug text-muted-foreground">
                 {translate("agent:confirmed", { defaultValue: "已确证" })}
               </dt>
               <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-success">
                 {summary.confirmed}
               </dd>
             </div>
-            <div className="min-w-0">
-              <dt className="truncate text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 flex-col justify-between">
+              <dt className="break-words text-[11px] leading-snug text-muted-foreground">
                 {translate("agent:stageReportDynamicVerified", { defaultValue: "动态实测" })}
               </dt>
               <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-primary">
                 {summary.dynamicVerified}
               </dd>
             </div>
-            <div className="min-w-0">
-              <dt className="truncate text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 flex-col justify-between">
+              <dt className="break-words text-[11px] leading-snug text-muted-foreground">
                 {translate("agent:falsePositiveRejected", { defaultValue: "拦截误报" })}
               </dt>
               <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-muted-foreground">
