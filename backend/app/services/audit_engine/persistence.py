@@ -996,6 +996,22 @@ async def sync_pipeline_state(
             row.code_context = _clean_pg_value(cand.code_context)
             row.cwe_id = _clamp(cand.cwe_id, 32)
             row.evidence_chain = chain_dicts
+            row.dataflow_path = (
+                [
+                    {
+                        "step": s["step"],
+                        "role": s["role"],
+                        "file_path": s["file_path"],
+                        "line_start": s["line_start"],
+                        "line_end": s["line_end"],
+                        "symbol": s.get("symbol"),
+                        "explanation": s.get("explanation"),
+                    }
+                    for s in chain_dicts
+                ]
+                if chain_dicts
+                else None
+            )
             row.hard_gate_passed = cand.hard_gate_passed
             row.critic_verdict = _clamp(cand.critic_verdict, 32)
             row.critic_confidence = cand.critic_confidence
@@ -1010,7 +1026,11 @@ async def sync_pipeline_state(
             row.status = _clamp(status, 30) or FindingStatus.NEW
             row.has_poc = bool(cand.poc_script)
             row.poc_code = _clean_pg_value(cand.poc_script)
-            row.poc_output = _clean_pg_value(cand.poc_output)
+            row.poc_output = (
+                None
+                if row.verification_tier == VerificationTier.TIER_C_STATIC
+                else _clean_pg_value(cand.poc_output)
+            )
             row.poc_steps = (
                 _clean_pg_value(list(cand.reproduction_steps)) if cand.reproduction_steps else None
             )
@@ -1030,6 +1050,10 @@ async def sync_pipeline_state(
                 "caller_checked": cand.caller_checked,
                 "defense_checked": cand.defense_checked,
             }
+            if cand.verification_artifact is not None:
+                next_meta["verification_artifact"] = cand.verification_artifact
+            if cand.expected_observation is not None:
+                next_meta["expected_observation"] = cand.expected_observation
             cached_translations = prev_meta.get("translations")
             if (
                 isinstance(cached_translations, dict)
@@ -1273,6 +1297,8 @@ async def _state_from_tables(db, task: AgentTask) -> dict:
             "hard_gate_errors": meta.get("hard_gate_errors", []),
             "poc_script": f.poc_code,
             "reproduction_steps": f.poc_steps or [],
+            "expected_observation": meta.get("expected_observation"),
+            "verification_artifact": meta.get("verification_artifact"),
         }
     for n in await rows(AuditBlackboardNote):
         if n.note_type == "defense":

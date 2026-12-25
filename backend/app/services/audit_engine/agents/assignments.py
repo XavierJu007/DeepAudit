@@ -9,6 +9,7 @@ from pydantic import Field, field_validator
 
 from ..blackboard import AuditSlice
 from ..intelligence.search import workspace_path
+from ..poc_template_synthesizer import build_verification_artifact
 from ..runtime import ContextManager, ToolExecutionResult
 from ..runtime.context import ArtifactPage
 from ..runtime.tool_protocol import BaseAuditTool
@@ -90,6 +91,28 @@ class _StaticVerificationPayload(ToolArgs):
     finding_id: NonEmpty
     verification_tier: Literal["tier_c_static"] = "tier_c_static"
     verification_status: Literal["confirmed", "inconclusive"]
+    poc_script: str | None = Field(
+        None,
+        description=(
+            "Grounded static verification request template (curl and/or raw HTTP/1.1 Burp Repeater "
+            "block using placeholders like <TARGET_HOST>, <SESSION_COOKIE>, <PARAM_VALUE>) when "
+            "an HTTP endpoint exists in evidence_chain; omit for non-HTTP findings."
+        ),
+    )
+    reproduction_steps: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Ordered static verification steps grounded in the cited evidence_chain hops "
+            "(or code-level reproduction steps when non-HTTP)."
+        ),
+    )
+    expected_observation: str | None = Field(
+        None,
+        description=(
+            "Expected observable behavior confirming the issue during authorized manual "
+            "verification (NOT fabricated execution output)."
+        ),
+    )
     remediation_guide: str = Field(
         "",
         description="Specific remediation guidance (required when verification_status is confirmed).",
@@ -104,6 +127,11 @@ class _StaticVerificationPayload(ToolArgs):
     def _none_to_empty_str(cls, value: Any) -> Any:
         return "" if value is None else value
 
+    @field_validator("reproduction_steps", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class _SandboxVerificationPayload(ToolArgs):
     finding_id: NonEmpty
@@ -112,22 +140,30 @@ class _SandboxVerificationPayload(ToolArgs):
     poc_script: str | None = Field(
         None,
         description=(
-            "Reproducible Tier A/B PoC or verification script executed in the sandbox "
-            "(omit for tier_c_static)."
+            "Reproducible Tier A/B PoC script executed in the sandbox, or a grounded static "
+            "curl/HTTP request template with placeholders for tier_c_static (omit for non-HTTP "
+            "tier_c_static findings)."
         ),
     )
     poc_output: str | None = Field(
         None,
         description=(
             "Observed stdout/stderr or loopback HTTP response from sandbox_exec/sandbox_http "
-            "(omit for tier_c_static)."
+            "(MUST omit for tier_c_static)."
         ),
     )
     reproduction_steps: list[str] = Field(
         default_factory=list,
         description=(
-            "Ordered steps to reproduce the dynamic verification in the sandbox "
-            "(for tier_a_poc/tier_b_script; omit for tier_c_static)."
+            "Ordered steps to reproduce dynamic verification (tier_a_poc/tier_b_script) or "
+            "grounded static verification steps (tier_c_static)."
+        ),
+    )
+    expected_observation: str | None = Field(
+        None,
+        description=(
+            "Expected observable behavior confirming the issue (especially for tier_c_static "
+            "templates; never fabricated execution output)."
         ),
     )
     remediation_guide: str = Field(
@@ -222,13 +258,21 @@ class _SandboxEvidence:
         self.http_observations: list[dict[str, Any]] = []
         self.last_script: str | None = None
         self.last_output: str | None = None
+        self.last_exit_code: int | None = None
+        self.commands_run: list[str] = []
         self._synced_context = False
+
+    def _record_command(self, label: str) -> None:
+        cleaned = label.strip()
+        if cleaned and cleaned not in self.commands_run and len(self.commands_run) < 10:
+            self.commands_run.append(cleaned)
 
     def record_exec(
         self, args: SandboxExecArgs, record: dict[str, Any], *, test_path: str | None = None
     ) -> None:
         self._sync_from_context()
         raw_json = json.dumps(record, ensure_ascii=False)
+        exit_code = record.get("exit_code")
         if test_path is not None:
             if _valid_regression_record(test_path, record):
                 output = _bounded_output(f"{test_path}\n{raw_json}")
@@ -236,21 +280,28 @@ class _SandboxEvidence:
                     {"kind": "regression_test", "test_path": test_path, "output": output}
                 )
                 self.last_output = output
+                if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                    self.last_exit_code = exit_code
+                self._record_command(f"test:{test_path}")
             return
         if _valid_dynamic_record(record):
             output = _bounded_output(raw_json)
             kind = "script" if args.script_content is not None else "command"
             self.exec_observations.append({"kind": kind, "output": output})
             self.last_output = output
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                self.last_exit_code = exit_code
             if args.script_content and args.script_content.strip():
                 self.last_script = args.script_content
+                self._record_command(f"{args.script_language} /work/{args.script_name}")
+            elif args.command:
+                self._record_command(" ".join(args.command))
 
     def record_http(self, args: SandboxHttpArgs, response: dict[str, Any]) -> None:
         self._sync_from_context()
         raw_json = json.dumps(response, ensure_ascii=False)
-        output = _bounded_output(
-            f"{args.method} http://127.0.0.1:{args.port}{args.path}\n{raw_json}"
-        )
+        probe = f"{args.method} http://127.0.0.1:{args.port}{args.path}"
+        output = _bounded_output(f"{probe}\n{raw_json}")
         self.http_observations.append(
             {
                 "kind": "http",
@@ -261,6 +312,7 @@ class _SandboxEvidence:
             }
         )
         self.last_output = output
+        self._record_command(probe)
 
     def _sync_from_context(self) -> None:
         if self._synced_context or self.context is None:
@@ -304,11 +356,11 @@ class _SandboxEvidence:
                         method = call_args.get("method", "GET")
                         port = call_args.get("port", "")
                         path = call_args.get("path", "")
-                        output = _bounded_output(
-                            f"{method} http://127.0.0.1:{port}{path}\n{content}"
-                        )
+                        probe = f"{method} http://127.0.0.1:{port}{path}"
+                        output = _bounded_output(f"{probe}\n{content}")
                         self.http_observations.append({"kind": "http", "output": output})
                         self.last_output = output
+                        self._record_command(probe)
                 elif name == "sandbox_exec":
                     raw_test = call_args.get("test_path")
                     if isinstance(raw_test, str) and raw_test.strip():
@@ -326,6 +378,11 @@ class _SandboxEvidence:
                                 }
                             )
                             self.last_output = output
+                            if isinstance(data["exit_code"], int) and not isinstance(
+                                data["exit_code"], bool
+                            ):
+                                self.last_exit_code = data["exit_code"]
+                            self._record_command(f"test:{norm_test}")
                     elif "artifact_id" in data or (
                         "exit_code" in data and _valid_dynamic_record(data)
                     ):
@@ -334,8 +391,17 @@ class _SandboxEvidence:
                         output = _bounded_output(content)
                         self.exec_observations.append({"kind": kind, "output": output})
                         self.last_output = output
+                        if isinstance(data.get("exit_code"), int) and not isinstance(
+                            data.get("exit_code"), bool
+                        ):
+                            self.last_exit_code = data["exit_code"]
                         if kind == "script":
                             self.last_script = script
+                            lang = call_args.get("script_language") or "script"
+                            sname = call_args.get("script_name") or "verify_script"
+                            self._record_command(f"{lang} /work/{sname}")
+                        elif isinstance(call_args.get("command"), list):
+                            self._record_command(" ".join(str(c) for c in call_args["command"]))
 
     @property
     def has_tier_b(self) -> bool:
@@ -358,6 +424,22 @@ class _SandboxEvidence:
     def latest_script(self) -> str | None:
         self._sync_from_context()
         return self.last_script
+
+    def build_provenance(self, sandbox: Any) -> dict[str, Any] | None:
+        self._sync_from_context()
+        provenance: dict[str, Any] = {}
+        spec = getattr(sandbox, "spec", None)
+        image = getattr(spec, "image", None)
+        if isinstance(image, str) and image.strip():
+            provenance["image"] = image.strip()
+        network_mode = getattr(spec, "network_mode", None)
+        if isinstance(network_mode, str) and network_mode.strip():
+            provenance["network_mode"] = network_mode.strip()
+        if self.last_exit_code is not None:
+            provenance["exit_code"] = self.last_exit_code
+        if self.commands_run:
+            provenance["commands_run"] = list(self.commands_run)
+        return provenance or None
 
 
 class _ObservedSandboxExec(SandboxExecTool):
@@ -438,14 +520,16 @@ class _AssignedSubmission(SubmitArtifactTool):
                 else None,
                 "fix_diff": raw.fix_diff if raw.fix_diff and raw.fix_diff.strip() else None,
             }
+            if raw.poc_script and raw.poc_script.strip():
+                record_kwargs["poc_script"] = raw.poc_script
+            steps = [step.strip() for step in raw.reproduction_steps if step.strip()]
+            if steps:
+                record_kwargs["reproduction_steps"] = steps
+            if raw.expected_observation and raw.expected_observation.strip():
+                record_kwargs["expected_observation"] = raw.expected_observation.strip()
             if isinstance(raw, _SandboxVerificationPayload):
-                if raw.poc_script and raw.poc_script.strip():
-                    record_kwargs["poc_script"] = raw.poc_script
                 if raw.poc_output and raw.poc_output.strip():
                     record_kwargs["poc_output"] = raw.poc_output
-                steps = [step.strip() for step in raw.reproduction_steps if step.strip()]
-                if steps:
-                    record_kwargs["reproduction_steps"] = steps
             args = VerifierSubmission(
                 artifact_type="verification_record",
                 payload=VerificationRecord(**record_kwargs),
@@ -493,13 +577,13 @@ class _AssignedSubmission(SubmitArtifactTool):
                         "invalid_status", "Choose confirmed or inconclusive."
                     )
                 if payload.verification_tier == "tier_c_static":
-                    if payload.poc_script or payload.reproduction_steps or payload.poc_output:
+                    if payload.poc_output and payload.poc_output.strip():
                         return ToolExecutionResult.failure(
                             "invalid_evidence",
-                            "Omit poc_script, poc_output, and reproduction_steps for tier_c_static; "
-                            "pass only finding_id, verification_tier, verification_status, "
-                            "remediation_guide, and fix_diff.",
+                            "Omit poc_output for tier_c_static; dynamic execution output requires sandbox_exec/sandbox_http.",
                         )
+                    if payload.poc_output is not None:
+                        payload.poc_output = None
                 elif payload.verification_tier == "tier_b_script":
                     if not (self.evidence and self.evidence.has_tier_b):
                         return ToolExecutionResult.failure(
@@ -539,6 +623,32 @@ class _AssignedSubmission(SubmitArtifactTool):
                 ):
                     return ToolExecutionResult.failure(
                         "missing_fix", "Supply remediation_guide and fix_diff."
+                    )
+                existing = await self.board.get_finding(payload.finding_id)
+                if existing is not None:
+                    preview_update: dict[str, Any] = {}
+                    if existing.verification_tier != payload.verification_tier:
+                        preview_update = {
+                            "poc_script": None,
+                            "poc_output": None,
+                            "reproduction_steps": [],
+                            "expected_observation": None,
+                            "verification_artifact": None,
+                        }
+                    preview_update.update(
+                        payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
+                    )
+                    preview = existing.model_copy(update=preview_update)
+                    not_executed = payload.verification_tier == "tier_c_static"
+                    provenance = (
+                        None
+                        if not_executed or self.evidence is None
+                        else self.evidence.build_provenance(self.ctx.sandbox)
+                    )
+                    payload.verification_artifact = build_verification_artifact(
+                        preview,
+                        not_executed=not_executed,
+                        sandbox_provenance=provenance,
                     )
             result = await super().execute(args)
             if not result.is_error:

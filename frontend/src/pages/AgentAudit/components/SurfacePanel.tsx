@@ -2,10 +2,10 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import { useMemo, useState } from "react";
 import { ArrowRight, Braces, FileSearch, Fingerprint, Network, ShieldCheck } from "lucide-react";
-import type { AgentTask, AuditBlackboardNote, AuditSastSignal } from "@/shared/api/agentTasks";
+import type { AgentTask, AuditBlackboardNote, AuditSastSignal, ComposedAttackChain } from "@/shared/api/agentTasks";
 import { locationLabel } from "../workbench";
 import { formatTitle } from "../utils";
-import { AttackPathGraph, type CallChainItem } from "./AttackPathGraph";
+import { AttackPathGraph, ComposedAttackChainsSection, type CallChainItem } from "./AttackPathGraph";
 import { Empty, RecordFields, Severity, Tag } from "./WorkbenchUI";
 
 interface ReconSummary {
@@ -112,6 +112,14 @@ function asCoverageLedger(value: unknown): CoverageLedger | null {
 function asCallChains(value: unknown): CallChainItem[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is CallChainItem => !!item && typeof item === "object" && !Array.isArray(item));
+}
+
+function asComposedAttackChains(value: unknown): ComposedAttackChain[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (item): item is ComposedAttackChain =>
+      !!item && typeof item === "object" && !Array.isArray(item) && typeof (item as ComposedAttackChain).title === "string",
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -604,13 +612,18 @@ function Entrypoints({ notes, extracted }: { notes: AuditBlackboardNote[]; extra
   </section>;
 }
 
-export function SurfacePanel({ task, notes, signals, onSignal }: {
-  task: AgentTask; notes: AuditBlackboardNote[]; signals: AuditSastSignal[] | null; onSignal: (id: string) => void;
+export function SurfacePanel({ task, notes, signals, onSignal, onSelectFinding }: {
+  task: AgentTask;
+  notes: AuditBlackboardNote[];
+  signals: AuditSastSignal[] | null;
+  onSignal: (id: string) => void;
+  onSelectFinding?: (id: string) => void;
 }) {
   const { t: translate } = useTranslation();
   const reconModel = asReconModel(task.repo_stats?.recon_model) ?? asReconModel(task.attack_surface_summary?.recon_model);
   const coverageLedger = asCoverageLedger(task.repo_stats?.coverage_ledger);
   const callChains = asCallChains(task.repo_stats?.call_chains);
+  const composedChains = asComposedAttackChains(task.repo_stats?.composed_attack_chains);
   const compositionalSummaries = asRecord(task.repo_stats?.compositional_summaries);
   const summary = { ...task.attack_surface_summary };
   const extracted = summary.entrypoints ?? summary.entry_points;
@@ -632,6 +645,9 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
     if (callChains.length > 0 && "call_chains" in repoStats) {
       delete repoStats.call_chains;
     }
+    if (composedChains.length > 0 && "composed_attack_chains" in repoStats) {
+      delete repoStats.composed_attack_chains;
+    }
   }
   const otherTypes = [...new Set(notes.map(n => n.note_type))].filter(type => type !== "entrypoint" && !categories.some(c => c.key === type));
   const sections = [...categories, ...otherTypes.map(key => ({ key, title: key, icon: Braces }))];
@@ -648,6 +664,9 @@ export function SurfacePanel({ task, notes, signals, onSignal }: {
   return <div className="space-y-4">
     {reconModel && <ReconModelSection recon={reconModel} />}
     {coverageLedger && <CoverageLedgerSection ledger={coverageLedger} />}
+    {composedChains.length > 0 && (
+      <ComposedAttackChainsSection chains={composedChains} onSelectFinding={onSelectFinding} />
+    )}
     {callChains.length > 0 && (
       <CallChainsSection chains={callChains} compositionalSummaries={compositionalSummaries} />
     )}

@@ -170,6 +170,47 @@ export interface FindingTranslation {
   poc_steps?: string[];
 }
 
+export interface VerificationArtifact {
+  kind: "static_request_template" | "sandbox_executed";
+  not_executed: boolean;
+  format: "curl" | "http_raw" | "script" | "steps";
+  curl_command?: string | null;
+  http_raw?: string | null;
+  expected_observation?: string | null;
+  evidence_refs?: string[];
+  sandbox_provenance?: {
+    image?: string;
+    image_digest?: string;
+    exit_code?: number;
+    network_mode?: string;
+    commands_run?: string[];
+  } | null;
+}
+
+export interface ComposedAttackChainStep {
+  step: number;
+  finding_id: string;
+  title: string;
+  primitive: string;
+  severity: string;
+  file_path?: string | null;
+  line_start?: number | null;
+  evidence_refs?: string[];
+}
+
+export interface ComposedAttackChain {
+  chain_id: string;
+  title: string;
+  chain_confidence: "confirmed" | "supported" | "candidate";
+  composite_severity: string;
+  primitives: string[];
+  finding_ids: string[];
+  steps: ComposedAttackChainStep[];
+  shared_assets: string[];
+  unproven_assumptions: string[];
+  narrative: string;
+}
+
 export interface AgentFinding {
   id: string;
   candidate_id?: string | null;
@@ -211,6 +252,9 @@ export interface AgentFinding {
   verification_tier: VerificationTier;
   poc_output: string | null;
   poc_steps: string[] | null;
+  verification_artifact?: VerificationArtifact | null;
+  expected_observation?: string | null;
+  dataflow_path?: Array<Record<string, unknown>> | null;
   slice_id: string | null;
   signal_id: string | null;
   fix_description: string | null;

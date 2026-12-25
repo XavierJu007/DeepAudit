@@ -1,7 +1,12 @@
 import i18n from "@/i18n";
 import { marked } from "marked";
-import type { AgentFinding } from "@/shared/api/agentTasks";
+import type { AgentFinding, ComposedAttackChain } from "@/shared/api/agentTasks";
 import { downloadTaskSarif } from "@/shared/api/diffAndSarif";
+import {
+  extractVerificationTemplates,
+  isSandboxExecutedFinding,
+  isStaticVerificationTemplate,
+} from "./components/VerificationPacketCard";
 import { locationLabel } from "./workbench";
 
 export async function exportAgentSarif(taskId: string): Promise<void> {
@@ -22,7 +27,10 @@ export const DEFAULT_EXPORT_OPTIONS: ExportOptions = {
   compactMode: false,
 };
 
-const codeFields = new Set(["code", "snippet", "codesnippet", "fixcode", "patch", "diff", "poccode", "pocoutput"]);
+const codeFields = new Set([
+  "code", "snippet", "codesnippet", "fixcode", "patch", "diff",
+  "poccode", "pocscript", "pocoutput", "curlcommand", "httpraw",
+]);
 const remediationFields = new Set([
   "suggestion", "suggestions", "remediation", "recommendation", "recommendations", "fixdescription", "fixcode", "patch", "diff",
 ]);
@@ -30,6 +38,36 @@ const metadataFields = new Set([
   "id", "task", "taskid", "project", "projectid", "projectname", "system", "systeminfo", "candidateid", "sliceid", "signalid",
   "file", "filepath", "filename", "location", "linestart", "lineend", "linenumber", "columnnumber", "symbol", "createdat", "updatedat",
 ]);
+
+function extractComposedAttackChains(report: Record<string, unknown>): ComposedAttackChain[] {
+  const direct = report.composed_attack_chains;
+  if (Array.isArray(direct) && direct.length > 0) {
+    return direct.filter(
+      (item): item is ComposedAttackChain => !!item && typeof item === "object" && !Array.isArray(item),
+    );
+  }
+  const repoStats = report.repo_stats;
+  if (repoStats && typeof repoStats === "object" && !Array.isArray(repoStats)) {
+    const nested = (repoStats as Record<string, unknown>).composed_attack_chains;
+    if (Array.isArray(nested) && nested.length > 0) {
+      return nested.filter(
+        (item): item is ComposedAttackChain => !!item && typeof item === "object" && !Array.isArray(item),
+      );
+    }
+  }
+  return [];
+}
+
+function confidenceLabel(confidence: ComposedAttackChain["chain_confidence"] | undefined): string {
+  switch (confidence) {
+    case "confirmed":
+      return i18n.t("agent:composedChainConfidenceConfirmed");
+    case "supported":
+      return i18n.t("agent:composedChainConfidenceSupported");
+    default:
+      return i18n.t("agent:composedChainConfidenceCandidate");
+  }
+}
 
 function stripCodeFences(text: string): string {
   if (!text.includes("```") && !text.includes("~~~")) return text;
@@ -51,12 +89,16 @@ function stripCodeFences(text: string): string {
 export function serializeReportJson(data: unknown, options: ExportOptions): string {
   let report = typeof data === "string" ? JSON.parse(data) : data;
   if (!report || typeof report !== "object" || Array.isArray(report)) throw new Error("Invalid report");
+  const composedChains = extractComposedAttackChains(report as Record<string, unknown>);
   if (!options.includeMetadata) {
     const { security_score, total_findings, verified_findings, findings_rejected_fp, severity_distribution } = report.summary ?? {};
     report = {
       summary: { security_score, total_findings, verified_findings, findings_rejected_fp, severity_distribution },
+      ...(composedChains.length > 0 ? { composed_attack_chains: composedChains } : {}),
       findings: report.findings,
     };
+  } else if (composedChains.length > 0 && !Array.isArray((report as Record<string, unknown>).composed_attack_chains)) {
+    report = { ...report, composed_attack_chains: composedChains };
   }
   return JSON.stringify(report, (key, value) => {
     const field = key.replace(/_/g, "").toLowerCase();
@@ -86,6 +128,11 @@ interface FilteredReport {
     slices_completed?: number;
     slices_total?: number;
   };
+  repo_stats?: {
+    composed_attack_chains?: ComposedAttackChain[];
+    [key: string]: unknown;
+  } | null;
+  composed_attack_chains?: ComposedAttackChain[];
   findings: Partial<AgentFinding>[];
 }
 
@@ -96,9 +143,17 @@ function fenced(code: string, language = "") {
   return [fence + language, code, fence].join("\n");
 }
 
-export function filteredReportMarkdown(json: string): string {
-  const { report_metadata: meta, summary, findings }: FilteredReport = JSON.parse(json);
+export function filteredReportMarkdown(
+  json: string,
+  options?: { composedAttackChains?: ComposedAttackChain[] },
+): string {
+  const parsed: FilteredReport = JSON.parse(json);
+  const { report_metadata: meta, summary, findings } = parsed;
   if (!Array.isArray(findings)) throw new Error("Missing report findings");
+  const composedChains =
+    options?.composedAttackChains?.length
+      ? options.composedAttackChains
+      : extractComposedAttackChains(parsed as unknown as Record<string, unknown>);
   const blocks = [`# ShadowLens — ${i18n.t("agent:securityAuditReport")}${meta?.project_name ? " — " + meta.project_name : ""}`];
   function field(label: string, value: unknown) {
     if (value != null && value !== "") blocks.push(`**${label}**: ${value}`);
@@ -111,12 +166,52 @@ export function filteredReportMarkdown(json: string): string {
   field(i18n.t("common:verified"), summary?.verified_findings);
   field(i18n.t("agent:criticRejectedFalsePositives"), summary?.findings_rejected_fp);
   if (summary?.slices_total != null) field(i18n.t("agent:sliceCoverage"), `${summary.slices_completed ?? 0}/${summary.slices_total}`);
+
+  if (composedChains.length > 0) {
+    blocks.push(`## ${i18n.t("agent:composedChainsTitle")}`);
+    for (const [chainIndex, chain] of composedChains.entries()) {
+      const confText = confidenceLabel(chain.chain_confidence);
+      blocks.push(`### ${chainIndex + 1}. [${(chain.composite_severity ?? "").toUpperCase()}] ${chain.title ?? ""} (${confText})`);
+      field(i18n.t("agent:composedChainConfidence"), confText);
+      if (chain.primitives?.length) {
+        field(i18n.t("agent:composedChainPrimitives"), chain.primitives.join(" → "));
+      }
+      if (chain.narrative) blocks.push(chain.narrative);
+      if (chain.steps?.length) {
+        blocks.push(`**${i18n.t("agent:composedChainSteps")}**`);
+        const orderedSteps = [...chain.steps].sort((a, b) => a.step - b.step);
+        for (const step of orderedSteps) {
+          const loc = locationLabel(step.file_path ?? null, step.line_start ?? null);
+          const idTag = step.finding_id ? `(\`${step.finding_id}\`)` : "";
+          blocks.push(
+            [`${step.step}. **[${step.primitive}]**`, `[${(step.severity ?? "").toUpperCase()}]`, step.title, loc, idTag]
+              .filter(Boolean)
+              .join(" "),
+          );
+        }
+      }
+      if (chain.shared_assets?.length) {
+        field(i18n.t("agent:composedChainSharedAssets"), chain.shared_assets.join(", "));
+      }
+      if (chain.unproven_assumptions?.length) {
+        blocks.push(`**${i18n.t("agent:composedChainUnprovenAssumptions")}**`);
+        blocks.push(chain.unproven_assumptions.map(item => `- ${item}`).join("\n"));
+      }
+    }
+  }
+
   blocks.push(`## ${i18n.t("agent:vulnerabilityFindings")}`);
   for (const [index, finding] of findings.entries()) {
     blocks.push(`### ${index + 1}. [${(finding.severity ?? "").toUpperCase()}] ${finding.title ?? ""}`);
     field("CWE", [finding.vulnerability_type, finding.cwe_id].filter(Boolean).join(" / "));
     field(i18n.t("agent:sourceLocation"), locationLabel(finding.file_path ?? null, finding.line_start, finding.line_end));
     field(i18n.t("agent:verification"), finding.verification_tier);
+    const provenance = isStaticVerificationTemplate(finding)
+      ? i18n.t("agent:verificationProvenanceStatic")
+      : isSandboxExecutedFinding(finding)
+        ? i18n.t("agent:verificationProvenanceSandbox")
+        : undefined;
+    field(i18n.t("agent:verificationProvenanceLabel"), provenance);
     field(i18n.t("agent:criticReview"), finding.critic_verdict);
     if (finding.description) blocks.push(finding.description);
     field(i18n.t("agent:verdictRationale"), finding.critic_reasoning);
@@ -127,6 +222,33 @@ export function filteredReportMarkdown(json: string): string {
         if (step.code_snippet) blocks.push(fenced(step.code_snippet));
       }
     } else if (finding.code_snippet) blocks.push(fenced(finding.code_snippet));
+
+    const { curlCommand, httpRaw, rawScript, steps, expectedObservation, sandboxOutput } =
+      extractVerificationTemplates(finding);
+    if (curlCommand) {
+      blocks.push(`**${i18n.t("agent:verificationTabCurl")}**`);
+      blocks.push(fenced(curlCommand, "bash"));
+    }
+    if (httpRaw) {
+      blocks.push(`**${i18n.t("agent:verificationTabBurp")}**`);
+      blocks.push(fenced(httpRaw, "http"));
+    }
+    if (rawScript) {
+      blocks.push(`**${i18n.t("agent:verificationScriptPoc")}**`);
+      blocks.push(fenced(rawScript));
+    }
+    if (steps.length > 0) {
+      blocks.push(`**${i18n.t("agent:verificationSteps")}**`);
+      blocks.push(steps.map((step, stepIdx) => `${stepIdx + 1}. ${step}`).join("\n"));
+    }
+    if (expectedObservation) {
+      field(i18n.t("agent:expectedObservationHeading"), expectedObservation);
+    }
+    if (sandboxOutput) {
+      blocks.push(`**${i18n.t("agent:sandboxExecutedOutputHeading")}**`);
+      blocks.push(fenced(sandboxOutput));
+    }
+
     field(i18n.t("common:remediation"), finding.suggestion);
     if (finding.fix_code) blocks.push(fenced(finding.fix_code, "diff"));
   }

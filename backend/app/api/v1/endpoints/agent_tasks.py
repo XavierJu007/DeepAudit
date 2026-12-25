@@ -285,6 +285,9 @@ class AgentFindingResponse(BaseModel):
     verification_tier: str = VerificationTier.UNVERIFIED
     poc_output: str | None = None
     poc_steps: list[str] | None = None
+    verification_artifact: dict[str, Any] | None = None
+    expected_observation: str | None = None
+    dataflow_path: list[dict[str, Any]] | None = None
     slice_id: str | None = None
     signal_id: str | None = None
     fix_description: str | None = None
@@ -643,6 +646,13 @@ def _serialize_finding(
         except Exception:
             raw_counter = None
 
+    raw_dataflow = finding.dataflow_path
+    if isinstance(raw_dataflow, str):
+        try:
+            raw_dataflow = json.loads(raw_dataflow)
+        except Exception:
+            raw_dataflow = None
+
     meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
     raw_translations = meta.get("translations")
     translations = (
@@ -650,6 +660,17 @@ def _serialize_finding(
         if isinstance(raw_translations, dict) and raw_translations
         else None
     )
+    raw_artifact = meta.get("verification_artifact")
+    verification_artifact = raw_artifact if isinstance(raw_artifact, dict) else None
+    raw_expected = meta.get("expected_observation")
+    if isinstance(raw_expected, str) and raw_expected:
+        expected_observation = raw_expected
+    elif verification_artifact and isinstance(
+        verification_artifact.get("expected_observation"), str
+    ):
+        expected_observation = verification_artifact["expected_observation"] or None
+    else:
+        expected_observation = None
     return AgentFindingResponse(
         id=finding.id,
         candidate_id=meta.get("candidate_id"),
@@ -685,6 +706,9 @@ def _serialize_finding(
         verification_tier=finding.verification_tier or VerificationTier.UNVERIFIED,
         poc_output=finding.poc_output,
         poc_steps=steps,
+        verification_artifact=verification_artifact,
+        expected_observation=expected_observation,
+        dataflow_path=raw_dataflow if isinstance(raw_dataflow, list) else None,
         slice_id=finding.slice_id,
         signal_id=finding.signal_id,
         fix_description=finding.fix_description or finding.suggestion,

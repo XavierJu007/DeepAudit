@@ -24,6 +24,7 @@ from app.utils.async_utils import prepare_in_thread
 from app.utils.redaction import redact_secrets
 from docker.errors import DockerException
 
+from ..attack_chain_composer import compose_attack_chains
 from ..blackboard import (
     AuditBlackboard,
     AuditSlice,
@@ -67,6 +68,10 @@ from ..pipeline import (
     _compact_agent_checkpoint,
     _steering_callback_var,
 )
+from ..poc_template_synthesizer import (
+    build_verification_artifact,
+    synthesize_static_verification_template,
+)
 from ..recon_model import build_recon_model, format_recon_prompt_context
 from ..runtime import (
     AgentConfig,
@@ -102,6 +107,10 @@ from .slicer import MAX_VARIANT_SLICES, RiskWeightedSlicer
 
 _FAILED_ATTEMPTS = {"failed", "max_iterations", "budget_exhausted", "cancelled"}
 _FULL_SLICE_INTERVAL = 16
+_MAX_ARBITRATIONS = 3
+_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+_STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
+_DYNAMIC_TIERS = frozenset({"tier_a_poc", "tier_b_script"})
 _TEST_FILENAME = re.compile(
     r"^(?:tests?|specs?)(?:[._-]|$)|[._-](?:tests?|specs?)$|(?:Tests?|Specs?)$"
 )
@@ -139,11 +148,75 @@ class _ArbiterDecisionTool(BaseAuditTool[_ArbiterDecisionArgs]):
 
 _ARBITER_SYSTEM_PROMPT = (
     "You are a fresh-context security Arbiter resolving a single disputed finding where a Critic "
-    "output rejected_fp despite strong deterministic call-chain or high/critical SAST evidence. "
-    "Inspect ONLY the cited file lines and chain hops with read_code/trace_call_chain/symbol_nav "
-    "(do NOT re-audit the repository). Then call submit_arbitration with decision "
-    "'accept_override', 'downgrade_override', or 'uphold_rejection' and concise reasoning."
+    "output rejected_fp or a severe severity downgrade despite strong deterministic call-chain "
+    "or high/critical SAST evidence. Inspect ONLY the cited file lines and chain hops with "
+    "read_code/trace_call_chain/symbol_nav (do NOT re-audit the repository). Then call "
+    "submit_arbitration with decision 'accept_override', 'downgrade_override', or "
+    "'uphold_rejection' and concise reasoning."
 )
+
+
+def _extract_recon_routes(recon_model: object | None) -> list[dict] | None:
+    if recon_model is None:
+        return None
+    routes: list[dict] = []
+    seen: set[tuple[str, int, str, str]] = set()
+
+    def _add(
+        file_path: object,
+        line: object,
+        method: object,
+        path: object,
+        handler: object = None,
+    ) -> None:
+        fp = str(file_path or "").strip()
+        p = str(path or "").strip()
+        if not fp or not p:
+            return
+        m = str(method or "ANY").strip().upper() or "ANY"
+        ln = int(line or 0)
+        key = (fp, ln, m, p)
+        if key in seen:
+            return
+        seen.add(key)
+        entry: dict[str, object] = {"file_path": fp, "line": ln, "method": m, "path": p}
+        if handler:
+            entry["handler"] = str(handler)
+        routes.append(entry)
+
+    raw_routes = (
+        recon_model.get("routes")
+        if isinstance(recon_model, dict)
+        else getattr(recon_model, "routes", None)
+    )
+    if isinstance(raw_routes, list):
+        for route in raw_routes:
+            if isinstance(route, dict):
+                _add(
+                    route.get("file_path"),
+                    route.get("line"),
+                    route.get("method"),
+                    route.get("path"),
+                    route.get("handler"),
+                )
+
+    if isinstance(recon_model, dict):
+        for anomaly in recon_model.get("route_anomalies") or ():
+            if isinstance(anomaly, dict):
+                _add(
+                    anomaly.get("file_path"),
+                    anomaly.get("line"),
+                    anomaly.get("method"),
+                    anomaly.get("path"),
+                )
+        for ep in recon_model.get("entrypoints") or ():
+            if not isinstance(ep, dict) or ep.get("kind") != "route":
+                continue
+            sym = str(ep.get("symbol") or "").strip()
+            parts = sym.split(None, 1)
+            if len(parts) == 2 and parts[1].startswith("/"):
+                _add(ep.get("file_path"), ep.get("line"), parts[0], parts[1])
+    return routes or None
 
 
 def _build_index(root, database, *, exclude_patterns, target_files, cancel_check):
@@ -790,7 +863,9 @@ class AuditOrchestrator:
                     "severity": str(hit.get("severity") or "medium").lower(),
                     "file_path": file_path,
                     "line": max(1, int(hit.get("line") or 1)),
-                    "message": str(hit.get("title") or hit.get("pattern_id") or "Offline vulnerability match"),
+                    "message": str(
+                        hit.get("title") or hit.get("pattern_id") or "Offline vulnerability match"
+                    ),
                     "snippet": str(hit.get("snippet") or "")[:240],
                 }
             )
@@ -861,9 +936,7 @@ class AuditOrchestrator:
             }
         return added
 
-    async def _refresh_call_chains_and_summaries(
-        self, *, allow_llm_summaries: bool = True
-    ) -> None:
+    async def _refresh_call_chains_and_summaries(self, *, allow_llm_summaries: bool = True) -> None:
         if self.call_supergraph is None:
             return
         max_hops = (
@@ -1161,7 +1234,11 @@ class AuditOrchestrator:
                         if is_chinese_output(self.config.output_language)
                         else f"Reached max iterations ({prior_iters}) without submitting terminal result"
                     )
-                if previous is not None and not (previous.result_summary or "").strip() and prior_error:
+                if (
+                    previous is not None
+                    and not (previous.result_summary or "").strip()
+                    and prior_error
+                ):
                     previous.result_summary = prior_error
                 warn_msg = f"{name}: {prior_error or prior_status}"
                 if warn_msg not in self.warnings:
@@ -1662,14 +1739,40 @@ class AuditOrchestrator:
         if (
             not self.config.enable_arbitration
             or not finding.get("hard_gate_passed")
-            or finding.get("critic_verdict") != "rejected_fp"
+            or len(self._arbitrations) >= _MAX_ARBITRATIONS
         ):
+            return False, ""
+        verdict = finding.get("critic_verdict")
+        if verdict not in {"rejected_fp", "downgraded"}:
+            return False, ""
+        fpath = finding.get("file_path") or ""
+        line = int(finding.get("line_start") or 0)
+        if verdict == "downgraded":
+            orig_sev = str(finding.get("original_severity") or "").strip().lower()
+            curr_sev = str(finding.get("severity") or "").strip().lower()
+            if (
+                orig_sev not in {"critical", "high"}
+                or curr_sev not in _SEVERITY_RANK
+                or _SEVERITY_RANK[orig_sev] - _SEVERITY_RANK[curr_sev] < 2
+            ):
+                return False, ""
+            for chain_item in self.call_chains:
+                if (
+                    fpath == chain_item.sink_file
+                    and abs(line - chain_item.sink_line) <= 3
+                    and all(
+                        k != "ambiguous_candidate" for k in (chain_item.edge_kinds or ["direct"])
+                    )
+                ):
+                    return (
+                        True,
+                        f"Severe downgrade ({orig_sev} -> {curr_sev}) despite unbroken traced call "
+                        f"chain {chain_item.chain_id} ({chain_item.hop_count} hops)",
+                    )
             return False, ""
         reasoning_lc = str(finding.get("critic_reasoning") or "").lower()
         if "duplicate" in reasoning_lc:
             return False, ""
-        fpath = finding.get("file_path") or ""
-        line = int(finding.get("line_start") or 0)
         for chain_item in self.call_chains:
             if (
                 fpath == chain_item.sink_file
@@ -1700,7 +1803,11 @@ class AuditOrchestrator:
         return False, ""
 
     async def _arbitrate_finding(self, finding: dict, support_reason: str) -> dict:
-        if self.cancel.is_set() or self.budget_limited:
+        if (
+            self.cancel.is_set()
+            or self.budget_limited
+            or len(self._arbitrations) >= _MAX_ARBITRATIONS
+        ):
             return finding
         fid = finding["finding_id"]
         agent_id = f"arbiter-{fid}"
@@ -1819,6 +1926,10 @@ class AuditOrchestrator:
             )
             if decision == "accept_override":
                 stored.critic_verdict = "accepted"
+                if calibrated:
+                    stored.severity = calibrated
+                elif stored.original_severity:
+                    stored.severity = stored.original_severity
             elif decision == "downgrade_override":
                 stored.critic_verdict = "downgraded"
                 if calibrated:
@@ -1869,9 +1980,13 @@ class AuditOrchestrator:
         if self.steering_directives:
             task["steering_directives"] = list(self.steering_directives)
         slice_targets = set(slice_.target_files)
+        n_files = len(slice_.target_files)
+        n_signals = len(slice_.signal_ids)
+        n_chains = sum(1 for c in self.call_chains if slice_targets.intersection(c.files))
         has_multihop = any(
             c.hop_count >= 3 and slice_targets.intersection(c.files) for c in self.call_chains
         )
+        adaptive_bump = min(4, max(0, n_files - 3) // 2 + n_chains // 2)
         if self.config.max_hunter_iterations is not None:
             iterations = self.config.max_hunter_iterations
             ext_iterations = 0
@@ -1879,10 +1994,20 @@ class AuditOrchestrator:
             iterations = 4
             ext_iterations = 0
         elif self.config.audit_profile == "standard":
-            iterations = 12 if slice_.slice_type == "call_chain" else 8
+            base = (
+                14
+                if (slice_.slice_type == "call_chain" or (has_multihop and n_signals >= 3))
+                else 10
+            )
+            iterations = min(18, base + adaptive_bump)
             ext_iterations = 6 if (slice_.slice_type == "call_chain" or has_multihop) else 0
         else:
-            iterations = 18 if slice_.slice_type == "call_chain" else 15
+            base = (
+                18
+                if (slice_.slice_type == "call_chain" or (has_multihop and n_signals >= 3))
+                else 15
+            )
+            iterations = min(22, base + adaptive_bump)
             ext_iterations = 6 if (slice_.slice_type == "call_chain" or has_multihop) else 0
         return task, iterations, ext_iterations
 
@@ -2425,6 +2550,8 @@ class AuditOrchestrator:
 
         repo_index = await asyncio.to_thread(lambda: RepoSymbolIndex(self.root).build())
         updated: dict[str, CandidateFinding] = {}
+        active_findings: list[CandidateFinding] = []
+        route_matrix = _extract_recon_routes(getattr(self, "recon_model", None))
 
         def _read_source(file_path: str | None) -> str:
             if not file_path:
@@ -2550,6 +2677,32 @@ class AuditOrchestrator:
                 cand.remediation_guide = remediation
                 cand.fix_diff = fix_diff
 
+                is_static_tier = cand.verification_tier in _STATIC_TIERS
+                has_poc = bool((cand.poc_script or "").strip())
+                has_steps = bool(cand.reproduction_steps)
+                if is_static_tier and not has_poc and not has_steps:
+                    poc_script, repro_steps, expected_obs, artifact = (
+                        synthesize_static_verification_template(
+                            cand,
+                            route_matrix=route_matrix,
+                            output_language=self.config.output_language,
+                        )
+                    )
+                    if poc_script:
+                        cand.poc_script = poc_script
+                    if repro_steps:
+                        cand.reproduction_steps = repro_steps
+                    if expected_obs and not (cand.expected_observation or "").strip():
+                        cand.expected_observation = expected_obs
+                    cand.verification_artifact = artifact
+                    cand.poc_output = None
+                elif (has_poc or has_steps) and cand.verification_artifact is None:
+                    cand.verification_artifact = build_verification_artifact(
+                        cand,
+                        not_executed=is_static_tier,
+                    )
+                active_findings.append(cand)
+
             if cand.model_dump() != raw:
                 updated[fid] = cand
 
@@ -2560,6 +2713,12 @@ class AuditOrchestrator:
                         cand.fingerprint = self.board._state.findings[fid].fingerprint
                         self.board._state.findings[fid] = cand
 
+        self.repo_stats["composed_attack_chains"] = compose_attack_chains(
+            active_findings,
+            route_matrix=route_matrix,
+            output_language=self.config.output_language,
+        )
+
     async def _run_auto_dual_proof(self) -> None:
         if not self.config.auto_dual_proof or self.sandbox is None or not hasattr(self, "board"):
             return
@@ -2568,9 +2727,13 @@ class AuditOrchestrator:
         eligible: list[CandidateFinding] = []
         for raw in raw_findings.values():
             cand = CandidateFinding.model_validate(raw)
+            artifact = cand.verification_artifact or {}
             if (
                 cand.critic_verdict != "rejected_fp"
                 and cand.verification_status == "confirmed"
+                and cand.verification_tier in _DYNAMIC_TIERS
+                and artifact.get("kind") != "static_request_template"
+                and artifact.get("not_executed") is not True
                 and (cand.poc_script or "").strip()
                 and (cand.fix_diff or "").strip()
             ):

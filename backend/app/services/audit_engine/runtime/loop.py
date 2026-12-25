@@ -81,6 +81,9 @@ class _RunState(BaseModel):
     duration_ms: int = 0
     extensions_used: int = 0
     seen_cross_file_hops: list[str] = Field(default_factory=list)
+    seen_read_calls: list[str] = Field(default_factory=list)
+    redundant_read_turns: int = 0
+    redundant_hint_sent: bool = False
 
 
 def _extract_cross_file_paths(content: str) -> set[str]:
@@ -245,6 +248,8 @@ class AgentRunner:
         truncated = "length" in (state.error or "").lower()
         state.repeats = 0
         state.last_signature = ""
+        state.redundant_read_turns = 0
+        state.redundant_hint_sent = False
         if skip_interrupted_write and state.in_flight_write and state.pending:
             call = state.pending[0]
             if call["id"] == state.in_flight_write:
@@ -406,6 +411,18 @@ class AgentRunner:
             "sandbox_http",
         } and (tool is None or tool.read_only)
 
+    def _canonical_call_key(self, call: dict) -> str:
+        fn = call["function"]
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        return json.dumps(
+            [fn["name"], args], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+
     def _signature(self, calls: list[dict]) -> str:
         batch = []
         for call in calls:
@@ -439,7 +456,29 @@ class AgentRunner:
                     await self._skip_pending("Repeated identical calls without progress")
                     await self._emit("warning", "Repeated identical tool calls")
                     raise RuntimeError("Agent stalled on repeated tool calls")
+                if state.redundant_read_turns >= 3 + self.config.stall_limit:
+                    await self._skip_pending("Repeated redundant read-only calls without progress")
+                    await self._emit("warning", "Repeated redundant read-only tool calls")
+                    raise RuntimeError("Agent stalled on redundant read-only tool calls")
                 await self._dispatch(cancel)
+                if (
+                    not state.pending
+                    and not state.terminal
+                    and not cancel.is_set()
+                    and state.redundant_read_turns == 3
+                    and not state.redundant_hint_sent
+                ):
+                    state.redundant_hint_sent = True
+                    self.context.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[SYSTEM NOTICE] Your last 3 turns only repeated read-only tool calls "
+                                "on already-inspected code. Stop re-reading inspected snippets; either "
+                                f"read a new caller/callee or submit your final artifact now via {self._terminal_tool}."
+                            ),
+                        }
+                    )
                 continue
             if state.terminal:
                 return "completed"
@@ -538,6 +577,17 @@ class AgentRunner:
             signature = self._signature(calls)
             state.repeats = state.repeats + 1 if signature == state.last_signature else 1
             state.last_signature = signature
+            if all(self._read_only(call) for call in calls):
+                seen = set(state.seen_read_calls)
+                keys = [self._canonical_call_key(call) for call in calls]
+                if keys and all(key in seen for key in keys):
+                    state.redundant_read_turns += 1
+                else:
+                    state.redundant_read_turns = 0
+                    state.redundant_hint_sent = False
+            else:
+                state.redundant_read_turns = 0
+                state.redundant_hint_sent = False
             state.text_nudges = 0
             message["tool_calls"] = calls
             state.pending = list(calls)
@@ -655,6 +705,12 @@ class AgentRunner:
         state.tool_calls += 1
         state.pending.pop(0)
         state.in_flight_write = None
+        if self._read_only(call) and not result.is_error:
+            key = self._canonical_call_key(call)
+            if key not in state.seen_read_calls:
+                if len(state.seen_read_calls) >= 512:
+                    state.seen_read_calls.pop(0)
+                state.seen_read_calls.append(key)
         if (
             self.config.max_extension_iterations > 0
             and name in {"trace_call_chain", "symbol_nav"}

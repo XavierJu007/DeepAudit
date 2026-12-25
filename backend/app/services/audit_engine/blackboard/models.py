@@ -125,4 +125,6 @@ class CandidateFinding(BaseModel):
     poc_script: str | None = None
     poc_output: str | None = None
     reproduction_steps: list[str] = Field(default_factory=list)
+    expected_observation: str | None = None
+    verification_artifact: dict[str, Any] | None = None
     fingerprint: str | None = None

@@ -70,6 +70,8 @@ class VerificationRecord(ToolArgs):
     poc_script: str | None = None
     poc_output: str | None = None
     reproduction_steps: list[str] = Field(default_factory=list)
+    expected_observation: str | None = None
+    verification_artifact: dict[str, Any] | None = None
     remediation_guide: str | None = None
     fix_diff: str | None = None
 
@@ -231,14 +233,15 @@ class SubmitArtifactTool(AuditTool[Submission]):
                     finding.fix_diff = payload.fix_diff
             else:
                 if finding.verification_tier != payload.verification_tier:
-                    finding.poc_script, finding.poc_output, finding.reproduction_steps = (
-                        None,
-                        None,
-                        [],
-                    )
-                finding = finding.model_copy(
-                    update=payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
-                )
+                    finding.poc_script = None
+                    finding.poc_output = None
+                    finding.reproduction_steps = []
+                    finding.expected_observation = None
+                    finding.verification_artifact = None
+                update = payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
+                if payload.verification_tier == "tier_c_static":
+                    update["poc_output"] = None
+                finding = finding.model_copy(update=update)
             await self.board.add_finding(finding)
             if (
                 isinstance(payload, CriticReview)

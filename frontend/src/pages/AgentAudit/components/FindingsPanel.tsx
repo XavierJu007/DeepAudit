@@ -16,6 +16,7 @@ import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from
 import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
+import { isStaticVerificationTemplate, VerificationPacketCard } from "./VerificationPacketCard";
 import { findingGroup, groupLabels, localizeFinding, locationLabel, needsFindingLocalization, orderedEvidence, severityLabels, statusLabels, tierLabel, verdictLabel, type FindingGroup } from "../workbench";
 
 const roles: Record<string, string> = {
@@ -235,15 +236,7 @@ function VerificationCard({
       <h3 className="flex items-center gap-2 text-sm font-semibold"><FileCode2 size={16} />{translate("agent:verificationAndRemediation")}</h3>
       <Tag>{tierLabel(finding.verification_tier, legacy)}</Tag>
     </div>
-    {finding.poc_code && <details><summary className="cursor-pointer rounded text-sm">{translate("agent:verificationScriptPoc")}</summary>
-      <EvidenceCode code={finding.poc_code} />
-    </details>}
-    {!!finding.poc_steps?.length && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("agent:verificationSteps")}</h4>
-      <ol className="mt-1 list-decimal space-y-1 pl-5 text-sm">{finding.poc_steps.map((step, idx) => <li key={idx} className="whitespace-pre-wrap">{step}</li>)}</ol>
-    </div>}
-    {finding.poc_output && <details><summary className="cursor-pointer rounded text-sm">{translate("agent:sandboxOutput")}</summary>
-      <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border bg-card p-3 text-xs">{finding.poc_output}</pre>
-    </details>}
+    <VerificationPacketCard finding={finding} />
     <FixDiffBlock
       remediation={finding.fix_description || finding.suggestion}
       fixDiff={finding.fix_code}
@@ -253,7 +246,7 @@ function VerificationCard({
       findingId={finding.id}
       taskId={finding.task_id}
       canVerify={canVerify}
-      pocScript={finding.poc_script ?? finding.poc_code}
+      pocScript={isStaticVerificationTemplate(finding) ? undefined : (finding.poc_script ?? finding.poc_code)}
       defaultExpanded
     />
     <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">

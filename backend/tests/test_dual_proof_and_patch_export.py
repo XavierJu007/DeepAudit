@@ -684,7 +684,10 @@ class TestDualProofAndExportAPI:
                 async with session_factory() as db:
                     created_row = await db.get(AgentTask, created.json()["id"])
                     assert created_row is not None
-                    assert created_row.audit_plan == {"auto_dual_proof": True}
+                    assert created_row.audit_plan == {
+                        "auto_resume": True,
+                        "auto_dual_proof": True,
+                    }
         finally:
             await engine.dispose()
 
@@ -713,6 +716,7 @@ class TestPipelineOptInHook:
                     line_end=idx + 2,
                     summary=f"Always true check {idx}",
                     author_agent_id="hunter-1",
+                    verification_tier="tier_b_script",
                     verification_status="confirmed",
                     poc_script=_POC_PY,
                     fix_diff=_FIX_DIFF,
@@ -729,6 +733,7 @@ class TestPipelineOptInHook:
                 line_end=2,
                 summary="Skip me",
                 author_agent_id="hunter-1",
+                verification_tier="tier_b_script",
                 verification_status="needs_review",
                 poc_script=_POC_PY,
                 fix_diff=_FIX_DIFF,

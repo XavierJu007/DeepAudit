@@ -137,9 +137,10 @@ def test_verifier_assignment_tools_and_schemas_by_sandbox_mode(fixture_index, tm
         )
     )
     assert static_payload["properties"]["verification_tier"]["enum"] == ["tier_c_static"]
-    assert not {"poc_script", "poc_output", "reproduction_steps"}.intersection(
+    assert {"poc_script", "reproduction_steps", "expected_observation"} <= set(
         static_payload["properties"]
     )
+    assert "poc_output" not in static_payload["properties"]
 
     # 3. Static fallback when allow_sandbox=False (e.g. eval verification_level="static")
     static_level_tools, _ = _verifier_tools(sandbox_ctx, ["f1"], allow_sandbox=False)
@@ -646,26 +647,21 @@ async def test_verifier_tier_c_static_rules_and_null_coercion(fixture_index, tmp
     tools, _ = _verifier_tools(ctx, ["f1"], allow_sandbox=True)
     sub = tools["submit_artifact"]
 
-    # tier_c_static rejects non-empty poc_* fields
-    for extra in (
-        {"poc_script": "print(1)"},
-        {"poc_output": "leaked"},
-        {"reproduction_steps": ["step 1"]},
-    ):
-        bad = await sub.run(
-            {
-                "artifact_type": "verification_record",
-                "payload": {
-                    "finding_id": "f1",
-                    "verification_tier": "tier_c_static",
-                    "verification_status": "confirmed",
-                    "remediation_guide": "Bind department.",
-                    "fix_diff": FIX_DIFF,
-                    **extra,
-                },
-            }
-        )
-        assert bad.is_error and "invalid_evidence" in bad.content
+    # tier_c_static strictly rejects non-empty poc_output (zero fabricated dynamic output)
+    bad = await sub.run(
+        {
+            "artifact_type": "verification_record",
+            "payload": {
+                "finding_id": "f1",
+                "verification_tier": "tier_c_static",
+                "verification_status": "confirmed",
+                "remediation_guide": "Bind department.",
+                "fix_diff": FIX_DIFF,
+                "poc_output": "leaked",
+            },
+        }
+    )
+    assert bad.is_error and "invalid_evidence" in bad.content
 
     # Confirmed without fix_diff fails with missing_fix
     missing_fix = await sub.run(
@@ -705,6 +701,35 @@ async def test_verifier_tier_c_static_rules_and_null_coercion(fixture_index, tmp
     assert (
         stored.poc_script is None and stored.poc_output is None and stored.reproduction_steps == []
     )
+    assert stored.verification_artifact is not None
+    assert stored.verification_artifact["not_executed"] is True
+
+    # tier_c_static accepts static poc_script + reproduction_steps + expected_observation with not_executed=True
+    tools_static, _ = _verifier_tools(ctx, ["f1"], allow_sandbox=True)
+    ok_template = await tools_static["submit_artifact"].run(
+        {
+            "artifact_type": "verification_record",
+            "payload": {
+                "finding_id": "f1",
+                "verification_tier": "tier_c_static",
+                "verification_status": "confirmed",
+                "poc_script": "curl -i 'http://<TARGET_HOST>/report?department=<PARAM_VALUE>'",
+                "reproduction_steps": ["Send request with controlled <PARAM_VALUE>."],
+                "expected_observation": "SQL structure reflects untrusted department.",
+                "remediation_guide": "Bind department.",
+                "fix_diff": FIX_DIFF,
+            },
+        }
+    )
+    assert not ok_template.is_error and ok_template.terminal
+    stored_static = await ctx.blackboard.get_finding("f1")
+    assert stored_static is not None
+    assert stored_static.poc_output is None
+    assert stored_static.poc_script is not None and "<TARGET_HOST>" in stored_static.poc_script
+    assert stored_static.reproduction_steps == ["Send request with controlled <PARAM_VALUE>."]
+    assert stored_static.verification_artifact is not None
+    assert stored_static.verification_artifact["kind"] == "static_request_template"
+    assert stored_static.verification_artifact["not_executed"] is True
 
 
 async def test_pipeline_tier_a_poc_and_static_fallback_end_to_end(monkeypatch):
