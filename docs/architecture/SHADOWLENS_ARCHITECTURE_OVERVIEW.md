@@ -1,8 +1,8 @@
-# ShadowLens v10 系统架构与技术全景导读
+# ShadowLens v11 系统架构与技术全景导读
 
-本文是 **ShadowLens v10（`c047256`+，基于 AGPL-3.0 协议二开自 DeepAudit）** 的当前架构梳理与源码阅读指南，覆盖 AGPL-3.0 双仓隔离与私仓扩展接口、Agent v2 六阶段端到端流水线、验证契约与确定性攻击链合成、五语言无循环企业级调用链图谱、Docker 离线沙箱与溯源治理、两级自动续跑与脏检查点去毒状态机、原生 6-Stage 工作台与 SSE 自愈时序，以及核心模块索引与 30 分钟源码导读路线。
+本文是 **ShadowLens v11（基于 AGPL-3.0 协议二开自 DeepAudit，含 Wave 11A–11D 全套演进）** 的当前架构梳理与源码阅读指南，覆盖 AGPL-3.0 双仓隔离与私仓扩展/发现毕业闭环、Agent v2 六阶段流水线与 `skipped_scope` 切片扩展、6 角色多模型路由与高危双 Critic 共识、`ProjectSecurityMemory` 跨版本安全记忆、交互式安全研判工作台（源码抽屉 / Audit Copilot / PoC 重放工坊 / 变体狩猎 / 回归 PR 包）、业务逻辑/IDOR 差分分析与可达性 SCA 及攻击面漂移、`deepaudit/sandbox-deep:latest`（Joern `4.0.583`）与离线 Go `gosec` 根因修复、MCP 11 工具白名单 / `shadowlens_cli` / PR Audit Bot，以及真实 Wave 11D 端到端实测对照成绩单。
 
-> 扩展协议字段与 Sidecar 契约细节请参见 [extension-protocol.md](extension-protocol.md)；Docker 沙箱镜像构建与隔离说明请参见 [docker/sandbox/README.md](../../docker/sandbox/README.md)；上游 DeepAudit v4.0.0 基线文档见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+> 扩展协议字段与 Sidecar 契约细节请参见 [extension-protocol.md](extension-protocol.md)；Docker 沙箱镜像构建、Joern `deep-latest` 与隔离说明请参见 [docker/sandbox/README.md](../../docker/sandbox/README.md)；上游 DeepAudit v4.0.0 基线文档见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
 
 ---
 
@@ -56,9 +56,11 @@ flowchart TD
     end
 
     subgraph PrivateRepo["私有仓库 (XavierJu007/ShadowLens)"]
-        Packs["packs/default-private-pack/ (pack.yaml: mode=append 提示词 + mask_rule_ids 规则目录)"]
-        Sidecar["sidecar/ (零核心依赖 Protocol v1 服务 + /v1/review 只读注释)"]
+        Packs["packs/default-private-pack/ v1.1.0 (pack.yaml: 7角色 append + 30 Semgrep / 23 ast-grep 规则)"]
+        Grad["scripts/graduate_finding_to_pack.py (已确认发现 -> 脱敏规则与提示词闭环)"]
+        Sidecar["sidecar/ v1.1.0 (零核心依赖 Protocol v1 + Reachable SCA/BizLogic 只读注释)"]
         PrivCompose["docker-compose.private.yml (只读卷挂载 + 内部网络无宿主机端口)"]
+        Grad -.-> Packs
         PrivCompose -.-> Packs
         PrivCompose -.-> Sidecar
     end
@@ -67,6 +69,7 @@ flowchart TD
         PG["PostgreSQL (Alembic head: 017_system_settings)"]
         Redis["Redis (会话与协调)"]
         SCache["semantic_cache.sqlite (AST 与 LLM 摘要缓存)"]
+        PMem["project_security_memory.sqlite (跨轮次项目函数安全记忆 WAL)"]
     end
 
     StageUI <-->|"REST / SSE (单调递增 sequence)"| API
@@ -76,10 +79,11 @@ flowchart TD
     ExtPack -.->|"SHADOWLENS_PACK_DIR 只读挂载"| Packs
     ExtRemote -.->|"脱敏后 egress_policy + Bearer 鉴权调用"| Sidecar
     Orch <--> PG
+    Orch <--> PMem
     Index <--> SCache
     ControlPlane <--> PG
     ControlPlane <--> Redis
-    Runtime -->|"LLMService (OpenAI Compatible / 多模型路由)"| LLM["外部或本地 LLM Provider"]
+    Runtime -->|"LLMService (6角色模型路由 / Dual-Critic)"| LLM["外部或本地 LLM Provider"]
 ```
 
 ### 关键隔离与安全边界
@@ -334,6 +338,143 @@ sequenceDiagram
 
 ---
 
+## 6.5 ShadowLens v11 核心演进架构（Wave 11A–11D）
+
+ShadowLens v11 在保持 AGPL-3.0 单头数据库（`017_system_settings`，零新建 Alembic 迁移）与双仓严格隔离的前提下，从**精准控制与跨轮记忆（Wave 11A）**、**交互式安全研判工作台（Wave 11B）**、**深层逻辑/可达性/离线沙箱硬化（Wave 11C）** 到 **生态开放与私仓发现毕业闭环（Wave 11D）** 完成了四大体系升级。
+
+### 6.5.1 `skipped_scope` 切片语义、6 角色多模型路由、高危双 Critic 共识与 `ProjectSecurityMemory`（Wave 11A）
+
+```mermaid
+flowchart TD
+    Plan["Phase 2 切片规划 (slicer.py)"]
+    Active["活跃范围切片 P0/P1 (pending -> completed)"]
+    ScopeSkip["档位范围外 P2 切片 (status=skipped_scope)"]
+    BudgetSkip["超容量/预算裁剪切片 (status=skipped_budget)"]
+
+    Expand["POST /agent-tasks/{id}/expand-slices (StageHuntingView 多选追加深挖)"]
+    Complete["全部活跃切片完成且 skipped_budget=0 -> status=completed"]
+
+    MemLoad["Phase 0/3 _hydrate_project_security_memory (project_security_memory.sqlite)"]
+    MemKey["主键: (project_id, file_sha256, symbol_key) WAL SQLite"]
+    Force{"force_full_reaudit=true?"}
+    MemReuse["复用已验证 CompositionalSummaryRecord + 防御原语 (memory_cache_hits)"]
+    MemPersist["任务收口 _persist_project_security_memory (memory_persisted_entries)"]
+
+    Route["6 角色模型路由 (architect / hunter / critic / critic_secondary / verifier / copilot)"]
+    SevCheck{"dual_critic_high_severity 且 severity in high/critical?"}
+    PrimaryC["Primary Critic (ModelRole.CRITIC)"]
+    SecondaryC["Secondary Critic (ModelRole.CRITIC_SECONDARY + CRITIC_SKEPTIC_ADDENDUM)"]
+    Agree{"主/副 Critic 裁决一致?"}
+    Consensus["达成共识 -> 写入 dual_critic_decisions 并入 Verifier"]
+    Escalate["产生分歧 -> 升级 Arbiter 冲突仲裁 (escalated_to_arbiter=true)"]
+
+    Plan --> Active
+    Plan --> ScopeSkip
+    Plan --> BudgetSkip
+    ScopeSkip -->|"按需勾选追加"| Expand --> Active
+    Active --> Complete
+
+    Force -->|"否"| MemLoad --> MemKey --> MemReuse
+    Force -->|"是"| Active
+    Complete --> MemPersist
+
+    Route --> Active
+    Active --> SevCheck
+    SevCheck -->|"是"| PrimaryC
+    SevCheck -->|"是"| SecondaryC
+    PrimaryC --> Agree
+    SecondaryC --> Agree
+    Agree -->|"一致"| Consensus
+    Agree -->|"分歧"| Escalate
+```
+
+- **`skipped_scope` 语义与按需切片扩展**：
+  - [blackboard/models.py](../../backend/app/services/audit_engine/blackboard/models.py) 为 `AuditSlice.status` 新增 `"skipped_scope"`，[slicer.py](../../backend/app/services/audit_engine/agents/slicer.py) 在 `standard` 档位下将非核心 P2 切片标记为 `skipped_scope` 而非 `skipped_budget`；[orchestrator.py](../../backend/app/services/audit_engine/agents/orchestrator.py) 统计 `repo_stats["slices_skipped_scope"]` 且在 `_restore_resume_slices` 中绝不误促回 `pending`，从而使 `standard` 审计在全部 P0/P1 切片与复核/验证收口后准确进入 **`completed`**（彻底消除 v10 的误标 `partial`）。
+  - 研究员可在 [StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)（`StageHuntingView`）的“档位跳过 / 预算跳过”分组中勾选目标切片并触发 `POST /api/v1/agent-tasks/{id}/expand-slices` 按需追加深挖。
+- **6 角色模型路由矩阵与高危双 Critic 共识**：
+  - [pipeline.py](../../backend/app/services/audit_engine/pipeline.py) 定义 `ROLE_MODEL_KEYS = ("architect", "hunter", "critic", "critic_secondary", "verifier", "copilot")`，前端 [RoleModelRoutingCard.tsx](../../frontend/src/components/settings/RoleModelRoutingCard.tsx) 默认所有角色继承主模型，同时支持按角色独立覆写 `provider` / `model` / `baseUrl` / 掩码 `apiKey` 及开关 `dualCriticHighSeverity`、`enableProjectSecurityMemory`。
+  - 当开启 `dual_critic_high_severity` 且候选漏洞严重度为 `high` / `critical` 时，[orchestrator.py](../../backend/app/services/audit_engine/agents/orchestrator.py) 并发调用 Primary Critic 与注入了 [prompts.py](../../backend/app/services/audit_engine/agents/prompts.py) 中 `CRITIC_SKEPTIC_ADDENDUM` 的 Secondary Critic；裁决一致则直接达成共识，若在 `verdict` 或严重度上出现分歧则自动升级至 Arbiter 仲裁，并将全量裁决轨迹写入 `repo_stats["dual_critic_decisions"]`。
+- **`ProjectSecurityMemory` 跨轮次安全记忆**：
+  - [project_security_memory.py](../../backend/app/services/audit_engine/project_security_memory.py) 基于线程安全的 WAL 模式 SQLite（`project_security_memory.sqlite`），以 `(project_id, file_sha256, symbol_key)` 为主键缓存已验证函数安全摘要与防御原语。
+  - 下次对同一项目运行审计（且未勾选 `force_full_reaudit`）时，`_hydrate_project_security_memory` 按文件 SHA-256 精确命中未变更文件并记录 `memory_cache_hits` / `memory_reused_files`；任务收口后 `_persist_project_security_memory` 仅持久化已完成切片对应文件的摘要并记录 `memory_persisted_entries`。
+
+### 6.5.2 交互式安全研判工作台（Wave 11B）
+
+Wave 11B 在 [research_workbench.py](../../backend/app/api/v1/endpoints/research_workbench.py) 中交付 6 个受项目 RBAC 与路径越界隔离保护的交互式端点，并在 6-Stage 前端工作台无缝联动：
+
+```mermaid
+flowchart LR
+    UI["6-Stage / Debug 前端工作台"]
+
+    subgraph Drawers["交互式抽屉与工坊组件"]
+        SrcD["SourceCodeDrawer.tsx (行号高亮 + 关联漏洞 + 追问 Copilot)"]
+        CopD["AuditCopilotDrawer.tsx (多轮研判 + 工具调用轨迹 + 引用跳转)"]
+        RepW["PocReplayWorkshop.tsx (沙箱隔离重放 / 授权 HTTP 目标重放)"]
+        VarD["VariantSweepDialog.tsx (ast-grep / 正则全仓与同权兄弟项目变体狩猎)"]
+    end
+
+    subgraph API["research_workbench.py REST API"]
+        E1["GET /agent-tasks/{id}/source-file (严格路径边界隔离)"]
+        E2["POST /copilot/ask + GET /copilot/history (copilot_service.py)"]
+        E3["POST /findings/{fid}/variant-sweep (variant_sweeper.py)"]
+        E4["POST /findings/{fid}/replay (poc_replay_service.py)"]
+        E5["POST /findings/{fid}/regression-pack (回归测试 + fix_diff + PR Markdown)"]
+    end
+
+    subgraph Guards["安全与诚实性护栏"]
+        G1["normalize_repo_rel_path 阻断 ../ 与符号链接逃逸 (400)"]
+        G2["CodeIndex + CallSupergraph + HardGate 自动晋升校验"]
+        G3["沙箱重放强制 --network none + sandbox_provenance + 审计日志"]
+        G4["tier_c_static 严格阻断自动 Dual-Proof (dual_proof_skipped_reason)"]
+    end
+
+    UI --> Drawers
+    SrcD --> E1 --> G1
+    CopD --> E2 --> G2
+    VarD --> E3 --> G1
+    RepW --> E4 --> G3
+    RepW --> E5 --> G4
+```
+
+- **源码预览抽屉（[SourceCodeDrawer.tsx](../../frontend/src/pages/AgentAudit/components/SourceCodeDrawer.tsx)）**：在 [StageArchitectView.tsx](../../frontend/src/pages/AgentAudit/components/StageArchitectView.tsx) 与 `FindingsPanel` 中点击任意 `file:line` 引用直接弹出侧栏源码窗口，高亮关联漏洞行，并支持一键将上下文带入 Audit Copilot。
+- **接地气的 Audit Copilot（[copilot_service.py](../../backend/app/services/audit_engine/copilot_service.py) + [AuditCopilotDrawer.tsx](../../frontend/src/pages/AgentAudit/components/AuditCopilotDrawer.tsx)）**：复用 `ModelRole.COPILOT` 路由，绑定当前任务的 `CodeIndex`、`CallSupergraph` 与可选隔离沙箱，持久化会话线程（`GET /copilot/history`），并在 `promote_findings=True` 时经 HardGate 词法锚定后方可将新发现晋升落库。
+- **全仓/跨项目变体狩猎（[variant_sweeper.py](../../backend/app/services/audit_engine/variant_sweeper.py) + [VariantSweepDialog.tsx](../../frontend/src/pages/AgentAudit/components/VariantSweepDialog.tsx)）**：根据已有漏洞自动派生 `ast-grep` 或正则表达式模式，扫描当前仓库及用户拥有 `VIEW` 权限的兄弟项目（自动去重原发现位点）。
+- **PoC 重放验证工坊与回归 PR 包（[poc_replay_service.py](../../backend/app/services/audit_engine/poc_replay_service.py) + [PocReplayWorkshop.tsx](../../frontend/src/pages/AgentAudit/components/PocReplayWorkshop.tsx)）**：支持 `--network none` Docker 隔离脚本重放与带请求头脱敏/审计日志的授权 HTTP 目标重放；一键生成语言适配的回归单测、Unified `fix_diff` 与 PR 说明文档，且对 `tier_c_static` 静态模板严格阻断 Dual-Proof 执行并返回明确 `dual_proof_skipped_reason`。
+
+### 6.5.3 业务逻辑/IDOR 差分分析、可达性 SCA、攻击面漂移与深层沙箱/gosec 硬化（Wave 11C）
+
+- **零 LLM 业务逻辑与 IDOR 差分分析（[business_logic_analyzer.py](../../backend/app/services/audit_engine/business_logic_analyzer.py)）**：基于 Phase 0 `Route x Authz Matrix` 与局部控制器源码，确定性识别三类高价值逻辑缺陷并写入 `repo_stats.recon_model.business_logic_anomalies`：
+  1. `sibling_missing_authz`（同控制器/同文件路由组高鉴权比例下的单点漏鉴权，CWE-862）；
+  2. `horizontal_idor_candidate`（携带对象 ID 参数却缺少归属/租户校验的横向越权候选，CWE-639）；
+  3. `workflow_guard_missing`（导出/审批/退款等敏感业务动作缺少角色或状态机守卫，CWE-841）。
+- **可达性 SCA 分类器（[reachable_sca.py](../../backend/app/services/audit_engine/reachable_sca.py)）**：跨 PyPI / npm / Maven / Go / Packagist / crates.io 将依赖 CVE 包坐标映射至源码导入前缀，结合 `CodeIndex` 导入边与 `CallSupergraph` 调用链把每条依赖 CVE 确定性分级为 `reachable`（可达）/ `imported_only`（仅导入）/ `unreachable`（未调用），并在 [StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx) 与 [attack_chain_composer.py](../../backend/app/services/audit_engine/attack_chain_composer.py) 中高亮展示与攻击链关联。
+- **跨轮次攻击面漂移面板（[AttackSurfaceDriftPanel.tsx](../../frontend/src/pages/AgentAudit/components/AttackSurfaceDriftPanel.tsx)）**：嵌入 `StageReportingView`，对比同项目历史基线任务与当前任务（联动 `GET /api/v1/agent-tasks/{id}/diff`），可视化呈现新增暴露路由、被移除的鉴权保护以及新增/已修复/回归漏洞。
+- **`deepaudit/sandbox-deep:latest`（Joern `4.0.583`）与离线 Go `gosec` 根因修复**：
+  - **Joern 深层沙箱硬化（[joern.py](../../backend/app/services/audit_engine/intelligence/backends/joern.py)）**：针对 `PersistentSandbox` 将 `/tmp` 挂载为 `noexec` tmpfs 导致 `flatgraph`/`zstd-jni` 崩溃的问题，通过 `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/var/tmp` 与 `TMPDIR=/var/tmp` 在 `arm64`/`amd64` 离线容器中稳定运行 Joern `4.0.583`（Zulu JDK 21）；同步过滤 Joern stdout 中的 Log4j `[INFO ]` 行，并通过读取 `io.joern.joern-cli-*.jar` 在 ~50ms 内准确探测版本。
+  - **离线 Go `gosec` 120s 超时/OOM 根因修复（[sast/runner.py](../../backend/app/services/audit_engine/sast/runner.py)）**：Wave 5 在 1 GiB cgroup 离线容器中 `gosec` 默认 `-concurrency=12` 与 `semgrep` 并发触发内存峰值撞顶（1 GiB OOM/颠簸 → `131.9s` 超时）。v11 通过 `_GOSEC_ENV`（`GOCACHE=/tmp/gocache`、`GOMODCACHE=/tmp/gomodcache`、`GOPROXY=off`、`GOSUMDB=off`、`GOTOOLCHAIN=local`、`GOMAXPROCS=2`、`GOFLAGS='-gcflags=all=-N -l'`）、`-concurrency=1 -no-fail -exclude-generated -tests=false` 与 `self._heavy_scan` 重型扫描器互斥串行，将 `v10-go-enterprise` 全量基线 SAST 耗时从 **`131,949ms`（超时 0 命中）** 降至 **`8,605ms`（0 超时、5 条真实 `gosec` 命中）**。
+
+### 6.5.4 MCP 11 工具白名单、`shadowlens_cli`、PR Audit Bot 与私仓发现毕业闭环（Wave 11D）
+
+```mermaid
+flowchart LR
+    IDE["IDE / Agent 客户端"] -->|"MCP HTTP / stdio (11 只读/白名单工具)"| MCP["backend/app/mcp/tools.py (RBAC VIEW + 路径脱敏 + UNTRUSTED_DATA_NOTICE)"]
+    Dev["开发者 / CI Runner"] --> CLI["shadowlens_cli (audit / diff / sarif / doctor / mcp-serve)"]
+    GH["GitHub Pull Request"] --> Bot[".github/workflows/shadowlens-pr-audit.example.yml (Diff + SARIF Gate + Sticky Comment)"]
+    Bot --> CLI
+    CLI --> API["ShadowLens FastAPI 控制面"]
+    MCP --> API
+
+    API -->|"已确认漏洞 JSON (脱敏导出)"| Grad["私仓 scripts/graduate_finding_to_pack.py (零 core 导入)"]
+    Grad -->|"Semgrep / ast-grep YAML + 7角色 Prompt 教训"| Pack["私仓 packs/default-private-pack v1.1.0"]
+    Pack -.->|"SHADOWLENS_PACK_DIR 只读挂载"| API
+```
+
+- **MCP 11 工具安全白名单（[backend/app/mcp/tools.py](../../backend/app/mcp/tools.py)）**：在 v10 既有 7 工具（`list_projects`、`get_project_findings`、`get_finding_evidence`、`get_route_matrix`、`get_task_diff`、`get_engine_health`、`submit_finding_review`）基础上，新增 4 个纯只读工具——`shadowlens_project_map`、`shadowlens_trace_call_chain`、`shadowlens_reachable_sca`、`shadowlens_variant_sweep`，全部强制 `ProjectPermission.VIEW` 鉴权、宿主机路径/密钥脱敏、`UNTRUSTED_DATA_NOTICE` 标注，且严格零命中 `FORBIDDEN_TOOL_TERMS`。
+- **开发者 CLI 与 PR Audit Bot（[backend/app/cli/shadowlens_cli.py](../../backend/app/cli/shadowlens_cli.py) + [scripts/shadowlens_cli.py](../../scripts/shadowlens_cli.py) + [shadowlens-pr-audit.example.yml](../../.github/workflows/shadowlens-pr-audit.example.yml)）**：提供 `audit`、`diff`、`sarif`（退出码 `0` 通过 / `2` 门禁阻断 / `1` 错误）、`doctor`（API 与 `--local`）与 `mcp-serve` 五大子命令，并配套可复用的 GitHub Actions PR Audit Bot 工作流模板（自动发布/更新包含严重度、Reachable SCA、攻击链与门禁状态的粘性 PR 评论并上传 SARIF 至 Code Scanning）。
+- **私仓发现毕业闭环（`XavierJu007/ShadowLens`）**：私仓保持**零 `core/` 代码导入**；新增 `scripts/graduate_finding_to_pack.py` 将已确认漏洞自动转化为脱敏的 Semgrep YAML、ast-grep YAML 与受限于 7 个 `ALLOWED_PROMPT_ROLES` 的 Markdown 教训片段；私仓 `packs/default-private-pack` 升级至 `v1.1.0`（30 条离线校验通过的 Semgrep 规则 + 23 条 ast-grep 规则），`sidecar/chain_annotator.py`（`v1.1.0`）新增 Protocol v1 只读 Reachable SCA 与业务逻辑/IDOR 攻击链注释。
+
+---
+
 ## 7. 代码仓库分层导读与核心模块索引
 
 ### 后端核心模块（`backend/app/` 与 `docker/sandbox/`）
@@ -353,13 +494,17 @@ sequenceDiagram
 | 沙箱与只读回退 | [sandbox/manager.py](../../backend/app/services/audit_engine/sandbox/manager.py)、[sandbox/router.py](../../backend/app/services/audit_engine/sandbox/router.py)、[sast/runner.py](../../backend/app/services/audit_engine/sast/runner.py)、[sast/local_fallback.py](../../backend/app/services/audit_engine/sast/local_fallback.py)、[docker/sandbox/build.sh](../../docker/sandbox/build.sh) | 非 root 离线容器与 `image_digest` 溯源、GHCR 镜像路由与 `--mirror` 构建、显式只读宿主机 SAST 回退 |
 | 质量与平台能力 | [finding_localization_service.py](../../backend/app/services/finding_localization_service.py)、[fp_memory_service.py](../../backend/app/services/fp_memory_service.py)、[patch_verification_service.py](../../backend/app/services/patch_verification_service.py)、[impact_cone.py](../../backend/app/services/audit_engine/impact_cone.py)、[sbom_service.py](../../backend/app/services/sbom_service.py) | 中英文漏洞本地化、误报记忆、Dual-Proof 补丁验证、PR 影响锥增量分析、CycloneDX SBOM |
 | 隔离、脱敏与基准 | [extensions/](../../backend/app/services/audit_engine/extensions/)、[masking/](../../backend/app/services/masking/)、[test_v10_enterprise_multilang_benchmark.py](../../backend/tests/benchmarks/test_v10_enterprise_multilang_benchmark.py)、[test_module_architecture_invariants.py](../../backend/tests/audit_engine/test_module_architecture_invariants.py) | 外部 Pack 加载与防泄漏、Sidecar Protocol v1 客户端、出站脱敏、25 用例企业基准与零循环架构守卫 |
+| v11 路由、记忆与逻辑分析 | [project_security_memory.py](../../backend/app/services/audit_engine/project_security_memory.py)、[business_logic_analyzer.py](../../backend/app/services/audit_engine/business_logic_analyzer.py)、[reachable_sca.py](../../backend/app/services/audit_engine/reachable_sca.py)、[joern.py](../../backend/app/services/audit_engine/intelligence/backends/joern.py) | 跨版本函数安全记忆 SQLite WAL、业务逻辑/IDOR 三类差分检测、6 生态可达性 SCA、Joern `4.0.583` 离线沙箱适配 |
+| v11 交互研判工作台 | [research_workbench.py](../../backend/app/api/v1/endpoints/research_workbench.py)、[copilot_service.py](../../backend/app/services/audit_engine/copilot_service.py)、[poc_replay_service.py](../../backend/app/services/audit_engine/poc_replay_service.py)、[variant_sweeper.py](../../backend/app/services/audit_engine/variant_sweeper.py) | 源码边界预览、接地 Audit Copilot、隔离沙箱/授权 HTTP PoC 重放、回归 PR 包生成（含 `tier_c` 门禁）与跨项目变体狩猎 |
+| v11 MCP、CLI 与 PR Bot | [mcp/tools.py](../../backend/app/mcp/tools.py)、[cli/shadowlens_cli.py](../../backend/app/cli/shadowlens_cli.py)、[scripts/shadowlens_cli.py](../../scripts/shadowlens_cli.py)、[shadowlens-pr-audit.example.yml](../../.github/workflows/shadowlens-pr-audit.example.yml) | 11 工具 MCP 白名单、开发者 CLI（`audit`/`diff`/`sarif`/`doctor`/`mcp-serve`）与 GitHub Actions PR Audit Bot 模板 |
 | 自动化 | [automation.py](../../backend/app/api/v1/endpoints/automation.py)、[schedule_service.py](../../backend/app/services/schedule_service.py)、[webhook_service.py](../../backend/app/services/webhook_service.py) | HMAC Webhook、定时任务扫描与调度循环 |
 
 ### 前端核心模块（`frontend/src/`）
 | 层级 | 文件 / 目录 | 职责说明 |
 | :--- | :--- | :--- |
-| 审计工作台入口 | [pages/AgentAudit/index.tsx](../../frontend/src/pages/AgentAudit/index.tsx) | 默认 6-Stage 工作台与 `?view=debug` 切换、中断原因展开、`resume()` `409` 状态同步 |
-| 6-Stage 核心视图 | [StagePipelineHeader.tsx](../../frontend/src/pages/AgentAudit/components/StagePipelineHeader.tsx)、[StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx)、[StageArchitectView.tsx](../../frontend/src/pages/AgentAudit/components/StageArchitectView.tsx)、[StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)、[LiveActivityRail.tsx](../../frontend/src/pages/AgentAudit/components/LiveActivityRail.tsx) | 六阶段导航、Phase 0 `scan_breakdown`、Architect `project_map`/入口对账、狩猎/复核/验证/报告视图与右侧实时活动流 |
+| 审计工作台入口 | [pages/AgentAudit/index.tsx](../../frontend/src/pages/AgentAudit/index.tsx) | 默认 6-Stage 工作台与 `?view=debug` 切换、Copilot/源码抽屉编排、中断原因展开、`resume()` `409` 状态同步 |
+| 6-Stage 核心视图 | [StagePipelineHeader.tsx](../../frontend/src/pages/AgentAudit/components/StagePipelineHeader.tsx)、[StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx)、[StageArchitectView.tsx](../../frontend/src/pages/AgentAudit/components/StageArchitectView.tsx)、[StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)、[LiveActivityRail.tsx](../../frontend/src/pages/AgentAudit/components/LiveActivityRail.tsx) | 六阶段导航、Phase 0 `scan_breakdown` / Reachable SCA / BizLogic 异常、Architect `project_map` 可点源码引用、`skipped_scope` 切片勾选扩展与实时活动流 |
+| v11 研判工坊与漂移 | [SourceCodeDrawer.tsx](../../frontend/src/pages/AgentAudit/components/SourceCodeDrawer.tsx)、[AuditCopilotDrawer.tsx](../../frontend/src/pages/AgentAudit/components/AuditCopilotDrawer.tsx)、[PocReplayWorkshop.tsx](../../frontend/src/pages/AgentAudit/components/PocReplayWorkshop.tsx)、[VariantSweepDialog.tsx](../../frontend/src/pages/AgentAudit/components/VariantSweepDialog.tsx)、[AttackSurfaceDriftPanel.tsx](../../frontend/src/pages/AgentAudit/components/AttackSurfaceDriftPanel.tsx)、[RoleModelRoutingCard.tsx](../../frontend/src/components/settings/RoleModelRoutingCard.tsx) | 源码高亮抽屉、多轮 Copilot 抽屉、沙箱/HTTP 重放与回归 PR 包工坊、变体狩猎弹窗、跨轮次攻击面漂移面板与 6 角色模型路由配置 |
 | 验证与调试视图 | [VerificationPacketCard.tsx](../../frontend/src/pages/AgentAudit/components/VerificationPacketCard.tsx)、[components/](../../frontend/src/pages/AgentAudit/components/) | 静态模板/沙箱实证分流展示与 `sandbox_provenance`、`AttackPathGraph`、`LiveTrace`、`FindingsPanel`、`SurfacePanel`、`SignalsPanel`、`SteeringBar`、`ReportExportDialog` |
 | 状态与流同步 | [hooks/useAgentAuditState.ts](../../frontend/src/pages/AgentAudit/hooks/useAgentAuditState.ts) | REST 分页拉取、SSE 订阅补齐、focus/visibility 与 10s 轮询自愈、`run_started_at` 重连 |
 | 新建任务表单 | [CreateAgentTaskDialog.tsx](../../frontend/src/components/agent/CreateAgentTaskDialog.tsx)、[AgentEngineOptions.tsx](../../frontend/src/components/agent/AgentEngineOptions.tsx) | 审计深度、预设提示词模板、默认 `concurrency=2` / `budget=0` / `timeout=0` / `autoResume=true` |
@@ -424,19 +569,46 @@ cd frontend && npx tsgo -p tsconfig.check.json && \
     src/pages/AgentAudit/__tests__/configuration.test.tsx \
     src/pages/AgentAudit/__tests__/interruptionReasons.test.tsx && \
   npm run build
+# 5. 后端 v11 核心回归测试（Wave 11A–11D，含真实离线 Docker 沙箱测试）
+cd backend && DOCKER_HOST=unix:///Users/6wyndoiin/.docker/run/docker.sock ./.venv/bin/pytest \
+  tests/audit_engine/test_v11_dual_critic_and_slicer.py \
+  tests/audit_engine/test_v11_role_routing_and_memory.py \
+  tests/audit_engine/test_v11_interactive_workbench.py \
+  tests/audit_engine/test_v11_bizlogic_and_reachable_sca.py \
+  tests/audit_engine/test_v11_deep_sandbox_and_gosec.py \
+  tests/test_v11_cli_and_mcp.py \
+  tests/test_route_matrix_and_mcp.py -q
 ```
 
 ---
 
-## 10. v10 实测对照摘要
+## 10. v10 vs v11 实测对照成绩单（Wave 5 & Wave 11D）
 
-以下为 Wave 5 在真实 Docker 离线沙箱（`deepaudit/sandbox-base:latest` / `deepaudit/sandbox-jvm-go:latest`，`network_mode="none"`）与实时 LLM 环境下对多语言靶场及 `RuoYi v4.8.4` 端到端实测得到的对照结果（全部为实测记录，无推算数值）：
+以下数据全部来自真实 Docker 离线沙箱（`deepaudit/sandbox-base:latest` / `deepaudit/sandbox-jvm-go:latest`，`network_mode="none"`）与本地实时 LLM（`nvidia-spark/qwen4-35b-a3b`，`max_concurrency=2`）端到端实测记录，无任何推算或虚构数值：
 
-| 靶场 / 版本 | Task ID | 状态 / 切片 | 有效发现 (活跃/总行) | PoC/模板覆盖 | 复现步骤 | `dataflow_path` | 动态实测 / 静态模板 | `tier_c` 伪造 `poc_output` | 组合攻击链 | `scan_breakdown` / `project_map` | 沙箱 404 警告 | Token 消耗 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `v10-python-fastapi` (v10) | `aad9fc1f` | `partial` (`5/6`, P2 裁剪误标) | `3/3` (C:1, H:2; 0 FP) | `3/3` | `3/3` | `3/3` | `3 tier_a_poc` / `0` | `0` | `1` (`confirmed`) | `True` / `True` | `0` | `739,095` |
-| `v10-go-enterprise` (v10) | `f0ea8e58` | `completed` (`3/3`) | `4/4` (H:1, M:2, L:1; 0 FP) | `4/4` | `4/4` | `4/4` | `3 tier_a_poc + 1 tier_b_script` / `0` | `0` | `2` | `True` / `True` | `0` | `1,610,397` |
-| `RuoYi v4.8.4` (**v9 基线**) | `7176001c` | `partial` (`58/58`) | `16/18` (M:4, L:12; 2 FP) | `0/18` | `0/18` | `0/18` | `0` / `0` | `0` | `0` | `False` / `False` | `30` | `20,447,355` |
-| `RuoYi v4.8.4` (**v10 Round 0 快照**) | `e084a7c6` | Round 0 P0/P1 完成 (`31/56`, 注¹) | `11/11` (M:4, L:7; 0 FP) | `11/11` | `11/11` | `11/11` | `9 tier_b_script` / `2 tier_c_static` | `0` | `9` | `True` / `True` | `0` | `14,370,278` |
+### 10.1 端到端审计实测对照（v10 基线 vs v11 Wave 11D）
 
-> **注¹**：`RuoYi v4.8.4` v10（`e084a7c6`）Round 0 已完整跑通全部 31 个 P0/P1 切片、Critic、Docker `jvm-go` 真实 Java `tier_b_script` 动态验证（9/11）及 Reporting（9 条组合攻击链、`0` 条沙箱 404、`0` 次流超时）；随后因 `slicer.py` 将 `standard` 档位跳过的 22 个 P2 切片误标为 `skipped_budget` 触发了 Round 1 自动续跑，已手动取消保留 Round 0 实测快照，该根因将在 v11 Wave 11A（区分 `skipped_scope`）彻底修复。
+| 靶场 / 版本 | Task ID | 状态 / 切片 (`skipped_scope`) | 有效发现 (活跃/总行) | PoC / 步骤 / `dataflow_path` | 动态验证 / 静态模板 | `tier_c` 伪造 `poc_output` | 双 Critic 共识 / 仲裁 | 安全记忆命中 / 持久化 | 基线 SAST 耗时 / 错误 | BizLogic 异常 | 耗时 / Token 消耗 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `v10-python-fastapi` (**v10**) | `aad9fc1f` | `partial` (`5/6`, 1 `skipped_budget`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `3 tier_a_poc` / `0` | `0` | N/A | N/A | `2,487ms` / `0` | N/A | `672.9s` / `739,095` |
+| `v10-python-fastapi` (**v11 Run 1 冷启动**) | `41c6559f` | **`completed`** (`5/6`, `1 skipped_scope`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `3 tier_a_poc` / `0` | `0` | **`3/3` 共识** / `0` | `0` 命中 / **`15` 写入** | `1,880ms` / `0` | `1` (`CWE-841`) | `586.8s` / `724,402` |
+| `v10-python-fastapi` (**v11 Run 2 记忆命中**) | `99d6cf9c` | **`completed`** (`5/6`, `1 skipped_scope`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `2 tier_a_poc + 1 tier_b_script` / `0` | `0` | **`3/3` 共识** / `0` | **`15` 命中 (`5` 文件)** / `15` 写入 | `2,144ms` / `0` | `1` (`CWE-841`) | **`535.8s` (`-51.0s`)** / `741,472` |
+| `v10-go-enterprise` (**v10**) | `f0ea8e58` | `completed` (`3/3`, `0`) | `4/4` (H:1, M:2, L:1; 0 FP) | `4/4` / `4/4` / `4/4` | `3 tier_a_poc + 1 tier_b_script` / `0` | `0` | N/A | N/A | `131,949ms` / **`gosec timed out`** (`0` gosec) | N/A | `1,194.2s` / `1,610,397` |
+| `v10-go-enterprise` (**v11**) | `c088add0` | **`completed`** (`4/4`, `0`) | **`5/5`** (H:3, M:2; 漏斗拒 2 FP) | `5/5` / `5/5` / `5/5` | `4 tier_a_poc + 1 tier_b_script` / `0` | `0` | **`4` 评估 (`3` 共识, `1` 升级仲裁)** | `0` 命中 / **`13` 写入** | **`8,605ms` (`15.3x` 提速)** / **`0` 错误 (`5` gosec)** | **`4`** (`2` IDOR + `2` 漏鉴权) | `1,392.5s` / `1,824,865` |
+| `RuoYi v4.8.4` (**v9 基线**) | `7176001c` | `partial` (`58/58`) | `16/18` (M:4, L:12; 2 FP) | `0/18` / `0/18` / `0/18` | `0` / `0` | `0` | N/A | N/A | `30` 沙箱 404 | N/A | — / `20,447,355` |
+| `RuoYi v4.8.4` (**v10 Round 0 快照**) | `e084a7c6` | Round 0 P0/P1 完成 (`31/56`, 注¹) | `11/11` (M:4, L:7; 0 FP) | `11/11` / `11/11` / `11/11` | `9 tier_b_script` / `2 tier_c_static` | `0` | N/A | N/A | `0` 沙箱 404 | N/A | — / `14,370,278` |
+
+> **注¹**：Wave 5 `RuoYi v4.8.4` v10（`e084a7c6`）Round 0 已跑通 31 个 P0/P1 切片与 9 条 Java 动态验证，随后因 P2 裁剪误标 `skipped_budget` 触发续跑而手动取消；Wave 11A 的 `skipped_scope` 修复已在 `v10-python-fastapi` Run 1（`41c6559f`）与 Run 2（`99d6cf9c`）上实测闭环（均以 `5/6` 切片、`1 skipped_scope` 准确收口为 `completed`）。所有 v11 实测任务 `sandbox_404_count` 均为 `0`，Reachable SCA 摘要字段（`reachable_cves_count` / `imported_only_cves_count` / `unreachable_cves_count`）均在 `repo_stats.recon_model` 正常落盘。
+
+### 10.2 Wave 11B 交互式工作台端点实测验证（基于 `41c6559f` 与 `e084a7c6`）
+
+| 端点 | 测试场景 | 实测 HTTP | 关键实测结果 |
+| :--- | :--- | :--- | :--- |
+| `GET /api/v1/agent-tasks/{id}/source-file` | 合法相对路径 `app/services/report.py` | `200` | 返回 `43` 行源码（`python`）及 `2` 条 `finding_refs` |
+| `GET /api/v1/agent-tasks/{id}/source-file` | 路径穿越 `../../etc/passwd` | `400` | 明确拦截：`Path traversal is not permitted` |
+| `POST /api/v1/agent-tasks/{id}/copilot/ask` | 绑定漏洞与源码提问（`qwen4`） | `200` | `5.02s` 返回 `579` 字研判回答，`1` 条引用位点，生成持久化 `thread_id` |
+| `GET /api/v1/agent-tasks/{id}/copilot/history` | 拉取当前任务 Copilot 对话历史 | `200` | 返回完整持久化线程（`messages_count=2`） |
+| `POST /api/v1/agent-tasks/{id}/findings/{fid}/variant-sweep` | 对 `f5293fba` 执行仓内变体狩猎 | `200` | `engine="regex_index"`，自动派生 `\bsubprocess\.check_output\s*\(` |
+| `POST /api/v1/agent-tasks/{id}/findings/{fid}/replay` | `mode="sandbox"` 隔离脚本重放 | `200` | `0.95s`，`exit_code=0`，`sandbox_provenance.network_mode="none"` |
+| `POST /api/v1/agent-tasks/{id}/findings/{fid}/regression-pack` | 生成回归测试 + `fix_diff` + PR Markdown | `200` | 产出 `1,577B` 单测、`891B` 补丁、`3,700B` PR 描述 |
+| `POST /api/v1/agent-tasks/e084a7c6/.../regression-pack` | `tier_c_static` 发现开启 `verify_in_sandbox=true` | `200` | `dual_proof_result=null`，安全阻断并说明 `tier_c_static` 不可送入沙箱执行 |

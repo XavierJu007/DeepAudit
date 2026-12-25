@@ -940,3 +940,114 @@ async def test_expand_slices_promotes_skipped_scope_rejects_traversal_and_enforc
         assert board_slices[new_keys[0]]["target_files"] == ["src/admin/export.py"]
     finally:
         await env["engine"].dispose()
+
+
+async def test_memory_refreshes_board_when_callee_summary_hash_changes(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from app.services.audit_engine.agents.orchestrator import AuditOrchestrator
+    from app.services.audit_engine.blackboard import AuditBlackboard
+    from app.services.audit_engine.call_chain_engine import CompositionalSummaryRecord
+
+    stale_hydrated = CompositionalSummaryRecord(
+        symbol_key="app/routes.py:handler",
+        file_path="app/routes.py",
+        line_start=1,
+        line_end=10,
+        signature="def handler()",
+        content_sha256="caller-sha-same",
+        callee_summary_sha256="callee-sha-old",
+        auth_checks=["require_admin"],
+        tier="memory",
+    )
+    fresh_stale_callee = CompositionalSummaryRecord(
+        symbol_key="app/routes.py:handler",
+        file_path="app/routes.py",
+        line_start=1,
+        line_end=10,
+        signature="def handler()",
+        content_sha256="caller-sha-same",
+        callee_summary_sha256="callee-sha-new",
+        auth_checks=[],
+        sinks_reached=["execute_sql"],
+        tier="heuristic",
+    )
+
+    stable_hydrated = CompositionalSummaryRecord(
+        symbol_key="app/util.py:helper",
+        file_path="app/util.py",
+        line_start=1,
+        line_end=8,
+        signature="def helper()",
+        content_sha256="helper-sha-same",
+        callee_summary_sha256="helper-callee-same",
+        sanitizers=["escape_html"],
+        tier="memory",
+    )
+    fresh_stable = CompositionalSummaryRecord(
+        symbol_key="app/util.py:helper",
+        file_path="app/util.py",
+        line_start=1,
+        line_end=8,
+        signature="def helper()",
+        content_sha256="helper-sha-same",
+        callee_summary_sha256="helper-callee-same",
+        sanitizers=[],
+        tier="heuristic",
+    )
+
+    class _FakeGraph:
+        def discover_builtin_sinks(self):
+            return []
+
+        def trace_multi_hop_chains(self, *_args, **_kwargs):
+            return [
+                SimpleNamespace(chain_id="c-1", hop_count=2, to_dict=lambda: {"chain_id": "c-1"})
+            ]
+
+        def compute_compositional_summaries(self, *_args, **_kwargs):
+            return {
+                stale_hydrated.symbol_key: fresh_stale_callee,
+                stable_hydrated.symbol_key: fresh_stable,
+            }
+
+    orch = object.__new__(AuditOrchestrator)
+    orch.root = tmp_path
+    orch.config = AuditPipelineConfig(project_root=tmp_path, enable_llm_summaries=False)
+    orch.recon_model = {"entrypoints": [], "offline_hits": []}
+    orch.board = AuditBlackboard("t-mem-test", tmp_path)
+    orch.repo_stats = {}
+    orch.call_supergraph = _FakeGraph()
+    orch.call_chains = []
+    orch.compositional_summaries = {
+        stale_hydrated.symbol_key: stale_hydrated,
+        stable_hydrated.symbol_key: stable_hydrated,
+    }
+    orch.budget_limited = False
+    orch.cancel = asyncio.Event()
+    orch.sandbox = None
+    orch.baseline_completed = True
+
+    await orch.board.put_function_summary(
+        stale_hydrated.to_blackboard_summary(author_agent_id="project-security-memory")
+    )
+    await orch.board.put_function_summary(
+        stable_hydrated.to_blackboard_summary(author_agent_id="project-security-memory")
+    )
+
+    await orch._refresh_call_chains_and_summaries(allow_llm_summaries=False)
+
+    # Stale callee hash -> refreshed both on orchestrator and blackboard
+    refreshed = await orch.board.get_function_summary(stale_hydrated.symbol_key)
+    assert refreshed is not None
+    assert refreshed.auth_checks == []
+    assert "execute_sql" in refreshed.sinks_reached
+    assert orch.compositional_summaries[stale_hydrated.symbol_key].callee_summary_sha256 == (
+        "callee-sha-new"
+    )
+
+    # Matching (content_sha256, callee_summary_sha256) -> hydrated memory preserved
+    preserved = await orch.board.get_function_summary(stable_hydrated.symbol_key)
+    assert preserved is not None
+    assert preserved.author_agent_id == "project-security-memory"
+    assert preserved.sanitizes == ["escape_html"]

@@ -1,13 +1,18 @@
-"""Read-mostly ShadowLens MCP tools (exact allowlist of 7 tools)."""
+"""Read-mostly ShadowLens MCP tools (exact allowlist of 11 tools)."""
 
 from __future__ import annotations
 
 import asyncio
 import difflib
 import json
+import os
+import tempfile
 import uuid
+import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import HTTPException
@@ -45,6 +50,7 @@ from app.models.finding_review import FindingReview
 from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
+from app.services.archive import ArchiveError, extract_zip
 from app.services.audit_log_service import record_audit_event
 from app.services.finding_diff import (
     compute_task_diff,
@@ -60,6 +66,10 @@ from app.utils.repo_utils import repository_token
 
 _VALID_FINDING_KINDS = ("agent_finding", "audit_issue")
 _VALID_DIFF_KINDS = ("agent", "audit")
+_VALID_TRACE_DIRECTIONS = ("incoming", "outgoing", "both")
+_VALID_REACHABILITY_VALUES = ("reachable", "imported_only", "unreachable")
+_REACHABILITY_RANK = {"reachable": 3, "imported_only": 2, "unreachable": 1}
+_MAX_VARIANT_SIBLING_PROJECTS = 20
 
 _AGENT_FINDING_STATUSES = frozenset(
     {
@@ -216,6 +226,98 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
+    {
+        "name": "shadowlens_project_map",
+        "description": (
+            "Return persisted baseline_project_map, Architect project_map, entrypoint "
+            "reconciliation, high-risk flows, and business logic anomalies for a task or "
+            "the latest v2 task of an authorized project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "task_id": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_trace_call_chain",
+        "description": (
+            "Build a CodeIndex and CallSupergraph from an authorized project's ZIP archive "
+            "and trace bounded multi-hop call paths matching optional symbol, entrypoint, "
+            "or sink filters."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "symbol": {"type": "string", "minLength": 1, "maxLength": 200},
+                "file_path": {"type": "string", "minLength": 1, "maxLength": 500},
+                "entrypoint": {"type": "string", "minLength": 1, "maxLength": 200},
+                "sink": {"type": "string", "minLength": 1, "maxLength": 200},
+                "direction": {
+                    "type": "string",
+                    "enum": list(_VALID_TRACE_DIRECTIONS),
+                    "default": "both",
+                },
+                "max_hops": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6},
+                "max_paths": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+            },
+            "required": ["project_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_reachable_sca",
+        "description": (
+            "Return Reachable SCA dependency CVE classifications (reachable, imported_only, "
+            "unreachable) from persisted recon_model data or via live refresh over the "
+            "project ZIP archive."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "task_id": {"type": "string", "minLength": 1},
+                "reachability": {
+                    "type": "string",
+                    "enum": list(_VALID_REACHABILITY_VALUES),
+                },
+                "live_refresh": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_variant_sweep",
+        "description": (
+            "Sweep authorized project archives for sibling vulnerability variants using a "
+            "finding_id or a validated search pattern."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "finding_id": {"type": "string", "minLength": 1},
+                "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
+                "target_project_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "maxItems": _MAX_VARIANT_SIBLING_PROJECTS,
+                },
+                "include_sibling_projects": {"type": "boolean", "default": False},
+                "max_matches": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
 )
 
 
@@ -293,6 +395,45 @@ def _optional_int(
             return maximum
         raise MCPError(INVALID_PARAMS, f"Parameter '{key}' must be <= {maximum}.")
     return value
+
+
+def _optional_bool(args: dict[str, Any], key: str, *, default: bool = False) -> bool:
+    if key not in args or args[key] is None:
+        return default
+    value = args[key]
+    if type(value) is not bool:
+        raise MCPError(INVALID_PARAMS, f"Parameter '{key}' must be a boolean.")
+    return value
+
+
+def _optional_str_list(
+    args: dict[str, Any],
+    key: str,
+    *,
+    max_items: int,
+    max_item_len: int = 128,
+) -> list[str] | None:
+    if key not in args or args[key] is None:
+        return None
+    value = args[key]
+    if not isinstance(value, list):
+        raise MCPError(INVALID_PARAMS, f"Parameter '{key}' must be an array of strings.")
+    if len(value) > max_items:
+        raise MCPError(INVALID_PARAMS, f"Parameter '{key}' exceeds max items {max_items}.")
+    items: list[str] = []
+    seen: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise MCPError(INVALID_PARAMS, f"Parameter '{key}' must contain non-empty strings.")
+        cleaned = entry.strip()
+        if len(cleaned) > max_item_len:
+            raise MCPError(
+                INVALID_PARAMS, f"Entries in '{key}' must not exceed {max_item_len} characters."
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+    return items
 
 
 def _timestamp_key(value: Any) -> float:
@@ -1049,13 +1190,837 @@ async def _exec_submit_finding_review(
     }
 
 
+def _unwrap_single_root(base_path: str | Path) -> Path:
+    base = Path(base_path)
+    items = os.listdir(base)
+    real_items = [item for item in items if item not in {"__MACOSX", ".DS_Store"}]
+    if ".git" not in items and len(real_items) == 1:
+        single_item = base / real_items[0]
+        if not single_item.is_symlink() and single_item.is_dir():
+            return single_item
+    return base
+
+
+def _extract_archive_file(archive_file: Any, dest_dir: str) -> Path:
+    with zipfile.ZipFile(archive_file, "r") as zf:
+        extract_zip(zf, dest_dir)
+    return _unwrap_single_root(dest_dir)
+
+
+def _root_variants(roots: tuple[Path, ...]) -> list[str]:
+    variants: list[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        for candidate in (root.resolve(strict=False), root):
+            for raw in (str(candidate), str(candidate).replace("\\", "/")):
+                cleaned = raw.rstrip("/\\")
+                if len(cleaned) > 1 and cleaned not in seen:
+                    seen.add(cleaned)
+                    variants.append(cleaned)
+    variants.sort(key=len, reverse=True)
+    return variants
+
+
+def _strip_roots_text(text: str, roots: tuple[Path, ...]) -> str:
+    cleaned = text
+    for variant in _root_variants(roots):
+        if variant in cleaned:
+            cleaned = cleaned.replace(variant + "/", "").replace(variant + "\\", "")
+            cleaned = cleaned.replace(variant, "[WORKSPACE]")
+    return cleaned
+
+
+def _strip_roots_recursive(value: Any, roots: tuple[Path, ...]) -> Any:
+    if not roots:
+        return value
+    if isinstance(value, dict):
+        return {
+            _strip_roots_text(str(k), roots): _strip_roots_recursive(v, roots)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_strip_roots_recursive(item, roots) for item in value]
+    if isinstance(value, str):
+        return _strip_roots_text(value, roots)
+    return value
+
+
+def _rel_path_from_roots(path: str | None, roots: tuple[Path, ...] = ()) -> str:
+    if not path:
+        return ""
+    stripped = _strip_roots_text(str(path), roots)
+    if stripped.startswith("[WORKSPACE]/"):
+        stripped = stripped.removeprefix("[WORKSPACE]/")
+    return _safe_rel_path(stripped)
+
+
+def _validate_rel_filter_path(path: str | None) -> str | None:
+    if path is None:
+        return None
+    normalized = path.replace("\\", "/").strip()
+    if not normalized or "\x00" in normalized:
+        raise MCPError(INVALID_PARAMS, "Parameter 'file_path' must be a valid relative path.")
+    parsed = PurePosixPath(normalized)
+    if parsed.is_absolute() or ":" in normalized.split("/", 1)[0] or ".." in parsed.parts:
+        raise MCPError(INVALID_PARAMS, "Parameter 'file_path' must be a repo-relative POSIX path.")
+    clean = normalize_rel_path(normalized)
+    if not clean or clean in {".", ".."} or clean.startswith("../"):
+        raise MCPError(INVALID_PARAMS, "Parameter 'file_path' must be a repo-relative POSIX path.")
+    return clean
+
+
+@asynccontextmanager
+async def _open_zip_workspace(
+    project: Project,
+) -> AsyncIterator[tuple[Path, tuple[Path, ...]] | None]:
+    if project.source_type != "zip":
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="shadowlens-mcp-src-") as src_tmp:
+        tmp_path = Path(src_tmp)
+        workspace_dir: Path | None = None
+        try:
+            async with open_project_zip(project.id, project.owner_id) as archive:
+                workspace_dir = await asyncio.to_thread(_extract_archive_file, archive, src_tmp)
+        except FileNotFoundError:
+            workspace_dir = None
+        except (ArchiveError, zipfile.BadZipFile, ValueError) as exc:
+            raise MCPError(
+                INVALID_PARAMS,
+                sanitize_mcp_text(f"Project ZIP archive is invalid: {exc}"),
+            ) from None
+        if workspace_dir is None:
+            yield None
+        else:
+            yield workspace_dir, (workspace_dir, tmp_path)
+
+
+async def _resolve_project_and_v2_task(
+    db: AsyncSession,
+    current_user: User,
+    project_id: str | None,
+    task_id: str | None,
+) -> tuple[Project, AgentTask | None]:
+    if not project_id and not task_id:
+        raise MCPError(INVALID_PARAMS, "Provide either 'project_id' or 'task_id'.")
+
+    if project_id is not None:
+        project = await _require_permission(db, project_id, current_user, ProjectPermission.VIEW)
+        if task_id is not None:
+            task = await db.get(AgentTask, task_id)
+            if task is None or task.project_id != project.id:
+                raise MCPError(NOT_FOUND, f"Agent task not found in project: {task_id}")
+            return project, task
+        stmt = (
+            select(AgentTask)
+            .where(AgentTask.project_id == project.id, AgentTask.engine_version == "v2")
+            .order_by(AgentTask.created_at.desc(), AgentTask.id.desc())
+            .limit(1)
+        )
+        task = (await db.execute(stmt)).scalars().first()
+        return project, task
+
+    assert task_id is not None
+    task = await db.get(AgentTask, task_id)
+    if task is None:
+        raise MCPError(NOT_FOUND, f"Agent task not found: {task_id}")
+    project = await _require_permission(db, task.project_id, current_user, ProjectPermission.VIEW)
+    return project, task
+
+
+async def _exec_shadowlens_project_map(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    project_id = _optional_str(args, "project_id")
+    task_id = _optional_str(args, "task_id")
+    project, task = await _resolve_project_and_v2_task(db, current_user, project_id, task_id)
+
+    repo_stats = task.repo_stats if task is not None and isinstance(task.repo_stats, dict) else {}
+    recon_model = (
+        repo_stats.get("recon_model") if isinstance(repo_stats.get("recon_model"), dict) else {}
+    )
+
+    raw_baseline = recon_model.get("baseline_project_map")
+    if not isinstance(raw_baseline, dict):
+        raw_baseline = (
+            repo_stats.get("baseline_project_map")
+            if isinstance(repo_stats.get("baseline_project_map"), dict)
+            else None
+        )
+    raw_project_map = (
+        repo_stats.get("project_map") if isinstance(repo_stats.get("project_map"), dict) else None
+    )
+    raw_reconciliation = (
+        repo_stats.get("entrypoint_reconciliation")
+        if isinstance(repo_stats.get("entrypoint_reconciliation"), dict)
+        else None
+    )
+    raw_flows = repo_stats.get("high_risk_flows")
+    high_risk_flows = list(raw_flows) if isinstance(raw_flows, list) else []
+
+    raw_anomalies = recon_model.get("business_logic_anomalies")
+    if not isinstance(raw_anomalies, list):
+        raw_anomalies = (
+            repo_stats.get("business_logic_anomalies")
+            if isinstance(repo_stats.get("business_logic_anomalies"), list)
+            else []
+        )
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "project_id": project.id,
+        "task_id": task.id if task is not None else None,
+        "task_status": task.status if task is not None else None,
+        "engine_version": task.engine_version if task is not None else None,
+        "has_project_map": bool(raw_baseline or raw_project_map),
+        "baseline_project_map": raw_baseline,
+        "project_map": raw_project_map,
+        "entrypoint_reconciliation": raw_reconciliation,
+        "high_risk_flows": high_risk_flows,
+        "business_logic_anomalies": list(raw_anomalies),
+    }
+
+
+def _trace_call_chain_sync(
+    workspace_dir: Path,
+    roots: tuple[Path, ...],
+    *,
+    symbol: str | None,
+    file_path: str | None,
+    entrypoint: str | None,
+    sink: str | None,
+    direction: str,
+    max_hops: int,
+    max_paths: int,
+) -> dict[str, Any]:
+    from app.services.audit_engine.call_chain_engine import CallSupergraph
+    from app.services.audit_engine.intelligence.indexer import CodeIndex
+
+    with CodeIndex(workspace_dir) as code_index:
+        code_index.build()
+        graph = CallSupergraph.from_code_index(code_index)
+
+        discovered_sinks = graph.discover_builtin_sinks(max_sinks=120)
+        target_sinks: list[dict[str, Any]] = []
+        if sink:
+            sink_q = sink.lower()
+            seen_sink_locs: set[tuple[str, int]] = set()
+            for item in discovered_sinks:
+                item_file = _rel_path_from_roots(item.get("file_path"), roots)
+                item_line = int(item.get("line") or 1)
+                enc = graph._enclosing_symbol(item_file, item_line)
+                haystacks = [
+                    str(item.get("pattern_id") or "").lower(),
+                    str(item.get("cwe_id") or "").lower(),
+                    item_file.lower(),
+                ]
+                if enc is not None:
+                    haystacks.extend((enc.name.lower(), enc.qualified_name.lower()))
+                if any(sink_q in text for text in haystacks if text):
+                    target_sinks.append(item)
+                    seen_sink_locs.add((item_file, item_line))
+
+            added_symbol_sinks = 0
+            for sym in graph.symbols.values():
+                if sym.kind not in {"function", "method", "route"}:
+                    continue
+                if (
+                    sink_q in sym.name.lower()
+                    or sink_q in sym.qualified_name.lower()
+                    or sink_q in sym.file_path.lower()
+                ):
+                    loc = (sym.file_path, sym.line_start)
+                    if loc not in seen_sink_locs:
+                        seen_sink_locs.add(loc)
+                        target_sinks.append(
+                            {
+                                "file_path": sym.file_path,
+                                "line": sym.line_start,
+                                "pattern_id": f"symbol:{sym.qualified_name}",
+                                "cwe_id": None,
+                                "severity": "medium",
+                            }
+                        )
+                        added_symbol_sinks += 1
+                        if added_symbol_sinks >= 30:
+                            break
+        else:
+            target_sinks = discovered_sinks
+
+        extra_entrypoints: list[str] = []
+        ep_q = entrypoint.lower() if entrypoint else None
+        if ep_q:
+            for sid, sym in graph.symbols.items():
+                if sym.kind not in {"function", "method", "route"}:
+                    continue
+                if (
+                    ep_q in sym.name.lower()
+                    or ep_q in sym.qualified_name.lower()
+                    or ep_q in sym.file_path.lower()
+                ):
+                    extra_entrypoints.append(sid)
+
+        raw_chains = graph.trace_multi_hop_chains(
+            entrypoints=extra_entrypoints,
+            sinks=target_sinks,
+            max_hops=max_hops,
+            max_chains=max(max_paths * 3, 60),
+        )
+
+        sym_q = symbol.lower() if symbol else None
+        filtered_chains = []
+        for chain in raw_chains:
+            if ep_q:
+                ep_match = (
+                    ep_q in (chain.entrypoint_label or "").lower()
+                    or ep_q in (chain.entrypoint_file or "").lower()
+                    or (
+                        bool(chain.hops)
+                        and (
+                            ep_q in str(chain.hops[0].get("symbol") or "").lower()
+                            or ep_q in str(chain.hops[0].get("file_path") or "").lower()
+                        )
+                    )
+                )
+                if not ep_match:
+                    continue
+            if sym_q:
+                hop_match = any(
+                    (
+                        sym_q in str(hop.get("symbol") or "").lower()
+                        or sym_q in str(hop.get("file_path") or "").lower()
+                    )
+                    and (
+                        file_path is None
+                        or _rel_path_from_roots(hop.get("file_path"), roots) == file_path
+                    )
+                    for hop in chain.hops
+                )
+                if not hop_match:
+                    continue
+            elif file_path is not None:
+                if file_path not in {_rel_path_from_roots(f, roots) for f in chain.files}:
+                    continue
+            filtered_chains.append(chain)
+
+        serialized_paths: list[dict[str, Any]] = []
+        for chain in filtered_chains[:max_paths]:
+            serialized_paths.append(
+                {
+                    "kind": "entrypoint_to_sink",
+                    "chain_id": chain.chain_id,
+                    "entrypoint": _strip_roots_text(chain.entrypoint_label, roots),
+                    "entrypoint_file": _rel_path_from_roots(chain.entrypoint_file, roots),
+                    "sink": _strip_roots_text(chain.sink_label, roots),
+                    "sink_file": _rel_path_from_roots(chain.sink_file, roots),
+                    "sink_line": chain.sink_line,
+                    "hop_count": chain.hop_count,
+                    "severity": chain.severity,
+                    "pattern_id": chain.pattern_id,
+                    "cwe_id": chain.cwe_id,
+                    "edge_kinds": list(chain.edge_kinds),
+                    "files": [_rel_path_from_roots(f, roots) for f in chain.files],
+                    "hops": [
+                        {
+                            "symbol": _strip_roots_text(str(hop.get("symbol") or ""), roots),
+                            "file_path": _rel_path_from_roots(hop.get("file_path"), roots),
+                            "line": hop.get("line"),
+                            "line_start": hop.get("line_start"),
+                            "line_end": hop.get("line_end"),
+                            "edge_kind": hop.get("edge_kind"),
+                        }
+                        for hop in chain.hops
+                    ],
+                    "guards_along_chain": [
+                        {
+                            "file_path": _rel_path_from_roots(g.get("file_path"), roots),
+                            "line": g.get("line"),
+                            "symbol": _strip_roots_text(str(g.get("symbol") or ""), roots),
+                            "kind": g.get("kind"),
+                            "detail": _strip_roots_text(str(g.get("detail") or ""), roots),
+                        }
+                        for g in chain.guards_along_chain
+                    ],
+                }
+            )
+
+        symbol_trace: dict[str, Any] | None = None
+        total_paths = len(filtered_chains)
+        if symbol:
+            raw_trace = graph.trace_symbol(
+                symbol,
+                file_path=file_path,
+                direction=direction,  # type: ignore[arg-type]
+                max_hops=max_hops,
+                max_nodes=80,
+            )
+            trace_paths = [
+                [_strip_roots_text(step, roots) for step in path_steps]
+                for path_steps in (raw_trace.get("paths") or [])[:max_paths]
+            ]
+            symbol_trace = _strip_roots_recursive(
+                {
+                    "found": bool(raw_trace.get("found")),
+                    "root": raw_trace.get("root"),
+                    "nodes": raw_trace.get("nodes") or [],
+                    "edges": raw_trace.get("edges") or [],
+                    "paths": trace_paths,
+                    "edge_kinds": raw_trace.get("edge_kinds") or [],
+                    "guards": raw_trace.get("guards") or [],
+                    "truncated": bool(raw_trace.get("truncated")),
+                },
+                roots,
+            )
+            if not serialized_paths and trace_paths:
+                serialized_paths = [
+                    {
+                        "kind": "symbol_path",
+                        "hop_count": len(steps),
+                        "steps": steps,
+                    }
+                    for steps in trace_paths[:max_paths]
+                ]
+                total_paths = len(raw_trace.get("paths") or [])
+
+        return _strip_roots_recursive(
+            {
+                "source_available": True,
+                "mode": "symbol" if symbol else "entrypoint_to_sink",
+                "filters": {
+                    "symbol": symbol,
+                    "file_path": file_path,
+                    "entrypoint": entrypoint,
+                    "sink": sink,
+                    "direction": direction,
+                    "max_hops": max_hops,
+                    "max_paths": max_paths,
+                },
+                "graph_stats": {
+                    "symbols": len(graph.symbols),
+                    "entrypoints": len(graph.entrypoints),
+                    "sinks_discovered": len(discovered_sinks),
+                },
+                "total_paths": total_paths,
+                "returned": len(serialized_paths),
+                "paths": serialized_paths,
+                "symbol_trace": symbol_trace,
+            },
+            roots,
+        )
+
+
+async def _exec_shadowlens_trace_call_chain(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    project_id = _require_str(args, "project_id")
+    symbol = _optional_str(args, "symbol", max_len=200)
+    file_path = _validate_rel_filter_path(_optional_str(args, "file_path", max_len=500))
+    entrypoint = _optional_str(args, "entrypoint", max_len=200)
+    sink = _optional_str(args, "sink", max_len=200)
+    direction = _optional_str(args, "direction", max_len=16) or "both"
+    if direction not in _VALID_TRACE_DIRECTIONS:
+        raise MCPError(INVALID_PARAMS, f"Invalid direction: {direction}")
+    max_hops = _optional_int(args, "max_hops", default=6, minimum=1, maximum=12)
+    max_paths = _optional_int(args, "max_paths", default=20, minimum=1, maximum=50)
+
+    project = await _require_permission(db, project_id, current_user, ProjectPermission.VIEW)
+
+    async with _open_zip_workspace(project) as opened:
+        if opened is None:
+            reason = (
+                "Project ZIP archive is not available."
+                if project.source_type == "zip"
+                else (
+                    "Call-chain ZIP analysis requires a ZIP archive "
+                    f"(project source_type='{project.source_type}')."
+                )
+            )
+            return {
+                "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+                "project_id": project.id,
+                "source_available": False,
+                "reason": reason,
+                "mode": "unavailable",
+                "filters": {
+                    "symbol": symbol,
+                    "file_path": file_path,
+                    "entrypoint": entrypoint,
+                    "sink": sink,
+                    "direction": direction,
+                    "max_hops": max_hops,
+                    "max_paths": max_paths,
+                },
+                "graph_stats": {"symbols": 0, "entrypoints": 0, "sinks_discovered": 0},
+                "total_paths": 0,
+                "returned": 0,
+                "paths": [],
+                "symbol_trace": None,
+            }
+
+        workspace_dir, roots = opened
+        try:
+            result = await asyncio.to_thread(
+                _trace_call_chain_sync,
+                workspace_dir,
+                roots,
+                symbol=symbol,
+                file_path=file_path,
+                entrypoint=entrypoint,
+                sink=sink,
+                direction=direction,
+                max_hops=max_hops,
+                max_paths=max_paths,
+            )
+        except Exception as exc:
+            raise MCPError(
+                -32603,
+                sanitize_mcp_text(_strip_roots_text(f"Failed to trace call chain: {exc}", roots)),
+            ) from None
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "project_id": project.id,
+        **result,
+    }
+
+
+def _normalize_sca_entry(item: dict[str, Any], roots: tuple[Path, ...] = ()) -> dict[str, Any]:
+    reachability = str(item.get("reachability") or "unreachable").strip().lower()
+    if reachability not in _REACHABILITY_RANK:
+        reachability = "unreachable"
+    raw_evidence = item.get("reachability_evidence")
+    evidence = (
+        [_strip_roots_text(str(ref), roots) for ref in raw_evidence if str(ref).strip()]
+        if isinstance(raw_evidence, list)
+        else []
+    )
+    return {
+        "id": str(item.get("id") or ""),
+        "ecosystem": str(item.get("ecosystem") or ""),
+        "package": str(item.get("package") or ""),
+        "installed_version": str(item.get("installed_version") or ""),
+        "fixed_version": str(item.get("fixed_version") or ""),
+        "severity": normalize_severity(item.get("severity")),
+        "cvss": item.get("cvss"),
+        "cwe_ids": list(item.get("cwe_ids") or ()),
+        "manifest_path": _rel_path_from_roots(item.get("manifest_path"), roots),
+        "summary": _strip_roots_text(str(item.get("summary") or ""), roots),
+        "remediation": _strip_roots_text(str(item.get("remediation") or ""), roots),
+        "reachability": reachability,
+        "reachability_evidence": evidence,
+        "reachability_reason": _strip_roots_text(str(item.get("reachability_reason") or ""), roots),
+    }
+
+
+def _live_reachable_sca_sync(
+    workspace_dir: Path,
+    roots: tuple[Path, ...],
+) -> list[dict[str, Any]]:
+    from app.services.audit_engine.call_chain_engine import CallSupergraph
+    from app.services.audit_engine.intelligence.indexer import CodeIndex
+    from app.services.audit_engine.reachable_sca import classify_cve_reachability
+    from app.services.audit_engine.vuln_db.scanner import scan_dependencies_offline
+    from app.services.audit_engine.vuln_db.store import OfflineVulnDbStore
+
+    raw_cves = scan_dependencies_offline(workspace_dir, store=OfflineVulnDbStore())
+    if not raw_cves:
+        return []
+
+    with CodeIndex(workspace_dir) as code_index:
+        code_index.build()
+        graph = CallSupergraph.from_code_index(code_index)
+        classified = classify_cve_reachability(
+            workspace_dir,
+            raw_cves,
+            code_index=code_index,
+            call_supergraph=graph,
+        )
+
+    normalized = [_normalize_sca_entry(item, roots) for item in classified]
+    normalized.sort(
+        key=lambda item: (
+            -_REACHABILITY_RANK.get(item["reachability"], 0),
+            _SEVERITY_RANK.get(item["severity"], 5),
+            -(float(item["cvss"]) if isinstance(item.get("cvss"), (int, float)) else 0.0),
+            item["id"],
+        )
+    )
+    return normalized
+
+
+async def _exec_shadowlens_reachable_sca(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    project_id = _optional_str(args, "project_id")
+    task_id = _optional_str(args, "task_id")
+    reachability_filter = _optional_str(args, "reachability", max_len=32)
+    if reachability_filter is not None:
+        reachability_filter = reachability_filter.lower()
+        if reachability_filter not in _REACHABILITY_RANK:
+            raise MCPError(INVALID_PARAMS, f"Invalid reachability filter: {reachability_filter}")
+    live_refresh = _optional_bool(args, "live_refresh", default=False)
+    limit = _optional_int(args, "limit", default=50, minimum=1, maximum=100, clamp_max=True)
+
+    project, task = await _resolve_project_and_v2_task(db, current_user, project_id, task_id)
+    repo_stats = task.repo_stats if task is not None and isinstance(task.repo_stats, dict) else {}
+    recon_model = (
+        repo_stats.get("recon_model") if isinstance(repo_stats.get("recon_model"), dict) else None
+    )
+    persisted_cves = (
+        recon_model.get("dependency_cves")
+        if recon_model is not None and isinstance(recon_model.get("dependency_cves"), list)
+        else None
+    )
+
+    source = "persisted_recon"
+    source_available = True
+    reason: str | None = None
+    all_cves: list[dict[str, Any]] = []
+
+    if not live_refresh and persisted_cves is not None:
+        all_cves = [_normalize_sca_entry(item) for item in persisted_cves if isinstance(item, dict)]
+    else:
+        source = "live_zip_refresh"
+        async with _open_zip_workspace(project) as opened:
+            if opened is None:
+                source = "unavailable"
+                source_available = False
+                reason = (
+                    "Project ZIP archive is not available for live Reachable SCA refresh."
+                    if project.source_type == "zip"
+                    else (
+                        "Live Reachable SCA refresh requires a ZIP archive "
+                        f"(project source_type='{project.source_type}')."
+                    )
+                )
+            else:
+                workspace_dir, roots = opened
+                try:
+                    all_cves = await asyncio.to_thread(
+                        _live_reachable_sca_sync, workspace_dir, roots
+                    )
+                except Exception as exc:
+                    raise MCPError(
+                        -32603,
+                        sanitize_mcp_text(
+                            _strip_roots_text(f"Failed to run Reachable SCA: {exc}", roots)
+                        ),
+                    ) from None
+
+    summary = {
+        "total": len(all_cves),
+        "reachable": sum(1 for item in all_cves if item["reachability"] == "reachable"),
+        "imported_only": sum(1 for item in all_cves if item["reachability"] == "imported_only"),
+        "unreachable": sum(1 for item in all_cves if item["reachability"] == "unreachable"),
+    }
+    filtered = (
+        [item for item in all_cves if item["reachability"] == reachability_filter]
+        if reachability_filter is not None
+        else all_cves
+    )
+    returned_cves = filtered[:limit]
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "project_id": project.id,
+        "task_id": task.id if task is not None else None,
+        "source": source,
+        "source_available": source_available,
+        "reason": reason,
+        "summary": summary,
+        "returned": len(returned_cves),
+        "cves": returned_cves,
+    }
+
+
+async def _exec_shadowlens_variant_sweep(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    from app.services.audit_engine.variant_sweeper import (
+        derive_variant_pattern,
+        sweep_workspace_variants,
+        validate_custom_pattern,
+    )
+
+    project_id = _optional_str(args, "project_id")
+    finding_id = _optional_str(args, "finding_id")
+    custom_pattern = _optional_str(args, "pattern", max_len=256)
+    target_project_ids = _optional_str_list(
+        args, "target_project_ids", max_items=_MAX_VARIANT_SIBLING_PROJECTS
+    )
+    include_sibling_projects = _optional_bool(args, "include_sibling_projects", default=False)
+    max_matches = _optional_int(args, "max_matches", default=50, minimum=1, maximum=100)
+
+    if not finding_id and not custom_pattern:
+        raise MCPError(INVALID_PARAMS, "Provide either 'finding_id' or 'pattern'.")
+    if not finding_id and not project_id and not target_project_ids:
+        raise MCPError(
+            INVALID_PARAMS,
+            "Provide 'project_id' or 'target_project_ids' when 'finding_id' is omitted.",
+        )
+
+    origin_project: Project | None = None
+    origin_file_path: str | None = None
+    origin_line_start: int | None = None
+    origin_line_end: int | None = None
+
+    if project_id is not None:
+        origin_project = await _require_permission(
+            db, project_id, current_user, ProjectPermission.VIEW
+        )
+
+    if finding_id is not None:
+        row = (
+            await db.execute(
+                select(AgentFinding, AgentTask.project_id)
+                .join(AgentTask, AgentTask.id == AgentFinding.task_id)
+                .where(AgentFinding.id == finding_id)
+            )
+        ).first()
+        if row is None:
+            raise MCPError(NOT_FOUND, f"Finding not found: {finding_id}")
+        finding, finding_project_id = row
+        if origin_project is not None and finding_project_id != origin_project.id:
+            raise MCPError(NOT_FOUND, f"Finding not found in project: {finding_id}")
+        if origin_project is None:
+            origin_project = await _require_permission(
+                db, finding_project_id, current_user, ProjectPermission.VIEW
+            )
+        try:
+            pattern_used, is_ast_grep = derive_variant_pattern(finding, custom_pattern)
+        except ValueError as exc:
+            raise MCPError(INVALID_PARAMS, str(exc)) from None
+        origin_file_path = finding.file_path
+        origin_line_start = finding.line_start
+        origin_line_end = finding.line_end
+    else:
+        assert custom_pattern is not None
+        try:
+            pattern_used, is_ast_grep = validate_custom_pattern(custom_pattern)
+        except ValueError as exc:
+            raise MCPError(INVALID_PARAMS, str(exc)) from None
+
+    target_projects: list[Project] = []
+    seen_targets: set[str] = set()
+
+    if target_project_ids is not None:
+        for tid in target_project_ids:
+            proj = await _require_permission(db, tid, current_user, ProjectPermission.VIEW)
+            if proj.id not in seen_targets:
+                seen_targets.add(proj.id)
+                target_projects.append(proj)
+    elif origin_project is not None:
+        seen_targets.add(origin_project.id)
+        target_projects.append(origin_project)
+
+    if include_sibling_projects:
+        sibling_filters = [
+            accessible_projects_filter(current_user, scope="all"),
+            Project.is_active.is_(True),
+        ]
+        if seen_targets:
+            sibling_filters.append(Project.id.not_in(seen_targets))
+        sibling_rows = (
+            (
+                await db.execute(
+                    select(Project)
+                    .where(*sibling_filters)
+                    .order_by(Project.updated_at.desc(), Project.id.asc())
+                    .limit(_MAX_VARIANT_SIBLING_PROJECTS)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for sibling in sibling_rows:
+            try:
+                verified, _ = await require_project_permission(
+                    db, sibling.id, current_user, ProjectPermission.VIEW
+                )
+            except HTTPException:
+                continue
+            if verified.id not in seen_targets:
+                seen_targets.add(verified.id)
+                target_projects.append(verified)
+
+    origin_project_id = origin_project.id if origin_project is not None else ""
+    all_matches: list[dict[str, Any]] = []
+    scanned_projects: list[str] = []
+    skipped_projects: list[str] = []
+    engine_used = "regex_index"
+
+    for target in target_projects:
+        async with _open_zip_workspace(target) as opened:
+            if opened is None:
+                skipped_projects.append(target.id)
+                continue
+            workspace_dir, roots = opened
+            try:
+                engine_name, raw_matches = await asyncio.to_thread(
+                    sweep_workspace_variants,
+                    workspace_dir,
+                    pattern=pattern_used,
+                    is_ast_grep_pattern=is_ast_grep,
+                    project_id=target.id,
+                    project_name=target.name,
+                    origin_project_id=origin_project_id,
+                    origin_file_path=origin_file_path,
+                    origin_line_start=origin_line_start,
+                    origin_line_end=origin_line_end,
+                    max_matches=max_matches,
+                )
+            except Exception as exc:
+                raise MCPError(
+                    -32603,
+                    sanitize_mcp_text(_strip_roots_text(f"Variant sweep failed: {exc}", roots)),
+                ) from None
+            scanned_projects.append(target.id)
+            if engine_name == "ast_grep":
+                engine_used = "ast_grep"
+            for match in raw_matches:
+                all_matches.append(
+                    {
+                        "project_id": match.project_id,
+                        "project_name": match.project_name,
+                        "file_path": _rel_path_from_roots(match.file_path, roots),
+                        "line_start": match.line_start,
+                        "line_end": match.line_end,
+                        "snippet": _strip_roots_text(match.snippet, roots),
+                        "score": match.score,
+                    }
+                )
+
+    all_matches.sort(
+        key=lambda item: (
+            -float(item["score"]),
+            item["project_id"] != origin_project_id,
+            item["file_path"],
+            int(item["line_start"]),
+        )
+    )
+    capped = all_matches[:max_matches]
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "origin_project_id": origin_project_id or None,
+        "finding_id": finding_id,
+        "pattern_used": pattern_used,
+        "engine": engine_used,
+        "projects_scanned": scanned_projects,
+        "projects_skipped": skipped_projects,
+        "total_matches": len(all_matches),
+        "returned": len(capped),
+        "matches": capped,
+    }
+
+
 async def execute_tool_payload(
     name: str,
     arguments: dict[str, Any] | None,
     db: AsyncSession,
     current_user: User,
 ) -> dict[str, Any]:
-    """Execute one of the 7 allowlisted tools and return its sanitized dict payload."""
+    """Execute one of the 11 allowlisted tools and return its sanitized dict payload."""
     if arguments is None:
         args: dict[str, Any] = {}
     elif isinstance(arguments, dict):
@@ -1077,6 +2042,14 @@ async def execute_tool_payload(
         payload = await _exec_get_engine_health()
     elif name == "submit_finding_review":
         payload = await _exec_submit_finding_review(args, db, current_user)
+    elif name == "shadowlens_project_map":
+        payload = await _exec_shadowlens_project_map(args, db, current_user)
+    elif name == "shadowlens_trace_call_chain":
+        payload = await _exec_shadowlens_trace_call_chain(args, db, current_user)
+    elif name == "shadowlens_reachable_sca":
+        payload = await _exec_shadowlens_reachable_sca(args, db, current_user)
+    elif name == "shadowlens_variant_sweep":
+        payload = await _exec_shadowlens_variant_sweep(args, db, current_user)
     else:
         raise MCPError(INVALID_PARAMS, f"Unknown tool: {name}")
 

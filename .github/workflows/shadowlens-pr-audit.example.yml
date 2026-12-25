@@ -1,0 +1,266 @@
+name: ShadowLens PR Audit Bot (Example)
+
+"on":
+  pull_request:
+    branches: [main, master]
+  workflow_call:
+    inputs:
+      project_id:
+        description: ShadowLens project ID to audit
+        required: true
+        type: string
+      baseline_task_id:
+        description: Optional baseline task ID for PR regression diff
+        required: false
+        type: string
+        default: ""
+      fail_on:
+        description: Comma-separated severities that fail the PR regression gate
+        required: false
+        type: string
+        default: "critical,high"
+      max_count:
+        description: Maximum allowed newly introduced findings matching fail_on
+        required: false
+        type: number
+        default: 0
+      audit_profile:
+        description: ShadowLens audit depth profile (quick, standard, deep)
+        required: false
+        type: string
+        default: "standard"
+      shadowlens_url:
+        description: ShadowLens API base URL (overrides vars.SHADOWLENS_URL)
+        required: false
+        type: string
+        default: ""
+    secrets:
+      SHADOWLENS_TOKEN:
+        description: ShadowLens API Bearer token
+        required: true
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: ShadowLens project ID to audit
+        required: true
+        type: string
+      baseline_task_id:
+        description: Optional baseline task ID for diff comparison
+        required: false
+        type: string
+        default: ""
+      fail_on:
+        description: Comma-separated severities that fail the gate
+        required: false
+        type: string
+        default: "critical,high"
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  shadowlens-pr-audit:
+    name: ShadowLens Security Diff & SARIF Gate
+    runs-on: ubuntu-latest
+    env:
+      SHADOWLENS_URL: ${{ inputs.shadowlens_url || vars.SHADOWLENS_URL }}
+      SHADOWLENS_TOKEN: ${{ secrets.SHADOWLENS_TOKEN }}
+      PROJECT_ID: ${{ inputs.project_id || vars.SHADOWLENS_PROJECT_ID }}
+      BASELINE_TASK_ID: ${{ inputs.baseline_task_id || '' }}
+      FAIL_ON: ${{ inputs.fail_on || 'critical,high' }}
+      MAX_COUNT: ${{ inputs.max_count || 0 }}
+      AUDIT_PROFILE: ${{ inputs.audit_profile || 'standard' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ShadowLens CLI runtime
+        working-directory: backend
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -e .
+
+      - name: Run ShadowLens PR Audit & Export SARIF
+        id: audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          DIFF_BASE="${GITHUB_BASE_REF:-main}"
+          python3 scripts/shadowlens_cli.py audit \
+            --project-id "$PROJECT_ID" \
+            --profile "$AUDIT_PROFILE" \
+            --branch "$BRANCH" \
+            --diff-base "$DIFF_BASE" \
+            --sarif-out shadowlens.sarif \
+            --json > shadowlens-task.json
+          TASK_ID="$(python3 -c 'import json; print(json.load(open("shadowlens-task.json"))["id"])')"
+          echo "task_id=${TASK_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Regression Diff & Offline SARIF Gate
+        id: gate
+        env:
+          TASK_ID: ${{ steps.audit.outputs.task_id }}
+        shell: bash
+        run: |
+          set +e
+          DIFF_ARGS=(
+            diff
+            --task-id "$TASK_ID"
+            --fail-on "$FAIL_ON"
+            --max-count "$MAX_COUNT"
+            --summary-md shadowlens-diff-summary.md
+            --json
+          )
+          if [ -n "$BASELINE_TASK_ID" ]; then
+            DIFF_ARGS+=(--baseline-task-id "$BASELINE_TASK_ID")
+          fi
+          python3 scripts/shadowlens_cli.py "${DIFF_ARGS[@]}" > shadowlens-diff.json
+          DIFF_EXIT=$?
+
+          python3 scripts/shadowlens_cli.py sarif shadowlens.sarif \
+            --fail-on "$FAIL_ON" \
+            --max-count "$MAX_COUNT" \
+            --summary-md shadowlens-sarif-summary.md \
+            --json > shadowlens-sarif-gate.json
+          SARIF_EXIT=$?
+
+          echo "diff_exit=${DIFF_EXIT}" >> "$GITHUB_OUTPUT"
+          echo "sarif_exit=${SARIF_EXIT}" >> "$GITHUB_OUTPUT"
+          if [ "$DIFF_EXIT" -eq 0 ] && [ "$SARIF_EXIT" -eq 0 ]; then
+            echo "gate_status=PASS" >> "$GITHUB_OUTPUT"
+          else
+            echo "gate_status=FAIL" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Render Sticky PR Audit Summary
+        if: always()
+        env:
+          GATE_STATUS: ${{ steps.gate.outputs.gate_status }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          def load_json(path: str) -> dict:
+              p = Path(path)
+              return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+          task = load_json("shadowlens-task.json")
+          diff = load_json("shadowlens-diff.json")
+          sarif_gate = load_json("shadowlens-sarif-gate.json")
+          repo_stats = task.get("repo_stats") if isinstance(task.get("repo_stats"), dict) else {}
+          recon = repo_stats.get("recon_model") if isinstance(repo_stats.get("recon_model"), dict) else {}
+          recon_summary = recon.get("summary") if isinstance(recon.get("summary"), dict) else {}
+          high_risk_flows = repo_stats.get("high_risk_flows") if isinstance(repo_stats.get("high_risk_flows"), list) else []
+          candidate_paths = recon.get("candidate_paths") if isinstance(recon.get("candidate_paths"), list) else []
+
+          counts = sarif_gate.get("severity_counts") or {
+              "critical": task.get("critical_count", 0),
+              "high": task.get("high_count", 0),
+              "medium": task.get("medium_count", 0),
+              "low": task.get("low_count", 0),
+              "info": 0,
+          }
+          diff_summary = diff.get("summary") if isinstance(diff.get("summary"), dict) else {}
+          gate_status = os.environ.get("GATE_STATUS") or "FAIL"
+          fail_on = os.environ.get("FAIL_ON", "critical,high")
+          max_count = os.environ.get("MAX_COUNT", "0")
+
+          lines = [
+              "<!-- shadowlens-pr-audit-bot -->",
+              f"## ShadowLens PR Audit Bot: {gate_status}",
+              "",
+              f"- **Task ID**: `{task.get('id', 'n/a')}` (`{task.get('status', 'unknown')}`)",
+              f"- **Regression Gate**: `{gate_status}` (fail on `{fail_on}`, max `{max_count}`)",
+              "",
+              "### Severity Summary",
+              "| Critical | High | Medium | Low | Info | New | Fixed | Persistent |",
+              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+              (
+                  f"| {counts.get('critical', 0)} | {counts.get('high', 0)} | "
+                  f"{counts.get('medium', 0)} | {counts.get('low', 0)} | {counts.get('info', 0)} | "
+                  f"{diff_summary.get('new_count', 0)} | {diff_summary.get('fixed_count', 0)} | "
+                  f"{diff_summary.get('persistent_count', 0)} |"
+              ),
+              "",
+              "### Reachable SCA Summary",
+              (
+                  f"- **Reachable**: `{recon_summary.get('reachable_cves_count', 0)}` | "
+                  f"**Imported Only**: `{recon_summary.get('imported_only_cves_count', 0)}` | "
+                  f"**Unreachable**: `{recon_summary.get('unreachable_cves_count', 0)}`"
+              ),
+              "",
+              "### Attack Chains & High-Risk Flows",
+              f"- **Traced Candidate Attack Chains**: `{recon_summary.get('candidate_paths_count', len(candidate_paths))}`",
+          ]
+          for flow in high_risk_flows[:5]:
+              lines.append(f"- {flow}")
+
+          diff_md = Path("shadowlens-diff-summary.md")
+          if diff_md.exists():
+              lines.extend(["", "<details><summary>Diff Gate Details</summary>", "", diff_md.read_text(encoding="utf-8").strip(), "", "</details>"])
+
+          Path("shadowlens-pr-comment.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Post or Update Sticky PR Comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- shadowlens-pr-audit-bot -->";
+            const body = fs.readFileSync("shadowlens-pr-comment.md", "utf8");
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('shadowlens.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: shadowlens.sarif
+          category: shadowlens-pr-audit
+
+      - name: Enforce PR Regression Gate
+        env:
+          DIFF_EXIT: ${{ steps.gate.outputs.diff_exit }}
+          SARIF_EXIT: ${{ steps.gate.outputs.sarif_exit }}
+        shell: bash
+        run: |
+          if [ "$DIFF_EXIT" != "0" ] || [ "$SARIF_EXIT" != "0" ]; then
+            echo "ShadowLens PR regression gate failed (diff=${DIFF_EXIT}, sarif=${SARIF_EXIT})." >&2
+            exit 2
+          fi

@@ -1648,7 +1648,16 @@ class AuditOrchestrator:
             project_key=project_key,
         )
         for sym_key, mem_rec in hydrated_summaries.items():
-            if sym_key not in summaries or getattr(summaries[sym_key], "tier", None) != "llm":
+            fresh = summaries.get(sym_key)
+            if fresh is None:
+                summaries[sym_key] = mem_rec
+                continue
+            if (
+                getattr(fresh, "tier", None) != "llm"
+                and getattr(mem_rec, "content_sha256", "") == getattr(fresh, "content_sha256", "")
+                and getattr(mem_rec, "callee_summary_sha256", "")
+                == getattr(fresh, "callee_summary_sha256", "")
+            ):
                 summaries[sym_key] = mem_rec
         if (
             allow_llm_summaries
@@ -1685,9 +1694,16 @@ class AuditOrchestrator:
 
             await asyncio.gather(*(_run_summary(idx, rec) for idx, rec in enumerate(ambiguous)))
         self.compositional_summaries = summaries
-        hydrated_keys = set(hydrated_summaries)
         for key, rec in summaries.items():
-            if key in hydrated_keys and await self.board.get_function_summary(key) is not None:
+            hydrated_rec = hydrated_summaries.get(key)
+            if (
+                hydrated_rec is not None
+                and getattr(hydrated_rec, "content_sha256", "")
+                == getattr(rec, "content_sha256", "")
+                and getattr(hydrated_rec, "callee_summary_sha256", "")
+                == getattr(rec, "callee_summary_sha256", "")
+                and await self.board.get_function_summary(key) is not None
+            ):
                 continue
             await self.board.put_function_summary(rec.to_blackboard_summary())
 
