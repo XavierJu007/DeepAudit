@@ -102,6 +102,23 @@ def is_recoverable_error(error: BaseException | str) -> bool:
     )
 
 
+_CONTEXT_POISONING_ERROR_RE = re.compile(
+    r"reasoning_loop|empty_reasoning_reply|"
+    r"推理陷入(?:复读|了)循环|重复同一段|停止循环的回复|"
+    r"repetitive\s+reasoning|reasoning\s+loop|looping\s+response|"
+    r"全部消耗在推理过程|whole\s+output\s+spent\s+on\s+reasoning|"
+    r"empty\s+reply|Model returned an empty final answer|Incomplete model turn \(length\)",
+    re.IGNORECASE,
+)
+
+
+def is_context_poisoning_error(error: BaseException | str | None) -> bool:
+    """Return True when replaying the same conversation checkpoint is likely to re-trigger the same loop or empty reply."""
+    if not error:
+        return False
+    return bool(_CONTEXT_POISONING_ERROR_RE.search(str(error)))
+
+
 class TokenTotals(BaseModel):
     prompt_tokens: int = Field(0, ge=0)
     cached_tokens: int = Field(0, ge=0)

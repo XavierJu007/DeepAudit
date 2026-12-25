@@ -1727,15 +1727,37 @@ def _should_auto_resume_partial(
     unfinished_slices = [
         s for s in pipeline_result.slices if s.status in {"failed", "running", "pending"}
     ]
-    unfinished_reviews = [
+    unfinished_critics = [
         f
         for f in pipeline_result.findings
         if getattr(f, "hard_gate_passed", False) and getattr(f, "critic_verdict", None) is None
     ]
-    if not unfinished_slices and not unfinished_reviews:
+    verifier_failed = any(
+        n.role == "verifier" and n.status in {"failed", "max_iterations"}
+        for n in pipeline_result.agent_nodes
+    )
+    unfinished_verifiers = (
+        [
+            f
+            for f in pipeline_result.findings
+            if getattr(f, "critic_verdict", None) in {"accepted", "downgraded"}
+            and getattr(f, "verification_status", None) in {None, "", "unverified"}
+        ]
+        if verifier_failed
+        else []
+    )
+    if not unfinished_slices and not unfinished_critics and not unfinished_verifiers:
         return False, 0, ()
-    sig = tuple(sorted(s.slice_id for s in unfinished_slices))
-    return True, len(unfinished_slices), sig
+    sig = tuple(
+        sorted(
+            [
+                *(f"slice:{s.slice_id}" for s in unfinished_slices),
+                *(f"critic:{f.finding_id}" for f in unfinished_critics),
+                *(f"verifier:{f.finding_id}" for f in unfinished_verifiers),
+            ]
+        )
+    )
+    return True, len(sig), sig
 
 
 async def _authorized_worker_project(
@@ -2049,7 +2071,19 @@ async def run_v2_task_worker(
                 )
                 if not should_resume:
                     break
-                completed_now = sum(1 for s in pipeline_result.slices if s.status == "completed")
+                completed_now = (
+                    sum(1 for s in pipeline_result.slices if s.status == "completed")
+                    + sum(
+                        1
+                        for f in pipeline_result.findings
+                        if getattr(f, "critic_verdict", None) is not None
+                    )
+                    + sum(
+                        1
+                        for f in pipeline_result.findings
+                        if getattr(f, "verification_status", None) in {"confirmed", "inconclusive"}
+                    )
+                )
                 if (
                     last_failed_signature is not None
                     and failed_sig == last_failed_signature
@@ -2085,6 +2119,11 @@ async def run_v2_task_worker(
                         None,
                     )
                     await db.commit()
+                resume_label = (
+                    "未完成切片/任务项"
+                    if any(item.startswith("slice:") for item in failed_sig)
+                    else "未完成复核/验证项"
+                )
                 await bus.publish(
                     RuntimeEvent(
                         task_id=task_id,
@@ -2093,7 +2132,7 @@ async def run_v2_task_worker(
                         phase="hunting",
                         event_type="warning",
                         message=(
-                            f"检测到 {remaining} 个未完成切片（可恢复中断），"
+                            f"检测到 {remaining} 个{resume_label}（可恢复中断），"
                             f"正在从最近检查点自动续跑 ({auto_resume_rounds}/{max_auto_resume_rounds})..."
                         ),
                     )

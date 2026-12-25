@@ -83,7 +83,7 @@ from ..runtime import (
     RuntimeEvent,
     TaskEventBus,
 )
-from ..runtime.gateway import is_recoverable_error
+from ..runtime.gateway import is_context_poisoning_error, is_recoverable_error
 from ..runtime.loop import blackboard_arguments
 from ..runtime.tool_protocol import BaseAuditTool, ToolExecutionResult
 from ..sandbox import PersistentSandbox, SandboxImageRouter, SandboxSpec
@@ -1840,14 +1840,86 @@ class AuditOrchestrator:
                 pending_tools=legacy_tools,
             )
 
+        async def execute_fresh_depoisoned(prior_error: str):
+            nonlocal runner
+            fresh_context = ContextManager(
+                system_prompt,
+                json.dumps(task, ensure_ascii=False),
+                max_context_tokens=48_000,
+                recent_turns=3 if role == ModelRole.HUNTER else 4,
+                max_inline_chars=MAX_INLINE_CHARS,
+                max_inline_lines=MAX_INLINE_LINES,
+            )
+            recovery_notice = (
+                "[系统恢复提示] 上一次尝试因模型推理循环或推理耗尽空回复被中止，"
+                "已清空历史对话并重置上下文。请聚焦最核心的证据行，保持简短直白的推理"
+                "（严禁重复列举），尽快调用终态工具提交结论。"
+                if is_chinese_output(self.config.output_language)
+                else "[RECOVERY NOTICE] The previous attempt aborted due to repetitive reasoning "
+                "or an empty reasoning-exhausted reply; conversation context has been reset. "
+                "Inspect only essential evidence lines, keep reasoning brief without repetition, "
+                "and submit your terminal artifact promptly."
+            )
+            fresh_context.messages.append({"role": "user", "content": recovery_notice})
+            fresh_tools = assignment_tools(
+                ctx,
+                slice_,
+                list(finding_ids),
+                self.config.verification_level == "sandbox",
+                fresh_context,
+            )
+            base_temp = (
+                self.config.audit_temperature if self.config.audit_temperature is not None else 0.1
+            )
+            retry_temp = round(min(0.6, base_temp + 0.15), 2)
+            runner = AgentRunner(
+                AgentConfig(
+                    agent_id=agent_id,
+                    task_id=self.config.task_id,
+                    role=role,
+                    name=name,
+                    system_prompt=system_prompt,
+                    max_iterations=iterations,
+                    max_extension_iterations=max_extension_iterations,
+                    timeout_seconds=self.config.agent_timeout_seconds,
+                    require_terminal_tool=True,
+                    temperature=retry_temp,
+                    tool_memo=self.tool_memo,
+                ),
+                self.gateway,
+                self.bus,
+                fresh_tools,
+                context=fresh_context,
+                cancel_event=self.cancel,
+                phase=self.phase,
+                on_checkpoint=save,
+            )
+            return await runner.run()
+
         try:
             if slice_:
                 slice_.status, slice_.assigned_agent_id = "running", agent_id
                 await self.board.add_slice(slice_)
                 await self._event("slice_update", name, **slice_.model_dump())
-            result = await execute(
-                resume_checkpoint, manual_resume=not self.config.automatic_resume
-            )
+            resume_state = (resume_checkpoint or {}).get("state") or {}
+            resume_error = str(resume_state.get("error") or "")
+            if (
+                resume_checkpoint
+                and resume_checkpoint.get("status") == "failed"
+                and is_context_poisoning_error(resume_error)
+                and not resume_state.get("in_flight_write")
+                and not resume_state.get("submitted_artifacts")
+            ):
+                await self._warn(
+                    f"{name}: 检测到上次检查点因推理循环/空回复中断，已丢弃脏上下文并微调温度干净重跑"
+                    if is_chinese_output(self.config.output_language)
+                    else f"{name}: Previous checkpoint failed with reasoning loop/empty reply; resetting context with bumped temperature"
+                )
+                result = await execute_fresh_depoisoned(resume_error)
+            else:
+                result = await execute(
+                    resume_checkpoint, manual_resume=not self.config.automatic_resume
+                )
             checkpoint = result.checkpoint
             await save(checkpoint)
             state = checkpoint["state"]
@@ -1869,9 +1941,20 @@ class AuditOrchestrator:
                 and is_recoverable_error(result.error or "")
             ):
                 attempt = 1
+                depoison_retry = (
+                    result.status == "failed"
+                    and is_context_poisoning_error(result.error)
+                    and not state.get("submitted_artifacts")
+                )
                 await save({**checkpoint, "auto_retry_count": attempt})
                 await self._warn(
-                    f"{name}: 执行中断 ({result.error or result.status})，正在从检查点自动断点重试 (1/1)"
+                    (
+                        f"{name}: 检测到模型推理循环/空回复 ({result.error})，正在清空脏上下文并微调温度重试 (1/1)"
+                        if is_chinese_output(self.config.output_language)
+                        else f"{name}: Repetitive reasoning/empty reply ({result.error}); resetting context with bumped temperature (1/1)"
+                    )
+                    if depoison_retry
+                    else f"{name}: 执行中断 ({result.error or result.status})，正在从检查点自动断点重试 (1/1)"
                 )
                 if (
                     self.config.auto_retry_backoff_seconds > 0
@@ -1886,7 +1969,11 @@ class AuditOrchestrator:
                 if self.cancel.is_set():
                     node.status, node.result_summary = "cancelled", "Interrupted"
                     raise asyncio.CancelledError
-                result = await execute(checkpoint)
+                result = (
+                    await execute_fresh_depoisoned(result.error or "")
+                    if depoison_retry
+                    else await execute(checkpoint)
+                )
             node.status = result.status
             node.result_summary = result.error or result.final_text
             if node.status == "max_iterations" and not (node.result_summary or "").strip():

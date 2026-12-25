@@ -40,6 +40,50 @@ from ..types import (
 logger = logging.getLogger(__name__)
 
 
+_BOILERPLATE_TRAILER_RE = re.compile(
+    r"(?:Give Feedback\s*/\s*Get Help:|LiteLLM\.Info:|Provider List:|Original exception:).*",
+    re.IGNORECASE | re.DOTALL,
+)
+_INLINE_SECRET_RE = re.compile(r"\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,})", re.IGNORECASE)
+_REASONING_LOOP_ERROR_RE = re.compile(
+    r"(?:推理陷入了循环|重复同一段|停止循环的回复|repetitive\s+reasoning|reasoning\s+loop|looping\s+response)",
+    re.IGNORECASE,
+)
+_EMPTY_REASONING_ERROR_RE = re.compile(
+    r"(?:empty\s+reply.*reasoning|whole\s+output\s+spent\s+on\s+reasoning|reasoning.*cut\s+at\s+its\s+length)",
+    re.IGNORECASE,
+)
+
+
+def _clean_stream_error_summary(detail: str, *, max_len: int = 180) -> str:
+    text = _BOILERPLATE_TRAILER_RE.sub("", detail or "")
+    text = _INLINE_SECRET_RE.sub("[REDACTED]", text)
+    text = re.sub(r"\s+", " ", text).strip(" :;-–—")
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _classify_stream_error(detail: str) -> tuple[str, str] | None:
+    if _REASONING_LOOP_ERROR_RE.search(detail or ""):
+        summary = _clean_stream_error_summary(detail)
+        msg = (
+            f"模型推理陷入复读循环被网关中止：{summary}"
+            if summary
+            else "模型推理陷入复读循环被网关中止"
+        )
+        return "reasoning_loop", msg
+    if _EMPTY_REASONING_ERROR_RE.search(detail or ""):
+        summary = _clean_stream_error_summary(detail)
+        msg = (
+            f"模型输出全部消耗在推理过程导致空回复：{summary}"
+            if summary
+            else "模型输出全部消耗在推理过程导致空回复"
+        )
+        return "empty_reasoning_reply", msg
+    return None
+
+
 def _field(value, name, default=None):
     if isinstance(value, dict):
         return value.get(name, default)
@@ -549,6 +593,8 @@ class LiteLLMAdapter(BaseLLMAdapter):
                     403: "permission_denied",
                 }[status]
                 user_message = str(fatal)
+            elif (classified := _classify_stream_error(detail)) is not None:
+                error_type, user_message = classified
             elif isinstance(e, litellm.exceptions.APIConnectionError):
                 error_type, user_message = "connection", "无法连接到 API 服务，请检查网络连接"
             elif status == 429 or re.search(
@@ -562,7 +608,10 @@ class LiteLLMAdapter(BaseLLMAdapter):
                 user_message = f"API 调用频率超限，建议等待 {int(retry_seconds)} 秒后重试"
             else:
                 error_type = "unknown"
-                user_message = "LLM 调用发生错误，请重试"
+                clean = _clean_stream_error_summary(detail)
+                user_message = (
+                    f"LLM 调用失败：{clean}" if len(clean) >= 4 else "LLM 调用发生错误，请重试"
+                )
             logger.error("Stream %s error: %s", error_type, detail)
             output_tokens_estimate = (
                 estimate_tokens(accumulated_content, self.config.model)
