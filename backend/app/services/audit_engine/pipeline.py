@@ -22,6 +22,7 @@ ROLE_MODEL_KEYS: tuple[str, ...] = (
     "critic",
     "critic_secondary",
     "verifier",
+    "reproducer",
     "copilot",
 )
 _GATEWAY_ROLE_KEYS: tuple[str, ...] = ("architect", "hunter", "critic", "verifier")
@@ -64,7 +65,9 @@ class AuditPipelineConfig(BaseModel):
     force_full_reaudit: bool = False
     project_id: str | None = None
     secondary_critic_llm: Any = None
+    reproducer_llm: Any = None
     role_overrides: dict[Any, Any] | None = None
+    live_verification: dict[str, Any] | None = None
     timeout_seconds: float | None = Field(None, gt=0, allow_inf_nan=False)
     tool_timeout_seconds: float = Field(60.0, gt=0, allow_inf_nan=False)
     agent_timeout_seconds: float | None = Field(1800, gt=0, allow_inf_nan=False)
@@ -327,6 +330,28 @@ def build_role_llm_overrides(
     return overrides, secondary_critic_llm
 
 
+def build_role_llm_service(
+    llm_service: LLMService,
+    role_name: str,
+    *,
+    role_models: dict[str, dict[str, Any]] | None = None,
+    legacy_role_routing: dict[str, dict[str, Any]] | None = None,
+) -> LLMService | None:
+    """Construct a single per-role LLMService override when configured."""
+    merged = merge_role_models(legacy_role_routing, role_models)
+    spec = merged.get(role_name)
+    if not spec:
+        return None
+    if not (
+        spec.get("model")
+        or spec.get("provider")
+        or spec.get("baseUrl")
+        or spec.get("reasoningEffort")
+    ):
+        return None
+    return _construct_role_llm_service(llm_service, spec)
+
+
 async def run_standalone_audit(
     config: AuditPipelineConfig,
     llm_service: LLMService,
@@ -356,8 +381,20 @@ async def run_standalone_audit(
             role_models=config.role_models,
             legacy_role_routing=config.role_routing,
         )
+        updates: dict[str, Any] = {}
         if config.secondary_critic_llm is None and secondary is not None:
-            effective_config = config.model_copy(update={"secondary_critic_llm": secondary})
+            updates["secondary_critic_llm"] = secondary
+        if config.reproducer_llm is None:
+            repro = build_role_llm_service(
+                llm_service,
+                "reproducer",
+                role_models=config.role_models,
+                legacy_role_routing=config.role_routing,
+            )
+            if repro is not None:
+                updates["reproducer_llm"] = repro
+        if updates:
+            effective_config = config.model_copy(update=updates)
 
     orchestrator = AuditOrchestrator(
         effective_config,

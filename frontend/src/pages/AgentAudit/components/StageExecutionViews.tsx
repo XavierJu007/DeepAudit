@@ -45,8 +45,12 @@ import { FindingsPanel } from "./FindingsPanel";
 import { TelemetryHeatmapPanel } from "./TelemetryHeatmapPanel";
 import {
   extractVerificationTemplates,
+  hasFrameworkCaveat,
+  isLiveBlindVerifiedFinding,
+  isReportIncompleteFinding,
   isSandboxExecutedFinding,
   isStaticVerificationTemplate,
+  isUnreproducibleFinding,
   VerificationPacketCard,
 } from "./VerificationPacketCard";
 import { Empty, Severity } from "./WorkbenchUI";
@@ -63,9 +67,11 @@ interface CriticFunnelLike {
 }
 
 interface VerificationBreakdownLike {
+  tier_a_live_verified?: number;
   tier_a_poc?: number;
   tier_b_script?: number;
   tier_c_static?: number;
+  unreproducible?: number;
   unverified?: number;
   dual_proof_verified?: number;
 }
@@ -1181,7 +1187,7 @@ export function StageCriticView({
 
 // ============ 3. StageVerificationView ============
 
-type VerifyFilter = "all" | "dynamic" | "static" | "unverified";
+type VerifyFilter = "all" | "live" | "dynamic" | "static" | "unreproducible" | "unverified";
 
 export interface StageVerificationViewProps {
   task: AgentTask;
@@ -1209,6 +1215,10 @@ export function StageVerificationView({
   // Verification tier breakdown with automatic historical fallback
   const breakdown = useMemo(() => {
     const raw = asStageTelemetry(task.repo_stats)?.verification_breakdown;
+    const tierALive =
+      typeof raw?.tier_a_live_verified === "number"
+        ? raw.tier_a_live_verified
+        : activeFindings.filter((f) => f.verification_tier === "tier_a_live_verified").length;
     const tierA =
       typeof raw?.tier_a_poc === "number"
         ? raw.tier_a_poc
@@ -1221,6 +1231,10 @@ export function StageVerificationView({
       typeof raw?.tier_c_static === "number"
         ? raw.tier_c_static
         : activeFindings.filter((f) => f.verification_tier === "tier_c_static").length;
+    const unreproducible =
+      typeof raw?.unreproducible === "number"
+        ? raw.unreproducible
+        : activeFindings.filter((f) => f.verification_tier === "unreproducible").length;
     const unverified =
       typeof raw?.unverified === "number"
         ? raw.unverified
@@ -1236,18 +1250,32 @@ export function StageVerificationView({
           : typeof task.repo_stats?.dual_proof_verified === "number"
             ? task.repo_stats.dual_proof_verified
             : 0;
-    return { tierA, tierB, tierC, unverified, dualProof };
+    return { tierALive, tierA, tierB, tierC, unreproducible, unverified, dualProof };
   }, [task.repo_stats, activeFindings]);
 
-  const dynamicCount = breakdown.tierA + breakdown.tierB;
-  const totalCount = Math.max(1, dynamicCount + breakdown.tierC + breakdown.unverified);
+  const sandboxDynamicCount = breakdown.tierA + breakdown.tierB;
+  const totalCount = Math.max(
+    1,
+    breakdown.tierALive +
+      sandboxDynamicCount +
+      breakdown.tierC +
+      breakdown.unreproducible +
+      breakdown.unverified,
+  );
 
   const filtered = useMemo(() => {
     return activeFindings.filter((item) => {
       if (filter === "all") return true;
+      if (filter === "live") return isLiveBlindVerifiedFinding(item);
       if (filter === "dynamic") return isSandboxExecutedFinding(item);
       if (filter === "static") return isStaticVerificationTemplate(item);
-      return !isSandboxExecutedFinding(item) && !isStaticVerificationTemplate(item);
+      if (filter === "unreproducible") return isUnreproducibleFinding(item);
+      return (
+        !isLiveBlindVerifiedFinding(item) &&
+        !isSandboxExecutedFinding(item) &&
+        !isStaticVerificationTemplate(item) &&
+        !isUnreproducibleFinding(item)
+      );
     });
   }, [activeFindings, filter]);
 
@@ -1256,6 +1284,11 @@ export function StageVerificationView({
       key: "all",
       label: translate("agent:stageCriticFilterAll", { defaultValue: "全部" }),
       count: activeFindings.length,
+    },
+    {
+      key: "live",
+      label: translate("agent:stageVerifyFilterLive", { defaultValue: "实弹盲测" }),
+      count: activeFindings.filter((f) => isLiveBlindVerifiedFinding(f)).length,
     },
     {
       key: "dynamic",
@@ -1268,10 +1301,19 @@ export function StageVerificationView({
       count: activeFindings.filter((f) => isStaticVerificationTemplate(f)).length,
     },
     {
+      key: "unreproducible",
+      label: translate("agent:stageVerifyFilterUnreproducible", { defaultValue: "无法复现" }),
+      count: activeFindings.filter((f) => isUnreproducibleFinding(f)).length,
+    },
+    {
       key: "unverified",
       label: translate("agent:stageVerifyUnverified", { defaultValue: "待验证" }),
       count: activeFindings.filter(
-        (f) => !isSandboxExecutedFinding(f) && !isStaticVerificationTemplate(f),
+        (f) =>
+          !isLiveBlindVerifiedFinding(f) &&
+          !isSandboxExecutedFinding(f) &&
+          !isStaticVerificationTemplate(f) &&
+          !isUnreproducibleFinding(f),
       ).length,
     },
   ];
@@ -1292,14 +1334,22 @@ export function StageVerificationView({
         </div>
       )}
 
-      {/* Tier A / B / C / Unverified + Dual-Proof Breakdown */}
+      {/* Tier A Live / A / B / C / Unreproducible / Unverified + Dual-Proof Breakdown */}
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-foreground">
           {translate("agent:stageVerifyBreakdownTitle", { defaultValue: "验证分层统计" })}
         </h3>
 
-        <dl className="grid grid-cols-2 border-y border-border/60 py-3 sm:grid-cols-5 sm:divide-x sm:divide-border/50">
-          <div className="py-1.5 sm:py-0 sm:pr-4">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 border-y border-border/60 py-3 sm:grid-cols-4 xl:grid-cols-7 xl:gap-x-0 xl:gap-y-0 xl:divide-x xl:divide-border/50">
+          <div data-breakdown-tier="tier_a_live_verified" className="min-w-0 py-1 xl:py-0 xl:pr-3">
+            <dt className="text-[11px] text-muted-foreground">
+              {translate("agent:stageVerifyTierALive", { defaultValue: "Tier A · 实弹盲测" })}
+            </dt>
+            <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-success">
+              {breakdown.tierALive}
+            </dd>
+          </div>
+          <div data-breakdown-tier="tier_a_poc" className="min-w-0 py-1 xl:px-3 xl:py-0">
             <dt className="text-[11px] text-muted-foreground">
               {translate("agent:stageVerifyTierA", { defaultValue: "Tier A · 动态 PoC" })}
             </dt>
@@ -1307,15 +1357,15 @@ export function StageVerificationView({
               {breakdown.tierA}
             </dd>
           </div>
-          <div className="py-1.5 sm:px-4 sm:py-0">
+          <div data-breakdown-tier="tier_b_script" className="min-w-0 py-1 xl:px-3 xl:py-0">
             <dt className="text-[11px] text-muted-foreground">
               {translate("agent:stageVerifyTierB", { defaultValue: "Tier B · 脚本实测" })}
             </dt>
-            <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-success">
+            <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-foreground">
               {breakdown.tierB}
             </dd>
           </div>
-          <div className="py-1.5 sm:px-4 sm:py-0">
+          <div data-breakdown-tier="tier_c_static" className="min-w-0 py-1 xl:px-3 xl:py-0">
             <dt className="text-[11px] text-muted-foreground">
               {translate("agent:stageVerifyTierC", { defaultValue: "Tier C · 静态模板" })}
             </dt>
@@ -1323,7 +1373,20 @@ export function StageVerificationView({
               {breakdown.tierC}
             </dd>
           </div>
-          <div className="py-1.5 sm:px-4 sm:py-0">
+          <div data-breakdown-tier="unreproducible" className="min-w-0 py-1 xl:px-3 xl:py-0">
+            <dt className="text-[11px] text-muted-foreground">
+              {translate("agent:stageVerifyUnreproducible", { defaultValue: "无法复现" })}
+            </dt>
+            <dd
+              className={cn(
+                "mt-1 font-mono text-xl font-semibold tabular-nums",
+                breakdown.unreproducible > 0 ? "text-severity-critical" : "text-muted-foreground",
+              )}
+            >
+              {breakdown.unreproducible}
+            </dd>
+          </div>
+          <div data-breakdown-tier="unverified" className="min-w-0 py-1 xl:px-3 xl:py-0">
             <dt className="text-[11px] text-muted-foreground">
               {translate("agent:stageVerifyUnverified", { defaultValue: "待验证" })}
             </dt>
@@ -1331,7 +1394,7 @@ export function StageVerificationView({
               {breakdown.unverified}
             </dd>
           </div>
-          <div className="py-1.5 sm:py-0 sm:pl-4">
+          <div data-breakdown-tier="dual_proof_verified" className="min-w-0 py-1 xl:py-0 xl:pl-3">
             <dt className="text-[11px] text-muted-foreground">
               {translate("agent:stageVerifyDualProof", { defaultValue: "双证验证" })}
             </dt>
@@ -1341,18 +1404,34 @@ export function StageVerificationView({
           </div>
         </dl>
 
-        {(dynamicCount > 0 || breakdown.tierC > 0 || breakdown.unverified > 0) && (
+        {(breakdown.tierALive > 0 ||
+          sandboxDynamicCount > 0 ||
+          breakdown.tierC > 0 ||
+          breakdown.unreproducible > 0 ||
+          breakdown.unverified > 0) && (
           <div aria-hidden="true" className="flex h-1 w-full overflow-hidden bg-border/40">
-            {dynamicCount > 0 && (
+            {breakdown.tierALive > 0 && (
               <div
                 className="bg-success"
-                style={{ width: `${(dynamicCount / totalCount) * 100}%` }}
+                style={{ width: `${(breakdown.tierALive / totalCount) * 100}%` }}
+              />
+            )}
+            {sandboxDynamicCount > 0 && (
+              <div
+                className="bg-success/65"
+                style={{ width: `${(sandboxDynamicCount / totalCount) * 100}%` }}
               />
             )}
             {breakdown.tierC > 0 && (
               <div
                 className="bg-warning"
                 style={{ width: `${(breakdown.tierC / totalCount) * 100}%` }}
+              />
+            )}
+            {breakdown.unreproducible > 0 && (
+              <div
+                className="bg-severity-critical/70"
+                style={{ width: `${(breakdown.unreproducible / totalCount) * 100}%` }}
               />
             )}
             {breakdown.unverified > 0 && (
@@ -1417,6 +1496,9 @@ export function StageVerificationView({
           <ul className="divide-y divide-border/50">
             {filtered.map((item) => {
               const loc = locationLabel(item.file_path, item.line_start, item.line_end);
+              const isLive = isLiveBlindVerifiedFinding(item);
+              const isUnrepro = isUnreproducibleFinding(item);
+              const isIncomplete = isReportIncompleteFinding(item);
               const isStatic = isStaticVerificationTemplate(item);
               const isSandbox = isSandboxExecutedFinding(item);
               const templates = extractVerificationTemplates(item);
@@ -1426,7 +1508,12 @@ export function StageVerificationView({
                   templates.rawScript ||
                   templates.steps.length > 0 ||
                   templates.expectedObservation ||
-                  templates.sandboxOutput,
+                  templates.sandboxOutput ||
+                  item.blind_repro ||
+                  isLive ||
+                  isUnrepro ||
+                  isIncomplete ||
+                  hasFrameworkCaveat(item),
               );
               const formats: string[] = [];
               if (templates.curlCommand) formats.push(translate("agent:verificationTabCurl", { defaultValue: "curl" }));
@@ -1464,7 +1551,22 @@ export function StageVerificationView({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-3 text-xs">
-                      {isSandbox ? (
+                      {isLive ? (
+                        <span className="inline-flex items-center gap-1.5 font-medium text-success">
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
+                          {translate("agent:verificationProvenanceLiveBlind")}
+                        </span>
+                      ) : isUnrepro ? (
+                        <span className="inline-flex items-center gap-1.5 font-medium text-severity-critical">
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-severity-critical" />
+                          {translate("agent:verificationProvenanceUnreproducible")}
+                        </span>
+                      ) : isIncomplete ? (
+                        <span className="inline-flex items-center gap-1.5 font-medium text-warning">
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-warning" />
+                          {translate("agent:verificationProvenanceReportIncomplete")}
+                        </span>
+                      ) : isSandbox ? (
                         <span className="inline-flex items-center gap-1.5 font-medium text-success">
                           <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
                           {translate("agent:verificationProvenanceSandbox", {
@@ -1501,7 +1603,7 @@ export function StageVerificationView({
                         {translate("agent:stageVerifyPreviewPacket", { defaultValue: "展开验证包" })}
                       </summary>
                       <div className="mt-2">
-                        <VerificationPacketCard finding={item} />
+                        <VerificationPacketCard finding={item} taskId={task.id} />
                       </div>
                     </details>
                   )}

@@ -1,0 +1,1923 @@
+"""Productized, container-escape-hardened Managed Live Stack Deployer.
+
+Builds and launches isolated per-run target application stacks (with optional
+ephemeral MySQL, PostgreSQL, and Redis sidecars) strictly inside a dedicated
+Docker ``internal=True`` bridge network (zero public egress, zero host port
+publishing, zero host bind mounts, zero Docker socket exposure) and exposes a
+locked same-origin HTTP probe for dynamic security verification.
+
+Security invariants:
+- NEVER reads, parses, or executes untrusted repository ``docker-compose.yml``
+  or ``Dockerfile`` directives (volumes, privileged flags, caps, commands).
+- Source code is transferred exclusively via ``project_archive`` tar streams
+  (preserving 512 MiB / 50,000-file caps and skipping symlinks/FIFOs).
+- Every runtime container enforces ``cap_drop=["ALL"]``,
+  ``security_opt=["no-new-privileges:true"]``, ``privileged=False``,
+  ``devices=[]``, ``ipc_mode="private"``, bounded memory/swap/PIDs/ulimits,
+  and non-root execution.
+- Runtime app, DB, Redis, and probe containers attach ONLY to the per-run
+  ``internal=True`` network (working around the docker-py quirk where passing
+  ``network`` + ``networking_config`` together to ``containers.create()``
+  silently drops DNS aliases).
+- ``probe_http()`` locks scheme/host/port strictly to ``http://app:<app_port>``
+  and disables cross-origin redirects so zero pivoting is possible.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import tarfile
+import time
+import urllib.parse
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Self
+
+from docker.errors import DockerException, NotFound
+from docker.types import Mount, Ulimit
+from pydantic import BaseModel, Field
+
+import docker
+
+from ._workspace import MAX_ARCHIVE_FILES, MAX_ARCHIVE_TOTAL_BYTES, project_archive
+from .client import create_docker_client
+from .manager import _validate_exec_env
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_APP_PORT = 8080
+DEFAULT_BASE_SANDBOX_IMAGE = "deepaudit/sandbox:latest"
+DEFAULT_JVM_GO_SANDBOX_IMAGE = "deepaudit/sandbox-jvm-go:latest"
+DEFAULT_MAVEN_BUILD_IMAGE = "maven:3.9-eclipse-temurin-17"
+DEFAULT_MYSQL_IMAGE = "mysql:8.0"
+DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
+DEFAULT_REDIS_IMAGE = "redis:7-alpine"
+MANAGED_M2_CACHE_VOLUME = "shadowlens-m2-cache"
+
+_MAX_MANIFEST_BYTES = 256 * 1024
+_MAX_SQL_INIT_BYTES = 32 * 1024 * 1024
+_MAX_PREBUILT_JAR_BYTES = 512 * 1024 * 1024
+_STACK_MAX_FSIZE_BYTES = 268_435_456  # 256 MiB
+_STACK_MAX_NOFILE = 1024
+_MAX_BODY_PREVIEW_CHARS = 3500
+_MAX_PROBE_READ_BYTES = 16_384
+
+_SKIP_SCAN_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        "target",
+        "build",
+        "dist",
+        ".audit_artifacts",
+    }
+)
+_IGNORED_UNTRUSTED_FILES: frozenset[str] = frozenset(
+    {
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "dockerfile",
+    }
+)
+_ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+_SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
+_SAFE_GO_PKG_RE = re.compile(r"^\.(?:/[A-Za-z0-9_.-]+)*$")
+_SAFE_PY_ENTRYPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_NODE_ENTRY_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:m?js|cjs)$")
+_JDBC_MYSQL_DB_RE = re.compile(r"jdbc:mysql://[^/\s'\"]+/([A-Za-z][A-Za-z0-9_-]{0,47})", re.I)
+_JDBC_PG_DB_RE = re.compile(r"jdbc:postgresql://[^/\s'\"]+/([A-Za-z][A-Za-z0-9_-]{0,47})", re.I)
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_DRUID_USER_RE = re.compile(r"login-username\s*:\s*([A-Za-z0-9_.-]+)")
+_DRUID_PASS_RE = re.compile(r"login-password\s*:\s*([A-Za-z0-9_.-]+)")
+
+_PROBE_SCRIPT = r"""
+import base64
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+req_data = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+base_url = str(req_data["base_url"]).rstrip("/")
+base_parsed = urllib.parse.urlsplit(base_url)
+expected_port = base_parsed.port or (443 if base_parsed.scheme == "https" else 80)
+
+method = str(req_data.get("method", "GET")).upper()
+raw_path = str(req_data.get("path", "/") or "/")
+
+if any(ch in raw_path for ch in ("\r", "\n", "\x00")) or raw_path.startswith("//") or raw_path.startswith("\\"):
+    print(json.dumps({
+        "status_code": 0,
+        "headers": {},
+        "set_cookies": [],
+        "body_preview": "",
+        "duration_ms": 0,
+        "error": "Off-origin or malformed path blocked",
+    }))
+    sys.exit(0)
+
+if "://" in raw_path or (":" in raw_path.split("/", 1)[0] and not raw_path.startswith("/")):
+    parsed = urllib.parse.urlsplit(raw_path)
+    actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if (
+        parsed.scheme != base_parsed.scheme
+        or parsed.hostname != base_parsed.hostname
+        or actual_port != expected_port
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        print(json.dumps({
+            "status_code": 0,
+            "headers": {},
+            "set_cookies": [],
+            "body_preview": "",
+            "duration_ms": 0,
+            "error": f"Off-origin URL blocked: {parsed.scheme}://{parsed.netloc}",
+        }))
+        sys.exit(0)
+    url = raw_path
+else:
+    if not raw_path.startswith("/"):
+        raw_path = "/" + raw_path
+    url = base_url + raw_path
+
+params = req_data.get("params") or {}
+if params:
+    sep = "&" if "?" in url else "?"
+    url = url + sep + urllib.parse.urlencode(params, doseq=True)
+
+final_parsed = urllib.parse.urlsplit(url)
+final_port = final_parsed.port or (443 if final_parsed.scheme == "https" else 80)
+if (
+    final_parsed.scheme != base_parsed.scheme
+    or final_parsed.hostname != base_parsed.hostname
+    or final_port != expected_port
+    or final_parsed.username is not None
+    or final_parsed.password is not None
+):
+    print(json.dumps({
+        "status_code": 0,
+        "headers": {},
+        "set_cookies": [],
+        "body_preview": "",
+        "duration_ms": 0,
+        "error": "Off-origin URL blocked after normalization",
+    }))
+    sys.exit(0)
+
+headers = {str(k): str(v) for k, v in (req_data.get("headers") or {}).items()}
+cookies = req_data.get("cookies") or {}
+if cookies:
+    ck = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    headers["Cookie"] = (headers["Cookie"] + "; " + ck) if headers.get("Cookie") else ck
+
+body = req_data.get("body")
+data_bytes = None
+if body is not None:
+    if isinstance(body, (dict, list)):
+        data_bytes = json.dumps(body).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    else:
+        data_bytes = str(body).encode("utf-8")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        return None
+
+
+opener = urllib.request.build_opener(_NoRedirectHandler())
+request = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+started = time.monotonic()
+timeout_s = min(max(float(req_data.get("timeout", 10.0)), 0.5), 30.0)
+try:
+    with opener.open(request, timeout=timeout_s) as resp:
+        raw = resp.read(16384)
+        out = {
+            "status_code": int(resp.status),
+            "headers": {k: v for k, v in resp.headers.items()},
+            "set_cookies": resp.headers.get_all("Set-Cookie") or [],
+            "body_preview": raw.decode("utf-8", errors="replace")[:3500],
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "error": None,
+        }
+except urllib.error.HTTPError as exc:
+    raw = exc.read(16384) if exc.fp else b""
+    out = {
+        "status_code": int(exc.code),
+        "headers": {k: v for k, v in exc.headers.items()} if exc.headers else {},
+        "set_cookies": (exc.headers.get_all("Set-Cookie") or []) if exc.headers else [],
+        "body_preview": raw.decode("utf-8", errors="replace")[:3500],
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "error": None,
+    }
+except Exception as exc:
+    out = {
+        "status_code": 0,
+        "headers": {},
+        "set_cookies": [],
+        "body_preview": "",
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "error": f"{type(exc).__name__}: {exc}",
+    }
+
+print(json.dumps(out))
+"""
+
+
+class StackBlueprint(BaseModel):
+    """Controlled deployment blueprint derived strictly from trusted repo manifests."""
+
+    language: str
+    framework: str
+    needs_mysql: bool = False
+    needs_postgres: bool = False
+    needs_redis: bool = False
+    sql_init_files: list[str] = Field(default_factory=list)
+    app_port: int = Field(default=DEFAULT_APP_PORT, ge=1, le=65535)
+    health_paths: list[str] = Field(default_factory=lambda: ["/"])
+    build_cmd: list[str] | None = None
+    run_cmd: list[str] = Field(default_factory=list)
+    image: str = DEFAULT_BASE_SANDBOX_IMAGE
+    build_image: str | None = None
+    seed_credentials_hint: str | None = None
+    db_name: str = "app"
+    is_ruoyi: bool = False
+    app_env: dict[str, str] = Field(default_factory=dict)
+    detected_manifests: list[str] = Field(default_factory=list)
+
+
+def _stack_ulimits() -> list[Ulimit]:
+    return [
+        Ulimit(name="core", soft=0, hard=0),
+        Ulimit(name="nofile", soft=_STACK_MAX_NOFILE, hard=_STACK_MAX_NOFILE),
+        Ulimit(name="fsize", soft=_STACK_MAX_FSIZE_BYTES, hard=_STACK_MAX_FSIZE_BYTES),
+    ]
+
+
+def _safe_read_text(path: Path, *, max_bytes: int = _MAX_MANIFEST_BYTES) -> str:
+    """Read a regular non-symlink file with a strict size cap; never touches compose files."""
+    if path.name.lower() in _IGNORED_UNTRUSTED_FILES:
+        return ""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("rb") as fh:
+            data = fh.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _safe_rel_posix(root: Path, path: Path) -> str | None:
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root):
+            return None
+        return resolved.relative_to(root).as_posix()
+    except OSError:
+        return None
+
+
+def _collect_sql_init_files(root: Path) -> list[str]:
+    """Collect regular non-symlink SQL init files under sql/ (schema before quartz)."""
+    candidates: list[str] = []
+    for subdir_name in ("sql", "db"):
+        subdir = root / subdir_name
+        if subdir.is_symlink() or not subdir.is_dir():
+            continue
+        for entry in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.suffix.lower() != ".sql":
+                continue
+            rel = _safe_rel_posix(root, entry)
+            if rel:
+                candidates.append(rel)
+    # Sort so core schema SQL runs before auxiliary quartz/job scripts.
+    return sorted(
+        candidates,
+        key=lambda rel: (
+            1 if "quartz" in Path(rel).name.lower() else 0,
+            Path(rel).name.lower(),
+            rel,
+        ),
+    )
+
+
+def _collect_spring_configs(root: Path) -> list[tuple[str, str]]:
+    """Collect up to 20 application*.yml/yaml/properties files without touching compose files."""
+    results: list[tuple[str, str]] = []
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_SCAN_DIRS and not d.startswith("."))
+        folder_path = Path(folder)
+        depth = len(folder_path.relative_to(root).parts)
+        if depth > 5:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            lower = fname.lower()
+            if lower in _IGNORED_UNTRUSTED_FILES:
+                continue
+            if not (
+                lower.startswith("application") and lower.endswith((".yml", ".yaml", ".properties"))
+            ):
+                continue
+            fpath = folder_path / fname
+            rel = _safe_rel_posix(root, fpath)
+            if not rel:
+                continue
+            text = _safe_read_text(fpath)
+            if text:
+                results.append((rel, text))
+            if len(results) >= 20:
+                return results
+    return results
+
+
+def _detect_java_blueprint(root: Path) -> StackBlueprint | None:
+    pom_path = root / "pom.xml"
+    gradle_path = (
+        root / "build.gradle"
+        if (root / "build.gradle").is_file() and not (root / "build.gradle").is_symlink()
+        else root / "build.gradle.kts"
+    )
+    has_pom = pom_path.is_file() and not pom_path.is_symlink()
+    has_gradle = gradle_path.is_file() and not gradle_path.is_symlink()
+    if not (has_pom or has_gradle):
+        return None
+
+    manifests: list[str] = []
+    corpus_parts: list[str] = []
+    if has_pom:
+        manifests.append("pom.xml")
+        corpus_parts.append(_safe_read_text(pom_path))
+        # Inspect immediate child module pom.xml files (e.g. ruoyi-admin/pom.xml).
+        for child in sorted(root.iterdir(), key=lambda p: p.name):
+            if child.is_symlink() or not child.is_dir() or child.name in _SKIP_SCAN_DIRS:
+                continue
+            sub_pom = child / "pom.xml"
+            if sub_pom.is_file() and not sub_pom.is_symlink():
+                rel = _safe_rel_posix(root, sub_pom)
+                if rel:
+                    manifests.append(rel)
+                    corpus_parts.append(_safe_read_text(sub_pom))
+    else:
+        manifests.append(gradle_path.name)
+        corpus_parts.append(_safe_read_text(gradle_path))
+
+    spring_configs = _collect_spring_configs(root)
+    for rel, text in spring_configs:
+        manifests.append(rel)
+        corpus_parts.append(text)
+
+    corpus = "\n".join(corpus_parts)
+    lower_corpus = corpus.lower()
+
+    is_ruoyi = (
+        "com.ruoyi" in lower_corpus
+        or "ruoyi-admin" in lower_corpus
+        or bool(re.search(r"^\s*ruoyi\s*:", corpus, re.M))
+    )
+    is_spring_boot = "spring-boot" in lower_corpus or "org.springframework.boot" in lower_corpus
+    if is_ruoyi:
+        framework = "ruoyi_spring_boot"
+    elif is_spring_boot:
+        framework = "spring_boot"
+    else:
+        framework = "java_maven" if has_pom else "java_gradle"
+
+    needs_mysql = any(
+        tok in lower_corpus
+        for tok in (
+            "jdbc:mysql://",
+            "mysql-connector",
+            "com.mysql",
+            "helperdialect: mysql",
+            "com.mysql.cj.jdbc.driver",
+        )
+    )
+    needs_postgres = any(
+        tok in lower_corpus for tok in ("jdbc:postgresql://", "org.postgresql", "postgresql")
+    )
+    needs_redis = any(
+        tok in lower_corpus
+        for tok in (
+            "spring-boot-starter-data-redis",
+            "spring.data.redis",
+            "spring.redis",
+            "redisson",
+            "jedis",
+            "lettuce",
+        )
+    )
+
+    db_name = "ry" if is_ruoyi else "app"
+    if needs_mysql:
+        if match := _JDBC_MYSQL_DB_RE.search(corpus):
+            candidate = match.group(1).replace("-", "_")
+            if _SAFE_DB_NAME_RE.match(candidate):
+                db_name = candidate
+    elif needs_postgres:
+        if match := _JDBC_PG_DB_RE.search(corpus):
+            candidate = match.group(1).replace("-", "_")
+            if _SAFE_DB_NAME_RE.match(candidate):
+                db_name = candidate
+
+    sql_init_files = _collect_sql_init_files(root)
+
+    hints: list[str] = []
+    if is_ruoyi:
+        hints.append("RuoYi default seed accounts in SQL init (admin/admin123, ry/admin123)")
+        if "captchaenabled: true" in lower_corpus:
+            hints.append("captchaEnabled=true on /login")
+    druid_u = _DRUID_USER_RE.search(corpus)
+    druid_p = _DRUID_PASS_RE.search(corpus)
+    if druid_u and druid_p:
+        hints.append(f"Druid console configured at /druid ({druid_u.group(1)}/{druid_p.group(1)})")
+
+    build_image = DEFAULT_MAVEN_BUILD_IMAGE if has_pom else DEFAULT_JVM_GO_SANDBOX_IMAGE
+    build_cmd = (
+        ["mvn", "-B", "-q", "-DskipTests", "package"]
+        if has_pom
+        else ["./gradlew", "--no-daemon", "bootJar", "-x", "test"]
+    )
+    run_cmd = [
+        "java",
+        "-Xmx640m",
+        "-Djava.io.tmpdir=/tmp",
+        "-jar",
+        "/workspace/app.jar",
+        f"--server.port={DEFAULT_APP_PORT}",
+    ]
+    if is_ruoyi:
+        run_cmd.extend(
+            [
+                "--ruoyi.profile=/tmp/ruoyi-upload",
+                "--logging.file.path=/tmp/logs",
+            ]
+        )
+
+    health_paths = (
+        ["/login", "/actuator/health", "/"]
+        if is_ruoyi
+        else ["/actuator/health", "/health", "/login", "/"]
+    )
+
+    return StackBlueprint(
+        language="java",
+        framework=framework,
+        needs_mysql=needs_mysql,
+        needs_postgres=needs_postgres,
+        needs_redis=needs_redis,
+        sql_init_files=sql_init_files,
+        app_port=DEFAULT_APP_PORT,
+        health_paths=health_paths,
+        build_cmd=build_cmd,
+        run_cmd=run_cmd,
+        image=DEFAULT_JVM_GO_SANDBOX_IMAGE,
+        build_image=build_image,
+        seed_credentials_hint="; ".join(hints) if hints else None,
+        db_name=db_name,
+        is_ruoyi=is_ruoyi,
+        detected_manifests=manifests,
+    )
+
+
+def _find_go_main_package(root: Path) -> str | None:
+    cmd_dir = root / "cmd"
+    if cmd_dir.is_dir() and not cmd_dir.is_symlink():
+        preferred = cmd_dir / "server" / "main.go"
+        if preferred.is_file() and not preferred.is_symlink():
+            return "./cmd/server"
+        for sub in sorted(cmd_dir.iterdir(), key=lambda p: p.name):
+            if sub.is_symlink() or not sub.is_dir():
+                continue
+            main_go = sub / "main.go"
+            if main_go.is_file() and not main_go.is_symlink():
+                pkg = f"./cmd/{sub.name}"
+                if _SAFE_GO_PKG_RE.match(pkg):
+                    return pkg
+    root_main = root / "main.go"
+    if root_main.is_file() and not root_main.is_symlink():
+        return "."
+    return None
+
+
+def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
+    gomod = root / "go.mod"
+    if gomod.is_symlink() or not gomod.is_file():
+        return None
+    gomod_text = _safe_read_text(gomod)
+    if not gomod_text:
+        return None
+
+    main_pkg = _find_go_main_package(root)
+    if main_pkg is None or not _SAFE_GO_PKG_RE.match(main_pkg):
+        return None
+
+    lower_mod = gomod_text.lower()
+    frameworks: list[str] = []
+    if "labstack/echo" in lower_mod:
+        frameworks.append("echo")
+    if "go-chi/chi" in lower_mod:
+        frameworks.append("chi")
+    if "gin-gonic/gin" in lower_mod:
+        frameworks.append("gin")
+    if "gofiber/fiber" in lower_mod:
+        frameworks.append("fiber")
+    framework = "+".join(frameworks) if frameworks else "go_http"
+
+    needs_mysql = any(tok in lower_mod for tok in ("go-sql-driver/mysql", "gorm.io/driver/mysql"))
+    needs_postgres = any(
+        tok in lower_mod for tok in ("github.com/lib/pq", "jackc/pgx", "gorm.io/driver/postgres")
+    )
+    needs_redis = any(tok in lower_mod for tok in ("go-redis", "gomodule/redigo"))
+
+    # Inspect small Go source files for safe runtime env hints (e.g. API token header / export dir).
+    app_env: dict[str, str] = {"PORT": str(DEFAULT_APP_PORT)}
+    seed_hint: str | None = None
+    go_corpus_chunks: list[str] = []
+    for go_file in sorted(root.rglob("*.go"))[:30]:
+        if any(part in _SKIP_SCAN_DIRS for part in go_file.relative_to(root).parts):
+            continue
+        go_corpus_chunks.append(_safe_read_text(go_file, max_bytes=32_768))
+    go_corpus = "\n".join(go_corpus_chunks)
+    if "EXPORT_DIR" in go_corpus:
+        app_env["EXPORT_DIR"] = "/tmp/exports"
+    if "ARTIFACT_DIR" in go_corpus:
+        app_env["ARTIFACT_DIR"] = "/tmp/artifacts"
+    if "ENTERPRISE_API_TOKEN" in go_corpus:
+        seed_hint = "Requires X-API-Token header matching per-run ENTERPRISE_API_TOKEN"
+
+    health_paths = ["/healthz", "/health", "/api/v1/orders/search", "/"]
+    return StackBlueprint(
+        language="go",
+        framework=framework,
+        needs_mysql=needs_mysql,
+        needs_postgres=needs_postgres,
+        needs_redis=needs_redis,
+        sql_init_files=_collect_sql_init_files(root),
+        app_port=DEFAULT_APP_PORT,
+        health_paths=health_paths,
+        build_cmd=["go", "build", "-o", "/var/tmp/server", main_pkg],
+        run_cmd=["/var/tmp/server"],
+        image=DEFAULT_JVM_GO_SANDBOX_IMAGE,
+        build_image=DEFAULT_JVM_GO_SANDBOX_IMAGE,
+        seed_credentials_hint=seed_hint,
+        app_env=app_env,
+        detected_manifests=["go.mod"],
+    )
+
+
+def _find_python_entrypoint(root: Path) -> tuple[str | None, str | None]:
+    """Return (asgi_or_wsgi_entrypoint, detected_framework_hint)."""
+    candidates = [
+        ("app/main.py", "app.main"),
+        ("main.py", "main"),
+        ("app/app.py", "app.app"),
+        ("app.py", "app"),
+        ("server.py", "server"),
+        ("src/app/main.py", "src.app.main"),
+        ("asgi.py", "asgi"),
+        ("wsgi.py", "wsgi"),
+    ]
+    for rel_path, module_name in candidates:
+        fpath = root / rel_path
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        text = _safe_read_text(fpath, max_bytes=65_536)
+        if not text:
+            continue
+        if re.search(r"\bFastAPI\s*\(", text):
+            attr = "application" if re.search(r"^\s*application\s*=", text, re.M) else "app"
+            return f"{module_name}:{attr}", "fastapi"
+        if re.search(r"\bStarlette\s*\(", text):
+            return f"{module_name}:app", "starlette"
+        if re.search(r"\bFlask\s*\(", text):
+            return f"{module_name}:app", "flask"
+        if re.search(r"^\s*app\s*=", text, re.M):
+            return f"{module_name}:app", None
+    return None, None
+
+
+def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
+    req_path = root / "requirements.txt"
+    pyproject_path = root / "pyproject.toml"
+    has_req = req_path.is_file() and not req_path.is_symlink()
+    has_pyproject = pyproject_path.is_file() and not pyproject_path.is_symlink()
+    if not (has_req or has_pyproject):
+        return None
+
+    manifests: list[str] = []
+    manifest_lines: list[str] = []
+    if has_req:
+        manifests.append("requirements.txt")
+        for line in _safe_read_text(req_path).splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                manifest_lines.append(stripped.lower())
+    if has_pyproject:
+        manifests.append("pyproject.toml")
+        manifest_lines.append(_safe_read_text(pyproject_path).lower())
+
+    dep_text = "\n".join(manifest_lines)
+    entrypoint, code_fw = _find_python_entrypoint(root)
+
+    framework: str | None = code_fw
+    if framework is None:
+        if any(tok in dep_text for tok in ("fastapi", "uvicorn", "starlette")):
+            framework = "fastapi"
+        elif "flask" in dep_text:
+            framework = "flask"
+        elif "django" in dep_text:
+            framework = "django"
+        elif entrypoint:
+            framework = "python_web"
+
+    if framework is None:
+        return None
+
+    if entrypoint is None:
+        entrypoint = "app.main:app"
+    if not _SAFE_PY_ENTRYPOINT_RE.match(entrypoint):
+        return None
+
+    needs_mysql = any(
+        tok in dep_text for tok in ("pymysql", "mysqlclient", "mysql-connector", "aiomysql")
+    )
+    needs_postgres = any(tok in dep_text for tok in ("psycopg", "psycopg2", "asyncpg"))
+    needs_redis = any(tok in dep_text for tok in ("redis", "aioredis", "celery"))
+
+    if framework == "flask":
+        module_only = entrypoint.split(":", 1)[0]
+        run_cmd = [
+            "python3",
+            "-m",
+            "flask",
+            "--app",
+            module_only,
+            "run",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(DEFAULT_APP_PORT),
+        ]
+    elif framework == "django":
+        run_cmd = [
+            "python3",
+            "manage.py",
+            "runserver",
+            f"0.0.0.0:{DEFAULT_APP_PORT}",
+            "--noreload",
+        ]
+    else:
+        run_cmd = [
+            "python3",
+            "-m",
+            "uvicorn",
+            entrypoint,
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(DEFAULT_APP_PORT),
+        ]
+
+    app_env = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": "/workspace",
+        "BENCH_DB_PATH": "/tmp/bench.db",
+        "BENCH_EXPORT_DIR": "/tmp/exports",
+    }
+    health_paths = ["/health", "/docs", "/healthz", "/"]
+
+    return StackBlueprint(
+        language="python",
+        framework=framework,
+        needs_mysql=needs_mysql,
+        needs_postgres=needs_postgres,
+        needs_redis=needs_redis,
+        sql_init_files=_collect_sql_init_files(root),
+        app_port=DEFAULT_APP_PORT,
+        health_paths=health_paths,
+        build_cmd=None,
+        run_cmd=run_cmd,
+        image=DEFAULT_BASE_SANDBOX_IMAGE,
+        build_image=None,
+        app_env=app_env,
+        detected_manifests=manifests,
+    )
+
+
+def _detect_node_blueprint(root: Path) -> StackBlueprint | None:
+    pkg_path = root / "package.json"
+    if pkg_path.is_symlink() or not pkg_path.is_file():
+        return None
+    raw = _safe_read_text(pkg_path)
+    if not raw:
+        return None
+    try:
+        pkg = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(pkg, dict):
+        return None
+
+    deps: dict[str, Any] = {}
+    for key in ("dependencies", "devDependencies"):
+        section = pkg.get(key)
+        if isinstance(section, dict):
+            deps.update(section)
+    dep_names = {str(k).lower() for k in deps}
+
+    framework: str | None = None
+    for cand in ("express", "fastify", "koa", "hono", "@nestjs/core", "next"):
+        if cand in dep_names:
+            framework = "nestjs" if cand == "@nestjs/core" else cand
+            break
+
+    entry: str | None = None
+    main_field = pkg.get("main")
+    if isinstance(main_field, str):
+        cleaned = main_field.strip().lstrip("./")
+        if _SAFE_NODE_ENTRY_RE.match(cleaned) and (root / cleaned).is_file():
+            entry = cleaned
+    if entry is None:
+        for cand in ("server.js", "app.js", "index.js", "src/server.js", "src/index.js"):
+            p = root / cand
+            if p.is_file() and not p.is_symlink():
+                entry = cand
+                break
+
+    if framework is None and entry is None:
+        return None
+    if entry is None:
+        entry = "index.js"
+
+    return StackBlueprint(
+        language="node",
+        framework=framework or "node_http",
+        needs_mysql=bool(dep_names & {"mysql", "mysql2"}),
+        needs_postgres=bool(dep_names & {"pg", "postgres", "prisma", "@prisma/client"}),
+        needs_redis=bool(dep_names & {"redis", "ioredis"}),
+        sql_init_files=_collect_sql_init_files(root),
+        app_port=DEFAULT_APP_PORT,
+        health_paths=["/health", "/healthz", "/"],
+        build_cmd=None,
+        run_cmd=["node", entry],
+        image=DEFAULT_BASE_SANDBOX_IMAGE,
+        build_image=None,
+        app_env={"PORT": str(DEFAULT_APP_PORT), "NODE_ENV": "development"},
+        detected_manifests=["package.json"],
+    )
+
+
+def detect_stack_blueprint(project_root: Path) -> StackBlueprint | None:
+    """Inspect trusted language manifests to construct a controlled StackBlueprint.
+
+    Explicitly ignores any ``docker-compose.yml``, ``compose.yml``, or
+    ``Dockerfile`` present in the repository so untrusted volumes, privileged
+    flags, Linux capabilities, or commands are never parsed or executed.
+    """
+    try:
+        root = Path(project_root).resolve(strict=True)
+    except OSError:
+        return None
+    if not root.is_dir():
+        return None
+
+    for detector in (
+        _detect_java_blueprint,
+        _detect_go_blueprint,
+        _detect_python_blueprint,
+        _detect_node_blueprint,
+    ):
+        blueprint = detector(root)
+        if blueprint is not None:
+            return blueprint
+    return None
+
+
+def _validate_and_lock_probe_url(
+    base_url: str,
+    raw_path: str,
+) -> tuple[str | None, str | None]:
+    """Validate and lock a probe path strictly to ``base_url`` (``http://app:<port>``).
+
+    Returns ``(locked_path_or_url, error_message)``.
+    """
+    if not isinstance(raw_path, str):
+        return None, "Invalid probe path type"
+    cleaned = raw_path.strip() or "/"
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in cleaned):
+        return None, "Malformed probe path containing whitespace or control characters"
+    if cleaned.startswith("//") or cleaned.startswith("\\"):
+        return None, f"Off-origin protocol-relative URL blocked: {cleaned}"
+
+    base_parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
+    expected_scheme = base_parsed.scheme
+    expected_host = base_parsed.hostname
+    expected_port = base_parsed.port or (443 if expected_scheme == "https" else 80)
+
+    if _URI_SCHEME_RE.match(cleaned) or "://" in cleaned:
+        parsed = urllib.parse.urlsplit(cleaned)
+        actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if (
+            parsed.scheme != expected_scheme
+            or parsed.hostname != expected_host
+            or actual_port != expected_port
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None, f"Off-origin URL blocked: {parsed.scheme}://{parsed.netloc or parsed.path}"
+        normalized = cleaned
+    else:
+        if not cleaned.startswith("/"):
+            cleaned = "/" + cleaned
+        normalized = base_url.rstrip("/") + cleaned
+
+    final_parsed = urllib.parse.urlsplit(normalized)
+    final_port = final_parsed.port or (443 if final_parsed.scheme == "https" else 80)
+    if (
+        final_parsed.scheme != expected_scheme
+        or final_parsed.hostname != expected_host
+        or final_port != expected_port
+        or final_parsed.username is not None
+        or final_parsed.password is not None
+    ):
+        return None, f"Off-origin URL blocked after normalization: {cleaned}"
+    return normalized, None
+
+
+def _make_tar_from_bytes(items: dict[str, bytes], *, mode: int = 0o444) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data in items.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _probe_error_dict(error: str, *, duration_ms: int = 0) -> dict[str, Any]:
+    return {
+        "status_code": 0,
+        "headers": {},
+        "set_cookies": [],
+        "body_preview": "",
+        "duration_ms": duration_ms,
+        "error": error,
+    }
+
+
+def _validate_header_or_cookie_map(mapping: dict[str, Any] | None, *, label: str) -> dict[str, str]:
+    if not mapping:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in mapping.items():
+        ks, vs = str(k), str(v)
+        if any(ch in ks or ch in vs for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Invalid control character in probe {label}: {ks!r}")
+        out[ks] = vs
+    return out
+
+
+class ManagedLiveStack:
+    """Lifecycle manager for an isolated, hardened Docker live-target stack."""
+
+    def __init__(
+        self,
+        blueprint: StackBlueprint,
+        project_root: Path,
+        *,
+        task_id: str,
+        stack_id: str | None = None,
+        client: docker.DockerClient | None = None,
+        allow_dependency_cache: bool = False,
+        prebuilt_jar_path: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+        startup_timeout: float = 90.0,
+        build_timeout: float = 300.0,
+        mem_limit: str = "1g",
+        pids_limit: int = 256,
+        mysql_image: str = DEFAULT_MYSQL_IMAGE,
+        postgres_image: str = DEFAULT_POSTGRES_IMAGE,
+        redis_image: str = DEFAULT_REDIS_IMAGE,
+    ) -> None:
+        if not task_id or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        self._blueprint = blueprint.model_copy(deep=True)
+        self._project_root = Path(project_root)
+        self._task_id = task_id.strip()
+        raw_sid = stack_id or f"v13-{secrets.token_hex(6)}"
+        self._stack_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_sid).strip("-")[
+            :48
+        ] or secrets.token_hex(6)
+        self._client = client
+        self._owns_client = client is None
+        self._allow_dependency_cache = bool(allow_dependency_cache)
+        self._prebuilt_jar_path = Path(prebuilt_jar_path) if prebuilt_jar_path else None
+        self._extra_env = _validate_exec_env(extra_env) or {}
+        self._startup_timeout = float(startup_timeout)
+        self._build_timeout = float(build_timeout)
+        self._mem_limit = mem_limit
+        self._pids_limit = int(pids_limit)
+        self._mysql_image = mysql_image
+        self._postgres_image = postgres_image
+        self._redis_image = redis_image
+
+        self._network: Any = None
+        self._containers: list[Any] = []
+        self._ephemeral_volumes: list[Any] = []
+        self._probe_container: Any = None
+        self._app_container: Any = None
+        self._db_password: str = secrets.token_hex(12)
+        self._runtime_credentials: dict[str, str] = {}
+        self._runtime_notes: str = ""
+        self._started: bool = False
+        self._lifecycle = asyncio.Lock()
+
+    @property
+    def blueprint(self) -> StackBlueprint:
+        return self._blueprint
+
+    @property
+    def task_id(self) -> str:
+        return self._task_id
+
+    @property
+    def stack_id(self) -> str:
+        return self._stack_id
+
+    @property
+    def network_name(self) -> str | None:
+        return getattr(self._network, "name", None) if self._network is not None else None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://app:{self._blueprint.app_port}"
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    @property
+    def runtime_notes(self) -> str:
+        return self._runtime_notes
+
+    @property
+    def runtime_credentials(self) -> dict[str, str]:
+        return dict(self._runtime_credentials)
+
+    def _stack_labels(self, role: str, *, ephemeral: bool = False) -> dict[str, str]:
+        labels = {
+            "shadowlens.managed": "true",
+            "deepaudit.managed": "true",
+            "shadowlens.task_id": self._task_id,
+            "deepaudit.task_id": self._task_id,
+            "shadowlens.stack_id": self._stack_id,
+            "shadowlens.role": role,
+        }
+        if ephemeral:
+            labels["deepaudit.ephemeral"] = "true"
+            labels["shadowlens.ephemeral"] = "true"
+        return labels
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    def _ensure_client(self) -> docker.DockerClient:
+        if self._client is None:
+            self._client = create_docker_client(timeout=30)
+        return self._client
+
+    def _create_internal_network(self, client: docker.DockerClient) -> Any:
+        net = client.networks.create(
+            name=f"shadowlens-net-{self._stack_id}",
+            driver="bridge",
+            internal=True,
+            labels=self._stack_labels("network", ephemeral=True),
+        )
+        self._network = net
+        return net
+
+    def _create_ephemeral_volume(self, client: docker.DockerClient, suffix: str) -> Any:
+        vol = client.volumes.create(
+            name=f"shadowlens-vol-{self._stack_id}-{suffix}",
+            labels=self._stack_labels(f"volume-{suffix}", ephemeral=True),
+        )
+        self._ephemeral_volumes.append(vol)
+        return vol
+
+    def _managed_m2_cache_volume_name(self) -> str:
+        # Isolate Maven dependency caches per task to prevent cross-project poisoning.
+        digest = hashlib.sha256(self._task_id.encode("utf-8")).hexdigest()[:16]
+        return f"{MANAGED_M2_CACHE_VOLUME}-{digest}"
+
+    def _ensure_managed_m2_cache_volume(self, client: docker.DockerClient) -> str:
+        vol_name = self._managed_m2_cache_volume_name()
+        try:
+            client.volumes.get(vol_name)
+            return vol_name
+        except NotFound:
+            client.volumes.create(
+                name=vol_name,
+                labels={
+                    "shadowlens.managed": "true",
+                    "deepaudit.managed": "true",
+                    "shadowlens.task_id": self._task_id,
+                    "deepaudit.task_id": self._task_id,
+                    "shadowlens.role": "maven-cache",
+                },
+            )
+            return vol_name
+
+    def _create_hardened_container(
+        self,
+        client: docker.DockerClient,
+        *,
+        role: str,
+        image: str,
+        command: list[str] | str,
+        alias: str | None,
+        mem_limit: str | None = None,
+        pids_limit: int | None = None,
+        read_only: bool = True,
+        tmpfs: dict[str, str] | None = None,
+        environment: dict[str, str] | None = None,
+        user: str = "65534:65534",
+        volumes: dict[str, dict[str, str]] | None = None,
+        working_dir: str | None = None,
+        entrypoint: list[str] | str | None = None,
+        attach_internal_network: bool = True,
+        network_mode: str | None = None,
+    ) -> Any:
+        effective_mem = mem_limit or self._mem_limit
+        effective_pids = pids_limit or self._pids_limit
+        default_tmpfs = {
+            "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+            "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+        }
+        kwargs: dict[str, Any] = {
+            "image": image,
+            "name": f"shadowlens-{self._stack_id}-{role}",
+            "command": command,
+            "detach": True,
+            "init": True,
+            "labels": self._stack_labels(role),
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "privileged": False,
+            "devices": [],
+            "ipc_mode": "private",
+            "read_only": read_only,
+            "tmpfs": tmpfs if tmpfs is not None else default_tmpfs,
+            "mem_limit": effective_mem,
+            "memswap_limit": effective_mem,
+            "pids_limit": effective_pids,
+            "ulimits": _stack_ulimits(),
+            "user": user,
+            "environment": environment or {},
+        }
+        if volumes:
+            # Guardrail: only named Docker volumes via typed Mount(type="volume"), NEVER host binds.
+            mounts: list[Mount] = []
+            for vol_key, spec in volumes.items():
+                if vol_key.startswith("/") or vol_key.startswith(".") or "docker.sock" in vol_key:
+                    raise ValueError(f"Host bind mount forbidden in ManagedLiveStack: {vol_key!r}")
+                target_path = str(spec["bind"])
+                read_only_mount = str(spec.get("mode", "rw")).lower() == "ro"
+                mounts.append(
+                    Mount(
+                        target=target_path,
+                        source=vol_key,
+                        type="volume",
+                        read_only=read_only_mount,
+                    )
+                )
+            kwargs["mounts"] = mounts
+        if working_dir:
+            kwargs["working_dir"] = working_dir
+        if entrypoint is not None:
+            kwargs["entrypoint"] = entrypoint
+        if not attach_internal_network and network_mode:
+            kwargs["network_mode"] = network_mode
+
+        # CRITICAL docker-py quirk: NEVER pass network + networking_config together to
+        # containers.create() because docker-py silently drops DNS aliases.
+        container = client.containers.create(**kwargs)
+        self._containers.append(container)
+
+        if attach_internal_network:
+            if self._network is None:
+                raise RuntimeError("Internal stack network has not been created")
+            with suppress(Exception):
+                container.reload()
+            attrs = getattr(container, "attrs", None) or {}
+            existing_nets = list(
+                ((attrs.get("NetworkSettings") or {}).get("Networks") or {}).keys()
+            )
+            for net_name in existing_nets:
+                if net_name != self._network.name:
+                    with suppress(Exception):
+                        client.networks.get(net_name).disconnect(container, force=True)
+            aliases = [alias] if alias else None
+            self._network.connect(container, aliases=aliases)
+
+        return container
+
+    def _upload_project_source(self, container: Any, dest: str = "/workspace") -> None:
+        with project_archive(
+            self._project_root,
+            (),
+            max_total_bytes=MAX_ARCHIVE_TOTAL_BYTES,
+            max_files=MAX_ARCHIVE_FILES,
+        ) as archive:
+            ok = container.put_archive(dest, archive)
+            if not ok:
+                raise RuntimeError(f"Docker failed to upload project archive to {dest}")
+
+    def _load_sql_init_tar(self) -> bytes | None:
+        if not self._blueprint.sql_init_files:
+            return None
+        root = self._project_root.resolve(strict=True)
+        items: dict[str, bytes] = {}
+        total = 0
+        for idx, rel_path in enumerate(self._blueprint.sql_init_files, 1):
+            candidate = (root / rel_path).resolve(strict=True)
+            if (
+                not candidate.is_relative_to(root)
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            data = candidate.read_bytes()
+            total += len(data)
+            if total > _MAX_SQL_INIT_BYTES:
+                raise ValueError(f"SQL init scripts exceed {_MAX_SQL_INIT_BYTES} byte cap")
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", candidate.name)
+            items[f"{idx:02d}_{safe_name}"] = data
+        return _make_tar_from_bytes(items, mode=0o444) if items else None
+
+    def _start_probe_container(self, client: docker.DockerClient) -> Any:
+        probe = self._create_hardened_container(
+            client,
+            role="probe",
+            image=DEFAULT_BASE_SANDBOX_IMAGE,
+            command=["sleep", "infinity"],
+            alias="probe",
+            mem_limit="256m",
+            pids_limit=128,
+            read_only=True,
+            user="65534:65534",
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=64m",
+                "/var/tmp": "rw,nosuid,nodev,mode=1777,size=32m",
+            },
+        )
+        probe.start()
+        self._probe_container = probe
+        return probe
+
+    def _start_redis_sidecar(self, client: docker.DockerClient) -> None:
+        redis_c = self._create_hardened_container(
+            client,
+            role="redis",
+            image=self._redis_image,
+            command=["redis-server", "--save", "", "--appendonly", "no"],
+            alias="redis",
+            mem_limit="256m",
+            pids_limit=128,
+            read_only=True,
+            user="999:999",
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=64m",
+                "/data": "rw,nosuid,nodev,mode=1777,size=64m",
+            },
+        )
+        redis_c.start()
+        deadline = time.monotonic() + min(self._startup_timeout, 30.0)
+        while time.monotonic() < deadline:
+            res = redis_c.exec_run(["redis-cli", "ping"])
+            if res.exit_code == 0 and b"PONG" in (res.output or b""):
+                return
+            time.sleep(0.5)
+        raise RuntimeError("Redis sidecar failed to become ready")
+
+    def _start_mysql_sidecar(self, client: docker.DockerClient) -> None:
+        db_name = self._blueprint.db_name
+        if not _SAFE_DB_NAME_RE.match(db_name):
+            db_name = "app"
+        data_vol = self._create_ephemeral_volume(client, "mysql-data")
+        volumes: dict[str, dict[str, str]] = {
+            data_vol.name: {"bind": "/var/lib/mysql", "mode": "rw"},
+        }
+        sql_tar = self._load_sql_init_tar()
+        if sql_tar is not None:
+            init_vol = self._create_ephemeral_volume(client, "mysql-init")
+            volumes[init_vol.name] = {"bind": "/docker-entrypoint-initdb.d", "mode": "rw"}
+
+        mysql_c = self._create_hardened_container(
+            client,
+            role="mysql",
+            image=self._mysql_image,
+            command=[
+                "--character-set-server=utf8mb4",
+                "--collation-server=utf8mb4_unicode_ci",
+            ],
+            alias="mysql",
+            mem_limit="1g",
+            pids_limit=256,
+            read_only=False,
+            user="999:999",
+            environment={
+                "MYSQL_ROOT_PASSWORD": self._db_password,
+                "MYSQL_DATABASE": db_name,
+            },
+            volumes=volumes,
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
+                "/var/run/mysqld": "rw,nosuid,nodev,mode=1777,size=32m",
+            },
+        )
+        if sql_tar is not None:
+            if not mysql_c.put_archive("/docker-entrypoint-initdb.d", sql_tar):
+                raise RuntimeError("Failed to upload SQL init scripts to MySQL sidecar")
+        mysql_c.start()
+
+        deadline = time.monotonic() + self._startup_timeout
+        while time.monotonic() < deadline:
+            res = mysql_c.exec_run(
+                [
+                    "mysqladmin",
+                    "ping",
+                    "--protocol=TCP",
+                    "-h",
+                    "127.0.0.1",
+                    "-uroot",
+                    f"-p{self._db_password}",
+                ]
+            )
+            if res.exit_code == 0 and b"mysqld is alive" in (res.output or b""):
+                return
+            time.sleep(1.5)
+        logs = ""
+        with suppress(Exception):
+            logs = mysql_c.logs(tail=30).decode("utf-8", errors="replace")
+        raise RuntimeError(f"MySQL sidecar did not become ready:\n{logs}")
+
+    def _start_postgres_sidecar(self, client: docker.DockerClient) -> None:
+        db_name = self._blueprint.db_name
+        if not _SAFE_DB_NAME_RE.match(db_name):
+            db_name = "app"
+        data_vol = self._create_ephemeral_volume(client, "pg-data")
+        volumes: dict[str, dict[str, str]] = {
+            data_vol.name: {"bind": "/var/lib/postgresql/data", "mode": "rw"},
+        }
+        sql_tar = self._load_sql_init_tar()
+        if sql_tar is not None:
+            init_vol = self._create_ephemeral_volume(client, "pg-init")
+            volumes[init_vol.name] = {"bind": "/docker-entrypoint-initdb.d", "mode": "rw"}
+
+        pg_user = "70:70" if "alpine" in self._postgres_image.lower() else "999:999"
+        pg_c = self._create_hardened_container(
+            client,
+            role="postgres",
+            image=self._postgres_image,
+            command=["postgres"],
+            alias="postgres",
+            mem_limit="512m",
+            pids_limit=256,
+            read_only=True,
+            user=pg_user,
+            environment={
+                "POSTGRES_PASSWORD": self._db_password,
+                "POSTGRES_DB": db_name,
+                "POSTGRES_USER": "postgres",
+            },
+            volumes=volumes,
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
+                "/var/run/postgresql": "rw,nosuid,nodev,mode=1777,size=32m",
+            },
+        )
+        if sql_tar is not None:
+            if not pg_c.put_archive("/docker-entrypoint-initdb.d", sql_tar):
+                raise RuntimeError("Failed to upload SQL init scripts to PostgreSQL sidecar")
+        pg_c.start()
+
+        deadline = time.monotonic() + self._startup_timeout
+        while time.monotonic() < deadline:
+            res = pg_c.exec_run(["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", db_name])
+            if res.exit_code == 0:
+                return
+            time.sleep(1.0)
+        logs = ""
+        with suppress(Exception):
+            logs = pg_c.logs(tail=30).decode("utf-8", errors="replace")
+        raise RuntimeError(f"PostgreSQL sidecar did not become ready:\n{logs}")
+
+    def _build_maven_jar_into_volume(self, client: docker.DockerClient, out_vol: Any) -> None:
+        """Build a Spring Boot JAR in an ephemeral hardened Maven container."""
+        src_vol = self._create_ephemeral_volume(client, "maven-src")
+        volumes: dict[str, dict[str, str]] = {
+            src_vol.name: {"bind": "/src", "mode": "rw"},
+            out_vol.name: {"bind": "/out", "mode": "rw"},
+        }
+        m2_local = "/tmp/.m2/repository"
+        build_network_mode = "none"
+        mvn_offline_flag = "-o"
+        if self._allow_dependency_cache:
+            m2_vol_name = self._ensure_managed_m2_cache_volume(client)
+            volumes[m2_vol_name] = {"bind": "/m2", "mode": "rw"}
+            m2_local = "/m2"
+            build_network_mode = "bridge"
+            mvn_offline_flag = ""
+
+        build_script = (
+            "set -e; "
+            "mkdir -p /tmp/build /tmp/.m2 && "
+            "cp -r /src/. /tmp/build/ && "
+            "chmod -R u+w /tmp/build && "
+            "cd /tmp/build && "
+            f"mvn -B -q {mvn_offline_flag} -DskipTests -Dmaven.repo.local={m2_local} package && "
+            "JAR=$(find /tmp/build -path '*/target/*.jar' "
+            "! -name 'original-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' "
+            "-type f -exec ls -S {} + | head -n 1); "
+            'if [ -z "$JAR" ]; then echo "No built JAR found" >&2; exit 2; fi; '
+            'cp "$JAR" /out/app.jar && chmod 0444 /out/app.jar'
+        )
+        builder = self._create_hardened_container(
+            client,
+            role="maven-build",
+            image=self._blueprint.build_image or DEFAULT_MAVEN_BUILD_IMAGE,
+            entrypoint=[],
+            command=["sh", "-ec", build_script],
+            alias=None,
+            mem_limit="2g",
+            pids_limit=256,
+            read_only=True,
+            user="65534:65534",
+            environment={
+                "HOME": "/tmp",
+                "MAVEN_CONFIG": "/tmp/.m2",
+                "MAVEN_OPTS": "-Duser.home=/tmp -Xmx1024m",
+            },
+            volumes=volumes,
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=1g",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+            },
+            attach_internal_network=False,
+            network_mode=build_network_mode,
+        )
+        try:
+            self._upload_project_source(builder, "/src")
+            builder.start()
+            wait_res = builder.wait(timeout=self._build_timeout)
+            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+            if code != 0:
+                logs = ""
+                with suppress(Exception):
+                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                raise RuntimeError(f"Maven build failed (exit={code}):\n{logs}")
+        finally:
+            with suppress(Exception):
+                builder.remove(force=True, v=True)
+            if builder in self._containers:
+                self._containers.remove(builder)
+            with suppress(Exception):
+                src_vol.remove(force=True)
+            if src_vol in self._ephemeral_volumes:
+                self._ephemeral_volumes.remove(src_vol)
+
+    def _start_java_app(self, client: docker.DockerClient) -> Any:
+        app_vol = self._create_ephemeral_volume(client, "app")
+        prebuilt_tar: bytes | None = None
+        if self._prebuilt_jar_path is not None:
+            jar_path = self._prebuilt_jar_path.resolve(strict=True)
+            if jar_path.is_symlink() or not jar_path.is_file():
+                raise ValueError(f"Invalid prebuilt JAR path: {self._prebuilt_jar_path}")
+            jar_bytes = jar_path.read_bytes()
+            if len(jar_bytes) > _MAX_PREBUILT_JAR_BYTES:
+                raise ValueError("Prebuilt JAR exceeds maximum allowed size")
+            prebuilt_tar = _make_tar_from_bytes({"app.jar": jar_bytes}, mode=0o444)
+        else:
+            self._build_maven_jar_into_volume(client, app_vol)
+
+        db_name = (
+            self._blueprint.db_name if _SAFE_DB_NAME_RE.match(self._blueprint.db_name) else "app"
+        )
+        java_args = [
+            "java",
+            "-Xmx640m",
+            "-Djava.io.tmpdir=/tmp",
+            "-jar",
+            "/workspace/app.jar",
+            f"--server.port={self._blueprint.app_port}",
+        ]
+        if self._blueprint.is_ruoyi:
+            java_args.extend(
+                [
+                    "--ruoyi.profile=/tmp/ruoyi-upload",
+                    "--logging.file.path=/tmp/logs",
+                ]
+            )
+        if self._blueprint.needs_mysql:
+            jdbc_url = (
+                f"jdbc:mysql://mysql:3306/{db_name}"
+                "?useUnicode=true&characterEncoding=utf8"
+                "&zeroDateTimeBehavior=convertToNull&useSSL=false"
+                "&allowPublicKeyRetrieval=true&serverTimezone=GMT%2B8"
+            )
+            java_args.extend(
+                [
+                    f"--spring.datasource.url={jdbc_url}",
+                    "--spring.datasource.username=root",
+                    f"--spring.datasource.password={self._db_password}",
+                    f"--spring.datasource.druid.master.url={jdbc_url}",
+                    "--spring.datasource.druid.master.username=root",
+                    f"--spring.datasource.druid.master.password={self._db_password}",
+                ]
+            )
+        elif self._blueprint.needs_postgres:
+            jdbc_url = f"jdbc:postgresql://postgres:5432/{db_name}"
+            java_args.extend(
+                [
+                    f"--spring.datasource.url={jdbc_url}",
+                    "--spring.datasource.username=postgres",
+                    f"--spring.datasource.password={self._db_password}",
+                ]
+            )
+        if self._blueprint.needs_redis:
+            java_args.extend(
+                [
+                    "--spring.data.redis.host=redis",
+                    "--spring.data.redis.port=6379",
+                    "--spring.redis.host=redis",
+                    "--spring.redis.port=6379",
+                ]
+            )
+
+        java_tmpfs = {
+            "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+            "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+        }
+        if self._blueprint.is_ruoyi:
+            # RuoYi logback.xml hardcodes /home/ruoyi/logs outside /tmp.
+            java_tmpfs["/home/ruoyi/logs"] = "rw,nosuid,nodev,mode=1777,size=64m"
+
+        app = self._create_hardened_container(
+            client,
+            role="app",
+            image=self._blueprint.image or DEFAULT_JVM_GO_SANDBOX_IMAGE,
+            command=[
+                "sh",
+                "-ec",
+                'mkdir -p /tmp/ruoyi-upload /tmp/logs && exec "$@"',
+                "--",
+                *java_args,
+            ],
+            alias="app",
+            mem_limit=self._mem_limit,
+            pids_limit=self._pids_limit,
+            read_only=True,
+            user="65534:65534",
+            environment={**self._blueprint.app_env, **self._extra_env, "HOME": "/tmp"},
+            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            working_dir="/workspace",
+            tmpfs=java_tmpfs,
+        )
+        if prebuilt_tar is not None:
+            if not app.put_archive("/workspace", prebuilt_tar):
+                raise RuntimeError("Failed to upload prebuilt JAR to app container")
+        app.start()
+        self._runtime_notes = (
+            f"Isolated Java ({self._blueprint.framework}) service at {self.base_url}."
+            + (
+                f" {self._blueprint.seed_credentials_hint}"
+                if self._blueprint.seed_credentials_hint
+                else ""
+            )
+        )
+        return app
+
+    def _start_python_app(self, client: docker.DockerClient) -> Any:
+        app_vol = self._create_ephemeral_volume(client, "app")
+        run_cmd = list(self._blueprint.run_cmd)
+        if not run_cmd:
+            run_cmd = [
+                "python3",
+                "-m",
+                "uvicorn",
+                "app.main:app",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(self._blueprint.app_port),
+            ]
+        env = {
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": "/workspace",
+            "BENCH_DB_PATH": "/tmp/bench.db",
+            "BENCH_EXPORT_DIR": "/tmp/exports",
+            **self._blueprint.app_env,
+            **self._extra_env,
+        }
+        if self._blueprint.needs_redis:
+            env.setdefault("REDIS_HOST", "redis")
+            env.setdefault("REDIS_PORT", "6379")
+        if self._blueprint.needs_mysql:
+            env.setdefault("MYSQL_HOST", "mysql")
+            env.setdefault("MYSQL_PORT", "3306")
+        if self._blueprint.needs_postgres:
+            env.setdefault("POSTGRES_HOST", "postgres")
+            env.setdefault("POSTGRES_PORT", "5432")
+
+        app = self._create_hardened_container(
+            client,
+            role="app",
+            image=self._blueprint.image or DEFAULT_BASE_SANDBOX_IMAGE,
+            command=["sh", "-ec", 'mkdir -p /tmp/exports && exec "$@"', "--", *run_cmd],
+            alias="app",
+            mem_limit=self._mem_limit,
+            pids_limit=self._pids_limit,
+            read_only=True,
+            user="65534:65534",
+            environment=env,
+            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            working_dir="/workspace",
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=128m",
+            },
+        )
+        self._upload_project_source(app, "/workspace")
+        app.start()
+        self._runtime_notes = (
+            f"Isolated Python ({self._blueprint.framework}) service at {self.base_url}."
+        )
+        return app
+
+    def _start_go_app(self, client: docker.DockerClient) -> Any:
+        app_vol = self._create_ephemeral_volume(client, "app")
+        build_cmd = list(self._blueprint.build_cmd or ["go", "build", "-o", "/var/tmp/server", "."])
+        main_pkg = build_cmd[-1]
+        if not _SAFE_GO_PKG_RE.match(main_pkg):
+            raise ValueError(f"Unsafe Go main package path: {main_pkg!r}")
+
+        env = {
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "GOCACHE": "/tmp/gocache",
+            "GOPATH": "/tmp/gopath",
+            "GOMODCACHE": "/tmp/gomodcache",
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOTOOLCHAIN": "local",
+            "PORT": str(self._blueprint.app_port),
+            "EXPORT_DIR": "/tmp/exports",
+            "ARTIFACT_DIR": "/tmp/artifacts",
+            **self._blueprint.app_env,
+            **self._extra_env,
+        }
+        if (
+            self._blueprint.seed_credentials_hint
+            and "ENTERPRISE_API_TOKEN" in self._blueprint.seed_credentials_hint
+            and "ENTERPRISE_API_TOKEN" not in env
+        ):
+            api_token = f"sl-live-{secrets.token_hex(8)}"
+            env["ENTERPRISE_API_TOKEN"] = api_token
+            self._runtime_credentials["ENTERPRISE_API_TOKEN"] = api_token
+
+        script = (
+            "mkdir -p /tmp/gocache /tmp/gopath /tmp/gomodcache /tmp/exports /tmp/artifacts && "
+            "cd /workspace && "
+            'go build -o /var/tmp/server "$1" && '
+            "exec /var/tmp/server"
+        )
+        app = self._create_hardened_container(
+            client,
+            role="app",
+            image=self._blueprint.image or DEFAULT_JVM_GO_SANDBOX_IMAGE,
+            command=["sh", "-ec", script, "--", main_pkg],
+            alias="app",
+            mem_limit=self._mem_limit,
+            pids_limit=self._pids_limit,
+            read_only=True,
+            user="65534:65534",
+            environment=env,
+            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            working_dir="/workspace",
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+            },
+        )
+        self._upload_project_source(app, "/workspace")
+        app.start()
+        self._runtime_notes = (
+            f"Isolated Go ({self._blueprint.framework}) service at {self.base_url}."
+        )
+        return app
+
+    def _start_node_app(self, client: docker.DockerClient) -> Any:
+        app_vol = self._create_ephemeral_volume(client, "app")
+        run_cmd = list(self._blueprint.run_cmd or ["node", "index.js"])
+        env = {
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "PORT": str(self._blueprint.app_port),
+            **self._blueprint.app_env,
+            **self._extra_env,
+        }
+        app = self._create_hardened_container(
+            client,
+            role="app",
+            image=self._blueprint.image or DEFAULT_BASE_SANDBOX_IMAGE,
+            command=run_cmd,
+            alias="app",
+            mem_limit=self._mem_limit,
+            pids_limit=self._pids_limit,
+            read_only=True,
+            user="65534:65534",
+            environment=env,
+            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            working_dir="/workspace",
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=128m",
+            },
+        )
+        self._upload_project_source(app, "/workspace")
+        app.start()
+        self._runtime_notes = (
+            f"Isolated Node ({self._blueprint.framework}) service at {self.base_url}."
+        )
+        return app
+
+    def _probe_http_sync(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        if self._probe_container is None:
+            raise RuntimeError("ManagedLiveStack has not been started")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Probe timeout must be a positive finite number")
+        norm_method = str(method or "GET").strip().upper()
+        if norm_method not in _ALLOWED_HTTP_METHODS:
+            return _probe_error_dict(f"Unsupported HTTP method: {norm_method!r}")
+
+        locked_url, err = _validate_and_lock_probe_url(self.base_url, path)
+        if err is not None or locked_url is None:
+            return _probe_error_dict(err or "Off-origin URL blocked")
+
+        safe_headers = _validate_header_or_cookie_map(headers, label="headers")
+        safe_cookies = _validate_header_or_cookie_map(cookies, label="cookies")
+        payload = {
+            "base_url": self.base_url,
+            "method": norm_method,
+            "path": locked_url,
+            "headers": safe_headers,
+            "params": params or {},
+            "body": body,
+            "cookies": safe_cookies,
+            "timeout": min(max(float(timeout), 0.5), 30.0),
+        }
+        b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        started = time.monotonic()
+        res = self._probe_container.exec_run(
+            ["python3", "-I", "-c", _PROBE_SCRIPT, b64],
+            user="65534:65534",
+            demux=True,
+        )
+        raw_out = res.output if isinstance(res.output, tuple) else (res.output, b"")
+        stdout = (raw_out[0] or b"").decode("utf-8", errors="replace").strip()
+        stderr = (raw_out[1] or b"").decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                return {
+                    "status_code": int(parsed.get("status_code", 0)),
+                    "headers": dict(parsed.get("headers") or {}),
+                    "set_cookies": list(parsed.get("set_cookies") or []),
+                    "body_preview": str(parsed.get("body_preview") or "")[:_MAX_BODY_PREVIEW_CHARS],
+                    "duration_ms": int(parsed.get("duration_ms", 0)),
+                    "error": parsed.get("error"),
+                }
+        except Exception:
+            pass
+        return _probe_error_dict(
+            f"Probe execution failed (rc={res.exit_code}): {(stderr or stdout)[:300]}",
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+
+    def _wait_app_ready_sync(self) -> None:
+        health_paths = list(self._blueprint.health_paths or ["/"])
+        deadline = time.monotonic() + self._startup_timeout
+        last_resp: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if self._app_container is not None:
+                with suppress(Exception):
+                    self._app_container.reload()
+                status = str(getattr(self._app_container, "status", "") or "").lower()
+                if status in {"exited", "dead"}:
+                    logs = ""
+                    with suppress(Exception):
+                        logs = self._app_container.logs(tail=40).decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"App container exited prematurely (status={status}):\n{logs}"
+                    )
+            for path in health_paths:
+                last_resp = self._probe_http_sync("GET", path, timeout=3.0)
+                if last_resp.get("status_code", 0) > 0:
+                    return
+            time.sleep(0.75)
+
+        logs = ""
+        if self._app_container is not None:
+            with suppress(Exception):
+                logs = self._app_container.logs(tail=40).decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"App failed readiness probe on {health_paths}: last={last_resp}\nlogs:\n{logs}"
+        )
+
+    def _start_sync(self) -> None:
+        root = self._project_root.resolve(strict=True)
+        if not root.is_dir():
+            raise NotADirectoryError(root)
+        self._project_root = root
+        client = self._ensure_client()
+        try:
+            self._create_internal_network(client)
+            self._start_probe_container(client)
+
+            if self._blueprint.needs_redis:
+                self._start_redis_sidecar(client)
+            if self._blueprint.needs_mysql:
+                self._start_mysql_sidecar(client)
+            if self._blueprint.needs_postgres:
+                self._start_postgres_sidecar(client)
+
+            lang = self._blueprint.language.lower()
+            if lang == "java":
+                self._app_container = self._start_java_app(client)
+            elif lang == "python":
+                self._app_container = self._start_python_app(client)
+            elif lang == "go":
+                self._app_container = self._start_go_app(client)
+            elif lang == "node":
+                self._app_container = self._start_node_app(client)
+            else:
+                raise ValueError(
+                    f"Unsupported stack blueprint language: {self._blueprint.language!r}"
+                )
+
+            self._wait_app_ready_sync()
+            self._started = True
+        except BaseException:
+            try:
+                self._close_sync()
+            except Exception:
+                logger.warning("Failed to roll back partial live stack resources", exc_info=True)
+            raise
+
+    async def start(self) -> None:
+        """Start the isolated stack and wait until the app responds to HTTP probes."""
+        async with self._lifecycle:
+            if self._started:
+                return
+            job = asyncio.create_task(asyncio.to_thread(self._start_sync))
+            try:
+                await asyncio.shield(job)
+            except BaseException:
+                try:
+                    await job
+                except Exception:
+                    pass
+                finally:
+                    await asyncio.to_thread(self._close_sync)
+                raise
+
+    async def probe_http(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send a locked same-origin HTTP request to ``http://app:<app_port>`` via the probe container."""
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Probe timeout must be a positive finite number")
+        norm_method = str(method or "GET").strip().upper()
+        if norm_method not in _ALLOWED_HTTP_METHODS:
+            return _probe_error_dict(f"Unsupported HTTP method: {norm_method!r}")
+
+        # Fast-reject off-origin URLs on the host before touching Docker.
+        _, err = _validate_and_lock_probe_url(self.base_url, path)
+        if err is not None:
+            return _probe_error_dict(err)
+
+        effective_timeout = min(max(float(timeout), 0.5), 30.0)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._probe_http_sync,
+                    norm_method,
+                    path,
+                    headers,
+                    params,
+                    body,
+                    cookies,
+                    effective_timeout,
+                ),
+                timeout=effective_timeout + 5.0,
+            )
+        except TimeoutError:
+            return _probe_error_dict(
+                f"Probe timed out after {effective_timeout:.1f}s",
+                duration_ms=int(effective_timeout * 1000),
+            )
+
+    def _close_sync(self) -> None:
+        containers = list(reversed(self._containers))
+        volumes = list(reversed(self._ephemeral_volumes))
+        network = self._network
+
+        self._containers.clear()
+        self._ephemeral_volumes.clear()
+        self._network = None
+        self._probe_container = None
+        self._app_container = None
+        self._started = False
+
+        try:
+            for container in containers:
+                with suppress(NotFound, DockerException, Exception):
+                    container.remove(force=True, v=True)
+            for volume in volumes:
+                with suppress(NotFound, DockerException, Exception):
+                    volume.remove(force=True)
+            if network is not None:
+                with suppress(NotFound, DockerException, Exception):
+                    network.remove()
+        finally:
+            if self._owns_client and self._client is not None:
+                with suppress(Exception):
+                    self._client.close()
+                self._client = None
+
+    async def close(self) -> None:
+        """Tear down all stack containers, ephemeral volumes, and the internal network."""
+        async with self._lifecycle:
+            job = asyncio.create_task(asyncio.to_thread(self._close_sync))
+            try:
+                await asyncio.shield(job)
+            finally:
+                await job
+
+
+__all__ = [
+    "DEFAULT_APP_PORT",
+    "DEFAULT_BASE_SANDBOX_IMAGE",
+    "DEFAULT_JVM_GO_SANDBOX_IMAGE",
+    "DEFAULT_MAVEN_BUILD_IMAGE",
+    "MANAGED_M2_CACHE_VOLUME",
+    "ManagedLiveStack",
+    "StackBlueprint",
+    "detect_stack_blueprint",
+]

@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import uuid4
@@ -32,10 +32,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from app.api import deps
-from app.core.encryption import encrypt_sensitive_data
+from app.core.encryption import decrypt_sensitive_data, encrypt_sensitive_data
 from app.core.permissions import (
     ProjectPermission,
     accessible_projects_filter,
+    is_system_admin,
     require_project_permission,
     require_task_mutation_permission,
 )
@@ -62,13 +63,24 @@ from app.models.project import Project
 from app.models.prompt_template import PromptTemplate
 from app.models.user import User
 from app.services.audit_engine.agents.prompts import normalize_output_language
+from app.services.audit_engine.blind_reproducer import (
+    LiveVerificationConfig,
+    apply_blind_repro_to_finding_row,
+    deserialize_live_verification_from_storage,
+    redact_blind_repro_payload,
+    run_single_finding_blind_reproduction,
+    sanitize_live_verification_for_response,
+    serialize_live_verification_for_storage,
+)
 from app.services.audit_engine.persistence import (
     _TERMINAL_EVENTS,
     _cancel_events,
+    _decrypt_role_models,
     _load_user_config_bundle,
     _running_asyncio_tasks,
     build_json_report,
     build_markdown_report,
+    compute_verification_breakdown,
     get_task_bus,
     is_task_cancelled,
     locked_run_task,
@@ -82,9 +94,12 @@ from app.services.audit_engine.persistence import (
 from app.services.audit_engine.pipeline import (
     ROLE_MODEL_KEYS,
     _steering_callback_var,
+    build_role_llm_service,
+    merge_role_models,
     sanitize_role_models,
 )
 from app.services.audit_engine.workspace_loader import (
+    cleanup_workspace,
     load_project_workspace,
     validate_branch_name,
     validate_git_url,
@@ -93,7 +108,7 @@ from app.services.audit_log_service import record_audit_event
 from app.services.finding_diff import compute_task_diff, normalize_agent_finding
 from app.services.finding_localization_service import localize_findings_with_llm
 from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
-from app.services.git_ssh_service import run_git_clone
+from app.services.git_ssh_service import GitSSHOperations, run_git_clone
 from app.services.llm import LLMService
 from app.services.llm.types import trusted_model_endpoint, validate_model_name
 from app.services.sarif_export import export_task_sarif
@@ -103,6 +118,7 @@ from app.services.task_steering_service import (
     enqueue_control_event,
     list_control_events,
 )
+from app.utils.repo_utils import repository_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -247,6 +263,7 @@ class AgentTaskCreate(BaseModel):
     role_models: dict[str, dict[str, Any]] | None = None
     dual_critic_high_severity: bool = True
     force_full_reaudit: bool = False
+    live_verification: LiveVerificationConfig | None = None
 
     @field_validator("audit_profile")
     @classmethod
@@ -367,6 +384,12 @@ class AgentTaskResponse(BaseModel):
         None,
         validation_alias=AliasChoices("role_models", AliasPath("audit_plan", "role_models")),
     )
+    live_verification: dict[str, Any] | None = Field(
+        None,
+        validation_alias=AliasChoices(
+            "live_verification", AliasPath("agent_config", "live_verification")
+        ),
+    )
     error_message: str | None = None
 
     @field_validator("dual_critic_high_severity", mode="before")
@@ -383,6 +406,11 @@ class AgentTaskResponse(BaseModel):
     @classmethod
     def _strip_role_model_secrets(cls, value):
         return sanitize_role_models(value)
+
+    @field_validator("live_verification", mode="after")
+    @classmethod
+    def _strip_live_verification_secrets(cls, value):
+        return sanitize_live_verification_for_response(value)
 
     @model_validator(mode="after")
     def _normalize_legacy_partial(self) -> AgentTaskResponse:
@@ -437,6 +465,9 @@ class AgentFindingResponse(BaseModel):
     counter_evidence: list[dict[str, Any]] | None = None
     attack_preconditions: str | None = None
     verification_tier: str = VerificationTier.UNVERIFIED
+    verification_status: str | None = None
+    blind_repro: dict[str, Any] | None = None
+    framework_caveat: bool = False
     poc_output: str | None = None
     poc_steps: list[str] | None = None
     verification_artifact: dict[str, Any] | None = None
@@ -469,6 +500,28 @@ class FindingUpdateRequest(BaseModel):
     note: str | None = Field(default=None, max_length=2000)
     remember_fp: bool = False
     memory_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class BlindReproduceRequest(BaseModel):
+    mode: Literal["managed_stack", "external_staging"] | None = None
+    staging_url: str | None = None
+    staging_credentials: dict[str, str] | None = None
+    allow_private_staging: bool | None = None
+    allow_dependency_cache: bool | None = None
+    max_steps_per_finding: int | None = Field(default=None, ge=2, le=16)
+    enable_enrichment_retry: bool | None = None
+
+
+class BlindReproduceResponse(BaseModel):
+    task_id: str
+    finding_id: str
+    verdict: str
+    verification_tier: str
+    status: str
+    is_verified: bool
+    framework_caveat: bool = False
+    blind_repro: dict[str, Any]
+    finding: AgentFindingResponse
 
 
 class TaskControlRequest(BaseModel):
@@ -808,6 +861,7 @@ def _serialize_finding(
             raw_dataflow = None
 
     meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+    vr = finding.verification_result if isinstance(finding.verification_result, dict) else {}
     raw_translations = meta.get("translations")
     translations = (
         raw_translations if isinstance(raw_translations, dict) and raw_translations else None
@@ -823,6 +877,21 @@ def _serialize_finding(
         expected_observation = verification_artifact["expected_observation"] or None
     else:
         expected_observation = None
+    raw_blind_repro = (
+        meta.get("blind_repro")
+        if isinstance(meta.get("blind_repro"), dict)
+        else vr.get("blind_repro")
+    )
+    blind_repro = (
+        redact_blind_repro_payload(raw_blind_repro) if isinstance(raw_blind_repro, dict) else None
+    )
+    if "framework_caveat" in meta:
+        framework_caveat = bool(meta["framework_caveat"])
+    elif "framework_caveat" in vr:
+        framework_caveat = bool(vr["framework_caveat"])
+    else:
+        framework_caveat = finding.verification_tier == VerificationTier.TIER_B_SCRIPT
+    verification_status = meta.get("verification_status") or vr.get("verification_status")
     return AgentFindingResponse(
         id=finding.id,
         candidate_id=meta.get("candidate_id"),
@@ -856,6 +925,9 @@ def _serialize_finding(
         counter_evidence=raw_counter if isinstance(raw_counter, list) else None,
         attack_preconditions=finding.attack_preconditions,
         verification_tier=finding.verification_tier or VerificationTier.UNVERIFIED,
+        verification_status=verification_status,
+        blind_repro=blind_repro,
+        framework_caveat=framework_caveat,
         poc_output=finding.poc_output,
         poc_steps=steps,
         verification_artifact=verification_artifact,
@@ -989,6 +1061,12 @@ async def create_agent_task(
         audit_plan["prompt_template_id"] = selected_template.id
         audit_plan["prompt_template_name"] = selected_template.name
 
+    agent_config: dict[str, Any] | None = None
+    if request.live_verification is not None:
+        stored_live = serialize_live_verification_for_storage(request.live_verification)
+        if stored_live is not None:
+            agent_config = {"live_verification": stored_live}
+
     task = AgentTask(
         id=str(uuid4()),
         project_id=project.id,
@@ -1009,6 +1087,7 @@ async def create_agent_task(
         else None,
         exclude_patterns=request.exclude_patterns,
         target_files=request.target_files,
+        agent_config=agent_config,
         max_iterations=request.max_iterations,
         # Explicit SQL NULLs override the legacy ORM insert defaults.
         token_budget=request.token_budget or null(),
@@ -1032,6 +1111,11 @@ async def create_agent_task(
             "project_id": project.id,
             "engine_mode": task.engine_mode,
             "audit_profile": task.audit_profile,
+            **(
+                {"live_verification_mode": request.live_verification.mode}
+                if request.live_verification is not None
+                else {}
+            ),
             **(
                 {
                     "prompt_template_id": selected_template.id,
@@ -1731,6 +1815,204 @@ async def update_agent_finding(
         db, project_id, [finding], current_tree_hash=tree_hash
     )
     return _serialize_finding(finding, annotations.get(finding.id))
+
+
+@router.post(
+    "/{task_id}/findings/{finding_id}/blind-reproduce",
+    response_model=BlindReproduceResponse,
+)
+async def blind_reproduce_agent_finding(
+    task_id: str,
+    finding_id: str,
+    body: BlindReproduceRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> BlindReproduceResponse:
+    """Run zero-source blind live reproduction for a single finding (with optional config overrides)."""
+    task, project = await _get_authorized_task(db, task_id, current_user, allow_creator_member=True)
+    finding = await db.get(AgentFinding, finding_id)
+    if finding is None or finding.task_id != task_id:
+        raise HTTPException(status_code=404, detail="发现不存在")
+
+    stored_raw = (
+        task.agent_config.get("live_verification") if isinstance(task.agent_config, dict) else None
+    )
+    try:
+        base_cfg = (
+            deserialize_live_verification_from_storage(stored_raw)
+            if stored_raw is not None
+            else LiveVerificationConfig(mode="disabled")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的实境验证配置: {exc}") from exc
+
+    merged_data = base_cfg.model_dump()
+    if body is not None:
+        overrides = body.model_dump(exclude_none=True)
+        # Never forward stored staging credentials to a different override staging_url.
+        if (
+            "staging_url" in overrides
+            and "staging_credentials" not in overrides
+            and (overrides["staging_url"] or "").strip().rstrip("/")
+            != (base_cfg.staging_url or "").strip().rstrip("/")
+        ):
+            merged_data["staging_credentials"] = None
+        merged_data.update(overrides)
+
+    try:
+        effective_cfg = LiveVerificationConfig.model_validate(merged_data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"实境验证参数校验失败: {exc}") from exc
+
+    if effective_cfg.mode == "disabled":
+        raise HTTPException(
+            status_code=400,
+            detail="请指定复现模式 (managed_stack 或 external_staging) 或在任务中启用实境验证",
+        )
+
+    user_bundle = await _load_user_config_bundle(async_session_factory, current_user.id)
+    llm_cfg = user_bundle.get("llmConfig") or {}
+    other_cfg = user_bundle.get("otherConfig") or {}
+    llm_service = LLMService(user_config=user_bundle)
+
+    plan = task.audit_plan if isinstance(task.audit_plan, dict) else {}
+    task_role_models = (
+        _decrypt_role_models(plan.get("role_models"))
+        if isinstance(plan.get("role_models"), dict)
+        else None
+    )
+    user_role_models = (
+        llm_cfg.get("roleModels") if isinstance(llm_cfg.get("roleModels"), dict) else None
+    )
+    role_routing = (
+        llm_cfg.get("roleRouting") if isinstance(llm_cfg.get("roleRouting"), dict) else {}
+    )
+    merged_roles = merge_role_models(user_role_models, task_role_models)
+    repro_llm = (
+        build_role_llm_service(
+            llm_service,
+            "reproducer",
+            role_models=merged_roles or None,
+            legacy_role_routing=role_routing,
+        )
+        or llm_service
+    )
+
+    output_language = normalize_output_language(
+        plan.get("output_language") or other_cfg.get("outputLanguage")
+    )
+
+    workspace_id: str | None = None
+    project_root: Path | None = None
+    needs_workspace = effective_cfg.mode == "managed_stack" or effective_cfg.enable_enrichment_retry
+    try:
+        if needs_workspace:
+            workspace_id = f"repro-{uuid4().hex[:12]}"
+            is_admin = is_system_admin(current_user)
+            ssh_private_key = None
+            if project.repository_type == "gitblit" and GitSSHOperations.is_ssh_url(
+                project.repository_url or ""
+            ):
+                ssh_private_key = decrypt_sensitive_data(other_cfg.get("sshPrivateKey", ""))
+            try:
+                loaded = await _get_project_root(
+                    project,
+                    task_id,
+                    branch_name=task.branch_name,
+                    github_token=repository_token("github", other_cfg, is_superuser=is_admin),
+                    gitlab_token=repository_token("gitlab", other_cfg, is_superuser=is_admin),
+                    gitea_token=repository_token("gitea", other_cfg, is_superuser=is_admin),
+                    bitbucket_token=repository_token("bitbucket", other_cfg, is_superuser=is_admin),
+                    gitblit_token=repository_token("gitblit", other_cfg, is_superuser=is_admin),
+                    ssh_private_key=ssh_private_key,
+                    workspace_id=workspace_id,
+                )
+                project_root = Path(loaded[0] if isinstance(loaded, tuple) else loaded)
+            except Exception as exc:
+                if effective_cfg.mode == "managed_stack":
+                    logger.warning(
+                        "Workspace unavailable for managed_stack blind-reproduce on task %s: %s",
+                        task_id,
+                        exc,
+                    )
+                project_root = None
+
+        repro_result = await run_single_finding_blind_reproduction(
+            finding,
+            config=effective_cfg,
+            llm_service=repro_llm,
+            task_id=task_id,
+            project_root=project_root,
+            output_language=output_language,
+        )
+    finally:
+        if workspace_id is not None:
+            cleanup_workspace(workspace_id)
+
+    apply_blind_repro_to_finding_row(finding, repro_result)
+    await db.flush()
+
+    all_findings = (
+        (await db.execute(select(AgentFinding).where(AgentFinding.task_id == task_id)))
+        .scalars()
+        .all()
+    )
+    active_findings = [f for f in all_findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
+    task.verified_count = sum(1 for f in active_findings if f.is_verified)
+    repo_stats = dict(task.repo_stats or {})
+    telemetry = (
+        dict(repo_stats.get("stage_telemetry"))
+        if isinstance(repo_stats.get("stage_telemetry"), dict)
+        else {}
+    )
+    existing_vb = (
+        dict(telemetry.get("verification_breakdown"))
+        if isinstance(telemetry.get("verification_breakdown"), dict)
+        else {}
+    )
+    telemetry["verification_breakdown"] = {
+        **existing_vb,
+        **compute_verification_breakdown(active_findings),
+    }
+    repo_stats["stage_telemetry"] = telemetry
+    task.repo_stats = repo_stats
+
+    await record_audit_event(
+        db,
+        action="finding.blind_reproduce",
+        resource_type="agent_finding",
+        resource_id=finding.id,
+        actor=current_user,
+        status="success",
+        summary=f"实境盲测复现发现 {finding.id}: {repro_result.verdict}",
+        details={
+            "task_id": task_id,
+            "project_id": task.project_id,
+            "mode": effective_cfg.mode,
+            "verdict": repro_result.verdict,
+            "verification_tier": finding.verification_tier,
+            "attempts": repro_result.attempts,
+            "enrichment_used": repro_result.enrichment_used,
+        },
+        commit=False,
+    )
+    await db.commit()
+    await db.refresh(finding)
+    annotations = await annotate_findings_with_fp_memory(
+        db, task.project_id, [finding], current_tree_hash=_task_tree_hash(task)
+    )
+    serialized = _serialize_finding(finding, annotations.get(finding.id))
+    return BlindReproduceResponse(
+        task_id=task_id,
+        finding_id=finding.id,
+        verdict=repro_result.verdict,
+        verification_tier=serialized.verification_tier,
+        status=serialized.status,
+        is_verified=serialized.is_verified,
+        framework_caveat=serialized.framework_caveat,
+        blind_repro=serialized.blind_repro or repro_result.to_public_dict(),
+        finding=serialized,
+    )
 
 
 @router.get("/{task_id}/findings/{finding_id}/reviews", response_model=list[FindingReviewResponse])

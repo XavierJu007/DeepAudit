@@ -99,6 +99,7 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
         "cpus": None,
         "managed_containers": 0,
         "managed_volumes": 0,
+        "managed_networks": 0,
         "error": None,
     }
     recommendations: list[str] = []
@@ -184,6 +185,7 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
         counts = get_managed_sandbox_counts(client=client)
         docker_info["managed_containers"] = int(counts.get("managed_containers", 0))
         docker_info["managed_volumes"] = int(counts.get("managed_volumes", 0))
+        docker_info["managed_networks"] = int(counts.get("managed_networks", 0))
 
         return docker_info, profiles, recommendations
     except Exception as exc:
@@ -344,6 +346,7 @@ def collect_runtime_health() -> dict[str, Any]:
         "docker": docker_info,
         "managed_containers": int(docker_info.get("managed_containers", 0)),
         "managed_volumes": int(docker_info.get("managed_volumes", 0)),
+        "managed_networks": int(docker_info.get("managed_networks", 0)),
         "sandbox_profiles": profiles,
         "cli_tools": cli_tools,
         "extension_pack": extension_pack,

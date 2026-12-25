@@ -97,6 +97,7 @@ async def cleanup_sandboxes(
     result = {
         "containers_removed": int(raw_result.get("containers_removed", 0)),
         "volumes_removed": int(raw_result.get("volumes_removed", 0)),
+        "networks_removed": int(raw_result.get("networks_removed", 0)),
         "temp_dirs_removed": int(raw_result.get("temp_dirs_removed", 0)),
         "errors": [_sanitize_text(str(err)) for err in (raw_result.get("errors") or ())],
     }
@@ -112,6 +113,7 @@ async def cleanup_sandboxes(
             f"Cleaned managed sandboxes "
             f"(containers={result['containers_removed']}, "
             f"volumes={result['volumes_removed']}, "
+            f"networks={result['networks_removed']}, "
             f"temp_dirs={result['temp_dirs_removed']})"
         ),
         details=result,

@@ -141,6 +141,27 @@ async def test_cleanup_managed_sandboxes_unit_isolation_exemption_and_temp_dirs(
         }
         return v
 
+    def _mock_network(
+        net_id: str,
+        name: str,
+        *,
+        age_s: float,
+        labels: dict[str, str],
+        containers: dict[str, dict] | None = None,
+    ):
+        # Deliberately omit `.labels` attr to mirror real docker-py Network objects!
+        n = MagicMock(spec=["id", "name", "attrs", "reload", "remove"])
+        n.id = net_id
+        n.name = name
+        n.attrs = {
+            "Id": net_id,
+            "Name": name,
+            "Created": (now - timedelta(seconds=age_s)).isoformat(),
+            "Labels": labels,
+            "Containers": containers or {},
+        }
+        return n
+
     c_stopped_da = _mock_container(
         "c-stopped-da",
         status="exited",
@@ -213,6 +234,32 @@ async def test_cleanup_managed_sandboxes_unit_isolation_exemption_and_temp_dirs(
     )
     v_unlabeled = _mock_volume("nornelle-pg-data", age_s=99999, labels={})
 
+    n_orphan = _mock_network(
+        "net-orphan-id",
+        "shadowlens-net-orphan",
+        age_s=60,
+        labels={"shadowlens.managed": "true", "shadowlens.task_id": "dead-1"},
+    )
+    n_active_task = _mock_network(
+        "net-active-id",
+        "shadowlens-net-active",
+        age_s=99999,
+        labels={"shadowlens.managed": "true", "shadowlens.task_id": "active-task"},
+    )
+    n_attached = _mock_network(
+        "net-attached-id",
+        "shadowlens-net-attached",
+        age_s=99999,
+        labels={"deepaudit.managed": "true", "deepaudit.task_id": "fresh-1"},
+        containers={"c-running-fresh": {"Name": "c-running-fresh"}},
+    )
+    n_unlabeled = _mock_network(
+        "net-unlabeled-id",
+        "nornelle-sbx-net-keep",
+        age_s=99999,
+        labels={},
+    )
+
     client = MagicMock()
 
     def fake_containers_list(*, all=False, filters=None):
@@ -233,8 +280,17 @@ async def test_cleanup_managed_sandboxes_unit_isolation_exemption_and_temp_dirs(
             return [v_managed_old, v_managed_fresh]
         return []
 
+    def fake_networks_list(*, filters=None):
+        filters = filters or {}
+        if filters.get("label") == "deepaudit.managed=true":
+            return [n_attached, n_unlabeled]
+        if filters.get("label") == "shadowlens.managed=true":
+            return [n_orphan, n_active_task]
+        return []
+
     client.containers.list.side_effect = fake_containers_list
     client.volumes.list.side_effect = fake_volumes_list
+    client.networks.list.side_effect = fake_networks_list
 
     # Temp dir cleanup setup
     monkeypatch.setattr(sandbox_manager, "_TEMP_CLEANUP_ROOT", tmp_path)
@@ -259,6 +315,7 @@ async def test_cleanup_managed_sandboxes_unit_isolation_exemption_and_temp_dirs(
     assert res == {
         "containers_removed": 2,
         "volumes_removed": 2,
+        "networks_removed": 1,
         "temp_dirs_removed": 2,
         "errors": [],
     }
@@ -275,6 +332,11 @@ async def test_cleanup_managed_sandboxes_unit_isolation_exemption_and_temp_dirs(
     v_managed_fresh.remove.assert_not_called()
     v_unlabeled.remove.assert_not_called()
 
+    n_orphan.remove.assert_called_once_with()
+    n_active_task.remove.assert_not_called()
+    n_attached.remove.assert_not_called()
+    n_unlabeled.remove.assert_not_called()
+
     assert not stale_da.exists()
     assert not stale_patch.exists()
     assert fresh_da.exists()
@@ -287,7 +349,11 @@ def test_get_managed_sandbox_counts_graceful_on_docker_error(monkeypatch):
         "create_docker_client",
         lambda timeout=5: (_ for _ in ()).throw(DockerException("daemon down")),
     )
-    assert get_managed_sandbox_counts() == {"managed_containers": 0, "managed_volumes": 0}
+    assert get_managed_sandbox_counts() == {
+        "managed_containers": 0,
+        "managed_volumes": 0,
+        "managed_networks": 0,
+    }
 
 
 def test_patch_verification_service_removes_containers_with_v_true(tmp_path: Path):
@@ -482,7 +548,11 @@ async def test_system_health_api_sandbox_cleanup_and_doctor_counts(
     monkeypatch.setattr(
         runtime_doctor,
         "get_managed_sandbox_counts",
-        lambda client=None: {"managed_containers": 3, "managed_volumes": 2},
+        lambda client=None: {
+            "managed_containers": 3,
+            "managed_volumes": 2,
+            "managed_networks": 1,
+        },
     )
     monkeypatch.setattr(runtime_doctor.shutil, "which", lambda _tool: None)
 
@@ -493,6 +563,7 @@ async def test_system_health_api_sandbox_cleanup_and_doctor_counts(
         return {
             "containers_removed": 2,
             "volumes_removed": 1,
+            "networks_removed": 1,
             "temp_dirs_removed": 3,
             "errors": ["failed at /Users/alice/.docker/run/docker.sock"],
         }
@@ -507,14 +578,16 @@ async def test_system_health_api_sandbox_cleanup_and_doctor_counts(
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Doctor surfaces managed_containers & managed_volumes.
+            # Doctor surfaces managed_containers, managed_volumes & managed_networks.
             health = (
                 await client.get("/api/v1/system/runtime-health", headers=_hdr("member-1"))
             ).json()
             assert health["managed_containers"] == 3
             assert health["managed_volumes"] == 2
+            assert health["managed_networks"] == 1
             assert health["docker"]["managed_containers"] == 3
             assert health["docker"]["managed_volumes"] == 2
+            assert health["docker"]["managed_networks"] == 1
 
             # RBAC: 401 unauthenticated, 403 non-admin, 200 admin.
             assert (await client.post("/api/v1/system/sandboxes/cleanup")).status_code == 401
@@ -527,6 +600,7 @@ async def test_system_health_api_sandbox_cleanup_and_doctor_counts(
             payload = resp.json()
             assert payload["containers_removed"] == 2
             assert payload["volumes_removed"] == 1
+            assert payload["networks_removed"] == 1
             assert payload["temp_dirs_removed"] == 3
             assert "alice" not in json.dumps(payload)
             assert "docker.sock" not in json.dumps(payload)

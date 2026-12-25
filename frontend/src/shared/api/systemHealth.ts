@@ -16,6 +16,7 @@ export interface DockerRuntimeHealth {
   error: string | null;
   managed_containers?: number;
   managed_volumes?: number;
+  managed_networks?: number;
 }
 
 export interface SandboxProfileHealth {
@@ -80,6 +81,7 @@ export interface RuntimeHealthReport {
   docker: DockerRuntimeHealth;
   managed_containers?: number;
   managed_volumes?: number;
+  managed_networks?: number;
   sandbox_profiles: SandboxProfileHealth[];
   cli_tools: CliToolHealth[];
   extension_pack: ExtensionPackHealth;
@@ -92,6 +94,14 @@ export interface ClearAnalysisCacheResult {
   deleted_entries: number;
   freed_bytes: number;
   scope: string;
+}
+
+export interface ManagedSandboxCleanupResponse {
+  containers_removed: number;
+  volumes_removed: number;
+  networks_removed?: number;
+  temp_dirs_removed: number;
+  errors: string[];
 }
 
 export const systemHealthApi = {

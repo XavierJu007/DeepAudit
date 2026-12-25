@@ -39,6 +39,14 @@ from ..blackboard import (
 )
 from ..blackboard.artifacts import MAX_INLINE_CHARS, MAX_INLINE_LINES
 from ..blackboard.store import blackboard_delta
+from ..blind_reproducer import (
+    BlindReproResult,
+    ExternalStagingHttpTransport,
+    ManagedStackHttpTransport,
+    apply_blind_repro_to_candidate,
+    deserialize_live_verification_from_storage,
+    run_blind_reproduction_for_finding,
+)
 from ..call_chain_engine import (
     CallSupergraph,
     CompositionalSummaryRecord,
@@ -97,7 +105,13 @@ from ..runtime import (
 from ..runtime.gateway import is_context_poisoning_error, is_recoverable_error
 from ..runtime.loop import blackboard_arguments
 from ..runtime.tool_protocol import BaseAuditTool, ToolExecutionResult
-from ..sandbox import PersistentSandbox, SandboxImageRouter, SandboxSpec
+from ..sandbox import (
+    ManagedLiveStack,
+    PersistentSandbox,
+    SandboxImageRouter,
+    SandboxSpec,
+    detect_stack_blueprint,
+)
 from ..sast import BaselineSastRunner, CustomRuleRunner
 from ..sast.local_fallback import is_host_sast_fallback_enabled, run_host_static_fallback
 from ..semantic_cache import SemanticCache
@@ -133,7 +147,7 @@ _REACHABILITY_RANK = {
     "external_proven": 2,
 }
 _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
-_DYNAMIC_TIERS = frozenset({"tier_a_poc", "tier_b_script"})
+_DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 _TEST_FILENAME = re.compile(
     r"^(?:tests?|specs?)(?:[._-]|$)|[._-](?:tests?|specs?)$|(?:Tests?|Specs?)$"
 )
@@ -445,6 +459,7 @@ _SLICE_MEMORY_REVIEW_FIELDS = frozenset(
         "reproduction_steps",
         "expected_observation",
         "verification_artifact",
+        "blind_repro",
         "fingerprint",
     }
 )
@@ -906,20 +921,26 @@ class AuditOrchestrator:
             "arbitrated": len(arbitrations),
         }
 
+        tier_a_live_verified = 0
         tier_a_poc = 0
         tier_b_script = 0
         tier_c_static = 0
+        unreproducible = 0
         unverified = 0
         for finding in findings:
             if finding.get("critic_verdict") == "rejected_fp":
                 continue
             tier = str(finding.get("verification_tier") or "unverified")
-            if tier == "tier_a_poc":
+            if tier == "tier_a_live_verified":
+                tier_a_live_verified += 1
+            elif tier == "tier_a_poc":
                 tier_a_poc += 1
             elif tier == "tier_b_script":
                 tier_b_script += 1
             elif tier == "tier_c_static":
                 tier_c_static += 1
+            elif tier == "unreproducible":
+                unreproducible += 1
             else:
                 unverified += 1
 
@@ -930,17 +951,32 @@ class AuditOrchestrator:
             else 0
         )
 
+        verification_breakdown: dict[str, int] = {
+            "tier_a_poc": tier_a_poc,
+            "tier_b_script": tier_b_script,
+            "tier_c_static": tier_c_static,
+            "unverified": unverified,
+            "dual_proof_verified": dual_proof_verified,
+        }
+        raw_live_cfg = getattr(getattr(self, "config", None), "live_verification", None)
+        live_mode_active = (
+            isinstance(raw_live_cfg, dict)
+            and str(raw_live_cfg.get("mode") or "disabled") != "disabled"
+        )
+        if (
+            tier_a_live_verified > 0
+            or unreproducible > 0
+            or live_mode_active
+            or "blind_live_reproduction" in self.repo_stats
+        ):
+            verification_breakdown["tier_a_live_verified"] = tier_a_live_verified
+            verification_breakdown["unreproducible"] = unreproducible
+
         self.repo_stats["stage_telemetry"] = {
             "eta_seconds": eta_seconds,
             "last_progress_at": self._last_progress_at,
             "critic_funnel": critic_funnel,
-            "verification_breakdown": {
-                "tier_a_poc": tier_a_poc,
-                "tier_b_script": tier_b_script,
-                "tier_c_static": tier_c_static,
-                "unverified": unverified,
-                "dual_proof_verified": dual_proof_verified,
-            },
+            "verification_breakdown": verification_breakdown,
         }
 
     async def _snapshot(self, board: dict | None = None) -> AuditPipelineResult:
@@ -963,7 +999,11 @@ class AuditOrchestrator:
             slices_skipped_budget=sum(s["status"] == "skipped_budget" for s in slices),
             signals_total=len(signals),
             signals_triaged=sum(s["triage_status"] != "pending" for s in signals),
-            findings_confirmed=sum(f["verification_status"] == "confirmed" for f in findings),
+            findings_confirmed=sum(
+                f.get("verification_status") in {"confirmed", "live_confirmed"}
+                and f.get("verification_tier") != "unreproducible"
+                for f in findings
+            ),
             findings_rejected_fp=sum(f["critic_verdict"] == "rejected_fp" for f in findings),
             degraded=self.degraded,
             degraded_reason=self.degraded_reason,
@@ -4542,6 +4582,189 @@ class AuditOrchestrator:
             output_language=self.config.output_language,
         )
 
+    async def _run_blind_live_reproduction(self) -> None:
+        """Phase 4.5: Zero-source blind live reproduction gated by config.live_verification."""
+        if (
+            self.cancel.is_set()
+            or self.status in {"cancelled", "failed", "timed_out"}
+            or not hasattr(self, "board")
+        ):
+            return
+
+        raw_live = getattr(self.config, "live_verification", None)
+        if not raw_live:
+            return
+
+        try:
+            live_cfg = deserialize_live_verification_from_storage(raw_live)
+        except Exception as exc:
+            err_msg = redact_secrets(f"Invalid live_verification config; skipping Phase 4.5: {exc}")
+            await self._warn(err_msg)
+            self.repo_stats["blind_live_reproduction"] = {
+                "mode": "disabled",
+                "attempted": 0,
+                "error": err_msg,
+            }
+            return
+
+        if live_cfg.mode == "disabled":
+            return
+
+        snapshot = await self.board.to_snapshot()
+        raw_findings = snapshot.get("findings") or {}
+        trigger_set = {s.lower() for s in live_cfg.trigger_severities}
+        eligible: list[CandidateFinding] = []
+        for raw in raw_findings.values():
+            cand = CandidateFinding.model_validate(raw)
+            if (
+                cand.critic_verdict != "rejected_fp"
+                and (cand.severity or "").lower() in trigger_set
+                and cand.verification_tier != "tier_a_live_verified"
+            ):
+                eligible.append(cand)
+
+        eligible.sort(
+            key=lambda c: (-_SEVERITY_RANK.get((c.severity or "").lower(), 0), c.finding_id)
+        )
+        summary: dict[str, Any] = {
+            "mode": live_cfg.mode,
+            "attempted": 0,
+            "live_reproduced": 0,
+            "unreproducible_likely_fp": 0,
+            "report_incomplete": 0,
+            "env_error": 0,
+            "skipped": 0,
+            "enriched_retries": 0,
+            "error": None,
+        }
+        if not eligible:
+            self.repo_stats["blind_live_reproduction"] = summary
+            return
+
+        repro_llm = getattr(self.config, "reproducer_llm", None) or self.gateway.for_role(
+            ModelRole.VERIFIER
+        )
+
+        async def _persist_candidate(cand: CandidateFinding) -> None:
+            async with self.board._lock:
+                if cand.finding_id in self.board._state.findings:
+                    cand.fingerprint = self.board._state.findings[cand.finding_id].fingerprint
+                    self.board._state.findings[cand.finding_id] = cand
+
+        async def _record_env_error_for_all(err_text: str) -> None:
+            safe_err = redact_secrets(err_text)
+            summary["error"] = safe_err
+            await self._warn(f"Phase 4.5 blind live reproduction unavailable: {safe_err}")
+            for cand in eligible:
+                res = BlindReproResult(
+                    verdict="env_error",
+                    mode=live_cfg.mode,
+                    error=safe_err,
+                    previous_verification_tier=cand.verification_tier,
+                    resulting_verification_tier=cand.verification_tier,
+                )
+                apply_blind_repro_to_candidate(cand, res)
+                await _persist_candidate(cand)
+                summary["env_error"] += 1
+            self.repo_stats["blind_live_reproduction"] = summary
+
+        async def _execute_against_transport(
+            transport: Any,
+            *,
+            runtime_credentials: dict[str, str] | None = None,
+            runtime_notes: str | None = None,
+        ) -> None:
+            for cand in eligible:
+                if self.cancel.is_set():
+                    res = BlindReproResult(
+                        verdict="skipped",
+                        mode=live_cfg.mode,
+                        error="Cancelled before blind reproduction",
+                        previous_verification_tier=cand.verification_tier,
+                        resulting_verification_tier=cand.verification_tier,
+                    )
+                    apply_blind_repro_to_candidate(cand, res)
+                    await _persist_candidate(cand)
+                    summary["skipped"] += 1
+                    continue
+
+                await self._event(
+                    "info",
+                    f"Blind live reproduction ({live_cfg.mode}) · {cand.finding_id}",
+                    finding_id=cand.finding_id,
+                    mode=live_cfg.mode,
+                )
+                try:
+                    res = await run_blind_reproduction_for_finding(
+                        cand,
+                        transport=transport,
+                        llm_service=repro_llm,
+                        config=live_cfg,
+                        project_root=self.root,
+                        runtime_credentials=runtime_credentials,
+                        runtime_notes=runtime_notes,
+                        output_language=self.config.output_language,
+                    )
+                except Exception as exc:
+                    res = BlindReproResult(
+                        verdict="env_error",
+                        mode=live_cfg.mode,
+                        error=redact_secrets(f"Blind reproduction error: {exc}"),
+                        previous_verification_tier=cand.verification_tier,
+                        resulting_verification_tier=cand.verification_tier,
+                    )
+                apply_blind_repro_to_candidate(cand, res)
+                await _persist_candidate(cand)
+                summary["attempted"] += 1
+                if res.enrichment_used:
+                    summary["enriched_retries"] += 1
+                if res.verdict in summary:
+                    summary[res.verdict] += 1
+
+        if live_cfg.mode == "managed_stack":
+            blueprint = await asyncio.to_thread(detect_stack_blueprint, self.root)
+            if blueprint is None:
+                await _record_env_error_for_all(
+                    "Could not detect a supported runnable application stack blueprint"
+                )
+                return
+            stack = ManagedLiveStack(
+                blueprint,
+                self.root,
+                task_id=self.config.task_id,
+                allow_dependency_cache=live_cfg.allow_dependency_cache,
+            )
+            try:
+                await stack.start()
+                transport = ManagedStackHttpTransport(stack)
+                await _execute_against_transport(
+                    transport,
+                    runtime_credentials=stack.runtime_credentials,
+                    runtime_notes=stack.runtime_notes,
+                )
+            except Exception as exc:
+                await _record_env_error_for_all(f"ManagedLiveStack failed: {exc}")
+                return
+            finally:
+                cleanup = asyncio.create_task(stack.close())
+                try:
+                    await asyncio.shield(cleanup)
+                finally:
+                    await cleanup
+        elif live_cfg.mode == "external_staging":
+            try:
+                transport = ExternalStagingHttpTransport(
+                    live_cfg.staging_url or "",
+                    allow_private_staging=live_cfg.allow_private_staging,
+                )
+            except Exception as exc:
+                await _record_env_error_for_all(f"Invalid external_staging target: {exc}")
+                return
+            async with transport:
+                await _execute_against_transport(transport)
+
+        self.repo_stats["blind_live_reproduction"] = summary
+
     async def _run_auto_dual_proof(self) -> None:
         sandbox_available = self.sandbox is not None or bool(
             getattr(self, "_baseline_had_sandbox", False)
@@ -4556,7 +4779,7 @@ class AuditOrchestrator:
             artifact = cand.verification_artifact or {}
             if (
                 cand.critic_verdict != "rejected_fp"
-                and cand.verification_status == "confirmed"
+                and cand.verification_status in {"confirmed", "live_confirmed"}
                 and cand.verification_tier in _DYNAMIC_TIERS
                 and artifact.get("kind") != "static_request_template"
                 and artifact.get("not_executed") is not True
@@ -4680,6 +4903,7 @@ class AuditOrchestrator:
                 if self.coverage_ledger is not None:
                     self.repo_stats["coverage_ledger"] = self.coverage_ledger.to_dict()
                 await self._postprocess_findings()
+                await self._run_blind_live_reproduction()
                 self.phase = "reporting"
                 await self._persist_project_security_memory()
                 await self._run_auto_dual_proof()

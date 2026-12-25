@@ -1,11 +1,12 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { Bot, FolderOpen, GitBranch, Loader2 } from "lucide-react";
+import { Bot, FolderOpen, GitBranch, Loader2, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import { FileUploadField } from "@/components/ui/FileUploadField";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -21,7 +22,14 @@ import { api } from "@/shared/config/database";
 import { uiLocale } from "@/i18n";
 import { validateZipFile } from "@/features/projects/services/repoZipScan";
 import { getZipFileInfo, type ZipFileMeta } from "@/shared/utils/zipStorage";
-import { createAgentTask, type AuditProfile, type CreateAgentTaskRequest, type EngineMode } from "@/shared/api/agentTasks";
+import {
+  createAgentTask,
+  type AuditProfile,
+  type CreateAgentTaskRequest,
+  type EngineMode,
+  type LiveVerificationConfig,
+  type LiveVerificationMode,
+} from "@/shared/api/agentTasks";
 import { isRepositoryProject } from "@/shared/utils/projectUtils";
 import { useAuth } from "@/shared/context/AuthContext";
 import { getProjectCapabilities } from "@/shared/utils/permissions";
@@ -29,6 +37,23 @@ import type { Project } from "@/shared/types";
 
 const excludes = ["node_modules/**", ".git/**", "dist/**", "build/**", "*.log"];
 const lines = (text: string) => [...new Set(text.split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
+
+interface CredentialRow {
+  id: string;
+  key: string;
+  value: string;
+}
+
+function isValidHttpBaseUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 interface DialogProps {
   open: boolean;
@@ -78,6 +103,14 @@ function Configuration({
   const [patterns, setPatterns] = useState(excludes.join("\n"));
   const [files, setFiles] = useState(initialTargetFile || "");
   const [autoDualProof, setAutoDualProof] = useState(false);
+  const [liveMode, setLiveMode] = useState<LiveVerificationMode>("disabled");
+  const [stagingUrl, setStagingUrl] = useState("");
+  const [stagingUrlError, setStagingUrlError] = useState("");
+  const [allowPrivateStaging, setAllowPrivateStaging] = useState(false);
+  const [liveTriggerScope, setLiveTriggerScope] = useState<"critical_high" | "all_active">("critical_high");
+  const [allowDependencyCache, setAllowDependencyCache] = useState(false);
+  const [credentialRows, setCredentialRows] = useState<CredentialRow[]>([]);
+  const credSeqRef = useRef(0);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
   const [promptTemplateId, setPromptTemplateId] = useState("");
   const [filePicker, setFilePicker] = useState(false);
@@ -137,6 +170,41 @@ function Configuration({
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!createStaticTask || !project || !sourceReady || saving) return;
+    let liveVerificationPayload: LiveVerificationConfig | undefined;
+    if (liveMode !== "disabled") {
+      const triggerSeverities: LiveVerificationConfig["trigger_severities"] =
+        liveTriggerScope === "all_active"
+          ? ["critical", "high", "medium", "low"]
+          : ["critical", "high"];
+      if (liveMode === "external_staging") {
+        const trimmedUrl = stagingUrl.trim();
+        if (!isValidHttpBaseUrl(trimmedUrl)) {
+          const msg = translate("agent:liveVerifyStagingUrlRequired");
+          setStagingUrlError(msg);
+          toast.error(msg);
+          return;
+        }
+        const cleanedCreds: Record<string, string> = {};
+        for (const row of credentialRows) {
+          const k = row.key.trim();
+          if (k) cleanedCreds[k] = row.value;
+        }
+        liveVerificationPayload = {
+          mode: "external_staging",
+          staging_url: trimmedUrl,
+          allow_private_staging: allowPrivateStaging,
+          trigger_severities: triggerSeverities,
+          ...(Object.keys(cleanedCreds).length > 0 ? { staging_credentials: cleanedCreds } : {}),
+        };
+      } else {
+        liveVerificationPayload = {
+          mode: "managed_stack",
+          trigger_severities: triggerSeverities,
+          allow_dependency_cache: allowDependencyCache,
+        };
+      }
+    }
+    setStagingUrlError("");
     setSaving(true);
     try {
       if (!repo && canManageSource && replacement) {
@@ -167,7 +235,9 @@ function Configuration({
         ...(autoDualProof ? { auto_dual_proof: true } : {}),
         ...(dualCriticTouched ? { dual_critic_high_severity: dualCriticHighSeverity } : {}),
         ...(forceFullReaudit ? { force_full_reaudit: true } : {}),
+        ...(liveVerificationPayload ? { live_verification: liveVerificationPayload } : {}),
       });
+      setCredentialRows([]);
       close();
       navigate(`/agent-audit/${task.id}`);
     } catch (error) {
@@ -323,6 +393,239 @@ function Configuration({
                 </span>
               </span>
             </label>
+          </div>
+        </details>
+
+        <details
+          data-live-verification-section=""
+          className="rounded-lg border border-border bg-muted/30 p-3"
+        >
+          <summary className="flex cursor-pointer items-center justify-between gap-2 rounded font-mono text-xs font-bold uppercase text-muted-foreground hover:text-foreground">
+            <span>{translate("agent:liveVerifySectionTitle")}</span>
+            <span className="font-normal normal-case text-muted-foreground">
+              {liveMode === "disabled"
+                ? translate("agent:liveVerifyModeDisabled")
+                : liveMode === "managed_stack"
+                  ? translate("agent:liveVerifyModeManagedStack")
+                  : translate("agent:liveVerifyModeExternalStaging")}
+            </span>
+          </summary>
+
+          <div className="mt-3 space-y-3 border-t border-border/50 pt-3 text-xs">
+            <p className="leading-relaxed text-muted-foreground">
+              {translate("agent:liveVerifySectionHint")}
+            </p>
+
+            <div className="space-y-1.5">
+              <Label
+                htmlFor="agent-live-verify-mode"
+                className="block font-mono text-xs text-muted-foreground"
+              >
+                {translate("agent:liveVerifyModeLabel")}
+              </Label>
+              <Select
+                value={liveMode}
+                onValueChange={val => {
+                  setLiveMode(val as LiveVerificationMode);
+                  setStagingUrlError("");
+                }}
+                disabled={saving}
+              >
+                <SelectTrigger
+                  id="agent-live-verify-mode"
+                  aria-label={translate("agent:liveVerifyModeLabel")}
+                  className="h-9 cyber-input font-mono text-xs"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="cyber-dialog border-border">
+                  <SelectItem value="disabled" className="font-mono text-xs">
+                    {translate("agent:liveVerifyModeDisabled")}
+                  </SelectItem>
+                  <SelectItem value="managed_stack" className="font-mono text-xs">
+                    {translate("agent:liveVerifyModeManagedStack")}
+                  </SelectItem>
+                  <SelectItem value="external_staging" className="font-mono text-xs">
+                    {translate("agent:liveVerifyModeExternalStaging")}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {liveMode === "managed_stack" && (
+              <div className="space-y-2.5 border-l-2 border-primary/50 pl-3">
+                <p className="leading-relaxed text-muted-foreground">
+                  {translate("agent:liveVerifyManagedStackNote")}
+                </p>
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-muted-foreground">
+                  <ChoiceIndicator
+                    type="checkbox"
+                    checked={allowDependencyCache}
+                    disabled={saving}
+                    onChange={e => setAllowDependencyCache(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-medium text-foreground">
+                      {translate("agent:liveVerifyAllowDepCacheLabel")}
+                    </span>
+                    <span className="block leading-relaxed">
+                      {translate("agent:liveVerifyAllowDepCacheHint")}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            )}
+
+            {liveMode === "external_staging" && (
+              <div className="space-y-3 border-l-2 border-primary/50 pl-3">
+                <div className="space-y-1">
+                  <Label
+                    htmlFor="agent-live-staging-url"
+                    className="block font-mono text-xs text-muted-foreground"
+                  >
+                    {translate("agent:liveVerifyStagingUrlLabel")}
+                  </Label>
+                  <Input
+                    id="agent-live-staging-url"
+                    type="url"
+                    value={stagingUrl}
+                    disabled={saving}
+                    placeholder={translate("agent:liveVerifyStagingUrlPlaceholder")}
+                    onChange={e => {
+                      setStagingUrl(e.target.value);
+                      if (stagingUrlError) setStagingUrlError("");
+                    }}
+                    className="h-9 cyber-input font-mono text-xs"
+                  />
+                  {stagingUrlError && (
+                    <p role="alert" className="text-xs text-severity-critical">
+                      {stagingUrlError}
+                    </p>
+                  )}
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-muted-foreground">
+                  <ChoiceIndicator
+                    type="checkbox"
+                    checked={allowPrivateStaging}
+                    disabled={saving}
+                    onChange={e => setAllowPrivateStaging(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-medium text-foreground">
+                      {translate("agent:liveVerifyAllowPrivateLabel")}
+                    </span>
+                    <span className="block leading-relaxed">
+                      {translate("agent:liveVerifyAllowPrivateHint")}
+                    </span>
+                  </span>
+                </label>
+
+                <div className="space-y-2 border-t border-border/50 pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {translate("agent:liveVerifyCredentialsLabel")}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={saving}
+                      onClick={() => {
+                        const nextId = `cred-${++credSeqRef.current}`;
+                        setCredentialRows(prev => [...prev, { id: nextId, key: "", value: "" }]);
+                      }}
+                      className="h-7 gap-1 border-border/70 bg-transparent px-2 text-xs"
+                    >
+                      <Plus className="size-3" />
+                      {translate("agent:liveVerifyAddCredential")}
+                    </Button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {translate("agent:liveVerifyCredentialsNotice")}
+                  </p>
+                  {credentialRows.length > 0 && (
+                    <div className="space-y-1.5">
+                      {credentialRows.map((row, idx) => (
+                        <div key={row.id} className="flex items-center gap-1.5">
+                          <Input
+                            type="text"
+                            value={row.key}
+                            disabled={saving}
+                            autoComplete="off"
+                            aria-label={`${translate("agent:liveVerifyCredentialKeyPlaceholder")} ${idx + 1}`}
+                            placeholder={translate("agent:liveVerifyCredentialKeyPlaceholder")}
+                            onChange={e =>
+                              setCredentialRows(prev =>
+                                prev.map(item => (item.id === row.id ? { ...item, key: e.target.value } : item))
+                              )
+                            }
+                            className="h-8 flex-1 cyber-input font-mono text-xs"
+                          />
+                          <Input
+                            type="password"
+                            value={row.value}
+                            disabled={saving}
+                            autoComplete="new-password"
+                            aria-label={`${translate("agent:liveVerifyCredentialValuePlaceholder")} ${idx + 1}`}
+                            placeholder={translate("agent:liveVerifyCredentialValuePlaceholder")}
+                            onChange={e =>
+                              setCredentialRows(prev =>
+                                prev.map(item => (item.id === row.id ? { ...item, value: e.target.value } : item))
+                              )
+                            }
+                            className="h-8 flex-1 cyber-input font-mono text-xs"
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={saving}
+                            aria-label={translate("agent:liveVerifyRemoveCredential")}
+                            onClick={() => setCredentialRows(prev => prev.filter(item => item.id !== row.id))}
+                            className="h-8 w-8 shrink-0 p-0 text-muted-foreground hover:text-severity-critical"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {liveMode !== "disabled" && (
+              <div className="space-y-1.5 border-t border-border/50 pt-2.5">
+                <span className="block font-mono text-xs text-muted-foreground">
+                  {translate("agent:liveVerifyTriggerSeveritiesLabel")}
+                </span>
+                <div role="radiogroup" aria-label={translate("agent:liveVerifyTriggerSeveritiesLabel")} className="flex flex-wrap gap-4">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                    <ChoiceIndicator
+                      type="radio"
+                      name="live-verify-trigger-scope"
+                      checked={liveTriggerScope === "critical_high"}
+                      disabled={saving}
+                      onChange={() => setLiveTriggerScope("critical_high")}
+                    />
+                    <span>{translate("agent:liveVerifyTriggerCriticalHigh")}</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                    <ChoiceIndicator
+                      type="radio"
+                      name="live-verify-trigger-scope"
+                      checked={liveTriggerScope === "all_active"}
+                      disabled={saving}
+                      onChange={() => setLiveTriggerScope("all_active")}
+                    />
+                    <span>{translate("agent:liveVerifyTriggerAllActive")}</span>
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
         </details>
       </div>

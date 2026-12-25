@@ -223,13 +223,27 @@ export function EngineDoctorPanel() {
     if (cleaningSandboxes) return;
     setCleaningSandboxes(true);
     try {
-      const result = await cleanupManagedSandboxes();
+      const result = (await cleanupManagedSandboxes()) as {
+        containers_removed: number;
+        volumes_removed: number;
+        networks_removed?: number;
+        temp_dirs_removed: number;
+        errors: string[];
+      };
+      const networksRemoved = result.networks_removed;
       toast.success(
-        translate("system:engineDoctorSandboxCleanupSuccess", {
-          containers: result.containers_removed,
-          volumes: result.volumes_removed,
-          tempDirs: result.temp_dirs_removed,
-        }),
+        typeof networksRemoved === "number"
+          ? translate("system:engineDoctorSandboxCleanupSuccessWithNetworks", {
+              containers: result.containers_removed,
+              volumes: result.volumes_removed,
+              networks: networksRemoved,
+              tempDirs: result.temp_dirs_removed,
+            })
+          : translate("system:engineDoctorSandboxCleanupSuccess", {
+              containers: result.containers_removed,
+              volumes: result.volumes_removed,
+              tempDirs: result.temp_dirs_removed,
+            }),
       );
       if (result.errors && result.errors.length > 0) {
         toast.error(
@@ -302,8 +316,16 @@ export function EngineDoctorPanel() {
       : typeof docker.managed_volumes === "number"
         ? docker.managed_volumes
         : undefined;
+  const managedNetworks =
+    typeof report.managed_networks === "number"
+      ? report.managed_networks
+      : typeof docker.managed_networks === "number"
+        ? docker.managed_networks
+        : undefined;
   const hasManagedCounts =
-    typeof managedContainers === "number" || typeof managedVolumes === "number";
+    typeof managedContainers === "number" ||
+    typeof managedVolumes === "number" ||
+    typeof managedNetworks === "number";
 
   const platform = [docker.os_type, docker.architecture].filter(Boolean).join(" / ") || "—";
   const engineEntries = Object.entries(analysis_cache.by_engine);
@@ -434,6 +456,22 @@ export function EngineDoctorPanel() {
                     }`}
                   >
                     {managedVolumes ?? 0}
+                  </span>
+                </span>
+                <span aria-hidden="true" className="text-border-strong">
+                  ·
+                </span>
+                <span className="inline-flex items-baseline gap-2">
+                  <span className="text-muted-foreground">
+                    {translate("system:engineDoctorSandboxManagedNetworks")}
+                  </span>
+                  <span
+                    data-managed-networks=""
+                    className={`font-mono text-sm font-medium tabular-nums ${
+                      (managedNetworks ?? 0) > 0 ? "text-warning" : "text-foreground"
+                    }`}
+                  >
+                    {managedNetworks ?? 0}
                   </span>
                 </span>
               </div>

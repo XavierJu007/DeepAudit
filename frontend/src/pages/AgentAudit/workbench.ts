@@ -157,9 +157,13 @@ export function extractInterruptionReasons(
 }
 
 const tiers: Record<VerificationTier, string> = {
+  get tier_a_live_verified() { return i18n.t("agent:tierALiveVerified"); },
   get tier_a_poc() { return i18n.t("agent:tierAPocReproduced"); },
   get tier_b_script() { return i18n.t("agent:tierBScriptVerified"); },
-  get tier_c_static() { return i18n.t("agent:tierCStaticEvidenceChainConfirmed"); }, legacy_verified: "Legacy v1", get unverified() { return i18n.t("agent:awaitingVerification"); },
+  get tier_c_static() { return i18n.t("agent:tierCStaticEvidenceChainConfirmed"); },
+  legacy_verified: "Legacy v1",
+  get unreproducible() { return i18n.t("agent:tierUnreproducible"); },
+  get unverified() { return i18n.t("agent:awaitingVerification"); },
 };
 
 export function tierLabel(tier: VerificationTier | undefined, legacy = false) {
@@ -240,10 +244,27 @@ export function localizeFinding(finding: AgentFinding, lang: "zh" | "en"): Agent
   };
 }
 
-export function findingGroup(finding: Pick<AgentFinding, "critic_verdict" | "verification_tier" | "is_verified">, legacy: boolean): FindingGroup {
+export function findingGroup(
+  finding: Pick<AgentFinding, "critic_verdict" | "verification_tier" | "is_verified"> & {
+    verification_status?: string | null;
+  },
+  legacy: boolean
+): FindingGroup {
   if (legacy) return finding.is_verified || finding.verification_tier === "legacy_verified" ? "confirmed" : "review";
   if (finding.critic_verdict === "rejected_fp") return "rejected";
-  const verified = ["tier_a_poc", "tier_b_script", "tier_c_static"].includes(finding.verification_tier);
+  if (
+    finding.verification_tier === "unreproducible" ||
+    finding.verification_tier === "unverified" ||
+    finding.verification_status === "report_incomplete"
+  ) {
+    return "review";
+  }
+  const verified = [
+    "tier_a_live_verified",
+    "tier_a_poc",
+    "tier_b_script",
+    "tier_c_static",
+  ].includes(finding.verification_tier);
   return verified && (finding.critic_verdict === "accepted" || finding.critic_verdict === "downgraded") ? "confirmed" : "review";
 }
 

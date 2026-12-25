@@ -191,6 +191,10 @@ _SCHEMAS = {
     "verifier": VerifierSubmission,
 }
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_TIER_B_FRAMEWORK_CAVEAT_REASON = (
+    "Isolated module/script execution bypassed full-stack framework middleware, "
+    "filters, and live DB config."
+)
 # CandidateFinding is also the persisted record. Only these fields originate
 # with the hunter. Gate, review, verification and author metadata have other owners.
 _CANDIDATE_FIELDS = {
@@ -272,9 +276,31 @@ class SubmitArtifactTool(AuditTool[Submission]):
             update = payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
             if payload.verification_tier == "tier_c_static":
                 update["poc_output"] = None
+            if payload.verification_tier == "tier_b_script":
+                base_artifact = (
+                    update["verification_artifact"]
+                    if "verification_artifact" in update
+                    else finding.verification_artifact
+                )
+                artifact = dict(base_artifact) if isinstance(base_artifact, dict) else {}
+                artifact["framework_caveat"] = True
+                if not artifact.get("framework_caveat_reason"):
+                    artifact["framework_caveat_reason"] = _TIER_B_FRAMEWORK_CAVEAT_REASON
+                update["verification_artifact"] = artifact
+            elif isinstance(update.get("verification_artifact"), dict) and (
+                "framework_caveat" in update["verification_artifact"]
+                or "framework_caveat_reason" in update["verification_artifact"]
+            ):
+                cleaned_artifact = dict(update["verification_artifact"])
+                cleaned_artifact.pop("framework_caveat", None)
+                cleaned_artifact.pop("framework_caveat_reason", None)
+                update["verification_artifact"] = cleaned_artifact
             finding = finding.model_copy(update=update)
             await self.board.add_finding(finding)
-        return _submitted(args.artifact_type, payload.model_dump(exclude_unset=True))
+        submitted = payload.model_dump(exclude_unset=True)
+        if "verification_artifact" in update:
+            submitted["verification_artifact"] = update["verification_artifact"]
+        return _submitted(args.artifact_type, submitted)
 
     async def _critic(
         self, finding: CandidateFinding, payload: CriticReview

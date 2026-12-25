@@ -698,6 +698,38 @@ def _volume_labels(volume: Any) -> dict[str, Any]:
     return {}
 
 
+_BUILTIN_NETWORK_NAMES: frozenset[str] = frozenset({"bridge", "host", "none"})
+
+
+def _network_labels(network: Any) -> dict[str, Any]:
+    """Read Docker network labels from attrs['Labels'] (docker-py Network has no .labels)."""
+    attrs = getattr(network, "attrs", None)
+    if isinstance(attrs, dict) and isinstance(attrs.get("Labels"), dict):
+        return attrs["Labels"]
+    return {}
+
+
+def _container_network_refs(container: Any) -> tuple[set[str], set[str]]:
+    net_ids: set[str] = set()
+    net_names: set[str] = set()
+    attrs = getattr(container, "attrs", None)
+    if not isinstance(attrs, dict):
+        return net_ids, net_names
+    net_settings = attrs.get("NetworkSettings")
+    if not isinstance(net_settings, dict):
+        return net_ids, net_names
+    networks = net_settings.get("Networks")
+    if isinstance(networks, dict):
+        for net_name, details in networks.items():
+            if isinstance(net_name, str) and net_name:
+                net_names.add(net_name)
+            if isinstance(details, dict):
+                nid = details.get("NetworkID")
+                if isinstance(nid, str) and nid:
+                    net_ids.add(nid)
+    return net_ids, net_names
+
+
 def _container_status(container: Any) -> str:
     raw = getattr(container, "status", None)
     if isinstance(raw, str) and raw.strip():
@@ -754,11 +786,25 @@ def _list_managed_volumes(engine: docker.DockerClient) -> list[Any]:
     return list(seen.values())
 
 
+def _list_managed_networks(engine: docker.DockerClient) -> list[Any]:
+    seen: dict[Any, Any] = {}
+    for label_key, label_val in _MANAGED_LABELS:
+        for network in engine.networks.list(filters={"label": f"{label_key}={label_val}"}):
+            net_name = str(getattr(network, "name", "") or "")
+            if net_name in _BUILTIN_NETWORK_NAMES:
+                continue
+            if not _is_managed_labels(_network_labels(network)):
+                continue
+            nid = getattr(network, "id", None) or net_name or id(network)
+            seen.setdefault(nid, network)
+    return list(seen.values())
+
+
 def get_managed_sandbox_counts(
     *,
     client: docker.DockerClient | None = None,
 ) -> dict[str, int]:
-    """Return counts of ShadowLens/DeepAudit managed containers and volumes (zeros if unreachable)."""
+    """Return counts of ShadowLens/DeepAudit managed containers, volumes, and networks."""
     engine = client
     owns_client = client is None
     try:
@@ -766,12 +812,14 @@ def get_managed_sandbox_counts(
             engine = create_docker_client(timeout=5)
         containers = _list_managed_containers(engine)
         volumes = _list_managed_volumes(engine)
+        networks = _list_managed_networks(engine)
         return {
             "managed_containers": len(containers),
             "managed_volumes": len(volumes),
+            "managed_networks": len(networks),
         }
     except Exception:
-        return {"managed_containers": 0, "managed_volumes": 0}
+        return {"managed_containers": 0, "managed_volumes": 0, "managed_networks": 0}
     finally:
         if owns_client and engine is not None:
             with suppress(Exception):
@@ -822,6 +870,7 @@ async def cleanup_managed_sandboxes(
     def cleanup() -> dict[str, Any]:
         containers_removed = 0
         volumes_removed = 0
+        networks_removed = 0
         temp_dirs_removed = 0
         errors: list[str] = []
         now = datetime.now(UTC)
@@ -875,11 +924,19 @@ async def cleanup_managed_sandboxes(
                         errors.append(f"container {cname}: {exc}")
 
                 in_use_volumes: set[str] = set()
+                in_use_network_ids: set[str] = set()
+                in_use_network_names: set[str] = set()
                 for kept in kept_containers:
                     in_use_volumes.update(_container_mount_names(kept))
+                    nids, nnames = _container_network_refs(kept)
+                    in_use_network_ids.update(nids)
+                    in_use_network_names.update(nnames)
                 try:
                     for running in engine.containers.list(filters={"status": "running"}):
                         in_use_volumes.update(_container_mount_names(running))
+                        nids, nnames = _container_network_refs(running)
+                        in_use_network_ids.update(nids)
+                        in_use_network_names.update(nnames)
                 except Exception as exc:
                     errors.append(f"list running containers: {exc}")
 
@@ -916,6 +973,53 @@ async def cleanup_managed_sandboxes(
                         continue
                     except Exception as exc:
                         errors.append(f"volume {vol_name}: {exc}")
+
+                try:
+                    managed_networks = _list_managed_networks(engine)
+                except Exception as exc:
+                    managed_networks = []
+                    errors.append(f"list managed networks: {exc}")
+
+                for network in managed_networks:
+                    net_name = str(getattr(network, "name", "") or "")
+                    if net_name in _BUILTIN_NETWORK_NAMES:
+                        continue
+                    try:
+                        network.reload()
+                    except NotFound:
+                        continue
+                    except Exception:
+                        pass
+                    labels = _network_labels(network)
+                    if not _is_managed_labels(labels):
+                        continue
+                    net_id = str(getattr(network, "id", "") or "")
+                    if (net_id and net_id in in_use_network_ids) or (
+                        net_name and net_name in in_use_network_names
+                    ):
+                        continue
+                    task_id = _extract_task_id(labels)
+                    if task_id and task_id in active_ids:
+                        continue
+                    attrs = getattr(network, "attrs", None)
+                    attached = attrs.get("Containers") if isinstance(attrs, dict) else None
+                    if isinstance(attached, dict) and attached:
+                        continue
+                    created = _parse_docker_timestamp(
+                        attrs.get("Created") if isinstance(attrs, dict) else None
+                    )
+                    is_old = (
+                        created is not None and (now - created).total_seconds() >= max_age_seconds
+                    )
+                    if not (remove_stopped or is_old):
+                        continue
+                    try:
+                        network.remove()
+                        networks_removed += 1
+                    except NotFound:
+                        continue
+                    except Exception as exc:
+                        errors.append(f"network {net_name or net_id or 'unknown'}: {exc}")
             finally:
                 if owns_client:
                     with suppress(Exception):
@@ -930,6 +1034,7 @@ async def cleanup_managed_sandboxes(
         return {
             "containers_removed": containers_removed,
             "volumes_removed": volumes_removed,
+            "networks_removed": networks_removed,
             "temp_dirs_removed": temp_dirs_removed,
             "errors": errors,
         }

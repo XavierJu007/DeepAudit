@@ -121,7 +121,13 @@ class CandidateFinding(BaseModel):
     critic_reasoning: str | None = None
     counter_evidence: list[dict[str, Any]] = Field(default_factory=list)
     verification_tier: Literal[
-        "tier_a_poc", "tier_b_script", "tier_c_static", "legacy_verified", "unverified"
+        "tier_a_live_verified",
+        "tier_a_poc",
+        "tier_b_script",
+        "tier_c_static",
+        "legacy_verified",
+        "unreproducible",
+        "unverified",
     ] = "unverified"
     verification_status: str | None = None
     poc_script: str | None = None
@@ -129,4 +135,5 @@ class CandidateFinding(BaseModel):
     reproduction_steps: list[str] = Field(default_factory=list)
     expected_observation: str | None = None
     verification_artifact: dict[str, Any] | None = None
+    blind_repro: dict[str, Any] | None = None
     fingerprint: str | None = None

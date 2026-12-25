@@ -1,3 +1,8 @@
+from .live_stack_deployer import (
+    ManagedLiveStack,
+    StackBlueprint,
+    detect_stack_blueprint,
+)
 from .manager import (
     LocalProcessSandbox,
     PersistentSandbox,
@@ -12,13 +17,16 @@ from .router import SandboxImageRouter, SandboxImageSelection
 __all__ = [
     "ExecResult",
     "LocalProcessSandbox",
+    "ManagedLiveStack",
     "PersistentSandbox",
     "SandboxImageRouter",
     "SandboxImageSelection",
     "SandboxProfile",
     "SandboxProtocol",
     "SandboxSpec",
+    "StackBlueprint",
     "cleanup_managed_sandboxes",
     "cleanup_orphaned_containers",
+    "detect_stack_blueprint",
     "get_managed_sandbox_counts",
 ]

@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
@@ -61,6 +61,11 @@ from .agents.budget import AuditTokenBudget
 from .agents.prompts import is_chinese_output, normalize_output_language
 from .blackboard import models as board_models
 from .blackboard.store import apply_blackboard_delta
+from .blind_reproducer import (
+    redact_blind_repro_payload,
+    sanitize_live_verification_for_response,
+    strip_live_verification_secrets,
+)
 from .extensions import get_audit_engine_provider
 from .pipeline import (
     AgentTreeNodeRecord,
@@ -68,6 +73,7 @@ from .pipeline import (
     AuditPipelineResult,
     _compact_agent_checkpoint,
     build_role_llm_overrides,
+    build_role_llm_service,
     merge_role_models,
     run_standalone_audit,
     sanitize_role_models,
@@ -848,6 +854,61 @@ def _format_partial_error_message(
     return f"Audit finished partially{detail}. Click Resume to continue from the latest checkpoint."
 
 
+def sanitize_agent_config(agent_config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a sanitized copy of task.agent_config with staging credentials/ciphertext stripped."""
+    return strip_live_verification_secrets(agent_config)
+
+
+def _is_candidate_verified(cand: board_models.CandidateFinding) -> bool:
+    if cand.critic_verdict == CriticVerdict.REJECTED_FP:
+        return False
+    tier = cand.verification_tier or VerificationTier.UNVERIFIED
+    v_status = cand.verification_status
+    if tier == VerificationTier.UNREPRODUCIBLE or v_status in {
+        "unreproducible",
+        "report_incomplete",
+    }:
+        return False
+    if tier == VerificationTier.TIER_A_LIVE_VERIFIED or v_status == "live_confirmed":
+        return True
+    if tier == VerificationTier.TIER_A_POC:
+        return v_status in {"confirmed", "live_confirmed", None}
+    return v_status == "confirmed"
+
+
+def compute_verification_breakdown(findings: Sequence[Any]) -> dict[str, int]:
+    """Count active (non-rejected_fp) findings by verification tier including v13 live tiers."""
+    counts = {
+        "tier_a_live_verified": 0,
+        "tier_a_poc": 0,
+        "tier_b_script": 0,
+        "tier_c_static": 0,
+        "unreproducible": 0,
+        "unverified": 0,
+    }
+    for item in findings:
+        critic = (
+            item.get("critic_verdict")
+            if isinstance(item, dict)
+            else getattr(item, "critic_verdict", None)
+        )
+        if critic == CriticVerdict.REJECTED_FP:
+            continue
+        tier = str(
+            (
+                item.get("verification_tier")
+                if isinstance(item, dict)
+                else getattr(item, "verification_tier", None)
+            )
+            or VerificationTier.UNVERIFIED
+        )
+        if tier in counts:
+            counts[tier] += 1
+        else:
+            counts["unverified"] += 1
+    return counts
+
+
 async def sync_pipeline_state(
     session_factory: Callable,
     task_id: str,
@@ -967,7 +1028,8 @@ async def sync_pipeline_state(
                 if isinstance(cand.attack_preconditions, list)
                 else cand.attack_preconditions
             )
-            is_verified = cand.verification_status == "confirmed"
+            tier = cand.verification_tier or VerificationTier.UNVERIFIED
+            is_verified = _is_candidate_verified(cand)
             human_triaged = {
                 FindingStatus.FIXED,
                 FindingStatus.WONT_FIX,
@@ -979,6 +1041,11 @@ async def sync_pipeline_state(
                 status = row.status
             elif cand.critic_verdict == CriticVerdict.REJECTED_FP:
                 status = FindingStatus.FALSE_POSITIVE
+            elif tier == VerificationTier.UNREPRODUCIBLE or cand.verification_status in {
+                "unreproducible",
+                "report_incomplete",
+            }:
+                status = FindingStatus.NEEDS_REVIEW
             elif is_verified:
                 status = FindingStatus.VERIFIED
             elif (
@@ -1046,6 +1113,12 @@ async def sync_pipeline_state(
             row.slice_id = slice_id_map.get(cand.slice_id) if cand.slice_id else None
             row.signal_id = signal_id_map.get(cand.signal_id) if cand.signal_id else None
             row.fingerprint = _clamp(cand.fingerprint or row.generate_fingerprint(), 64)
+            framework_caveat = row.verification_tier == VerificationTier.TIER_B_SCRIPT
+            safe_blind_repro = (
+                redact_blind_repro_payload(cand.blind_repro)
+                if isinstance(cand.blind_repro, dict)
+                else None
+            )
             next_meta: dict[str, Any] = {
                 "candidate_id": cand.finding_id,
                 "author_agent_id": cand.author_agent_id,
@@ -1055,11 +1128,14 @@ async def sync_pipeline_state(
                 "reachability": cand.reachability,
                 "caller_checked": cand.caller_checked,
                 "defense_checked": cand.defense_checked,
+                "framework_caveat": framework_caveat,
             }
             if cand.verification_artifact is not None:
                 next_meta["verification_artifact"] = cand.verification_artifact
             if cand.expected_observation is not None:
                 next_meta["expected_observation"] = cand.expected_observation
+            if safe_blind_repro is not None:
+                next_meta["blind_repro"] = safe_blind_repro
             cached_translations = prev_meta.get("translations")
             if (
                 isinstance(cached_translations, dict)
@@ -1069,6 +1145,21 @@ async def sync_pipeline_state(
             ):
                 next_meta["translations"] = cached_translations
             row.finding_metadata = _clean_pg_value(next_meta)
+
+            prev_vr = (
+                dict(row.verification_result) if isinstance(row.verification_result, dict) else {}
+            )
+            prev_vr.update(
+                {
+                    "verification_tier": row.verification_tier,
+                    "verification_status": cand.verification_status,
+                    "framework_caveat": framework_caveat,
+                }
+            )
+            if safe_blind_repro is not None:
+                prev_vr["blind_repro"] = safe_blind_repro
+            row.verification_result = _clean_pg_value(prev_vr)
+
             if is_verified and row.verified_at is None:
                 row.verified_at = datetime.now(UTC)
             finding_id_map[cand.finding_id] = row.id
@@ -1137,6 +1228,20 @@ async def sync_pipeline_state(
             skipped_scope_count = sum(1 for s in snapshot.slices if s.status == "skipped_scope")
             if skipped_scope_count or "slices_skipped_scope" in repo_stats_payload:
                 repo_stats_payload["slices_skipped_scope"] = skipped_scope_count
+        breakdown = compute_verification_breakdown(active_findings)
+        telemetry_dict = (
+            dict(repo_stats_payload.get("stage_telemetry"))
+            if isinstance(repo_stats_payload.get("stage_telemetry"), dict)
+            else {}
+        )
+        existing_vb = (
+            dict(telemetry_dict.get("verification_breakdown"))
+            if isinstance(telemetry_dict.get("verification_breakdown"), dict)
+            else {}
+        )
+        merged_vb = {**existing_vb, **breakdown}
+        telemetry_dict["verification_breakdown"] = merged_vb
+        repo_stats_payload["stage_telemetry"] = telemetry_dict
         task.repo_stats = repo_stats_payload
         summary_payload: dict[str, Any] = {
             "languages": (snapshot.repo_stats or {}).get("languages", {}),
@@ -1157,9 +1262,7 @@ async def sync_pipeline_state(
         task.signals_triaged = snapshot.coverage.signals_triaged
 
         task.findings_count = len(active_findings)
-        task.verified_count = sum(
-            1 for f in active_findings if f.verification_status == "confirmed"
-        )
+        task.verified_count = sum(1 for f in active_findings if _is_candidate_verified(f))
         task.false_positive_count = len(rejected_findings)
         task.findings_rejected_fp = len(rejected_findings)
         task.critical_count = sum(1 for f in active_findings if f.severity.lower() == "critical")
@@ -1302,14 +1405,19 @@ async def _state_from_tables(db, task: AgentTask) -> dict:
             "symbol_name": f.function_name,
             "remediation_guide": f.suggestion,
             "fix_diff": f.fix_code,
-            "verification_status": "confirmed"
-            if f.is_verified
-            else meta.get("verification_status"),
+            "verification_status": meta.get("verification_status")
+            or ("confirmed" if f.is_verified else None),
             "hard_gate_errors": meta.get("hard_gate_errors", []),
             "poc_script": f.poc_code,
             "reproduction_steps": f.poc_steps or [],
             "expected_observation": meta.get("expected_observation"),
             "verification_artifact": meta.get("verification_artifact"),
+            "blind_repro": meta.get("blind_repro")
+            or (
+                f.verification_result.get("blind_repro")
+                if isinstance(f.verification_result, dict)
+                else None
+            ),
         }
     for n in await rows(AuditBlackboardNote):
         if n.note_type == "defense":
@@ -1915,6 +2023,7 @@ async def run_v2_task_worker(
             auto_resume_enabled = bool(plan.get("auto_resume", True))
             auto_resume_rounds = int(plan.get("auto_resume_rounds") or 0)
 
+            agent_cfg = task.agent_config if isinstance(task.agent_config, dict) else {}
             task_meta = {
                 "engine_mode": task.engine_mode or "standard",
                 "audit_profile": task.audit_profile or "deep",
@@ -1940,6 +2049,9 @@ async def run_v2_task_worker(
                 "dual_critic_high_severity": plan.get("dual_critic_high_severity"),
                 "enable_project_security_memory": plan.get("enable_project_security_memory"),
                 "force_full_reaudit": bool(plan.get("force_full_reaudit", False)),
+                "live_verification": agent_cfg.get("live_verification")
+                if isinstance(agent_cfg.get("live_verification"), dict)
+                else None,
             }
 
         user_bundle = await _load_user_config_bundle(session_factory, task_meta["created_by"])
@@ -2007,6 +2119,12 @@ async def run_v2_task_worker(
         merged_role_models = merge_role_models(user_role_models, task_role_models)
         role_overrides, secondary_critic_llm = build_role_llm_overrides(
             llm_service,
+            role_models=merged_role_models or None,
+            legacy_role_routing=role_routing,
+        )
+        reproducer_llm = build_role_llm_service(
+            llm_service,
+            "reproducer",
             role_models=merged_role_models or None,
             legacy_role_routing=role_routing,
         )
@@ -2179,6 +2297,8 @@ async def run_v2_task_worker(
                     enable_project_security_memory=effective_enable_memory,
                     force_full_reaudit=effective_force_full_reaudit,
                     secondary_critic_llm=secondary_critic_llm,
+                    reproducer_llm=reproducer_llm,
+                    live_verification=task_meta["live_verification"],
                     max_auto_retries=effective_max_auto_retries,
                     auto_retry_backoff_seconds=(
                         0.0
@@ -2583,6 +2703,33 @@ def build_json_report(
     def norm_sev(sev: str | None) -> str:
         return (sev or "").strip().lower()
 
+    verification_breakdown = compute_verification_breakdown(active)
+    raw_agent_cfg = getattr(task, "agent_config", None)
+    safe_live_cfg = (
+        sanitize_live_verification_for_response(raw_agent_cfg.get("live_verification"))
+        if isinstance(raw_agent_cfg, dict) and raw_agent_cfg.get("live_verification") is not None
+        else None
+    )
+
+    def _finding_blind_repro(f: AgentFinding) -> dict[str, Any] | None:
+        meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        vr = f.verification_result if isinstance(f.verification_result, dict) else {}
+        raw = (
+            meta.get("blind_repro")
+            if isinstance(meta.get("blind_repro"), dict)
+            else vr.get("blind_repro")
+        )
+        return redact_blind_repro_payload(raw) if isinstance(raw, dict) else None
+
+    def _finding_framework_caveat(f: AgentFinding) -> bool:
+        meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        if "framework_caveat" in meta:
+            return bool(meta["framework_caveat"])
+        vr = f.verification_result if isinstance(f.verification_result, dict) else {}
+        if "framework_caveat" in vr:
+            return bool(vr["framework_caveat"])
+        return f.verification_tier == VerificationTier.TIER_B_SCRIPT
+
     return {
         "report_metadata": {
             "task_id": task.id,
@@ -2594,6 +2741,7 @@ def build_json_report(
             "generated_at": datetime.now(UTC).isoformat(),
             "task_status": task.status,
             "duration_seconds": duration,
+            **({"live_verification": safe_live_cfg} if safe_live_cfg is not None else {}),
         },
         "summary": {
             "security_score": task.security_score,
@@ -2605,6 +2753,7 @@ def build_json_report(
             "slices_completed": task.slices_completed or 0,
             "signals_total": task.signals_total or 0,
             "signals_triaged": task.signals_triaged or 0,
+            "verification_breakdown": verification_breakdown,
             "severity_distribution": {
                 "critical": sum(1 for f in active if norm_sev(f.severity) == "critical"),
                 "high": sum(1 for f in active if norm_sev(f.severity) == "high"),
@@ -2637,6 +2786,8 @@ def build_json_report(
                 "status": f.status,
                 "is_verified": bool(f.is_verified),
                 "verification_tier": f.verification_tier,
+                "framework_caveat": _finding_framework_caveat(f),
+                "blind_repro": _finding_blind_repro(f),
                 "hard_gate_passed": f.hard_gate_passed,
                 "critic_verdict": f.critic_verdict,
                 "critic_confidence": f.critic_confidence,
@@ -2663,6 +2814,7 @@ def build_markdown_report(
     )
     active = [f for f in findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
     rejected_count = sum(1 for f in findings if f.critic_verdict == CriticVerdict.REJECTED_FP)
+    vb = compute_verification_breakdown(active)
     review = t(
         "（已验证 `{verified}`，Critic 拦截误报 `{rejected}`）",
         " (Verified `{verified}`, Rejected by Critic as false positives `{rejected}`)",
@@ -2679,6 +2831,15 @@ def build_markdown_report(
         f"- **{t('任务状态', 'Task Status')}**: `{task.status}`",
         f"- **{t('安全评分', 'Security Score')}**: `{task.security_score if task.security_score is not None else 'N/A'}`",
         f"- **{t('有效漏洞数', 'Active Findings')}**: `{len(active)}`{review}",
+        (
+            f"- **{t('验证分层统计', 'Verification Breakdown')}**: "
+            f"`tier_a_live_verified={vb['tier_a_live_verified']}`, "
+            f"`tier_a_poc={vb['tier_a_poc']}`, "
+            f"`tier_b_script={vb['tier_b_script']}`, "
+            f"`tier_c_static={vb['tier_c_static']}`, "
+            f"`unreproducible={vb['unreproducible']}`, "
+            f"`unverified={vb['unverified']}`"
+        ),
         f"- **{t('覆盖率', 'Coverage')}**: {t('切片', 'Slices')} `{task.slices_completed or 0}/{task.slices_total or 0}` | {t('SAST 信号', 'SAST Signals')} `{task.signals_triaged or 0}/{task.signals_total or 0}`",
     ]
     if commit_sha:
@@ -2737,6 +2898,41 @@ def build_markdown_report(
                 "",
             ]
         )
+        f_meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        f_vr = f.verification_result if isinstance(f.verification_result, dict) else {}
+        raw_blind = (
+            f_meta.get("blind_repro")
+            if isinstance(f_meta.get("blind_repro"), dict)
+            else f_vr.get("blind_repro")
+        )
+        safe_blind = redact_blind_repro_payload(raw_blind) if isinstance(raw_blind, dict) else None
+        if safe_blind:
+            verdict_val = safe_blind.get("verdict") or "unknown"
+            mode_val = safe_blind.get("mode") or "unknown"
+            summary_val = safe_blind.get("evidence_summary") or safe_blind.get("error") or ""
+            lines.extend(
+                [
+                    f"- **{t('无源码实境盲测复现', 'Blind Live Reproduction')}**: `{verdict_val}` (`{mode_val}`)"
+                    + (f" — {summary_val}" if summary_val else ""),
+                    "",
+                ]
+            )
+        has_caveat = (
+            bool(f_meta.get("framework_caveat"))
+            if "framework_caveat" in f_meta
+            else f.verification_tier == VerificationTier.TIER_B_SCRIPT
+        )
+        if has_caveat:
+            lines.extend(
+                [
+                    f"> **{t('框架级复现提示', 'Framework Caveat')}**: "
+                    + t(
+                        "当前为 `tier_b_script` 脚本级验证，尚未经过运行中框架的实境 HTTP 盲测升级为 `tier_a_live_verified`。",
+                        "Verified via `tier_b_script` harness only; not yet upgraded to `tier_a_live_verified` against a live running framework.",
+                    ),
+                    "",
+                ]
+            )
         if f_description:
             lines.extend([f"**{t('漏洞说明', 'Description')}**: {f_description}", ""])
         if f_reasoning:

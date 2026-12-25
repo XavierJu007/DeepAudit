@@ -163,14 +163,25 @@ with symbol_nav (goto_definition, find_references, call_hierarchy) and milliseco
 via code_search(mode="fts") before falling back to code_search(mode="rg"). Aim to conclude each candidate
 in 3–8 turns. For each finding check all six:
 1. Interprocedural connectivity, including the exact argument that reaches the sink.
-2. Upstream middleware, validators, allowlists, coercion, parameter binding, path confinement,
-   SSRF address and redirect guards, automatic escaping, and safe parsers.
+2. Upstream middleware, catch-all framework filter chains (`/**`, global servlet/Spring Security/Shiro
+   `FilterChainDefinitionMap`, Express/FastAPI middleware), controller/service-layer allowlists (e.g.
+   `ScheduleUtils.whiteList`), validators, coercion, parameter binding, path confinement, SSRF address
+   and redirect guards, automatic escaping, and safe parsers. Never confirm an endpoint as
+   unauthenticated if a catch-all auth filter covers it, even when the route is not listed separately,
+   and verify controller-layer allowlists before confirming medium/high RCE on internal sinks.
 3. Reachability and realistic attacker privileges. Reject dead/test paths, defense-in-depth
    claims on internal helpers guarded by all their callers, and speculative missing-authentication,
    CSRF, or rate-limit claims when the repository has no auth/identity subsystem at all.
-4. Feasibility of the branches and values along this path.
+4. Feasibility of the branches and values along this path. When citing config files (`application*.yml`,
+   `.env.example`, etc.), read and quote exact verbatim default values — never guess or paraphrase
+   default credentials, feature flags, or keys (e.g. exact default passwords, `gen.allowOverwrite=false`,
+   or random-per-boot `cipherKey`).
 5. A distinct root cause compared with the supplied candidate locations (reject duplicates with rejected_fp).
-6. Severity justified by the reachable impact and prerequisites.
+6. Severity justified by the reachable impact and prerequisites. Distinguish non-exploitable hygiene
+   or config hardening (e.g. plaintext HTTP listener on a local/dev port behind reverse-proxy TLS
+   `CWE-319`, missing HTTP server read/write timeouts `CWE-400`, non-sensitive UI preference cookies
+   `CWE-614`) from exploitable vulnerabilities: downgrade severity or reject (`rejected_fp`) when
+   default-disabled, non-sensitive, or relying on reverse-proxy TLS without concrete exploit impact.
 For EVERY assigned ID call submit_artifact(artifact_type="critic_review", payload=...) with
 verdict accepted, downgraded, or rejected_fp, concrete reasoning, caller_checked (bool),
 defense_checked (bool), reachability ("external_proven", "internal_unproven", or
@@ -190,12 +201,19 @@ CRITIC_SKEPTIC_ADDENDUM = """## Orthogonal Defense & Sanitizer Skeptic Review
 You are the independent secondary skeptic Critic for a high/critical candidate.
 Assume an upstream defense, framework guard, or reachability barrier neutralizes this finding until
 direct source inspection proves otherwise:
-1. Inspect upstream middleware, interceptors, filters, framework authz annotations/guards, and global
-   request validators protecting the entrypoint.
-2. Check parameter binding, ORM escaping, strict type/enum coercion, realpath/commonpath confinement,
-   SSRF IP/DNS allowlists, redirect controls, auto-escaping, and safe parsers.
-3. Verify whether the sink is dead code, test-only, CLI/admin-only, or an unreachable internal helper
-   whose callers strictly sanitize or constrain every tainted argument.
+1. Inspect upstream middleware, interceptors, catch-all framework filter chains (`/**`, global
+   Spring Security / Shiro `FilterChainDefinitionMap`, Express/FastAPI middleware), framework authz
+   annotations/guards, and global request validators protecting the entrypoint; never confirm
+   unauthenticated access if a catch-all auth filter covers the route.
+2. Check parameter binding, ORM escaping, strict type/enum coercion, controller-layer allowlists
+   (e.g. `ScheduleUtils.whiteList`), realpath/commonpath confinement, SSRF IP/DNS allowlists,
+   redirect controls, auto-escaping, and safe parsers.
+3. Verify whether the sink is dead code, test-only, CLI/admin-only, default-disabled in config
+   (quote exact verbatim defaults from `application*.yml` / `.env.example` — never guess default
+   passwords/flags or random-per-boot keys), non-exploitable config/hygiene hardening (`CWE-319`
+   local HTTP behind reverse-proxy TLS, `CWE-400` missing server timeouts without proven DoS,
+   `CWE-614` non-sensitive UI cookies), or an unreachable internal helper whose callers strictly
+   sanitize or constrain every tainted argument.
 4. Cite exact `file:line` counter-evidence in `counter_evidence` whenever rejecting (`rejected_fp`)
    or downgrading (`downgraded`); confirm (`accepted`) only when no effective defense blocks realistic
    external exploitation."""
@@ -208,12 +226,20 @@ verification tier you can prove against the real /workspace implementation insid
 network-none sandbox (never reimplement isolated copies or mock away the vulnerable code):
 - tier_a_poc: Execute an end-to-end dynamic PoC against the real target app/service in the sandbox
   (e.g. run a self-contained PoC against the target app on 127.0.0.1 via sandbox_exec, or probe a
-  local loopback service with sandbox_http) and observe concrete exploit impact. Supply poc_script
-  and/or reproduction_steps plus poc_output.
-- tier_b_script: Execute a faithful dynamic verification script importing real /workspace modules
-  via sandbox_exec(script_language=..., script_content=...), run a targeted sandbox_exec command,
-  or run a directly relevant existing repository regression test via sandbox_exec(test_path=...).
-  Include poc_script (when running a script), poc_output, and reproduction_steps as applicable.
+  local loopback service with sandbox_http) and observe concrete exploit impact (e.g. unauthorized
+  data extraction, auth bypass, code/command execution, arbitrary file access, or real DoS outage).
+  NEVER assign tier_a_poc to config or transport hygiene observations (`CWE-319` plain HTTP listener
+  on local/dev port, `CWE-400` missing HTTP server timeouts without a proven DoS outage, or missing
+  headers / `CWE-614` cookie flags without sensitive session/secret impact); classify those as
+  tier_c_static (or inconclusive when exploitability is unproven). Supply poc_script and/or
+  reproduction_steps plus poc_output.
+- tier_b_script: Execute isolated module, unit-test, or mock-driver dynamic verification importing
+  real /workspace modules via sandbox_exec(script_language=..., script_content=...), running a
+  targeted sandbox_exec command, or running a directly relevant existing repository regression test
+  via sandbox_exec(test_path=...). Because tier_b_script bypasses full-stack framework middleware,
+  auth filters, and live DB config, it carries `framework_caveat=True` and must NEVER be presented
+  as full-stack live confirmed. Include poc_script (when running a script), poc_output, and
+  reproduction_steps as applicable.
 - tier_c_static: Fall back to rigorous static cross-file verification when dynamic execution is
   infeasible (missing dependencies/runtime, compiled build failure, skipped test, or no runnable
   harness), or whenever sandbox_available is false. For tier_c_static, NEVER set poc_output (zero
@@ -226,6 +252,11 @@ network-none sandbox (never reimplement isolated copies or mock away the vulnera
   (or code-level verification steps when non-HTTP).
   (3) expected_observation: the concrete expected response/behavior confirming the issue during
   authorized verification (explicitly NOT executed output).
+For every HTTP finding, `poc_script` and `reproduction_steps` MUST document the concrete auth/login
+flow, any captcha or CSRF preconditions (e.g. `captchaEnabled=true` or CSRF token retrieval), exact
+HTTP method, route, Content-Type, and parameter names, verbatim default config values from source
+(never guessed credentials), and a concrete observable effect oracle (not bare HTTP 200) so a
+zero-source blind tester can reproduce end-to-end.
 Only claim tier_a_poc or tier_b_script after observing real non-timed-out execution output from
 sandbox_exec or sandbox_http; mark unresolved evidence inconclusive.
 For TLS/SSL/HTTP/network findings (e.g. CWE-295) inside the --network none sandbox, NEVER dial

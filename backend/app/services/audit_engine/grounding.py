@@ -252,8 +252,11 @@ _DEFENSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:login_required|requires_auth|require_auth|get_current_user|verify_token|"
             r"jwt\.(?:decode|verify)|passport\.authenticate|authMiddleware|AuthMiddleware|"
-            r"check_permission|has_role|is_authenticated|getServerSession|authenticate_user)\b"
-            r"|@\s*(?:PreAuthorize|Secured|RolesAllowed|login_required|permission_required)\b"
+            r"check_permission|has_role|is_authenticated|getServerSession|authenticate_user|"
+            r"ShiroFilterFactoryBean|filterChainDefinitionMap|SecurityFilterChain|"
+            r"authorizeHttpRequests|authorizeRequests)\b"
+            r"|@\s*(?:PreAuthorize|Secured|RolesAllowed|login_required|permission_required|"
+            r"RequiresPermissions|RequiresRoles|RequiresAuthentication|RequiresUser)\b"
             r"|\[\s*Authorize\b"
             r"|before_action\s+:authenticate",
             re.I,
@@ -344,7 +347,18 @@ _C_IMPORT_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 
 _REMEDIATION_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
-        ("ssti", "cwe-1336", "template injection", "jinja2", "ejs.render", "pug.render", "nunjucks", "handlebars", "freemarker", "velocity"),
+        (
+            "ssti",
+            "cwe-1336",
+            "template injection",
+            "jinja2",
+            "ejs.render",
+            "pug.render",
+            "nunjucks",
+            "handlebars",
+            "freemarker",
+            "velocity",
+        ),
         "Never compile untrusted input as template source. Load static template files, pass user input strictly as template data variables with auto-escaping enabled, and add a defensive regression unit test asserting template expressions render literally or are rejected.",
         "TODO: Pass untrusted input as template data variables instead of compiling it as template source",
     ),
@@ -412,7 +426,18 @@ _REMEDIATION_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
 
 _REMEDIATION_HINTS_ZH: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
-        ("ssti", "cwe-1336", "template injection", "jinja2", "ejs.render", "pug.render", "nunjucks", "handlebars", "freemarker", "velocity"),
+        (
+            "ssti",
+            "cwe-1336",
+            "template injection",
+            "jinja2",
+            "ejs.render",
+            "pug.render",
+            "nunjucks",
+            "handlebars",
+            "freemarker",
+            "velocity",
+        ),
         "禁止将不可信输入直接作为模板源码编译或渲染。应加载静态模板文件并将用户输入仅作为模板数据变量传入（开启自动转义），同时补充防御性回归单测，断言模板语法片段仅按纯文本输出或被拒绝。",
         "TODO: 将不可信输入改为模板数据变量传入，禁止动态编译模板源码",
     ),
@@ -1662,6 +1687,27 @@ class FPDecision:
             self.status = _STATUS_BY_VERDICT[self.verdict]
 
 
+_HYGIENE_CONFIG_CWES = frozenset({"CWE-319", "CWE-400", "CWE-614", "CWE-693", "CWE-1004"})
+_CWE_NUM_RE = re.compile(r"CWE[-_:\s]*(\d+)", re.I)
+
+
+def _normalize_cwe_id(value: str | None) -> str:
+    raw = (value or "").strip().upper()
+    if not raw:
+        return ""
+    match = _CWE_NUM_RE.search(raw)
+    if match:
+        return f"CWE-{int(match.group(1))}"
+    if raw.isdigit():
+        return f"CWE-{int(raw)}"
+    return raw
+
+
+def is_hygiene_config_cwe(cwe_id: str | None) -> bool:
+    """Return True for config/transport/cookie hygiene CWEs that require concrete exploit impact."""
+    return _normalize_cwe_id(cwe_id) in _HYGIENE_CONFIG_CWES
+
+
 def evaluate_balanced_fp_gate(
     *,
     file_path: str,
@@ -1675,6 +1721,7 @@ def evaluate_balanced_fp_gate(
     defense_checked: bool = False,
     issue_type: str = "security",
     vulnerability_type: str | None = None,
+    cwe_id: str | None = None,
     output_language: str | None = None,
 ) -> FPDecision:
     """Apply Decision D2 balanced, traceable false-positive gating."""
@@ -1752,9 +1799,7 @@ def evaluate_balanced_fp_gate(
                 else "finding marked unreachable_or_guarded"
             )
         if critic_verdict == "rejected_fp":
-            notes.append(
-                "Critic 判定为误报 (rejected_fp)" if zh else "critic returned rejected_fp"
-            )
+            notes.append("Critic 判定为误报 (rejected_fp)" if zh else "critic returned rejected_fp")
         if cross_file_ctx and cross_file_ctx.defenses and not any(":" in item for item in evidence):
             for d in cross_file_ctx.defenses[:3]:
                 evidence.append(f"{d.file_path}:{d.line} [{d.kind}] {d.snippet[:120]}")
@@ -1801,6 +1846,21 @@ def evaluate_balanced_fp_gate(
             f"{sev} 级安全发现缺乏外部可达性证明或 caller_checked 确认"
             if zh
             else f"{sev} security finding lacks proven external reachability or caller_checked confirmation"
+        )
+    hygiene_cwe = (
+        _normalize_cwe_id(cwe_id)
+        if is_hygiene_config_cwe(cwe_id)
+        else (
+            _normalize_cwe_id(vulnerability_type)
+            if is_hygiene_config_cwe(vulnerability_type)
+            else ""
+        )
+    )
+    if hygiene_cwe and sev in {"critical", "high"} and critic_verdict != "accepted":
+        review_reasons.append(
+            f"配置/安全基线类问题 ({hygiene_cwe}) 标记为 {sev} 级，需提供具体可利用影响证据"
+            if zh
+            else f"config/hygiene category ({hygiene_cwe}) at {sev} severity requires concrete exploit impact"
         )
     if review_reasons:
         capped = "medium" if sev in {"critical", "high"} else sev
@@ -1964,4 +2024,5 @@ __all__ = [
     "ensure_remediation_and_diff",
     "evaluate_balanced_fp_gate",
     "expand_diff_with_callers",
+    "is_hygiene_config_cwe",
 ]

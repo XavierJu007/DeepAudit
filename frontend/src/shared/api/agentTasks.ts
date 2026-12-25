@@ -15,7 +15,79 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 
 export type EngineMode = "standard" | "deep_joern" | "deep_codeql";
 export type AuditProfile = "quick" | "standard" | "deep";
-export type VerificationTier = "tier_a_poc" | "tier_b_script" | "tier_c_static" | "legacy_verified" | "unverified";
+export type VerificationTier =
+  | "tier_a_live_verified"
+  | "tier_a_poc"
+  | "tier_b_script"
+  | "tier_c_static"
+  | "legacy_verified"
+  | "unreproducible"
+  | "unverified";
+export type LiveVerificationMode = "disabled" | "managed_stack" | "external_staging";
+export type LiveVerificationSeverity = "critical" | "high" | "medium" | "low";
+export type BlindReproVerdict =
+  | "live_reproduced"
+  | "unreproducible_likely_fp"
+  | "report_incomplete"
+  | "env_error"
+  | "skipped";
+
+export interface LiveVerificationConfig {
+  mode: LiveVerificationMode;
+  staging_url?: string | null;
+  staging_credentials?: Record<string, string> | null;
+  allow_private_staging?: boolean;
+  trigger_severities?: LiveVerificationSeverity[];
+  allow_dependency_cache?: boolean;
+  max_steps_per_finding?: number;
+  enable_enrichment_retry?: boolean;
+  has_staging_credentials?: boolean;
+}
+
+export interface BlindReproHttpRequest {
+  method?: string;
+  path?: string;
+  headers?: Record<string, unknown>;
+  params?: Record<string, unknown>;
+  body?: unknown;
+  cookies?: Record<string, unknown>;
+}
+
+export interface BlindReproHttpStep {
+  step?: number;
+  request?: BlindReproHttpRequest;
+  method?: string;
+  path?: string;
+  status_code?: number;
+  headers?: Record<string, unknown>;
+  set_cookies?: string[];
+  body_preview?: string;
+  duration_ms?: number;
+  error?: string | null;
+}
+
+export interface BlindReproResult {
+  verdict: BlindReproVerdict | string;
+  mode?: LiveVerificationMode | string;
+  target_origin?: string | null;
+  attempts?: number;
+  attempt_count?: number;
+  enrichment_used?: boolean;
+  enriched?: boolean;
+  model?: string | null;
+  evidence_summary?: string;
+  missing_info?: string[];
+  missing_preconditions?: string[];
+  root_cause_notes?: string | null;
+  downgrade_reason?: string | null;
+  error?: string | null;
+  http_transcript?: BlindReproHttpStep[];
+  duration_ms?: number;
+  previous_verification_tier?: string | null;
+  resulting_verification_tier?: string | null;
+  executed_at?: string;
+  [key: string]: unknown;
+}
 export type CriticVerdict = "accepted" | "downgraded" | "rejected_fp";
 export type AgentFindingStatus =
   | "new"
@@ -178,9 +250,11 @@ export interface StageTelemetryCriticFunnel {
 }
 
 export interface StageTelemetryVerificationBreakdown {
+  tier_a_live_verified?: number;
   tier_a_poc: number;
   tier_b_script: number;
   tier_c_static: number;
+  unreproducible?: number;
   unverified: number;
   dual_proof_verified: number;
 }
@@ -219,6 +293,7 @@ export interface AgentTask {
   dual_critic_high_severity?: boolean;
   force_full_reaudit?: boolean;
   role_models?: Record<string, Record<string, string>> | null;
+  live_verification?: LiveVerificationConfig | null;
   token_budget?: number | null;
   max_cost_usd?: number | null;
   timeout_seconds?: number | null;
@@ -301,6 +376,8 @@ export interface VerificationArtifact {
   http_raw?: string | null;
   expected_observation?: string | null;
   evidence_refs?: string[];
+  framework_caveat?: boolean;
+  framework_caveat_reason?: string | null;
   sandbox_provenance?: {
     image?: string;
     image_digest?: string;
@@ -373,6 +450,9 @@ export interface AgentFinding {
   counter_evidence: Record<string, unknown>[] | null;
   attack_preconditions: string | null;
   verification_tier: VerificationTier;
+  verification_status?: string | null;
+  framework_caveat?: boolean;
+  blind_repro?: BlindReproResult | null;
   poc_output: string | null;
   poc_steps: string[] | null;
   verification_artifact?: VerificationArtifact | null;
@@ -439,8 +519,31 @@ export interface CreateAgentTaskRequest {
   dual_critic_high_severity?: boolean;
   force_full_reaudit?: boolean;
   role_models?: Record<string, Record<string, string>> | null;
+  live_verification?: LiveVerificationConfig | null;
   output_language?: string;
   prompt_template_id?: string;
+}
+
+export interface BlindReproduceRequest {
+  mode?: "managed_stack" | "external_staging";
+  staging_url?: string;
+  staging_credentials?: Record<string, string>;
+  allow_private_staging?: boolean;
+  allow_dependency_cache?: boolean;
+  max_steps_per_finding?: number;
+  enable_enrichment_retry?: boolean;
+}
+
+export interface BlindReproduceResponse {
+  task_id: string;
+  finding_id: string;
+  verdict: string;
+  verification_tier: VerificationTier | string;
+  status: string;
+  is_verified: boolean;
+  framework_caveat: boolean;
+  blind_repro: BlindReproResult;
+  finding: AgentFinding;
 }
 
 export interface AgentTaskSummary {
@@ -676,6 +779,21 @@ export async function getAgentFindingReviews(
 ): Promise<FindingReview[]> {
   const response = await apiClient.get<FindingReview[]>(
     `/agent-tasks/${taskId}/findings/${findingId}/reviews`
+  );
+  return response.data;
+}
+
+/**
+ * 按需触发单个发现的零源码实境盲测复现
+ */
+export async function blindReproduceAgentFinding(
+  taskId: string,
+  findingId: string,
+  body?: BlindReproduceRequest
+): Promise<BlindReproduceResponse> {
+  const response = await apiClient.post<BlindReproduceResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/blind-reproduce`,
+    body ?? {}
   );
   return response.data;
 }
