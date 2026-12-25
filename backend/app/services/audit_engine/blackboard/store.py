@@ -50,7 +50,9 @@ def blackboard_delta(previous: dict, current: dict) -> dict:
                 if old is None:
                     changed[record_id] = record
                 elif record != old:
-                    changed[record_id] = {field: v for field, v in record.items() if v != old.get(field)}
+                    changed[record_id] = {
+                        field: v for field, v in record.items() if v != old.get(field)
+                    }
             if changed:
                 delta[key] = changed
         elif value != previous.get(key):
@@ -72,19 +74,78 @@ def _normalized_file(path: str | None) -> str:
     return posixpath.normpath((path or "").strip().replace("\\", "/")).removeprefix("/workspace/")
 
 
-def _fingerprint(finding: CandidateFinding) -> str:
+_CWE_RE = re.compile(r"\bCWE-(\d+)\b", re.IGNORECASE)
+_VULN_ALIASES = {
+    "sqli": "sql_injection",
+    "cross_site_scripting": "xss",
+    "directory_traversal": "path_traversal",
+    "server_side_request_forgery": "ssrf",
+    "insecure_direct_object_reference": "idor",
+    "missing_authorization": "cwe_862",
+    "broken_access_control": "cwe_862",
+    "authz_bypass": "cwe_862",
+    "missing_authz": "cwe_862",
+    "rce": "code_injection",
+    "code_injection": "code_injection",
+    "expression_injection": "code_injection",
+    "reflection_injection": "code_injection",
+    "command_injection": "os_command_injection",
+    "os_command_injection": "os_command_injection",
+    "insecure_deserialization": "deserialization",
+    "deserialization": "deserialization",
+    "weak_crypto": "weak_hash",
+    "weak_hash": "weak_hash",
+    "weak_password_hash": "weak_hash",
+    "insufficient_entropy": "weak_entropy",
+    "default_credentials": "hardcoded_credentials",
+    "hardcoded_credentials": "hardcoded_credentials",
+}
+
+
+def canonical_cwe(cwe_id: str | None, title: str | None = None) -> str | None:
+    """Return normalized uppercase ``CWE-<num>`` from ``cwe_id`` or fallback ``title``."""
+    for raw in (cwe_id, title):
+        if not raw:
+            continue
+        match = _CWE_RE.search(str(raw))
+        if match:
+            return f"CWE-{match.group(1)}"
+    return None
+
+
+def _canonical_symbol(symbol: str | None) -> str:
+    cleaned = (symbol or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.split("(", 1)[0].strip()
+    cleaned = cleaned.replace("#", ".").replace("::", ".")
+    parts = [part.strip().casefold() for part in cleaned.split(".") if part.strip()]
+    if not parts:
+        return ""
+    return ".".join(parts[-2:])
+
+
+def _normalized_kind(finding: CandidateFinding) -> str:
     kind = re.sub(r"[\W_]+", "_", finding.vulnerability_type.casefold()).strip("_")
-    aliases = {
-        "sqli": "sql_injection",
-        "cross_site_scripting": "xss",
-        "directory_traversal": "path_traversal",
-        "server_side_request_forgery": "ssrf",
-        "insecure_direct_object_reference": "idor",
-    }
-    kind = aliases.get(kind, kind)
-    if kind in {"", "other", "unknown"} and finding.cwe_id:
-        kind = finding.cwe_id.strip().casefold()
-    symbol = (finding.symbol_name or "").strip()
+    kind = _VULN_ALIASES.get(kind, kind)
+    if kind in {"", "other", "unknown"}:
+        cwe = canonical_cwe(finding.cwe_id, finding.title)
+        if cwe:
+            kind = cwe.casefold()
+    return kind
+
+
+def _terminal_sink(finding: CandidateFinding) -> tuple[str, int]:
+    chain = finding.evidence_chain
+    if chain:
+        last = chain[-1]
+        return _normalized_file(last.file_path), int(last.line_start or 0)
+    return _normalized_file(finding.file_path), int(finding.line_start or 0)
+
+
+def _fingerprint(finding: CandidateFinding) -> str:
+    kind = _normalized_kind(finding)
+    symbol = _canonical_symbol(finding.symbol_name)
     # Explicit tags distinguish a numeric symbol from the ten-line fallback bucket.
     anchor = (
         ("symbol", symbol) if symbol else ("lines", (max(finding.line_start or 1, 1) - 1) // 10)
@@ -193,16 +254,36 @@ class AuditBlackboard:
             return finding.model_copy(deep=True) if finding else None
 
     async def possible_duplicate_of(self, finding: CandidateFinding) -> str | None:
-        cwe = (finding.cwe_id or "").strip().casefold()
-        if not cwe or not finding.file_path:
+        cwe = canonical_cwe(finding.cwe_id, finding.title)
+        norm_kind = _normalized_kind(finding)
+        if not cwe and norm_kind in {"", "other", "unknown"}:
             return None
-        path = _normalized_file(finding.file_path)
+        path = _normalized_file(finding.file_path) if finding.file_path else ""
+        sink_path, sink_line = _terminal_sink(finding)
         async with self._lock:
             for other in self._state.findings.values():
-                if (other.finding_id != finding.finding_id and other.critic_verdict != "rejected_fp"
-                        and (other.cwe_id or "").strip().casefold() == cwe
-                        and _normalized_file(other.file_path) == path
-                        and abs((other.line_start or 0) - (finding.line_start or 0)) <= 40):
+                if other.finding_id == finding.finding_id or other.critic_verdict == "rejected_fp":
+                    continue
+                other_cwe = canonical_cwe(other.cwe_id, other.title)
+                if cwe:
+                    if other_cwe != cwe:
+                        continue
+                elif _normalized_kind(other) != norm_kind:
+                    continue
+                other_path = _normalized_file(other.file_path) if other.file_path else ""
+                same_primary = (
+                    bool(path)
+                    and other_path == path
+                    and abs((other.line_start or 0) - (finding.line_start or 0)) <= 40
+                )
+                other_sink_path, other_sink_line = _terminal_sink(other)
+                same_sink = (
+                    other_path != path
+                    and bool(sink_path)
+                    and other_sink_path == sink_path
+                    and abs(other_sink_line - sink_line) <= 40
+                )
+                if same_primary or same_sink:
                     return other.finding_id
         return None
 
@@ -275,13 +356,22 @@ class AuditBlackboard:
             ]
             candidates = sorted(
                 (f for f in state.findings.values() if f.critic_verdict != "rejected_fp"),
-                key=lambda f: (files is not None and _normalized_file(f.file_path) not in files, f.finding_id),
+                key=lambda f: (
+                    files is not None and _normalized_file(f.file_path) not in files,
+                    f.finding_id,
+                ),
             )
             if candidates:
-                sections.append(("Submitted candidates", (
-                    f"{f.finding_id} [{f.severity}] {f.cwe_id or f.vulnerability_type} "
-                    f"{f.file_path}:{f.line_start} {f.title[:90]}" for f in candidates
-                )))
+                sections.append(
+                    (
+                        "Submitted candidates",
+                        (
+                            f"{f.finding_id} [{f.severity}] {f.cwe_id or f.vulnerability_type} "
+                            f"{f.file_path}:{f.line_start} {f.title[:90]}"
+                            for f in candidates
+                        ),
+                    )
+                )
             result = ""
             for i, (title, entries) in enumerate(sections):
                 # Reserve space for each remaining section, even after a very large first entry.

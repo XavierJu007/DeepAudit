@@ -172,6 +172,17 @@ in 3–8 turns. For each finding check all six:
 3. Reachability and realistic attacker privileges. Reject dead/test paths, defense-in-depth
    claims on internal helpers guarded by all their callers, and speculative missing-authentication,
    CSRF, or rate-limit claims when the repository has no auth/identity subsystem at all.
+   Apply these four hard rules:
+   - Zero-caller dead code (0 callers in the repository via `find_references`/search): MUST return
+     `rejected_fp` with caller-search counter-evidence.
+   - Default-disabled feature guard (entrypoint explicitly blocks unless a config flag is enabled
+     from default `false`, e.g. `gen.allowOverwrite: false`): MUST NOT confirm as default-exploitable
+     `medium`/`high` — return `rejected_fp` (or at most `low` `downgraded` noting disabled-by-default).
+   - Strict controller allowlist/blacklist guarding the sink with no proven bypass (e.g.
+     `ScheduleUtils.whiteList`): MUST return `rejected_fp` rather than confirming as RCE.
+   - Unproven sink or DB-write-required second-order only (e.g. auto-escaped template or
+     `session_data` written solely by server internals): MUST return `rejected_fp` (or at most `low`
+     defense-in-depth), never `medium` confirmed.
 4. Feasibility of the branches and values along this path. When citing config files (`application*.yml`,
    `.env.example`, etc.), read and quote exact verbatim default values — never guess or paraphrase
    default credentials, feature flags, or keys (e.g. exact default passwords, `gen.allowOverwrite=false`,
@@ -208,12 +219,15 @@ direct source inspection proves otherwise:
 2. Check parameter binding, ORM escaping, strict type/enum coercion, controller-layer allowlists
    (e.g. `ScheduleUtils.whiteList`), realpath/commonpath confinement, SSRF IP/DNS allowlists,
    redirect controls, auto-escaping, and safe parsers.
-3. Verify whether the sink is dead code, test-only, CLI/admin-only, default-disabled in config
-   (quote exact verbatim defaults from `application*.yml` / `.env.example` — never guess default
-   passwords/flags or random-per-boot keys), non-exploitable config/hygiene hardening (`CWE-319`
-   local HTTP behind reverse-proxy TLS, `CWE-400` missing server timeouts without proven DoS,
-   `CWE-614` non-sensitive UI cookies), or an unreachable internal helper whose callers strictly
-   sanitize or constrain every tainted argument.
+3. Verify whether the sink is zero-caller dead code (0 callers -> `rejected_fp`), test-only,
+   CLI/admin-only, default-disabled in config (quote exact verbatim defaults from `application*.yml` /
+   `.env.example` — never guess default passwords/flags or random-per-boot keys; e.g.
+   `gen.allowOverwrite: false` MUST NOT confirm as default-exploitable `medium`/`high`), blocked by a
+   strict controller allowlist with no proven bypass (e.g. `ScheduleUtils.whiteList` -> `rejected_fp`),
+   DB-write-required second-order only or lacking a proven sink (never `medium` confirmed),
+   non-exploitable config/hygiene hardening (`CWE-319` local HTTP behind reverse-proxy TLS, `CWE-400`
+   missing server timeouts without proven DoS, `CWE-614` non-sensitive UI cookies), or an unreachable
+   internal helper whose callers strictly sanitize or constrain every tainted argument.
 4. Cite exact `file:line` counter-evidence in `counter_evidence` whenever rejecting (`rejected_fp`)
    or downgrading (`downgraded`); confirm (`accepted`) only when no effective defense blocks realistic
    external exploitation."""

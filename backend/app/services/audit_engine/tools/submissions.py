@@ -13,6 +13,7 @@ from ..blackboard import (
     DefensePrimitive,
     EvidenceStep,
     SastSignal,
+    canonical_cwe,
 )
 from ..prompt_defense import has_non_comment_code_evidence
 from ..runtime.tool_protocol import ToolExecutionResult
@@ -386,6 +387,10 @@ class SubmitArtifactTool(AuditTool[Submission]):
         finding = CandidateFinding(
             **payload.model_dump(include=_CANDIDATE_FIELDS), author_agent_id=self.ctx.agent_id
         )
+        if not (finding.cwe_id or "").strip():
+            extracted_cwe = canonical_cwe(finding.cwe_id, finding.title)
+            if extracted_cwe:
+                finding.cwe_id = extracted_cwe
         passed, errors, repairs = await asyncio.to_thread(
             self.ctx.hard_gate.validate_aligned, finding
         )

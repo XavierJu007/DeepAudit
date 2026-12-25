@@ -24,6 +24,50 @@ export function locationLabel(path: string | null, start?: number | null, end?: 
   return end && end > start ? `${path}:${start}-${end}` : `${path}:${start}`;
 }
 
+export type CollapsibleAgentTreeNode = AgentTreeNode & {
+  repeatCount?: number;
+  children?: CollapsibleAgentTreeNode[];
+};
+
+export function collapseRepeatedTreeNodes(nodes: AgentTreeNode[]): CollapsibleAgentTreeNode[] {
+  const groups = new Map<string, CollapsibleAgentTreeNode[]>();
+  const order: string[] = [];
+  for (const node of nodes) {
+    const identity =
+      node.agent_type === "hunter" && node.slice_id
+        ? `slice:${node.slice_id}`
+        : `name:${node.agent_name || node.agent_id}`;
+    const key = `${node.agent_type}|${identity}`;
+    const list = groups.get(key);
+    if (list) {
+      list.push(node);
+    } else {
+      groups.set(key, [node]);
+      order.push(key);
+    }
+  }
+  return order.map((key) => {
+    const members = groups.get(key)!;
+    // Prefer an active/running node; otherwise keep the latest retry attempt.
+    let chosen = members[members.length - 1];
+    for (let i = members.length - 1; i >= 0; i -= 1) {
+      if (members[i].status === "running") {
+        chosen = members[i];
+        break;
+      }
+    }
+    const mergedChildren = members.flatMap((member) => member.children ?? []);
+    const collapsedChildren = mergedChildren.length
+      ? collapseRepeatedTreeNodes(mergedChildren)
+      : undefined;
+    return {
+      ...chosen,
+      ...(members.length > 1 ? { repeatCount: members.length } : {}),
+      ...(collapsedChildren ? { children: collapsedChildren } : {}),
+    };
+  });
+}
+
 export function orderedEvidence(steps: EvidenceStep[] | null | undefined) {
   return [...(steps ?? [])].sort((a, b) => a.step - b.step);
 }

@@ -17,7 +17,7 @@ import { apiClient } from "@/shared/api/serverClient";
 import CreateAgentTaskDialog from "@/components/agent/CreateAgentTaskDialog";
 import { EngineDoctorPanel } from "@/components/system/EngineDoctorPanel";
 import { finding, task } from "./fixtures";
-import { findingGroup, tierLabel } from "../workbench";
+import { collapseRepeatedTreeNodes, findingGroup, tierLabel } from "../workbench";
 import {
   hasFrameworkCaveat,
   isLiveBlindVerifiedFinding,
@@ -710,5 +710,65 @@ describe("Wave 13C ZH/EN i18n key & placeholder parity", () => {
         extractPlaceholders(zhDict[key]),
       );
     }
+  });
+});
+
+describe("v13.1 collapseRepeatedTreeNodes", () => {
+  const mkNode = (
+    overrides: Partial<agentTasksApi.AgentTreeNode> & Pick<agentTasksApi.AgentTreeNode, "agent_id" | "agent_name" | "agent_type">,
+  ): agentTasksApi.AgentTreeNode => ({
+    id: overrides.agent_id,
+    parent_agent_id: "orchestrator",
+    depth: 1,
+    task_description: null,
+    knowledge_modules: null,
+    status: "completed",
+    iterations: 1,
+    tool_calls: 1,
+    tokens_used: 100,
+    findings_count: 0,
+    duration_ms: 1000,
+    result_summary: null,
+    children: [],
+    ...overrides,
+  });
+
+  it("collapses 13 repeated verifier retries while keeping distinct hunter slices separate", () => {
+    const retries = Array.from({ length: 13 }, (_, idx) =>
+      mkNode({
+        agent_id: `verifier-${idx + 1}`,
+        agent_name: "Verify shiro-onlinesessionfactory-deser",
+        agent_type: "verifier",
+        status: idx === 12 ? "completed" : "failed",
+      }),
+    );
+    const hunters = [
+      mkNode({
+        agent_id: "hunter-1",
+        agent_name: "Related sinks: ruoyi-common",
+        agent_type: "hunter",
+        slice_id: "slice-a",
+      }),
+      mkNode({
+        agent_id: "hunter-2",
+        agent_name: "Related sinks: ruoyi-common",
+        agent_type: "hunter",
+        slice_id: "slice-b",
+      }),
+      mkNode({
+        agent_id: "hunter-3",
+        agent_name: "Related sinks: ruoyi-common",
+        agent_type: "hunter",
+        slice_id: "slice-a",
+      }),
+    ];
+    const collapsed = collapseRepeatedTreeNodes([...retries, ...hunters]);
+    expect(collapsed).toHaveLength(3);
+    expect(collapsed[0].agent_id).toBe("verifier-13");
+    expect(collapsed[0].repeatCount).toBe(13);
+    expect(collapsed[1].agent_id).toBe("hunter-3");
+    expect(collapsed[1].repeatCount).toBe(2);
+    expect(collapsed[2].agent_id).toBe("hunter-2");
+    expect(collapsed[2].repeatCount).toBeUndefined();
   });
 });

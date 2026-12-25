@@ -36,6 +36,7 @@ from ..blackboard import (
     FunctionSummary,
     HardGateValidator,
     SastSignal,
+    canonical_cwe,
 )
 from ..blackboard.artifacts import MAX_INLINE_CHARS, MAX_INLINE_LINES
 from ..blackboard.store import blackboard_delta
@@ -148,6 +149,75 @@ _REACHABILITY_RANK = {
 }
 _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
+_TERMINAL_VERIFICATION_STATUSES = frozenset(
+    {
+        "confirmed",
+        "inconclusive",
+        "needs_review",
+        "static_reviewed",
+        "live_confirmed",
+        "unreproducible",
+        "report_incomplete",
+        "rejected_fp",
+    }
+)
+
+
+def _is_verification_complete(finding: dict[str, Any]) -> bool:
+    status = str(finding.get("verification_status") or "").strip().lower()
+    return status in _TERMINAL_VERIFICATION_STATUSES
+
+
+def _finding_sink_file(finding: dict[str, Any]) -> str:
+    chain = finding.get("evidence_chain") or ()
+    if chain and isinstance(chain[-1], dict):
+        return str(chain[-1].get("file_path") or "")
+    return str(finding.get("file_path") or "")
+
+
+def _collect_related_candidates(
+    live_findings: list[dict[str, Any]],
+    *,
+    assigned_ids: list[str],
+    files: set[str],
+    assigned_findings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    assigned_set = set(assigned_ids)
+    sink_files = {_finding_sink_file(f) for f in assigned_findings if _finding_sink_file(f)}
+    cwes = {
+        cwe
+        for f in assigned_findings
+        if (cwe := canonical_cwe(f.get("cwe_id"), f.get("title"))) is not None
+    }
+    related: list[dict[str, Any]] = []
+    for candidate in live_findings:
+        fid = candidate["finding_id"]
+        if fid in assigned_set or candidate.get("critic_verdict") == "rejected_fp":
+            continue
+        cand_path = candidate.get("file_path") or ""
+        cand_sink = _finding_sink_file(candidate)
+        cand_cwe = canonical_cwe(candidate.get("cwe_id"), candidate.get("title"))
+        if (
+            cand_path in files
+            or (cand_sink and cand_sink in sink_files)
+            or (cand_cwe is not None and cand_cwe in cwes)
+        ):
+            related.append(
+                {
+                    "finding_id": fid,
+                    "file_path": cand_path,
+                    "line_start": candidate.get("line_start"),
+                    "line_end": candidate.get("line_end"),
+                    "symbol_name": candidate.get("symbol_name"),
+                    "cwe_id": cand_cwe or candidate.get("cwe_id"),
+                    "vulnerability_type": candidate.get("vulnerability_type"),
+                    "title": candidate.get("title"),
+                    "critic_verdict": candidate.get("critic_verdict"),
+                }
+            )
+    return related
+
+
 _TEST_FILENAME = re.compile(
     r"^(?:tests?|specs?)(?:[._-]|$)|[._-](?:tests?|specs?)$|(?:Tests?|Specs?)$"
 )
@@ -3794,29 +3864,17 @@ class AuditOrchestrator:
             )
         else:
             live_board = await self.board.to_snapshot()
-            live_by_file = defaultdict(list)
-            for candidate in sorted(
+            live_candidates = sorted(
                 (f for f in live_board["findings"].values() if f["hard_gate_passed"]),
                 key=lambda f: f["finding_id"],
-            ):
-                live_by_file[candidate["file_path"]].append(candidate)
+            )
             task["related_candidates"] = await self._packet(
-                [
-                    {
-                        "finding_id": f["finding_id"],
-                        "file_path": f["file_path"],
-                        "line_start": f.get("line_start"),
-                        "line_end": f.get("line_end"),
-                        "symbol_name": f["symbol_name"],
-                        "cwe_id": f.get("cwe_id"),
-                        "vulnerability_type": f.get("vulnerability_type"),
-                        "title": f.get("title"),
-                        "critic_verdict": f.get("critic_verdict"),
-                    }
-                    for path in sorted(files)
-                    for f in live_by_file[path]
-                    if f["finding_id"] not in ids
-                ]
+                _collect_related_candidates(
+                    live_candidates,
+                    assigned_ids=ids,
+                    files=files,
+                    assigned_findings=[finding],
+                )
             )
             resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
             if self._should_use_dual_critic(finding):
@@ -3888,29 +3946,17 @@ class AuditOrchestrator:
             task["steering_directives"] = list(self.steering_directives)
 
         live_board = await self.board.to_snapshot()
-        live_by_file = defaultdict(list)
-        for candidate in sorted(
+        live_candidates = sorted(
             (f for f in live_board["findings"].values() if f["hard_gate_passed"]),
             key=lambda f: f["finding_id"],
-        ):
-            live_by_file[candidate["file_path"]].append(candidate)
+        )
         task["related_candidates"] = await self._packet(
-            [
-                {
-                    "finding_id": f["finding_id"],
-                    "file_path": f["file_path"],
-                    "line_start": f.get("line_start"),
-                    "line_end": f.get("line_end"),
-                    "symbol_name": f["symbol_name"],
-                    "cwe_id": f.get("cwe_id"),
-                    "vulnerability_type": f.get("vulnerability_type"),
-                    "title": f.get("title"),
-                    "critic_verdict": f.get("critic_verdict"),
-                }
-                for path in sorted(files)
-                for f in live_by_file[path]
-                if f["finding_id"] not in ids
-            ]
+            _collect_related_candidates(
+                live_candidates,
+                assigned_ids=ids,
+                files=files,
+                assigned_findings=batch,
+            )
         )
         resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
         await self._agent(
@@ -3992,7 +4038,7 @@ class AuditOrchestrator:
                         self.config.enable_verifier
                         and updated is not None
                         and updated.get("critic_verdict") in {"accepted", "downgraded"}
-                        and updated.get("verification_status") != "confirmed"
+                        and not _is_verification_complete(updated)
                         and fid not in queued_verifier
                     ):
                         f_path = updated.get("file_path") or ""
@@ -4125,7 +4171,7 @@ class AuditOrchestrator:
                 f
                 for f in findings
                 if f["critic_verdict"] in {"accepted", "downgraded"}
-                and f["verification_status"] != "confirmed"
+                and not _is_verification_complete(f)
             ]
         else:
             findings = [f for f in findings if f["critic_verdict"] is None]

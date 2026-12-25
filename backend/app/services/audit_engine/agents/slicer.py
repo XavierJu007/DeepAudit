@@ -54,6 +54,36 @@ def _module(path: str) -> str:
     return str(PurePosixPath(path).parent)
 
 
+def _disambiguate_slice_titles(slices: list[AuditSlice]) -> None:
+    counts: dict[str, int] = defaultdict(int)
+    for item in slices:
+        counts[item.title] += 1
+    seen: dict[str, int] = defaultdict(int)
+    for item in slices:
+        total = counts[item.title]
+        if total <= 1:
+            continue
+        seen[item.title] += 1
+        idx = seen[item.title]
+        stems = [PurePosixPath(p).stem for p in item.target_files[:2]]
+        lead = ", ".join(stems)
+        if len(item.target_files) > 2:
+            lead = f"{lead}…"
+        item.title = f"{item.title} [{idx}/{total}: {lead}]"
+
+
+def _chain_title_suffix(files: list[str], ep_file: str) -> str:
+    start_raw = ep_file or (files[0] if files else "")
+    end_raw = files[-1] if files else ""
+    start_stem = PurePosixPath(start_raw).stem if start_raw else ""
+    end_stem = PurePosixPath(end_raw).stem if end_raw else ""
+    if start_stem and end_stem and start_stem != end_stem:
+        return f" ({start_stem} -> {end_stem})"
+    if start_stem or end_stem:
+        return f" ({start_stem or end_stem})"
+    return ""
+
+
 def _small(item: AuditSlice, max_files: int) -> bool:
     return len(item.target_files) <= max_files and len(item.signal_ids) < 12
 
@@ -348,13 +378,11 @@ class RiskWeightedSlicer:
             )
 
         # Synthesize P0 call_chain slices for multi-hop chains (>=3 hops, >=2 distinct files)
-        # not already fully contained in one Architect proposal slice.
+        # not already fully contained in one Architect proposal or a larger call_chain slice.
         call_chain_slices: list[AuditSlice] = []
         if call_chains and self.audit_profile != "quick":
-            seen_chain_file_sets: set[tuple[str, ...]] = set()
+            chain_candidates: list[tuple[list[str], int, str, str, str, str, list[str]]] = []
             for chain in call_chains:
-                if len(call_chain_slices) >= MAX_CALL_CHAIN_SLICES:
-                    break
                 hop_count = int(_chain_field(chain, "hop_count", 0) or 0)
                 if hop_count < 3:
                     continue
@@ -378,10 +406,6 @@ class RiskWeightedSlicer:
                 if any(file_set.issubset(pfs) for pfs in proposal_file_sets):
                     continue
                 sorted_files = sorted(file_set)
-                set_key = tuple(sorted_files)
-                if set_key in seen_chain_file_sets:
-                    continue
-                seen_chain_file_sets.add(set_key)
                 chain_id = str(_chain_field(chain, "chain_id", "") or _key("chain", *sorted_files))
                 label = str(
                     _chain_field(chain, "cwe_id", None)
@@ -396,18 +420,51 @@ class RiskWeightedSlicer:
                         *([f"{ep_file} {ep_label}".strip()] if ep_label else []),
                     }
                 )
-                chain_sigs = sorted({s for p in sorted_files for s in by_file[p]})
-                call_chain_slices.append(
-                    AuditSlice(
-                        slice_id=_key("call_chain", chain_id, *sorted_files),
-                        slice_type="call_chain",
-                        title=f"Call chain ({hop_count}h): {label}",
-                        priority="P0",
-                        target_files=sorted_files,
-                        signal_ids=chain_sigs,
-                        entry_points=chain_entries,
-                    )
+                chain_candidates.append(
+                    (valid_files, hop_count, chain_id, label, ep_file, ep_label, chain_entries)
                 )
+
+            # Process supersets first so strict subsets are pruned while preserving entry_points.
+            chain_candidates.sort(
+                key=lambda item: (-len(item[0]), -item[1], tuple(sorted(item[0])))
+            )
+            kept_chain_sets: list[tuple[set[str], AuditSlice]] = []
+            for (
+                valid_files,
+                hop_count,
+                chain_id,
+                label,
+                ep_file,
+                _ep_label,
+                chain_entries,
+            ) in chain_candidates:
+                file_set = set(valid_files)
+                superset = next(
+                    (sl for kept_set, sl in kept_chain_sets if file_set.issubset(kept_set)),
+                    None,
+                )
+                if superset is not None:
+                    if chain_entries:
+                        superset.entry_points = sorted(
+                            set(superset.entry_points).union(chain_entries)
+                        )
+                    continue
+                if len(call_chain_slices) >= MAX_CALL_CHAIN_SLICES:
+                    break
+                sorted_files = sorted(file_set)
+                chain_sigs = sorted({s for p in sorted_files for s in by_file[p]})
+                suffix = _chain_title_suffix(valid_files, ep_file)
+                sl = AuditSlice(
+                    slice_id=_key("call_chain", chain_id, *sorted_files),
+                    slice_type="call_chain",
+                    title=f"Call chain ({hop_count}h): {label}{suffix}",
+                    priority="P0",
+                    target_files=sorted_files,
+                    signal_ids=chain_sigs,
+                    entry_points=chain_entries,
+                )
+                kept_chain_sets.append((file_set, sl))
+                call_chain_slices.append(sl)
 
         def order(item):
             return (
@@ -477,6 +534,7 @@ class RiskWeightedSlicer:
                     item.slice_id = _key(item.slice_id, *item.target_files)
                 used_ids.add(item.slice_id)
             quick_slices.sort(key=lambda item: (*order(item), item.slice_id))
+            _disambiguate_slice_titles(quick_slices)
             if self.cap is not None:
                 for item in quick_slices[self.cap :]:
                     item.status = "skipped_budget"
@@ -595,6 +653,7 @@ class RiskWeightedSlicer:
                 item.slice_id = _key(item.slice_id, *item.target_files)
             used_ids.add(item.slice_id)
         result.sort(key=lambda item: (*order(item), item.slice_id))
+        _disambiguate_slice_titles(result)
         if self.audit_profile == "standard" and recon_model is not None:
             for item in result:
                 if item.priority == "P2":

@@ -9,7 +9,7 @@ from .models import (
     FunctionSummary,
     SastSignal,
 )
-from .store import AuditBlackboard
+from .store import AuditBlackboard, canonical_cwe
 
 __all__ = [
     "ArtifactResult",
@@ -23,4 +23,5 @@ __all__ = [
     "FunctionSummary",
     "HardGateValidator",
     "SastSignal",
+    "canonical_cwe",
 ]

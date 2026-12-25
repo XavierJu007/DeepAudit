@@ -6,7 +6,7 @@ import type { AuditSlice } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import type { AgentAuditStateHook } from "../hooks/useAgentAuditState";
 import { findAgentInTree, formatTitle } from "../utils";
-import { statusLabels } from "../workbench";
+import { collapseRepeatedTreeNodes, statusLabels } from "../workbench";
 import { AgentDetailPanel } from "./AgentDetailPanel";
 import { AgentTreeNodeItem } from "./AgentTreeNode";
 import { Empty, ResourceView } from "./WorkbenchUI";
@@ -68,6 +68,7 @@ export function AuditSidebar({ audit, agent, onAgent, tab, onTab }: {
   const { t: translate } = useTranslation();
   const [sliceId, setSliceId] = useState<string | null>(null);
   const slicesById = useMemo(() => new Map(audit.slices.data?.map(slice => [slice.id, slice])), [audit.slices.data]);
+  const collapsedTreeNodes = useMemo(() => collapseRepeatedTreeNodes(audit.treeNodes), [audit.treeNodes]);
   const showSlice = audit.v2 ? (id: string) => { setSliceId(id); onTab("slices"); } : undefined;
   const node = agent ? findAgentInTree(audit.treeNodes, agent) : null;
   const content = "custom-scrollbar min-h-0 min-w-0 overflow-y-auto p-3";
@@ -97,8 +98,8 @@ export function AuditSidebar({ audit, agent, onAgent, tab, onTab }: {
       <AgentDetailPanel agentId={agent} node={node} slice={node?.slice_id ? slicesById.get(node.slice_id) : undefined} onSlice={showSlice} />
     </div> : <>
       <TabsContent value="tree" aria-label={translate("agent:agentExecutionTree")} className={content}>
-        <ResourceView resource={audit.tree} label={translate("agent:executionTree")}>{() => audit.treeNodes.length
-          ? <ul>{audit.treeNodes.map(node => <AgentTreeNodeItem key={node.agent_id} node={node} selectedId={null} onSelect={onAgent} slices={slicesById} onSlice={showSlice} />)}</ul>
+        <ResourceView resource={audit.tree} label={translate("agent:executionTree")}>{() => collapsedTreeNodes.length
+          ? <ul>{collapsedTreeNodes.map(node => <AgentTreeNodeItem key={node.agent_id} node={node} selectedId={null} onSelect={onAgent} slices={slicesById} onSlice={showSlice} />)}</ul>
           : <Empty>{translate("agent:noAgentNodesYet")}</Empty>}</ResourceView>
       </TabsContent>
       {audit.v2 && <TabsContent value="slices" className={content}>

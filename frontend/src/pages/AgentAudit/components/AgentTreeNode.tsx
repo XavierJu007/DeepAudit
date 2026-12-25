@@ -5,9 +5,14 @@ import { cn } from "@/shared/utils/utils";
 import type { AgentTreeNodeItemProps } from "../types";
 import type { AuditSlice } from "@/shared/api/agentTasks";
 import { formatTitle } from "../utils";
-import { statusLabels } from "../workbench";
+import { statusLabels, type CollapsibleAgentTreeNode } from "../workbench";
 
-type NodeProps = AgentTreeNodeItemProps & { slices?: Map<string, AuditSlice>; onSlice?: (id: string) => void; isLast?: boolean };
+type NodeProps = Omit<AgentTreeNodeItemProps, "node"> & {
+  node: CollapsibleAgentTreeNode;
+  slices?: Map<string, AuditSlice>;
+  onSlice?: (id: string) => void;
+  isLast?: boolean;
+};
 
 export function AgentTreeNodeItem({ node, depth = 0, selectedId, onSelect, slices, onSlice, isLast }: NodeProps) {
   const { t: translate } = useTranslation();
@@ -36,7 +41,17 @@ export function AgentTreeNodeItem({ node, depth = 0, selectedId, onSelect, slice
           <span className={cn("relative size-2 shrink-0 rounded-full bg-muted-foreground/50", (running || node.status === "completed") && "bg-emerald-500", isFailed && "bg-severity-critical", superseded && "bg-muted-foreground/40")}>
             {running && <span className="absolute inset-0 rounded-full bg-emerald-500 motion-safe:animate-ping" />}
           </span>
-          <strong className="min-w-0 flex-1 truncate text-xs font-medium">{name}</strong><span className={superseded || node.status === "max_iterations" || node.status === "timed_out" ? "shrink-0 text-[10px]" : "sr-only"}>{status}</span>
+          <strong className="min-w-0 flex-1 truncate text-xs font-medium">{name}</strong>
+          {node.repeatCount && node.repeatCount > 1 && (
+            <span
+              data-repeat-count={node.repeatCount}
+              title={`×${node.repeatCount}`}
+              className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground"
+            >
+              ×{node.repeatCount}
+            </span>
+          )}
+          <span className={superseded || node.status === "max_iterations" || node.status === "timed_out" ? "shrink-0 text-[10px]" : "sr-only"}>{status}</span>
           <span title={translate("agent:rounds", { value1: node.iterations ?? 0 })} className="inline-flex items-center gap-1 rounded border border-border bg-surface-sunken px-1 text-[10px] tabular-nums text-muted-foreground">
             <Repeat2 className="size-3" />{node.iterations ?? 0}<span className="sr-only">{translate("agent:roundUnit")}</span>
           </span>
