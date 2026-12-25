@@ -25,6 +25,7 @@ from app.services.audit_engine.sandbox.analysis_cache import compute_source_tree
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.audit_log_service import record_audit_event
 from app.utils.redaction import redact_secrets
+from docker.types import Ulimit
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,21 @@ TRUNCATION_SUFFIX = "\n...[truncated]"
 DEFAULT_TIMEOUT_SECONDS = 120
 MIN_TIMEOUT_SECONDS = 5
 MAX_TIMEOUT_SECONDS = 600
+_PATCH_VERIFY_MAX_NOFILE = 1024
+_PATCH_VERIFY_MAX_FSIZE_BYTES = 134_217_728  # 128 MiB
+
+
+def _verification_ulimits() -> list[Ulimit]:
+    return [
+        Ulimit(name="core", soft=0, hard=0),
+        Ulimit(name="nofile", soft=_PATCH_VERIFY_MAX_NOFILE, hard=_PATCH_VERIFY_MAX_NOFILE),
+        Ulimit(
+            name="fsize",
+            soft=_PATCH_VERIFY_MAX_FSIZE_BYTES,
+            hard=_PATCH_VERIFY_MAX_FSIZE_BYTES,
+        ),
+    ]
+
 
 BUILTIN_TEST_PRESETS: dict[str, dict[str, Any]] = {
     "python-pytest": {
@@ -615,12 +631,7 @@ def _execute_in_temp_workspace(
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="shadowlens-pv-") as tmp_root:
         workspace_copy = Path(tmp_root) / "workspace"
-        shutil.copytree(
-            source_root,
-            workspace_copy,
-            symlinks=True,
-            ignore=shutil.ignore_patterns(".git"),
-        )
+        _copy_workspace(source_root, workspace_copy)
 
         applied, patch_msg = apply_unified_patch_strict(workspace_copy, patch_text)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -693,15 +704,22 @@ def _execute_in_temp_workspace(
             "command": command_argv,
             "name": container_name,
             "detach": True,
+            "init": True,
+            "read_only": True,
+            "ipc_mode": "private",
+            "privileged": False,
+            "devices": [],
             "user": "65534:65534",
             "mem_limit": "1g",
+            "memswap_limit": "1g",
             "nano_cpus": 2_000_000_000,
             "pids_limit": 256,
             "cap_drop": ["ALL"],
-            "security_opt": ["no-new-privileges"],
+            "security_opt": ["no-new-privileges:true"],
+            "ulimits": _verification_ulimits(),
             "working_dir": container_workdir,
             "volumes": {str(copy_root): {"bind": "/workspace", "mode": "rw"}},
-            "tmpfs": {"/tmp": "size=128m,mode=1777"},
+            "tmpfs": {"/tmp": "size=128m,rw,nosuid,nodev,mode=1777"},
             "environment": {
                 "HOME": "/tmp",
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -1076,16 +1094,23 @@ def _run_isolated_container(
         "command": command_argv,
         "name": container_name,
         "detach": True,
+        "init": True,
+        "read_only": True,
+        "ipc_mode": "private",
+        "privileged": False,
+        "devices": [],
         "network_mode": "none",
         "user": "65534:65534",
         "mem_limit": "1g",
+        "memswap_limit": "1g",
         "nano_cpus": 2_000_000_000,
         "pids_limit": 256,
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
+        "ulimits": _verification_ulimits(),
         "working_dir": container_workdir,
         "volumes": volumes,
-        "tmpfs": {"/tmp": "size=128m,mode=1777"},
+        "tmpfs": {"/tmp": "size=128m,rw,nosuid,nodev,mode=1777"},
         "environment": {
             "HOME": "/tmp",
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -1156,12 +1181,51 @@ def _run_isolated_container(
 
 
 def _copy_workspace(source_root: Path, dest_dir: Path) -> None:
-    shutil.copytree(
-        source_root,
-        dest_dir,
-        symlinks=True,
-        ignore=shutil.ignore_patterns(".git"),
-    )
+    """Copy regular files and directories only, skipping .git, symlinks, FIFOs, sockets, and devices."""
+    root = Path(source_root).resolve(strict=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for folder, dirs, files, dir_fd in os.fwalk(root, follow_symlinks=False):
+        rel = Path(folder).relative_to(root)
+        target_dir = dest_dir if rel == Path(".") else dest_dir / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        kept_dirs: list[str] = []
+        for dirname in dirs:
+            if dirname == ".git":
+                continue
+            try:
+                dmeta = os.stat(dirname, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(dmeta.st_mode):
+                kept_dirs.append(dirname)
+        dirs[:] = kept_dirs
+        for filename in files:
+            if filename == ".git":
+                continue
+            try:
+                meta = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(meta.st_mode):
+                continue
+            try:
+                fd = os.open(
+                    filename,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=dir_fd,
+                )
+            except OSError:
+                continue
+            with os.fdopen(fd, "rb") as src:
+                fmeta = os.fstat(fd)
+                if not stat.S_ISREG(fmeta.st_mode):
+                    continue
+                dst_path = target_dir / filename
+                with dst_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                mode = stat.S_IMODE(fmeta.st_mode)
+                exec_bits = 0o111 if (mode & 0o100) else 0
+                os.chmod(dst_path, 0o644 | exec_bits)
 
 
 def run_dual_proof_verification(

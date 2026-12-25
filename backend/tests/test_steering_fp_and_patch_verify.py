@@ -662,7 +662,7 @@ class TestPatchVerificationValidators:
                     def logs(self, stdout=True, stderr=False, tail=2000):
                         return b"partial"
 
-                    def remove(self, force=False):
+                    def remove(self, force=False, **_kwargs):
                         removed.append(force)
 
                 class _TimeoutClient:

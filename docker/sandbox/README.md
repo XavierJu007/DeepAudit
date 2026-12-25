@@ -63,7 +63,7 @@ docker run --rm --network none deepaudit/sandbox-deep:latest sh -ec '
 '
 ```
 
-> **Note (`noexec` tmpfs & Joern JNI)**: `PersistentSandbox` mounts `/tmp`, `/work`, and `/home/sandbox` as `noexec` tmpfs. `JoernBackend` sets `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/var/tmp` and `TMPDIR=/var/tmp` so Joern's `flatgraph` (`zstd-jni`) and `jline-native` extract and load shared libraries cleanly inside offline containers on both `linux/amd64` and `linux/arm64`.
+> **Note (`read_only_root=True` & Joern JNI)**: `PersistentSandbox` defaults to `read_only_root=True` and mounts `/tmp`, `/work`, and `/home/sandbox` as `noexec,nosuid,nodev` tmpfs while providing a bounded executable RAM tmpfs at `/var/tmp` (`rw,exec,nosuid,nodev,mode=1777,size=256m`). `JoernBackend` sets `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/var/tmp` and `TMPDIR=/var/tmp` so Joern's `flatgraph` (`zstd-jni`) and `jline-native` extract and load shared libraries cleanly inside read-only offline containers on both `linux/amd64` and `linux/arm64`.
 
 Inspect exact local image IDs and GHCR `RepoDigests` for provenance checks:
 
@@ -108,5 +108,21 @@ bash docker/sandbox/build.sh deep
 
 - **Non-root image user**: All sandbox images drop to `USER sandbox` (`uid=1000`, `gid=1000`) with `HOME=/home/sandbox` and `WORKDIR=/workspace`.
 - **Offline execution**: `PersistentSandbox` starts containers with `network_mode="none"`, bundled Semgrep rules under `/opt/rules/semgrep`, and telemetry/version checks disabled (`SEMGREP_SEND_METRICS=off`, `SEMGREP_ENABLE_VERSION_CHECK=0`).
-- **Least privilege**: Runtime containers enforce `user="1000:1000"`, `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, and `init=True`. A restrictive seccomp profile is also provided in `docker/sandbox/seccomp.json`.
-- **Filesystem & resource isolation**: Target source code in `/workspace` is sealed read-only (`0555` or read-only volume subpath mount). Writable scratch space is limited to `nosuid,nodev` tmpfs mounts (`/work`, `/home/sandbox`, `/tmp`), bounded by memory (`1g`), CPU (`2.0`), and PID (`256`) limits.
+- **Least privilege & kernel hardening**: Runtime containers enforce `user="1000:1000"`, `read_only=True` (`SandboxSpec.read_only_root=True` by default), `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `ipc_mode="private"`, `privileged=False`, `devices=[]`, `init=True`, `memswap_limit=memory_limit` (swap disabled), and explicit ulimits (`core=0`, `nofile=1024`, `fsize=256 MiB`). A restrictive seccomp profile is also provided in `docker/sandbox/seccomp.json`.
+- **Filesystem, archive & env-boundary isolation**: Target source code in `/workspace` is sealed read-only (`0555` via `/bin/chmod` or read-only volume subpath mount) after enforcing archive size/inode safety caps (`512 MiB`, `50,000` files) and skipping symlinks/FIFOs/device nodes. Writable scratch space is limited to bounded `nosuid,nodev` tmpfs mounts (`/work` 256m, `/tmp` 256m, `/home/sandbox` 64m `noexec`; `/var/tmp` 256m `exec` for Joern JNI / Go compiler). `PersistentSandbox.exec()` rejects accidental host-secret environment variables (`SECRET_KEY`, `DATABASE_URL`, `AWS_*`, `DOCKER_HOST`, `*_API_KEY`, `*_TOKEN`, etc.).
+
+## 5. Hardened Production Deployment (`docker-compose.hardened.yml`)
+
+For production deployments, avoid mounting `/var/run/docker.sock` directly into the `backend` container. Use the standalone hardened Compose file `docker-compose.hardened.yml`, which places `tecnativa/docker-socket-proxy` on an `internal: true` bridge network (`docker-proxy-internal`) with zero host port exposure:
+
+```bash
+# Validate the hardened stack configuration
+docker compose -f docker-compose.hardened.yml config
+
+# Start ShadowLens with least-privilege Docker API mediation (no raw socket in backend)
+docker compose -f docker-compose.hardened.yml up -d
+```
+
+- **Allowed proxy APIs only**: `CONTAINERS=1`, `EXEC=1`, `VOLUMES=1`, `IMAGES=1`, `POST=1`.
+- **Explicitly blocked APIs**: `PRIVILEGED=0`, `SWARM=0`, `NODES=0`, `SECRETS=0`, `AUTH=0`, `SYSTEM=0`, `BUILD=0`, `COMMIT=0`, `CONFIGS=0`, `SERVICES=0`, `TASKS=0`, `NETWORKS=0`.
+- **Backend wiring**: `backend` connects via `DOCKER_HOST=tcp://docker-socket-proxy:2375` with zero `/var/run/docker.sock` bind mount. Keep `docker-compose.yml` for local development.

@@ -9,6 +9,7 @@ from pydantic import Field, model_validator
 
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.search import workspace_path
+from ..prompt_defense import generate_fence_nonce, wrap_untrusted_code
 from ..runtime.tool_protocol import ToolExecutionResult
 from ._base import AuditTool, NonEmpty, ToolArgs
 
@@ -201,10 +202,21 @@ class SandboxExecTool(AuditTool[SandboxExecArgs]):
 
         exec_timeout = min(args.timeout, max(5.0, self.timeout_seconds - 12.0))
         res = await sandbox.exec(cmd, workdir=workdir, timeout=exec_timeout, env=env)
+        nonce = generate_fence_nonce()
+        stdout = (
+            wrap_untrusted_code(res.stdout, label="sandbox_stdout", nonce=nonce)
+            if res.stdout and res.stdout.strip()
+            else res.stdout
+        )
+        stderr = (
+            wrap_untrusted_code(res.stderr, label="sandbox_stderr", nonce=nonce)
+            if res.stderr and res.stderr.strip()
+            else res.stderr
+        )
         record = {
             "exit_code": res.exit_code,
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": stdout,
+            "stderr": stderr,
             "duration_ms": res.duration_ms,
             "timed_out": res.timed_out,
             "truncated": res.truncated,
@@ -294,16 +306,37 @@ class SandboxHttpTool(AuditTool[SandboxHttpArgs]):
                 if isinstance(parsed, dict)
                 else (res.stderr or "HTTP request failed")
             )
+            err_msg = (
+                wrap_untrusted_code(str(err), label="sandbox_http_stderr")
+                if err and str(err).strip()
+                else str(err)
+            )
             return (
                 None,
                 ToolExecutionResult.failure(
                     "http_error",
-                    str(err),
+                    err_msg,
                     exit_code=res.exit_code,
                     timed_out=res.timed_out,
                 ),
             )
-        response = parsed if parsed is not None else {"raw": res.stdout}
+        nonce = generate_fence_nonce()
+        if isinstance(parsed, dict):
+            response: dict[str, Any] = dict(parsed)
+            body = response.get("body")
+            if isinstance(body, str) and body.strip():
+                response["body"] = wrap_untrusted_code(body, label="sandbox_http_body", nonce=nonce)
+        else:
+            raw_out = (
+                wrap_untrusted_code(res.stdout, label="sandbox_http_stdout", nonce=nonce)
+                if res.stdout and res.stdout.strip()
+                else res.stdout
+            )
+            response = {"raw": raw_out}
+        if res.stderr and res.stderr.strip():
+            response["stderr"] = wrap_untrusted_code(
+                res.stderr, label="sandbox_http_stderr", nonce=nonce
+            )
         return response, await self.output(response)
 
     async def execute(self, args: SandboxHttpArgs) -> ToolExecutionResult:

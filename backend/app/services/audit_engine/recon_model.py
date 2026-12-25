@@ -20,6 +20,7 @@ from .grounding import RepoSymbolIndex, _is_test_or_dead_path, _line_is_entrypoi
 from .intelligence._detection import TEST_PATH
 from .intelligence.indexer import excluded_path, normalized_exclude_patterns
 from .intelligence.languages import LANGUAGE_BY_SUFFIX
+from .prompt_defense import scan_code_poisoning
 from .reachable_sca import classify_cve_reachability
 from .route_matrix import extract_route_matrix
 from .vuln_db.iac_secrets import redact_secret_text
@@ -34,6 +35,8 @@ MAX_CANDIDATE_PATHS = 60
 MAX_KNOWLEDGE_CARDS = 12
 MAX_IAC_FINDINGS = 80
 MAX_SECRET_FINDINGS = 80
+MAX_POISONING_ALERTS = 50
+_MAX_POISONING_FILE_BYTES = 512 * 1024
 _MAX_HOPS = 8
 _REACHABILITY_ORDER = {"reachable": 3, "imported_only": 2, "unreachable": 1}
 _IAC_SECRET_SKIP_DIRS = frozenset(
@@ -247,6 +250,75 @@ def _sanitize_secret_finding(item: dict[str, Any], root: Path) -> dict[str, Any]
         "snippet": _clean_text(item.get("snippet"), root, 200),
         "remediation": _clean_text(item.get("remediation"), root, 280),
     }
+
+
+def _sanitize_poisoning_alert(item: dict[str, Any], root: Path) -> dict[str, Any]:
+    return {
+        "kind": str(item.get("kind") or ""),
+        "file_path": _safe_rel(item.get("file_path"), root),
+        "line": int(item.get("line") or 1),
+        "severity": str(item.get("severity") or "medium").lower(),
+        "excerpt": _clean_text(item.get("excerpt"), root, 160),
+    }
+
+
+def _scan_repo_poisoning(
+    root: Path,
+    candidate_paths: Collection[str],
+    target_set: set[str] | None,
+    exclude_tuple: tuple[str, ...],
+    max_files: int,
+) -> list[dict[str, Any]]:
+    """Scan confined repository text files in Phase 0 for Trojan Source & prompt-injection payloads."""
+    if not root.is_dir():
+        return []
+    root_resolved = root.resolve(strict=False)
+    alerts: list[dict[str, Any]] = []
+    scanned = 0
+    cap = max(1, max_files)
+
+    for raw_rel in dict.fromkeys(candidate_paths):
+        if scanned >= cap or len(alerts) >= MAX_POISONING_ALERTS:
+            break
+        rel = _safe_rel(raw_rel, root)
+        if not rel or not _in_scope(rel, target_set, exclude_tuple):
+            continue
+        if any(part in _IAC_SECRET_SKIP_DIRS for part in PurePosixPath(rel).parts):
+            continue
+        current = root_resolved
+        symlink_hit = False
+        for part in PurePosixPath(rel).parts:
+            current = current / part
+            if current.is_symlink():
+                symlink_hit = True
+                break
+        if symlink_hit:
+            continue
+        resolved = current.resolve(strict=False)
+        if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+            continue
+        try:
+            if resolved.stat().st_size > _MAX_POISONING_FILE_BYTES:
+                continue
+            raw_bytes = resolved.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw_bytes[:8192]:
+            continue
+        scanned += 1
+        text = raw_bytes.decode("utf-8", errors="replace")
+        remaining = MAX_POISONING_ALERTS - len(alerts)
+        for raw_alert in scan_code_poisoning(text, file_path=rel, max_alerts=remaining):
+            sanitized = _sanitize_poisoning_alert(raw_alert, root)
+            if sanitized["file_path"] and _in_scope(
+                sanitized["file_path"], target_set, exclude_tuple
+            ):
+                alerts.append(sanitized)
+
+    alerts.sort(
+        key=lambda a: (-_severity_rank(a["severity"]), a["file_path"], a["line"], a["kind"])
+    )
+    return alerts
 
 
 def _sanitize_cve(cve: dict[str, Any], root: Path) -> dict[str, Any]:
@@ -1200,6 +1272,14 @@ def build_recon_model(
             rel for rel in sorted(repo_index.files) if _in_scope(rel, target_set, exclude_tuple)
         ]
 
+    poisoning_alerts = _scan_repo_poisoning(
+        root,
+        [*in_scope_file_list, *iac_secret_paths],
+        target_set,
+        exclude_tuple,
+        max_files,
+    )
+
     scan_breakdown = _build_scan_breakdown(
         files_indexed=files_indexed,
         all_entrypoints=all_entrypoints,
@@ -1243,6 +1323,7 @@ def build_recon_model(
             "candidate_paths_count": len(all_paths),
             "iac_findings_count": len(iac_findings),
             "secret_findings_count": len(secret_findings),
+            "poisoning_alerts_count": len(poisoning_alerts),
         },
         "entrypoints": all_entrypoints[:MAX_ENTRYPOINTS],
         "route_anomalies": all_anomalies[:MAX_ROUTE_ANOMALIES],
@@ -1254,6 +1335,7 @@ def build_recon_model(
         "matched_knowledge_cards": matched_cards[:MAX_KNOWLEDGE_CARDS],
         "iac_findings": iac_findings[:MAX_IAC_FINDINGS],
         "secret_findings": secret_findings[:MAX_SECRET_FINDINGS],
+        "poisoning_alerts": poisoning_alerts[:MAX_POISONING_ALERTS],
         "scan_breakdown": scan_breakdown,
         "baseline_project_map": baseline_project_map,
     }
@@ -1418,6 +1500,17 @@ def format_recon_prompt_context(
             lines.append(
                 f"- [{str(item.get('severity', '')).upper()}] {item.get('file_path')}:{item.get('line')} "
                 f"{item.get('rule_id')} ({item.get('match_preview') or '****'})"
+            )
+
+    poison_items = _prioritize_for_targets(
+        list(recon_model.get("poisoning_alerts") or ()), targets, ("file_path",), 6
+    )
+    if poison_items:
+        lines.append("\n### Suspected Prompt Poisoning Alerts")
+        for item in poison_items:
+            lines.append(
+                f"- [{str(item.get('severity', '')).upper()}] {item.get('file_path')}:{item.get('line')} "
+                f"{item.get('kind')}"
             )
 
     text = "\n".join(lines).strip()

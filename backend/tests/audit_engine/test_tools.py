@@ -6,11 +6,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from app.services.audit_engine.agents.assignments import assignment_tools
 from app.services.audit_engine.blackboard import AuditBlackboard, AuditSlice, HardGateValidator
 from app.services.audit_engine.intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
-from app.services.audit_engine.runtime import AgentRunner, BaseAuditTool, ContextManager, LLMGateway, TaskEventBus
+from app.services.audit_engine.runtime import (
+    AgentRunner,
+    BaseAuditTool,
+    ContextManager,
+    LLMGateway,
+    TaskEventBus,
+)
 from app.services.audit_engine.sandbox import SandboxProtocol
 from app.services.audit_engine.sast import CustomRuleRunner
 from app.services.audit_engine.sast.normalizer import make_signal
@@ -51,7 +56,10 @@ def tools(ctx, role="hunter"):
 
 
 def assigned_tools(ctx, slice_=None):
-    return {tool.name: tool for tool in assignment_tools(ctx, slice_, [], False, ContextManager("review", "task"))}
+    return {
+        tool.name: tool
+        for tool in assignment_tools(ctx, slice_, [], False, ContextManager("review", "task"))
+    }
 
 
 async def submit(ctx, role, kind, payload):
@@ -65,7 +73,15 @@ def data(result):
     return json.loads(result.content)
 
 
-SOURCE = {"repo_map", "code_search", "read_code", "symbol_nav", "trace_call_chain", "read_artifact", "submit_artifact"}
+SOURCE = {
+    "repo_map",
+    "code_search",
+    "read_code",
+    "symbol_nav",
+    "trace_call_chain",
+    "read_artifact",
+    "submit_artifact",
+}
 REVIEW = SOURCE | {"ast_search", "query_signals", "blackboard_ops"}
 
 
@@ -142,70 +158,137 @@ async def test_assigned_blackboard_schema_and_permissions(ctx, role):
 
 
 async def test_hunter_flat_submissions_share_assignment_and_triage_checks(ctx):
-    assigned, local, authored, other = (signal(path) for path in ("assigned.py", "app.py", "custom.py", "other.py"))
+    assigned, local, authored, other = (
+        signal(path) for path in ("assigned.py", "app.py", "custom.py", "other.py")
+    )
     for item in (assigned, local, authored, other):
         await ctx.blackboard.add_signal(item)
     for owner, item in [(ctx.agent_id, authored), ("sibling", other)]:
-        await ctx.blackboard.add_custom_rule({"author_agent_id": owner, "payload": {"signal_ids": [item.signal_id]}})
-    slice_ = AuditSlice(slice_id="slice1", slice_type="entrypoint_module", priority="P1", title="Report",
-                        target_files=["app.py"], signal_ids=[assigned.signal_id], assigned_agent_id=ctx.agent_id)
+        await ctx.blackboard.add_custom_rule(
+            {"author_agent_id": owner, "payload": {"signal_ids": [item.signal_id]}}
+        )
+    slice_ = AuditSlice(
+        slice_id="slice1",
+        slice_type="entrypoint_module",
+        priority="P1",
+        title="Report",
+        target_files=["app.py"],
+        signal_ids=[assigned.signal_id],
+        assigned_agent_id=ctx.agent_id,
+    )
     await ctx.blackboard.add_slice(slice_)
     registry = assigned_tools(ctx, slice_)
     assert "submit_artifact" not in registry
-    finding, finish, ops = (registry[k] for k in ("submit_candidate_finding", "complete_slice", "blackboard_ops"))
+    finding, finish, ops = (
+        registry[k] for k in ("submit_candidate_finding", "complete_slice", "blackboard_ops")
+    )
     assert not finding.read_only and not finish.read_only
     for tool in (finding, finish):
         fields = tool.to_openai_schema()["function"]["parameters"]["properties"]
         assert "slice_id" in fields and "artifact_type" not in fields and "payload" not in fields
-    defense = dict(id="binding", name="Parameter binding", category="orm", scope="report",
-                   confidence=1, file_path="app.py", line_start=1, description="Binds the ID.")
+    defense = {
+        "id": "binding",
+        "name": "Parameter binding",
+        "category": "orm",
+        "scope": "report",
+        "confidence": 1,
+        "file_path": "app.py",
+        "line_start": 1,
+        "description": "Binds the ID.",
+    }
     assert not (await ops.run({"action": "record_defense", "defense_primitive": defense})).is_error
     assert "binding" in (await ctx.blackboard.to_snapshot())["defense_primitives"]
     payload = candidate().model_dump()
     assert "wrong_slice" in (await finding.run({**payload, "slice_id": "sibling"})).content
-    assert "incomplete_chain" in (await finding.run({**payload, "evidence_chain": payload["evidence_chain"][::-1]})).content
+    assert (
+        "incomplete_chain"
+        in (
+            await finding.run({**payload, "evidence_chain": payload["evidence_chain"][::-1]})
+        ).content
+    )
     result = await finding.run({**payload, "slice_id": None})
     assert not result.is_error and not result.terminal
-    assert result.artifact["artifact_type"] == "candidate_finding" and result.artifact["slice_id"] == "slice1"
-    triage = [{"signal_id": s.signal_id, "triage_status": "skipped"} for s in (assigned, local, authored, other)]
+    assert (
+        result.artifact["artifact_type"] == "candidate_finding"
+        and result.artifact["slice_id"] == "slice1"
+    )
+    triage = [
+        {"signal_id": s.signal_id, "triage_status": "skipped"}
+        for s in (assigned, local, authored, other)
+    ]
     for item in triage[:-1]:
         assert not (await ops.run({"action": "update_signal_triage", **item})).is_error
-    assert "outside_assignment" in (await ops.run({"action": "update_signal_triage", **triage[-1]})).content
+    assert (
+        "outside_assignment"
+        in (await ops.run({"action": "update_signal_triage", **triage[-1]})).content
+    )
     complete = {"slice_id": "slice1", "summary": "Reviewed."}
     assert "wrong_signal" in (await finish.run({**complete, "triaged_signals": triage})).content
     result = await finish.run({**complete, "triaged_signals": triage[:-1]})
     assert result.terminal and result.artifact["artifact_type"] == "slice_complete"
-    assert (await ctx.blackboard.to_snapshot())["signals"][other.signal_id]["triage_status"] == "pending"
+    assert (await ctx.blackboard.to_snapshot())["signals"][other.signal_id][
+        "triage_status"
+    ] == "pending"
 
 
 async def test_blackboard_reads_skip_write_intents_and_unknown_arguments_are_conservative(ctx):
     ops = assigned_tools(ctx)["blackboard_ops"]
-    calls = [call("digest", ops.name, '{"action":"read_digest"}'),
-             call("summary", ops.name, {"action": "get_function_summary", "symbol_key": "missing"}),
-             call("write", ops.name, '{"action":"update_signal_triage"}')]
+    calls = [
+        call("digest", ops.name, '{"action":"read_digest"}'),
+        call("summary", ops.name, {"action": "get_function_summary", "symbol_key": "missing"}),
+        call("write", ops.name, '{"action":"update_signal_triage"}'),
+    ]
     service = ScriptedService(turn(*calls), turn(text="Done"))
     checkpoint = AsyncMock()
-    runner = AgentRunner(config(), LLMGateway(service), TaskEventBus("t"), [ops], on_checkpoint=checkpoint)
+    runner = AgentRunner(
+        config(), LLMGateway(service), TaskEventBus("t"), [ops], on_checkpoint=checkpoint
+    )
     assert [runner._read_only(c) for c in calls] == [True, True, False]
-    for args in ('{"action":', "null", [], {"action": []}, {"action": "record_function_summary"},
-                 {"action": "record_defense"}, {"action": "record_taint_spec"}):
+    for args in (
+        '{"action":',
+        "null",
+        [],
+        {"action": []},
+        {"action": "record_function_summary"},
+        {"action": "record_defense"},
+        {"action": "record_taint_spec"},
+    ):
         assert not runner._read_only(call("unsafe", ops.name, args))
     assert (await runner.run()).status == "completed"
     intents = [c.args[0]["state"]["in_flight_write"] for c in checkpoint.await_args_list]
     assert [intent for intent in intents if intent] == ["write"]
 
 
-@pytest.mark.parametrize(("distance", "cwe", "verdict", "hint"), [
-    (40, "cwe-89", None, "earlier"), (41, "CWE-89", None, None),
-    (0, "", None, None), (0, "CWE-89", "rejected_fp", None), (0, "CWE-79", None, None),
-])
-async def test_submit_candidate_hints_at_nearby_distinct_findings(ctx, distance, cwe, verdict, hint):
+@pytest.mark.parametrize(
+    ("distance", "cwe", "verdict", "hint"),
+    [
+        (40, "cwe-89", None, "earlier"),
+        (41, "CWE-89", None, None),
+        (0, "", None, None),
+        (0, "CWE-89", "rejected_fp", None),
+        (0, "CWE-79", None, None),
+    ],
+)
+async def test_submit_candidate_hints_at_nearby_distinct_findings(
+    ctx, distance, cwe, verdict, hint
+):
     current = candidate()
-    await ctx.blackboard.add_finding(current.model_copy(update={
-        "finding_id": "earlier", "slice_id": "other", "file_path": "/workspace/" + current.file_path,
-        "line_start": current.line_start + distance, "cwe_id": cwe, "symbol_name": "other_root", "critic_verdict": verdict,
-    }))
-    slice_ = AuditSlice(slice_id=current.slice_id, title="Review", priority="P1", slice_type="entrypoint_module")
+    await ctx.blackboard.add_finding(
+        current.model_copy(
+            update={
+                "finding_id": "earlier",
+                "slice_id": "other",
+                "file_path": "/workspace/" + current.file_path,
+                "line_start": current.line_start + distance,
+                "cwe_id": cwe,
+                "symbol_name": "other_root",
+                "critic_verdict": verdict,
+            }
+        )
+    )
+    slice_ = AuditSlice(
+        slice_id=current.slice_id, title="Review", priority="P1", slice_type="entrypoint_module"
+    )
     result = await assigned_tools(ctx, slice_)["submit_candidate_finding"].run(current.model_dump())
     assert not result.is_error and result.artifact["finding_id"] == current.finding_id
     assert result.artifact.get("possible_duplicate_of") == hint
@@ -215,15 +298,33 @@ async def test_submit_candidate_hints_at_nearby_distinct_findings(ctx, distance,
 async def test_rejecting_a_duplicate_can_only_raise_retained_severity(ctx):
     retained = candidate().model_copy(update={"severity": "medium", "critic_verdict": "accepted"})
     await ctx.blackboard.add_finding(retained)
-    duplicate = retained.model_copy(update={"finding_id": "second", "symbol_name": "other_root", "critic_verdict": None})
+    duplicate = retained.model_copy(
+        update={"finding_id": "second", "symbol_name": "other_root", "critic_verdict": None}
+    )
     await ctx.blackboard.add_finding(duplicate)
-    review = {"finding_id": "second", "verdict": "rejected_fp", "confidence": 1, "reasoning": "Same root cause.",
-              "duplicate_of_finding_id": retained.finding_id}
-    for calibrated, expected in [("HIGH", "high"), ("low", "high"), ("critical", "critical"), ("critical", "critical")]:
-        result = await submit(ctx, "critic", "critic_review", {**review, "calibrated_severity": calibrated})
+    review = {
+        "finding_id": "second",
+        "verdict": "rejected_fp",
+        "confidence": 1,
+        "reasoning": "Same root cause.",
+        "duplicate_of_finding_id": retained.finding_id,
+    }
+    for calibrated, expected in [
+        ("HIGH", "high"),
+        ("low", "high"),
+        ("critical", "critical"),
+        ("critical", "critical"),
+    ]:
+        result = await submit(
+            ctx, "critic", "critic_review", {**review, "calibrated_severity": calibrated}
+        )
         assert not result.is_error
         saved = await ctx.blackboard.get_finding(retained.finding_id)
-        assert (saved.severity, saved.original_severity, saved.critic_verdict) == (expected, "medium", "accepted")
+        assert (saved.severity, saved.original_severity, saved.critic_verdict) == (
+            expected,
+            "medium",
+            "accepted",
+        )
         assert (await ctx.blackboard.get_finding("second")).critic_verdict == "rejected_fp"
     await ctx.blackboard.add_finding(retained.model_copy(update={"critic_verdict": "rejected_fp"}))
     await submit(ctx, "critic", "critic_review", {**review, "calibrated_severity": "critical"})
@@ -241,11 +342,16 @@ async def test_map_numbered_source_outline_and_fallback_navigation(ctx):
     read = registry["read_code"]
     assert read.args_model(file_path="app.py").max_lines == 220
     reversed_lines = await read.run({"file_path": "app.py", "start_line": 8, "end_line": 3})
-    assert reversed_lines.is_error and "end_line (3) must be at or after start_line (8)" in reversed_lines.content
+    assert (
+        reversed_lines.is_error
+        and "end_line (3) must be at or after start_line (8)" in reversed_lines.content
+    )
     result = await read.run(
         {"file_path": "app.py", "start_line": 15, "end_line": 19, "max_lines": 2}
     )
-    assert result.content.splitlines() == [
+    lines = result.content.splitlines()
+    assert lines[0].startswith("<UNTRUSTED_CODE_") and lines[-1].startswith("</UNTRUSTED_CODE_")
+    assert lines[1:-1] == [
         "   15| def department_report():",
         '   16|     dept = request.args.get("dept", "")',
     ]
@@ -579,7 +685,9 @@ async def test_spilled_result_has_a_task_scoped_one_based_reader(ctx):
     assert page.content == "Defenses\n"
     saved = await ctx.blackboard.artifacts.store_output("".join(lines))
     assert (await reader.run({"artifact_id": saved.artifact_id})).content == "".join(lines[:200])
-    assert (await reader.run({"artifact_id": saved.artifact_id, "limit_lines": 240})).content == "".join(lines[:240])
+    assert (
+        await reader.run({"artifact_id": saved.artifact_id, "limit_lines": 240})
+    ).content == "".join(lines[:240])
     assert (
         await reader.run({"artifact_id": saved.artifact_id, "offset_lines": 140})
     ).content == "".join(lines[139:])
@@ -758,15 +866,26 @@ async def test_sandbox_exec_and_loopback_http_tools(ctx):
     assert http_res["status"] == 200 and '"ok": true' in http_res["body"]
 
     # Reject non-loopback full URLs, protocol-relative paths, and header/path CRLF injection
-    for bad_path in ("http://169.254.169.254/latest", "//evil.com/x", "/ok\r\nX: y", "no-leading-slash"):
+    for bad_path in (
+        "http://169.254.169.254/latest",
+        "//evil.com/x",
+        "/ok\r\nX: y",
+        "no-leading-slash",
+    ):
         assert (
-            await verifier_tools["sandbox_http"].run({"method": "GET", "path": bad_path, "port": 8080})
+            await verifier_tools["sandbox_http"].run(
+                {"method": "GET", "path": bad_path, "port": 8080}
+            )
         ).is_error
 
 
 async def test_critic_cannot_reject_as_duplicate_of_already_rejected_or_missing_finding(ctx):
     f1 = candidate("f1").model_dump()
-    f2 = {**candidate("f2").model_dump(), "cwe_id": "CWE-564", "vulnerability_type": "hql_injection"}
+    f2 = {
+        **candidate("f2").model_dump(),
+        "cwe_id": "CWE-564",
+        "vulnerability_type": "hql_injection",
+    }
     assert not (await submit(ctx, "hunter", "candidate_finding", f1)).is_error
     assert not (await submit(ctx, "hunter", "candidate_finding", f2)).is_error
     # Reject f1 first

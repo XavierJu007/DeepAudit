@@ -171,7 +171,7 @@ class _FakeContainer:
             return b""
         return self._result[1] if stdout else self._result[2]
 
-    def remove(self, force=False):
+    def remove(self, force=False, **_kwargs):
         self._removed.append(force)
 
 

@@ -238,6 +238,7 @@ def test_build_recon_model_extracts_signals_without_host_paths(tmp_path: Path):
         "matched_knowledge_cards",
         "iac_findings",
         "secret_findings",
+        "poisoning_alerts",
         "scan_breakdown",
         "baseline_project_map",
         "business_logic_anomalies",

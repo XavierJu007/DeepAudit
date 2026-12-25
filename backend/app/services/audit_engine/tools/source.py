@@ -1,14 +1,58 @@
 """Read-only adapters for the task's code intelligence service."""
 
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
 from itertools import islice
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
 from ..intelligence.search import InvalidSearchRegex
+from ..prompt_defense import generate_fence_nonce, wrap_untrusted_code
 from ..runtime.tool_protocol import ToolExecutionResult
 from ._base import AuditTool, NonEmpty, ToolArgs
+
+
+def _frame_source_item(item: Any, *, label: str, nonce: str) -> Any:
+    if is_dataclass(item) and not isinstance(item, type):
+        data: dict[str, Any] = asdict(item)
+    elif isinstance(item, dict):
+        data = dict(item)
+    else:
+        return item
+
+    fp = str(data.get("file_path") or "")
+    for key in ("text", "signature", "docstring"):
+        val = data.get(key)
+        if isinstance(val, str) and val:
+            data[key] = wrap_untrusted_code(val, label=label, nonce=nonce, file_path=fp)
+    for list_key in ("context_before", "context_after"):
+        items = data.get(list_key)
+        if isinstance(items, list) and items:
+            data[list_key] = [
+                wrap_untrusted_code(v, label=label, nonce=nonce, file_path=fp)
+                if isinstance(v, str) and v
+                else v
+                for v in items
+            ]
+    metavars = data.get("metavariables")
+    if isinstance(metavars, dict) and metavars:
+        framed_mv: dict[str, Any] = {}
+        for k, v in metavars.items():
+            if isinstance(v, str) and v:
+                framed_mv[k] = wrap_untrusted_code(
+                    v, label=f"{label}_capture", nonce=nonce, file_path=fp
+                )
+            elif isinstance(v, list):
+                framed_mv[k] = [
+                    wrap_untrusted_code(sub, label=f"{label}_capture", nonce=nonce, file_path=fp)
+                    if isinstance(sub, str) and sub
+                    else sub
+                    for sub in v
+                ]
+            else:
+                framed_mv[k] = v
+        data["metavariables"] = framed_mv
+    return data
 
 
 class RepoMapArgs(ToolArgs):
@@ -89,6 +133,10 @@ class CodeSearchTool(AuditTool[CodeSearchArgs]):
                 r"Regex syntax error; avoid unsupported escapes (e.g. \') or set is_regex=false for literal search.",
                 detail=str(exc)[:400],
             )
+        if isinstance(hits, list) and hits:
+            nonce = generate_fence_nonce()
+            label = "code_search" if args.mode == "rg" else "code_search_fts"
+            hits = [_frame_source_item(hit, label=label, nonce=nonce) for hit in hits]
         return await self.output(hits)
 
 
@@ -105,7 +153,11 @@ class AstSearchTool(AuditTool[AstSearchArgs]):
     args_model = AstSearchArgs
 
     async def execute(self, args: AstSearchArgs) -> ToolExecutionResult:
-        return await self.output(await self.ctx.intelligence.ast_search(**args.model_dump()))
+        matches = await self.ctx.intelligence.ast_search(**args.model_dump())
+        if isinstance(matches, list) and matches:
+            nonce = generate_fence_nonce()
+            matches = [_frame_source_item(m, label="ast_search", nonce=nonce) for m in matches]
+        return await self.output(matches)
 
 
 class ReadCodeArgs(ToolArgs):
@@ -161,7 +213,17 @@ class ReadCodeTool(AuditTool[ReadCodeArgs]):
                 if row:
                     number, _, line = row.partition(": ")
                     rows.append(f"{number:>5}| {line}")
-            return await self.output("\n".join(rows))
+            framed = wrap_untrusted_code(
+                "\n".join(rows),
+                label=f"read_code:{args.file_path}",
+                file_path=args.file_path,
+            )
+            return await self.output(framed)
+        if isinstance(source, list) and source:
+            nonce = generate_fence_nonce()
+            source = [
+                _frame_source_item(sym, label="read_code_outline", nonce=nonce) for sym in source
+            ]
         return await self.output(source)
 
 

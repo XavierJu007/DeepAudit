@@ -72,6 +72,7 @@ async def test_create_uses_labeled_ephemeral_volume_tmpfs_caps_and_rolls_back_on
     assert create_kwargs["tmpfs"] == {
         "/work": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=256m",
         "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+        "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
         "/home/sandbox": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=64m",
     }
     assert create_kwargs["mounts"][0]["Source"] == vol_name

@@ -47,6 +47,8 @@ class AuditPipelineConfig(BaseModel):
     target_files: list[str] | None = None
     target_vulnerabilities: list[str] | None = None
     use_sandbox: bool = True
+    enable_hybrid_joern: bool = True
+    hybrid_joern_top_n: int = Field(3, ge=0, le=10)
     use_offline_vuln_db: bool = True
     enable_verifier: bool = True
     verification_level: Literal["static", "sandbox"] = "sandbox"

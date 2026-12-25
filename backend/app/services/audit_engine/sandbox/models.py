@@ -28,7 +28,7 @@ class SandboxSpec(BaseModel):
     cpu_limit: float = Field(default=2.0, gt=0, allow_inf_nan=False)
     pids_limit: int = Field(default=256, gt=0)
     network_mode: Literal["none"] = "none"
-    read_only_root: bool = False
+    read_only_root: bool = True
     labels: dict[str, str] = Field(default_factory=dict)
     exclude_patterns: list[str] = Field(default_factory=list)
     # When the backend already sees the named volume, mount only project_root's

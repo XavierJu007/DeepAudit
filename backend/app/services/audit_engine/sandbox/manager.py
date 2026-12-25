@@ -22,7 +22,7 @@ from typing import Any, Protocol, Self, runtime_checkable
 
 from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
-from docker.types import Mount
+from docker.types import Mount, Ulimit
 from docker.utils import socket as docker_socket
 from docker.utils.socket import STDERR, frames_iter
 
@@ -46,6 +46,106 @@ _TASK_ID_LABELS: tuple[str, ...] = ("deepaudit.task_id", "shadowlens.task_id")
 _TEMP_CLEANUP_ROOT = Path("/tmp")
 _TEMP_DIR_PREFIXES: tuple[str, ...] = ("deepaudit-", "shadowlens-patch-")
 _ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
+_SANDBOX_MAX_FSIZE_BYTES = 268_435_456  # 256 MiB max single file size
+_SANDBOX_MAX_NOFILE = 1024
+_BLOCKED_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "SECRET_KEY",
+        "JWT_SECRET",
+        "ENCRYPTION_KEY",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "REDIS_PASSWORD",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "LLM_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "DOCKER_HOST",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+        "DEEPAUDIT_GIT_AUTH",
+        "SSH_AUTH_SOCK",
+        "SSH_PRIVATE_KEY",
+    }
+)
+_BLOCKED_ENV_PREFIXES: tuple[str, ...] = (
+    "AWS_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "DOCKER_",
+    "DATABASE_",
+    "REDIS_",
+    "POSTGRES_",
+    "PGPASSWORD",
+    "JWT_",
+    "SECRET_",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "ENCRYPTION_",
+    "PRIVATE_KEY",
+    "SSH_AUTH_",
+)
+_BLOCKED_ENV_SUFFIXES: tuple[str, ...] = (
+    "_API_KEY",
+    "_SECRET_KEY",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_TOKEN",
+    "_PRIVATE_KEY",
+    "_CREDENTIALS",
+    "_ACCESS_KEY",
+)
+
+
+def _is_blocked_env_key(key: str) -> bool:
+    upper = key.strip().upper()
+    if upper in _BLOCKED_ENV_EXACT:
+        return True
+    if any(upper.startswith(prefix) for prefix in _BLOCKED_ENV_PREFIXES):
+        return True
+    return any(upper.endswith(suffix) for suffix in _BLOCKED_ENV_SUFFIXES)
+
+
+def _validate_exec_env(env: dict[str, str] | None) -> dict[str, str] | None:
+    if env is None:
+        return None
+    validated: dict[str, str] = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or not key or "=" in key or "\0" in key:
+            raise ValueError("Invalid environment variable name for sandbox exec")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"Invalid environment variable value for {key!r}")
+        if _is_blocked_env_key(key):
+            raise ValueError(
+                f"Blocked sensitive host environment variable in sandbox exec: {key!r}"
+            )
+        validated[key] = value
+    return validated
+
+
+def _sandbox_ulimits() -> list[Ulimit]:
+    return [
+        Ulimit(name="core", soft=0, hard=0),
+        Ulimit(name="nofile", soft=_SANDBOX_MAX_NOFILE, hard=_SANDBOX_MAX_NOFILE),
+        Ulimit(name="fsize", soft=_SANDBOX_MAX_FSIZE_BYTES, hard=_SANDBOX_MAX_FSIZE_BYTES),
+    ]
 
 
 @runtime_checkable
@@ -302,13 +402,18 @@ class PersistentSandbox:
                 detach=True,
                 init=True,
                 network_mode=spec.network_mode,
+                ipc_mode="private",
+                privileged=False,
+                devices=[],
                 user="1000:1000",
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges:true"],
                 mem_limit=spec.memory_limit,
+                memswap_limit=spec.memory_limit,
                 nano_cpus=int(spec.cpu_limit * 1_000_000_000),
                 pids_limit=spec.pids_limit,
                 read_only=spec.read_only_root,
+                ulimits=_sandbox_ulimits(),
                 labels={
                     **spec.labels,
                     "deepaudit.managed": "true",
@@ -319,6 +424,7 @@ class PersistentSandbox:
                 tmpfs={
                     "/work": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=256m",
                     "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+                    "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
                     "/home/sandbox": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=64m",
                 },
             )
@@ -340,7 +446,7 @@ class PersistentSandbox:
                     if not container.put_archive("/workspace", archive):
                         raise RuntimeError("Docker failed to upload the project archive")
                 # The mount point itself can retain its original mode after tar extraction.
-                status, error = container.exec_run(["chmod", "0555", "/workspace"], user="0:0")
+                status, error = container.exec_run(["/bin/chmod", "0555", "/workspace"], user="0:0")
                 if status != 0:
                     raise RuntimeError(f"Could not seal /workspace: {error!r}")
         except BaseException:
@@ -416,6 +522,7 @@ class PersistentSandbox:
         max_output_bytes: int = 512_000,
     ) -> ExecResult:
         argv = _argv(cmd, timeout, max_output_bytes)
+        sanitized_env = _validate_exec_env(env)
         container = await self._running()
         output = _Output(max_output_bytes)
         loop = asyncio.get_running_loop()
@@ -434,7 +541,7 @@ class PersistentSandbox:
                 container,
                 argv,
                 workdir,
-                env,
+                sanitized_env,
                 output,
                 connected,
                 timeout,
@@ -933,12 +1040,13 @@ class LocalProcessSandbox:
         max_output_bytes: int = 512_000,
     ) -> ExecResult:
         argv = _argv(cmd, timeout, max_output_bytes)
+        sanitized_env = _validate_exec_env(env)
         output = _Output(max_output_bytes)
         async with self._lifecycle:
             process = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=self._path(workdir),
-                env={**os.environ, **(env or {})},
+                env={**os.environ, **(sanitized_env or {})},
                 start_new_session=True,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,

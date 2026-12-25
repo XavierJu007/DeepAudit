@@ -65,6 +65,7 @@ from ..impact_cone import compute_impact_cone
 from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create_taint_backend
+from ..intelligence.hybrid_joern import run_hybrid_joern_enrichment
 from ..pipeline import (
     AgentTreeNodeRecord,
     AuditCoverage,
@@ -136,6 +137,8 @@ _DYNAMIC_TIERS = frozenset({"tier_a_poc", "tier_b_script"})
 _TEST_FILENAME = re.compile(
     r"^(?:tests?|specs?)(?:[._-]|$)|[._-](?:tests?|specs?)$|(?:Tests?|Specs?)$"
 )
+_DEFAULT_PERSISTENT_SANDBOX = PersistentSandbox
+_DEFAULT_RUN_HYBRID_JOERN_ENRICHMENT = run_hybrid_joern_enrichment
 
 
 class TaskCompleteEvent(RuntimeEvent):
@@ -579,6 +582,8 @@ class AuditOrchestrator:
         self._diff_scope: DiffScope | None = None
         self.call_chains: list[TracedCallChain] = []
         self.compositional_summaries: dict[str, object] = {}
+        self._hybrid_joern_flows_by_slice: dict[str, list[dict[str, Any]]] = {}
+        self._hybrid_joern_flows: list[dict[str, Any]] = []
         self.tool_memo = ToolResultMemo()
         self.shared_context_prefix: str = ""
         self._arbitrations: list[dict] = []
@@ -669,6 +674,11 @@ class AuditOrchestrator:
             self.repo_stats.get("project_map"), dict
         ):
             self.repo_stats["project_map"] = deepcopy(baseline_map)
+        summary = self.recon_model.get("summary")
+        if isinstance(summary, dict) and "poisoning_alerts_count" in summary:
+            raw_count = summary.get("poisoning_alerts_count")
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+                self.repo_stats["poisoning_alerts_count"] = raw_count
 
     def _apply_architecture_plan_artifacts(self, plan_artifact: dict[str, Any]) -> None:
         if not isinstance(plan_artifact, dict):
@@ -1064,6 +1074,16 @@ class AuditOrchestrator:
         if isinstance(saved_recon, dict):
             self.recon_model = saved_recon
             self._sync_phase0_ux_stats()
+        saved_hj = self.repo_stats.get("hybrid_joern")
+        if isinstance(saved_hj, dict):
+            raw_by_slice = saved_hj.get("flows_by_slice")
+            if isinstance(raw_by_slice, dict):
+                self._hybrid_joern_flows_by_slice = {
+                    str(k): list(v) for k, v in raw_by_slice.items() if isinstance(v, list)
+                }
+            raw_flows = saved_hj.get("cpg_taint_flows")
+            if isinstance(raw_flows, list):
+                self._hybrid_joern_flows = [item for item in raw_flows if isinstance(item, dict)]
         saved_arbs = self.repo_stats.get("arbitrations")
         if isinstance(saved_arbs, list):
             self._arbitrations = list(saved_arbs)
@@ -2481,6 +2501,8 @@ class AuditOrchestrator:
                     sandbox_available=task["sandbox_available"],
                     sandbox_tests_available=task["sandbox_tests_available"],
                 )
+                if "auth_bootstrap" in task:
+                    assignment["auth_bootstrap"] = task["auth_bootstrap"]
                 initial = {**initial, "content": json.dumps(assignment, ensure_ascii=False)}
             checkpoint = {
                 **checkpoint,
@@ -2810,20 +2832,183 @@ class AuditOrchestrator:
             )
         snapshot = await self.board.to_snapshot()
         custom = CustomTaintSpec.model_validate(snapshot["taint_spec"])
-        if self.taint_ready and (custom.sources or custom.sinks or custom.sanitizers):
+        validated_taint_spec: ProjectTaintSpec | None = None
+        if custom.sources or custom.sinks or custom.sanitizers:
             try:
-                spec = ProjectTaintSpec.model_validate(custom)
+                validated_taint_spec = ProjectTaintSpec.model_validate(custom)
             except ValueError as exc:
-                await self._warn(f"Unusable custom taint specification: {exc}")
+                if self.taint_ready:
+                    await self._warn(f"Unusable custom taint specification: {exc}")
             else:
-                await self._ingest_taint(
-                    await self.taint_backend.run_taint_analysis(self.sandbox, spec), custom=True
-                )
-                snapshot = await self.board.to_snapshot()
+                if self.taint_ready:
+                    await self._ingest_taint(
+                        await self.taint_backend.run_taint_analysis(
+                            self.sandbox, validated_taint_spec
+                        ),
+                        custom=True,
+                    )
+                    snapshot = await self.board.to_snapshot()
         await self._plan_slices(snapshot)
+        await self._maybe_run_hybrid_joern(validated_taint_spec)
         # The deterministic planner also produces a usable plan when an Architect falls back.
         self.architect_completed = not self.budget_limited and not self.cancel.is_set()
         await self._save_orchestrator_checkpoint("phase", "architect_complete")
+
+    @staticmethod
+    def _norm_rel_path(raw: Any) -> str:
+        norm = str(raw or "").replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return norm
+
+    async def _maybe_run_hybrid_joern(
+        self, custom_taint_spec: ProjectTaintSpec | None = None
+    ) -> None:
+        if (
+            self.config.audit_profile == "quick"
+            or not self.config.use_sandbox
+            or not self.config.enable_hybrid_joern
+            or self.config.engine_mode != "standard"
+            or self.cancel.is_set()
+            or self.budget_limited
+            or self._taint_engine_skipped()
+        ):
+            return
+        top_n = int(getattr(self.config, "hybrid_joern_top_n", 3))
+        if top_n <= 0:
+            self.repo_stats["hybrid_joern"] = {
+                "enabled": False,
+                "triggered": False,
+                "image": None,
+                "slices_analyzed": 0,
+                "flows_found": 0,
+                "duration_ms": 0,
+                "fallback_reason": "disabled_by_config",
+                "flows_by_slice": {},
+                "cpg_taint_flows": [],
+            }
+            return
+        using_default_runner = run_hybrid_joern_enrichment is _DEFAULT_RUN_HYBRID_JOERN_ENRICHMENT
+        mocked_sandbox = PersistentSandbox is not _DEFAULT_PERSISTENT_SANDBOX or (
+            self.sandbox is not None
+            and not self._owns_sandbox
+            and not isinstance(self.sandbox, _DEFAULT_PERSISTENT_SANDBOX)
+        )
+        if using_default_runner and mocked_sandbox:
+            self.repo_stats["hybrid_joern"] = {
+                "enabled": True,
+                "triggered": False,
+                "image": None,
+                "slices_analyzed": 0,
+                "flows_found": 0,
+                "duration_ms": 0,
+                "fallback_reason": "mocked_sandbox",
+                "flows_by_slice": {},
+                "cpg_taint_flows": [],
+            }
+            return
+        try:
+            kwargs: dict[str, Any] = {
+                "task_id": self.config.task_id,
+                "max_slices": top_n,
+                "exclude_patterns": tuple(self.config.exclude_patterns),
+            }
+            if using_default_runner and custom_taint_spec is not None:
+                kwargs["taint_spec"] = custom_taint_spec
+            summary = await run_hybrid_joern_enrichment(
+                self.root,
+                self.slices,
+                **kwargs,
+            )
+        except Exception as exc:
+            await self._warn(f"Hybrid Joern enrichment skipped: {exc}")
+            summary = {
+                "enabled": True,
+                "triggered": False,
+                "image": None,
+                "slices_analyzed": 0,
+                "flows_found": 0,
+                "duration_ms": 0,
+                "fallback_reason": str(exc)[:200] or type(exc).__name__,
+                "flows_by_slice": {},
+                "cpg_taint_flows": [],
+            }
+        if isinstance(summary, dict):
+            sanitized = _sanitize_ux_value(summary, self.root)
+            self.repo_stats["hybrid_joern"] = sanitized
+            raw_by_slice = sanitized.get("flows_by_slice")
+            if isinstance(raw_by_slice, dict):
+                self._hybrid_joern_flows_by_slice = {
+                    str(k): list(v) for k, v in raw_by_slice.items() if isinstance(v, list)
+                }
+            raw_flows = sanitized.get("cpg_taint_flows")
+            if isinstance(raw_flows, list):
+                self._hybrid_joern_flows = [item for item in raw_flows if isinstance(item, dict)]
+
+    def _match_hybrid_joern_flows_for_slice(self, slice_: AuditSlice) -> list[dict[str, Any]]:
+        matched: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add(item: Any) -> None:
+            if not isinstance(item, dict):
+                return
+            key = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+            if key not in seen:
+                seen.add(key)
+                matched.append(item)
+
+        by_slice = getattr(self, "_hybrid_joern_flows_by_slice", None) or {}
+        all_flows = getattr(self, "_hybrid_joern_flows", None) or []
+        if not by_slice and not all_flows:
+            repo_stats = getattr(self, "repo_stats", None)
+            hj_stats = repo_stats.get("hybrid_joern") if isinstance(repo_stats, dict) else None
+            if isinstance(hj_stats, dict):
+                raw_by_slice = hj_stats.get("flows_by_slice")
+                if isinstance(raw_by_slice, dict):
+                    by_slice = raw_by_slice
+                raw_flows = hj_stats.get("cpg_taint_flows")
+                if isinstance(raw_flows, list):
+                    all_flows = raw_flows
+
+        for item in by_slice.get(slice_.slice_id) or ():
+            _add(item)
+
+        target_files = {
+            norm for raw in (slice_.target_files or ()) if (norm := self._norm_rel_path(raw))
+        }
+        if target_files and all_flows:
+            for flow in all_flows:
+                if not isinstance(flow, dict):
+                    continue
+                flow_files = {
+                    norm
+                    for fp in (
+                        flow.get("source_file"),
+                        flow.get("sink_file"),
+                        *(flow.get("files") or ()),
+                    )
+                    if isinstance(fp, str) and (norm := self._norm_rel_path(fp))
+                }
+                if target_files.intersection(flow_files):
+                    _add(flow)
+        return matched[:10]
+
+    async def _detect_auth_bootstrap(self, finding: dict) -> dict[str, Any] | None:
+        try:
+            from ..auth_poc_harness import detect_auth_bootstrap
+        except ImportError:
+            return None
+        try:
+            result = await asyncio.to_thread(
+                detect_auth_bootstrap,
+                getattr(self, "root", None),
+                getattr(self, "recon_model", None),
+                finding,
+            )
+        except Exception as exc:
+            await self._warn(f"Auth bootstrap detection skipped: {exc}")
+            return None
+        return result if isinstance(result, dict) and result else None
 
     async def _pool(self, items: Iterable, work: Callable[..., Awaitable[None]]):
         queue = iter(items)
@@ -3112,6 +3297,18 @@ class AuditOrchestrator:
             signals=signals,
             recon_model=self.recon_model,
         )
+        matched_cpg_flows = self._match_hybrid_joern_flows_for_slice(slice_)
+        if matched_cpg_flows:
+            prefetch = (
+                dict(prefetch)
+                if prefetch
+                else {
+                    "call_chain_packets": [],
+                    "compositional_summaries": {},
+                    "signal_hints": [],
+                }
+            )
+            prefetch["cpg_taint_flows"] = matched_cpg_flows
         if prefetch:
             task["prefetch_packet"] = prefetch
         if self.config.target_vulnerabilities:
@@ -3534,6 +3731,9 @@ class AuditOrchestrator:
             task["candidate_test_files"] = candidate_tests.get(finding["file_path"], [])
             task["sandbox_available"] = sandbox_dynamic
             task["sandbox_tests_available"] = sandbox_dynamic
+            auth_bootstrap = await self._detect_auth_bootstrap(finding)
+            if auth_bootstrap is not None:
+                task["auth_bootstrap"] = auth_bootstrap
             resolved = self.external_pack.resolve_prompt("verifier", VERIFIER_SYSTEM_PROMPT)
             await self._agent(
                 ModelRole.VERIFIER,
@@ -4296,12 +4496,13 @@ class AuditOrchestrator:
                 has_poc = bool((cand.poc_script or "").strip())
                 has_steps = bool(cand.reproduction_steps)
                 if is_static_tier and not has_poc and not has_steps:
-                    poc_script, repro_steps, expected_obs, artifact = (
-                        synthesize_static_verification_template(
-                            cand,
-                            route_matrix=route_matrix,
-                            output_language=self.config.output_language,
-                        )
+                    poc_script, repro_steps, expected_obs, artifact = await asyncio.to_thread(
+                        synthesize_static_verification_template,
+                        cand,
+                        route_matrix=route_matrix,
+                        output_language=self.config.output_language,
+                        project_root=getattr(self, "root", None),
+                        recon_model=getattr(self, "recon_model", None),
                     )
                     if poc_script:
                         cand.poc_script = poc_script

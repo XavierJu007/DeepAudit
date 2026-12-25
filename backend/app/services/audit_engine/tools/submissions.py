@@ -14,6 +14,7 @@ from ..blackboard import (
     EvidenceStep,
     SastSignal,
 )
+from ..prompt_defense import has_non_comment_code_evidence
 from ..runtime.tool_protocol import ToolExecutionResult
 from ._base import AuditTool, NonEmpty, ToolArgs
 from .blackboard import SignalTriage
@@ -122,6 +123,17 @@ class CriticReview(ToolArgs):
     ) = None
     remediation_guide: str | None = None
     fix_diff: str | None = None
+
+    @field_validator("counter_evidence", mode="before")
+    @classmethod
+    def _coerce_counter_evidence(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [{"evidence": value}] if value.strip() else []
+        if isinstance(value, list):
+            return [{"evidence": item} if isinstance(item, str) else item for item in value]
+        return value
 
 
 class VerificationRecord(ToolArgs):
@@ -250,78 +262,95 @@ class SubmitArtifactTool(AuditTool[Submission]):
                     finding_id=payload.finding_id,
                 )
             if isinstance(payload, CriticReview):
-                if payload.verdict == "rejected_fp" and payload.duplicate_of_finding_id:
-                    retained = await self.board.get_finding(payload.duplicate_of_finding_id)
-                    if (
-                        retained is None
-                        or retained.finding_id == finding.finding_id
-                        or retained.critic_verdict == "rejected_fp"
-                    ):
-                        return ToolExecutionResult.failure(
-                            "invalid_duplicate_reference",
-                            f"Cannot reject as duplicate of '{payload.duplicate_of_finding_id}' because "
-                            "that finding does not exist, matches this finding, or is already rejected_fp. "
-                            "Evaluate this finding independently.",
-                        )
-                finding.original_severity = finding.original_severity or finding.severity
-                finding.critic_verdict = payload.verdict
-                finding.critic_confidence = payload.confidence
-                finding.critic_reasoning = payload.reasoning
-                finding.counter_evidence = payload.counter_evidence
-                if payload.calibrated_severity is not None:
-                    finding.severity = payload.calibrated_severity.lower()
-                elif payload.verdict == "downgraded":
-                    step_down = {
-                        "critical": "high",
-                        "high": "medium",
-                        "medium": "low",
-                        "low": "info",
-                    }
-                    finding.severity = step_down.get(
-                        (finding.severity or "medium").lower(), finding.severity
-                    )
-                if payload.attack_preconditions is not None:
-                    finding.attack_preconditions = payload.attack_preconditions
-                if "caller_checked" in payload.model_fields_set:
-                    finding.caller_checked = payload.caller_checked
-                if "defense_checked" in payload.model_fields_set:
-                    finding.defense_checked = payload.defense_checked
-                if payload.reachability is not None:
-                    finding.reachability = payload.reachability
-                if payload.remediation_guide is not None:
-                    finding.remediation_guide = payload.remediation_guide
-                if payload.fix_diff is not None:
-                    finding.fix_diff = payload.fix_diff
-            else:
-                if finding.verification_tier != payload.verification_tier:
-                    finding.poc_script = None
-                    finding.poc_output = None
-                    finding.reproduction_steps = []
-                    finding.expected_observation = None
-                    finding.verification_artifact = None
-                update = payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
-                if payload.verification_tier == "tier_c_static":
-                    update["poc_output"] = None
-                finding = finding.model_copy(update=update)
+                return await self._critic(finding, payload)
+            if finding.verification_tier != payload.verification_tier:
+                finding.poc_script = None
+                finding.poc_output = None
+                finding.reproduction_steps = []
+                finding.expected_observation = None
+                finding.verification_artifact = None
+            update = payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
+            if payload.verification_tier == "tier_c_static":
+                update["poc_output"] = None
+            finding = finding.model_copy(update=update)
             await self.board.add_finding(finding)
-            if (
-                isinstance(payload, CriticReview)
-                and payload.verdict == "rejected_fp"
-                and payload.duplicate_of_finding_id
-                and payload.calibrated_severity
-            ):
-                retained = await self.board.get_finding(payload.duplicate_of_finding_id)
-                severity = payload.calibrated_severity.strip().lower()
-                if (
-                    retained
-                    and retained.critic_verdict != "rejected_fp"
-                    and retained.severity.lower() in _SEVERITY_RANK
-                    and _SEVERITY_RANK.get(severity, -1) > _SEVERITY_RANK[retained.severity.lower()]
-                ):
-                    retained.original_severity = retained.original_severity or retained.severity
-                    retained.severity = severity
-                    await self.board.add_finding(retained)
         return _submitted(args.artifact_type, payload.model_dump(exclude_unset=True))
+
+    async def _critic(
+        self, finding: CandidateFinding, payload: CriticReview
+    ) -> ToolExecutionResult:
+        if payload.verdict == "rejected_fp" and payload.duplicate_of_finding_id:
+            retained = await self.board.get_finding(payload.duplicate_of_finding_id)
+            if (
+                retained is None
+                or retained.finding_id == finding.finding_id
+                or retained.critic_verdict == "rejected_fp"
+            ):
+                return ToolExecutionResult.failure(
+                    "invalid_duplicate_reference",
+                    f"Cannot reject as duplicate of '{payload.duplicate_of_finding_id}' because "
+                    "that finding does not exist, matches this finding, or is already rejected_fp. "
+                    "Evaluate this finding independently.",
+                )
+        if payload.verdict == "rejected_fp" and payload.counter_evidence:
+            has_code, reason = await asyncio.to_thread(
+                has_non_comment_code_evidence,
+                self.ctx.project_root,
+                payload.counter_evidence,
+            )
+            if not has_code:
+                return ToolExecutionResult.failure(
+                    "comment_only_counter_evidence",
+                    reason,
+                    finding_id=payload.finding_id,
+                )
+        finding.original_severity = finding.original_severity or finding.severity
+        finding.critic_verdict = payload.verdict
+        finding.critic_confidence = payload.confidence
+        finding.critic_reasoning = payload.reasoning
+        finding.counter_evidence = payload.counter_evidence
+        if payload.calibrated_severity is not None:
+            finding.severity = payload.calibrated_severity.lower()
+        elif payload.verdict == "downgraded":
+            step_down = {
+                "critical": "high",
+                "high": "medium",
+                "medium": "low",
+                "low": "info",
+            }
+            finding.severity = step_down.get(
+                (finding.severity or "medium").lower(), finding.severity
+            )
+        if payload.attack_preconditions is not None:
+            finding.attack_preconditions = payload.attack_preconditions
+        if "caller_checked" in payload.model_fields_set:
+            finding.caller_checked = payload.caller_checked
+        if "defense_checked" in payload.model_fields_set:
+            finding.defense_checked = payload.defense_checked
+        if payload.reachability is not None:
+            finding.reachability = payload.reachability
+        if payload.remediation_guide is not None:
+            finding.remediation_guide = payload.remediation_guide
+        if payload.fix_diff is not None:
+            finding.fix_diff = payload.fix_diff
+        await self.board.add_finding(finding)
+        if (
+            payload.verdict == "rejected_fp"
+            and payload.duplicate_of_finding_id
+            and payload.calibrated_severity
+        ):
+            retained = await self.board.get_finding(payload.duplicate_of_finding_id)
+            severity = payload.calibrated_severity.strip().lower()
+            if (
+                retained
+                and retained.critic_verdict != "rejected_fp"
+                and retained.severity.lower() in _SEVERITY_RANK
+                and _SEVERITY_RANK.get(severity, -1) > _SEVERITY_RANK[retained.severity.lower()]
+            ):
+                retained.original_severity = retained.original_severity or retained.severity
+                retained.severity = severity
+                await self.board.add_finding(retained)
+        return _submitted("critic_review", payload.model_dump(exclude_unset=True))
 
     async def _candidate(self, payload: FindingInput) -> ToolExecutionResult:
         if payload.file_path is not None and not self.ctx.includes_file(payload.file_path):

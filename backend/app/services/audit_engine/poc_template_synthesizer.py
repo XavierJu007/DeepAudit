@@ -11,9 +11,11 @@ import json
 import posixpath
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .agents.prompts import is_chinese_output
+from .auth_poc_harness import build_authenticated_poc_steps, detect_auth_bootstrap
 from .blackboard.models import CandidateFinding
 
 _HTTP_REQUEST_LINE_RE = re.compile(
@@ -136,6 +138,7 @@ class _GroundedEndpoint:
     params: tuple[str, ...]
     prefer_json: bool
     source_ref: str | None = None
+    route_entry: dict[str, Any] | None = None
 
 
 def _norm_path(path: str | None) -> str:
@@ -187,13 +190,13 @@ def _symbol_matches(handler: str, symbol: str | None) -> bool:
 
 
 def extract_curl_and_http(text: str | None) -> tuple[str | None, str | None]:
-    """Extract a curl command and/or raw HTTP/1.1 request block from a verification template."""
+    """Extract curl command(s) and/or raw HTTP/1.1 request block(s) from a verification template."""
     if not text or not text.strip():
         return None, None
 
     lines = text.replace("\r\n", "\n").splitlines()
-    curl_command: str | None = None
-    http_raw: str | None = None
+    curl_blocks: list[str] = []
+    http_blocks: list[str] = []
 
     idx = 0
     while idx < len(lines):
@@ -203,7 +206,7 @@ def extract_curl_and_http(text: str | None) -> tuple[str | None, str | None]:
             idx += 1
             continue
 
-        if curl_command is None and _CURL_START_RE.match(raw_line):
+        if _CURL_START_RE.match(raw_line):
             first = re.sub(r"^\s*\$\s+", "", raw_line).strip()
             block = [first]
             cont = first.endswith("\\")
@@ -216,10 +219,10 @@ def extract_curl_and_http(text: str | None) -> tuple[str | None, str | None]:
                 block.append(nxt.rstrip())
                 cont = nxt_stripped.endswith("\\")
                 idx += 1
-            curl_command = "\n".join(block).strip()
+            curl_blocks.append("\n".join(block).strip())
             continue
 
-        if http_raw is None and _HTTP_REQUEST_LINE_RE.match(raw_line):
+        if _HTTP_REQUEST_LINE_RE.match(raw_line):
             block = [stripped]
             idx += 1
             while idx < len(lines):
@@ -228,21 +231,25 @@ def extract_curl_and_http(text: str | None) -> tuple[str | None, str | None]:
                 if nxt_stripped.startswith("```"):
                     break
                 if nxt_stripped.startswith("# ") and (
-                    "curl" in nxt_stripped.lower() or "burp" in nxt_stripped.lower()
+                    "curl" in nxt_stripped.lower()
+                    or "burp" in nxt_stripped.lower()
+                    or "step " in nxt_stripped.lower()
                 ):
                     break
-                if _CURL_START_RE.match(nxt):
+                if _CURL_START_RE.match(nxt) or _HTTP_REQUEST_LINE_RE.match(nxt):
                     break
                 block.append(nxt.rstrip())
                 idx += 1
             while block and not block[-1].strip():
                 block.pop()
             if block:
-                http_raw = "\n".join(block)
+                http_blocks.append("\n".join(block))
             continue
 
         idx += 1
 
+    curl_command = "\n\n".join(curl_blocks) if curl_blocks else None
+    http_raw = "\n\n".join(http_blocks) if http_blocks else None
     return curl_command, http_raw
 
 
@@ -285,13 +292,14 @@ def build_verification_artifact(
     *,
     not_executed: bool,
     sandbox_provenance: dict[str, Any] | None = None,
+    auth_bootstrap: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the standardized verification_artifact JSON object for persistence and API output."""
     poc_text = (finding.poc_script or "").strip() or None
     curl_command, http_raw = extract_curl_and_http(poc_text)
     fmt = classify_poc_format(poc_text)
     expected_observation = (finding.expected_observation or "").strip() or None
-    return {
+    artifact: dict[str, Any] = {
         "kind": "static_request_template" if not_executed else "sandbox_executed",
         "not_executed": bool(not_executed),
         "format": fmt,
@@ -303,6 +311,9 @@ def build_verification_artifact(
         if not_executed
         else (dict(sandbox_provenance) if sandbox_provenance else None),
     }
+    if isinstance(auth_bootstrap, dict) and auth_bootstrap.get("requires_auth") is True:
+        artifact["auth_bootstrap"] = dict(auth_bootstrap)
+    return artifact
 
 
 def _extract_params_and_body_hint(finding: CandidateFinding) -> tuple[tuple[str, ...], bool]:
@@ -359,6 +370,9 @@ def _normalize_route_matrix_item(item: dict[str, Any]) -> dict[str, Any] | None:
         "file_path": file_path,
         "line": line,
         "handler": handler,
+        "framework": str(item.get("framework") or "").strip(),
+        "guard_status": str(item.get("guard_status") or "").strip(),
+        "guards": list(item.get("guards") or ()) if isinstance(item.get("guards"), list) else [],
     }
 
 
@@ -429,6 +443,7 @@ def _match_route_matrix(
         params=params,
         prefer_json=prefer_json,
         source_ref=ref,
+        route_entry=chosen,
     )
 
 
@@ -601,7 +616,7 @@ def _extract_endpoint_from_evidence(
     return None
 
 
-def _render_http_template(endpoint: _GroundedEndpoint) -> str:
+def _prepare_request_parts(endpoint: _GroundedEndpoint) -> tuple[str, str, str | None, str]:
     method = endpoint.method.upper()
     rendered_path = _PATH_PARAM_RE.sub("<PARAM_VALUE>", endpoint.path)
     has_path_placeholder = "<PARAM_VALUE>" in rendered_path
@@ -627,6 +642,28 @@ def _render_http_template(endpoint: _GroundedEndpoint) -> str:
         query_str = "&".join(f"{name}=<PARAM_VALUE>" for name in primary_params)
 
     target_uri = f"{rendered_path}?{query_str}" if query_str else rendered_path
+    return method, target_uri, content_type, body_str
+
+
+def _render_http_template(
+    endpoint: _GroundedEndpoint,
+    *,
+    auth_bootstrap: dict[str, Any] | None = None,
+    zh: bool = False,
+) -> tuple[str, list[str] | None]:
+    method, target_uri, content_type, body_str = _prepare_request_parts(endpoint)
+
+    if isinstance(auth_bootstrap, dict) and auth_bootstrap.get("requires_auth") is True:
+        auth_poc = build_authenticated_poc_steps(
+            method=method,
+            target_uri=target_uri,
+            auth_bootstrap=auth_bootstrap,
+            content_type=content_type,
+            body_str=body_str,
+            params=endpoint.params,
+            zh=zh,
+        )
+        return str(auth_poc["poc_script"]), list(auth_poc["reproduction_steps"])
 
     # Build curl block
     curl_lines = [f"curl -i -sS -X {method} 'http://<TARGET_HOST>{target_uri}' \\"]
@@ -655,13 +692,14 @@ def _render_http_template(endpoint: _GroundedEndpoint) -> str:
         http_lines.append(body_str)
     http_block = "\n".join(http_lines)
 
-    return (
+    rendered = (
         "# Static Verification Request Template (Not Executed)\n"
         "# curl\n"
         f"{curl_block}\n\n"
         "# Burp Repeater (HTTP/1.1)\n"
         f"{http_block}"
     )
+    return rendered, None
 
 
 def _expected_observation_for_finding(
@@ -749,9 +787,12 @@ def _build_reproduction_steps(
     endpoint: _GroundedEndpoint | None,
     *,
     zh: bool,
+    auth_steps: list[str] | None = None,
 ) -> list[str]:
     steps: list[str] = []
-    if endpoint is not None:
+    if auth_steps:
+        steps.extend(auth_steps)
+    elif endpoint is not None:
         param_desc = ", ".join(endpoint.params) if endpoint.params else "<PARAM_VALUE>"
         if zh:
             steps.append(
@@ -818,6 +859,9 @@ def synthesize_static_verification_template(
     *,
     route_matrix: list[dict[str, Any]] | None = None,
     output_language: str | None = None,
+    project_root: Path | None = None,
+    recon_model: dict[str, Any] | None = None,
+    auth_bootstrap: dict[str, Any] | None = None,
 ) -> tuple[str | None, list[str], str | None, dict[str, Any]]:
     """Deterministically synthesize a grounded static verification template when missing.
 
@@ -840,11 +884,32 @@ def synthesize_static_verification_template(
         if endpoint is None:
             endpoint = _extract_endpoint_from_evidence(finding, params, prefer_json)
 
-    poc_script = existing_poc
-    if poc_script is None and endpoint is not None:
-        poc_script = _render_http_template(endpoint)
+    effective_auth: dict[str, Any] | None = None
+    if endpoint is not None:
+        if isinstance(auth_bootstrap, dict):
+            effective_auth = auth_bootstrap if auth_bootstrap.get("requires_auth") is True else None
+        else:
+            detected = detect_auth_bootstrap(
+                project_root,
+                recon_model=recon_model,
+                finding=finding,
+                route_entry=endpoint.route_entry,
+            )
+            if isinstance(detected, dict) and detected.get("requires_auth") is True:
+                effective_auth = detected
 
-    reproduction_steps = existing_steps or _build_reproduction_steps(finding, endpoint, zh=zh)
+    poc_script = existing_poc
+    auth_steps: list[str] | None = None
+    if poc_script is None and endpoint is not None:
+        poc_script, auth_steps = _render_http_template(
+            endpoint,
+            auth_bootstrap=effective_auth,
+            zh=zh,
+        )
+
+    reproduction_steps = existing_steps or _build_reproduction_steps(
+        finding, endpoint, zh=zh, auth_steps=auth_steps
+    )
     expected_observation = existing_obs or _expected_observation_for_finding(
         finding, has_http=bool(endpoint or poc_script), zh=zh
     )
@@ -856,7 +921,12 @@ def synthesize_static_verification_template(
             "expected_observation": expected_observation,
         }
     )
-    artifact = build_verification_artifact(preview, not_executed=True, sandbox_provenance=None)
+    artifact = build_verification_artifact(
+        preview,
+        not_executed=True,
+        sandbox_provenance=None,
+        auth_bootstrap=effective_auth,
+    )
     return poc_script, reproduction_steps, expected_observation, artifact
 
 

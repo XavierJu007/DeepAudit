@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 from .blackboard.models import FunctionSummary
 from .call_chain_bridges import (
+    apply_cross_service_bridges,
     apply_go_bridges,
     apply_java_bridges,
     apply_node_php_bridges,
@@ -41,6 +42,8 @@ EdgeKind = Literal[
     "event_topic",
     "async_task",
     "callback",
+    "rpc_call",
+    "message_queue",
     "ambiguous_candidate",
 ]
 
@@ -78,7 +81,9 @@ _EDGE_COST: dict[str, float] = {
     "polymorphic_impl": 1.1,
     "async_task": 1.15,
     "callback": 1.15,
+    "rpc_call": 1.2,
     "event_topic": 1.25,
+    "message_queue": 1.25,
     "ambiguous_candidate": 1.6,
 }
 
@@ -2140,11 +2145,12 @@ class CallSupergraph:
                     edge.edge_kind = "di_binding"
                     edge.detail = f"di:{field_name}->{','.join(inferred_types[:2])}"
 
-        # Delegate Go, Python, and Java enterprise bridges after DI wiring so closures,
-        # views, AOP aspects, and Quartz jobs observe resolved DI edges alongside direct calls.
+        # Delegate Go, Python, Java, and cross-service RPC/MQ/K8s bridges after DI wiring so
+        # closures, views, AOP aspects, Quartz jobs, and microservice bridges observe resolved edges.
         apply_go_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
         apply_python_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
         apply_java_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
+        apply_cross_service_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
 
     def _find_preferred_symbol(self, from_file: str, name: str) -> str | None:
         cands = self.by_name.get(name, ())
