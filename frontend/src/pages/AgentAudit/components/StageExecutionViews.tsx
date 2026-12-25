@@ -42,6 +42,7 @@ import {
   type DriftBaselineCandidate,
 } from "./AttackSurfaceDriftPanel";
 import { FindingsPanel } from "./FindingsPanel";
+import { TelemetryHeatmapPanel } from "./TelemetryHeatmapPanel";
 import {
   extractVerificationTemplates,
   isSandboxExecutedFinding,
@@ -1720,6 +1721,9 @@ export function StageReportingView({
           defaultExpanded={Boolean(baselineCandidates?.length)}
         />
       )}
+
+      {/* Lazy-Loaded Cost & Performance Telemetry Heatmap (collapsed by default) */}
+      <TelemetryHeatmapPanel taskId={task.id} />
 
       {/* Embedded Full FindingsPanel */}
       <section className="space-y-3">

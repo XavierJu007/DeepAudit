@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { cleanupManagedSandboxes } from "@/shared/api/observabilityLab";
 import {
   systemHealthApi,
   type CliToolStatus,
@@ -126,6 +127,7 @@ export function EngineDoctorPanel() {
   const [copiedProfile, setCopiedProfile] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [cleaningSandboxes, setCleaningSandboxes] = useState(false);
 
   const requestIdRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -217,6 +219,34 @@ export function EngineDoctorPanel() {
     }
   };
 
+  const handleCleanupSandboxes = async () => {
+    if (cleaningSandboxes) return;
+    setCleaningSandboxes(true);
+    try {
+      const result = await cleanupManagedSandboxes();
+      toast.success(
+        translate("system:engineDoctorSandboxCleanupSuccess", {
+          containers: result.containers_removed,
+          volumes: result.volumes_removed,
+          tempDirs: result.temp_dirs_removed,
+        }),
+      );
+      if (result.errors && result.errors.length > 0) {
+        toast.error(
+          translate("system:engineDoctorSandboxCleanupFailed", {
+            message: result.errors[0],
+          }),
+        );
+      }
+      await loadHealth();
+    } catch (error) {
+      const message = extractErrorMessage(error, translate("common:unknown"));
+      toast.error(translate("system:engineDoctorSandboxCleanupFailed", { message }));
+    } finally {
+      setCleaningSandboxes(false);
+    }
+  };
+
   if (loading && !report) {
     return (
       <div className="flex items-center justify-center py-12" role="status" aria-label={translate("common:loading")}>
@@ -260,6 +290,21 @@ export function EngineDoctorPanel() {
     semantic_cache,
     recommendations,
   } = report;
+  const managedContainers =
+    typeof report.managed_containers === "number"
+      ? report.managed_containers
+      : typeof docker.managed_containers === "number"
+        ? docker.managed_containers
+        : undefined;
+  const managedVolumes =
+    typeof report.managed_volumes === "number"
+      ? report.managed_volumes
+      : typeof docker.managed_volumes === "number"
+        ? docker.managed_volumes
+        : undefined;
+  const hasManagedCounts =
+    typeof managedContainers === "number" || typeof managedVolumes === "number";
+
   const platform = [docker.os_type, docker.architecture].filter(Boolean).join(" / ") || "—";
   const engineEntries = Object.entries(analysis_cache.by_engine);
   const packCounts =
@@ -354,6 +399,67 @@ export function EngineDoctorPanel() {
             </p>
           </div>
         </div>
+
+        {(hasManagedCounts || isAdmin) && (
+          <div
+            data-managed-sandboxes=""
+            className="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-3.5"
+          >
+            {hasManagedCounts ? (
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+                <span className="inline-flex items-baseline gap-2">
+                  <span className="text-muted-foreground">
+                    {translate("system:engineDoctorSandboxManagedContainers")}
+                  </span>
+                  <span
+                    data-managed-containers=""
+                    className={`font-mono text-sm font-medium tabular-nums ${
+                      (managedContainers ?? 0) > 0 ? "text-warning" : "text-foreground"
+                    }`}
+                  >
+                    {managedContainers ?? 0}
+                  </span>
+                </span>
+                <span aria-hidden="true" className="text-border-strong">
+                  ·
+                </span>
+                <span className="inline-flex items-baseline gap-2">
+                  <span className="text-muted-foreground">
+                    {translate("system:engineDoctorSandboxManagedVolumes")}
+                  </span>
+                  <span
+                    data-managed-volumes=""
+                    className={`font-mono text-sm font-medium tabular-nums ${
+                      (managedVolumes ?? 0) > 0 ? "text-warning" : "text-foreground"
+                    }`}
+                  >
+                    {managedVolumes ?? 0}
+                  </span>
+                </span>
+              </div>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                {translate("system:engineDoctorSandboxCleanupHint")}
+              </span>
+            )}
+
+            {isAdmin && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={cleaningSandboxes}
+                onClick={() => void handleCleanupSandboxes()}
+                className="h-8 border border-warning/40 bg-warning/10 text-warning hover:bg-warning/20"
+              >
+                <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+                {cleaningSandboxes
+                  ? translate("system:engineDoctorSandboxCleaning")
+                  : translate("system:engineDoctorSandboxCleanup")}
+              </Button>
+            )}
+          </div>
+        )}
 
         {docker.error && (
           <div className="border-l-2 border-rose-500/60 bg-rose-500/5 px-4 py-2.5">

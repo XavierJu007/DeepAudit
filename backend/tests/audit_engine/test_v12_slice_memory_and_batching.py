@@ -496,3 +496,126 @@ def test_group_findings_for_critic_isolates_high_critical_and_batches_same_file_
         assert 1 <= len(batch) <= 4
         if any(str(f.get("severity") or "").lower() in {"critical", "high"} for f in batch):
             assert len(batch) == 1
+
+
+def test_validate_cached_slice_findings_preserves_http_user_routes():
+    findings = [
+        {
+            "finding_id": "F-SQLI-USERS",
+            "title": "SQLi in GET /users/search",
+            "description": "Untrusted query reaches SQL via /api/admin/users/safe and /users/search",
+            "file_path": "app/routers/users.py",
+            "evidence_chain": [
+                {
+                    "step": 1,
+                    "file_path": "app/routers/users.py",
+                    "path": "/users/search",
+                    "code_snippet": '@router.get("/users/search")',
+                }
+            ],
+            "poc_steps": ["curl -s 'http://127.0.0.1:8000/users/search?q=1'"],
+        },
+        {
+            "finding_id": "F-BAD-HOST-URL",
+            "file_path": "app/routers/users.py",
+            "description": "Leaked file:///Users/alice/repo/app/routers/users.py",
+        },
+        {
+            "finding_id": "F-BAD-HOST-HOME",
+            "file_path": "app/routers/users.py",
+            "description": "Leaked /home/dev/project/secret.env",
+        },
+    ]
+    valid = validate_cached_slice_findings(findings)
+    assert [f["finding_id"] for f in valid] == ["F-SQLI-USERS"]
+
+
+async def test_record_slice_to_memory_fails_closed_when_validation_drops_findings(
+    tmp_path: Path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from app.services.audit_engine.agents.orchestrator import AuditOrchestrator
+    from app.services.audit_engine.blackboard import AuditBlackboard
+    from app.services.audit_engine.blackboard.models import AuditSlice, CandidateFinding
+    from app.services.audit_engine.pipeline import AuditPipelineConfig
+    from app.services.audit_engine.project_security_memory import ProjectSecurityMemory
+    from app.services.audit_engine.slice_memory import compute_slice_fingerprint
+
+    db_path = tmp_path / "mem.sqlite"
+    mem = ProjectSecurityMemory(db_path=db_path)
+    monkeypatch.setattr(
+        "app.services.audit_engine.agents.orchestrator.ProjectSecurityMemory",
+        lambda: mem,
+    )
+
+    target = tmp_path / "app" / "routes.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("def handle(): pass\n", encoding="utf-8")
+
+    sl = AuditSlice(
+        slice_id="slice-cmdi",
+        slice_type="entrypoint_module",
+        title="CMDi slice",
+        priority="P0",
+        target_files=["app/routes.py"],
+        status="completed",
+    )
+    board = AuditBlackboard("t-fail-closed", tmp_path)
+    await board.add_slice(sl)
+    # Seed a finding containing a real host path so validate_cached_slice_findings drops it.
+    poisoned_finding = CandidateFinding(
+        finding_id="f-cmdi-1",
+        slice_id="slice-cmdi",
+        title="CMDi /Users/alice/secret/app.py",
+        vulnerability_type="command_injection",
+        severity="critical",
+        file_path="app/routes.py",
+        line_start=1,
+        line_end=1,
+        symbol_name="handle",
+        summary="Command injection with leaked host path /Users/alice/secret/app.py",
+        impact="RCE",
+        evidence_chain=[
+            {
+                "step": 1,
+                "role": "source",
+                "file_path": "app/routes.py",
+                "line_start": 1,
+                "line_end": 1,
+                "symbol_name": "handle",
+                "code_snippet": "def handle(): pass",
+                "explanation": "entry",
+            }
+        ],
+        hard_gate_passed=True,
+        author_agent_id="hunter-1",
+    )
+    await board.add_finding(poisoned_finding)
+
+    orch = object.__new__(AuditOrchestrator)
+    orch.root = tmp_path
+    orch.config = AuditPipelineConfig(
+        project_root=tmp_path, project_id="proj-1", enable_project_security_memory=True
+    )
+    orch.board = board
+    orch.nodes = {}
+    orch.cancel = __import__("asyncio").Event()
+    orch.budget_limited = False
+    orch.warnings = []
+    orch._warn = AsyncMock()
+    orch._scope_file_hashes = {"app/routes.py": "sha-1"}
+    orch.compositional_summaries = {}
+    orch.recon_model = {}
+    orch._auth_config_fp = "auth-fp"
+    fp = compute_slice_fingerprint(
+        ["app/routes.py"], {"app/routes.py": "sha-1"}, {}, "auth-fp", rule_version="v12"
+    )
+    orch._compute_slice_memory_fingerprint = AsyncMock(
+        return_value=(__import__("app.services.audit_engine.slice_memory", fromlist=["*"]), fp)
+    )
+
+    await orch._record_slice_to_memory(sl)
+
+    assert mem.lookup_reusable_slice("proj-1", "slice-cmdi", fp) is None
+    orch._warn.assert_awaited_once()

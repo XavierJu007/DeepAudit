@@ -89,7 +89,6 @@ _CONFIG_EXTENSIONS = frozenset(
 _PATH_FIELD_KEYS = frozenset(
     {
         "file_path",
-        "path",
         "sink_file",
         "entrypoint_file",
         "manifest_path",
@@ -97,14 +96,22 @@ _PATH_FIELD_KEYS = frozenset(
     }
 )
 
-_HOST_PATH_TEXT_RE = re.compile(
+_UNIX_HOST_PATH_TEXT_RE = re.compile(
+    r"(?:^|(?<=[\s(\['\"`=:])|(?<=file://))"
+    r"(?:/Users|/home|/private/var/folders|/var/folders|/root)/[^\s'\"<>]+"
+)
+_OTHER_HOST_PATH_TEXT_RE = re.compile(
     r"(?:"
-    r"(?:file://)?(?:/Users|/home|/private/var/folders|/var/folders|/root)/[^\s'\"<>]+"
-    r"|[A-Za-z]:\\(?:Users|Windows|Program Files)\\[^\s'\"<>]+"
+    r"[A-Za-z]:\\(?:Users|Windows|Program Files)\\[^\s'\"<>]+"
     r"|(?:unix|npipe)://[^\s'\"<>]+"
     r")",
     re.I,
 )
+
+
+def _contains_host_path_text(value: str) -> bool:
+    return bool(_UNIX_HOST_PATH_TEXT_RE.search(value) or _OTHER_HOST_PATH_TEXT_RE.search(value))
+
 
 _MAX_DISK_SCAN_FILES = 5000
 _MAX_HASH_BYTES = 2 * 1024 * 1024
@@ -372,7 +379,7 @@ def _contains_unsafe_value(value: Any, *, key_name: str = "") -> bool:
         if key_name in _PATH_FIELD_KEYS:
             if not _is_safe_rel_path(value):
                 return True
-        if _HOST_PATH_TEXT_RE.search(value):
+        if _contains_host_path_text(value):
             return True
         return False
     if isinstance(value, dict):

@@ -1,0 +1,264 @@
+"""Observability Telemetry Heatmap & Dual-Mode Benchmark Lab REST endpoints (Wave 12C)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api import deps
+from app.core.permissions import ProjectPermission, require_project_permission
+from app.db.session import get_db
+from app.models.agent_task import AgentTask
+from app.models.user import User
+from app.services.audit_engine.benchmark_lab import (
+    DEFAULT_COMPARE_LIMIT,
+    MAX_BENCHMARK_HISTORY,
+    MAX_COMPARE_LIMIT,
+    BenchmarkAlreadyRunningError,
+    build_model_prompt_comparison,
+    list_offline_benchmark_runs,
+    run_offline_benchmark_suite,
+)
+from app.services.audit_engine.telemetry_analytics import build_task_telemetry_heatmap
+
+router = APIRouter()
+
+
+# ============ Telemetry Heatmap Schemas ============
+
+
+class StageBreakdownItem(BaseModel):
+    stage: str
+    duration_ms: int = 0
+    tokens_total: int = 0
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    tokens_cached: int = 0
+    node_count: int = 0
+
+
+class RoleBreakdownItem(BaseModel):
+    role: str
+    duration_ms: int = 0
+    tokens_total: int = 0
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    tokens_cached: int = 0
+    node_count: int = 0
+
+
+class SliceHeatmapItem(BaseModel):
+    slice_id: str
+    slice_key: str
+    title: str
+    status: str
+    priority: str
+    duration_ms: int = 0
+    tokens_total: int = 0
+    findings_count: int = 0
+    reused_memory: bool = False
+
+
+class SlowToolItem(BaseModel):
+    tool_name: str
+    call_count: int = 0
+    avg_ms: float = 0.0
+    p95_ms: int = 0
+    max_ms: int = 0
+    timeout_count: int = 0
+    error_count: int = 0
+
+
+class TelemetryEfficiencySummary(BaseModel):
+    tokens_per_active_finding: float | None = None
+    cache_hit_ratio: float = 0.0
+    slices_skipped_memory: int = 0
+    estimated_tokens_saved: int = 0
+    memory_cache_hits: int = 0
+    memory_reused_files: int = 0
+
+
+class TelemetryHeatmapResponse(BaseModel):
+    task_id: str
+    status: str
+    duration_ms: int = 0
+    tokens_used: int = 0
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    tokens_cached: int = 0
+    stage_breakdown: list[StageBreakdownItem] = Field(default_factory=list)
+    role_breakdown: list[RoleBreakdownItem] = Field(default_factory=list)
+    slice_heatmap: list[SliceHeatmapItem] = Field(default_factory=list)
+    slow_tools: list[SlowToolItem] = Field(default_factory=list)
+    efficiency: TelemetryEfficiencySummary
+
+
+# ============ Benchmark Lab Schemas ============
+
+
+class BenchmarkLanguageMetrics(BaseModel):
+    total: int = 0
+    tp: int = 0
+    fn: int = 0
+    tn: int = 0
+    fp: int = 0
+    recall: float = 0.0
+    precision: float = 0.0
+    guard_precision: float = 0.0
+
+
+class BenchmarkFailedCase(BaseModel):
+    case_id: str
+    family: str
+    issues: list[str] = Field(default_factory=list)
+
+
+class BenchmarkCallChainMetrics(BaseModel):
+    total_cases: int = 0
+    vulnerable_cases: int = 0
+    negative_controls: int = 0
+    tp: int = 0
+    fn: int = 0
+    tn: int = 0
+    fp: int = 0
+    recall: float = 0.0
+    precision: float = 0.0
+    guard_precision: float = 0.0
+    runtime_seconds: float = 0.0
+    per_language: dict[str, BenchmarkLanguageMetrics] = Field(default_factory=dict)
+    failed_cases: list[BenchmarkFailedCase] = Field(default_factory=list)
+
+
+class BenchmarkSmokeCheckItem(BaseModel):
+    id: str
+    name: str
+    passed: bool
+    duration_ms: int = 0
+    detail: str = ""
+
+
+class BenchmarkRunSummary(BaseModel):
+    passed_checks: int = 0
+    total_checks: int = 0
+    smoke_passed: int = 0
+    smoke_total: int = 0
+    all_passed: bool = False
+
+
+class BenchmarkRunResponse(BaseModel):
+    run_id: str
+    created_at: str
+    status: Literal["passed", "failed"]
+    duration_ms: int = 0
+    call_chain: BenchmarkCallChainMetrics
+    smoke_checks: list[BenchmarkSmokeCheckItem] = Field(default_factory=list)
+    summary: BenchmarkRunSummary
+
+
+class BenchmarkRunsListResponse(BaseModel):
+    runs: list[BenchmarkRunResponse] = Field(default_factory=list)
+    running: bool = False
+    max_history: int = MAX_BENCHMARK_HISTORY
+
+
+class BenchmarkComparisonGroup(BaseModel):
+    model: str
+    prompt_template_name: str
+    audit_profile: str
+    engine_mode: str
+    runs_count: int = 0
+    completed_count: int = 0
+    active_findings: int = 0
+    rejected_fp_count: int = 0
+    fp_reject_rate: float = 0.0
+    dynamic_verified_count: int = 0
+    dynamic_proof_rate: float = 0.0
+    total_tokens: int = 0
+    tokens_per_finding: float | None = None
+    avg_duration_ms: int = 0
+    memory_skipped_slices: int = 0
+
+
+class BenchmarkComparisonResponse(BaseModel):
+    groups: list[BenchmarkComparisonGroup] = Field(default_factory=list)
+    total_tasks_analyzed: int = 0
+
+
+# ============ Endpoints ============
+
+
+@router.get(
+    "/agent-tasks/{task_id}/telemetry-heatmap",
+    response_model=TelemetryHeatmapResponse,
+)
+async def get_task_telemetry_heatmap(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> TelemetryHeatmapResponse:
+    """Return zero-migration telemetry heatmap analytics for an authorized AgentTask."""
+    task = await db.get(AgentTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    await require_project_permission(
+        db,
+        task.project_id,
+        current_user,
+        ProjectPermission.VIEW,
+        detail="无权查看此任务遥测数据",
+    )
+    payload = await build_task_telemetry_heatmap(db, task)
+    return TelemetryHeatmapResponse.model_validate(payload)
+
+
+@router.get(
+    "/benchmark-lab/runs",
+    response_model=BenchmarkRunsListResponse,
+)
+async def get_benchmark_lab_runs(
+    current_user: User = Depends(deps.get_current_user),
+) -> BenchmarkRunsListResponse:
+    """Return persisted offline benchmark run history (Mode A)."""
+    del current_user
+    payload = await asyncio.to_thread(list_offline_benchmark_runs)
+    return BenchmarkRunsListResponse.model_validate(payload)
+
+
+@router.post(
+    "/benchmark-lab/run-offline",
+    response_model=BenchmarkRunResponse,
+)
+async def trigger_offline_benchmark(
+    current_user: User = Depends(deps.get_current_user),
+) -> BenchmarkRunResponse:
+    """Trigger the deterministic offline benchmark suite (Mode A; HTTP 409 if already running)."""
+    del current_user
+    try:
+        payload = await run_offline_benchmark_suite()
+    except BenchmarkAlreadyRunningError as exc:
+        raise HTTPException(status_code=409, detail="离线基准评测正在运行中，请稍候") from exc
+    return BenchmarkRunResponse.model_validate(payload)
+
+
+@router.get(
+    "/benchmark-lab/compare",
+    response_model=BenchmarkComparisonResponse,
+)
+async def get_benchmark_lab_comparison(
+    project_id: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=DEFAULT_COMPARE_LIMIT, ge=1, le=MAX_COMPARE_LIMIT),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> BenchmarkComparisonResponse:
+    """Aggregate RBAC-accessible AgentTask runs by (model, prompt_template, profile, engine)."""
+    payload = await build_model_prompt_comparison(
+        db,
+        current_user,
+        project_id=project_id,
+        limit=limit,
+    )
+    return BenchmarkComparisonResponse.model_validate(payload)

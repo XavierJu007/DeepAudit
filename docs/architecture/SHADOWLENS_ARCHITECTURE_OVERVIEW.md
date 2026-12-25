@@ -1,8 +1,8 @@
-# ShadowLens v11 系统架构与技术全景导读
+# ShadowLens v12 系统架构与技术全景导读
 
-本文是 **ShadowLens v11（基于 AGPL-3.0 协议二开自 DeepAudit，含 Wave 11A–11D 全套演进）** 的当前架构梳理与源码阅读指南，覆盖 AGPL-3.0 双仓隔离与私仓扩展/发现毕业闭环、Agent v2 六阶段流水线与 `skipped_scope` 切片扩展、6 角色多模型路由与高危双 Critic 共识、`ProjectSecurityMemory` 跨版本安全记忆、交互式安全研判工作台（源码抽屉 / Audit Copilot / PoC 重放工坊 / 变体狩猎 / 回归 PR 包）、业务逻辑/IDOR 差分分析与可达性 SCA 及攻击面漂移、`deepaudit/sandbox-deep:latest`（Joern `4.0.583`）与离线 Go `gosec` 根因修复、MCP 11 工具白名单 / `shadowlens_cli` / PR Audit Bot，以及真实 Wave 11D 端到端实测对照成绩单。
+本文是 **ShadowLens v12（基于 AGPL-3.0 协议二开自 DeepAudit，含 Wave 11A–11D 与 Wave 12A–12C 全套演进）** 的当前架构梳理与源码阅读指南，覆盖 AGPL-3.0 双仓隔离与私仓扩展/发现毕业闭环、Agent v2 六阶段流水线与 `skipped_scope`/`slice_audit_memory` 切片调度、6 角色多模型路由与高危双 Critic 共识、`ProjectSecurityMemory` 跨版本函数/切片安全记忆与同文件 Critic 批量合审、交互式安全研判工作台、业务逻辑/IDOR 差分分析与可达性 SCA 及攻击面漂移、3 层防代码提示词投毒与沙箱防逃逸硬化、带标签全生命周期 Docker 沙箱 GC、`Hybrid Joern` CPG 混合深挖与跨服务/2-Step 鉴权 PoC 合成、零迁移成本遥测热力图与双模 Benchmark Lab、MCP 11 工具白名单 / `shadowlens_cli` / PR Audit Bot，以及真实 Wave 11D / 12C 端到端实测对照成绩单。
 
-> 扩展协议字段与 Sidecar 契约细节请参见 [extension-protocol.md](extension-protocol.md)；Docker 沙箱镜像构建、Joern `deep-latest` 与隔离说明请参见 [docker/sandbox/README.md](../../docker/sandbox/README.md)；上游 DeepAudit v4.0.0 基线文档见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+> 扩展协议字段与 Sidecar 契约细节请参见 [extension-protocol.md](extension-protocol.md)；Docker 沙箱镜像构建、Joern `deep-latest` 与隔离说明请参见 [docker/sandbox/README.md](../../docker/sandbox/README.md)；最小权限 Docker Socket 代理硬化部署见 [docker-compose.hardened.yml](../../docker-compose.hardened.yml)；上游 DeepAudit v4.0.0 基线文档见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
 
 ---
 
@@ -475,6 +475,95 @@ flowchart LR
 
 ---
 
+## 6.6 ShadowLens v12 核心演进架构（Wave 12A–12C）
+
+ShadowLens v12 在维持 AGPL-3.0 零私有耦合、Alembic 单头（`017_system_settings`，零新建数据库迁移）与全包零 Tarjan AST 循环依赖不变量的前提下，从**沙箱稳定性与跨轮切片级加速（Wave 12A）**、**对抗投毒/逃逸硬化与深层跨服务分析（Wave 12B）** 到 **成本性能遥测热力图与双模基准评测实验室（Wave 12C）** 完成了三轮生产级演进。
+
+### 6.6.1 全生命周期托管沙箱 GC、超时自愈、切片级安全记忆与 Critic 批量合审（Wave 12A）
+
+```mermaid
+flowchart TD
+    Create["PersistentSandbox._create (sandbox/manager.py)"]
+    Vol["显式带标签临时卷 deepaudit-ws-{task}-{uuid} (deepaudit.managed=true, deepaudit.ephemeral=true)"]
+    Tmpfs["有界 tmpfs (/work=256m, /tmp=256m, /home/sandbox=64m, nosuid,nodev)"]
+    PhaseSB["分阶段沙箱生命周期 (Baseline 后关闭, Verification 按需重建, _close 强删容器+卷)"]
+
+    GC["cleanup_managed_sandboxes 3层回收 (FastAPI lifespan 启动 + 600s 后台定时 + Admin API/CLI)"]
+    Exempt["仅操作带 deepaudit.managed / shadowlens.managed 标签资源; 豁免运行中 AgentTask; 零触碰非托管容器"]
+
+    SliceMem["slice_audit_memory (WAL SQLite + slice_memory.py)"]
+    FP["确定性切片指纹: target_files SHA-256 + callee_summaries + auth_route_cfg_v1 + rule_version=v12"]
+    Reuse{"指纹命中且全部缓存发现校验通过?"}
+    SkipMem["0ms / 0 Token 复用已验证切片发现 (slices_skipped_memory += 1)"]
+    Hunt["Hunter 正常深挖 + _record_slice_to_memory (fail-closed: 任意发现校验失败即中止写入)"]
+    Batch["review_batcher.py (同文件 medium/low 批量合审; high/critical 保持独立双 Critic)"]
+
+    Create --> Vol --> Tmpfs --> PhaseSB
+    PhaseSB --> GC --> Exempt
+    SliceMem --> FP --> Reuse
+    Reuse -->|"命中"| SkipMem --> Batch
+    Reuse -->|"未命中"| Hunt --> Batch
+```
+
+- **`sandbox_exec` 超时与断点续跑死循环根因修复（[runtime/tool_protocol.py](../../backend/app/services/audit_engine/runtime/tool_protocol.py)、[runtime/loop.py](../../backend/app/services/audit_engine/runtime/loop.py)、[tools/sandbox.py](../../backend/app/services/audit_engine/tools/sandbox.py)）**：
+  - 将 `sandbox_exec` / `sandbox_http` 内部命令超时严格钳制在外层工具预算之下，超时后返回可恢复的结构化 JSON（`timed_out=true`）而非阻塞检查点写入屏障；连续 2 次超时自动注入静态验证引导提示，并修复历史卡死 `sandbox_exec` 检查点的自动/手动续跑路径。
+  - 自有沙箱采用分阶段生命周期管理：Baseline 阶段完成后即释放容器，进入 Verification 阶段时按需拉起，显著缩短空置容器存活窗口。
+- **全生命周期托管沙箱 GC（[sandbox/manager.py](../../backend/app/services/audit_engine/sandbox/manager.py)、[main.py](../../backend/app/main.py)、[system_health.py](../../backend/app/api/v1/endpoints/system_health.py)、[shadowlens_cli.py](../../backend/app/cli/shadowlens_cli.py)）**：
+  - 淘汰未加标签的匿名 `/workspace` 卷，改用显式带标签临时卷 `deepaudit-ws-{task_key}-{short_uuid}`（标签 `deepaudit.managed=true`、`deepaudit.ephemeral=true`、`deepaudit.task_id`），限制全部 tmpfs 容量，并在 `_create()` 异常与 `_close()` 中强制级联销毁容器与临时卷；同步覆盖 [patch_verification_service.py](../../backend/app/services/patch_verification_service.py) 全部容器运行点（`shadowlens.managed=true`）。
+  - `cleanup_managed_sandboxes()` 通过 FastAPI 启动回收、每 `600s` 可取消后台定时回收、管理员端点 `POST /api/v1/system/sandboxes/cleanup` 与 `shadowlens_cli.py doctor --cleanup-sandboxes` 四通道生效；**严格标签隔离**，绝不触碰未标记的宿主机/数据库/其他项目容器，并豁免当前 `status="running"` 的活跃 `AgentTask`。
+- **切片级安全记忆与同文件 Critic 批量合审（[project_security_memory.py](../../backend/app/services/audit_engine/project_security_memory.py)、[slice_memory.py](../../backend/app/services/audit_engine/slice_memory.py)、[review_batcher.py](../../backend/app/services/audit_engine/review_batcher.py)）**：
+  - 在 `project_security_memory.sqlite` 中新增 `slice_audit_memory` 表，按 `(project_id, slice_key, slice_fingerprint)` 缓存已验证切片发现；指纹涵盖目标文件 SHA-256、关联被调函数摘要哈希、仓库鉴权/路由/清单文件结构指纹（`auth_route_cfg_v1`）与规则版本 `v12`。
+  - **写读双向 Fail-Closed 校验**：`validate_cached_slice_findings()` 使用区分大小写且带词边界约束的宿主机路径正则（避免将 `/api/admin/users/search` 等 HTTP 路由误判为 macOS `/Users/` 路径）；若写入阶段任一发现未通过校验，`_record_slice_to_memory()` 立即中止写入而不落盘残缺/空列表，杜绝温启动误跳漏报。
+  - `review_batcher.py` 将同文件 `medium`/`low` 候选发现安全打包提交 Critic 合审，同时严格隔离 `high`/`critical` 发现走独立双 Critic 共识通道。
+
+### 6.6.2 3 层防代码投毒、沙箱防逃逸硬化、Hybrid Joern 与跨服务/2-Step 鉴权 PoC（Wave 12B）
+
+```mermaid
+flowchart LR
+    Repo["不可信目标仓库代码"] --> L2["Layer 2 静态投毒扫描 (prompt_defense.py: BiDi / 零宽 / 覆写 / 伪造标签)"]
+    Repo --> L1["Layer 1 随机 Nonce 围栏 (UNTRUSTED_CODE_{nonce} + 控制令牌中和)"]
+    L2 -->|"recon_model.poisoning_alerts"| BaseUI["StageBaselineView 投毒告警条"]
+    L1 --> Agents["Architect / Hunter / Critic / Verifier / Copilot"]
+    Agents --> L3["Layer 3 Critic 非注释反证门禁 (submissions.py: 阻断纯注释 WAF 误报洗白)"]
+
+    Repo --> XSvc["cross_service_bridges.py (Proto/gRPC + Feign/HTTP + Kafka/RMQ/Redis/SQS + IaC 清单)"]
+    XSvc --> Super["CallSupergraph (零循环 stdlib 模块)"]
+    Super --> HJ["hybrid_joern.py (Top-N P0/P1 切片 -> sandbox-deep:latest CPG 污点流)"]
+    HJ --> Agents
+
+    Repo --> AuthH["auth_poc_harness.py (仓库级 Spring/FastAPI/Express/Laravel/Gin 鉴权探测)"]
+    AuthH --> PoC["poc_template_synthesizer.py (2-Step 鉴权 PoC, 保持 tier_c_static 诚实契约)"]
+
+    Repo --> SBHard["沙箱防逃逸硬化 (_workspace.py 符号链接/FIFO/炸弹拦截 + env 白名单 + docker-compose.hardened.yml)"]
+```
+
+- **3 层防代码提示词投毒体系（[prompt_defense.py](../../backend/app/services/audit_engine/prompt_defense.py)、[tools/source.py](../../backend/app/services/audit_engine/tools/source.py)、[tools/submissions.py](../../backend/app/services/audit_engine/tools/submissions.py)、[recon_model.py](../../backend/app/services/audit_engine/recon_model.py)、[copilot_service.py](../../backend/app/services/audit_engine/copilot_service.py)）**：
+  - **Layer 1（随机 Nonce 围栏与令牌中和）**：所有源码读取与工具输出包裹在 `secrets.token_hex(6)` 随机围栏 `<UNTRUSTED_CODE_{nonce}>` 中，中和伪造闭合标签与 LLM 控制令牌（`<|im_start|>`、`<|system|>` 等），且绝不破坏原始代码逻辑。
+  - **Layer 2（静态投毒扫描）**：Phase 0 确定性检测 8 类投毒特征（`trojan_source_bidi`、`hidden_zero_width`、`delimiter_spoofing`、`llm_control_token`、`prompt_injection_override`、`verdict_manipulation`、`waf_fp_laundering`、`spoofed_tool_call`），脱敏写入 `repo_stats.recon_model.poisoning_alerts` 并在 `StageBaselineView` 直观警示。
+  - **Layer 3（Critic 非注释代码反证门禁）**：`has_non_comment_code_evidence()` 在 `submissions.py` 中强制拦截仅引用注释宣称“上游 WAF 保护/误报”的 `rejected_fp` 裁决，要求必须锚定真实可执行防御代码行。
+- **沙箱防逃逸与最小权限硬化（[sandbox/_workspace.py](../../backend/app/services/audit_engine/sandbox/_workspace.py)、[sandbox/manager.py](../../backend/app/services/audit_engine/sandbox/manager.py)、[docker-compose.hardened.yml](../../docker-compose.hardened.yml)）**：
+  - 打包工作区与写入 `/work` 时严格拦截符号链接逃逸、FIFO 管道、硬链接以及文件数量/总字节炸弹；容器执行环境变量采用白名单过滤，在进入 Docker 前阻断宿主机 `*_API_KEY`/`*_TOKEN`/`*_SECRET` 等敏感环境变量泄露。
+  - 新增生产硬化编排文件 [docker-compose.hardened.yml](../../docker-compose.hardened.yml)，通过 `tecnativa/docker-socket-proxy` 对后端暴露最小权限 Docker API（关闭 `PRIVILEGED`/`NETWORKS`/`SYSTEM`/`SWARM` 等高危端点，不直接挂载宿主机 `/var/run/docker.sock` 至应用容器）。
+- **Hybrid Joern CPG 混合深挖（[intelligence/hybrid_joern.py](../../backend/app/services/audit_engine/intelligence/hybrid_joern.py) + [pipeline.py](../../backend/app/services/audit_engine/pipeline.py)）**：
+  - 架构规划完成后，`select_hybrid_joern_slices()` 选取 Top-N（默认 `hybrid_joern_top_n=3`）P0/P1 高危切片，在受控预算内拉起带标签 `deepaudit/sandbox-deep:latest` 临时容器运行 Joern CPG 数据流查询，将命中结果以 `repo_stats["hybrid_joern"]` 记录并注入对应切片 Hunter 上下文；若镜像不可用或超时则优雅降级记录 `fallback_reason`，绝不阻塞主流程。
+- **跨服务调用桥与 2-Step 鉴权 PoC 引导（[cross_service_bridges.py](../../backend/app/services/audit_engine/call_chain_bridges/cross_service_bridges.py)、[auth_poc_harness.py](../../backend/app/services/audit_engine/auth_poc_harness.py)、[poc_template_synthesizer.py](../../backend/app/services/audit_engine/poc_template_synthesizer.py)）**：
+  - `cross_service_bridges.py` 保持纯标准库零循环实现，为 `CallSupergraph` 补齐 Protobuf/gRPC、OpenFeign/HTTP 客户端到跨服务控制器、Kafka/RabbitMQ/Redis/SQS 消息队列发布订阅桥接边，并扫描 Dockerfile / Docker Compose / Kubernetes / Terraform 基础设施高危配置。
+  - `auth_poc_harness.py` 自动识别仓库内独立的鉴权配置（如 Spring Security `SecurityConfig.java`、FastAPI `Depends`、Express/Laravel/Gin 认证路由），驱动 `poc_template_synthesizer.py` 为受保护端点生成 2-Step 鉴权登录 + 漏洞触发请求模板，同时严守 `tier_c_static` 诚实性契约（`not_executed=True`、`poc_output=None`）。
+
+### 6.6.3 零迁移成本遥测热力图与双模基准评测实验室（Wave 12C）
+
+- **零迁移成本与性能遥测热力图（[telemetry_analytics.py](../../backend/app/services/audit_engine/telemetry_analytics.py)、[observability_lab.py](../../backend/app/api/v1/endpoints/observability_lab.py)、[TelemetryHeatmapPanel.tsx](../../frontend/src/pages/AgentAudit/components/TelemetryHeatmapPanel.tsx)）**：
+  - `GET /api/v1/agent-tasks/{task_id}/telemetry-heatmap`（强制 `ProjectPermission.VIEW` 鉴权）直接聚合既有 `AgentTask` / `AgentTreeNode` / `AuditSlice` / `AgentEvent` / `AgentFinding` 行数据，零数据库迁移输出脱敏的效率 KPI（`tokens_per_active_finding`、`cache_hit_ratio`、`slices_skipped_memory`、`estimated_tokens_saved`）、阶段与角色 Token/耗时柱状分布、高耗切片热力榜（区分 `skipped_memory` / `skipped_scope` / `high_burn`）以及慢工具 `avg`/`p95`/`max`/超时诊断表。
+  - 前端 `TelemetryHeatmapPanel` 以默认折叠的懒加载方式嵌入 `StageReportingView`（零首屏额外请求噪声），4 套主题（`nixie`/`tactical`/`arcade`/`daylight`）全语义令牌适配。
+- **双模基准评测实验室（[benchmark_lab.py](../../backend/app/services/audit_engine/benchmark_lab.py)、[BenchmarkLab.tsx](../../frontend/src/pages/BenchmarkLab.tsx)）**：
+  - **Mode A 离线确定性基准**（`POST /api/v1/benchmark-lab/run-offline` + `GET /api/v1/benchmark-lab/runs`）：在进程内单飞 `asyncio.Lock` 保护下（并发触发返回 HTTP `409`）一键运行 25 例五语言企业调用链基准 + 4 项专项防御冒烟校验（BizLogic/IDOR、Reachable SCA、Cross-Service & IaC、Anti-Poisoning），并将脱敏结果原子写入 `benchmark_lab_runs.json`（上限保留最近 30 次）。
+  - **Mode B 模型 / Prompt A/B 历史对比**（`GET /api/v1/benchmark-lab/compare`）：严格经 `accessible_projects_filter(current_user)` 与可选 `project_id` 的 `ProjectPermission.VIEW` 过滤历史任务，按 `(model, prompt_template_name, audit_profile, engine_mode)` 聚合统计任务完成数、有效漏洞、误报拦截率、Tier A/B 动态实测率、Token/漏洞、平均耗时与记忆跳过切片数。
+- **前端可观测性与运维增强**：
+  - [StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx) 新增提示词投毒与 Trojan Source 告警条（历史干净任务自动隐藏零噪音）。
+  - [EngineDoctorPanel.tsx](../../frontend/src/components/system/EngineDoctorPanel.tsx) 展示 `managed_containers` / `managed_volumes` 实时计数，并为管理员提供一键“清理托管沙箱与临时缓存”操作按钮（调用 `POST /api/v1/system/sandboxes/cleanup` 并刷新体检结果）。
+
+---
+
 ## 7. 代码仓库分层导读与核心模块索引
 
 ### 后端核心模块（`backend/app/` 与 `docker/sandbox/`）
@@ -497,14 +586,18 @@ flowchart LR
 | v11 路由、记忆与逻辑分析 | [project_security_memory.py](../../backend/app/services/audit_engine/project_security_memory.py)、[business_logic_analyzer.py](../../backend/app/services/audit_engine/business_logic_analyzer.py)、[reachable_sca.py](../../backend/app/services/audit_engine/reachable_sca.py)、[joern.py](../../backend/app/services/audit_engine/intelligence/backends/joern.py) | 跨版本函数安全记忆 SQLite WAL、业务逻辑/IDOR 三类差分检测、6 生态可达性 SCA、Joern `4.0.583` 离线沙箱适配 |
 | v11 交互研判工作台 | [research_workbench.py](../../backend/app/api/v1/endpoints/research_workbench.py)、[copilot_service.py](../../backend/app/services/audit_engine/copilot_service.py)、[poc_replay_service.py](../../backend/app/services/audit_engine/poc_replay_service.py)、[variant_sweeper.py](../../backend/app/services/audit_engine/variant_sweeper.py) | 源码边界预览、接地 Audit Copilot、隔离沙箱/授权 HTTP PoC 重放、回归 PR 包生成（含 `tier_c` 门禁）与跨项目变体狩猎 |
 | v11 MCP、CLI 与 PR Bot | [mcp/tools.py](../../backend/app/mcp/tools.py)、[cli/shadowlens_cli.py](../../backend/app/cli/shadowlens_cli.py)、[scripts/shadowlens_cli.py](../../scripts/shadowlens_cli.py)、[shadowlens-pr-audit.example.yml](../../.github/workflows/shadowlens-pr-audit.example.yml) | 11 工具 MCP 白名单、开发者 CLI（`audit`/`diff`/`sarif`/`doctor`/`mcp-serve`）与 GitHub Actions PR Audit Bot 模板 |
+| v12 GC、切片记忆与合审 | [slice_memory.py](../../backend/app/services/audit_engine/slice_memory.py)、[review_batcher.py](../../backend/app/services/audit_engine/review_batcher.py)、[system_health.py](../../backend/app/api/v1/endpoints/system_health.py)、[runtime_doctor.py](../../backend/app/services/runtime_doctor.py) | 切片指纹与 Fail-Closed 复用校验、同文件低/中危 Critic 批量合审、托管沙箱计数与管理员 GC API/CLI |
+| v12 防投毒、硬化与深挖 | [prompt_defense.py](../../backend/app/services/audit_engine/prompt_defense.py)、[sandbox/_workspace.py](../../backend/app/services/audit_engine/sandbox/_workspace.py)、[hybrid_joern.py](../../backend/app/services/audit_engine/intelligence/hybrid_joern.py)、[cross_service_bridges.py](../../backend/app/services/audit_engine/call_chain_bridges/cross_service_bridges.py)、[auth_poc_harness.py](../../backend/app/services/audit_engine/auth_poc_harness.py)、[docker-compose.hardened.yml](../../docker-compose.hardened.yml) | 3 层防投毒、符号链接/密钥防泄漏与 Socket 代理硬化、Hybrid Joern CPG 混合深挖、微服务/IaC 桥接与 2-Step 鉴权 PoC |
+| v12 遥测与基准实验室 | [telemetry_analytics.py](../../backend/app/services/audit_engine/telemetry_analytics.py)、[benchmark_lab.py](../../backend/app/services/audit_engine/benchmark_lab.py)、[observability_lab.py](../../backend/app/api/v1/endpoints/observability_lab.py) | 零迁移任务成本/慢工具遥测热力图 API、单飞离线基准套件与严格 RBAC 历史 A/B 对比 API |
 | 自动化 | [automation.py](../../backend/app/api/v1/endpoints/automation.py)、[schedule_service.py](../../backend/app/services/schedule_service.py)、[webhook_service.py](../../backend/app/services/webhook_service.py) | HMAC Webhook、定时任务扫描与调度循环 |
 
 ### 前端核心模块（`frontend/src/`）
 | 层级 | 文件 / 目录 | 职责说明 |
 | :--- | :--- | :--- |
 | 审计工作台入口 | [pages/AgentAudit/index.tsx](../../frontend/src/pages/AgentAudit/index.tsx) | 默认 6-Stage 工作台与 `?view=debug` 切换、Copilot/源码抽屉编排、中断原因展开、`resume()` `409` 状态同步 |
-| 6-Stage 核心视图 | [StagePipelineHeader.tsx](../../frontend/src/pages/AgentAudit/components/StagePipelineHeader.tsx)、[StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx)、[StageArchitectView.tsx](../../frontend/src/pages/AgentAudit/components/StageArchitectView.tsx)、[StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)、[LiveActivityRail.tsx](../../frontend/src/pages/AgentAudit/components/LiveActivityRail.tsx) | 六阶段导航、Phase 0 `scan_breakdown` / Reachable SCA / BizLogic 异常、Architect `project_map` 可点源码引用、`skipped_scope` 切片勾选扩展与实时活动流 |
+| 6-Stage 核心视图 | [StagePipelineHeader.tsx](../../frontend/src/pages/AgentAudit/components/StagePipelineHeader.tsx)、[StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx)、[StageArchitectView.tsx](../../frontend/src/pages/AgentAudit/components/StageArchitectView.tsx)、[StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)、[LiveActivityRail.tsx](../../frontend/src/pages/AgentAudit/components/LiveActivityRail.tsx) | 六阶段导航、Phase 0 `scan_breakdown` / Reachable SCA / BizLogic 异常 / 提示词投毒告警条、Architect `project_map` 可点源码引用、`skipped_scope` 切片勾选扩展与实时活动流 |
 | v11 研判工坊与漂移 | [SourceCodeDrawer.tsx](../../frontend/src/pages/AgentAudit/components/SourceCodeDrawer.tsx)、[AuditCopilotDrawer.tsx](../../frontend/src/pages/AgentAudit/components/AuditCopilotDrawer.tsx)、[PocReplayWorkshop.tsx](../../frontend/src/pages/AgentAudit/components/PocReplayWorkshop.tsx)、[VariantSweepDialog.tsx](../../frontend/src/pages/AgentAudit/components/VariantSweepDialog.tsx)、[AttackSurfaceDriftPanel.tsx](../../frontend/src/pages/AgentAudit/components/AttackSurfaceDriftPanel.tsx)、[RoleModelRoutingCard.tsx](../../frontend/src/components/settings/RoleModelRoutingCard.tsx) | 源码高亮抽屉、多轮 Copilot 抽屉、沙箱/HTTP 重放与回归 PR 包工坊、变体狩猎弹窗、跨轮次攻击面漂移面板与 6 角色模型路由配置 |
+| v12 遥测、基准与运维 | [TelemetryHeatmapPanel.tsx](../../frontend/src/pages/AgentAudit/components/TelemetryHeatmapPanel.tsx)、[BenchmarkLab.tsx](../../frontend/src/pages/BenchmarkLab.tsx)、[EngineDoctorPanel.tsx](../../frontend/src/components/system/EngineDoctorPanel.tsx)、[shared/api/observabilityLab.ts](../../frontend/src/shared/api/observabilityLab.ts) | 懒加载成本/慢工具热力图面板、`/benchmark-lab` 双模实验室页面、托管沙箱计数与一键 GC 清理 CTA |
 | 验证与调试视图 | [VerificationPacketCard.tsx](../../frontend/src/pages/AgentAudit/components/VerificationPacketCard.tsx)、[components/](../../frontend/src/pages/AgentAudit/components/) | 静态模板/沙箱实证分流展示与 `sandbox_provenance`、`AttackPathGraph`、`LiveTrace`、`FindingsPanel`、`SurfacePanel`、`SignalsPanel`、`SteeringBar`、`ReportExportDialog` |
 | 状态与流同步 | [hooks/useAgentAuditState.ts](../../frontend/src/pages/AgentAudit/hooks/useAgentAuditState.ts) | REST 分页拉取、SSE 订阅补齐、focus/visibility 与 10s 轮询自愈、`run_started_at` 重连 |
 | 新建任务表单 | [CreateAgentTaskDialog.tsx](../../frontend/src/components/agent/CreateAgentTaskDialog.tsx)、[AgentEngineOptions.tsx](../../frontend/src/components/agent/AgentEngineOptions.tsx) | 审计深度、预设提示词模板、默认 `concurrency=2` / `budget=0` / `timeout=0` / `autoResume=true` |
@@ -578,27 +671,46 @@ cd backend && DOCKER_HOST=unix:///Users/6wyndoiin/.docker/run/docker.sock ./.ven
   tests/audit_engine/test_v11_deep_sandbox_and_gosec.py \
   tests/test_v11_cli_and_mcp.py \
   tests/test_route_matrix_and_mcp.py -q
+
+# 6. 后端 v12 核心回归测试（Wave 12A–12C，含真实离线 Docker GC / 硬化 / Hybrid Joern / 遥测与基准）
+cd backend && DOCKER_HOST=unix:///Users/6wyndoiin/.docker/run/docker.sock ./.venv/bin/pytest -v -rs \
+  tests/test_v12_telemetry_and_benchmark_lab.py \
+  tests/audit_engine/test_v12_sandbox_timeout_and_resume.py \
+  tests/audit_engine/test_v12_slice_memory_and_batching.py \
+  tests/audit_engine/test_v12_sandbox_gc.py \
+  tests/audit_engine/test_v12_sandbox_hardening.py \
+  tests/audit_engine/test_v12_prompt_poisoning_defense.py \
+  tests/audit_engine/test_v12_cross_service_and_auth_poc.py \
+  tests/audit_engine/test_v12_hybrid_joern.py \
+  tests/test_ruff_ci.py
+
+# 7. 手动体检并回收孤儿托管沙箱容器/卷（严格跳过未标记容器与活跃任务）
+python3 scripts/shadowlens_cli.py doctor --local --cleanup-sandboxes
 ```
 
 ---
 
-## 10. v10 vs v11 实测对照成绩单（Wave 5 & Wave 11D）
+## 10. v10 vs v11 vs v12 实测对照成绩单（Wave 5 / 11D / 12C）
 
-以下数据全部来自真实 Docker 离线沙箱（`deepaudit/sandbox-base:latest` / `deepaudit/sandbox-jvm-go:latest`，`network_mode="none"`）与本地实时 LLM（`nvidia-spark/qwen4-35b-a3b`，`max_concurrency=2`）端到端实测记录，无任何推算或虚构数值：
+以下数据全部来自真实 Docker 离线沙箱（`deepaudit/sandbox-base:latest` / `deepaudit/sandbox-jvm-go:latest` / `deepaudit/sandbox-deep:latest`，`network_mode="none"`）与本地实时 LLM（`nvidia-spark/qwen4-35b-a3b`，`max_concurrency=2`）端到端实测记录，无任何推算或虚构数值：
 
-### 10.1 端到端审计实测对照（v10 基线 vs v11 Wave 11D）
+### 10.1 端到端审计实测对照（v10 基线 vs v11 Wave 11D vs v12 Wave 12C）
 
-| 靶场 / 版本 | Task ID | 状态 / 切片 (`skipped_scope`) | 有效发现 (活跃/总行) | PoC / 步骤 / `dataflow_path` | 动态验证 / 静态模板 | `tier_c` 伪造 `poc_output` | 双 Critic 共识 / 仲裁 | 安全记忆命中 / 持久化 | 基线 SAST 耗时 / 错误 | BizLogic 异常 | 耗时 / Token 消耗 |
+| 靶场 / 版本 | Task ID | 状态 / 切片 (`skipped_scope` / `skipped_memory`) | 有效发现 (活跃/总行) | PoC / 步骤 / `dataflow_path` | 动态验证 / 静态模板 | `tier_c` 伪造 `poc_output` | 双 Critic 共识 / 仲裁 | 安全记忆命中 / 持久化 | 基线 SAST / Hybrid Joern | 投毒告警 / 托管残留 | 耗时 / Token 消耗 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `v10-python-fastapi` (**v10**) | `aad9fc1f` | `partial` (`5/6`, 1 `skipped_budget`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `3 tier_a_poc` / `0` | `0` | N/A | N/A | `2,487ms` / `0` | N/A | `672.9s` / `739,095` |
-| `v10-python-fastapi` (**v11 Run 1 冷启动**) | `41c6559f` | **`completed`** (`5/6`, `1 skipped_scope`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `3 tier_a_poc` / `0` | `0` | **`3/3` 共识** / `0` | `0` 命中 / **`15` 写入** | `1,880ms` / `0` | `1` (`CWE-841`) | `586.8s` / `724,402` |
-| `v10-python-fastapi` (**v11 Run 2 记忆命中**) | `99d6cf9c` | **`completed`** (`5/6`, `1 skipped_scope`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `2 tier_a_poc + 1 tier_b_script` / `0` | `0` | **`3/3` 共识** / `0` | **`15` 命中 (`5` 文件)** / `15` 写入 | `2,144ms` / `0` | `1` (`CWE-841`) | **`535.8s` (`-51.0s`)** / `741,472` |
-| `v10-go-enterprise` (**v10**) | `f0ea8e58` | `completed` (`3/3`, `0`) | `4/4` (H:1, M:2, L:1; 0 FP) | `4/4` / `4/4` / `4/4` | `3 tier_a_poc + 1 tier_b_script` / `0` | `0` | N/A | N/A | `131,949ms` / **`gosec timed out`** (`0` gosec) | N/A | `1,194.2s` / `1,610,397` |
-| `v10-go-enterprise` (**v11**) | `c088add0` | **`completed`** (`4/4`, `0`) | **`5/5`** (H:3, M:2; 漏斗拒 2 FP) | `5/5` / `5/5` / `5/5` | `4 tier_a_poc + 1 tier_b_script` / `0` | `0` | **`4` 评估 (`3` 共识, `1` 升级仲裁)** | `0` 命中 / **`13` 写入** | **`8,605ms` (`15.3x` 提速)** / **`0` 错误 (`5` gosec)** | **`4`** (`2` IDOR + `2` 漏鉴权) | `1,392.5s` / `1,824,865` |
-| `RuoYi v4.8.4` (**v9 基线**) | `7176001c` | `partial` (`58/58`) | `16/18` (M:4, L:12; 2 FP) | `0/18` / `0/18` / `0/18` | `0` / `0` | `0` | N/A | N/A | `30` 沙箱 404 | N/A | — / `20,447,355` |
-| `RuoYi v4.8.4` (**v10 Round 0 快照**) | `e084a7c6` | Round 0 P0/P1 完成 (`31/56`, 注¹) | `11/11` (M:4, L:7; 0 FP) | `11/11` / `11/11` / `11/11` | `9 tier_b_script` / `2 tier_c_static` | `0` | N/A | N/A | `0` 沙箱 404 | N/A | — / `14,370,278` |
+| `v10-python-fastapi` (**v10**) | `aad9fc1f` | `partial` (`5/6`, `1 skipped_budget`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `3 tier_a_poc` / `0` | `0` | N/A | N/A | `2,487ms` / N/A | N/A / N/A | `672.9s` / `739,095` |
+| `v10-python-fastapi` (**v11 Run 1 冷启动**) | `41c6559f` | **`completed`** (`5/6`, `1 scope / 0 mem`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `3 tier_a_poc` / `0` | `0` | **`3/3` 共识** / `0` | `0` 命中 / **`15` 写入** | `1,880ms` / N/A | N/A / N/A | `586.8s` / `724,402` |
+| `v10-python-fastapi` (**v11 Run 2 函数记忆**) | `99d6cf9c` | **`completed`** (`5/6`, `1 scope / 0 mem`) | `3/3` (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | `2 tier_a_poc + 1 tier_b_script` / `0` | `0` | **`3/3` 共识** / `0` | **`15` 命中 (`5` 文件)** / `15` 写入 | `2,144ms` / N/A | N/A / N/A | **`535.8s` (`-51.0s`)** / `741,472` |
+| `v10-python-fastapi` (**v12 Run 1 真冷启动**) | `56626157` | **`completed`** (`5/6`, `1 scope / 0 mem`) | **`3/3`** (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | **`3 tier_a_poc`** / `0` | `0` | **`4` 评估**（滤除 1 候选） | `0` 命中 / **`18` 函数 + `5` 切片写入** | SAST 0 错 / **Joern `3` 切片 `11,996ms`** | **`0` / `0` 容 `0` 卷** | `868.2s` / `992,818` |
+| `v10-python-fastapi` (**v12 Run 2 切片记忆复用**) | `8842b927` | **`completed`** (`5/6`, `1 scope` / **`1 mem`**) | **`3/3`** (C:1, H:2; 0 FP) | `3/3` / `3/3` / `3/3` | **`3 tier_a_poc`** / `0` | `0` | **`3/3` 共识** / `0` | **`18` 函数 (`7` 文件) + `1` 切片 (`0ms` 还原 `CWE-22`)** | SAST 0 错 / **Joern `3` 切片 `11,136ms`** | **`0` / `0` 容 `0` 卷** | `936.0s` (注²) / **`695,172` (`-30.0%`)** |
+| `v10-go-enterprise` (**v10**) | `f0ea8e58` | `completed` (`3/3`, `0`) | `4/4` (H:1, M:2, L:1; 0 FP) | `4/4` / `4/4` / `4/4` | `3 tier_a_poc + 1 tier_b_script` / `0` | `0` | N/A | N/A | `131,949ms` / **`gosec timed out`** (`0` gosec) | N/A / N/A | `1,194.2s` / `1,610,397` |
+| `v10-go-enterprise` (**v11**) | `c088add0` | **`completed`** (`4/4`, `0`) | **`5/5`** (H:3, M:2; 漏斗拒 2 FP) | `5/5` / `5/5` / `5/5` | `4 tier_a_poc + 1 tier_b_script` / `0` | `0` | **`4` 评估 (`3` 共识, `1` 升级仲裁)** | `0` 命中 / **`13` 写入** | **`8,605ms` (`15.3x` 提速)** / **`0` 错误 (`5` gosec)** | N/A / N/A | `1,392.5s` / `1,824,865` |
+| `RuoYi v4.8.4` (**v9 基线**) | `7176001c` | `partial` (`58/58`) | `16/18` (M:4, L:12; 2 FP) | `0/18` / `0/18` / `0/18` | `0` / `0` | `0` | N/A | N/A | `30` 沙箱 404 | N/A / N/A | — / `20,447,355` |
+| `RuoYi v4.8.4` (**v10 Round 0 快照**) | `e084a7c6` | Round 0 P0/P1 完成 (`31/56`, 注¹) | `11/11` (M:4, L:7; 0 FP) | `11/11` / `11/11` / `11/11` | `9 tier_b_script` / `2 tier_c_static` | `0` | N/A | N/A | `0` 沙箱 404 | N/A / N/A | — / `14,370,278` |
 
-> **注¹**：Wave 5 `RuoYi v4.8.4` v10（`e084a7c6`）Round 0 已跑通 31 个 P0/P1 切片与 9 条 Java 动态验证，随后因 P2 裁剪误标 `skipped_budget` 触发续跑而手动取消；Wave 11A 的 `skipped_scope` 修复已在 `v10-python-fastapi` Run 1（`41c6559f`）与 Run 2（`99d6cf9c`）上实测闭环（均以 `5/6` 切片、`1 skipped_scope` 准确收口为 `completed`）。所有 v11 实测任务 `sandbox_404_count` 均为 `0`，Reachable SCA 摘要字段（`reachable_cves_count` / `imported_only_cves_count` / `unreachable_cves_count`）均在 `repo_stats.recon_model` 正常落盘。
+> **注¹**：Wave 5 `RuoYi v4.8.4` v10（`e084a7c6`）Round 0 已跑通 31 个 P0/P1 切片与 9 条 Java 动态验证，随后因 P2 裁剪误标 `skipped_budget` 触发续跑而手动取消；Wave 11A 的 `skipped_scope` 修复已在 `v10-python-fastapi` v11/v12 实测任务中完整闭环（均准确收口为 `completed`）。所有 v11/v12 实测任务 `sandbox_404_count` 均为 `0`，Reachable SCA 摘要字段均正常落盘。
+>
+> **注²**：v12 实测中，Run 2（`8842b927`）较真冷启动 Run 1（`56626157`）在保持 **`3/3` 全召回**（`CWE-78` Critical、`CWE-22` High、`CWE-89` High，全部 `tier_a_poc` 动态验证）的前提下，**总 Token 下降 `297,646`（`-30.0%`，单漏洞成本由 `330.9k` 降至 `231.7k`）**，Hunting 阶段耗时由 `572.8s` 降至 `525.8s`，Critic 阶段耗时由 `833.0s` 降至 `633.5s`（`slice-traversal-download` 以 `0ms`/`0 tok` 从 `slice_audit_memory` 直接还原 `CWE-22`）。Run 2 总墙钟 `936.0s` 略高于 Run 1，系外部历史任务 `7176001c`（`RuoYi v4.8.4`）在 Run 2 Verification 阶段后台自动续跑并发争抢本地 `qwen4` 推理带宽所致；同时，Wave 12C 实测阶段成功捕获并根因修复了 `slice_memory.py` 的 `/Users` 大小写正则误伤 HTTP 路由 `/users/search` 与 `_record_slice_to_memory` 非 Fail-Closed 持久化缺陷，确保温启动零召回退化。
 
 ### 10.2 Wave 11B 交互式工作台端点实测验证（基于 `41c6559f` 与 `e084a7c6`）
 
@@ -612,3 +724,14 @@ cd backend && DOCKER_HOST=unix:///Users/6wyndoiin/.docker/run/docker.sock ./.ven
 | `POST /api/v1/agent-tasks/{id}/findings/{fid}/replay` | `mode="sandbox"` 隔离脚本重放 | `200` | `0.95s`，`exit_code=0`，`sandbox_provenance.network_mode="none"` |
 | `POST /api/v1/agent-tasks/{id}/findings/{fid}/regression-pack` | 生成回归测试 + `fix_diff` + PR Markdown | `200` | 产出 `1,577B` 单测、`891B` 补丁、`3,700B` PR 描述 |
 | `POST /api/v1/agent-tasks/e084a7c6/.../regression-pack` | `tier_c_static` 发现开启 `verify_in_sandbox=true` | `200` | `dual_proof_result=null`，安全阻断并说明 `tier_c_static` 不可送入沙箱执行 |
+
+### 10.3 Wave 12C 可观测性、双模基准实验室、Docker GC 与四主题真机 QA 实测验证
+
+| 验证项 / 端点 | 实测 HTTP / 状态 | 关键实测结果 |
+| :--- | :--- | :--- |
+| `POST /api/v1/benchmark-lab/run-offline` | `200` (`passed`) | **`753ms`** 完成 **`29/29`** 校验：25 例五语言调用链基准 `tp=20/fn=0/tn=5/fp=0`（`recall=1.0` / `precision=1.0` / `guard_precision=1.0`）+ 4/4 专项防御冒烟（`bizlogic_idor` `3ms`、`reachable_sca` `2ms`、`cross_service_bridges` `31ms`、`prompt_poisoning_defense` `1ms`） |
+| `GET /api/v1/benchmark-lab/runs` | `200` | 返回脱敏持久化历史列表（`max_history=30`，`running=false`，零宿主机路径/密钥泄露） |
+| `GET /api/v1/benchmark-lab/compare` | `200` | 严格 RBAC 聚合 `10` 个历史任务（`nvidia-spark/qwen4-35b-a3b`，`94` 有效发现、`7` 误报拦截、`dynamic_proof_rate=28.7%`） |
+| `GET /api/v1/agent-tasks/8842b927.../telemetry-heatmap` | `200` | 返回 `6` 阶段、`4` 角色、`6` 切片（标记 `slice-traversal-download` `reused_memory=true` / `0 tok`）、慢工具统计（`sandbox_exec` `p95=3,183ms`，`sandbox_http` `timeout_count=2`）与效率指标（`231.7k tok/finding`、`cache_hit_ratio=71.4%`、`estimated_tokens_saved=64,433`） |
+| `POST /api/v1/system/sandboxes/cleanup` + 任务残留核验 | `200` | `56626157` 与 `8842b927` 任务结束后自有托管容器/卷均 **`0/0`**；GC 清理接口在 `10` 个宿主机无关容器与运行中活跃任务 `7176001c` 共存时准确返回 `containers_removed=0, volumes_removed=0`，实现零误杀与活跃任务豁免 |
+| 真实 Chromium 4 主题 × 2 分辨率 QA | **`8/8 PASS`** | 覆盖 `nixie` / `tactical` / `arcade` / `daylight` × `1440x900` & `1280x800` 的 `TelemetryHeatmapPanel`、`StageBaselineView`（无告警隐藏 + 3 条投毒告警展示）、`/benchmark-lab`（Mode A/B）与 `/settings`（`EngineDoctorPanel` 托管计数 + 清理按钮），**`0` Console 错误、`0` Page 错误、`0` 水平溢出** |

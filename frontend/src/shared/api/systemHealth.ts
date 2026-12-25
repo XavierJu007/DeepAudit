@@ -14,6 +14,8 @@ export interface DockerRuntimeHealth {
   mem_total_bytes: number | null;
   cpus: number | null;
   error: string | null;
+  managed_containers?: number;
+  managed_volumes?: number;
 }
 
 export interface SandboxProfileHealth {
@@ -76,6 +78,8 @@ export interface RuntimeHealthReport {
   checked_at: string;
   overall_status: OverallRuntimeStatus;
   docker: DockerRuntimeHealth;
+  managed_containers?: number;
+  managed_volumes?: number;
   sandbox_profiles: SandboxProfileHealth[];
   cli_tools: CliToolHealth[];
   extension_pack: ExtensionPackHealth;

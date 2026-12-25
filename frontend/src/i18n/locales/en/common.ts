@@ -329,5 +329,6 @@ export default {
   "chooseFile": "Choose file",
   "dropFileOrClick": "Click to choose or drop a file",
   "clearFile": "Clear selected file",
-  "noFileSelected": "No file selected"
+  "noFileSelected": "No file selected",
+  "benchmarkLab": "Benchmark Lab"
 };

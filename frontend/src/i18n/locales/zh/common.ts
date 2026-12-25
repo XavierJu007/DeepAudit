@@ -329,5 +329,6 @@ export default {
   "chooseFile": "选择文件",
   "dropFileOrClick": "点击选择或拖放文件",
   "clearFile": "清除已选文件",
-  "noFileSelected": "未选择文件"
+  "noFileSelected": "未选择文件",
+  "benchmarkLab": "基准评测实验室"
 };

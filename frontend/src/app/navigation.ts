@@ -60,6 +60,12 @@ const entries = [
     visible: true,
   },
   {
+    titleKey: "common:benchmarkLab",
+    path: "/benchmark-lab",
+    page: "BenchmarkLab",
+    visible: true,
+  },
+  {
     titleKey: "common:personalSettings",
     path: "/settings",
     page: "Settings",

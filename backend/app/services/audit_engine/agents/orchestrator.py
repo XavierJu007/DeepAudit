@@ -1829,6 +1829,13 @@ class AuditOrchestrator:
                 and bool(raw.get("hard_gate_passed"))
             ]
             validated_findings = slice_memory.validate_cached_slice_findings(slice_findings)
+            if len(validated_findings) != len(slice_findings):
+                await self._warn(
+                    f"Skipping slice memory write for {slice_.slice_id}: "
+                    f"validation dropped {len(slice_findings) - len(validated_findings)} of "
+                    f"{len(slice_findings)} findings"
+                )
+                return
             summary = (agent_node.result_summary if agent_node is not None else "") or ""
             await asyncio.to_thread(
                 ProjectSecurityMemory().record_verified_slice,

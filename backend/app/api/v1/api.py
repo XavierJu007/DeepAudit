@@ -8,6 +8,7 @@ from app.api.v1.endpoints import (
     config,
     database,
     members,
+    observability_lab,
     patch_verification,
     projects,
     prompts,
@@ -40,6 +41,7 @@ api_router.include_router(rules.router, prefix="/rules", tags=["rules"])
 api_router.include_router(vuln_db.router, prefix="/vuln-db", tags=["vuln-db"])
 api_router.include_router(agent_tasks.router, prefix="/agent-tasks", tags=["agent-tasks"])
 api_router.include_router(research_workbench.router, prefix="/agent-tasks", tags=["agent-tasks"])
+api_router.include_router(observability_lab.router, tags=["observability-lab"])
 api_router.include_router(ssh_keys.router, prefix="/ssh-keys", tags=["ssh-keys"])
 api_router.include_router(audit_logs.router, prefix="/audit-logs", tags=["audit-logs"])
 api_router.include_router(system_health.router, prefix="/system", tags=["system"])

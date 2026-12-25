@@ -23,6 +23,7 @@ const pages = {
   Account: lazy(() => import("@/pages/Account")),
   AuditRules: lazy(() => import("@/pages/AuditRules")),
   PromptManager: lazy(() => import("@/pages/PromptManager")),
+  BenchmarkLab: lazy(() => import("@/pages/BenchmarkLab")),
 };
 
 const routes: RouteConfig[] = routeMetadata.map(({ page, ...route }) => {

@@ -23,6 +23,7 @@ import {
   Shield,
   MessageSquare,
   Bot,
+  FlaskConical,
   Scale,
   Search,
   ArrowUpRight,
@@ -79,6 +80,10 @@ const routeIconConfig: Record<
   "/prompts": {
     pixel: "message",
     fallback: <MessageSquare className="h-[18px] w-[18px]" />,
+  },
+  "/benchmark-lab": {
+    pixel: "target",
+    fallback: <FlaskConical className="h-[18px] w-[18px]" />,
   },
   "/settings": {
     pixel: "settings",

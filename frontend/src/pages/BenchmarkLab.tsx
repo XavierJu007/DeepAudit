@@ -1,0 +1,1014 @@
+import axios from "axios";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import {
+  AlertTriangle,
+  FlaskConical,
+  Gauge,
+  GitCompare,
+  Loader2,
+  Play,
+  RefreshCw,
+} from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
+import { api as databaseApi } from "@/shared/api/database";
+import {
+  getBenchmarkComparison,
+  getBenchmarkLabRuns,
+  runOfflineBenchmark,
+  type BenchmarkComparisonResponse,
+  type OfflineBenchmarkRun,
+} from "@/shared/api/observabilityLab";
+import type { Project } from "@/shared/types";
+import { cn } from "@/shared/utils/utils";
+
+const PREFERRED_LANG_ORDER = ["go", "java", "php", "python", "typescript"];
+
+function formatPct(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  const pct = value <= 1 && value >= 0 ? value * 100 : value;
+  return `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+}
+
+function ratioToWidth(value: number | null | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  const pct = value <= 1 && value >= 0 ? value * 100 : value;
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+function formatCompactTokens(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "—";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
+  return Math.round(value).toLocaleString();
+}
+
+function formatDurationMs(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const totalSec = Math.floor(sec);
+  const min = Math.floor(totalSec / 60);
+  return `${min}m ${totalSec % 60}s`;
+}
+
+function formatTimestamp(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleString();
+}
+
+function displayLanguageName(lang: string): string {
+  const norm = lang.trim().toLowerCase();
+  switch (norm) {
+    case "go":
+      return "Go";
+    case "java":
+      return "Java";
+    case "php":
+      return "PHP";
+    case "python":
+      return "Python";
+    case "typescript":
+    case "ts":
+    case "node":
+      return "TypeScript";
+    default:
+      return lang;
+  }
+}
+
+function extractApiError(error: unknown, fallback: string): string {
+  if (axios.isAxiosError(error)) {
+    const detail = error.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail.trim();
+  }
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  return fallback;
+}
+
+export default function BenchmarkLabPage() {
+  const { t: translate } = useTranslation();
+
+  // Mode A state (Offline Deterministic Benchmark)
+  const [runs, setRuns] = useState<OfflineBenchmarkRun[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [loadingRuns, setLoadingRuns] = useState(true);
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [runningBenchmark, setRunningBenchmark] = useState(false);
+
+  // Mode B state (Model / Prompt A/B Comparison)
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState<string>("");
+  const [comparison, setComparison] = useState<BenchmarkComparisonResponse | null>(null);
+  const [loadingCompare, setLoadingCompare] = useState(true);
+  const [compareError, setCompareError] = useState<string | null>(null);
+
+  const loadRuns = useCallback(async () => {
+    setLoadingRuns(true);
+    setRunsError(null);
+    try {
+      const data = await getBenchmarkLabRuns();
+      const list = Array.isArray(data?.runs) ? data.runs : [];
+      setRuns(list);
+      setSelectedRunId((prev) => {
+        if (prev && list.some((r) => r.run_id === prev)) return prev;
+        return list[0]?.run_id ?? null;
+      });
+    } catch (err) {
+      setRunsError(
+        extractApiError(
+          err,
+          translate("agent:benchmarkLoadRunsFailed", {
+            defaultValue: "无法加载离线基准历史记录",
+          }),
+        ),
+      );
+    } finally {
+      setLoadingRuns(false);
+    }
+  }, [translate]);
+
+  const loadComparison = useCallback(
+    async (targetProjectId: string) => {
+      setLoadingCompare(true);
+      setCompareError(null);
+      try {
+        const res = await getBenchmarkComparison(
+          targetProjectId ? { project_id: targetProjectId } : undefined,
+        );
+        setComparison(res);
+      } catch (err) {
+        setCompareError(
+          extractApiError(
+            err,
+            translate("agent:benchmarkLoadCompareFailed", {
+              defaultValue: "无法加载模型 / Prompt 对比数据",
+            }),
+          ),
+        );
+      } finally {
+        setLoadingCompare(false);
+      }
+    },
+    [translate],
+  );
+
+  useEffect(() => {
+    void loadRuns();
+  }, [loadRuns]);
+
+  useEffect(() => {
+    void loadComparison(projectId);
+  }, [loadComparison, projectId]);
+
+  useEffect(() => {
+    let active = true;
+    databaseApi
+      .getProjects({ limit: 100 })
+      .then((list) => {
+        if (active && Array.isArray(list)) {
+          setProjects(list);
+        }
+      })
+      .catch(() => {
+        // Non-critical filter list; allow global comparison without failing page
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRunOfflineBenchmark = async () => {
+    if (runningBenchmark) return;
+    setRunningBenchmark(true);
+    setRunsError(null);
+    try {
+      const run = await runOfflineBenchmark();
+      setRuns((prev) => [run, ...prev.filter((item) => item.run_id !== run.run_id)]);
+      setSelectedRunId(run.run_id);
+      toast.success(
+        translate("agent:benchmarkRunSuccess", {
+          recall: formatPct(run.call_chain.recall),
+          precision: formatPct(run.call_chain.precision),
+          defaultValue: "离线基准评测完成（召回 {{recall}} · 精确 {{precision}}）",
+        }),
+      );
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 409) {
+        const busyMsg = translate("agent:benchmarkAlreadyRunning", {
+          defaultValue: "已有离线基准评测任务正在运行，请稍后刷新。",
+        });
+        setRunsError(busyMsg);
+        toast.warning(busyMsg);
+      } else {
+        const msg = extractApiError(
+          err,
+          translate("agent:benchmarkRunFailed", { defaultValue: "离线基准评测执行失败" }),
+        );
+        setRunsError(msg);
+        toast.error(msg);
+      }
+    } finally {
+      setRunningBenchmark(false);
+    }
+  };
+
+  const activeRun = useMemo(() => {
+    if (runs.length === 0) return null;
+    if (selectedRunId) {
+      return runs.find((r) => r.run_id === selectedRunId) ?? runs[0];
+    }
+    return runs[0];
+  }, [runs, selectedRunId]);
+
+  const sortedLanguages = useMemo(() => {
+    const perLanguage = activeRun?.call_chain?.per_language;
+    if (!perLanguage) return [];
+    const entries = Object.entries(perLanguage);
+    return entries.sort(([a], [b]) => {
+      const ia = PREFERRED_LANG_ORDER.indexOf(a.toLowerCase());
+      const ib = PREFERRED_LANG_ORDER.indexOf(b.toLowerCase());
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
+  }, [activeRun]);
+
+  const smokeLabel = useCallback(
+    (idOrName: string, fallbackName?: string): string => {
+      const norm = idOrName.trim().toLowerCase();
+      if (norm.includes("biz") || norm.includes("business") || norm.includes("idor")) {
+        return translate("agent:benchmarkSmokeBizLogic", { defaultValue: "业务逻辑 / IDOR" });
+      }
+      if (norm.includes("sca") || norm.includes("reachable")) {
+        return translate("agent:benchmarkSmokeReachableSca", { defaultValue: "可达依赖 SCA" });
+      }
+      if (norm.includes("cross") || norm.includes("rpc") || norm.includes("service")) {
+        return translate("agent:benchmarkSmokeCrossService", { defaultValue: "跨服务调用桥" });
+      }
+      if (norm.includes("poison") || norm.includes("prompt")) {
+        return translate("agent:benchmarkSmokeAntiPoisoning", { defaultValue: "防提示词投毒" });
+      }
+      return fallbackName || idOrName;
+    },
+    [translate],
+  );
+
+  const projectOptions = useMemo(
+    () => [
+      {
+        value: "",
+        label: translate("agent:benchmarkAllProjects", { defaultValue: "全部有权访问项目" }),
+      },
+      ...projects.map((proj) => ({
+        value: proj.id,
+        label: proj.name,
+      })),
+    ],
+    [projects, translate],
+  );
+
+  return (
+    <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
+      <div className="absolute inset-0 cyber-grid-subtle pointer-events-none" />
+
+      <div className="relative z-10 max-w-6xl space-y-6">
+        {/* Header */}
+        <header className="space-y-1.5 max-md:pl-14">
+          <div className="flex items-center gap-2.5">
+            <FlaskConical className="w-5 h-5 text-primary shrink-0" />
+            <h1 className="text-xl font-semibold tracking-tight text-foreground">
+              {translate("common:benchmarkLab", { defaultValue: "基准评测实验室" })}
+            </h1>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {translate("agent:benchmarkLabSubtitle", {
+              defaultValue:
+                "离线确定性多语言基准回归评测，以及历史审计任务的模型与 Prompt A/B 效果对比。",
+            })}
+          </p>
+        </header>
+
+        {/* Dual-Mode Hairline Tabs */}
+        <Tabs defaultValue="offline" className="w-full">
+          <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border bg-transparent p-0 h-auto rounded-none mb-6">
+            <TabsTrigger
+              value="offline"
+              className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
+            >
+              <Gauge className="w-3.5 h-3.5" />
+              {translate("agent:benchmarkTabOffline", { defaultValue: "离线确定性基准" })}
+            </TabsTrigger>
+            <TabsTrigger
+              value="compare"
+              className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
+            >
+              <GitCompare className="w-3.5 h-3.5" />
+              {translate("agent:benchmarkTabCompare", { defaultValue: "模型 / Prompt A/B 对比" })}
+            </TabsTrigger>
+          </TabsList>
+
+          {/* ================= TAB 1: Mode A Offline Deterministic Benchmark ================= */}
+          <TabsContent value="offline" className="space-y-6">
+            {/* Action strip */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-4">
+              <div className="space-y-0.5">
+                <h2 className="text-sm font-semibold text-foreground">
+                  {translate("agent:benchmarkOfflineHeading", {
+                    defaultValue: "多语言调用链与核心防御回归套件",
+                  })}
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  {translate("agent:benchmarkOfflineDesc", {
+                    defaultValue:
+                      "一键执行 25 例 Go/Java/PHP/Python/TypeScript 确定性污点链路基准与业务逻辑、SCA、跨服务、防投毒冒烟校验。",
+                  })}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loadingRuns || runningBenchmark}
+                  onClick={() => void loadRuns()}
+                  className="cyber-btn-ghost h-8"
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5 mr-1.5", loadingRuns && "motion-safe:animate-spin")}
+                  />
+                  {translate("common:refresh", { defaultValue: "刷新" })}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={runningBenchmark}
+                  onClick={() => void handleRunOfflineBenchmark()}
+                  className="h-8 border border-primary/60 bg-primary/15 text-primary hover:bg-primary/25 font-mono text-xs"
+                >
+                  {runningBenchmark ? (
+                    <Loader2 className="h-3.5 w-3.5 mr-1.5 motion-safe:animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5 mr-1.5" />
+                  )}
+                  {runningBenchmark
+                    ? translate("agent:benchmarkRunningOffline", { defaultValue: "评测运行中…" })
+                    : translate("agent:benchmarkRunOfflineBtn", { defaultValue: "运行基准评测" })}
+                </Button>
+              </div>
+            </div>
+
+            {runsError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 border-l-2 border-destructive bg-surface-sunken/70 px-3.5 py-2.5 text-xs text-destructive"
+              >
+                <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                <span>{runsError}</span>
+              </div>
+            )}
+
+            {loadingRuns && runs.length === 0 ? (
+              <div
+                role="status"
+                className="flex items-center gap-2 py-10 text-xs text-muted-foreground"
+              >
+                <Loader2 className="size-4 motion-safe:animate-spin" />
+                <span>{translate("common:loading", { defaultValue: "加载中…" })}</span>
+              </div>
+            ) : !activeRun ? (
+              <div className="border-y border-border/60 py-10 text-center space-y-2">
+                <p className="text-sm font-medium text-foreground">
+                  {translate("agent:benchmarkNoRunsYet", {
+                    defaultValue: "尚未运行离线基准评测",
+                  })}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {translate("agent:benchmarkNoRunsHint", {
+                    defaultValue: "点击右上角「运行基准评测」按钮以生成首份多语言精度与冒烟报告。",
+                  })}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {/* Active Run KPI Strip */}
+                <dl className="grid grid-cols-2 divide-y divide-border/50 border-y border-border/60 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+                  <div className="py-3.5 sm:pr-4">
+                    <dt className="text-[11px] text-muted-foreground">
+                      {translate("agent:benchmarkKpiRecall", { defaultValue: "召回率 (Recall)" })}
+                    </dt>
+                    <dd
+                      className={cn(
+                        "mt-1 font-mono text-2xl font-semibold tabular-nums",
+                        activeRun.call_chain.recall >= 0.9 ? "text-success" : "text-warning",
+                      )}
+                    >
+                      {formatPct(activeRun.call_chain.recall)}
+                    </dd>
+                    <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      TP {activeRun.call_chain.tp} / FN {activeRun.call_chain.fn}
+                    </p>
+                  </div>
+
+                  <div className="py-3.5 sm:px-4">
+                    <dt className="text-[11px] text-muted-foreground">
+                      {translate("agent:benchmarkKpiPrecision", {
+                        defaultValue: "精确率 (Precision)",
+                      })}
+                    </dt>
+                    <dd
+                      className={cn(
+                        "mt-1 font-mono text-2xl font-semibold tabular-nums",
+                        activeRun.call_chain.precision >= 0.9 ? "text-success" : "text-warning",
+                      )}
+                    >
+                      {formatPct(activeRun.call_chain.precision)}
+                    </dd>
+                    <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      FP {activeRun.call_chain.fp}
+                    </p>
+                  </div>
+
+                  <div className="py-3.5 sm:px-4">
+                    <dt className="text-[11px] text-muted-foreground">
+                      {translate("agent:benchmarkKpiGuard", {
+                        defaultValue: "守卫识别率 (Guard)",
+                      })}
+                    </dt>
+                    <dd
+                      className={cn(
+                        "mt-1 font-mono text-2xl font-semibold tabular-nums",
+                        activeRun.call_chain.guard_precision >= 0.9 ? "text-primary" : "text-warning",
+                      )}
+                    >
+                      {formatPct(activeRun.call_chain.guard_precision)}
+                    </dd>
+                    <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      TN {activeRun.call_chain.tn} / FP {activeRun.call_chain.fp}
+                    </p>
+                  </div>
+
+                  <div className="py-3.5 sm:pl-4">
+                    <dt className="text-[11px] text-muted-foreground">
+                      {translate("agent:benchmarkKpiSuiteStatus", {
+                        defaultValue: "套件状态与耗时",
+                      })}
+                    </dt>
+                    <dd className="mt-1 flex items-center gap-2 font-mono text-lg font-semibold">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "size-2 shrink-0 rounded-full",
+                          activeRun.summary.all_passed ? "bg-success" : "bg-severity-critical",
+                        )}
+                      />
+                      <span
+                        className={
+                          activeRun.summary.all_passed ? "text-success" : "text-severity-critical"
+                        }
+                      >
+                        {activeRun.summary.all_passed
+                          ? translate("agent:benchmarkStatusPass", { defaultValue: "PASS" })
+                          : translate("agent:benchmarkStatusFail", { defaultValue: "FAIL" })}
+                      </span>
+                    </dd>
+                    <p className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {activeRun.call_chain.total_cases}{" "}
+                      {translate("agent:benchmarkCasesUnit", { defaultValue: "用例" })} ·{" "}
+                      {formatDurationMs(activeRun.duration_ms)}
+                    </p>
+                  </div>
+                </dl>
+
+                {/* Per-Language Recall / Precision / Guard Horizontal Bars */}
+                <section className="space-y-3">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">
+                      {translate("agent:benchmarkPerLanguageTitle", {
+                        defaultValue: "分语言召回 / 精确 / 守卫准确率",
+                      })}
+                    </h3>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {formatTimestamp(activeRun.created_at)}
+                    </span>
+                  </div>
+
+                  <ul className="divide-y divide-border/50 border-y border-border/60">
+                    {sortedLanguages.map(([lang, stats]) => (
+                      <li
+                        key={lang}
+                        data-benchmark-lang={lang.toLowerCase()}
+                        className="py-3 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <span className="font-mono text-xs font-semibold text-foreground">
+                            {displayLanguageName(lang)}
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                            TP {stats.tp} · TN {stats.tn} · FP {stats.fp} · FN {stats.fn}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="space-y-1">
+                            <div className="flex items-baseline justify-between text-[11px]">
+                              <span className="text-muted-foreground">
+                                {translate("agent:benchmarkMetricRecall", { defaultValue: "Recall" })}
+                              </span>
+                              <span className="font-mono tabular-nums text-foreground">
+                                {formatPct(stats.recall)}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden bg-border/40">
+                              <div
+                                className="h-full bg-primary/80"
+                                style={{ width: `${ratioToWidth(stats.recall)}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-baseline justify-between text-[11px]">
+                              <span className="text-muted-foreground">
+                                {translate("agent:benchmarkMetricPrecision", {
+                                  defaultValue: "Precision",
+                                })}
+                              </span>
+                              <span className="font-mono tabular-nums text-foreground">
+                                {formatPct(stats.precision)}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden bg-border/40">
+                              <div
+                                className="h-full bg-success/85"
+                                style={{ width: `${ratioToWidth(stats.precision)}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-baseline justify-between text-[11px]">
+                              <span className="text-muted-foreground">
+                                {translate("agent:benchmarkMetricGuard", { defaultValue: "Guard" })}
+                              </span>
+                              <span className="font-mono tabular-nums text-foreground">
+                                {formatPct(stats.guard_precision)}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden bg-border/40">
+                              <div
+                                className="h-full bg-chart-2/85"
+                                style={{ width: `${ratioToWidth(stats.guard_precision)}%` }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+
+                {/* Smoke Assertions Strip */}
+                {Array.isArray(activeRun.smoke_checks) && activeRun.smoke_checks.length > 0 && (
+                  <section className="space-y-2.5">
+                    <h3 className="text-sm font-semibold text-foreground">
+                      {translate("agent:benchmarkSmokeChecksTitle", {
+                        defaultValue: "专项防御与分析冒烟校验",
+                      })}
+                    </h3>
+                    <div className="grid grid-cols-1 divide-y divide-border/50 border-y border-border/60 sm:grid-cols-2 lg:grid-cols-4 sm:divide-x sm:divide-y-0">
+                      {activeRun.smoke_checks.map((check) => (
+                        <div
+                          key={check.id || check.name}
+                          data-smoke-check={check.id || check.name}
+                          data-smoke-passed={check.passed ? "true" : "false"}
+                          className="py-3 sm:px-4 sm:first:pl-0 sm:last:pr-0 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-foreground truncate">
+                              {smokeLabel(check.id || check.name, check.name)}
+                            </span>
+                            <span
+                              className={cn(
+                                "inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-semibold",
+                                check.passed ? "text-success" : "text-severity-critical",
+                              )}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  "size-1.5 rounded-full",
+                                  check.passed ? "bg-success" : "bg-severity-critical",
+                                )}
+                              />
+                              {check.passed
+                                ? translate("agent:benchmarkStatusPass", { defaultValue: "PASS" })
+                                : translate("agent:benchmarkStatusFail", { defaultValue: "FAIL" })}
+                            </span>
+                          </div>
+                          {check.detail && (
+                            <p className="text-[11px] text-muted-foreground line-clamp-2 break-words">
+                              {check.detail}
+                            </p>
+                          )}
+                          {typeof check.duration_ms === "number" && (
+                            <p className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                              {formatDurationMs(check.duration_ms)}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {/* Recent Run Trend Table */}
+                <section className="space-y-2.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">
+                      {translate("agent:benchmarkHistoryTitle", {
+                        defaultValue: "近期离线评测趋势",
+                      })}
+                    </h3>
+                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                      {runs.length}
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto border-y border-border/60">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-border/60 text-[11px] font-medium text-muted-foreground">
+                          <th scope="col" className="py-2 pr-3 font-medium whitespace-nowrap">
+                            {translate("agent:benchmarkColRunTime", { defaultValue: "运行时间" })}
+                          </th>
+                          <th scope="col" className="px-3 py-2 font-medium whitespace-nowrap">
+                            {translate("agent:benchmarkColStatus", { defaultValue: "状态" })}
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3 py-2 text-right font-medium whitespace-nowrap"
+                          >
+                            {translate("agent:benchmarkColCases", { defaultValue: "用例数" })}
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3 py-2 text-right font-medium whitespace-nowrap"
+                          >
+                            {translate("agent:benchmarkMetricRecall", { defaultValue: "Recall" })}
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3 py-2 text-right font-medium whitespace-nowrap"
+                          >
+                            {translate("agent:benchmarkMetricPrecision", {
+                              defaultValue: "Precision",
+                            })}
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3 py-2 text-right font-medium whitespace-nowrap"
+                          >
+                            {translate("agent:benchmarkMetricGuard", { defaultValue: "Guard" })}
+                          </th>
+                          <th
+                            scope="col"
+                            className="px-3 py-2 text-right font-medium whitespace-nowrap"
+                          >
+                            {translate("agent:benchmarkColSmoke", { defaultValue: "冒烟通过" })}
+                          </th>
+                          <th
+                            scope="col"
+                            className="py-2 pl-3 text-right font-medium whitespace-nowrap"
+                          >
+                            {translate("agent:benchmarkColRuntime", { defaultValue: "耗时" })}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/40">
+                        {runs.map((run) => {
+                          const smokeTotal =
+                            run.summary?.smoke_total ?? run.smoke_checks?.length ?? 0;
+                          const smokePassed =
+                            run.summary?.smoke_passed ??
+                            (run.smoke_checks ?? []).filter((s) => s.passed).length;
+                          const runPassed =
+                            run.summary?.all_passed ?? run.status === "passed";
+                          const isSelected = activeRun.run_id === run.run_id;
+                          return (
+                            <tr
+                              key={run.run_id}
+                              onClick={() => setSelectedRunId(run.run_id)}
+                              className={cn(
+                                "cursor-pointer transition-colors hover:bg-surface-hover/40",
+                                isSelected && "bg-surface-selected/50",
+                              )}
+                            >
+                              <td
+                                className={cn(
+                                  "py-2.5 pr-3 font-mono text-[11px] text-foreground whitespace-nowrap",
+                                  isSelected && "border-l-2 border-primary pl-2.5",
+                                )}
+                              >
+                                {formatTimestamp(run.created_at)}
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap font-mono text-[11px]">
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center gap-1.5 font-semibold",
+                                    runPassed ? "text-success" : "text-severity-critical",
+                                  )}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={cn(
+                                      "size-1.5 rounded-full",
+                                      runPassed ? "bg-success" : "bg-severity-critical",
+                                    )}
+                                  />
+                                  {runPassed
+                                    ? translate("agent:benchmarkStatusPass", {
+                                        defaultValue: "PASS",
+                                      })
+                                    : translate("agent:benchmarkStatusFail", {
+                                        defaultValue: "FAIL",
+                                      })}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground">
+                                {run.call_chain.total_cases}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-foreground">
+                                {formatPct(run.call_chain.recall)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-foreground">
+                                {formatPct(run.call_chain.precision)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-foreground">
+                                {formatPct(run.call_chain.guard_precision)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground">
+                                {smokePassed}/{smokeTotal}
+                              </td>
+                              <td className="py-2.5 pl-3 text-right font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                                {formatDurationMs(run.duration_ms)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              </div>
+            )}
+          </TabsContent>
+
+          {/* ================= TAB 2: Mode B Model / Prompt A/B Comparison ================= */}
+          <TabsContent value="compare" className="space-y-5">
+            {/* Filter bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-4">
+              <div className="space-y-0.5">
+                <h2 className="text-sm font-semibold text-foreground">
+                  {translate("agent:benchmarkCompareHeading", {
+                    defaultValue: "历史审计任务横向对比",
+                  })}
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  {translate("agent:benchmarkCompareDesc", {
+                    defaultValue:
+                      "按模型、Prompt 模板、审计档位与引擎模式聚合统计产出、误报拦截率、动态实测率与 Token 成本。",
+                  })}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <ThemedSelect
+                  ariaLabel={translate("agent:benchmarkFilterProject", {
+                    defaultValue: "按项目筛选",
+                  })}
+                  value={projectId}
+                  onValueChange={setProjectId}
+                  triggerClassName="h-8 w-52 text-xs font-sans"
+                  options={projectOptions}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loadingCompare}
+                  onClick={() => void loadComparison(projectId)}
+                  className="cyber-btn-ghost h-8"
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3.5 w-3.5 mr-1.5",
+                      loadingCompare && "motion-safe:animate-spin",
+                    )}
+                  />
+                  {translate("common:refresh", { defaultValue: "刷新" })}
+                </Button>
+              </div>
+            </div>
+
+            {compareError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 border-l-2 border-destructive bg-surface-sunken/70 px-3.5 py-2.5 text-xs text-destructive"
+              >
+                <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                <span>{compareError}</span>
+              </div>
+            )}
+
+            {loadingCompare && !comparison ? (
+              <div
+                role="status"
+                className="flex items-center gap-2 py-10 text-xs text-muted-foreground"
+              >
+                <Loader2 className="size-4 motion-safe:animate-spin" />
+                <span>{translate("common:loading", { defaultValue: "加载中…" })}</span>
+              </div>
+            ) : !comparison || comparison.groups.length === 0 ? (
+              <div className="border-y border-border/60 py-10 text-center space-y-1.5">
+                <p className="text-sm font-medium text-foreground">
+                  {translate("agent:benchmarkCompareEmpty", {
+                    defaultValue: "暂无可用于 A/B 对比的历史审计任务",
+                  })}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {translate("agent:benchmarkCompareEmptyHint", {
+                    defaultValue: "完成至少一次 Agent 审计任务后，将在此自动汇总各模型与模板指标。",
+                  })}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="font-mono tabular-nums">
+                    {translate("agent:benchmarkTotalTasksAnalyzed", {
+                      count: comparison.total_tasks_analyzed,
+                      defaultValue: "已统计 {{count}} 个历史任务",
+                    })}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {translate("agent:benchmarkGroupsCount", {
+                      count: comparison.groups.length,
+                      defaultValue: "{{count}} 组配置",
+                    })}
+                  </span>
+                </div>
+
+                <div className="overflow-x-auto border-y border-border/60">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-border/60 text-[11px] font-medium text-muted-foreground">
+                        <th scope="col" className="py-2.5 pr-3 font-medium whitespace-nowrap">
+                          {translate("agent:benchmarkColModel", { defaultValue: "模型" })}
+                        </th>
+                        <th scope="col" className="px-3 py-2.5 font-medium whitespace-nowrap">
+                          {translate("agent:benchmarkColPrompt", { defaultValue: "Prompt 模板" })}
+                        </th>
+                        <th scope="col" className="px-3 py-2.5 font-medium whitespace-nowrap">
+                          {translate("agent:benchmarkColProfileEngine", {
+                            defaultValue: "档位 / 引擎",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColRuns", { defaultValue: "任务数" })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColActiveFindings", {
+                            defaultValue: "有效漏洞",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColFpRejectRate", {
+                            defaultValue: "误报拦截率",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColDynamicProofRate", {
+                            defaultValue: "动态实测率 (A/B)",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColTotalTokens", {
+                            defaultValue: "总 Token",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColTokensPerFinding", {
+                            defaultValue: "Token/漏洞",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="px-3 py-2.5 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColAvgDuration", {
+                            defaultValue: "平均耗时",
+                          })}
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-2.5 pl-3 text-right font-medium whitespace-nowrap"
+                        >
+                          {translate("agent:benchmarkColMemorySkipped", {
+                            defaultValue: "记忆跳过切片",
+                          })}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/40">
+                      {comparison.groups.map((group, idx) => (
+                        <tr
+                          key={`${group.model}-${group.prompt_template_name}-${group.audit_profile}-${group.engine_mode}-${idx}`}
+                          className="transition-colors hover:bg-surface-hover/40"
+                        >
+                          <td className="py-2.5 pr-3 font-mono font-medium text-foreground whitespace-nowrap">
+                            {group.model || "—"}
+                          </td>
+                          <td className="px-3 py-2.5 text-foreground whitespace-nowrap">
+                            {group.prompt_template_name || "default"}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                            {group.audit_profile || "—"} / {group.engine_mode || "—"}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                            {group.completed_count}/{group.runs_count}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-foreground">
+                            {group.active_findings}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                            {formatPct(group.fp_reject_rate)}
+                          </td>
+                          <td
+                            className={cn(
+                              "px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap",
+                              group.dynamic_proof_rate > 0
+                                ? "font-medium text-success"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {formatPct(group.dynamic_proof_rate)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-foreground whitespace-nowrap">
+                            {formatCompactTokens(group.total_tokens)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-foreground whitespace-nowrap">
+                            {formatCompactTokens(group.tokens_per_finding)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                            {formatDurationMs(group.avg_duration_ms)}
+                          </td>
+                          <td
+                            className={cn(
+                              "py-2.5 pl-3 text-right font-mono tabular-nums whitespace-nowrap",
+                              group.memory_skipped_slices > 0
+                                ? "font-medium text-primary"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {group.memory_skipped_slices}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </TabsContent>
+        </Tabs>
+      </div>
+    </div>
+  );
+}
