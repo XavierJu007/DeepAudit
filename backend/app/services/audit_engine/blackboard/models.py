@@ -62,7 +62,9 @@ class AuditSlice(BaseModel):
     target_files: list[str] = Field(default_factory=list)
     entry_points: list[str] = Field(default_factory=list)
     signal_ids: list[str] = Field(default_factory=list)
-    status: Literal["pending", "running", "completed", "skipped_budget", "failed"] = "pending"
+    status: Literal[
+        "pending", "running", "completed", "skipped_budget", "skipped_scope", "failed"
+    ] = "pending"
     assigned_agent_id: str | None = None
     findings_count: int = Field(default=0, ge=0)
     duration_ms: int = Field(default=0, ge=0)

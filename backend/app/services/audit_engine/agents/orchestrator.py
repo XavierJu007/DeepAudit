@@ -32,12 +32,19 @@ from ..blackboard import (
     AuditSlice,
     CandidateFinding,
     CustomTaintSpec,
+    DefensePrimitive,
+    FunctionSummary,
     HardGateValidator,
     SastSignal,
 )
 from ..blackboard.artifacts import MAX_INLINE_CHARS, MAX_INLINE_LINES
 from ..blackboard.store import blackboard_delta
-from ..call_chain_engine import CallSupergraph, TracedCallChain, _merge_llm_summary
+from ..call_chain_engine import (
+    CallSupergraph,
+    CompositionalSummaryRecord,
+    TracedCallChain,
+    _merge_llm_summary,
+)
 from ..coverage_ledger import build_coverage_ledger
 from ..evidence_prefetch import ToolResultMemo, build_slice_prefetch_packet
 from ..extensions.pack_loader import (
@@ -69,11 +76,13 @@ from ..pipeline import (
     SteeringCheck,
     _compact_agent_checkpoint,
     _steering_callback_var,
+    build_role_llm_overrides,
 )
 from ..poc_template_synthesizer import (
     build_verification_artifact,
     synthesize_static_verification_template,
 )
+from ..project_security_memory import ProjectSecurityMemory
 from ..recon_model import build_recon_model, format_recon_prompt_context
 from ..runtime import (
     AgentConfig,
@@ -99,6 +108,7 @@ from .assignments import _AssignedSubmission, assignment_tools
 from .budget import AuditGateway, AuditTokenBudget
 from .prompts import (
     ARCHITECT_SYSTEM_PROMPT,
+    CRITIC_SKEPTIC_ADDENDUM,
     CRITIC_SYSTEM_PROMPT,
     HUNTER_SYSTEM_PROMPTS,
     QUICK_REVIEW_SYSTEM_PROMPT,
@@ -112,7 +122,14 @@ from .slicer import MAX_VARIANT_SLICES, RiskWeightedSlicer
 _FAILED_ATTEMPTS = {"failed", "max_iterations", "budget_exhausted", "cancelled"}
 _FULL_SLICE_INTERVAL = 16
 _MAX_ARBITRATIONS = 3
+_MAX_DUAL_CRITIC_ARBITRATIONS = 6
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+_SEVERITY_STEP_DOWN = {"critical": "high", "high": "medium", "medium": "low", "low": "info"}
+_REACHABILITY_RANK = {
+    "unreachable_or_guarded": 0,
+    "internal_unproven": 1,
+    "external_proven": 2,
+}
 _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_poc", "tier_b_script"})
 _TEST_FILENAME = re.compile(
@@ -372,6 +389,45 @@ def _items_from_collection(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _compute_file_hashes(root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for raw in rel_paths:
+        norm = str(raw or "").replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in hashes:
+            continue
+        resolved, safe_rel, err = _resolve_safe_path(root, norm)
+        if err or resolved is None or not resolved.is_file():
+            continue
+        try:
+            digest = hashlib.sha256()
+            with resolved.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    digest.update(chunk)
+            hashes[safe_rel or norm] = digest.hexdigest()
+        except OSError:
+            continue
+    return hashes
+
+
+def _lower_severity(left: str, right: str) -> str:
+    return left if _SEVERITY_RANK.get(left, 2) <= _SEVERITY_RANK.get(right, 2) else right
+
+
+def _merge_counter_evidence(
+    primary_items: list[dict[str, Any]], secondary_items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in (*primary_items, *secondary_items):
+        key = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
 class AuditOrchestrator:
     def __init__(
         self,
@@ -411,6 +467,20 @@ class AuditOrchestrator:
         self.baseline_completed = False
         self.architect_completed = False
         role_overrides = _build_role_overrides(llm_service, config.role_routing)
+        self._secondary_critic_llm = getattr(config, "secondary_critic_llm", None)
+        if isinstance(getattr(config, "role_overrides", None), dict):
+            for key, svc in config.role_overrides.items():
+                role_key = key if isinstance(key, ModelRole) else ModelRole(str(key))
+                role_overrides[role_key] = svc
+        elif getattr(config, "role_models", None):
+            extra_overrides, secondary_llm = build_role_llm_overrides(
+                llm_service,
+                role_models=config.role_models,
+                legacy_role_routing=config.role_routing,
+            )
+            role_overrides.update(extra_overrides)
+            if self._secondary_critic_llm is None and secondary_llm is not None:
+                self._secondary_critic_llm = secondary_llm
         self.budget = AuditTokenBudget(
             config.token_budget or None,
             max_cost_usd=config.max_cost_usd,
@@ -459,6 +529,9 @@ class AuditOrchestrator:
         self.tool_memo = ToolResultMemo()
         self.shared_context_prefix: str = ""
         self._arbitrations: list[dict] = []
+        self._dual_critic_decisions: list[dict] = []
+        self._dual_critic_arbitrations: int = 0
+        self._scope_file_hashes: dict[str, str] = {}
         self._streaming_critic_locks: dict[str, asyncio.Lock] = {}
         self._streaming_active = False
         self._used_streaming = False
@@ -817,6 +890,9 @@ class AuditOrchestrator:
         signals = list(board.pop("signals").values())
         findings = list(board.pop("findings").values())
         self._refresh_stage_telemetry({"slices": slices, "signals": signals, "findings": findings})
+        self.repo_stats["slices_skipped_scope"] = sum(
+            s["status"] == "skipped_scope" for s in slices
+        )
         coverage = AuditCoverage(
             slices_total=len(slices),
             slices_completed=sum(s["status"] == "completed" for s in slices),
@@ -937,6 +1013,22 @@ class AuditOrchestrator:
         saved_arbs = self.repo_stats.get("arbitrations")
         if isinstance(saved_arbs, list):
             self._arbitrations = list(saved_arbs)
+            self._dual_critic_arbitrations = sum(
+                1
+                for item in saved_arbs
+                if isinstance(item, dict) and item.get("dual_critic_dispute")
+            )
+        saved_dual = self.repo_stats.get("dual_critic_decisions")
+        if isinstance(saved_dual, list):
+            self._dual_critic_decisions = list(saved_dual)
+            self._dual_critic_arbitrations = max(
+                self._dual_critic_arbitrations,
+                sum(
+                    1
+                    for item in saved_dual
+                    if isinstance(item, dict) and item.get("escalated_to_arbiter")
+                ),
+            )
         saved_tel = self.repo_stats.get("stage_telemetry")
         if isinstance(saved_tel, dict) and isinstance(saved_tel.get("last_progress_at"), str):
             self._last_progress_at = saved_tel["last_progress_at"]
@@ -1136,6 +1228,7 @@ class AuditOrchestrator:
             self.recon_model = await self.index.read_in_thread(_run_recon)
             self.repo_stats["recon_model"] = self.recon_model
         self._sync_phase0_ux_stats()
+        await self._hydrate_project_security_memory()
         await self._refresh_call_chains_and_summaries(
             allow_llm_summaries=not self.baseline_completed
         )
@@ -1185,6 +1278,211 @@ class AuditOrchestrator:
         )
         self.baseline_completed = True
         await self._save_orchestrator_checkpoint("phase", "baseline_complete")
+
+    async def _hydrate_project_security_memory(self) -> None:
+        if not getattr(self.config, "enable_project_security_memory", True):
+            return
+        project_id = getattr(self.config, "project_id", None)
+        if not project_id:
+            return
+        self.repo_stats["memory_cache_hits"] = 0
+        self.repo_stats["memory_reused_files"] = 0
+        if getattr(self.config, "force_full_reaudit", False):
+            return
+        scope_files: Iterable[str] = (
+            self.in_scope_files
+            if self.in_scope_files is not None
+            else (self.index.file_paths() if getattr(self, "index", None) is not None else ())
+        )
+        try:
+            file_hashes = await asyncio.to_thread(_compute_file_hashes, self.root, scope_files)
+            self._scope_file_hashes = file_hashes
+            if not file_hashes:
+                return
+            cached = await asyncio.to_thread(
+                ProjectSecurityMemory().lookup_reusable_summaries,
+                str(project_id),
+                file_hashes,
+            )
+        except Exception as exc:
+            await self._warn(f"Project security memory lookup unavailable: {exc}")
+            return
+        if not cached:
+            return
+        hits = 0
+        reused_files: set[str] = set()
+        for symbol_key, row in cached.items():
+            if not isinstance(row, dict):
+                continue
+            summary_data = row.get("function_summary")
+            if not isinstance(summary_data, dict):
+                continue
+            file_path = str(row.get("file_path") or summary_data.get("file_path") or "").strip()
+            if not file_path:
+                continue
+            signature = str(
+                row.get("signature") or summary_data.get("signature") or symbol_key
+            ).strip()
+            sanitizers = list(summary_data.get("sanitizers") or summary_data.get("sanitizes") or ())
+            sinks_reached = list(summary_data.get("sinks_reached") or ())
+            auth_checks = list(summary_data.get("auth_checks") or ())
+            rec = CompositionalSummaryRecord(
+                symbol_key=str(symbol_key),
+                file_path=file_path,
+                line_start=max(1, int(summary_data.get("line_start") or 1)),
+                line_end=max(1, int(summary_data.get("line_end") or 1)),
+                signature=signature or str(symbol_key),
+                content_sha256=str(
+                    summary_data.get("content_sha256") or row.get("file_sha256") or ""
+                ),
+                callee_summary_sha256=str(summary_data.get("callee_summary_sha256") or ""),
+                tainted_params_to_sink=list(summary_data.get("tainted_params_to_sink") or ()),
+                tainted_params_to_return=list(summary_data.get("tainted_params_to_return") or ()),
+                sanitizers=[str(x) for x in sanitizers if str(x).strip()],
+                auth_checks=[str(x) for x in auth_checks if str(x).strip()],
+                sinks_reached=[str(x) for x in sinks_reached if str(x).strip()],
+                tier=str(summary_data.get("tier") or "memory"),
+                is_ambiguous_bridge=False,
+            )
+            self.compositional_summaries[str(symbol_key)] = rec
+            taint_prop = str(summary_data.get("taint_propagation") or "").strip()
+            if taint_prop:
+                bb_summary = FunctionSummary(
+                    symbol_key=str(symbol_key),
+                    file_path=file_path,
+                    signature=signature or str(symbol_key),
+                    taint_propagation=taint_prop[:300],
+                    sanitizes=list(rec.sanitizers)[:10],
+                    sinks_reached=list(rec.sinks_reached)[:10],
+                    auth_checks=list(rec.auth_checks)[:10],
+                    author_agent_id="project-security-memory",
+                )
+            else:
+                bb_summary = rec.to_blackboard_summary(author_agent_id="project-security-memory")
+            await self.board.put_function_summary(bb_summary)
+            raw_defenses = row.get("defenses")
+            if isinstance(raw_defenses, list):
+                for raw_def in raw_defenses:
+                    if not isinstance(raw_def, dict):
+                        continue
+                    try:
+                        await self.board.add_defense_primitive(
+                            DefensePrimitive.model_validate(raw_def)
+                        )
+                    except Exception:
+                        continue
+            hits += 1
+            reused_files.add(file_path)
+        self.repo_stats["memory_cache_hits"] = hits
+        self.repo_stats["memory_reused_files"] = len(reused_files)
+
+    async def _persist_project_security_memory(self) -> None:
+        if (
+            not getattr(self.config, "enable_project_security_memory", True)
+            or not getattr(self.config, "project_id", None)
+            or not hasattr(self, "board")
+            or self.status not in {"completed", "partial"}
+        ):
+            return
+        project_id = str(self.config.project_id)
+        try:
+            snapshot = await self.board.to_snapshot()
+        except Exception as exc:
+            await self._warn(f"Project security memory snapshot unavailable: {exc}")
+            return
+
+        incomplete_files: set[str] = set()
+        for sl in (snapshot.get("slices") or {}).values():
+            if isinstance(sl, dict) and sl.get("status") in {"failed", "running", "pending"}:
+                for rel in sl.get("target_files") or ():
+                    incomplete_files.add(str(rel).replace("\\", "/").lstrip("./"))
+
+        defenses_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for defense in (snapshot.get("defense_primitives") or {}).values():
+            if isinstance(defense, dict):
+                fp = str(defense.get("file_path") or "").replace("\\", "/").lstrip("./")
+                if fp:
+                    defenses_by_file[fp].append(defense)
+
+        bb_summaries: dict[str, dict[str, Any]] = snapshot.get("function_summaries") or {}
+        comp_summaries: dict[str, Any] = getattr(self, "compositional_summaries", None) or {}
+        all_keys = sorted(set(bb_summaries) | set(comp_summaries))
+        if not all_keys:
+            return
+
+        candidate_files: set[str] = set()
+        for key in all_keys:
+            comp = comp_summaries.get(key)
+            bb = bb_summaries.get(key)
+            fp = (
+                getattr(comp, "file_path", None)
+                if comp is not None
+                else (bb.get("file_path") if isinstance(bb, dict) else None)
+            )
+            norm_fp = str(fp or "").replace("\\", "/").lstrip("./")
+            if norm_fp and norm_fp not in incomplete_files:
+                candidate_files.add(norm_fp)
+        if not candidate_files:
+            return
+
+        file_hashes = dict(getattr(self, "_scope_file_hashes", None) or {})
+        missing_files = [fp for fp in sorted(candidate_files) if fp not in file_hashes]
+        if missing_files:
+            try:
+                file_hashes.update(
+                    await asyncio.to_thread(_compute_file_hashes, self.root, missing_files)
+                )
+            except Exception as exc:
+                await self._warn(f"Project security memory hashing unavailable: {exc}")
+                return
+
+        entries: list[dict[str, Any]] = []
+        for key in all_keys:
+            comp = comp_summaries.get(key)
+            bb = bb_summaries.get(key) if isinstance(bb_summaries.get(key), dict) else None
+            if comp is not None and hasattr(comp, "to_dict"):
+                summary_payload = dict(comp.to_dict())
+                if bb and bb.get("taint_propagation"):
+                    summary_payload["taint_propagation"] = bb["taint_propagation"]
+                file_path = (
+                    str(summary_payload.get("file_path") or "").replace("\\", "/").lstrip("./")
+                )
+                signature = str(summary_payload.get("signature") or key)
+            elif bb is not None:
+                summary_payload = dict(bb)
+                file_path = (
+                    str(summary_payload.get("file_path") or "").replace("\\", "/").lstrip("./")
+                )
+                signature = str(summary_payload.get("signature") or key)
+            else:
+                continue
+            if not file_path or file_path in incomplete_files:
+                continue
+            file_sha256 = file_hashes.get(file_path)
+            if not file_sha256:
+                continue
+            entries.append(
+                {
+                    "file_sha256": file_sha256,
+                    "symbol_key": key,
+                    "file_path": file_path,
+                    "signature": signature,
+                    "function_summary": summary_payload,
+                    "defenses": defenses_by_file.get(file_path, []),
+                }
+            )
+        if not entries:
+            return
+        try:
+            written = await asyncio.to_thread(
+                ProjectSecurityMemory().record_verified_summaries,
+                project_id,
+                entries,
+                core_version="v11",
+            )
+            self.repo_stats["memory_persisted_entries"] = written
+        except Exception as exc:
+            await self._warn(f"Project security memory persistence unavailable: {exc}")
 
     async def _seed_offline_signals(self, builtin_sinks: Sequence[dict]) -> int:
         if (
@@ -1342,12 +1640,16 @@ class AuditOrchestrator:
             return
         cache = SemanticCache()
         project_key = self.root.name
+        hydrated_summaries = dict(self.compositional_summaries)
         summaries = await asyncio.to_thread(
             self.call_supergraph.compute_compositional_summaries,
             self.call_chains,
             semantic_cache=cache,
             project_key=project_key,
         )
+        for sym_key, mem_rec in hydrated_summaries.items():
+            if sym_key not in summaries or getattr(summaries[sym_key], "tier", None) != "llm":
+                summaries[sym_key] = mem_rec
         if (
             allow_llm_summaries
             and self.config.enable_llm_summaries
@@ -1383,7 +1685,10 @@ class AuditOrchestrator:
 
             await asyncio.gather(*(_run_summary(idx, rec) for idx, rec in enumerate(ambiguous)))
         self.compositional_summaries = summaries
-        for rec in summaries.values():
+        hydrated_keys = set(hydrated_summaries)
+        for key, rec in summaries.items():
+            if key in hydrated_keys and await self.board.get_function_summary(key) is not None:
+                continue
             await self.board.put_function_summary(rec.to_blackboard_summary())
 
     async def _summarize_ambiguous_symbol(self, idx: int, rec) -> dict | None:
@@ -2048,12 +2353,17 @@ class AuditOrchestrator:
             (AuditSlice.model_validate(s) for s in snapshot["slices"].values()),
             key=lambda s: s.priority,
         )
-        active = sum(s.status != "skipped_budget" for s in self.slices)
+        skipped_statuses = {"skipped_budget", "skipped_scope"}
+        active = sum(s.status not in skipped_statuses for s in self.slices)
         active_variants = sum(
-            s.status != "skipped_budget" and s.slice_type == "variant_expansion"
+            s.status not in skipped_statuses and s.slice_type == "variant_expansion"
             for s in self.slices
         )
         for item in self.slices:
+            if item.status == "skipped_scope":
+                # Intentional profile exclusion: never auto-promote back to pending on resume.
+                await self.board.add_slice(item)
+                continue
             if item.status in {"failed", "running"}:
                 item.status = "pending"
             elif (
@@ -2065,6 +2375,9 @@ class AuditOrchestrator:
                 active += 1
                 active_variants += item.slice_type == "variant_expansion"
             await self.board.add_slice(item)
+        self.repo_stats["slices_skipped_scope"] = sum(
+            s.status == "skipped_scope" for s in self.slices
+        )
 
     async def _plan_slices(self, snapshot: dict) -> None:
         self.slices = await self.index.read_in_thread(
@@ -2079,12 +2392,17 @@ class AuditOrchestrator:
         )
         if self.budget_limited:
             for item in self.slices:
+                if item.status == "skipped_scope":
+                    continue
                 item.status = "skipped_budget"
                 if self.coverage_ledger is not None:
                     for rel_path in item.target_files:
                         self.coverage_ledger.mark_deferred(rel_path, "DEFERRED_BY_BUDGET")
             if self.coverage_ledger is not None:
                 self.repo_stats["coverage_ledger"] = self.coverage_ledger.to_dict()
+        self.repo_stats["slices_skipped_scope"] = sum(
+            s.status == "skipped_scope" for s in self.slices
+        )
         # Replace the proposal set atomically between phases. Merged/renamed proposals must
         # not survive as phantom pending work. Artifact handles remain in the same task directory.
         snapshot["slices"] = {s.slice_id: s.model_dump() for s in self.slices}
@@ -2184,10 +2502,11 @@ class AuditOrchestrator:
         return items
 
     def _should_arbitrate(self, finding: dict, snapshot: dict) -> tuple[bool, str]:
+        std_arbs = sum(1 for item in self._arbitrations if not item.get("dual_critic_dispute"))
         if (
             not self.config.enable_arbitration
             or not finding.get("hard_gate_passed")
-            or len(self._arbitrations) >= _MAX_ARBITRATIONS
+            or std_arbs >= _MAX_ARBITRATIONS
         ):
             return False, ""
         verdict = finding.get("critic_verdict")
@@ -2250,13 +2569,23 @@ class AuditOrchestrator:
                 )
         return False, ""
 
-    async def _arbitrate_finding(self, finding: dict, support_reason: str) -> dict:
-        if (
-            self.cancel.is_set()
-            or self.budget_limited
-            or len(self._arbitrations) >= _MAX_ARBITRATIONS
-        ):
+    async def _arbitrate_finding(
+        self,
+        finding: dict,
+        support_reason: str,
+        *,
+        dual_critic_dispute: bool = False,
+    ) -> dict:
+        if self.cancel.is_set() or self.budget_limited:
             return finding
+        dual_arbs = getattr(self, "_dual_critic_arbitrations", 0)
+        if dual_critic_dispute:
+            if dual_arbs >= _MAX_DUAL_CRITIC_ARBITRATIONS:
+                return finding
+        else:
+            std_arbs = sum(1 for item in self._arbitrations if not item.get("dual_critic_dispute"))
+            if std_arbs >= _MAX_ARBITRATIONS:
+                return finding
         fid = finding["finding_id"]
         agent_id = f"arbiter-{fid}"
         serial = 1
@@ -2359,8 +2688,11 @@ class AuditOrchestrator:
             "support_reason": support_reason,
             "reasoning": reason,
             "calibrated_severity": calibrated,
+            **({"dual_critic_dispute": True} if dual_critic_dispute else {}),
         }
         self._arbitrations.append(record)
+        if dual_critic_dispute:
+            self._dual_critic_arbitrations = getattr(self, "_dual_critic_arbitrations", 0) + 1
         self.repo_stats["arbitrations"] = list(self._arbitrations)
         stored = await self.board.get_finding(fid)
         if stored is not None:
@@ -2383,6 +2715,8 @@ class AuditOrchestrator:
                 if calibrated:
                     stored.original_severity = stored.original_severity or stored.severity
                     stored.severity = calibrated
+            elif decision == "uphold_rejection" and dual_critic_dispute:
+                stored.critic_verdict = "rejected_fp"
             updated = await self.board.add_finding(stored)
             return updated.model_dump()
         return finding
@@ -2459,6 +2793,350 @@ class AuditOrchestrator:
             ext_iterations = 6 if (slice_.slice_type == "call_chain" or has_multihop) else 0
         return task, iterations, ext_iterations
 
+    def _should_use_dual_critic(self, finding: dict) -> bool:
+        return bool(getattr(self.config, "dual_critic_high_severity", False)) and (
+            str(finding.get("severity") or "").strip().lower() in {"critical", "high"}
+        )
+
+    async def _run_dual_critic(
+        self,
+        finding: dict,
+        task: dict,
+        live_board: dict,
+        base_prompt: str,
+    ) -> dict | None:
+        if self.gateway.fatal_error is not None:
+            raise self.gateway.fatal_error
+        if self.budget_limited or self.cancel.is_set():
+            return None
+
+        fid = finding["finding_id"]
+        orig_sev = str(finding.get("severity") or "high").strip().lower()
+        primary_prompt = self._localize_prompt(base_prompt)
+        secondary_prompt = self._localize_prompt(
+            f"{base_prompt.rstrip()}\n\n{CRITIC_SKEPTIC_ADDENDUM}"
+        )
+        secondary_llm = getattr(self.config, "secondary_critic_llm", None) or getattr(
+            self, "_secondary_critic_llm", None
+        )
+        secondary_gateway = (
+            AuditGateway(secondary_llm, self.budget, cancel_event=self.cancel)
+            if secondary_llm is not None
+            else self.gateway
+        )
+
+        primary_board = await AuditBlackboard.from_snapshot(live_board, self.task_dir)
+        primary_board.artifacts = self.board.artifacts
+        secondary_board = await AuditBlackboard.from_snapshot(live_board, self.task_dir)
+        secondary_board.artifacts = self.board.artifacts
+
+        def _alloc_node(prefix: str, display_name: str) -> AgentTreeNodeRecord:
+            serial = len(self.nodes)
+            while f"{prefix}-{serial}" in self.nodes:
+                serial += 1
+            aid = f"{prefix}-{serial}"
+            node = AgentTreeNodeRecord(
+                agent_id=aid,
+                role="critic",
+                name=display_name,
+                parent_agent_id=self.root_node.agent_id,
+                depth=self.root_node.depth + 1,
+            )
+            self.nodes[aid] = node
+            return node
+
+        primary_node = _alloc_node("critic", f"Review {fid} (Primary)")
+        secondary_node = _alloc_node("critic-skeptic", f"Review {fid} (Skeptic)")
+
+        async def _run_side(
+            node: AgentTreeNodeRecord,
+            system_prompt: str,
+            gateway: AuditGateway,
+            shadow_board: AuditBlackboard,
+        ) -> tuple[dict | None, CandidateFinding | None, str]:
+            ctx = AuditToolContext(
+                tool_timeout_seconds=self.config.tool_timeout_seconds,
+                task_id=self.config.task_id,
+                agent_id=node.agent_id,
+                role="critic",
+                project_root=self.root,
+                intelligence=self.intelligence,
+                blackboard=shadow_board,
+                hard_gate=self.hard_gate,
+                sandbox=self.sandbox,
+                custom_rule_runner=self.custom_rules,
+                taint_backend=self.taint_backend,
+                taint_backend_ready=self.taint_ready,
+                event_bus=self.bus,
+                in_scope_files=self.in_scope_files,
+                call_supergraph=self.call_supergraph,
+                tool_memo=self.tool_memo,
+            )
+            context = ContextManager(
+                system_prompt,
+                json.dumps(task, ensure_ascii=False),
+                max_context_tokens=48_000,
+                recent_turns=4,
+                max_inline_chars=MAX_INLINE_CHARS,
+                max_inline_lines=MAX_INLINE_LINES,
+            )
+            tools = assignment_tools(ctx, None, [fid], False, context)
+            runner = AgentRunner(
+                AgentConfig(
+                    agent_id=node.agent_id,
+                    task_id=self.config.task_id,
+                    role=ModelRole.CRITIC,
+                    name=node.name,
+                    system_prompt=system_prompt,
+                    max_iterations=30,
+                    timeout_seconds=self.config.agent_timeout_seconds,
+                    require_terminal_tool=True,
+                    temperature=self.config.audit_temperature,
+                    tool_memo=self.tool_memo,
+                ),
+                gateway,
+                self.bus,
+                tools,
+                context=context,
+                cancel_event=self.cancel,
+                phase=self.phase,
+            )
+            result = await runner.run()
+            if gateway.fatal_error is not None:
+                self.gateway.fatal_error = self.gateway.fatal_error or gateway.fatal_error
+                raise self.gateway.fatal_error
+            node.status = result.status
+            node.iterations = result.iterations
+            node.tool_calls = result.tool_calls
+            node.duration_ms = result.duration_ms
+            node.tokens_used = self.budget.usage_for(node.agent_id).total_tokens
+            node.result_summary = result.error or result.final_text
+            if result.status == "budget_exhausted":
+                self.budget_limited = True
+            review_art = next(
+                (
+                    a
+                    for a in result.submitted_artifacts
+                    if a.get("artifact_type") == "critic_review"
+                ),
+                None,
+            )
+            if node.status == "completed" and review_art is None:
+                node.status = "failed"
+                node.result_summary = "Missing required critic_review submission"
+            node.findings_count = 1 if review_art is not None else 0
+            node.checkpoint_state = _compact_agent_checkpoint(
+                {
+                    "version": 1,
+                    "task_id": self.config.task_id,
+                    "agent_id": node.agent_id,
+                    "role": "critic",
+                    "finding_ids": [fid],
+                },
+                node.status,
+            )
+            shadow_finding = await shadow_board.get_finding(fid) if review_art is not None else None
+            return review_art, shadow_finding, node.status
+
+        (p_art, p_finding, p_status), (s_art, s_finding, s_status) = await asyncio.gather(
+            _run_side(primary_node, primary_prompt, self.gateway, primary_board),
+            _run_side(secondary_node, secondary_prompt, secondary_gateway, secondary_board),
+        )
+
+        if not hasattr(self, "_dual_critic_decisions"):
+            self._dual_critic_decisions = []
+        if not hasattr(self, "_dual_critic_arbitrations"):
+            self._dual_critic_arbitrations = 0
+
+        p_verdict = (
+            p_finding.critic_verdict if (p_art is not None and p_finding is not None) else None
+        )
+        s_verdict = (
+            s_finding.critic_verdict if (s_art is not None and s_finding is not None) else None
+        )
+        p_sev = (
+            str(p_finding.severity or orig_sev).strip().lower()
+            if (p_art is not None and p_finding is not None)
+            else None
+        )
+        s_sev = (
+            str(s_finding.severity or orig_sev).strip().lower()
+            if (s_art is not None and s_finding is not None)
+            else None
+        )
+
+        if p_verdict is None and s_verdict is None:
+            if not self.budget_limited and not self.cancel.is_set():
+                self.partial = True
+                await self._warn(
+                    f"Dual-Critic {fid}: both critics failed without verdict ({p_status}/{s_status})"
+                )
+            return None
+
+        stored = await self.board.get_finding(fid)
+        if stored is None:
+            return None
+
+        if p_verdict is None or s_verdict is None:
+            winner = p_finding if p_verdict is not None else s_finding
+            missing_side = "secondary" if s_verdict is None else "primary"
+            missing_status = s_status if s_verdict is None else p_status
+            if not self.budget_limited and not self.cancel.is_set():
+                await self._warn(
+                    f"Dual-Critic {fid}: {missing_side} critic did not submit ({missing_status}); "
+                    "using surviving critic verdict"
+                )
+            assert winner is not None
+            stored.original_severity = stored.original_severity or stored.severity
+            stored.critic_verdict = winner.critic_verdict
+            stored.severity = winner.severity
+            stored.critic_confidence = winner.critic_confidence
+            stored.caller_checked = winner.caller_checked
+            stored.defense_checked = winner.defense_checked
+            stored.reachability = winner.reachability
+            stored.counter_evidence = list(winner.counter_evidence)
+            if winner.remediation_guide is not None:
+                stored.remediation_guide = winner.remediation_guide
+            if winner.fix_diff is not None:
+                stored.fix_diff = winner.fix_diff
+            if winner.attack_preconditions:
+                stored.attack_preconditions = winner.attack_preconditions
+            fallback_note = (
+                f"[Dual-Critic Partial] primary={p_verdict}({p_sev}) vs "
+                f"secondary={s_verdict}({s_sev})"
+            )
+            stored.critic_reasoning = (
+                f"{fallback_note}\n{winner.critic_reasoning}"
+                if winner.critic_reasoning
+                else fallback_note
+            )
+            updated = (await self.board.add_finding(stored)).model_dump()
+            post_snapshot = await self.board.to_snapshot()
+            should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
+            escalated = False
+            if should_arb:
+                escalated = True
+                updated = await self._arbitrate_finding(updated, support_reason)
+            self._dual_critic_decisions.append(
+                {
+                    "finding_id": fid,
+                    "primary_verdict": p_verdict,
+                    "secondary_verdict": s_verdict,
+                    "primary_severity": p_sev,
+                    "secondary_severity": s_sev,
+                    "consensus": False,
+                    "escalated_to_arbiter": escalated,
+                }
+            )
+            self.repo_stats["dual_critic_decisions"] = list(self._dual_critic_decisions)
+            return updated
+
+        assert p_finding is not None and s_finding is not None
+        assert p_sev is not None and s_sev is not None
+        sev_diff = abs(_SEVERITY_RANK.get(p_sev, 2) - _SEVERITY_RANK.get(s_sev, 2))
+        disagreement_reason = ""
+        if p_verdict == "rejected_fp" and s_verdict == "rejected_fp":
+            consensus = True
+            final_verdict: Literal["accepted", "downgraded", "rejected_fp"] = "rejected_fp"
+            final_severity = _lower_severity(p_sev, s_sev)
+        elif p_verdict == "accepted" and s_verdict == "accepted" and sev_diff < 2:
+            consensus = True
+            final_verdict = "accepted"
+            final_severity = _lower_severity(p_sev, s_sev)
+        elif p_verdict == "downgraded" and s_verdict == "downgraded" and sev_diff < 2:
+            consensus = True
+            final_verdict = "downgraded"
+            final_severity = _lower_severity(p_sev, s_sev)
+        else:
+            consensus = False
+            final_verdict = "downgraded"
+            if sev_diff >= 2 or "downgraded" in {p_verdict, s_verdict}:
+                final_severity = _lower_severity(p_sev, s_sev)
+            else:
+                final_severity = _SEVERITY_STEP_DOWN.get(orig_sev, orig_sev)
+            if p_verdict != s_verdict:
+                disagreement_reason = (
+                    f"Dual-Critic verdict disagreement: primary={p_verdict}({p_sev}) "
+                    f"vs secondary={s_verdict}({s_sev})"
+                )
+            else:
+                disagreement_reason = (
+                    f"Dual-Critic severity split ({p_sev} vs {s_sev}, >=2 tiers) under {p_verdict}"
+                )
+
+        stored.original_severity = stored.original_severity or stored.severity
+        stored.critic_verdict = final_verdict
+        stored.severity = final_severity
+        confs = [
+            c for c in (p_finding.critic_confidence, s_finding.critic_confidence) if c is not None
+        ]
+        if confs:
+            stored.critic_confidence = (
+                round(sum(confs) / len(confs), 3) if consensus else round(min(confs), 3)
+            )
+        stored.caller_checked = bool(p_finding.caller_checked or s_finding.caller_checked)
+        stored.defense_checked = bool(p_finding.defense_checked or s_finding.defense_checked)
+        reach_candidates = [
+            r for r in (p_finding.reachability, s_finding.reachability) if r is not None
+        ]
+        if reach_candidates:
+            stored.reachability = (
+                max(reach_candidates, key=lambda r: _REACHABILITY_RANK.get(r, 1))
+                if consensus and final_verdict == "accepted"
+                else min(reach_candidates, key=lambda r: _REACHABILITY_RANK.get(r, 1))
+            )
+        stored.counter_evidence = _merge_counter_evidence(
+            list(p_finding.counter_evidence), list(s_finding.counter_evidence)
+        )
+        if p_finding.remediation_guide or s_finding.remediation_guide:
+            stored.remediation_guide = p_finding.remediation_guide or s_finding.remediation_guide
+        if p_finding.fix_diff or s_finding.fix_diff:
+            stored.fix_diff = p_finding.fix_diff or s_finding.fix_diff
+        if p_finding.attack_preconditions or s_finding.attack_preconditions:
+            stored.attack_preconditions = (
+                p_finding.attack_preconditions or s_finding.attack_preconditions
+            )
+
+        dual_summary = (
+            f"[Dual-Critic {'Consensus' if consensus else 'Disagreement'}] "
+            f"primary={p_verdict}({p_sev}) vs secondary={s_verdict}({s_sev})"
+        )
+        reasoning_parts = [dual_summary]
+        if p_finding.critic_reasoning:
+            reasoning_parts.append(f"[Primary Critic] {p_finding.critic_reasoning.strip()}")
+        if s_finding.critic_reasoning:
+            reasoning_parts.append(f"[Skeptic Critic] {s_finding.critic_reasoning.strip()}")
+        stored.critic_reasoning = "\n".join(reasoning_parts)
+
+        updated = (await self.board.add_finding(stored)).model_dump()
+        escalated = False
+        if (
+            not consensus
+            and not self.cancel.is_set()
+            and not self.budget_limited
+            and self._dual_critic_arbitrations < _MAX_DUAL_CRITIC_ARBITRATIONS
+        ):
+            escalated = True
+            updated = await self._arbitrate_finding(
+                updated,
+                disagreement_reason,
+                dual_critic_dispute=True,
+            )
+
+        self._dual_critic_decisions.append(
+            {
+                "finding_id": fid,
+                "primary_verdict": p_verdict,
+                "secondary_verdict": s_verdict,
+                "primary_severity": p_sev,
+                "secondary_severity": s_sev,
+                "consensus": consensus,
+                "escalated_to_arbiter": escalated,
+            }
+        )
+        self.repo_stats["dual_critic_decisions"] = list(self._dual_critic_decisions)
+        return updated
+
     async def _review_one(
         self,
         finding: dict,
@@ -2533,6 +3211,13 @@ class AuditOrchestrator:
                 ]
             )
             resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
+            if self._should_use_dual_critic(finding):
+                return await self._run_dual_critic(
+                    finding,
+                    task,
+                    live_board,
+                    resolved.content,
+                )
             await self._agent(
                 ModelRole.CRITIC,
                 "Review " + ", ".join(ids),
@@ -3303,6 +3988,7 @@ class AuditOrchestrator:
                     self.repo_stats["coverage_ledger"] = self.coverage_ledger.to_dict()
                 await self._postprocess_findings()
                 self.phase = "reporting"
+                await self._persist_project_security_memory()
                 await self._run_auto_dual_proof()
                 self.root_node.status = self.status
                 self.root_node.duration_ms = self._prior_duration_ms + round(

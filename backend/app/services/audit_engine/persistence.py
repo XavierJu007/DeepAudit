@@ -26,6 +26,7 @@ from app.core.encryption import (
     SENSITIVE_OTHER_FIELDS,
     decrypt_config,
     decrypt_sensitive_data,
+    encrypt_sensitive_data,
 )
 from app.core.permissions import ProjectPermission, user_has_project_permission_by_id
 from app.models.agent_task import (
@@ -66,7 +67,10 @@ from .pipeline import (
     AuditPipelineConfig,
     AuditPipelineResult,
     _compact_agent_checkpoint,
+    build_role_llm_overrides,
+    merge_role_models,
     run_standalone_audit,
+    sanitize_role_models,
 )
 from .runtime import RuntimeEvent, TaskEventBus
 from .runtime.gateway import is_recoverable_error
@@ -702,9 +706,7 @@ def _humanize_interruption_reason(
         )
     if cleaned == "Agent time limit exceeded":
         return (
-            "单 Agent 执行超时 (Agent time limit exceeded)"
-            if zh
-            else "Agent time limit exceeded"
+            "单 Agent 执行超时 (Agent time limit exceeded)" if zh else "Agent time limit exceeded"
         )
     if cleaned == "Agent stalled on repeated tool calls":
         return (
@@ -799,11 +801,15 @@ def _format_partial_error_message(
 ) -> str:
     """Build a concise partial-completion banner message that explains why the audit stopped."""
     parts: list[str] = []
-    if snapshot.coverage.slices_total > 0:
+    skipped_scope = int((snapshot.repo_stats or {}).get("slices_skipped_scope") or 0)
+    if skipped_scope == 0 and snapshot.slices:
+        skipped_scope = sum(1 for s in snapshot.slices if s.status == "skipped_scope")
+    effective_total = max(0, snapshot.coverage.slices_total - skipped_scope)
+    if effective_total > 0:
         parts.append(
-            f"已完成 {snapshot.coverage.slices_completed}/{snapshot.coverage.slices_total} 个切片"
+            f"已完成 {snapshot.coverage.slices_completed}/{effective_total} 个切片"
             if zh
-            else f"completed {snapshot.coverage.slices_completed}/{snapshot.coverage.slices_total} slices"
+            else f"completed {snapshot.coverage.slices_completed}/{effective_total} slices"
         )
     snippets: list[str] = []
     seen: set[str] = set()
@@ -1126,7 +1132,12 @@ async def sync_pipeline_state(
         task.status = _STATUS_MAP.get(snapshot.status, AgentTaskStatus.RUNNING)
         task.current_phase = snapshot.phase
         task.current_step = f"阶段: {snapshot.phase}"
-        task.repo_stats = _clean_pg_value(snapshot.repo_stats)
+        repo_stats_payload = _clean_pg_value(dict(snapshot.repo_stats or {}))
+        if snapshot.slices:
+            skipped_scope_count = sum(1 for s in snapshot.slices if s.status == "skipped_scope")
+            if skipped_scope_count or "slices_skipped_scope" in repo_stats_payload:
+                repo_stats_payload["slices_skipped_scope"] = skipped_scope_count
+        task.repo_stats = repo_stats_payload
         summary_payload: dict[str, Any] = {
             "languages": (snapshot.repo_stats or {}).get("languages", {}),
             "entrypoints_count": sum(len(s.entry_points) for s in snapshot.slices),
@@ -1483,6 +1494,40 @@ async def load_resume_state(
         for key, item in state.get("blackboard", {}).get("slices", {}).items():
             if item["status"] == "completed":
                 slice_checkpoints.pop(key, None)
+        plan = task.audit_plan or {}
+        expanded_keys = set(plan.get("expanded_slice_keys") or [])
+        if expanded_keys or plan.get("expand_requested"):
+            pending_rows = (
+                await db.scalars(
+                    select(AuditSlice).where(
+                        AuditSlice.task_id == task_id,
+                        AuditSlice.status == "pending",
+                    )
+                )
+            ).all()
+            board_slices = state.setdefault("blackboard", {}).setdefault("slices", {})
+            for srow in pending_rows:
+                if expanded_keys and srow.slice_key not in expanded_keys:
+                    continue
+                existing_slice = board_slices.get(srow.slice_key)
+                if isinstance(existing_slice, dict):
+                    existing_slice["status"] = "pending"
+                    existing_slice["assigned_agent_id"] = None
+                else:
+                    board_slices[srow.slice_key] = {
+                        "slice_id": srow.slice_key,
+                        "slice_type": srow.slice_type or "variant_expansion",
+                        "title": srow.title or srow.slice_key,
+                        "priority": srow.priority or "P1",
+                        "target_files": list(srow.target_files or []),
+                        "entry_points": list(srow.entry_points or []),
+                        "signal_ids": list(srow.signal_ids or []),
+                        "status": "pending",
+                        "assigned_agent_id": None,
+                        "findings_count": int(srow.findings_count or 0),
+                        "duration_ms": int(srow.duration_ms or 0),
+                    }
+                slice_checkpoints.pop(srow.slice_key, None)
         root_node = state.get("nodes", {}).get("orchestrator")
         if root_node is not None:
             # A write result may have synchronized a newer duration than the last root checkpoint.
@@ -1527,6 +1572,40 @@ def _keep_committed_progress(selected: dict, latest: dict) -> dict:
     return latest
 
 
+def _encrypt_role_models(role_models: Any) -> Any:
+    if not isinstance(role_models, dict):
+        return role_models
+    encrypted: dict[str, Any] = {}
+    for role, spec in role_models.items():
+        if not isinstance(spec, dict):
+            encrypted[role] = spec
+            continue
+        copied = dict(spec)
+        for key_field in ("apiKey", "api_key"):
+            raw = copied.get(key_field)
+            if isinstance(raw, str) and raw.strip():
+                copied[key_field] = encrypt_sensitive_data(raw.strip())
+        encrypted[role] = copied
+    return encrypted
+
+
+def _decrypt_role_models(role_models: Any) -> Any:
+    if not isinstance(role_models, dict):
+        return role_models
+    decrypted: dict[str, Any] = {}
+    for role, spec in role_models.items():
+        if not isinstance(spec, dict):
+            decrypted[role] = spec
+            continue
+        copied = dict(spec)
+        for key_field in ("apiKey", "api_key"):
+            raw = copied.get(key_field)
+            if isinstance(raw, str) and raw:
+                copied[key_field] = decrypt_sensitive_data(raw)
+        decrypted[role] = copied
+    return decrypted
+
+
 async def _load_user_config_bundle(
     session_factory: Callable, user_id: str | None
 ) -> dict[str, Any]:
@@ -1540,6 +1619,8 @@ async def _load_user_config_bundle(
             return {"llmConfig": {}, "otherConfig": {}}
         try:
             llm_cfg = decrypt_config(json.loads(row.llm_config or "{}"), SENSITIVE_LLM_FIELDS)
+            if isinstance(llm_cfg.get("roleModels"), dict):
+                llm_cfg["roleModels"] = _decrypt_role_models(llm_cfg["roleModels"])
         except Exception:
             llm_cfg = {}
         try:
@@ -1724,8 +1805,12 @@ def _should_auto_resume_partial(
     for node in pipeline_result.agent_nodes:
         if node.status == "failed" and not is_recoverable_error(node.result_summary or ""):
             return False, 0, ()
+    # Intentional profile exclusions ("skipped_scope") and budget caps ("skipped_budget")
+    # are NEVER treated as incomplete slices requiring automatic resume.
     unfinished_slices = [
-        s for s in pipeline_result.slices if s.status in {"failed", "running", "pending"}
+        s
+        for s in pipeline_result.slices
+        if s.status in {"failed", "running", "pending"} and s.status != "skipped_scope"
     ]
     unfinished_critics = [
         f
@@ -1810,22 +1895,25 @@ async def run_v2_task_worker(
     bus = TaskEventBus(task_id, sink=sink, initial_sequence=last_sequence)
     _task_buses[task_id] = bus
 
-    owned_adapter = None
+    owned_adapters: dict[Any, Any] = {}
 
     def task_adapter(config):
-        nonlocal owned_adapter
-        if owned_adapter is None:
-            owned_adapter = LLMFactory.create_adapter(config, use_cache=False)
-        return owned_adapter
+        key = LLMFactory._get_cache_key(config)
+        adapter = owned_adapters.get(key)
+        if adapter is None:
+            adapter = LLMFactory.create_adapter(config, use_cache=False)
+            owned_adapters[key] = adapter
+        return adapter
 
     try:
         async with session_factory() as db:
             project, is_admin = await _authorized_worker_project(
                 db, task.project_id, task.created_by
             )
-            auto_retry_count = task.audit_plan["auto_retry_count"]
-            auto_resume_enabled = bool((task.audit_plan or {}).get("auto_resume", True))
-            auto_resume_rounds = int((task.audit_plan or {}).get("auto_resume_rounds") or 0)
+            plan = task.audit_plan or {}
+            auto_retry_count = plan["auto_retry_count"]
+            auto_resume_enabled = bool(plan.get("auto_resume", True))
+            auto_resume_rounds = int(plan.get("auto_resume_rounds") or 0)
 
             task_meta = {
                 "engine_mode": task.engine_mode or "standard",
@@ -1843,9 +1931,15 @@ async def run_v2_task_worker(
                 else "sandbox",
                 "branch_name": task.branch_name,
                 "created_by": task.created_by,
-                "auto_dual_proof": bool((task.audit_plan or {}).get("auto_dual_proof", False)),
-                "output_language": (task.audit_plan or {}).get("output_language"),
-                "prompt_template_id": (task.audit_plan or {}).get("prompt_template_id"),
+                "auto_dual_proof": bool(plan.get("auto_dual_proof", False)),
+                "output_language": plan.get("output_language"),
+                "prompt_template_id": plan.get("prompt_template_id"),
+                "role_models": plan.get("role_models")
+                if isinstance(plan.get("role_models"), dict)
+                else None,
+                "dual_critic_high_severity": plan.get("dual_critic_high_severity"),
+                "enable_project_security_memory": plan.get("enable_project_security_memory"),
+                "force_full_reaudit": bool(plan.get("force_full_reaudit", False)),
             }
 
         user_bundle = await _load_user_config_bundle(session_factory, task_meta["created_by"])
@@ -1902,6 +1996,43 @@ async def run_v2_task_worker(
         role_routing = (
             llm_cfg.get("roleRouting") if isinstance(llm_cfg.get("roleRouting"), dict) else {}
         )
+        user_role_models = (
+            llm_cfg.get("roleModels") if isinstance(llm_cfg.get("roleModels"), dict) else None
+        )
+        task_role_models = (
+            _decrypt_role_models(task_meta["role_models"])
+            if isinstance(task_meta["role_models"], dict)
+            else None
+        )
+        merged_role_models = merge_role_models(user_role_models, task_role_models)
+        role_overrides, secondary_critic_llm = build_role_llm_overrides(
+            llm_service,
+            role_models=merged_role_models or None,
+            legacy_role_routing=role_routing,
+        )
+        sanitized_role_models = sanitize_role_models(merged_role_models)
+        persisted_role_models = (
+            _encrypt_role_models(merged_role_models) if merged_role_models else None
+        )
+        effective_dual_critic = (
+            bool(task_meta["dual_critic_high_severity"])
+            if task_meta["dual_critic_high_severity"] is not None
+            else bool(
+                llm_cfg.get("dualCriticHighSeverity")
+                if llm_cfg.get("dualCriticHighSeverity") is not None
+                else True
+            )
+        )
+        effective_enable_memory = (
+            bool(task_meta["enable_project_security_memory"])
+            if task_meta["enable_project_security_memory"] is not None
+            else bool(
+                llm_cfg.get("enableProjectSecurityMemory")
+                if llm_cfg.get("enableProjectSecurityMemory") is not None
+                else True
+            )
+        )
+        effective_force_full_reaudit = bool(task_meta["force_full_reaudit"])
 
         # The orchestrator serializes each state sync with its journal callback. Commit
         # both in one transaction, so a resumed tool result always has its board writes.
@@ -2015,10 +2146,16 @@ async def run_v2_task_worker(
                         raise asyncio.CancelledError
                     owned_task.commit_sha = commit_sha
                     owned_task.provenance = _clean_pg_value(provenance)
-                    owned_task.audit_plan = {
+                    updated_plan: dict[str, Any] = {
                         **(owned_task.audit_plan or {}),
                         "masking_enabled": bool(masking_policy.enabled),
+                        "dual_critic_high_severity": effective_dual_critic,
+                        "enable_project_security_memory": effective_enable_memory,
+                        "force_full_reaudit": effective_force_full_reaudit,
                     }
+                    if persisted_role_models:
+                        updated_plan["role_models"] = persisted_role_models
+                    owned_task.audit_plan = updated_plan
                     await db.commit()
                 pipeline_cfg = AuditPipelineConfig(
                     agent_timeout_seconds=timeouts["sub_agent_timeout"] or None,
@@ -2026,6 +2163,7 @@ async def run_v2_task_worker(
                     project_root=Path(project_root),
                     task_id=task_id,
                     run_id=run_id,
+                    project_id=project.id,
                     audit_profile=task_meta["audit_profile"],
                     engine_mode=task_meta["engine_mode"],
                     verification_level=task_meta["verification_level"],
@@ -2035,6 +2173,12 @@ async def run_v2_task_worker(
                     diff_base=task_meta["diff_base"],
                     commit_sha=commit_sha,
                     role_routing=role_routing,
+                    role_models=sanitized_role_models,
+                    role_overrides=role_overrides or None,
+                    dual_critic_high_severity=effective_dual_critic,
+                    enable_project_security_memory=effective_enable_memory,
+                    force_full_reaudit=effective_force_full_reaudit,
+                    secondary_critic_llm=secondary_critic_llm,
                     max_auto_retries=effective_max_auto_retries,
                     auto_retry_backoff_seconds=(
                         0.0
@@ -2250,12 +2394,13 @@ async def run_v2_task_worker(
         )
     finally:
         try:
-            if owned_adapter is not None:
-                await owned_adapter.close()
-        except Exception:
-            logger.warning(
-                "Could not close the v2 model adapter for task %s", task_id, exc_info=True
-            )
+            for adapter in list(owned_adapters.values()):
+                try:
+                    await adapter.close()
+                except Exception:
+                    logger.warning(
+                        "Could not close a v2 model adapter for task %s", task_id, exc_info=True
+                    )
         finally:
             cleanup_workspace(run_id)
             if _task_buses.get(task_id) is bus:

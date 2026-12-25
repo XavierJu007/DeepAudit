@@ -26,6 +26,10 @@ interface AgentEngineOptionsProps {
   onTimeoutChange: (value: string) => void;
   autoResume?: boolean;
   onAutoResumeChange?: (value: boolean) => void;
+  dualCriticHighSeverity?: boolean;
+  onDualCriticHighSeverityChange?: (value: boolean) => void;
+  forceFullReaudit?: boolean;
+  onForceFullReauditChange?: (value: boolean) => void;
   disabled?: boolean;
 }
 
@@ -40,6 +44,10 @@ export function AgentEngineOptions({
   onTimeoutChange,
   autoResume,
   onAutoResumeChange,
+  dualCriticHighSeverity = true,
+  onDualCriticHighSeverityChange,
+  forceFullReaudit = false,
+  onForceFullReauditChange,
   disabled = false,
 }: AgentEngineOptionsProps) {
   const { t: translate } = useTranslation();
@@ -188,6 +196,44 @@ export function AgentEngineOptions({
               </span>
               <span className="block leading-relaxed">
                 {translate("agent:autoResumeDescription")}
+              </span>
+            </span>
+          </label>
+        )}
+        {onDualCriticHighSeverityChange && (
+          <label className="mt-3 flex cursor-pointer items-start gap-2.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+            <ChoiceIndicator
+              type="checkbox"
+              checked={Boolean(dualCriticHighSeverity)}
+              disabled={disabled}
+              onChange={(e) => onDualCriticHighSeverityChange(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-foreground">
+                {translate("agent:dualCriticHighSeverityLabel")}
+              </span>
+              <span className="block leading-relaxed">
+                {translate("agent:dualCriticHighSeverityDescription")}
+              </span>
+            </span>
+          </label>
+        )}
+        {onForceFullReauditChange && (
+          <label className="mt-3 flex cursor-pointer items-start gap-2.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+            <ChoiceIndicator
+              type="checkbox"
+              checked={Boolean(forceFullReaudit)}
+              disabled={disabled}
+              onChange={(e) => onForceFullReauditChange(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-foreground">
+                {translate("agent:forceFullReauditLabel")}
+              </span>
+              <span className="block leading-relaxed">
+                {translate("agent:forceFullReauditDescription")}
               </span>
             </span>
           </label>

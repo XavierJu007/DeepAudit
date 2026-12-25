@@ -16,7 +16,9 @@ from app.core.encryption import (
     SENSITIVE_LLM_FIELDS,
     SENSITIVE_OTHER_FIELDS,
     decrypt_config,
+    decrypt_sensitive_data,
     encrypt_config,
+    encrypt_sensitive_data,
     without_embedding_key,
 )
 from app.core.permissions import is_system_admin
@@ -59,6 +61,63 @@ from app.services.masking import (
 router = APIRouter()
 
 ReasoningEffort = Literal["", "none", "low", "medium", "high", "xhigh", "max"]
+_VALID_REASONING_EFFORTS = frozenset({"", "none", "low", "medium", "high", "xhigh", "max"})
+ROLE_MODEL_KEYS: tuple[str, ...] = (
+    "architect",
+    "hunter",
+    "critic",
+    "critic_secondary",
+    "verifier",
+    "copilot",
+)
+
+
+def _encrypt_role_models(role_models: Any) -> Any:
+    if not isinstance(role_models, dict):
+        return role_models
+    encrypted: dict[str, Any] = {}
+    for role, spec in role_models.items():
+        if not isinstance(spec, dict):
+            encrypted[role] = spec
+            continue
+        copied = dict(spec)
+        for key_field in ("apiKey", "api_key"):
+            raw = copied.get(key_field)
+            if isinstance(raw, str) and raw.strip():
+                copied[key_field] = encrypt_sensitive_data(raw.strip())
+        encrypted[role] = copied
+    return encrypted
+
+
+def _decrypt_role_models(role_models: Any) -> Any:
+    if not isinstance(role_models, dict):
+        return role_models
+    decrypted: dict[str, Any] = {}
+    for role, spec in role_models.items():
+        if not isinstance(spec, dict):
+            decrypted[role] = spec
+            continue
+        copied = dict(spec)
+        for key_field in ("apiKey", "api_key"):
+            raw = copied.get(key_field)
+            if isinstance(raw, str) and raw:
+                copied[key_field] = decrypt_sensitive_data(raw)
+        decrypted[role] = copied
+    return decrypted
+
+
+def _encrypt_llm_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    encrypted = encrypt_config(payload, SENSITIVE_LLM_FIELDS)
+    if "roleModels" in encrypted and isinstance(encrypted["roleModels"], dict):
+        encrypted["roleModels"] = _encrypt_role_models(encrypted["roleModels"])
+    return encrypted
+
+
+def _decrypt_llm_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    decrypted = decrypt_config(payload, SENSITIVE_LLM_FIELDS)
+    if "roleModels" in decrypted and isinstance(decrypted["roleModels"], dict):
+        decrypted["roleModels"] = _decrypt_role_models(decrypted["roleModels"])
+    return decrypted
 
 
 def _header_string(value):
@@ -102,6 +161,9 @@ class LLMConfigSchema(BaseModel):
     llmCustomHeaders: str | None = None
     llmReasoningEffort: ReasoningEffort | None = None
     roleRouting: RoleRoutingSchema | None = None
+    roleModels: dict[str, dict[str, Any]] | None = None
+    dualCriticHighSeverity: bool = True
+    enableProjectSecurityMemory: bool = True
     maxCostUsd: float | None = Field(default=None, ge=0, le=10000)
     maxRetries: int = Field(default=1, ge=0, le=5)
 
@@ -111,6 +173,43 @@ class LLMConfigSchema(BaseModel):
     @classmethod
     def validate_provider(cls, value):
         return LLMService._parse_provider(value).value if value else value
+
+    @field_validator("roleModels")
+    @classmethod
+    def validate_role_models(
+        cls, value: dict[str, dict[str, Any]] | None
+    ) -> dict[str, dict[str, Any]] | None:
+        if value is None:
+            return None
+        cleaned: dict[str, dict[str, Any]] = {}
+        for role, raw_spec in value.items():
+            role_key = str(role or "").strip()
+            if role_key not in ROLE_MODEL_KEYS:
+                raise ValueError(f"不支持的角色模型路由键: {role_key}")
+            if raw_spec is None:
+                continue
+            if not isinstance(raw_spec, dict):
+                raise ValueError(f"角色 {role_key} 的模型配置必须是对象")
+            entry: dict[str, Any] = {}
+            if "provider" in raw_spec:
+                provider = str(raw_spec.get("provider") or "").strip()
+                entry["provider"] = LLMService._parse_provider(provider).value if provider else ""
+            if "model" in raw_spec:
+                model = str(raw_spec.get("model") or "").strip()
+                entry["model"] = validate_model_name(model) if model else ""
+            if "baseUrl" in raw_spec:
+                base_url = str(raw_spec.get("baseUrl") or "").strip()
+                entry["baseUrl"] = (trusted_model_endpoint(base_url) or "") if base_url else ""
+            if "apiKey" in raw_spec:
+                raw_key = raw_spec.get("apiKey")
+                entry["apiKey"] = str(raw_key).strip() if raw_key is not None else ""
+            if "reasoningEffort" in raw_spec:
+                effort = str(raw_spec.get("reasoningEffort") or "").strip()
+                if effort not in _VALID_REASONING_EFFORTS:
+                    raise ValueError(f"无效的推理强度: {effort}")
+                entry["reasoningEffort"] = effort
+            cleaned[role_key] = entry
+        return cleaned
 
     # Agent超时配置
     llmFirstTokenTimeout: int | None = None  # 首Token超时（秒）
@@ -207,6 +306,9 @@ def get_default_config() -> dict:
             "llmMaxTokens": settings.LLM_MAX_TOKENS,
             "llmReasoningEffort": settings.LLM_REASONING_EFFORT or "",
             "roleRouting": RoleRoutingSchema().model_dump(),
+            "roleModels": {},
+            "dualCriticHighSeverity": True,
+            "enableProjectSecurityMemory": True,
             "maxCostUsd": getattr(settings, "SHADOWLENS_DEFAULT_MAX_COST_USD", None),
             "maxRetries": getattr(settings, "SHADOWLENS_DEFAULT_MAX_RETRIES", 1),
             # Agent超时配置（秒）
@@ -274,6 +376,23 @@ def _merge_llm_defaults(defaults: dict, saved: dict) -> dict:
         }
     else:
         merged["roleRouting"] = {role: dict(cfg) for role, cfg in default_routing.items()}
+    saved_role_models = saved.get("roleModels")
+    if isinstance(saved_role_models, dict):
+        merged["roleModels"] = {
+            role: dict(cfg)
+            for role, cfg in saved_role_models.items()
+            if role in ROLE_MODEL_KEYS and isinstance(cfg, dict)
+        }
+    else:
+        merged["roleModels"] = {}
+    if saved.get("dualCriticHighSeverity") is None:
+        merged["dualCriticHighSeverity"] = defaults["dualCriticHighSeverity"]
+    else:
+        merged["dualCriticHighSeverity"] = bool(saved["dualCriticHighSeverity"])
+    if saved.get("enableProjectSecurityMemory") is None:
+        merged["enableProjectSecurityMemory"] = defaults["enableProjectSecurityMemory"]
+    else:
+        merged["enableProjectSecurityMemory"] = bool(saved["enableProjectSecurityMemory"])
     if saved.get("maxRetries") is None:
         merged["maxRetries"] = defaults["maxRetries"]
     provider = merged.get("llmProvider") or settings.LLM_PROVIDER
@@ -334,7 +453,7 @@ async def get_my_config(
     user_other_config = json.loads(config.other_config) if config.other_config else {}
 
     # 解密敏感字段
-    user_llm_config = decrypt_config(user_llm_config, SENSITIVE_LLM_FIELDS)
+    user_llm_config = _decrypt_llm_payload(user_llm_config)
     user_other_config = decrypt_config(user_other_config, SENSITIVE_OTHER_FIELDS)
 
     merged_llm_config = _merge_llm_defaults(default_config["llmConfig"], user_llm_config)
@@ -376,7 +495,7 @@ async def update_my_config(
     )
 
     # 加密敏感字段
-    llm_data_encrypted = encrypt_config(llm_data, SENSITIVE_LLM_FIELDS)
+    llm_data_encrypted = _encrypt_llm_payload(llm_data)
     other_data_encrypted = encrypt_config(other_data, SENSITIVE_OTHER_FIELDS)
 
     if not config:
@@ -392,7 +511,7 @@ async def update_my_config(
         if config_in.llmConfig:
             existing_llm = json.loads(config.llm_config) if config.llm_config else {}
             # 先解密现有数据，再合并新数据，最后加密
-            existing_llm = decrypt_config(existing_llm, SENSITIVE_LLM_FIELDS)
+            existing_llm = _decrypt_llm_payload(existing_llm)
             if (
                 "llmTopP" in config_in.llmConfig.model_fields_set
                 and config_in.llmConfig.llmTopP is None
@@ -403,8 +522,13 @@ async def update_my_config(
                 and config_in.llmConfig.maxCostUsd is None
             ):
                 existing_llm.pop("maxCostUsd", None)
+            if (
+                "roleModels" in config_in.llmConfig.model_fields_set
+                and config_in.llmConfig.roleModels is None
+            ):
+                existing_llm.pop("roleModels", None)
             existing_llm.update(llm_data)  # 使用未加密的新数据合并
-            config.llm_config = json.dumps(encrypt_config(existing_llm, SENSITIVE_LLM_FIELDS))
+            config.llm_config = json.dumps(_encrypt_llm_payload(existing_llm))
 
         if config_in.otherConfig:
             existing_other = json.loads(config.other_config) if config.other_config else {}
@@ -452,7 +576,7 @@ async def update_my_config(
     await db.refresh(config)
 
     # 解密后返回给前端
-    user_llm_config = decrypt_config(raw_llm_config, SENSITIVE_LLM_FIELDS)
+    user_llm_config = _decrypt_llm_payload(raw_llm_config)
     user_other_config = decrypt_config(raw_other_config, SENSITIVE_OTHER_FIELDS)
 
     merged_llm_config = _merge_llm_defaults(default_config["llmConfig"], user_llm_config)
@@ -610,9 +734,7 @@ async def fetch_llm_models_endpoint(
     user_config_record = result.scalar_one_or_none()
     saved_llm_config = {}
     if user_config_record and user_config_record.llm_config:
-        saved_llm_config = decrypt_config(
-            json.loads(user_config_record.llm_config), SENSITIVE_LLM_FIELDS
-        )
+        saved_llm_config = _decrypt_llm_payload(json.loads(user_config_record.llm_config))
 
     try:
         _provider, effective = _resolve_effective_llm_config(
@@ -705,9 +827,7 @@ async def test_llm_connection(
     saved_other_config = {}
     if user_config_record:
         if user_config_record.llm_config:
-            saved_llm_config = decrypt_config(
-                json.loads(user_config_record.llm_config), SENSITIVE_LLM_FIELDS
-            )
+            saved_llm_config = _decrypt_llm_payload(json.loads(user_config_record.llm_config))
         if user_config_record.other_config:
             saved_other_config = decrypt_config(
                 json.loads(user_config_record.other_config), SENSITIVE_OTHER_FIELDS

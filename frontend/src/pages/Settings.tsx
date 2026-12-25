@@ -9,6 +9,7 @@ import { DatabaseManager } from "@/components/database/DatabaseManager";
 import { EngineDoctorPanel } from "@/components/system/EngineDoctorPanel";
 import { MCPConfigPanel } from "@/components/system/MCPConfigPanel";
 import { SystemConfig } from "@/components/system/SystemConfig";
+import { RoleModelRoutingCard } from "@/components/settings/RoleModelRoutingCard";
 import { Settings, Database, Terminal, Stethoscope, Plug } from "lucide-react";
 
 export default function SettingsPage() {
@@ -61,6 +62,7 @@ export default function SettingsPage() {
           {/* System Config */}
           <TabsContent value="config" className="data-[state=active]:flex flex-col gap-6">
             <SystemConfig />
+            <RoleModelRoutingCard />
           </TabsContent>
 
           {/* Data Management */}

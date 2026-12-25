@@ -598,10 +598,11 @@ class RiskWeightedSlicer:
         if self.audit_profile == "standard" and recon_model is not None:
             for item in result:
                 if item.priority == "P2":
-                    item.status = "skipped_budget"
+                    item.status = "skipped_scope"
         if self.cap is not None:
             for item in result[self.cap :]:
-                item.status = "skipped_budget"
+                if item.status != "skipped_scope":
+                    item.status = "skipped_budget"
         return result
 
     def variants(
@@ -621,11 +622,14 @@ class RiskWeightedSlicer:
             if value["slice_type"] == "variant_expansion"
         }
         reserved_files = {path for item in existing.values() for path in item.target_files}
-        active_variants = sum(s.status != "skipped_budget" for s in existing.values())
+        skipped_statuses = {"skipped_budget", "skipped_scope"}
+        active_variants = sum(s.status not in skipped_statuses for s in existing.values())
         available = MAX_VARIANT_SLICES - active_variants
         if self.cap is not None:
             active_count = active_variants + sum(
-                item.status != "skipped_budget" for item in initial if item.slice_id not in existing
+                item.status not in skipped_statuses
+                for item in initial
+                if item.slice_id not in existing
             )
             available = min(available, max(0, self.cap - active_count))
         matches = defaultdict(set)

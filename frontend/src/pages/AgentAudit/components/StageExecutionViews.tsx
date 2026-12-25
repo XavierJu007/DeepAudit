@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { isAxiosError } from "axios";
+import { toast } from "sonner";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -9,13 +11,15 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
-import type {
-  AgentFinding,
-  AgentTask,
-  AgentTreeNode,
-  AuditBlackboardNote,
-  AuditSlice,
-  ComposedAttackChain,
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
+import {
+  expandAgentTaskSlices,
+  type AgentFinding,
+  type AgentTask,
+  type AgentTreeNode,
+  type AuditBlackboardNote,
+  type AuditSlice,
+  type ComposedAttackChain,
 } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
@@ -163,6 +167,7 @@ const SLICE_STATUS_RANK: Record<string, number> = {
   completed: 2,
   pending: 3,
   skipped_budget: 4,
+  skipped_scope: 5,
 };
 
 const NODE_STATUS_RANK: Record<string, number> = {
@@ -186,6 +191,7 @@ export interface StageHuntingViewProps {
   notes: AuditBlackboardNote[] | null;
   onSelectAgent?: (agentId: string) => void;
   onSelectFinding?: (id: string) => void;
+  onSlicesExpanded?: () => void;
 }
 
 export function StageHuntingView({
@@ -194,9 +200,12 @@ export function StageHuntingView({
   treeNodes,
   notes,
   onSelectAgent,
+  onSlicesExpanded,
 }: StageHuntingViewProps) {
   const { t: translate } = useTranslation();
   const [expandHunters, setExpandHunters] = useState(false);
+  const [selectedSliceIds, setSelectedSliceIds] = useState<Set<string>>(() => new Set());
+  const [expandingSlices, setExpandingSlices] = useState(false);
 
   const slicesById = useMemo(
     () => new Map((slices ?? []).map((slice) => [slice.id, slice])),
@@ -258,11 +267,13 @@ export function StageHuntingView({
     return rawType || translate("agent:stageSliceTypeOther", { defaultValue: "其他切片" });
   };
 
-  const { sliceGroups, skippedSlices } = useMemo(() => {
+  const { sliceGroups, skippedScopeSlices, skippedBudgetSlices, allSkippedSlices } = useMemo(() => {
     const active: AuditSlice[] = [];
-    const skipped: AuditSlice[] = [];
+    const skippedScope: AuditSlice[] = [];
+    const skippedBudget: AuditSlice[] = [];
     for (const slice of slices ?? []) {
-      if (slice.status === "skipped_budget") skipped.push(slice);
+      if (slice.status === "skipped_scope") skippedScope.push(slice);
+      else if (slice.status === "skipped_budget") skippedBudget.push(slice);
       else active.push(slice);
     }
     const map = new Map<string, AuditSlice[]>();
@@ -289,8 +300,73 @@ export function StageHuntingView({
         if (b.sliceType === "variant_expansion" && a.sliceType !== "variant_expansion") return -1;
         return b.items.length - a.items.length;
       });
-    return { sliceGroups: groups, skippedSlices: skipped };
+    skippedScope.sort((a, b) => a.priority.localeCompare(b.priority));
+    skippedBudget.sort((a, b) => a.priority.localeCompare(b.priority));
+    return {
+      sliceGroups: groups,
+      skippedScopeSlices: skippedScope,
+      skippedBudgetSlices: skippedBudget,
+      allSkippedSlices: [...skippedScope, ...skippedBudget],
+    };
   }, [slices]);
+
+  const skippedIdSet = useMemo(
+    () => new Set(allSkippedSlices.map((s) => s.id)),
+    [allSkippedSlices],
+  );
+  const validSelectedIds = useMemo(
+    () => [...selectedSliceIds].filter((id) => skippedIdSet.has(id)),
+    [selectedSliceIds, skippedIdSet],
+  );
+  const allSkippedSelected =
+    allSkippedSlices.length > 0 && validSelectedIds.length === allSkippedSlices.length;
+
+  const toggleSliceSelection = (sliceId: string) => {
+    setSelectedSliceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sliceId)) next.delete(sliceId);
+      else next.add(sliceId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllSkipped = () => {
+    if (allSkippedSelected) {
+      setSelectedSliceIds(new Set());
+    } else {
+      setSelectedSliceIds(new Set(allSkippedSlices.map((s) => s.id)));
+    }
+  };
+
+  const handleExpandSelectedSlices = async () => {
+    if (expandingSlices || validSelectedIds.length === 0) return;
+    setExpandingSlices(true);
+    try {
+      const res = await expandAgentTaskSlices(task.id, { slice_ids: validSelectedIds });
+      const count = res?.expanded_slice_ids?.length || validSelectedIds.length;
+      toast.success(
+        translate("agent:expandSlicesSuccess", {
+          count,
+          defaultValue: "已将 {{count}} 个切片加入追加深挖队列",
+        }),
+      );
+      setSelectedSliceIds(new Set());
+      onSlicesExpanded?.();
+    } catch (error) {
+      const detail =
+        isAxiosError(error) && typeof error.response?.data?.detail === "string"
+          ? error.response.data.detail.trim()
+          : error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "";
+      const baseMsg = translate("agent:expandSlicesFailed", {
+        defaultValue: "追加深挖提交失败",
+      });
+      toast.error(detail ? `${baseMsg}: ${detail}` : baseMsg);
+    } finally {
+      setExpandingSlices(false);
+    }
+  };
 
   const visibleHunters = expandHunters ? hunterNodes : hunterNodes.slice(0, 8);
   const hiddenHuntersCount = Math.max(0, hunterNodes.length - visibleHunters.length);
@@ -468,7 +544,7 @@ export function StageHuntingView({
           </span>
         </div>
 
-        {sliceGroups.length === 0 && skippedSlices.length === 0 ? (
+        {sliceGroups.length === 0 && allSkippedSlices.length === 0 ? (
           <Empty>{translate("agent:noAuditSlicesYet", { defaultValue: "尚无审计切片" })}</Empty>
         ) : (
           <div className="space-y-5">
@@ -548,31 +624,180 @@ export function StageHuntingView({
               </div>
             ))}
 
-            {skippedSlices.length > 0 && (
-              <details className="border-t border-border/50 pt-2 text-xs">
-                <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                  {translate("agent:remaining", { defaultValue: "其余" })} {skippedSlices.length}{" "}
-                  {translate("agent:slicesDeferredDueToQuota", {
-                    defaultValue: "个因配额暂缓的切片",
-                  })}
-                </summary>
-                <ul className="mt-2 divide-y divide-border/40 border-y border-border/50">
-                  {skippedSlices.map((slice) => (
-                    <li
-                      key={slice.id}
-                      className="flex flex-wrap items-center justify-between gap-2 py-2 text-muted-foreground"
+            {allSkippedSlices.length > 0 && (
+              <div className="space-y-4 border-t border-border/60 pt-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <h4 className="text-xs font-semibold text-foreground">
+                      {translate("agent:skippedSlicesHeading", {
+                        defaultValue: "跳过 / 暂缓切片",
+                      })}
+                    </h4>
+                    {skippedScopeSlices.length > 0 && (
+                      <span className="font-mono text-[11px] text-primary">
+                        {translate("agent:skippedScopeBadge", { defaultValue: "档位跳过" })}{" "}
+                        {skippedScopeSlices.length}
+                      </span>
+                    )}
+                    {skippedBudgetSlices.length > 0 && (
+                      <span className="font-mono text-[11px] text-warning">
+                        {translate("agent:skippedBudgetBadge", { defaultValue: "预算跳过" })}{" "}
+                        {skippedBudgetSlices.length}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={expandingSlices}
+                      onClick={toggleSelectAllSkipped}
+                      className="text-xs text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline disabled:opacity-50"
                     >
-                      <span className="flex items-baseline gap-2">
-                        <span className="font-mono text-[11px]">{slice.priority}</span>
-                        <span>{formatTitle(slice.title || slice.slice_key)}</span>
+                      {allSkippedSelected
+                        ? translate("agent:clearSelectedSlices", { defaultValue: "清空勾选" })
+                        : translate("agent:selectAllSkippedSlices", {
+                            defaultValue: "全选跳过切片",
+                          })}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={expandingSlices || validSelectedIds.length === 0}
+                      onClick={handleExpandSelectedSlices}
+                      className="inline-flex h-8 items-center gap-1.5 border border-primary/60 bg-primary/10 px-3 font-mono text-xs font-medium text-primary transition-colors hover:bg-primary/20 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {expandingSlices && (
+                        <Loader2 className="size-3.5 motion-safe:animate-spin" />
+                      )}
+                      <span>
+                        {expandingSlices
+                          ? translate("agent:expandingSlices", {
+                              defaultValue: "正在提交追加深挖…",
+                            })
+                          : validSelectedIds.length > 0
+                            ? translate("agent:expandSelectedSlicesCount", {
+                                count: validSelectedIds.length,
+                                defaultValue: "追加深挖选中切片 ({{count}})",
+                              })
+                            : translate("agent:expandSelectedSlices", {
+                                defaultValue: "追加深挖选中切片",
+                              })}
                       </span>
-                      <span className="font-mono text-[11px]">
-                        {statusLabels[slice.status] ?? slice.status}
-                      </span>
-                    </li>
+                    </button>
+                  </div>
+                </div>
+
+                {[
+                  {
+                    kind: "skipped_scope" as const,
+                    items: skippedScopeSlices,
+                    title: translate("agent:skippedScopeGroupTitle", {
+                      defaultValue: "档位跳过切片",
+                    }),
+                    hint: translate("agent:skippedScopeGroupHint", {
+                      defaultValue: "当前审计档位未覆盖的次级切片，勾选后可按需追加深挖。",
+                    }),
+                    badge: translate("agent:skippedScopeBadge", {
+                      defaultValue: "档位跳过",
+                    }),
+                    accentBorder: "border-primary/60",
+                    badgeTone: "text-primary",
+                  },
+                  {
+                    kind: "skipped_budget" as const,
+                    items: skippedBudgetSlices,
+                    title: translate("agent:skippedBudgetGroupTitle", {
+                      defaultValue: "预算跳过切片",
+                    }),
+                    hint: translate("agent:skippedBudgetGroupHint", {
+                      defaultValue: "因 Token 或时间配额暂缓的切片，勾选后可追加深挖。",
+                    }),
+                    badge: translate("agent:skippedBudgetBadge", {
+                      defaultValue: "预算跳过",
+                    }),
+                    accentBorder: "border-warning/60",
+                    badgeTone: "text-warning",
+                  },
+                ]
+                  .filter((section) => section.items.length > 0)
+                  .map((section) => (
+                    <div
+                      key={section.kind}
+                      data-slice-group={section.kind}
+                      className="space-y-1.5"
+                    >
+                      <div
+                        className={cn(
+                          "border-l-2 pl-2.5 py-0.5 space-y-0.5",
+                          section.accentBorder,
+                        )}
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-medium text-foreground">{section.title}</span>
+                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                            {section.items.length}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">{section.hint}</p>
+                      </div>
+
+                      <ul className="divide-y divide-border/40 border-y border-border/50">
+                        {section.items.map((slice) => {
+                          const title = formatTitle(slice.title || slice.slice_key);
+                          const checked = selectedSliceIds.has(slice.id);
+                          return (
+                            <li
+                              key={slice.id}
+                              data-slice-status={section.kind}
+                              className={cn(
+                                "flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2 transition-colors hover:bg-surface-hover/40",
+                                checked && "bg-primary/[0.05]",
+                              )}
+                            >
+                              <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                                <ChoiceIndicator
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={expandingSlices}
+                                  aria-label={translate("agent:selectSliceCheckbox", {
+                                    title,
+                                    defaultValue: "选择切片 {{title}}",
+                                  })}
+                                  onChange={() => toggleSliceSelection(slice.id)}
+                                />
+                                <span
+                                  className={cn(
+                                    "shrink-0 font-mono text-[11px] font-semibold",
+                                    priorityColor(slice.priority),
+                                  )}
+                                >
+                                  {slice.priority}
+                                </span>
+                                <span className="min-w-0 truncate font-medium text-foreground">
+                                  {title}
+                                </span>
+                              </label>
+
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] tabular-nums">
+                                <span className="text-muted-foreground">
+                                  {slice.target_files.length}{" "}
+                                  {translate("agent:files", { defaultValue: "文件 /" }).replace(
+                                    /\s*\/\s*$/,
+                                    "",
+                                  )}
+                                </span>
+                                <span className={cn("font-medium", section.badgeTone)}>
+                                  {section.badge}
+                                </span>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
                   ))}
-                </ul>
-              </details>
+              </div>
             )}
           </div>
         )}

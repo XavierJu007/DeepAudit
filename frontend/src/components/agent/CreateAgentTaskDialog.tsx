@@ -71,6 +71,9 @@ function Configuration({
   const [budget, setBudget] = useState("0");
   const [timeout, setTimeoutSeconds] = useState("0");
   const [autoResume, setAutoResume] = useState(true);
+  const [dualCriticHighSeverity, setDualCriticHighSeverity] = useState(true);
+  const [dualCriticTouched, setDualCriticTouched] = useState(false);
+  const [forceFullReaudit, setForceFullReaudit] = useState(false);
   const [targets, setTargets] = useState("");
   const [patterns, setPatterns] = useState(excludes.join("\n"));
   const [files, setFiles] = useState(initialTargetFile || "");
@@ -162,6 +165,8 @@ function Configuration({
           ? { prompt_template_id: promptTemplateId }
           : {}),
         ...(autoDualProof ? { auto_dual_proof: true } : {}),
+        ...(dualCriticTouched ? { dual_critic_high_severity: dualCriticHighSeverity } : {}),
+        ...(forceFullReaudit ? { force_full_reaudit: true } : {}),
       });
       close();
       navigate(`/agent-audit/${task.id}`);
@@ -262,6 +267,13 @@ function Configuration({
           onTimeoutChange={setTimeoutSeconds}
           autoResume={autoResume}
           onAutoResumeChange={setAutoResume}
+          dualCriticHighSeverity={dualCriticHighSeverity}
+          onDualCriticHighSeverityChange={value => {
+            setDualCriticHighSeverity(value);
+            setDualCriticTouched(true);
+          }}
+          forceFullReaudit={forceFullReaudit}
+          onForceFullReauditChange={setForceFullReaudit}
           disabled={saving}
         />
 

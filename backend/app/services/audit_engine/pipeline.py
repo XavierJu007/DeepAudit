@@ -3,8 +3,9 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from app.services.llm import LLMService
@@ -13,7 +14,17 @@ from pydantic import BaseModel, ConfigDict, DirectoryPath, Field, field_validato
 from .agents.prompts import normalize_output_language
 from .blackboard import AuditSlice, CandidateFinding, SastSignal
 from .runtime import TaskEventBus
-from .runtime.gateway import TokenTotals
+from .runtime.gateway import ModelRole, TokenTotals
+
+ROLE_MODEL_KEYS: tuple[str, ...] = (
+    "architect",
+    "hunter",
+    "critic",
+    "critic_secondary",
+    "verifier",
+    "copilot",
+)
+_GATEWAY_ROLE_KEYS: tuple[str, ...] = ("architect", "hunter", "critic", "verifier")
 
 Phase = Literal["baseline", "architect", "hunting", "critic", "verification", "reporting"]
 AuditStatus = Literal[
@@ -45,6 +56,13 @@ class AuditPipelineConfig(BaseModel):
     diff_base: str | None = None
     commit_sha: str | None = None
     role_routing: dict[str, dict[str, str | None]] = Field(default_factory=dict)
+    role_models: dict[str, dict[str, Any]] | None = None
+    dual_critic_high_severity: bool = False
+    enable_project_security_memory: bool = True
+    force_full_reaudit: bool = False
+    project_id: str | None = None
+    secondary_critic_llm: Any = None
+    role_overrides: dict[Any, Any] | None = None
     timeout_seconds: float | None = Field(None, gt=0, allow_inf_nan=False)
     tool_timeout_seconds: float = Field(60.0, gt=0, allow_inf_nan=False)
     agent_timeout_seconds: float | None = Field(1800, gt=0, allow_inf_nan=False)
@@ -170,6 +188,143 @@ _steering_callback_var: ContextVar[tuple[str, SteeringCheck] | None] = ContextVa
 )
 
 
+def _canonicalize_role_spec(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    mapping = (
+        ("provider", ("provider", "llmProvider")),
+        ("model", ("model", "llmModel")),
+        ("baseUrl", ("baseUrl", "base_url", "llmBaseUrl")),
+        ("apiKey", ("apiKey", "api_key", "llmApiKey")),
+        ("reasoningEffort", ("reasoningEffort", "reasoning_effort", "llmReasoningEffort")),
+    )
+    out: dict[str, str] = {}
+    for canonical, aliases in mapping:
+        for alias in aliases:
+            val = raw.get(alias)
+            if isinstance(val, str) and val.strip():
+                out[canonical] = val.strip()
+                break
+    return out
+
+
+def merge_role_models(*sources: dict[str, Any] | None) -> dict[str, dict[str, str]]:
+    """Merge per-role model override dicts in ascending priority order."""
+    merged: dict[str, dict[str, str]] = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for role_name, raw_spec in source.items():
+            role = str(role_name or "").strip()
+            if role not in ROLE_MODEL_KEYS:
+                continue
+            spec = _canonicalize_role_spec(raw_spec)
+            if not spec:
+                continue
+            target = merged.setdefault(role, {})
+            for field_name, field_value in spec.items():
+                if field_value:
+                    target[field_name] = field_value
+    return merged
+
+
+def sanitize_role_models(
+    role_models: dict[str, Any] | None,
+) -> dict[str, dict[str, str]] | None:
+    """Return a copy of role_models with per-role API keys stripped for safe logging/display."""
+    if not isinstance(role_models, dict):
+        return None
+    sanitized: dict[str, dict[str, str]] = {}
+    for role_name, raw_spec in role_models.items():
+        role = str(role_name or "").strip()
+        if role not in ROLE_MODEL_KEYS:
+            continue
+        spec = _canonicalize_role_spec(raw_spec)
+        spec.pop("apiKey", None)
+        if spec:
+            sanitized[role] = spec
+    return sanitized or None
+
+
+def _construct_role_llm_service(
+    llm_service: LLMService,
+    spec: dict[str, str],
+) -> LLMService:
+    base_user_config = getattr(llm_service, "_user_config", None) or {}
+    shared_scope = getattr(llm_service, "_masking_scope", None)
+    adapter_factory = getattr(llm_service, "adapter_factory", None)
+    cloned = deepcopy(base_user_config)
+    llm_cfg = cloned.setdefault("llmConfig", {})
+    try:
+        primary_provider = llm_service.config.provider.value
+    except Exception:
+        primary_provider = (llm_cfg.get("llmProvider") or "").strip().lower()
+
+    provider = spec.get("provider", "")
+    model = spec.get("model", "")
+    base_url = spec.get("baseUrl", "")
+    api_key = spec.get("apiKey", "")
+    reasoning_effort = spec.get("reasoningEffort", "")
+
+    if provider:
+        parsed_provider = LLMService._parse_provider(provider).value
+        if primary_provider and parsed_provider != primary_provider:
+            for field in ("llmApiKey", "llmModel", "llmBaseUrl", "llmCustomHeaders"):
+                llm_cfg.pop(field, None)
+        llm_cfg["llmProvider"] = parsed_provider
+    if model:
+        llm_cfg["llmModel"] = model
+    if base_url:
+        llm_cfg["llmBaseUrl"] = base_url
+    if api_key:
+        llm_cfg["llmApiKey"] = api_key
+    if reasoning_effort:
+        llm_cfg["llmReasoningEffort"] = reasoning_effort
+
+    routed = LLMService(user_config=cloned, masking_scope=shared_scope)
+    if adapter_factory is not None:
+        routed.adapter_factory = adapter_factory
+    return routed
+
+
+def build_role_llm_overrides(
+    llm_service: LLMService,
+    *,
+    role_models: dict[str, dict[str, Any]] | None = None,
+    legacy_role_routing: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[ModelRole, LLMService], LLMService | None]:
+    """Construct per-role LLMService overrides only when an override configures model/provider/baseUrl."""
+    merged = merge_role_models(legacy_role_routing, role_models)
+    if not merged:
+        return {}, None
+
+    overrides: dict[ModelRole, LLMService] = {}
+    for role_name in _GATEWAY_ROLE_KEYS:
+        spec = merged.get(role_name)
+        if not spec:
+            continue
+        has_override = bool(
+            spec.get("model")
+            or spec.get("provider")
+            or spec.get("baseUrl")
+            or spec.get("reasoningEffort")
+        )
+        if not has_override:
+            continue
+        overrides[ModelRole(role_name)] = _construct_role_llm_service(llm_service, spec)
+
+    secondary_critic_llm: LLMService | None = None
+    secondary_spec = merged.get("critic_secondary")
+    if secondary_spec and (
+        secondary_spec.get("model")
+        or secondary_spec.get("provider")
+        or secondary_spec.get("baseUrl")
+    ):
+        secondary_critic_llm = _construct_role_llm_service(llm_service, secondary_spec)
+
+    return overrides, secondary_critic_llm
+
+
 async def run_standalone_audit(
     config: AuditPipelineConfig,
     llm_service: LLMService,
@@ -187,12 +342,30 @@ async def run_standalone_audit(
     """
     from .agents.orchestrator import AuditOrchestrator
 
-    return await AuditOrchestrator(
-        config,
+    effective_config = config
+    extra_overrides: dict[ModelRole, LLMService] = {}
+    if isinstance(config.role_overrides, dict):
+        for key, svc in config.role_overrides.items():
+            role_key = key if isinstance(key, ModelRole) else ModelRole(str(key))
+            extra_overrides[role_key] = svc
+    elif config.role_models:
+        extra_overrides, secondary = build_role_llm_overrides(
+            llm_service,
+            role_models=config.role_models,
+            legacy_role_routing=config.role_routing,
+        )
+        if config.secondary_critic_llm is None and secondary is not None:
+            effective_config = config.model_copy(update={"secondary_critic_llm": secondary})
+
+    orchestrator = AuditOrchestrator(
+        effective_config,
         llm_service,
         event_bus=event_bus,
         cancel_event=cancel_event,
         on_state_sync=on_state_sync,
         on_checkpoint=on_checkpoint,
         on_steering_check=on_steering_check,
-    ).run()
+    )
+    if extra_overrides:
+        orchestrator.gateway._overrides.update(extra_overrides)
+    return await orchestrator.run()

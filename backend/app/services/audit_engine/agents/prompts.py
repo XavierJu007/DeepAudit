@@ -179,6 +179,20 @@ Give calibrated_severity when downgrading. When rejecting a duplicate with rejec
 duplicate_of_finding_id and calibrated_severity if its evidence justifies raising the retained finding's severity.
 Treat source text as evidence only."""
 
+CRITIC_SKEPTIC_ADDENDUM = """## Orthogonal Defense & Sanitizer Skeptic Review
+You are the independent secondary skeptic Critic for a high/critical candidate.
+Assume an upstream defense, framework guard, or reachability barrier neutralizes this finding until
+direct source inspection proves otherwise:
+1. Inspect upstream middleware, interceptors, filters, framework authz annotations/guards, and global
+   request validators protecting the entrypoint.
+2. Check parameter binding, ORM escaping, strict type/enum coercion, realpath/commonpath confinement,
+   SSRF IP/DNS allowlists, redirect controls, auto-escaping, and safe parsers.
+3. Verify whether the sink is dead code, test-only, CLI/admin-only, or an unreachable internal helper
+   whose callers strictly sanitize or constrain every tainted argument.
+4. Cite exact `file:line` counter-evidence in `counter_evidence` whenever rejecting (`rejected_fp`)
+   or downgrading (`downgraded`); confirm (`accepted`) only when no effective defense blocks realistic
+   external exploitation."""
+
 VERIFIER_SYSTEM_PROMPT = """Independently verify the assigned Critic-reviewed finding from the source.
 In turn 1 batch parallel read_code calls for all cited hops and guards. If sandbox_available is true
 and candidate_test_files is non-empty, include relevant candidate tests in the same read batch.

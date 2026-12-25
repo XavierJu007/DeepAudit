@@ -5,22 +5,34 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import posixpath
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import Select, case, func, null, select, true, tuple_, update
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+from sqlalchemy import Select, case, func, null, or_, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from app.api import deps
+from app.core.encryption import encrypt_sensitive_data
 from app.core.permissions import (
     ProjectPermission,
     accessible_projects_filter,
@@ -67,7 +79,11 @@ from app.services.audit_engine.persistence import (
     task_timeout_seconds,
     worker_identity,
 )
-from app.services.audit_engine.pipeline import _steering_callback_var
+from app.services.audit_engine.pipeline import (
+    ROLE_MODEL_KEYS,
+    _steering_callback_var,
+    sanitize_role_models,
+)
 from app.services.audit_engine.workspace_loader import (
     load_project_workspace,
     validate_branch_name,
@@ -79,6 +95,7 @@ from app.services.finding_localization_service import localize_findings_with_llm
 from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
 from app.services.git_ssh_service import run_git_clone
 from app.services.llm import LLMService
+from app.services.llm.types import trusted_model_endpoint, validate_model_name
 from app.services.sarif_export import export_task_sarif
 from app.services.task_steering_service import (
     VALID_CONTROL_ACTIONS,
@@ -117,6 +134,91 @@ _VALID_FINDING_STATUSES = {
 }
 
 
+_VALID_REASONING_EFFORTS = frozenset({"", "none", "low", "medium", "high", "xhigh", "max"})
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_task_role_models(
+    value: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]] | None:
+    if value is None:
+        return None
+    cleaned: dict[str, dict[str, Any]] = {}
+    for role, raw_spec in value.items():
+        role_key = str(role or "").strip()
+        if role_key not in ROLE_MODEL_KEYS:
+            raise ValueError(f"不支持的角色模型路由键: {role_key}")
+        if raw_spec is None:
+            continue
+        if not isinstance(raw_spec, dict):
+            raise ValueError(f"角色 {role_key} 的模型配置必须是对象")
+        entry: dict[str, Any] = {}
+        if "provider" in raw_spec:
+            provider = str(raw_spec.get("provider") or "").strip()
+            entry["provider"] = LLMService._parse_provider(provider).value if provider else ""
+        if "model" in raw_spec:
+            model = str(raw_spec.get("model") or "").strip()
+            entry["model"] = validate_model_name(model) if model else ""
+        if "baseUrl" in raw_spec or "base_url" in raw_spec:
+            raw_base = (
+                raw_spec.get("baseUrl") if "baseUrl" in raw_spec else raw_spec.get("base_url")
+            )
+            base_url = str(raw_base or "").strip()
+            entry["baseUrl"] = (trusted_model_endpoint(base_url) or "") if base_url else ""
+        if "apiKey" in raw_spec or "api_key" in raw_spec:
+            raw_key = raw_spec.get("apiKey") if "apiKey" in raw_spec else raw_spec.get("api_key")
+            entry["apiKey"] = str(raw_key).strip() if raw_key is not None else ""
+        if "reasoningEffort" in raw_spec or "reasoning_effort" in raw_spec:
+            raw_eff = (
+                raw_spec.get("reasoningEffort")
+                if "reasoningEffort" in raw_spec
+                else raw_spec.get("reasoning_effort")
+            )
+            effort = str(raw_eff or "").strip()
+            if effort not in _VALID_REASONING_EFFORTS:
+                raise ValueError(f"无效的推理强度: {effort}")
+            entry["reasoningEffort"] = effort
+        cleaned[role_key] = entry
+    return cleaned
+
+
+def _encrypt_task_role_models(
+    role_models: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    encrypted: dict[str, dict[str, Any]] = {}
+    for role, spec in role_models.items():
+        copied = dict(spec)
+        for key_field in ("apiKey", "api_key"):
+            raw = copied.get(key_field)
+            if isinstance(raw, str) and raw.strip():
+                copied[key_field] = encrypt_sensitive_data(raw.strip())
+        encrypted[role] = copied
+    return encrypted
+
+
+def _normalize_expand_file_path(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="文件路径必须是字符串")
+    text = raw.strip()
+    if not text or any(ch in text for ch in ("\x00", "\r", "\n")):
+        raise HTTPException(status_code=400, detail="非法的文件路径")
+    if (
+        text.startswith(("/", "\\"))
+        or _DRIVE_PREFIX_RE.match(text)
+        or PurePosixPath(text).is_absolute()
+        or PureWindowsPath(text).is_absolute()
+    ):
+        raise HTTPException(status_code=400, detail=f"禁止使用绝对路径: {text}")
+    slashed = text.replace("\\", "/")
+    parts = [part for part in slashed.split("/") if part]
+    if any(part == ".." for part in parts):
+        raise HTTPException(status_code=400, detail=f"禁止路径穿越: {text}")
+    normalized = posixpath.normpath(slashed)
+    if normalized in {"", ".", ".."} or normalized.startswith(("../", "/")):
+        raise HTTPException(status_code=400, detail=f"非法的文件路径: {text}")
+    return normalized
+
+
 # ============ Schemas ============
 
 
@@ -142,11 +244,19 @@ class AgentTaskCreate(BaseModel):
     auto_resume: bool = True
     output_language: str | None = Field(default=None, max_length=32)
     prompt_template_id: str | None = Field(default=None, max_length=64)
+    role_models: dict[str, dict[str, Any]] | None = None
+    dual_critic_high_severity: bool = True
+    force_full_reaudit: bool = False
 
     @field_validator("audit_profile")
     @classmethod
     def default_profile(cls, value):
         return value or AuditProfile.DEEP
+
+    @field_validator("role_models")
+    @classmethod
+    def check_role_models(cls, value):
+        return _validate_task_role_models(value)
 
 
 class AgentTaskResumeRequest(BaseModel):
@@ -154,6 +264,17 @@ class AgentTaskResumeRequest(BaseModel):
     token_budget: int | None = Field(None, ge=0)
     additional_token_budget: int | None = Field(None, ge=1000)
     timeout_seconds: int | None = Field(None, ge=0, le=86400)
+
+
+class ExpandSlicesRequest(BaseModel):
+    slice_ids: list[str] = Field(default_factory=list)
+    file_paths: list[str] = Field(default_factory=list)
+
+
+class ExpandSlicesResponse(BaseModel):
+    task_id: str
+    expanded_slice_ids: list[str] = Field(default_factory=list)
+    status: str
 
 
 class AgentTaskResponse(BaseModel):
@@ -230,19 +351,52 @@ class AgentTaskResponse(BaseModel):
     verification_level: str | None = None
     exclude_patterns: list[str] | None = None
     target_files: list[str] | None = None
+    dual_critic_high_severity: bool = Field(
+        True,
+        validation_alias=AliasChoices(
+            "dual_critic_high_severity", AliasPath("audit_plan", "dual_critic_high_severity")
+        ),
+    )
+    force_full_reaudit: bool = Field(
+        False,
+        validation_alias=AliasChoices(
+            "force_full_reaudit", AliasPath("audit_plan", "force_full_reaudit")
+        ),
+    )
+    role_models: dict[str, dict[str, Any]] | None = Field(
+        None,
+        validation_alias=AliasChoices("role_models", AliasPath("audit_plan", "role_models")),
+    )
     error_message: str | None = None
+
+    @field_validator("dual_critic_high_severity", mode="before")
+    @classmethod
+    def _default_dual_critic(cls, value):
+        return True if value is None else bool(value)
+
+    @field_validator("force_full_reaudit", mode="before")
+    @classmethod
+    def _default_force_reaudit(cls, value):
+        return False if value is None else bool(value)
+
+    @field_validator("role_models", mode="after")
+    @classmethod
+    def _strip_role_model_secrets(cls, value):
+        return sanitize_role_models(value)
 
     @model_validator(mode="after")
     def _normalize_legacy_partial(self) -> AgentTaskResponse:
         if self.engine_version == "v2" and self.status == AgentTaskStatus.COMPLETED:
             has_reasons = bool((self.attack_surface_summary or {}).get("interruption_reasons"))
-            incomplete_slices = self.slices_total > 0 and self.slices_completed < self.slices_total
+            skipped_scope = int((self.repo_stats or {}).get("slices_skipped_scope") or 0)
+            effective_total = max(0, self.slices_total - skipped_scope)
+            incomplete_slices = effective_total > 0 and self.slices_completed < effective_total
             if self.error_message or has_reasons or incomplete_slices:
                 self.status = AgentTaskStatus.PARTIAL
                 if self.progress_percentage >= 100.0:
-                    if self.slices_total > 0:
+                    if effective_total > 0:
                         self.progress_percentage = round(
-                            min(99.0, max(0.0, (self.slices_completed / self.slices_total) * 100.0)),
+                            min(99.0, max(0.0, (self.slices_completed / effective_total) * 100.0)),
                             1,
                         )
                     else:
@@ -656,9 +810,7 @@ def _serialize_finding(
     meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
     raw_translations = meta.get("translations")
     translations = (
-        raw_translations
-        if isinstance(raw_translations, dict) and raw_translations
-        else None
+        raw_translations if isinstance(raw_translations, dict) and raw_translations else None
     )
     raw_artifact = meta.get("verification_artifact")
     verification_artifact = raw_artifact if isinstance(raw_artifact, dict) else None
@@ -806,7 +958,9 @@ async def create_agent_task(
     if request.branch_name and not validate_branch_name(request.branch_name):
         raise HTTPException(status_code=400, detail="无效的分支名称")
 
-    accept_language = http_request.headers.get("accept-language") if http_request is not None else None
+    accept_language = (
+        http_request.headers.get("accept-language") if http_request is not None else None
+    )
     resolved_output_language = normalize_output_language(
         request.output_language
     ) or normalize_output_language(accept_language)
@@ -815,6 +969,12 @@ async def create_agent_task(
         audit_plan["auto_dual_proof"] = True
     if resolved_output_language:
         audit_plan["output_language"] = resolved_output_language
+    if request.role_models:
+        audit_plan["role_models"] = _encrypt_task_role_models(request.role_models)
+    if "dual_critic_high_severity" in request.model_fields_set:
+        audit_plan["dual_critic_high_severity"] = request.dual_critic_high_severity
+    if request.force_full_reaudit:
+        audit_plan["force_full_reaudit"] = True
 
     selected_template: PromptTemplate | None = None
     requested_template_id = (request.prompt_template_id or "").strip()
@@ -990,11 +1150,13 @@ async def resume_agent_task(
             )
             .limit(1)
         )
+        skipped_scope = int((task.repo_stats or {}).get("slices_skipped_scope") or 0)
+        effective_total = max(0, (task.slices_total or 0) - skipped_scope)
         if not (
             incomplete
             or task.error_message
             or plan.get("resumable")
-            or (task.slices_completed or 0) < (task.slices_total or 0)
+            or (task.slices_completed or 0) < effective_total
         ):
             raise HTTPException(status_code=400, detail="任务已完整完成，无需断点续跑")
     elif task.status not in {
@@ -1053,10 +1215,7 @@ async def resume_agent_task(
     elif (
         task.status == AgentTaskStatus.FAILED
         and task.error_message
-        and (
-            "秒上限" in task.error_message
-            or "timed out" in task.error_message.lower()
-        )
+        and ("秒上限" in task.error_message or "timed out" in task.error_message.lower())
     ):
         next_timeout = None
     result = await db.execute(
@@ -1078,6 +1237,176 @@ async def resume_agent_task(
         _execute_agent_task, task_id, resume=True, checkpoint_id=body.checkpoint_id
     )
     return {"message": "已从最近检查点恢复任务", "task_id": task_id, "token_budget": budget}
+
+
+@router.post("/{task_id}/expand-slices", response_model=ExpandSlicesResponse)
+async def expand_agent_task_slices(
+    task_id: str,
+    body: ExpandSlicesRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> ExpandSlicesResponse:
+    """Promote skipped_scope/skipped_budget slices or add focused repo-relative file_paths and resume."""
+    task, _ = await _get_authorized_task(
+        db, task_id, current_user, permission=ProjectPermission.SCAN, for_update=True
+    )
+    if task.engine_version != "v2":
+        raise HTTPException(status_code=400, detail="历史 v1 审计任务为只读记录")
+
+    plan = dict(task.audit_plan or {})
+    if (
+        task.status == AgentTaskStatus.RUNNING
+        or (task.status == AgentTaskStatus.PENDING and plan.get("resume_requested") is True)
+        or (task_id in _running_asyncio_tasks and not _running_asyncio_tasks[task_id].done())
+    ):
+        raise HTTPException(status_code=409, detail="任务正在运行中，无法并发扩展切片")
+    if task.status not in {
+        AgentTaskStatus.COMPLETED,
+        AgentTaskStatus.PARTIAL,
+        AgentTaskStatus.FAILED,
+        AgentTaskStatus.CANCELLED,
+        AgentTaskStatus.PAUSED,
+    }:
+        raise HTTPException(status_code=400, detail=f"当前状态无法扩展切片: {task.status}")
+
+    requested_slice_ids = list(
+        dict.fromkeys(
+            str(sid).strip()
+            for sid in (body.slice_ids or [])
+            if isinstance(sid, str) and sid.strip()
+        )
+    )
+    clean_file_paths = list(
+        dict.fromkeys(_normalize_expand_file_path(fp) for fp in (body.file_paths or []))
+    )
+    if not requested_slice_ids and not clean_file_paths:
+        raise HTTPException(status_code=400, detail="请至少提供一个待扩展切片或仓库相对文件路径")
+
+    expanded_slice_ids: list[str] = []
+    expanded_slice_keys: list[str] = []
+    requested_set = set(requested_slice_ids)
+
+    if requested_slice_ids:
+        matched_rows = (
+            await db.scalars(
+                select(AuditSlice).where(
+                    AuditSlice.task_id == task_id,
+                    AuditSlice.status.in_(["skipped_scope", "skipped_budget"]),
+                    or_(
+                        AuditSlice.id.in_(requested_slice_ids),
+                        AuditSlice.slice_key.in_(requested_slice_ids),
+                    ),
+                )
+            )
+        ).all()
+        for row in matched_rows:
+            row.status = "pending"
+            row.assigned_agent_id = None
+            row.completed_at = None
+            expanded_slice_keys.append(row.slice_key)
+            expanded_slice_ids.append(row.id if row.id in requested_set else row.slice_key)
+
+    created_new_slice = False
+    if clean_file_paths:
+        expand_key = f"expand-{uuid4().hex[:10]}"
+        title_preview = ", ".join(clean_file_paths[:2]) + (
+            f" (+{len(clean_file_paths) - 2})" if len(clean_file_paths) > 2 else ""
+        )
+        new_slice = AuditSlice(
+            id=str(uuid4()),
+            task_id=task_id,
+            slice_key=expand_key,
+            slice_type="variant_expansion",
+            title=f"Expanded focus: {title_preview}"[:500],
+            priority="P1",
+            target_files=clean_file_paths,
+            entry_points=[],
+            signal_ids=[],
+            status="pending",
+        )
+        db.add(new_slice)
+        expanded_slice_keys.append(new_slice.slice_key)
+        expanded_slice_ids.append(new_slice.id)
+        created_new_slice = True
+
+    if not expanded_slice_ids:
+        raise HTTPException(
+            status_code=400, detail="未找到匹配的跳过切片（skipped_scope / skipped_budget）"
+        )
+
+    await db.flush()
+    remaining_skipped_scope = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(AuditSlice)
+                .where(
+                    AuditSlice.task_id == task_id,
+                    AuditSlice.status == "skipped_scope",
+                )
+            )
+        )
+        or 0
+    )
+    next_slices_total = (task.slices_total or 0) + (1 if created_new_slice else 0)
+    next_repo_stats = dict(task.repo_stats or {})
+    if remaining_skipped_scope or "slices_skipped_scope" in next_repo_stats:
+        next_repo_stats["slices_skipped_scope"] = remaining_skipped_scope
+
+    queued = {
+        **plan,
+        **worker_identity(),
+        "auto_retry_count": 0,
+        "auto_resume_rounds": 0,
+        "startup_auto_resume_count": 0,
+        "run_id": None,
+        "run_started_at": datetime.now(UTC).isoformat(),
+        "resume_requested": True,
+        "requested_checkpoint_id": None,
+        "expand_requested": True,
+        "expanded_slice_keys": sorted(
+            set(plan.get("expanded_slice_keys") or []) | set(expanded_slice_keys)
+        ),
+    }
+
+    result = await db.execute(
+        update(AgentTask)
+        .where(AgentTask.id == task_id, AgentTask.status == task.status)
+        .values(
+            status=AgentTaskStatus.RUNNING,
+            error_message=None,
+            completed_at=None,
+            audit_plan=queued,
+            slices_total=next_slices_total,
+            repo_stats=next_repo_stats or None,
+        )
+    )
+    if result.rowcount != 1:
+        raise HTTPException(status_code=409, detail="任务状态已变更，请勿重复提交扩展")
+
+    await record_audit_event(
+        db,
+        action="agent_task.expand_slices",
+        resource_type="agent_task",
+        resource_id=task.id,
+        actor=current_user,
+        status="success",
+        summary=f"追加深挖审计切片: {len(expanded_slice_ids)} 项",
+        details={
+            "project_id": task.project_id,
+            "expanded_count": len(expanded_slice_ids),
+            "file_paths_count": len(clean_file_paths),
+        },
+        commit=False,
+    )
+    await db.commit()
+    background_tasks.add_task(_execute_agent_task, task_id, resume=True)
+    return ExpandSlicesResponse(
+        task_id=task_id,
+        expanded_slice_ids=expanded_slice_ids,
+        status=AgentTaskStatus.RUNNING,
+    )
 
 
 @router.post("/{task_id}/cancel")
@@ -1458,7 +1787,8 @@ async def list_agent_slices(
         (AuditSlice.status == "pending", 3),
         (AuditSlice.status == "failed", 4),
         (AuditSlice.status == "skipped_budget", 5),
-        else_=6,
+        (AuditSlice.status == "skipped_scope", 6),
+        else_=7,
     )
     prio_rank = case(
         (AuditSlice.priority == "P0", 1),

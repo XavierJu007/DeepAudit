@@ -216,6 +216,9 @@ export interface AgentTask {
   audit_profile: AuditProfile;
   max_concurrency: number;
   auto_resume?: boolean;
+  dual_critic_high_severity?: boolean;
+  force_full_reaudit?: boolean;
+  role_models?: Record<string, Record<string, string>> | null;
   token_budget?: number | null;
   max_cost_usd?: number | null;
   timeout_seconds?: number | null;
@@ -433,6 +436,9 @@ export interface CreateAgentTaskRequest {
   timeout_seconds?: number;
   auto_dual_proof?: boolean;
   auto_resume?: boolean;
+  dual_critic_high_severity?: boolean;
+  force_full_reaudit?: boolean;
+  role_models?: Record<string, Record<string, string>> | null;
   output_language?: string;
   prompt_template_id?: string;
 }
@@ -524,6 +530,29 @@ export async function resumeAgentTask(taskId: string, body?: {
   checkpoint_id?: string; token_budget?: number; additional_token_budget?: number; timeout_seconds?: number;
 }): Promise<{ message: string; task_id: string; token_budget?: number | null }> {
   const response = await apiClient.post(`/agent-tasks/${taskId}/resume`, body);
+  return response.data;
+}
+
+export interface ExpandAgentTaskSlicesRequest {
+  slice_ids?: string[];
+  file_paths?: string[];
+}
+
+export interface ExpandAgentTaskSlicesResponse {
+  task_id: string;
+  expanded_slice_ids: string[];
+  status: string;
+  message?: string;
+}
+
+export async function expandAgentTaskSlices(
+  taskId: string,
+  body: ExpandAgentTaskSlicesRequest,
+): Promise<ExpandAgentTaskSlicesResponse> {
+  const response = await apiClient.post<ExpandAgentTaskSlicesResponse>(
+    `/agent-tasks/${taskId}/expand-slices`,
+    body,
+  );
   return response.data;
 }
 

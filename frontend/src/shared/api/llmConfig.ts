@@ -4,6 +4,23 @@ export type ReasoningEffort = "" | "none" | "low" | "medium" | "high" | "xhigh" 
 export const ROLE_KEYS = ["architect", "hunter", "critic", "verifier"] as const;
 export type RoleKey = (typeof ROLE_KEYS)[number];
 
+export const MODEL_ROUTING_ROLES = [
+  "architect",
+  "hunter",
+  "critic",
+  "critic_secondary",
+  "verifier",
+  "copilot",
+] as const;
+export type ModelRoutingRole = (typeof MODEL_ROUTING_ROLES)[number];
+
+export interface RoleModelEndpointOverride {
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+}
+
 export interface RoleModelOverride {
   model: string;
   reasoningEffort: ReasoningEffort;
@@ -77,9 +94,14 @@ export interface LLMSettings {
   llmFirstTokenTimeout: number;
   llmStreamTimeout: number;
   roleRouting?: RoleRoutingConfig;
+  roleModels?: Record<string, RoleModelEndpointOverride> | null;
+  dualCriticHighSeverity?: boolean;
+  enableProjectSecurityMemory?: boolean;
   maxCostUsd?: number | null;
   maxRetries?: number;
 }
+
+export type LLMConfig = LLMSettings;
 
 export interface MaskingCategories {
   credentials: boolean;
