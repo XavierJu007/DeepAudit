@@ -266,6 +266,275 @@ export interface StageTelemetry {
   verification_breakdown: StageTelemetryVerificationBreakdown;
 }
 
+export interface FrameworkTruthConfigFact {
+  key: string;
+  value_masked: string;
+  value_hash?: string;
+  is_secret?: boolean;
+  file_path?: string;
+  line_start?: number;
+  framework?: string;
+  raw_bool?: boolean | null;
+}
+
+export interface FrameworkTruthFilterRule {
+  pattern: string;
+  expression?: string;
+  auth_required: boolean;
+  file_path?: string;
+  line_start?: number;
+  framework?: string;
+}
+
+export interface FrameworkTruthSqlBindingSite {
+  file_path: string;
+  line_start: number;
+  kind: "interpolation" | "parameterized" | string;
+  snippet?: string;
+}
+
+export interface FrameworkTruthSummary {
+  frameworks?: string[];
+  config_facts?: FrameworkTruthConfigFact[];
+  filter_rules?: FrameworkTruthFilterRule[];
+  anonymous_paths?: string[];
+  sql_binding_sites?: FrameworkTruthSqlBindingSite[];
+  feature_flags?: Record<string, Record<string, unknown>>;
+  notes?: string[];
+}
+
+export interface LiveAuthzProbeRouteRecord {
+  method?: string;
+  path?: string;
+  probed_path?: string;
+  verdict: string;
+  reason?: string;
+  file_path?: string;
+  line_start?: number;
+}
+
+export interface LiveAuthzProbeSummary {
+  findings?: LiveAuthzProbeRouteRecord[];
+  guarded_routes?: LiveAuthzProbeRouteRecord[];
+  skipped_routes?: LiveAuthzProbeRouteRecord[];
+  inconclusive_routes?: LiveAuthzProbeRouteRecord[];
+  routes_probed?: number;
+  mutations_allowed?: boolean;
+  summary?: {
+    total_routes_input?: number;
+    routes_evaluated?: number;
+    routes_probed?: number;
+    confirmed_unauth_exposure?: number;
+    confirmed_vertical_privesc?: number;
+    confirmed_horizontal_idor?: number;
+    confirmed_guarded?: number;
+    skipped_mutation_readonly?: number;
+    inconclusive?: number;
+    findings_count?: number;
+  };
+}
+
+export interface SecondOrderStorageEndpoint {
+  storage_kind?: string;
+  target_name?: string;
+  file_path?: string;
+  line_start?: number;
+  symbol?: string;
+  sink_kind?: string;
+  cwe_id?: string;
+}
+
+export interface SecondOrderChainItem {
+  chain_id?: string;
+  storage_kind?: string;
+  target_name?: string;
+  write_site?: SecondOrderStorageEndpoint;
+  read_sink?: SecondOrderStorageEndpoint;
+  confidence?: string;
+  title?: string;
+  summary?: string;
+}
+
+export interface ServerOnlyStorageFactItem {
+  storage_kind?: string;
+  target_name?: string;
+  columns?: string[];
+  writer_files?: string[];
+  reason?: string;
+}
+
+export interface SecondOrderBridgesSummary {
+  second_order_chains?: SecondOrderChainItem[];
+  server_only_storage_facts?: ServerOnlyStorageFactItem[];
+  summary?: {
+    writes?: number;
+    external_writable_writes?: number;
+    read_sinks?: number;
+    second_order_chains?: number;
+    server_only_storage_facts?: number;
+  };
+}
+
+export interface BusinessLogicHypothesesSummary {
+  anomalies?: Array<Record<string, unknown>>;
+  summary?: Record<string, unknown>;
+}
+
+export interface GadgetReachabilityItem {
+  gadget_id?: string;
+  ecosystem?: string;
+  package?: string;
+  version?: string;
+  classification: "gadget_chain_reachable" | "sink_without_known_gadget" | "unused_transitive_dep" | string;
+  cwe_id?: string;
+  sink_family?: string;
+  is_transitive?: boolean;
+  manifest_paths?: string[];
+  sink_evidence?: string[];
+  entrypoint_reachable?: boolean;
+  reason?: string;
+}
+
+export interface GadgetReachabilitySummary {
+  gadgets?: GadgetReachabilityItem[];
+  summary?: {
+    gadget_chain_reachable?: number;
+    sink_without_known_gadget?: number;
+    unused_transitive_dep?: number;
+    ecosystems?: string[];
+  };
+}
+
+export interface FullstackGapItem {
+  kind?: string;
+  severity?: string;
+  method?: string;
+  frontend_path?: string;
+  backend_path?: string;
+  frontend_file?: string;
+  backend_file?: string;
+  file_path?: string;
+  line_start?: number;
+  sink_type?: string;
+  cwe_id?: string;
+  reason?: string;
+}
+
+export interface FullstackGapsSummary {
+  frontend_only_authz_gaps?: FullstackGapItem[];
+  stored_dom_xss_candidates?: FullstackGapItem[];
+  client_sinks?: FullstackGapItem[];
+  summary?: {
+    files_scanned?: number;
+    api_calls?: number;
+    client_guards?: number;
+    dom_sinks?: number;
+    frontend_only_authz_gaps?: number;
+    stored_dom_xss_candidates?: number;
+    client_sinks?: number;
+    postmessage_origin_missing?: number;
+    prototype_pollution_sink?: number;
+  };
+}
+
+export interface LiveConfirmationGateSummary {
+  live_confirmed_count?: number;
+  high_critical_needs_review_count?: number;
+  live_confirmed_chains_count?: number;
+  static_hypothesis_chains_count?: number;
+  headline_security_score?: number | null;
+}
+
+export interface AttackSurfaceSummary {
+  framework_truth?: FrameworkTruthSummary | null;
+  live_authz_probe?: LiveAuthzProbeSummary | null;
+  second_order_bridges?: SecondOrderBridgesSummary | null;
+  business_logic_hypotheses?: BusinessLogicHypothesesSummary | null;
+  gadget_reachability?: GadgetReachabilitySummary | null;
+  fullstack_gaps?: FullstackGapsSummary | null;
+  live_confirmation_gate?: LiveConfirmationGateSummary | null;
+  [key: string]: unknown;
+}
+
+export type PatchVerificationStatus =
+  | "patch_verified"
+  | "patch_failed"
+  | "patch_apply_error"
+  | "tests_failed"
+  | "still_vulnerable"
+  | "skipped";
+
+export interface PatchVerificationOutcome {
+  finding_id: string;
+  patch_status: PatchVerificationStatus | string;
+  before_exploit_succeeded: boolean | null;
+  after_exploit_blocked: boolean | null;
+  tests_passed: boolean | null;
+  duration_ms: number;
+  summary_excerpt: string;
+  language: string | null;
+}
+
+export interface FindingMetadata {
+  confirmation_state?: "confirmed" | "needs_review" | "rejected_fp" | string | null;
+  patch_verification?: PatchVerificationOutcome | null;
+  [key: string]: unknown;
+}
+
+export interface DistillRuleRequest {
+  verdict: "confirmed" | "false_positive";
+  triage_reason?: string;
+}
+
+export interface DistillRuleResponse {
+  rule_id: string;
+  rule_kind: string;
+  relative_path: string;
+  verdict: "confirmed" | "false_positive" | string;
+  triage_reason?: string;
+  yaml_preview?: string;
+  private_pack_isolated: boolean;
+  gitignored_reminder?: string | null;
+}
+
+export interface SecurityMemoryItem {
+  id?: string;
+  verdict?: string;
+  triage_reason?: string;
+  file_path?: string;
+  cwe_id?: string;
+  [key: string]: unknown;
+}
+
+export interface SecurityMemoryResponse {
+  project_id: string;
+  items: SecurityMemoryItem[];
+  stats: Record<string, unknown>;
+}
+
+export interface BaselineDiffResult {
+  new_in_diff: Array<Record<string, unknown>>;
+  out_of_cone_new: Array<Record<string, unknown>>;
+  fixed_since_baseline: Array<Record<string, unknown>>;
+  persistent: Array<Record<string, unknown>>;
+  regressed: Array<Record<string, unknown>>;
+  summary: Record<string, unknown>;
+}
+
+export interface AgentTaskDiffResponse {
+  baseline_diff?: BaselineDiffResult;
+  [key: string]: unknown;
+}
+
+export interface VerifyChainLiveResponse {
+  chain_id?: string;
+  verification_status?: "live_verified" | "static_hypothesis" | string | null;
+  live_verified?: boolean | null;
+  confidence?: number | string | null;
+  live_chain_evidence?: Record<string, unknown> | Array<Record<string, unknown>> | string | null;
+  [key: string]: unknown;
+}
+
 export interface AgentTaskRepoStats {
   scan_breakdown?: ScanBreakdown | null;
   project_map?: ProjectSecurityMap | null;
@@ -273,6 +542,13 @@ export interface AgentTaskRepoStats {
   high_risk_flows?: string[] | null;
   stage_telemetry?: StageTelemetry | null;
   composed_attack_chains?: ComposedAttackChain[] | null;
+  framework_truth?: FrameworkTruthSummary | null;
+  live_authz_probe?: LiveAuthzProbeSummary | null;
+  second_order_bridges?: SecondOrderBridgesSummary | null;
+  business_logic_hypotheses?: BusinessLogicHypothesesSummary | null;
+  gadget_reachability?: GadgetReachabilitySummary | null;
+  fullstack_gaps?: FullstackGapsSummary | null;
+  live_confirmation_gate?: LiveConfirmationGateSummary | null;
   [key: string]: unknown;
 }
 
@@ -301,7 +577,7 @@ export interface AgentTask {
   diff_base?: string | null;
   provenance?: Record<string, unknown> | null;
   repo_stats: AgentTaskRepoStats | null;
-  attack_surface_summary: Record<string, unknown> | null;
+  attack_surface_summary: AttackSurfaceSummary | null;
   slices_total: number;
   slices_completed: number;
   signals_total: number;
@@ -409,6 +685,10 @@ export interface ComposedAttackChain {
   shared_assets: string[];
   unproven_assumptions: string[];
   narrative: string;
+  verification_status?: "live_verified" | "static_hypothesis" | string | null;
+  live_verified?: boolean | null;
+  confidence?: number | string | null;
+  live_chain_evidence?: Record<string, unknown> | Array<Record<string, unknown>> | string | null;
 }
 
 export interface AgentFinding {
@@ -461,6 +741,8 @@ export interface AgentFinding {
   slice_id: string | null;
   signal_id: string | null;
   fix_description: string | null;
+  finding_metadata?: FindingMetadata | null;
+  confirmation_state?: "confirmed" | "needs_review" | "rejected_fp" | string | null;
   translations?: Record<string, FindingTranslation> | null;
 
   created_at: string;
@@ -757,6 +1039,8 @@ export async function updateAgentFinding(
     note?: string;
     remember_fp?: boolean;
     memory_days?: number;
+    triage_reason?: string;
+    triage_note?: string;
   }
 ): Promise<AgentFinding | { finding_id: string; status: string; message?: string }> {
   const url = `/agent-tasks/${taskId}/findings/${findingId}`;
@@ -794,6 +1078,83 @@ export async function blindReproduceAgentFinding(
   const response = await apiClient.post<BlindReproduceResponse>(
     `/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/blind-reproduce`,
     body ?? {}
+  );
+  return response.data;
+}
+
+/**
+ * 在隔离沙箱中验证单个漏洞的修复补丁 (v14)
+ */
+export async function verifyFindingPatch(
+  taskId: string,
+  findingId: string,
+  body?: { patch_diff?: string; run_tests?: boolean },
+): Promise<PatchVerificationOutcome> {
+  const response = await apiClient.post<PatchVerificationOutcome>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/verify-patch`,
+    body ?? {},
+  );
+  return response.data;
+}
+
+/**
+ * 按需触发组合攻击链实机验证 (v14)
+ */
+export async function verifyChainLive(
+  taskId: string,
+  chainId: string,
+  body?: { mode?: "managed_stack" | "external_staging"; staging_url?: string },
+): Promise<VerifyChainLiveResponse> {
+  const response = await apiClient.post<VerifyChainLiveResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/chains/${encodeURIComponent(chainId)}/verify-live`,
+    body ?? {},
+  );
+  return response.data;
+}
+
+/**
+ * 将人工复核结论蒸馏导出至项目私有规则包 (v14)
+ */
+export async function distillFindingRule(
+  taskId: string,
+  findingId: string,
+  body: DistillRuleRequest,
+): Promise<DistillRuleResponse> {
+  const response = await apiClient.post<DistillRuleResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/distill-rule`,
+    body,
+  );
+  return response.data;
+}
+
+/**
+ * 获取任务关联的项目安全记忆 (v14)
+ */
+export async function getTaskSecurityMemory(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<SecurityMemoryResponse> {
+  const response = await apiClient.get<SecurityMemoryResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/security-memory`,
+    { signal },
+  );
+  return response.data;
+}
+
+/**
+ * 获取任务相对于基线任务的 diff 与 baseline_diff 分类结果 (v14)
+ */
+export async function getAgentTaskDiff(
+  taskId: string,
+  baselineTaskId?: string,
+  signal?: AbortSignal,
+): Promise<AgentTaskDiffResponse> {
+  const response = await apiClient.get<AgentTaskDiffResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/diff`,
+    {
+      params: baselineTaskId ? { baseline_task_id: baselineTaskId } : undefined,
+      signal,
+    },
   );
   return response.data;
 }

@@ -64,14 +64,18 @@ from app.models.prompt_template import PromptTemplate
 from app.models.user import User
 from app.services.audit_engine.agents.prompts import normalize_output_language
 from app.services.audit_engine.blind_reproducer import (
+    ExternalStagingHttpTransport,
     LiveVerificationConfig,
+    ManagedStackHttpTransport,
     apply_blind_repro_to_finding_row,
     deserialize_live_verification_from_storage,
     redact_blind_repro_payload,
+    run_composite_chain_live_verification,
     run_single_finding_blind_reproduction,
     sanitize_live_verification_for_response,
     serialize_live_verification_for_storage,
 )
+from app.services.audit_engine.patch_auto_verifier import verify_single_finding_patch
 from app.services.audit_engine.persistence import (
     _TERMINAL_EVENTS,
     _cancel_events,
@@ -98,6 +102,14 @@ from app.services.audit_engine.pipeline import (
     merge_role_models,
     sanitize_role_models,
 )
+from app.services.audit_engine.project_security_memory import (
+    ProjectSecurityMemory,
+    _clean_triage_text,
+)
+from app.services.audit_engine.route_matrix import extract_route_matrix
+from app.services.audit_engine.rule_distiller import distill_finding_to_private_pack
+from app.services.audit_engine.sandbox import ManagedLiveStack, detect_stack_blueprint
+from app.services.audit_engine.sandbox.live_stack_deployer import provision_multirole_sessions
 from app.services.audit_engine.workspace_loader import (
     cleanup_workspace,
     load_project_workspace,
@@ -118,10 +130,13 @@ from app.services.task_steering_service import (
     enqueue_control_event,
     list_control_events,
 )
+from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import repository_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 
 _EVENT_REPLAY_BATCH_SIZE = 500
 _scheduled_run_id: ContextVar[str | None] = ContextVar("scheduled_audit_run_id", default=None)
@@ -498,8 +513,27 @@ class FindingLocalizeResponse(BaseModel):
 class FindingUpdateRequest(BaseModel):
     status: str
     note: str | None = Field(default=None, max_length=2000)
+    triage_reason: str | None = Field(default=None, max_length=200)
+    triage_note: str | None = Field(default=None, max_length=2000)
     remember_fp: bool = False
     memory_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class VerifyPatchRequest(BaseModel):
+    test_command: list[str] | None = None
+    timeout_seconds: int = Field(default=120, ge=5, le=300)
+
+
+class ChainVerifyLiveRequest(BaseModel):
+    mode: Literal["managed_stack", "external_staging"] | None = None
+    staging_url: str | None = None
+    allow_private_staging: bool | None = None
+    max_steps: int = Field(default=5, ge=1, le=10)
+
+
+class DistillRuleRequest(BaseModel):
+    verdict: Literal["confirmed", "false_positive"]
+    triage_reason: str = Field(default="", max_length=200)
 
 
 class BlindReproduceRequest(BaseModel):
@@ -826,6 +860,66 @@ def _task_tree_hash(task: AgentTask) -> str | None:
     plan = task.audit_plan if isinstance(task.audit_plan, dict) else {}
     value = plan.get("source_fingerprint") or task.commit_sha
     return str(value).strip()[:64] or None if value else None
+
+
+def _finding_row_to_dict(finding: AgentFinding) -> dict[str, Any]:
+    meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+    return {
+        "id": finding.id,
+        "finding_id": finding.id,
+        "candidate_id": meta.get("candidate_id"),
+        "fingerprint": finding.fingerprint,
+        "title": finding.title,
+        "vulnerability_type": finding.vulnerability_type,
+        "cwe_id": finding.cwe_id,
+        "severity": finding.severity,
+        "file_path": finding.file_path,
+        "line_start": finding.line_start,
+        "line_end": finding.line_end,
+        "function_name": finding.function_name,
+        "symbol_name": finding.function_name,
+        "code_snippet": finding.code_snippet,
+        "code_context": finding.code_context,
+        "evidence_chain": finding.evidence_chain,
+        "description": finding.description,
+        "summary": finding.description,
+        "fix_diff": finding.fix_code,
+        "poc_script": finding.poc_code,
+        "reproduction_steps": finding.poc_steps,
+        "expected_observation": meta.get("expected_observation"),
+        "verification_tier": finding.verification_tier,
+        "verification_status": meta.get("verification_status"),
+        "critic_verdict": finding.critic_verdict,
+    }
+
+
+async def _stage_task_workspace(
+    project: Project,
+    task: AgentTask,
+    current_user: User,
+    workspace_id: str,
+) -> Path:
+    user_bundle = await _load_user_config_bundle(async_session_factory, current_user.id)
+    other_cfg = user_bundle.get("otherConfig") or {}
+    is_admin = is_system_admin(current_user)
+    ssh_private_key = None
+    if project.repository_type == "gitblit" and GitSSHOperations.is_ssh_url(
+        project.repository_url or ""
+    ):
+        ssh_private_key = decrypt_sensitive_data(other_cfg.get("sshPrivateKey", ""))
+    loaded = await _get_project_root(
+        project,
+        task.id,
+        branch_name=task.branch_name,
+        github_token=repository_token("github", other_cfg, is_superuser=is_admin),
+        gitlab_token=repository_token("gitlab", other_cfg, is_superuser=is_admin),
+        gitea_token=repository_token("gitea", other_cfg, is_superuser=is_admin),
+        bitbucket_token=repository_token("bitbucket", other_cfg, is_superuser=is_admin),
+        gitblit_token=repository_token("gitblit", other_cfg, is_superuser=is_admin),
+        ssh_private_key=ssh_private_key,
+        workspace_id=workspace_id,
+    )
+    return Path(loaded[0] if isinstance(loaded, tuple) else loaded)
 
 
 def _serialize_finding(
@@ -1752,8 +1846,45 @@ async def update_agent_finding(
         finding.is_verified = False
 
     note = body.note.strip() if body.note and body.note.strip() else None
+    clean_triage_reason = (
+        _clean_triage_text(body.triage_reason, max_len=200)
+        if body.triage_reason is not None
+        else None
+    )
+    clean_triage_note = (
+        _clean_triage_text(body.triage_note, max_len=2000) if body.triage_note is not None else None
+    )
+    if clean_triage_reason is not None or clean_triage_note is not None:
+        meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+        if clean_triage_reason is not None:
+            meta["triage_reason"] = clean_triage_reason
+        if clean_triage_note is not None:
+            meta["triage_note"] = clean_triage_note
+        finding.finding_metadata = meta
+
     project_id = task.project_id
     tree_hash = _task_tree_hash(task)
+    triage_verdict: str | None = None
+    if body.status in {FindingStatus.CONFIRMED, FindingStatus.VERIFIED}:
+        triage_verdict = "confirmed"
+    elif body.status in {FindingStatus.FALSE_POSITIVE, "rejected_fp"}:
+        triage_verdict = "false_positive"
+
+    if triage_verdict is not None:
+        mem_note = (
+            clean_triage_note
+            if clean_triage_note is not None
+            else _clean_triage_text(note or "", max_len=2000)
+        )
+        await asyncio.to_thread(
+            ProjectSecurityMemory().record_triage_feedback,
+            project_id,
+            _finding_row_to_dict(finding),
+            triage_verdict,
+            triage_reason=clean_triage_reason or "",
+            note=mem_note,
+        )
+
     if body.status != previous_status or note or body.remember_fp:
         fp_fields = build_fp_memory_fields(
             finding_item=finding,
@@ -2013,6 +2144,331 @@ async def blind_reproduce_agent_finding(
         blind_repro=serialized.blind_repro or repro_result.to_public_dict(),
         finding=serialized,
     )
+
+
+@router.post("/{task_id}/findings/{finding_id}/verify-patch")
+async def verify_agent_finding_patch(
+    task_id: str,
+    finding_id: str,
+    body: VerifyPatchRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Verify a finding's fix_diff in an isolated workspace copy and persist the outcome."""
+    task, project = await _get_authorized_task(db, task_id, current_user, allow_creator_member=True)
+    finding = await db.get(AgentFinding, finding_id)
+    if finding is None or finding.task_id != task_id:
+        raise HTTPException(status_code=404, detail="发现不存在")
+
+    finding_dict = _finding_row_to_dict(finding)
+    timeout_seconds = body.timeout_seconds if body is not None else 120
+    test_command = body.test_command if body is not None else None
+
+    workspace_id = f"patch-{uuid4().hex[:12]}"
+    try:
+        try:
+            project_root = await _stage_task_workspace(project, task, current_user, workspace_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_secrets(f"无法加载任务工作区: {exc}"),
+            ) from exc
+        outcome = await asyncio.to_thread(
+            verify_single_finding_patch,
+            finding_dict,
+            project_root,
+            test_command=test_command,
+            timeout_seconds=timeout_seconds,
+        )
+    finally:
+        cleanup_workspace(workspace_id)
+
+    outcome_dict = outcome.to_dict()
+    meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+    meta["patch_verification"] = outcome_dict
+    finding.finding_metadata = meta
+    vr = dict(finding.verification_result) if isinstance(finding.verification_result, dict) else {}
+    vr["patch_verification"] = outcome_dict
+    finding.verification_result = vr
+
+    await record_audit_event(
+        db,
+        action="finding.verify_patch",
+        resource_type="agent_finding",
+        resource_id=finding.id,
+        actor=current_user,
+        status="success",
+        summary=f"补丁验证 {finding.id}: {outcome_dict['patch_status']}",
+        details={
+            "task_id": task_id,
+            "project_id": task.project_id,
+            "patch_status": outcome_dict["patch_status"],
+            "tests_passed": outcome_dict["tests_passed"],
+        },
+        commit=False,
+    )
+    await db.commit()
+    return outcome_dict
+
+
+@router.post("/{task_id}/chains/{chain_id}/verify-live")
+async def verify_composite_chain_live(
+    task_id: str,
+    chain_id: str,
+    body: ChainVerifyLiveRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Run live state-threaded verification for a composed attack chain."""
+    task, project = await _get_authorized_task(db, task_id, current_user, allow_creator_member=True)
+
+    summary_map = (
+        dict(task.attack_surface_summary) if isinstance(task.attack_surface_summary, dict) else {}
+    )
+    repo_stats_map = dict(task.repo_stats) if isinstance(task.repo_stats, dict) else {}
+    source_chains = summary_map.get("composed_attack_chains")
+    if not isinstance(source_chains, list):
+        source_chains = repo_stats_map.get("composed_attack_chains")
+    if not isinstance(source_chains, list):
+        raise HTTPException(status_code=404, detail="组合攻击链不存在")
+
+    target_idx = next(
+        (
+            idx
+            for idx, item in enumerate(source_chains)
+            if isinstance(item, dict) and str(item.get("chain_id") or "") == chain_id
+        ),
+        None,
+    )
+    if target_idx is None:
+        raise HTTPException(status_code=404, detail="组合攻击链不存在")
+    chain = source_chains[target_idx]
+
+    stored_raw = (
+        task.agent_config.get("live_verification") if isinstance(task.agent_config, dict) else None
+    )
+    try:
+        base_cfg = (
+            deserialize_live_verification_from_storage(stored_raw)
+            if stored_raw is not None
+            else LiveVerificationConfig(mode="disabled")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的实境验证配置: {exc}") from exc
+
+    merged_data = base_cfg.model_dump()
+    max_steps = 5
+    if body is not None:
+        max_steps = body.max_steps
+        overrides = body.model_dump(exclude_none=True, exclude={"max_steps"})
+        if "staging_url" in overrides and (overrides["staging_url"] or "").strip().rstrip("/") != (
+            base_cfg.staging_url or ""
+        ).strip().rstrip("/"):
+            merged_data["staging_credentials"] = None
+        merged_data.update(overrides)
+
+    try:
+        effective_cfg = LiveVerificationConfig.model_validate(merged_data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"实境验证参数校验失败: {exc}") from exc
+    if effective_cfg.mode == "disabled":
+        raise HTTPException(
+            status_code=400,
+            detail="请指定验证模式 (managed_stack 或 external_staging) 或在任务中启用实境验证",
+        )
+
+    rows = (
+        (await db.execute(select(AgentFinding).where(AgentFinding.task_id == task_id)))
+        .scalars()
+        .all()
+    )
+    findings_by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = _finding_row_to_dict(row)
+        findings_by_id[row.id] = item
+        cand_id = item.get("candidate_id")
+        if isinstance(cand_id, str) and cand_id:
+            findings_by_id[cand_id] = item
+
+    if effective_cfg.mode == "external_staging":
+        try:
+            transport = ExternalStagingHttpTransport(
+                effective_cfg.staging_url or "",
+                allow_private_staging=effective_cfg.allow_private_staging,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=redact_secrets(f"无效的外部验证目标: {exc}")
+            ) from exc
+        async with transport:
+            updated_chain = await run_composite_chain_live_verification(
+                chain,
+                findings_by_id,
+                transport,
+                max_steps=max_steps,
+            )
+    else:
+        workspace_id = f"chain-{uuid4().hex[:12]}"
+        framework_truth = summary_map.get("framework_truth")
+        stack = None
+        try:
+            try:
+                project_root = await _stage_task_workspace(
+                    project, task, current_user, workspace_id
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=redact_secrets(f"无法加载任务工作区: {exc}")
+                ) from exc
+            blueprint = await asyncio.to_thread(
+                detect_stack_blueprint, project_root, framework_truth=framework_truth
+            )
+            if blueprint is None:
+                raise HTTPException(status_code=400, detail="未检测到可启动的应用运行栈蓝图")
+            stack = ManagedLiveStack(
+                blueprint,
+                project_root,
+                task_id=task.id,
+                allow_dependency_cache=effective_cfg.allow_dependency_cache,
+                framework_truth=framework_truth,
+            )
+            try:
+                await stack.start()
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=redact_secrets(f"运行栈启动失败: {exc}"),
+                ) from exc
+            transport = ManagedStackHttpTransport(stack)
+            sessions: Any = None
+            try:
+                route_matrix = await asyncio.to_thread(extract_route_matrix, project_root)
+                sessions = await asyncio.to_thread(
+                    provision_multirole_sessions,
+                    stack,
+                    framework_truth,
+                    route_matrix,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Session provisioning unavailable for chain %s on task %s: %s",
+                    chain_id,
+                    task_id,
+                    redact_secrets(str(exc)),
+                )
+                sessions = None
+            updated_chain = await run_composite_chain_live_verification(
+                chain,
+                findings_by_id,
+                transport,
+                sessions=sessions,
+                max_steps=max_steps,
+            )
+        finally:
+            if stack is not None:
+                await stack.close()
+            cleanup_workspace(workspace_id)
+
+    sanitized_chain = redact_blind_repro_payload(updated_chain)
+    next_chains = list(source_chains)
+    next_chains[target_idx] = sanitized_chain
+    summary_map["composed_attack_chains"] = next_chains
+    task.attack_surface_summary = summary_map
+    if isinstance(repo_stats_map.get("composed_attack_chains"), list):
+        repo_chains = list(repo_stats_map["composed_attack_chains"])
+        for idx, item in enumerate(repo_chains):
+            if isinstance(item, dict) and str(item.get("chain_id") or "") == chain_id:
+                repo_chains[idx] = sanitized_chain
+                break
+        repo_stats_map["composed_attack_chains"] = repo_chains
+        task.repo_stats = repo_stats_map
+
+    await record_audit_event(
+        db,
+        action="chain.verify_live",
+        resource_type="agent_task",
+        resource_id=task.id,
+        actor=current_user,
+        status="success",
+        summary=f"组合攻击链实境验证 {chain_id}: {sanitized_chain.get('verification_status')}",
+        details={
+            "task_id": task_id,
+            "project_id": task.project_id,
+            "chain_id": chain_id,
+            "mode": effective_cfg.mode,
+            "live_verified": bool(sanitized_chain.get("live_verified")),
+        },
+        commit=False,
+    )
+    await db.commit()
+    return sanitized_chain
+
+
+@router.post("/{task_id}/findings/{finding_id}/distill-rule")
+async def distill_agent_finding_rule(
+    task_id: str,
+    finding_id: str,
+    body: DistillRuleRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Distill a human-triaged finding into an isolated private-pack YAML rule."""
+    task, _ = await _get_authorized_task(
+        db, task_id, current_user, permission=ProjectPermission.TRIAGE
+    )
+    finding = await db.get(AgentFinding, finding_id)
+    if finding is None or finding.task_id != task_id:
+        raise HTTPException(status_code=404, detail="发现不存在")
+    try:
+        result = await asyncio.to_thread(
+            distill_finding_to_private_pack,
+            _finding_row_to_dict(finding),
+            verdict=body.verdict,
+            triage_reason=body.triage_reason,
+            repo_root=_REPO_ROOT,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+    await record_audit_event(
+        db,
+        action="finding.distill_rule",
+        resource_type="agent_finding",
+        resource_id=finding.id,
+        actor=current_user,
+        status="success",
+        summary=f"沉淀私有规则 {result.get('rule_id')} ({body.verdict})",
+        details={
+            "task_id": task_id,
+            "project_id": task.project_id,
+            "verdict": body.verdict,
+            "rule_id": result.get("rule_id"),
+            "rule_kind": result.get("rule_kind"),
+        },
+        commit=False,
+    )
+    await db.commit()
+    return result
+
+
+@router.get("/{task_id}/security-memory")
+async def get_task_security_memory(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Return project-level HITL triage security memory entries and stats."""
+    task, _ = await _get_authorized_task(
+        db, task_id, current_user, permission=ProjectPermission.VIEW
+    )
+    mem = ProjectSecurityMemory()
+    items = await asyncio.to_thread(mem.list_project_triage_memories, task.project_id)
+    stats = await asyncio.to_thread(mem.get_project_memory_stats, task.project_id)
+    return {
+        "project_id": task.project_id,
+        "items": items,
+        "stats": stats,
+    }
 
 
 @router.get("/{task_id}/findings/{finding_id}/reviews", response_model=list[FindingReviewResponse])
@@ -2505,12 +2961,28 @@ async def get_agent_task_diff(
         if baseline_task is not None
         else []
     )
-    return compute_task_diff(
-        [normalize_agent_finding(item) for item in baseline_findings],
-        [normalize_agent_finding(item) for item in current_findings],
+    current_norm = [normalize_agent_finding(item) for item in current_findings]
+    baseline_norm = [normalize_agent_finding(item) for item in baseline_findings]
+    diff_result = compute_task_diff(
+        baseline_norm,
+        current_norm,
         baseline_task_id=baseline_task.id if baseline_task is not None else None,
         current_task_id=task.id,
     )
+    from app.services.audit_engine.impact_cone import compare_findings_to_baseline
+
+    impact_cone = (
+        task.repo_stats.get("impact_cone")
+        if isinstance(task.repo_stats, dict)
+        and isinstance(task.repo_stats.get("impact_cone"), dict)
+        else None
+    )
+    diff_result["baseline_diff"] = compare_findings_to_baseline(
+        current_norm,
+        baseline_norm,
+        impact_cone=impact_cone,
+    )
+    return diff_result
 
 
 @router.get(

@@ -1,7 +1,7 @@
 """Public database-free entry point and phase snapshots for audit workers."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
@@ -16,6 +16,12 @@ from .blackboard import AuditSlice, CandidateFinding, SastSignal
 from .runtime import TaskEventBus
 from .runtime.gateway import ModelRole, TokenTotals
 
+ADAPTIVE_TIER_ROLE_KEYS: tuple[str, ...] = (
+    "hunter_fast",
+    "hunter_deep",
+    "critic_fast",
+    "critic_deep",
+)
 ROLE_MODEL_KEYS: tuple[str, ...] = (
     "architect",
     "hunter",
@@ -24,8 +30,11 @@ ROLE_MODEL_KEYS: tuple[str, ...] = (
     "verifier",
     "reproducer",
     "copilot",
+    *ADAPTIVE_TIER_ROLE_KEYS,
 )
 _GATEWAY_ROLE_KEYS: tuple[str, ...] = ("architect", "hunter", "critic", "verifier")
+_COMPLEX_SLICE_TYPES: frozenset[str] = frozenset({"call_chain", "second_order", "business_logic"})
+_HIGH_SEVERITIES: frozenset[str] = frozenset({"critical", "high"})
 
 Phase = Literal["baseline", "architect", "hunting", "critic", "verification", "reporting"]
 AuditStatus = Literal[
@@ -292,13 +301,27 @@ def _construct_role_llm_service(
     return routed
 
 
+def _has_llm_override(spec: dict[str, str]) -> bool:
+    return bool(
+        spec.get("model")
+        or spec.get("provider")
+        or spec.get("baseUrl")
+        or spec.get("reasoningEffort")
+    )
+
+
 def build_role_llm_overrides(
     llm_service: LLMService,
     *,
     role_models: dict[str, dict[str, Any]] | None = None,
     legacy_role_routing: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[ModelRole, LLMService], LLMService | None]:
-    """Construct per-role LLMService overrides only when an override configures model/provider/baseUrl."""
+    """Construct per-role LLMService overrides only when an override configures model/provider/baseUrl.
+
+    Adaptive tier keys (``hunter_fast``, ``hunter_deep``, ``critic_fast``, ``critic_deep``) are
+    accepted in ``role_models`` without widening ``ModelRole``; construct them via
+    ``build_adaptive_tier_llms`` so existing gateway override callers remain unchanged.
+    """
     merged = merge_role_models(legacy_role_routing, role_models)
     if not merged:
         return {}, None
@@ -306,15 +329,7 @@ def build_role_llm_overrides(
     overrides: dict[ModelRole, LLMService] = {}
     for role_name in _GATEWAY_ROLE_KEYS:
         spec = merged.get(role_name)
-        if not spec:
-            continue
-        has_override = bool(
-            spec.get("model")
-            or spec.get("provider")
-            or spec.get("baseUrl")
-            or spec.get("reasoningEffort")
-        )
-        if not has_override:
+        if not spec or not _has_llm_override(spec):
             continue
         overrides[ModelRole(role_name)] = _construct_role_llm_service(llm_service, spec)
 
@@ -330,6 +345,63 @@ def build_role_llm_overrides(
     return overrides, secondary_critic_llm
 
 
+def build_adaptive_tier_llms(
+    llm_service: LLMService,
+    *,
+    role_models: dict[str, dict[str, Any]] | None = None,
+    legacy_role_routing: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, LLMService]:
+    """Construct optional fast/deep tiered LLMServices for hunter and critic routing."""
+    merged = merge_role_models(legacy_role_routing, role_models)
+    if not merged:
+        return {}
+    tier_llms: dict[str, LLMService] = {}
+    for tier_key in ADAPTIVE_TIER_ROLE_KEYS:
+        spec = merged.get(tier_key)
+        if spec and _has_llm_override(spec):
+            tier_llms[tier_key] = _construct_role_llm_service(llm_service, spec)
+    return tier_llms
+
+
+def select_adaptive_role_llm(
+    role: str,
+    overrides: Mapping[Any, LLMService] | None,
+    default_llm: LLMService,
+    *,
+    tier_llms: Mapping[str, LLMService] | None = None,
+    slice_priority: str = "P1",
+    slice_type: str = "",
+    hop_count: int = 0,
+    severity: str = "",
+    critic_disagreement: bool = False,
+) -> LLMService:
+    """Route complex hunter/critic work to deep tiers and routine work to fast tiers with safe fallback."""
+    role_key = role.value if isinstance(role, ModelRole) else str(role or "").strip().lower()
+    is_complex = (
+        str(slice_priority or "").strip().upper() == "P0"
+        or str(slice_type or "").strip().lower() in _COMPLEX_SLICE_TYPES
+        or int(hop_count or 0) >= 3
+        or str(severity or "").strip().lower() in _HIGH_SEVERITIES
+        or bool(critic_disagreement)
+    )
+    if role_key in {"hunter", "critic"}:
+        tier_key = f"{role_key}_{'deep' if is_complex else 'fast'}"
+        if tier_llms and tier_key in tier_llms and tier_llms[tier_key] is not None:
+            return tier_llms[tier_key]
+        if overrides and tier_key in overrides and overrides[tier_key] is not None:
+            return overrides[tier_key]
+    if overrides:
+        try:
+            enum_role = ModelRole(role_key)
+        except ValueError:
+            enum_role = None
+        if enum_role is not None and enum_role in overrides and overrides[enum_role] is not None:
+            return overrides[enum_role]
+        if role_key in overrides and overrides[role_key] is not None:
+            return overrides[role_key]
+    return default_llm
+
+
 def build_role_llm_service(
     llm_service: LLMService,
     role_name: str,
@@ -340,14 +412,7 @@ def build_role_llm_service(
     """Construct a single per-role LLMService override when configured."""
     merged = merge_role_models(legacy_role_routing, role_models)
     spec = merged.get(role_name)
-    if not spec:
-        return None
-    if not (
-        spec.get("model")
-        or spec.get("provider")
-        or spec.get("baseUrl")
-        or spec.get("reasoningEffort")
-    ):
+    if not spec or not _has_llm_override(spec):
         return None
     return _construct_role_llm_service(llm_service, spec)
 

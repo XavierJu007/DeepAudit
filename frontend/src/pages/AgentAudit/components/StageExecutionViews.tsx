@@ -14,6 +14,7 @@ import {
 import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
 import {
   expandAgentTaskSlices,
+  verifyChainLive,
   type AgentFinding,
   type AgentTask,
   type AgentTreeNode,
@@ -1650,6 +1651,57 @@ export function StageReportingView({
     () => asComposedAttackChains(task.repo_stats?.composed_attack_chains),
     [task.repo_stats],
   );
+  const [chainOverrides, setChainOverrides] = useState<
+    Record<string, Partial<ComposedAttackChain>>
+  >({});
+  const [verifyingChainId, setVerifyingChainId] = useState<string | null>(null);
+  const [chainVerifyError, setChainVerifyError] = useState<string | null>(null);
+
+  const mergedChains = useMemo(
+    () =>
+      composedChains.map((chain) =>
+        chain.chain_id && chainOverrides[chain.chain_id]
+          ? { ...chain, ...chainOverrides[chain.chain_id] }
+          : chain,
+      ),
+    [composedChains, chainOverrides],
+  );
+
+  async function handleVerifyChainLive(chainId: string) {
+    if (!chainId || verifyingChainId) return;
+    setVerifyingChainId(chainId);
+    setChainVerifyError(null);
+    try {
+      const updated = await verifyChainLive(task.id, chainId);
+      setChainOverrides((prev) => ({
+        ...prev,
+        [chainId]: {
+          ...prev[chainId],
+          verification_status: updated.verification_status ?? "static_hypothesis",
+          live_verified: Boolean(updated.live_verified),
+          confidence: updated.confidence ?? prev[chainId]?.confidence,
+          live_chain_evidence: updated.live_chain_evidence ?? prev[chainId]?.live_chain_evidence,
+        },
+      }));
+      const statusLabel =
+        updated.live_verified || updated.verification_status === "live_verified"
+          ? translate("agent:chainStatusLiveVerified")
+          : translate("agent:chainStatusStaticHypothesis");
+      toast.success(translate("agent:chainVerifyLiveSuccess", { status: statusLabel }));
+    } catch (error) {
+      const detail =
+        isAxiosError(error) && typeof error.response?.data?.detail === "string"
+          ? error.response.data.detail.trim()
+          : error instanceof Error
+            ? error.message.trim()
+            : "";
+      const message = detail || translate("agent:chainVerifyLiveFailed");
+      setChainVerifyError(message);
+      toast.error(message);
+    } finally {
+      setVerifyingChainId(null);
+    }
+  }
 
   const summary = useMemo(() => {
     const active =
@@ -1807,11 +1859,97 @@ export function StageReportingView({
       </section>
 
       {/* Composed Attack Chains */}
-      {composedChains.length > 0 && (
-        <ComposedAttackChainsSection
-          chains={composedChains}
-          onSelectFinding={onSelectFinding}
-        />
+      {mergedChains.length > 0 && (
+        <div className="space-y-3">
+          <ComposedAttackChainsSection
+            chains={mergedChains}
+            onSelectFinding={onSelectFinding}
+          />
+          <section
+            data-chain-verification-panel=""
+            aria-label={translate("agent:chainVerificationTitle")}
+            className="space-y-2 border-b border-border/60 pb-4 text-xs"
+          >
+            <h4 className="font-semibold text-foreground">
+              {translate("agent:chainVerificationTitle")}
+            </h4>
+            {chainVerifyError && (
+              <p role="alert" className="text-[11px] text-severity-critical">
+                {chainVerifyError}
+              </p>
+            )}
+            <ul className="divide-y divide-border/40 border-y border-border/50">
+              {mergedChains.map((chain, idx) => {
+                const isLive =
+                  chain.live_verified === true || chain.verification_status === "live_verified";
+                const isVerifying = Boolean(chain.chain_id && verifyingChainId === chain.chain_id);
+                const evidenceText =
+                  typeof chain.live_chain_evidence === "string"
+                    ? chain.live_chain_evidence.trim()
+                    : chain.live_chain_evidence
+                      ? JSON.stringify(chain.live_chain_evidence)
+                      : "";
+
+                return (
+                  <li
+                    key={chain.chain_id || `chain-verify-${idx}`}
+                    data-chain-verification-status={isLive ? "live_verified" : "static_hypothesis"}
+                    className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <span
+                          className={cn(
+                            "inline-flex shrink-0 items-center gap-1.5 font-medium",
+                            isLive ? "text-success" : "text-warning",
+                          )}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "size-1.5 rounded-full",
+                              isLive ? "bg-success" : "bg-warning",
+                            )}
+                          />
+                          {isLive
+                            ? translate("agent:chainStatusLiveVerified")
+                            : translate("agent:chainStatusStaticHypothesis")}
+                        </span>
+                        <span className="truncate font-medium text-foreground">{chain.title}</span>
+                        {chain.confidence != null && (
+                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                            {translate("agent:chainConfidenceLabel")}: {String(chain.confidence)}
+                          </span>
+                        )}
+                      </div>
+                      {evidenceText && (
+                        <p className="break-words font-mono text-[11px] text-muted-foreground">
+                          {translate("agent:chainEvidenceLabel")}: {evidenceText}
+                        </p>
+                      )}
+                    </div>
+
+                    {!legacy && chain.chain_id && (
+                      <button
+                        type="button"
+                        disabled={Boolean(verifyingChainId)}
+                        onClick={() => void handleVerifyChainLive(chain.chain_id)}
+                        className="inline-flex h-7 shrink-0 items-center gap-1.5 border border-border/70 bg-transparent px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isVerifying && <Loader2 className="size-3 motion-safe:animate-spin" />}
+                        <span>
+                          {isVerifying
+                            ? translate("agent:chainVerifyingLive")
+                            : translate("agent:chainVerifyLiveBtn")}
+                        </span>
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        </div>
       )}
 
       {/* Multi-Run Attack Surface Drift Comparison */}

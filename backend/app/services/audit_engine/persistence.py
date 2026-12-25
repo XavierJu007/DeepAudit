@@ -987,6 +987,28 @@ async def sync_pipeline_state(
         await db.flush()
 
         # 3. Upsert findings (preserving accepted, downgraded, unreviewed, and rejected_fp)
+        repo_stats_payload = _clean_pg_value(dict(snapshot.repo_stats or {}))
+        gate_dict = (
+            repo_stats_payload.get("live_confirmation_gate")
+            if isinstance(repo_stats_payload.get("live_confirmation_gate"), dict)
+            else None
+        )
+        gate_states = (
+            gate_dict.get("finding_states")
+            if gate_dict and isinstance(gate_dict.get("finding_states"), dict)
+            else {}
+        )
+        gate_is_verified = (
+            gate_dict.get("finding_is_verified")
+            if gate_dict and isinstance(gate_dict.get("finding_is_verified"), dict)
+            else {}
+        )
+        patch_verification_map = (
+            repo_stats_payload.get("patch_verification")
+            if isinstance(repo_stats_payload.get("patch_verification"), dict)
+            else {}
+        )
+        persisted_verified_count = 0
         existing_findings = {
             (row.finding_metadata or {}).get("candidate_id", row.id): row
             for row in (
@@ -1029,7 +1051,20 @@ async def sync_pipeline_state(
                 else cand.attack_preconditions
             )
             tier = cand.verification_tier or VerificationTier.UNVERIFIED
-            is_verified = _is_candidate_verified(cand)
+            if cand.critic_verdict == CriticVerdict.REJECTED_FP:
+                is_verified = False
+                confirmation_state: str | None = "rejected_fp" if gate_dict is not None else None
+            else:
+                if cand.finding_id in gate_is_verified:
+                    is_verified = bool(gate_is_verified[cand.finding_id])
+                else:
+                    is_verified = _is_candidate_verified(cand)
+                if cand.finding_id in gate_states:
+                    confirmation_state = str(gate_states[cand.finding_id])
+                elif gate_dict is not None:
+                    confirmation_state = "confirmed" if is_verified else "needs_review"
+                else:
+                    confirmation_state = None
             human_triaged = {
                 FindingStatus.FIXED,
                 FindingStatus.WONT_FIX,
@@ -1041,10 +1076,15 @@ async def sync_pipeline_state(
                 status = row.status
             elif cand.critic_verdict == CriticVerdict.REJECTED_FP:
                 status = FindingStatus.FALSE_POSITIVE
-            elif tier == VerificationTier.UNREPRODUCIBLE or cand.verification_status in {
-                "unreproducible",
-                "report_incomplete",
-            }:
+            elif (
+                tier == VerificationTier.UNREPRODUCIBLE
+                or cand.verification_status
+                in {
+                    "unreproducible",
+                    "report_incomplete",
+                }
+                or confirmation_state == "needs_review"
+            ):
                 status = FindingStatus.NEEDS_REVIEW
             elif is_verified:
                 status = FindingStatus.VERIFIED
@@ -1130,12 +1170,21 @@ async def sync_pipeline_state(
                 "defense_checked": cand.defense_checked,
                 "framework_caveat": framework_caveat,
             }
+            if confirmation_state is not None:
+                next_meta["confirmation_state"] = confirmation_state
             if cand.verification_artifact is not None:
                 next_meta["verification_artifact"] = cand.verification_artifact
             if cand.expected_observation is not None:
                 next_meta["expected_observation"] = cand.expected_observation
             if safe_blind_repro is not None:
                 next_meta["blind_repro"] = safe_blind_repro
+            pv_entry = patch_verification_map.get(cand.finding_id)
+            if pv_entry is None and row.id:
+                pv_entry = patch_verification_map.get(row.id)
+            if isinstance(pv_entry, dict):
+                next_meta["patch_verification"] = pv_entry
+            elif isinstance(prev_meta.get("patch_verification"), dict):
+                next_meta["patch_verification"] = prev_meta["patch_verification"]
             cached_translations = prev_meta.get("translations")
             if (
                 isinstance(cached_translations, dict)
@@ -1158,10 +1207,14 @@ async def sync_pipeline_state(
             )
             if safe_blind_repro is not None:
                 prev_vr["blind_repro"] = safe_blind_repro
+            if isinstance(pv_entry, dict):
+                prev_vr["patch_verification"] = pv_entry
             row.verification_result = _clean_pg_value(prev_vr)
 
             if is_verified and row.verified_at is None:
                 row.verified_at = datetime.now(UTC)
+            if row.is_verified:
+                persisted_verified_count += 1
             finding_id_map[cand.finding_id] = row.id
 
         # Link triaged signals to persisted finding IDs
@@ -1223,7 +1276,6 @@ async def sync_pipeline_state(
         task.status = _STATUS_MAP.get(snapshot.status, AgentTaskStatus.RUNNING)
         task.current_phase = snapshot.phase
         task.current_step = f"阶段: {snapshot.phase}"
-        repo_stats_payload = _clean_pg_value(dict(snapshot.repo_stats or {}))
         if snapshot.slices:
             skipped_scope_count = sum(1 for s in snapshot.slices if s.status == "skipped_scope")
             if skipped_scope_count or "slices_skipped_scope" in repo_stats_payload:
@@ -1251,6 +1303,17 @@ async def sync_pipeline_state(
         }
         if interruption_reasons:
             summary_payload["interruption_reasons"] = _clean_pg_value(interruption_reasons)
+        for mirror_key in (
+            "framework_truth",
+            "second_order_bridges",
+            "business_logic_hypotheses",
+            "gadget_reachability",
+            "fullstack_gaps",
+            "live_authz_probe",
+            "live_confirmation_gate",
+        ):
+            if mirror_key in repo_stats_payload and repo_stats_payload[mirror_key] is not None:
+                summary_payload[mirror_key] = _clean_pg_value(repo_stats_payload[mirror_key])
         task.attack_surface_summary = summary_payload
         task.total_files = int((snapshot.repo_stats or {}).get("total_files", 0) or 0)
         task.indexed_files = task.total_files
@@ -1262,7 +1325,7 @@ async def sync_pipeline_state(
         task.signals_triaged = snapshot.coverage.signals_triaged
 
         task.findings_count = len(active_findings)
-        task.verified_count = sum(1 for f in active_findings if _is_candidate_verified(f))
+        task.verified_count = persisted_verified_count
         task.false_positive_count = len(rejected_findings)
         task.findings_rejected_fp = len(rejected_findings)
         task.critical_count = sum(1 for f in active_findings if f.severity.lower() == "critical")

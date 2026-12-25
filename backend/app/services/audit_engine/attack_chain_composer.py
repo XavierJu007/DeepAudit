@@ -1168,6 +1168,22 @@ def _build_chain_text(
     return title, narrative, assumptions
 
 
+def _is_truth_contradicted(data: Mapping[str, Any]) -> bool:
+    if data.get("truth_contradicted") is True:
+        return True
+    meta = data.get("finding_metadata")
+    return isinstance(meta, Mapping) and (
+        bool(meta.get("truth_conflicts")) or meta.get("truth_contradicted") is True
+    )
+
+
+def is_chain_live_confirmed(chain: Mapping[str, Any]) -> bool:
+    """Return True only when a chain has explicit live confirmation."""
+    return bool(
+        chain.get("live_verified") is True and chain.get("verification_status") == "confirmed"
+    )
+
+
 def compose_attack_chains(
     findings: Iterable[Any],
     *,
@@ -1192,6 +1208,9 @@ def compose_attack_chains(
         data = _as_dict(raw_item)
         if str(data.get("critic_verdict") or "").strip().lower() == "rejected_fp":
             continue
+        tier = str(data.get("verification_tier") or "unverified").strip().lower()
+        if tier == "unreproducible" or _is_truth_contradicted(data):
+            continue
         fid = str(data.get("finding_id") or "").strip()
         if not fid:
             continue
@@ -1199,7 +1218,6 @@ def compose_attack_chains(
         if primitive is None:
             continue
         steps = _evidence_steps(data)
-        tier = str(data.get("verification_tier") or "unverified").strip().lower()
         v_status = str(data.get("verification_status") or "").strip().lower()
         fp = _norm_path(data.get("file_path"))
         ev_files = {p for p in (fp, *(_norm_path(st.get("file_path")) for st in steps)) if p}
@@ -1331,12 +1349,15 @@ def compose_attack_chains(
 
     # Evaluate 3-hop chains first so strictly subsumed 2-hop sub-chains can be suppressed.
     evaluated_3hop: list[
-        tuple[tuple[_PreparedFinding, ...], str, list[str], list[Any], list[str]]
+        tuple[tuple[_PreparedFinding, ...], str, str, list[str], list[Any], list[str]]
     ] = []
     subsumed_2hop: dict[tuple[str, str], int] = {}
     for triple, pairs in raw_3hop:
         conf, shared, unlinked, ungrounded = _evaluate(triple, pairs)
-        evaluated_3hop.append((triple, conf, shared, unlinked, ungrounded))
+        comp_sev = _compute_composite_severity(triple, conf)
+        if comp_sev in {"high", "critical"} and any(n.severity in {"low", "info"} for n in triple):
+            continue
+        evaluated_3hop.append((triple, conf, comp_sev, shared, unlinked, ungrounded))
         rank = _CONFIDENCE_RANK[conf]
         for pair_ids in (
             (triple[0].finding_id, triple[1].finding_id),
@@ -1347,18 +1368,29 @@ def compose_attack_chains(
                 subsumed_2hop[pair_ids] = rank
 
     evaluated_all: list[
-        tuple[tuple[_PreparedFinding, ...], str, list[str], list[Any], list[str]]
+        tuple[tuple[_PreparedFinding, ...], str, str, list[str], list[Any], list[str]]
     ] = list(evaluated_3hop)
     for pair_nodes, pairs in raw_2hop:
         conf, shared, unlinked, ungrounded = _evaluate(pair_nodes, pairs)
+        comp_sev = _compute_composite_severity(pair_nodes, conf)
+        if comp_sev in {"high", "critical"} and any(
+            n.severity in {"low", "info"} for n in pair_nodes
+        ):
+            continue
         key = (pair_nodes[0].finding_id, pair_nodes[1].finding_id)
         if subsumed_2hop.get(key, 0) >= _CONFIDENCE_RANK[conf]:
             continue
-        evaluated_all.append((pair_nodes, conf, shared, unlinked, ungrounded))
+        evaluated_all.append((pair_nodes, conf, comp_sev, shared, unlinked, ungrounded))
 
     built: list[dict[str, Any]] = []
-    for chain_nodes, conf, shared_assets, unlinked_pairs, ungrounded_ids in evaluated_all:
-        comp_sev = _compute_composite_severity(chain_nodes, conf)
+    for (
+        chain_nodes,
+        conf,
+        comp_sev,
+        shared_assets,
+        unlinked_pairs,
+        ungrounded_ids,
+    ) in evaluated_all:
         title, narrative, assumptions = _build_chain_text(
             chain_nodes,
             conf,
@@ -1372,6 +1404,9 @@ def compose_attack_chains(
                 "chain_id": "",
                 "title": title,
                 "chain_confidence": conf,
+                "confidence": "hypothesis",
+                "verification_status": "static_hypothesis",
+                "live_verified": False,
                 "composite_severity": comp_sev,
                 "primitives": [n.primitive for n in chain_nodes],
                 "finding_ids": [n.finding_id for n in chain_nodes],
@@ -1415,4 +1450,5 @@ __all__ = [
     "classify_capability_primitive",
     "compose_attack_chains",
     "extract_shared_assets",
+    "is_chain_live_confirmed",
 ]

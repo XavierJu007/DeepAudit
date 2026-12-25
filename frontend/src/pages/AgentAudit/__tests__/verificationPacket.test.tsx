@@ -298,7 +298,7 @@ describe("FindingsPanel Dual-Proof guard", () => {
 
     expect(screen.getByText("静态推导模板 · 未执行")).toBeVisible();
     expect(screen.queryByRole("button", { name: /双证 PoC 验证|Dual-Proof PoC Verify/i })).toBeNull();
-    expect(screen.getByRole("button", { name: /验证补丁|Verify Patch/i })).toBeVisible();
+    expect(screen.getByRole("button", { name: /^验证补丁$|^Verify Patch$/i })).toBeVisible();
     unmount();
 
     const sandboxFinding = finding({

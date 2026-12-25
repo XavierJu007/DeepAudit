@@ -20,6 +20,7 @@ import {
   getBenchmarkLabRuns,
   runOfflineBenchmark,
   type BenchmarkComparisonResponse,
+  type BenchmarkSuite,
   type OfflineBenchmarkRun,
 } from "@/shared/api/observabilityLab";
 import type { Project } from "@/shared/types";
@@ -95,7 +96,8 @@ function extractApiError(error: unknown, fallback: string): string {
 export default function BenchmarkLabPage() {
   const { t: translate } = useTranslation();
 
-  // Mode A state (Offline Deterministic Benchmark)
+  // Mode A state (Offline Deterministic Benchmark + v14 4-Stack CVE Corpus)
+  const [selectedSuite, setSelectedSuite] = useState<BenchmarkSuite>("offline");
   const [runs, setRuns] = useState<OfflineBenchmarkRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [loadingRuns, setLoadingRuns] = useState(true);
@@ -109,30 +111,36 @@ export default function BenchmarkLabPage() {
   const [loadingCompare, setLoadingCompare] = useState(true);
   const [compareError, setCompareError] = useState<string | null>(null);
 
-  const loadRuns = useCallback(async () => {
-    setLoadingRuns(true);
-    setRunsError(null);
-    try {
-      const data = await getBenchmarkLabRuns();
-      const list = Array.isArray(data?.runs) ? data.runs : [];
-      setRuns(list);
-      setSelectedRunId((prev) => {
-        if (prev && list.some((r) => r.run_id === prev)) return prev;
-        return list[0]?.run_id ?? null;
-      });
-    } catch (err) {
-      setRunsError(
-        extractApiError(
-          err,
-          translate("agent:benchmarkLoadRunsFailed", {
-            defaultValue: "无法加载离线基准历史记录",
-          }),
-        ),
-      );
-    } finally {
-      setLoadingRuns(false);
-    }
-  }, [translate]);
+  const loadRuns = useCallback(
+    async (suite: BenchmarkSuite = selectedSuite) => {
+      setLoadingRuns(true);
+      setRunsError(null);
+      try {
+        const data =
+          suite === "offline"
+            ? await getBenchmarkLabRuns()
+            : await getBenchmarkLabRuns(undefined, suite);
+        const list = Array.isArray(data?.runs) ? data.runs : [];
+        setRuns(list);
+        setSelectedRunId((prev) => {
+          if (prev && list.some((r) => r.run_id === prev)) return prev;
+          return list[0]?.run_id ?? null;
+        });
+      } catch (err) {
+        setRunsError(
+          extractApiError(
+            err,
+            translate("agent:benchmarkLoadRunsFailed", {
+              defaultValue: "无法加载离线基准历史记录",
+            }),
+          ),
+        );
+      } finally {
+        setLoadingRuns(false);
+      }
+    },
+    [selectedSuite, translate],
+  );
 
   const loadComparison = useCallback(
     async (targetProjectId: string) => {
@@ -184,21 +192,34 @@ export default function BenchmarkLabPage() {
     };
   }, []);
 
-  const handleRunOfflineBenchmark = async () => {
+  const handleRunOfflineBenchmark = async (suite: BenchmarkSuite = selectedSuite) => {
     if (runningBenchmark) return;
     setRunningBenchmark(true);
     setRunsError(null);
     try {
-      const run = await runOfflineBenchmark();
+      const run =
+        suite === "offline"
+          ? await runOfflineBenchmark()
+          : await runOfflineBenchmark(suite);
       setRuns((prev) => [run, ...prev.filter((item) => item.run_id !== run.run_id)]);
       setSelectedRunId(run.run_id);
-      toast.success(
-        translate("agent:benchmarkRunSuccess", {
-          recall: formatPct(run.call_chain.recall),
-          precision: formatPct(run.call_chain.precision),
-          defaultValue: "离线基准评测完成（召回 {{recall}} · 精确 {{precision}}）",
-        }),
-      );
+      if (run.v14_corpus && (suite === "v14_cve_corpus" || !run.call_chain?.total_cases)) {
+        toast.success(
+          translate("agent:benchmarkV14RunSuccess", {
+            precision: formatPct(run.v14_corpus.precision),
+            recall: formatPct(run.v14_corpus.recall),
+            fpRate: formatPct(run.v14_corpus.negative_control_fp_rate),
+          }),
+        );
+      } else {
+        toast.success(
+          translate("agent:benchmarkRunSuccess", {
+            recall: formatPct(run.call_chain.recall),
+            precision: formatPct(run.call_chain.precision),
+            defaultValue: "离线基准评测完成（召回 {{recall}} · 精确 {{precision}}）",
+          }),
+        );
+      }
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 409) {
         const busyMsg = translate("agent:benchmarkAlreadyRunning", {
@@ -351,7 +372,7 @@ export default function BenchmarkLabPage() {
                   type="button"
                   size="sm"
                   disabled={runningBenchmark}
-                  onClick={() => void handleRunOfflineBenchmark()}
+                  onClick={() => void handleRunOfflineBenchmark(selectedSuite)}
                   className="h-8 border border-primary/60 bg-primary/15 text-primary hover:bg-primary/25 font-mono text-xs"
                 >
                   {runningBenchmark ? (
@@ -361,9 +382,46 @@ export default function BenchmarkLabPage() {
                   )}
                   {runningBenchmark
                     ? translate("agent:benchmarkRunningOffline", { defaultValue: "评测运行中…" })
-                    : translate("agent:benchmarkRunOfflineBtn", { defaultValue: "运行基准评测" })}
+                    : selectedSuite === "v14_cve_corpus"
+                      ? translate("agent:benchmarkRunV14Btn")
+                      : selectedSuite === "all"
+                        ? translate("agent:benchmarkRunAllBtn")
+                        : translate("agent:benchmarkRunOfflineBtn", { defaultValue: "运行基准评测" })}
                 </Button>
               </div>
+            </div>
+
+            {/* Suite switcher (offline / v14_cve_corpus / all) */}
+            <div
+              role="group"
+              aria-label={translate("agent:benchmarkV14Title")}
+              className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-border/50 text-xs"
+            >
+              {(
+                [
+                  { key: "offline" as const, label: translate("agent:benchmarkSuiteOffline") },
+                  { key: "v14_cve_corpus" as const, label: translate("agent:benchmarkSuiteV14") },
+                  { key: "all" as const, label: translate("agent:benchmarkSuiteAll") },
+                ]
+              ).map((item) => {
+                const active = selectedSuite === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedSuite(item.key)}
+                    className={cn(
+                      "-mb-px border-b-2 pb-2 font-medium transition-colors",
+                      active
+                        ? "border-primary text-foreground"
+                        : "border-transparent text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
 
             {runsError && (
@@ -399,7 +457,171 @@ export default function BenchmarkLabPage() {
               </div>
             ) : (
               <div className="space-y-6">
-                {/* Active Run KPI Strip */}
+                {/* v14 4-Stack CVE & Negative-Control Scorecard */}
+                {activeRun.v14_corpus && (
+                  <section
+                    data-v14-scorecard=""
+                    aria-label={translate("agent:benchmarkV14Title")}
+                    className="space-y-4"
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-foreground">
+                        {translate("agent:benchmarkV14Title")}
+                      </h3>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        TP {activeRun.v14_corpus.tp} · FN {activeRun.v14_corpus.fn} · TN {activeRun.v14_corpus.tn} · FP {activeRun.v14_corpus.fp} · {formatDurationMs(activeRun.v14_corpus.duration_ms ?? activeRun.duration_ms)}
+                      </span>
+                    </div>
+
+                    <dl className="grid grid-cols-2 divide-y divide-border/50 border-y border-border/60 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+                      <div className="py-3 sm:pr-4">
+                        <dt className="text-[11px] text-muted-foreground">
+                          {translate("agent:benchmarkKpiPrecision")}
+                        </dt>
+                        <dd className={cn("mt-1 font-mono text-2xl font-semibold tabular-nums", activeRun.v14_corpus.precision >= 0.9 ? "text-success" : "text-warning")}>
+                          {formatPct(activeRun.v14_corpus.precision)}
+                        </dd>
+                      </div>
+                      <div className="py-3 sm:px-4">
+                        <dt className="text-[11px] text-muted-foreground">
+                          {translate("agent:benchmarkKpiRecall")}
+                        </dt>
+                        <dd className={cn("mt-1 font-mono text-2xl font-semibold tabular-nums", activeRun.v14_corpus.recall >= 0.9 ? "text-success" : "text-warning")}>
+                          {formatPct(activeRun.v14_corpus.recall)}
+                        </dd>
+                      </div>
+                      <div className="py-3 sm:px-4">
+                        <dt className="text-[11px] text-muted-foreground">
+                          {translate("agent:benchmarkV14F1")}
+                        </dt>
+                        <dd className="mt-1 font-mono text-2xl font-semibold tabular-nums text-foreground">
+                          {formatPct(activeRun.v14_corpus.f1)}
+                        </dd>
+                      </div>
+                      <div className="py-3 sm:pl-4">
+                        <dt className="text-[11px] text-muted-foreground">
+                          {translate("agent:benchmarkV14HighCritRecall")}
+                        </dt>
+                        <dd className={cn("mt-1 font-mono text-2xl font-semibold tabular-nums", activeRun.v14_corpus.high_crit_recall >= 0.9 ? "text-success" : "text-warning")}>
+                          {formatPct(activeRun.v14_corpus.high_crit_recall)}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    <dl className="grid grid-cols-2 gap-x-4 gap-y-3 border-b border-border/60 pb-4 sm:grid-cols-3 lg:grid-cols-6">
+                      <div>
+                        <dt className="text-[11px] text-muted-foreground">{translate("agent:benchmarkV14NegCtrlFpRate")}</dt>
+                        <dd className={cn("mt-0.5 font-mono text-sm font-semibold tabular-nums", activeRun.v14_corpus.negative_control_fp_rate === 0 ? "text-success" : "text-severity-critical")}>
+                          {formatPct(activeRun.v14_corpus.negative_control_fp_rate)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-muted-foreground">{translate("agent:benchmarkV14TruthCatchRate")}</dt>
+                        <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {formatPct(activeRun.v14_corpus.truth_conflict_catch_rate)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-muted-foreground">{translate("agent:benchmarkV14SecondOrderRecall")}</dt>
+                        <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {formatPct(activeRun.v14_corpus.second_order_recall)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-muted-foreground">{translate("agent:benchmarkV14BizLogicRecall")}</dt>
+                        <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {formatPct(activeRun.v14_corpus.business_logic_recall)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-muted-foreground">{translate("agent:benchmarkV14GadgetRecall")}</dt>
+                        <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {formatPct(activeRun.v14_corpus.gadget_recall)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-muted-foreground">{translate("agent:benchmarkV14FullstackRecall")}</dt>
+                        <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {formatPct(activeRun.v14_corpus.fullstack_gap_recall)}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    {Object.keys(activeRun.v14_corpus.per_stack ?? {}).length > 0 && (
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-semibold text-foreground">
+                          {translate("agent:benchmarkV14PerStackTitle")}
+                        </h4>
+                        <div className="overflow-x-auto border-y border-border/60">
+                          <table className="w-full border-collapse text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-border/60 text-[11px] font-medium text-muted-foreground">
+                                <th scope="col" className="py-2 pr-3 font-medium whitespace-nowrap">
+                                  {translate("agent:benchmarkV14ColStack")}
+                                </th>
+                                <th scope="col" className="px-3 py-2 text-right font-medium">TP</th>
+                                <th scope="col" className="px-3 py-2 text-right font-medium">FN</th>
+                                <th scope="col" className="px-3 py-2 text-right font-medium">TN</th>
+                                <th scope="col" className="px-3 py-2 text-right font-medium">FP</th>
+                                <th scope="col" className="px-3 py-2 text-right font-medium">{translate("agent:benchmarkMetricPrecision")}</th>
+                                <th scope="col" className="px-3 py-2 text-right font-medium">{translate("agent:benchmarkMetricRecall")}</th>
+                                <th scope="col" className="py-2 pl-3 text-right font-medium">F1</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-border/40">
+                              {Object.entries(activeRun.v14_corpus.per_stack).map(([stack, stats]) => (
+                                <tr key={stack} data-v14-stack={stack}>
+                                  <td className="py-2 pr-3 font-mono font-medium text-foreground whitespace-nowrap">
+                                    {stack}
+                                  </td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-foreground">{stats.tp}</td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-muted-foreground">{stats.fn}</td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-foreground">{stats.tn}</td>
+                                  <td className={cn("px-3 py-2 text-right font-mono tabular-nums", stats.fp > 0 ? "font-semibold text-severity-critical" : "text-muted-foreground")}>
+                                    {stats.fp}
+                                  </td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-foreground">{formatPct(stats.precision)}</td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-foreground">{formatPct(stats.recall)}</td>
+                                  <td className="py-2 pl-3 text-right font-mono tabular-nums text-foreground">{formatPct(stats.f1)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {(activeRun.v14_corpus.missed_tps?.length ?? 0) > 0 && (
+                      <div className="space-y-1 text-xs">
+                        <h4 className="font-medium text-warning">
+                          {translate("agent:benchmarkV14MissedTitle", { count: activeRun.v14_corpus.missed_tps!.length })}
+                        </h4>
+                        <ul className="list-disc pl-4 font-mono text-[11px] text-muted-foreground">
+                          {activeRun.v14_corpus.missed_tps!.map((m) => (
+                            <li key={m.id}>{m.id} · {m.stack} · {m.file_path}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {(activeRun.v14_corpus.false_positives?.length ?? 0) > 0 && (
+                      <div className="space-y-1 text-xs">
+                        <h4 className="font-medium text-severity-critical">
+                          {translate("agent:benchmarkV14FalsePosTitle", { count: activeRun.v14_corpus.false_positives!.length })}
+                        </h4>
+                        <ul className="list-disc pl-4 font-mono text-[11px] text-muted-foreground">
+                          {activeRun.v14_corpus.false_positives!.map((fp) => (
+                            <li key={fp.id}>{fp.id} · {fp.stack} · {fp.reason}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Active Run KPI Strip (offline / all call-chain suite) */}
+                {(!activeRun.v14_corpus || activeRun.call_chain.total_cases > 0) && (
+                <>
                 <dl className="grid grid-cols-2 divide-y divide-border/50 border-y border-border/60 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
                   <div className="py-3.5 sm:pr-4">
                     <dt className="text-[11px] text-muted-foreground">
@@ -768,6 +990,8 @@ export default function BenchmarkLabPage() {
                     </table>
                   </div>
                 </section>
+                </>
+                )}
               </div>
             )}
           </TabsContent>

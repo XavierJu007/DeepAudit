@@ -119,13 +119,69 @@ export interface BenchmarkRunSummary {
   all_passed: boolean;
 }
 
+export type BenchmarkSuite = "offline" | "v14_cve_corpus" | "all";
+
+export interface BenchmarkV14StackMetrics {
+  tp: number;
+  fn: number;
+  tn: number;
+  fp: number;
+  precision: number;
+  recall: number;
+  f1: number;
+}
+
+export interface BenchmarkV14MatchedTp {
+  id: string;
+  stack: string;
+  category?: string;
+  severity?: string;
+  detector_kind?: string;
+  file_path?: string;
+}
+
+export interface BenchmarkV14FalsePositive {
+  id: string;
+  stack: string;
+  kind?: string;
+  file_path?: string;
+  reason?: string;
+}
+
+export interface BenchmarkV14CorpusMetrics {
+  total_true_positives: number;
+  total_negative_controls: number;
+  total_truth_probes: number;
+  tp: number;
+  fn: number;
+  tn: number;
+  fp: number;
+  precision: number;
+  recall: number;
+  f1: number;
+  high_crit_recall: number;
+  negative_control_fp_rate: number;
+  truth_conflict_catch_rate: number;
+  second_order_recall: number;
+  business_logic_recall: number;
+  gadget_recall: number;
+  fullstack_gap_recall: number;
+  per_stack: Record<string, BenchmarkV14StackMetrics>;
+  matched_tps?: BenchmarkV14MatchedTp[];
+  missed_tps?: BenchmarkV14MatchedTp[];
+  false_positives?: BenchmarkV14FalsePositive[];
+  duration_ms?: number;
+}
+
 export interface OfflineBenchmarkRun {
   run_id: string;
   created_at: string;
+  suite?: BenchmarkSuite;
   status: "passed" | "failed" | string;
   duration_ms: number;
   call_chain: BenchmarkCallChainResult;
   smoke_checks: BenchmarkSmokeCheck[];
+  v14_corpus?: BenchmarkV14CorpusMetrics | null;
   summary: BenchmarkRunSummary;
 }
 
@@ -189,15 +245,21 @@ export async function getTaskTelemetryHeatmap(
 
 export async function getBenchmarkLabRuns(
   signal?: AbortSignal,
+  suite?: BenchmarkSuite,
 ): Promise<BenchmarkLabRunsResponse> {
   const res = await apiClient.get<BenchmarkLabRunsResponse>("/benchmark-lab/runs", {
+    params: suite ? { suite } : undefined,
     signal,
   });
   return res.data;
 }
 
-export async function runOfflineBenchmark(): Promise<OfflineBenchmarkRun> {
-  const res = await apiClient.post<OfflineBenchmarkRun>("/benchmark-lab/run-offline");
+export async function runOfflineBenchmark(suite?: BenchmarkSuite): Promise<OfflineBenchmarkRun> {
+  const res = await apiClient.post<OfflineBenchmarkRun>(
+    "/benchmark-lab/run-offline",
+    undefined,
+    suite ? { params: { suite } } : undefined,
+  );
   return res.data;
 }
 

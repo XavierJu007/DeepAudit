@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -219,3 +219,158 @@ def compute_impact_cone(
         total_indexed_files=total_files,
         reduction_ratio=reduction_ratio,
     )
+
+
+_SEVERITY_RANK: dict[str, int] = {
+    "info": 0,
+    "informational": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
+_CLOSED_FINDING_STATES: frozenset[str] = frozenset({"rejected_fp", "fixed", "resolved", "closed"})
+
+
+def _norm_symbol(raw: Any) -> str:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.split("(", 1)[0].strip().replace("#", ".").replace("::", ".")
+    parts = [part.strip().casefold() for part in cleaned.split(".") if part.strip()]
+    return ".".join(parts[-2:]) if parts else ""
+
+
+def _canonical_cwe_or_type(finding: Mapping[str, Any]) -> str:
+    cwe_id = finding.get("cwe_id")
+    title = finding.get("title")
+    cwe: str | None = None
+    try:
+        from .blackboard.store import canonical_cwe
+
+        cwe = canonical_cwe(cwe_id, title)
+    except ImportError:
+        cwe = None
+    if cwe:
+        return cwe
+    raw_type = (
+        finding.get("vulnerability_type")
+        or finding.get("vuln_type")
+        or finding.get("type")
+        or finding.get("rule_id")
+        or ""
+    )
+    return re.sub(r"[\W_]+", "_", str(raw_type).casefold()).strip("_")
+
+
+def _finding_canonical_key(finding: Mapping[str, Any]) -> str | tuple[str, str, str]:
+    fp = str(finding.get("fingerprint") or "").strip()
+    if fp:
+        return fp
+    return (
+        _canonical_cwe_or_type(finding),
+        _clean_rel_path(finding.get("file_path")),
+        _norm_symbol(finding.get("symbol_name") or finding.get("symbol")),
+    )
+
+
+def _finding_severity_rank(finding: Mapping[str, Any]) -> int:
+    return _SEVERITY_RANK.get(str(finding.get("severity") or "").strip().lower(), -1)
+
+
+def _is_finding_closed(finding: Mapping[str, Any]) -> bool:
+    for field in ("critic_verdict", "status", "verification_status", "verification_tier"):
+        if str(finding.get(field) or "").strip().lower() in _CLOSED_FINDING_STATES:
+            return True
+    return False
+
+
+def _index_findings(
+    findings: Sequence[Mapping[str, Any]],
+) -> dict[str | tuple[str, str, str], dict[str, Any]]:
+    indexed: dict[str | tuple[str, str, str], dict[str, Any]] = {}
+    for item in findings:
+        key = _finding_canonical_key(item)
+        entry = dict(item)
+        existing = indexed.get(key)
+        if existing is None:
+            indexed[key] = entry
+            continue
+        existing_closed = _is_finding_closed(existing)
+        entry_closed = _is_finding_closed(entry)
+        if (existing_closed and not entry_closed) or (
+            existing_closed == entry_closed
+            and _finding_severity_rank(entry) > _finding_severity_rank(existing)
+        ):
+            indexed[key] = entry
+    return indexed
+
+
+def compare_findings_to_baseline(
+    current_findings: Sequence[Mapping[str, Any]],
+    baseline_findings: Sequence[Mapping[str, Any]],
+    impact_cone: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare current findings against a baseline with optional diff impact-cone classification."""
+    current_map = _index_findings(current_findings)
+    baseline_map = _index_findings(baseline_findings)
+
+    cone_files: set[str] | None = None
+    if isinstance(impact_cone, Mapping):
+        cone_files = set()
+        for field in ("impacted_files", "changed_files"):
+            for raw in impact_cone.get(field) or ():
+                if rel := _clean_rel_path(raw):
+                    cone_files.add(rel)
+
+    new_in_diff: list[dict[str, Any]] = []
+    out_of_cone_new: list[dict[str, Any]] = []
+    fixed_since_baseline: list[dict[str, Any]] = []
+    persistent: list[dict[str, Any]] = []
+    regressed: list[dict[str, Any]] = []
+
+    for key, cur in current_map.items():
+        base = baseline_map.get(key)
+        if base is None:
+            if _is_finding_closed(cur):
+                continue
+            rel = _clean_rel_path(cur.get("file_path"))
+            if cone_files is None or rel in cone_files:
+                new_in_diff.append(cur)
+            else:
+                out_of_cone_new.append(cur)
+            continue
+
+        base_closed = _is_finding_closed(base)
+        cur_closed = _is_finding_closed(cur)
+        if not base_closed and cur_closed:
+            fixed_since_baseline.append(cur)
+            continue
+
+        persistent.append(cur)
+        if base_closed and not cur_closed:
+            regressed.append(cur)
+        elif not base_closed and not cur_closed:
+            base_rank = _finding_severity_rank(base)
+            cur_rank = _finding_severity_rank(cur)
+            if base_rank >= 0 and cur_rank > base_rank:
+                regressed.append(cur)
+
+    for key, base in baseline_map.items():
+        if key not in current_map and not _is_finding_closed(base):
+            fixed_since_baseline.append(base)
+
+    return {
+        "new_in_diff": new_in_diff,
+        "out_of_cone_new": out_of_cone_new,
+        "fixed_since_baseline": fixed_since_baseline,
+        "persistent": persistent,
+        "regressed": regressed,
+        "summary": {
+            "new_in_diff": len(new_in_diff),
+            "out_of_cone_new": len(out_of_cone_new),
+            "fixed_since_baseline": len(fixed_since_baseline),
+            "persistent": len(persistent),
+            "regressed": len(regressed),
+        },
+    }

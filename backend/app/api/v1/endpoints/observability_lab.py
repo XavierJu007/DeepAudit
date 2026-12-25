@@ -19,9 +19,10 @@ from app.services.audit_engine.benchmark_lab import (
     MAX_BENCHMARK_HISTORY,
     MAX_COMPARE_LIMIT,
     BenchmarkAlreadyRunningError,
+    BenchmarkSuite,
     build_model_prompt_comparison,
     list_offline_benchmark_runs,
-    run_offline_benchmark_suite,
+    run_benchmark_suite_locked,
 )
 from app.services.audit_engine.telemetry_analytics import build_task_telemetry_heatmap
 
@@ -149,13 +150,67 @@ class BenchmarkRunSummary(BaseModel):
     all_passed: bool = False
 
 
+class BenchmarkV14StackMetrics(BaseModel):
+    tp: int = 0
+    fn: int = 0
+    tn: int = 0
+    fp: int = 0
+    precision: float = 0.0
+    recall: float = 0.0
+    f1: float = 0.0
+
+
+class BenchmarkV14MatchedTp(BaseModel):
+    id: str
+    stack: str
+    category: str = ""
+    severity: str = ""
+    detector_kind: str = ""
+    file_path: str = ""
+
+
+class BenchmarkV14FalsePositive(BaseModel):
+    id: str
+    stack: str
+    kind: str = ""
+    file_path: str = ""
+    reason: str = ""
+
+
+class BenchmarkV14CorpusMetrics(BaseModel):
+    total_true_positives: int = 0
+    total_negative_controls: int = 0
+    total_truth_probes: int = 0
+    tp: int = 0
+    fn: int = 0
+    tn: int = 0
+    fp: int = 0
+    precision: float = 0.0
+    recall: float = 0.0
+    f1: float = 0.0
+    high_crit_recall: float = 0.0
+    negative_control_fp_rate: float = 0.0
+    truth_conflict_catch_rate: float = 0.0
+    second_order_recall: float = 0.0
+    business_logic_recall: float = 0.0
+    gadget_recall: float = 0.0
+    fullstack_gap_recall: float = 0.0
+    per_stack: dict[str, BenchmarkV14StackMetrics] = Field(default_factory=dict)
+    matched_tps: list[BenchmarkV14MatchedTp] = Field(default_factory=list)
+    missed_tps: list[BenchmarkV14MatchedTp] = Field(default_factory=list)
+    false_positives: list[BenchmarkV14FalsePositive] = Field(default_factory=list)
+    duration_ms: int = 0
+
+
 class BenchmarkRunResponse(BaseModel):
     run_id: str
     created_at: str
+    suite: BenchmarkSuite = "offline"
     status: Literal["passed", "failed"]
     duration_ms: int = 0
-    call_chain: BenchmarkCallChainMetrics
+    call_chain: BenchmarkCallChainMetrics = Field(default_factory=BenchmarkCallChainMetrics)
     smoke_checks: list[BenchmarkSmokeCheckItem] = Field(default_factory=list)
+    v14_corpus: BenchmarkV14CorpusMetrics | None = None
     summary: BenchmarkRunSummary
 
 
@@ -220,11 +275,12 @@ async def get_task_telemetry_heatmap(
     response_model=BenchmarkRunsListResponse,
 )
 async def get_benchmark_lab_runs(
+    suite: BenchmarkSuite | None = Query(default=None),
     current_user: User = Depends(deps.get_current_user),
 ) -> BenchmarkRunsListResponse:
     """Return persisted offline benchmark run history (Mode A)."""
     del current_user
-    payload = await asyncio.to_thread(list_offline_benchmark_runs)
+    payload = await asyncio.to_thread(list_offline_benchmark_runs, suite=suite)
     return BenchmarkRunsListResponse.model_validate(payload)
 
 
@@ -233,12 +289,13 @@ async def get_benchmark_lab_runs(
     response_model=BenchmarkRunResponse,
 )
 async def trigger_offline_benchmark(
+    suite: BenchmarkSuite = Query(default="offline"),
     current_user: User = Depends(deps.get_current_user),
 ) -> BenchmarkRunResponse:
     """Trigger the deterministic offline benchmark suite (Mode A; HTTP 409 if already running)."""
     del current_user
     try:
-        payload = await run_offline_benchmark_suite()
+        payload = await run_benchmark_suite_locked(suite=suite)
     except BenchmarkAlreadyRunningError as exc:
         raise HTTPException(status_code=409, detail="离线基准评测正在运行中，请稍候") from exc
     return BenchmarkRunResponse.model_validate(payload)

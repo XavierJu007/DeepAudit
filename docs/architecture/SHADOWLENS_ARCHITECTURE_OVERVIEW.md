@@ -1,6 +1,6 @@
-# ShadowLens v13 系统架构与技术全景导读
+# ShadowLens v14 系统架构与技术全景导读
 
-本文是 **ShadowLens v13（基于 AGPL-3.0 协议二开自 DeepAudit，含 Wave 11A–11D、Wave 12A–12C 与 Wave 13A–13C 全套演进）** 的当前架构梳理与源码阅读指南，覆盖 AGPL-3.0 双仓隔离与私仓扩展/发现毕业闭环、Agent v2 六阶段流水线与 `skipped_scope`/`slice_audit_memory` 切片调度、7 角色多模型路由（含 `reproducer` 盲测角色）与高危双 Critic 共识、`ProjectSecurityMemory` 跨版本函数/切片安全记忆与同文件 Critic 批量合审、交互式安全研判工作台、业务逻辑/IDOR 差分分析与可达性 SCA 及攻击面漂移、3 层防代码提示词投毒与沙箱防逃逸硬化、带标签全生命周期 Docker 沙箱/网络 GC、`Hybrid Joern` CPG 混合深挖与跨服务/2-Step 鉴权 PoC 合成、受控隔离实境应用栈（`ManagedLiveStack`）与零源码盲测复现预言机（`BlindReproducer`）及误报根因消除门禁、零迁移成本遥测热力图与双模 Benchmark Lab、MCP 11 工具白名单 / `shadowlens_cli` / PR Audit Bot，以及真实 Wave 11D / 12C / 13A–13C 端到端实测对照成绩单。
+本文是 **ShadowLens v14（基于 AGPL-3.0 协议二开自 DeepAudit，含 Wave 11A–11D、Wave 12A–12C、Wave 13A–13C 与 Wave 14A–14D 全套演进）** 的当前架构梳理与源码阅读指南，覆盖 AGPL-3.0 双仓隔离与私仓扩展/发现毕业闭环、Agent v2 六阶段流水线与 `skipped_scope`/`slice_audit_memory` 切片调度、7 角色多模型路由（含 `reproducer` 盲测角色）与自适应分层路由（`tier_llms`）、高危双 Critic 共识、`ProjectSecurityMemory` 跨版本函数/切片/`triage_memories` 安全记忆与同文件 Critic 批量合审、交互式安全研判工作台、确定性框架真值层（`framework_truth.py`）、零容忍确认门禁与 `static_hypothesis` 复合链、Turn-1 稠密预取与基线差分对比、二阶存储桥接/深度业务逻辑/Gadget 可达性 SCA/全栈分析、3 层防代码提示词投毒与沙箱防逃逸硬化、带标签全生命周期 Docker 沙箱/网络 GC、`Hybrid Joern` CPG 混合深挖与跨服务/2-Step 鉴权 PoC 合成、受控隔离实境应用栈（`ManagedLiveStack`，含非侵入多角色会话预置）与零源码/多角色会话感知盲测复现预言机（`BlindReproducer` + 复合链动态验证 + `live_authz_prober.py` + `patch_auto_verifier.py`）、四栈 CVE 语料基准（`v14_cve_corpus`）与私有规则蒸馏（`rule_distiller.py` -> `packs/private/distilled_rules/`）、零迁移成本遥测热力图与双模 Benchmark Lab、MCP 11 工具白名单 / `shadowlens_cli` / PR Audit Bot，以及真实 Wave 11D / 12C / 13A–13C 端到端实测对照成绩单。
 
 > 扩展协议字段与 Sidecar 契约细节请参见 [extension-protocol.md](extension-protocol.md)；Docker 沙箱镜像构建、Joern `deep-latest` 与隔离说明请参见 [docker/sandbox/README.md](../../docker/sandbox/README.md)；最小权限 Docker Socket 代理硬化部署见 [docker-compose.hardened.yml](../../docker-compose.hardened.yml)；上游 DeepAudit v4.0.0 基线文档见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
 
@@ -636,6 +636,85 @@ flowchart TD
 
 ---
 
+## 6.8 ShadowLens v14：框架真值层、零容忍确认门禁、深度静态/全栈分析、多角色实弹验证与规则蒸馏闭环（Wave 14A–14D）
+
+v14 围绕“**确定性框架真值约束、零虚报确认状态机、全栈/二阶/深层业务逻辑覆盖、非侵入多角色实弹验证与人机闭环进化**”推进四个波次（零新增 Alembic 迁移，延续 `017_system_settings` 单头）：
+
+```mermaid
+flowchart TD
+    subgraph W14A["Wave 14A: 真值层、零容忍门禁与调度"]
+        FT["framework_truth.py (配置/过滤链/MyBatis SQL/HMAC 摘要)"]
+        PF["evidence_prefetch.py (Turn-1 稠密预取 + 惰性脱敏)"]
+        TR["pipeline.py (build_adaptive_tier_llms / select_adaptive_role_llm)"]
+        DIFF["impact_cone.py (compare_findings_to_baseline)"]
+        GATE["零容忍确认门禁 (HardGate + _refresh_live_confirmation_gate + static_hypothesis 链)"]
+        FT --> PF
+        FT --> GATE
+        TR --> GATE
+        DIFF --> GATE
+    end
+
+    subgraph W14B["Wave 14B: 确定性深度分析器"]
+        SO["second_order_bridge.py (SQL/Redis/文件二阶链 + ServerOnlyStorageFact)"]
+        BL["business_logic_analyzer.py (批量赋值/竞态/状态机/数值篡改)"]
+        GS["reachable_sca.py (多生态依赖解析 + Gadget 入口可达性)"]
+        FS["fullstack_analyzer.py (React/Vue/TS/JS 鉴权缺口与客户端 Sink)"]
+    end
+
+    subgraph W14C["Wave 14C: 多角色实弹验证与自动补丁门禁"]
+        MS["live_stack_deployer.py (非侵入容器覆写 + provision_multirole_sessions)"]
+        AZ["live_authz_prober.py (MultiRoleSessionJar + probe_live_authz_matrix)"]
+        BR["blind_reproducer.py (会话感知盲测 + run_composite_chain_live_verification)"]
+        PV["patch_auto_verifier.py (隔离 Docker 补丁前后对比验证)"]
+        MS --> AZ
+        MS --> BR
+        BR --> PV
+    end
+
+    subgraph W14D["Wave 14D: 基准语料、记忆进化与 UI"]
+        CORP["v14_cve_corpus (4 栈 / 20 TP / 14 负对照 / 5 真值探针)"]
+        MEM["ProjectSecurityMemory (triage_memories 表与摘要注入)"]
+        DIST["rule_distiller.py (packs/private/distilled_rules/*.yml)"]
+        UI["前端 v14 视图 (StageBaseline / Execution / Verification / Findings / BenchmarkLab)"]
+        CORP --> UI
+        MEM --> UI
+        DIST --> UI
+    end
+
+    W14A --> W14B --> W14C --> W14D
+```
+
+### 6.8.1 框架真值层、零容忍确认门禁、稠密预取与自适应路由（Wave 14A）
+- **确定性框架真值层（[framework_truth.py](../../backend/app/services/audit_engine/framework_truth.py)）**：纯标准库 + PyYAML 零内部依赖模块（守护 `audit_engine` 零循环导入不变量），跨 Java/Python/Go/Node-TS 提取 `ConfigFact`、全局鉴权 `FilterRule`、`anonymous_paths`、功能/防御开关与 MyBatis `SqlBindingSite`（区分 `interpolated` `${}` 与 `parameterized` `#{}`）。敏感凭据绝不明文落盘或回显，凭据对比使用单事实加盐 HMAC-SHA256 摘要。`HardGateValidator`（[hard_gate.py](../../backend/app/services/audit_engine/blackboard/hard_gate.py)）注入 `framework_truth` 后自动执行 `check_finding_against_truth()`，拦截 `credential_mismatch`、`catch_all_auth_contradiction`、`default_disabled_high_claim` 与 `config_value_mismatch` 冲突；`format_truth_prompt_digest()` 生成有界提示词摘要。
+- **零容忍确认门禁与 `static_hypothesis` 复合链（[orchestrator.py](../../backend/app/services/audit_engine/agents/orchestrator.py) + [persistence.py](../../backend/app/services/audit_engine/persistence.py) + [attack_chain_composer.py](../../backend/app/services/audit_engine/attack_chain_composer.py)）**：`_refresh_live_confirmation_gate()` 维护 `repo_stats["live_confirmation_gate"]`（含 `live_confirmed_count`、`high_critical_needs_review_count`、`live_confirmed_chains_count`、`static_hypothesis_chains_count` 及逐条 `finding_states` / `finding_is_verified`），并由 `persistence.py` 在落库时同步写入 `is_verified` 与 `confirmation_state`。`compose_attack_chains()` 自动剔除 `unreproducible` 与真值冲突发现、拦截由 `low`/`info` 成员抬升为 `high`/`critical` 的复合链，并将未经实弹验证的复合链统一标注为 `verification_status="static_hypothesis"`；`is_chain_live_confirmed()` 仅当 `live_verified is True` 且 `verification_status == "confirmed"` 时返回真。
+- **Turn-1 稠密预取与循环依赖修复（[evidence_prefetch.py](../../backend/app/services/audit_engine/evidence_prefetch.py)）**：`build_slice_prefetch_packet()` 在既有调用链/摘要/信号提示之外，增量注入脱敏后的 `relevant_config_facts`、`active_guards`、`route_authz_rows` 与 `direct_callee_snippets`（含目标 Java Mapper 关联的 MyBatis XML 语句块，优先置顶含 `${` 的片段并严格限制路径越界与大小）。针对冷启动循环依赖（`orchestrator -> evidence_prefetch -> vuln_db -> extensions -> pipeline -> runtime.loop -> evidence_prefetch`），已移除顶层 `redact_secret_text` 导入并收口为函数内惰性导入辅助函数 `_redact_text()`，恢复 `import app.services.audit_engine.agents.orchestrator` 冷启动零报错。
+- **自适应 LLM 分层路由与基线差分对比（[pipeline.py](../../backend/app/services/audit_engine/pipeline.py) + [impact_cone.py](../../backend/app/services/audit_engine/impact_cone.py)）**：`build_adaptive_tier_llms()` 与 `select_adaptive_role_llm()` 按切片优先级/类型、调用跳数、严重度与 Critic 分歧度在分层模型实例间自适应路由（未配置时安全回退默认网关，兼容既有角色覆盖）；`compare_findings_to_baseline()` 将当前发现与历史基线归类为差分桶，支撑跨轮次回归追踪。
+
+### 6.8.2 二阶存储桥接、深度业务逻辑、Gadget 可达性 SCA 与全栈分析（Wave 14B）
+- **二阶存储桥接（[second_order_bridge.py](../../backend/app/services/audit_engine/second_order_bridge.py)）**：零内部依赖纯标准库分析器，`build_second_order_bridges()` 覆盖 SQL（Java MyBatis XML / JPA / JdbcTemplate、Python SQLAlchemy / Django ORM / 原始 SQL、Go GORM / `database/sql`、Node/TS Prisma / Knex / TypeORM / Sequelize / 原始 SQL）、Redis 与本地文件/上传存储，仅当写入端外部可达且 `(storage_kind, target_name)` 归一化匹配危险读取 Sink 时构建 `SecondOrderChain`；若敏感存储仅存在服务端内部写入端，则输出 `ServerOnlyStorageFact` 并回灌提示词抑制二阶误报。
+- **深度业务逻辑分析（[business_logic_analyzer.py](../../backend/app/services/audit_engine/business_logic_analyzer.py)）**：在既有 IDOR/权限差分基础上扩展四类确定性检测——批量赋值（`_detect_mass_assignment`）、竞态/TOCTOU（`_detect_race_condition_toctou`）、状态机跃迁跳过（`_detect_state_machine_skip`，识别 Mongo 过滤守卫）与数值篡改（`_detect_numeric_tampering`，结合模型校验与边界检查），并通过 `build_business_logic_slice_seeds()` 生成高优先级审计切片种子。
+- **Gadget 可达性 SCA（[reachable_sca.py](../../backend/app/services/audit_engine/reachable_sca.py)）**：`analyze_gadget_reachability()` 统一解析 `pom.xml`、Gradle lockfile、`go.mod`/`go.sum`、`package.json`/`package-lock.json`/`pnpm-lock.yaml`/`yarn.lock` 与 `requirements.txt`/TOML lockfile 依赖清单，结合导入前缀/别名与入口可达范围匹配源码中的高危反序列化/表达式/命令执行 Gadget Sink 与 SAST 信号。
+- **全栈缺口分析（[fullstack_analyzer.py](../../backend/app/services/audit_engine/fullstack_analyzer.py)）**：零内部依赖纯标准库分析器，`analyze_fullstack_gaps()` 安全扫描 React/Vue/TS/JS 前端源码，交叉比对 `route_matrix` 识别“仅前端守卫（`frontend_only_authz_gaps`）”及 DOM/原型链客户端 Sink，`build_fullstack_slice_seeds()` 输出待深挖切片种子。
+
+### 6.8.3 多角色实弹鉴权、非侵入容器会话与自动补丁验证（Wave 14C）
+- **非侵入容器覆写与多角色会话预置（[sandbox/live_stack_deployer.py](../../backend/app/services/audit_engine/sandbox/live_stack_deployer.py)）**：`_extract_framework_runtime_overrides()` 依据 `framework_truth` 派生仅作用于一次性 `ManagedLiveStack` 容器内的 JVM/环境变量测试覆写（**绝不修改宿主机仓库文件，也不作用于 `external_staging`**）；`provision_multirole_sessions()` 面向隔离栈执行 HTTP 登录/注册与受控 MySQL 测试账号预置，构建多角色会话。
+- **实时多角色鉴权探测器（[live_authz_prober.py](../../backend/app/services/audit_engine/live_authz_prober.py)）**：`MultiRoleSessionJar` 隔离管理 `STANDARD_ROLES`（`unauth` / `user_a` / `user_b` / `admin`）内存态凭据并在 `to_public_dict()` 中全量脱敏；`probe_live_authz_matrix()` 对 `route_matrix` 路由执行差分探测并输出 `findings`、`guarded_routes`、`skipped_routes` 与 `inconclusive_routes`。
+- **会话感知盲测与复合攻击链实弹验证（[blind_reproducer.py](../../backend/app/services/audit_engine/blind_reproducer.py)）**：零源码盲测工具链支持向指定会话角色注入鉴权头/Cookie 且全链路擦除会话秘密；新增 `run_composite_chain_live_verification()` 与 `_ChainStateTransport`，按步骤提取/代换运行时 JSON 状态并在所有必需步骤均实弹正证成功后将副本晋升为 `verification_status="confirmed"`、`live_verified=True`（否则维持 `"static_hypothesis"`，不篡改入参）。对应按需 API：`POST /api/v1/agent-tasks/{task_id}/chains/{chain_id}/verify-live`（[agent_tasks.py](../../backend/app/api/v1/endpoints/agent_tasks.py)）。
+- **高危实弹发现自动补丁验证（[patch_auto_verifier.py](../../backend/app/services/audit_engine/patch_auto_verifier.py)）**：复用 [patch_verification_service.py](../../backend/app/services/patch_verification_service.py) 的 hardened 补丁解析、路径隔离、日志脱敏与无网非 root（`uid=65534`、`cap_drop=["ALL"]`、`no-new-privileges:true`）容器原语，`verify_single_finding_patch()` / `auto_verify_top_patches()` 针对 `tier_a_live_verified` / `tier_a_poc` 的 `critical`/`high` 发现输出 `patch_verified`、`still_vulnerable`、`tests_failed`、`patch_apply_error`、`patch_failed` 或 `skipped`。对应按需 API：`POST /api/v1/agent-tasks/{task_id}/findings/{finding_id}/verify-patch`。
+
+### 6.8.4 四栈 CVE 语料基准、HITL 安全记忆、规则蒸馏与前端 v14 视图（Wave 14D）
+- **四栈合成 CVE 与负对照语料基准（[benchmark_lab.py](../../backend/app/services/audit_engine/benchmark_lab.py) + [ground_truth.json](../../backend/tests/fixtures/v14_cve_corpus/ground_truth.json)）**：内置 `v14_cve_corpus`（`go_gin_gorm`、`java_spring_shiro`、`node_express_vue`、`python_fastapi_sqla` 四栈，共 **20 个正样本**、**14 个负对照**与 **5 个真值探针**，零真实凭据）；`run_v14_cve_corpus_benchmark()` 计算精确率/召回率/F1/高危召回率/负对照误报率/真值冲突捕获率及各专项召回率，[observability_lab.py](../../backend/app/api/v1/endpoints/observability_lab.py) 为 `/api/v1/benchmark-lab/run-offline` 与 `/runs` 扩展 `suite`（`offline` / `v14_cve_corpus` / `all`）查询参数与 `BenchmarkV14CorpusMetrics` 响应结构。
+- **HITL 研判记忆 `triage_memories`（[project_security_memory.py](../../backend/app/services/audit_engine/project_security_memory.py)）**：在既有函数/切片记忆库中新增 `triage_memories` 表，提供 `record_triage_feedback()`、`list_project_triage_memories()`、`match_triage_memory()` 与 `format_triage_memory_digest()`，并在 [agent_tasks.py](../../backend/app/api/v1/endpoints/agent_tasks.py) 暴露 `GET /api/v1/agent-tasks/{task_id}/security-memory` 只读查询接口。
+- **私有包规则蒸馏（[rule_distiller.py](../../backend/app/services/audit_engine/rule_distiller.py)）**：`distill_finding_to_private_pack()` 将人工研判发现蒸馏为隔离 YAML 规则（`confirmed` -> `ast_grep` 规则；`false_positive` -> `defense_suppression` 规则），强制路径穿越拦截、无符号链接跟随写入（`_write_no_follow`）与文本脱敏，落盘至 `.gitignore` 已排除的 `packs/private/distilled_rules/<rule_id>.yml`；对应 API：`POST /api/v1/agent-tasks/{task_id}/findings/{finding_id}/distill-rule`。
+- **前端 v14 可视化工作台**：
+  - [StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx)：增量渲染 `live_confirmation_gate`、`framework_truth`、`live_authz_probe`、`second_order_bridges`、`gadget_reachability` 与 `fullstack_gaps` 可折叠面板（旧任务缺字段时优雅隐藏）；
+  - [StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)：增加复合攻击链实时验证状态面板（`live_verified` / `static_hypothesis`）与触发按钮；
+  - [VerificationPacketCard.tsx](../../frontend/src/pages/AgentAudit/components/VerificationPacketCard.tsx)：展示 `data-confirmation-state` 确认态及自动补丁验证条（`patch_verified` / `still_vulnerable` / `tests_failed` / `patch_apply_error` / `patch_failed` / `skipped`）；
+  - [FindingsPanel.tsx](../../frontend/src/pages/AgentAudit/components/FindingsPanel.tsx)：支持结构化研判原因（误报/确证分组）、备注与一键“蒸馏至私有包”；
+  - [BenchmarkLab.tsx](../../frontend/src/pages/BenchmarkLab.tsx)：新增 `offline` / `v14_cve_corpus` / `all` 套件切换器与四栈 CVE 评分卡。
+
+---
+
 ## 7. 代码仓库分层导读与核心模块索引
 
 ### 后端核心模块（`backend/app/` 与 `docker/sandbox/`）
@@ -663,6 +742,10 @@ flowchart TD
 | v12 遥测与基准实验室 | [telemetry_analytics.py](../../backend/app/services/audit_engine/telemetry_analytics.py)、[benchmark_lab.py](../../backend/app/services/audit_engine/benchmark_lab.py)、[observability_lab.py](../../backend/app/api/v1/endpoints/observability_lab.py) | 零迁移任务成本/慢工具遥测热力图 API、单飞离线基准套件与严格 RBAC 历史 A/B 对比 API |
 | v13 实境栈与盲测预言机 | [sandbox/live_stack_deployer.py](../../backend/app/services/audit_engine/sandbox/live_stack_deployer.py)、[blind_reproducer.py](../../backend/app/services/audit_engine/blind_reproducer.py)、[test_v13_live_stack_deployer.py](../../backend/tests/audit_engine/test_v13_live_stack_deployer.py)、[test_v13_blind_reproducer.py](../../backend/tests/audit_engine/test_v13_blind_reproducer.py) | 隔离 `internal=True` 多栈部署器、锁定同源 `probe_http`、零源码 2-Tool 盲测循环、Fernet 凭据加密、可观测效应门禁与单次补全重试 |
 | v13 误报根因消除门禁 | [agents/prompts.py](../../backend/app/services/audit_engine/agents/prompts.py)、[tools/submissions.py](../../backend/app/services/audit_engine/tools/submissions.py)、[grounding.py](../../backend/app/services/audit_engine/grounding.py)、[test_v13_fp_root_cause_gates.py](../../backend/tests/audit_engine/test_v13_fp_root_cause_gates.py) | 全局过滤链/配置实值 Critic 约束、`tier_b_script` 自动 `framework_caveat` 标注、卫生配置 CWE 限级（`is_hygiene_config_cwe`）与 Shiro/Spring 鉴权模式索引 |
+| v14A 真值层、门禁与路由 | [framework_truth.py](../../backend/app/services/audit_engine/framework_truth.py)、[blackboard/hard_gate.py](../../backend/app/services/audit_engine/blackboard/hard_gate.py)、[evidence_prefetch.py](../../backend/app/services/audit_engine/evidence_prefetch.py)、[pipeline.py](../../backend/app/services/audit_engine/pipeline.py)、[impact_cone.py](../../backend/app/services/audit_engine/impact_cone.py) | 零依赖框架真值与 HMAC 凭据摘要、零容忍确认门禁与 `static_hypothesis` 链、Turn-1 稠密预取与惰性脱敏修复循环导入、自适应 `tier_llms` 路由与基线差分 |
+| v14B 确定性深度分析器 | [second_order_bridge.py](../../backend/app/services/audit_engine/second_order_bridge.py)、[business_logic_analyzer.py](../../backend/app/services/audit_engine/business_logic_analyzer.py)、[reachable_sca.py](../../backend/app/services/audit_engine/reachable_sca.py)、[fullstack_analyzer.py](../../backend/app/services/audit_engine/fullstack_analyzer.py) | SQL/Redis/文件二阶存储桥接与 `ServerOnlyStorageFact`、批量赋值/TOCTOU/状态机/数值篡改、多生态 Gadget 可达性 SCA、React/Vue/TS/JS 全栈缺口与切片种子 |
+| v14C 多角色实弹与补丁验证 | [live_authz_prober.py](../../backend/app/services/audit_engine/live_authz_prober.py)、[sandbox/live_stack_deployer.py](../../backend/app/services/audit_engine/sandbox/live_stack_deployer.py)、[blind_reproducer.py](../../backend/app/services/audit_engine/blind_reproducer.py)、[patch_auto_verifier.py](../../backend/app/services/audit_engine/patch_auto_verifier.py) | `MultiRoleSessionJar` 4 角色鉴权差分探测、非侵入容器覆写与会话预置、会话感知盲测与复合链状态传递实弹验证、隔离 Docker 高危补丁自动验证 |
+| v14D 语料基准、记忆与蒸馏 | [benchmark_lab.py](../../backend/app/services/audit_engine/benchmark_lab.py)、[ground_truth.json](../../backend/tests/fixtures/v14_cve_corpus/ground_truth.json)、[project_security_memory.py](../../backend/app/services/audit_engine/project_security_memory.py)、[rule_distiller.py](../../backend/app/services/audit_engine/rule_distiller.py) | 4 栈/20 TP/14 负对照/5 探针 `v14_cve_corpus`、`triage_memories` HITL 记忆与查询 API、隔离私有包 YAML 规则蒸馏（`packs/private/distilled_rules/`） |
 | 自动化 | [automation.py](../../backend/app/api/v1/endpoints/automation.py)、[schedule_service.py](../../backend/app/services/schedule_service.py)、[webhook_service.py](../../backend/app/services/webhook_service.py) | HMAC Webhook、定时任务扫描与调度循环 |
 
 ### 前端核心模块（`frontend/src/`）
@@ -673,6 +756,7 @@ flowchart TD
 | v11 研判工坊与漂移 | [SourceCodeDrawer.tsx](../../frontend/src/pages/AgentAudit/components/SourceCodeDrawer.tsx)、[AuditCopilotDrawer.tsx](../../frontend/src/pages/AgentAudit/components/AuditCopilotDrawer.tsx)、[PocReplayWorkshop.tsx](../../frontend/src/pages/AgentAudit/components/PocReplayWorkshop.tsx)、[VariantSweepDialog.tsx](../../frontend/src/pages/AgentAudit/components/VariantSweepDialog.tsx)、[AttackSurfaceDriftPanel.tsx](../../frontend/src/pages/AgentAudit/components/AttackSurfaceDriftPanel.tsx)、[RoleModelRoutingCard.tsx](../../frontend/src/components/settings/RoleModelRoutingCard.tsx) | 源码高亮抽屉、多轮 Copilot 抽屉、沙箱/HTTP 重放与回归 PR 包工坊、变体狩猎弹窗、跨轮次攻击面漂移面板与多角色模型路由配置 |
 | v12 遥测、基准与运维 | [TelemetryHeatmapPanel.tsx](../../frontend/src/pages/AgentAudit/components/TelemetryHeatmapPanel.tsx)、[BenchmarkLab.tsx](../../frontend/src/pages/BenchmarkLab.tsx)、[EngineDoctorPanel.tsx](../../frontend/src/components/system/EngineDoctorPanel.tsx)、[shared/api/observabilityLab.ts](../../frontend/src/shared/api/observabilityLab.ts) | 懒加载成本/慢工具热力图面板、`/benchmark-lab` 双模实验室页面、托管容器/卷/网络计数与一键 GC 清理 CTA |
 | v13 实境盲测与诚实分层 | [CreateAgentTaskDialog.tsx](../../frontend/src/components/agent/CreateAgentTaskDialog.tsx)、[VerificationPacketCard.tsx](../../frontend/src/pages/AgentAudit/components/VerificationPacketCard.tsx)、[workbench.ts](../../frontend/src/pages/AgentAudit/workbench.ts)、[shared/api/systemHealth.ts](../../frontend/src/shared/api/systemHealth.ts)、[v13BlindRepro.test.tsx](../../frontend/src/pages/AgentAudit/__tests__/v13BlindRepro.test.tsx) | 任务级实境盲测折叠配置、`tier_a_live_verified`/`unreproducible`/`report_incomplete` 状态条、`tier_b_script` `framework_caveat` 提示、脱敏 HTTP 交互回放器与按需盲测弹窗 |
+| v14 真值、复合链、蒸馏与语料评分卡 | [StageBaselineView.tsx](../../frontend/src/pages/AgentAudit/components/StageBaselineView.tsx)、[StageExecutionViews.tsx](../../frontend/src/pages/AgentAudit/components/StageExecutionViews.tsx)、[VerificationPacketCard.tsx](../../frontend/src/pages/AgentAudit/components/VerificationPacketCard.tsx)、[FindingsPanel.tsx](../../frontend/src/pages/AgentAudit/components/FindingsPanel.tsx)、[BenchmarkLab.tsx](../../frontend/src/pages/BenchmarkLab.tsx)、[v14Capabilities.test.tsx](../../frontend/src/pages/AgentAudit/__tests__/v14Capabilities.test.tsx) | v14 确定性基线面板、复合链实时验证状态、确认态与自动补丁验证条、结构化研判原因与私有规则蒸馏、`v14_cve_corpus` 套件切换与评分卡 |
 | 验证与调试视图 | [VerificationPacketCard.tsx](../../frontend/src/pages/AgentAudit/components/VerificationPacketCard.tsx)、[components/](../../frontend/src/pages/AgentAudit/components/) | 实弹盲测/沙箱实证/静态模板分流展示与 `sandbox_provenance`、`AttackPathGraph`、`LiveTrace`、`FindingsPanel`、`SurfacePanel`、`SignalsPanel`、`SteeringBar`、`ReportExportDialog` |
 | 状态与流同步 | [hooks/useAgentAuditState.ts](../../frontend/src/pages/AgentAudit/hooks/useAgentAuditState.ts) | REST 分页拉取、SSE 订阅补齐、focus/visibility 与 10s 轮询自愈、`run_started_at` 重连 |
 | 新建任务表单 | [CreateAgentTaskDialog.tsx](../../frontend/src/components/agent/CreateAgentTaskDialog.tsx)、[AgentEngineOptions.tsx](../../frontend/src/components/agent/AgentEngineOptions.tsx) | 审计深度、预设提示词模板、实境盲测配置、默认 `concurrency=2` / `budget=0` / `timeout=0` / `autoResume=true` |
@@ -769,6 +853,25 @@ cd backend && DOCKER_HOST=unix:///Users/6wyndoiin/.docker/run/docker.sock ./.ven
 
 # 8. 手动体检并回收孤儿托管沙箱容器/卷/网络（严格跳过未标记资源与活跃任务）
 python3 scripts/shadowlens_cli.py doctor --local --cleanup-sandboxes
+
+# 9. v14 冷启动无循环检查与 Wave 14A–14D 核心回归测试
+cd backend && ./.venv/bin/python -c "import app.services.audit_engine.agents.orchestrator; print('COLD IMPORT OK')" && \
+  ./.venv/bin/pytest -v \
+    tests/audit_engine/test_v14_framework_truth.py \
+    tests/audit_engine/test_v14_zero_tolerance_gates.py \
+    tests/audit_engine/test_v14_prefetch_router_and_diff.py \
+    tests/audit_engine/test_v14_second_order_bridge.py \
+    tests/audit_engine/test_v14_bizlogic_deep.py \
+    tests/audit_engine/test_v14_gadget_sca.py \
+    tests/audit_engine/test_v14_fullstack_analyzer.py \
+    tests/audit_engine/test_v14_live_multirole_prober.py \
+    tests/audit_engine/test_v14_chain_and_patch_verifier.py \
+    tests/audit_engine/test_v14_cve_benchmark.py \
+    tests/audit_engine/test_v14_hitl_memory_and_distill.py \
+    tests/audit_engine/test_v14_wave14a_integration.py \
+    tests/audit_engine/test_v14_wave14b_integration.py \
+    tests/audit_engine/test_v14_wave14cd_integration.py \
+    tests/audit_engine/test_module_architecture_invariants.py
 ```
 
 ---

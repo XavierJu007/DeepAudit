@@ -1,5 +1,6 @@
 """Deterministic work allocation over the complete Layer A index and scanner inventory."""
 
+import re
 from collections import defaultdict, deque
 from collections.abc import Collection, Iterable
 from pathlib import PurePosixPath
@@ -18,6 +19,29 @@ QUICK_FILES_PER_SLICE = 6
 MAX_SIGNALS_PER_SLICE = 30
 MAX_VARIANT_SLICES = 8
 MAX_CALL_CHAIN_SLICES = 20
+MAX_SECOND_ORDER_SLICES = 20
+MAX_BUSINESS_LOGIC_SLICES = 20
+MAX_FULLSTACK_SLICES = 20
+MAX_UTILITY_DEMO_SLICES_STANDARD = 2
+_ALLOWED_SLICE_TYPES = frozenset(
+    {
+        "sast_cluster",
+        "entrypoint_module",
+        "sink_family",
+        "variant_expansion",
+        "call_chain",
+        "second_order",
+        "business_logic",
+    }
+)
+_FULLSTACK_KIND_TO_SLICE_TYPE = {
+    "frontend_only_authz_gap": "business_logic",
+    "stored_dom_xss_candidate": "second_order",
+}
+_UTILITY_DEMO_DIRS = frozenset(
+    {"demo", "demos", "example", "examples", "sample", "samples", "util", "utils"}
+)
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^a-zA-Z0-9]+")
 _FAMILIES = {
     "sql": "sql",
     "exec": "exec",
@@ -213,6 +237,14 @@ def _recon_priorities(
     return p0_files, p1_files, ep_hints
 
 
+def _is_utility_or_demo_path(path: str) -> bool:
+    posix = PurePosixPath(path)
+    if any(part.lower() in _UTILITY_DEMO_DIRS for part in posix.parts[:-1]):
+        return True
+    tokens = {tok.lower() for tok in _CAMEL_SPLIT_RE.split(posix.stem) if tok}
+    return bool(tokens & _UTILITY_DEMO_DIRS)
+
+
 def _boost_rank(rank: str, files: Iterable[str], p0_files: set[str], p1_files: set[str]) -> str:
     for path in files:
         if path in p0_files:
@@ -242,7 +274,14 @@ class RiskWeightedSlicer:
         recon_model: dict | None = None,
         call_chains: Iterable[object] | None = None,
         coverage_ledger: object | None = None,
+        truth_anomalies: Collection[str] = (),
+        second_order_seeds: Iterable[dict] = (),
+        business_logic_seeds: Iterable[dict] = (),
+        fullstack_seeds: Iterable[dict] = (),
     ) -> list[AuditSlice]:
+        second_order_seed_list = list(second_order_seeds or ())
+        business_logic_seed_list = list(business_logic_seeds or ())
+        fullstack_seed_list = list(fullstack_seeds or ())
         repo = index.get_repo_map(max_depth=0, top_risk_limit=maxsize)
         indexed = (
             index.file_paths()
@@ -251,6 +290,10 @@ class RiskWeightedSlicer:
             or recon_model is not None
             or call_chains is not None
             or coverage_ledger is not None
+            or bool(truth_anomalies)
+            or bool(second_order_seed_list)
+            or bool(business_logic_seed_list)
+            or bool(fullstack_seed_list)
             else set()
         )
         required = indexed.intersection(target_files or ())
@@ -261,6 +304,19 @@ class RiskWeightedSlicer:
                 and path not in required
                 and bool(coverage_ledger.is_skippable(path))
             )
+
+        truth_files: set[str] = set()
+        for raw in truth_anomalies:
+            try:
+                norm = workspace_path(str(raw))
+            except ValueError:
+                continue
+            if (
+                norm in indexed
+                and not _is_skippable(norm)
+                and (norm in required or not TEST_PATH.search(norm))
+            ):
+                truth_files.add(norm)
 
         risk = {
             f.file_path: f
@@ -318,6 +374,7 @@ class RiskWeightedSlicer:
         recon_p0, recon_p1, recon_hints = _recon_priorities(
             recon_model, non_test_sources | required if recon_model is not None else indexed
         )
+        p0_boost_files = recon_p0 | truth_files
         for path, hints in recon_hints.items():
             existing_hints = set(entries[path])
             for hint in hints:
@@ -334,7 +391,7 @@ class RiskWeightedSlicer:
                         slice_id=slice_id or _key(kind, title, *files),
                         slice_type=kind,
                         title=title,
-                        priority=_boost_rank(rank, files, recon_p0, recon_p1),
+                        priority=_boost_rank(rank, files, p0_boost_files, recon_p1),
                         target_files=files,
                         entry_points=sorted(set(hints)),
                     )
@@ -466,9 +523,149 @@ class RiskWeightedSlicer:
                 kept_chain_sets.append((file_set, sl))
                 call_chain_slices.append(sl)
 
+        # Synthesize dedicated P0/P1 Wave 14B slices (kept intact and never coalesced).
+        wave14b_slices: list[AuditSlice] = []
+        if (
+            second_order_seed_list or business_logic_seed_list or fullstack_seed_list
+        ) and self.audit_profile != "quick":
+
+            def _build_seed_slices(
+                raw_seeds: list[dict],
+                *,
+                source_tag: str,
+                forced_slice_type: str | None,
+                limit: int,
+            ) -> list[AuditSlice]:
+                merged_by_key: dict[tuple[str, tuple[str, ...]], AuditSlice] = {}
+                for seed in raw_seeds:
+                    if not isinstance(seed, dict):
+                        continue
+                    valid_files: list[str] = []
+                    for raw in seed.get("target_files") or ():
+                        try:
+                            norm = workspace_path(str(raw))
+                        except ValueError:
+                            continue
+                        if (
+                            norm in indexed
+                            and not _is_skippable(norm)
+                            and (norm in required or not TEST_PATH.search(norm))
+                            and norm not in valid_files
+                        ):
+                            valid_files.append(norm)
+                    if not valid_files:
+                        continue
+                    sorted_files = sorted(valid_files)
+                    if forced_slice_type is not None:
+                        slice_type = forced_slice_type
+                    else:
+                        kind = str(seed.get("kind") or "").strip()
+                        candidate_type = str(seed.get("slice_type") or "").strip()
+                        slice_type = _FULLSTACK_KIND_TO_SLICE_TYPE.get(
+                            kind,
+                            candidate_type
+                            if candidate_type in _ALLOWED_SLICE_TYPES
+                            else "sink_family",
+                        )
+                    raw_prio = str(seed.get("priority") or "").strip().upper()
+                    if raw_prio not in {"P0", "P1"}:
+                        conf = str(seed.get("confidence") or "").strip().lower()
+                        raw_prio = "P0" if conf == "high" else "P1"
+                    rank = _boost_rank(raw_prio, sorted_files, p0_boost_files, recon_p1)
+                    raw_title = str(seed.get("title") or "").strip() or (
+                        f"{slice_type.replace('_', ' ').title()}: {sorted_files[0]}"
+                    )
+                    seed_entries = sorted(
+                        {
+                            *(str(e).strip() for e in (seed.get("entry_points") or ()) if e),
+                            *(e for p in sorted_files for e in entries[p]),
+                        }
+                    )
+                    seed_sigs = sorted({s for p in sorted_files for s in by_file[p]})
+                    dedupe_key = (slice_type, tuple(sorted_files))
+                    existing_sl = merged_by_key.get(dedupe_key)
+                    if existing_sl is not None:
+                        existing_sl.priority = min(existing_sl.priority, rank)
+                        existing_sl.entry_points = sorted(
+                            set(existing_sl.entry_points).union(seed_entries)
+                        )
+                        existing_sl.signal_ids = sorted(
+                            set(existing_sl.signal_ids).union(seed_sigs)
+                        )
+                        continue
+                    sid = str(seed.get("slice_id") or "").strip() or _key(
+                        source_tag, slice_type, raw_title, *sorted_files
+                    )
+                    merged_by_key[dedupe_key] = AuditSlice(
+                        slice_id=sid,
+                        slice_type=slice_type,
+                        title=raw_title[:240],
+                        priority=rank,
+                        target_files=sorted_files,
+                        signal_ids=seed_sigs,
+                        entry_points=seed_entries,
+                    )
+                ordered = sorted(
+                    merged_by_key.values(),
+                    key=lambda s: (s.priority, s.target_files, s.title, s.slice_id),
+                )
+                return ordered[:limit]
+
+            seen_wave_keys: set[tuple[str, tuple[str, ...]]] = set()
+            for sl in (
+                *_build_seed_slices(
+                    second_order_seed_list,
+                    source_tag="second_order",
+                    forced_slice_type="second_order",
+                    limit=MAX_SECOND_ORDER_SLICES,
+                ),
+                *_build_seed_slices(
+                    business_logic_seed_list,
+                    source_tag="business_logic",
+                    forced_slice_type="business_logic",
+                    limit=MAX_BUSINESS_LOGIC_SLICES,
+                ),
+                *_build_seed_slices(
+                    fullstack_seed_list,
+                    source_tag="fullstack",
+                    forced_slice_type=None,
+                    limit=MAX_FULLSTACK_SLICES,
+                ),
+            ):
+                key = (sl.slice_type, tuple(sl.target_files))
+                if key in seen_wave_keys:
+                    continue
+                seen_wave_keys.add(key)
+                wave14b_slices.append(sl)
+
+        def _is_pure_utility(item: AuditSlice) -> bool:
+            return (
+                item.slice_type not in {"call_chain", "second_order", "business_logic"}
+                and item.priority != "P0"
+                and not any(p in truth_files for p in item.target_files)
+                and not item.entry_points
+                and not any(entries[p] for p in item.target_files)
+                and max((severity[p] for p in item.target_files), default=0) < 3
+                and max((risk[p].risk_score for p in item.target_files if p in risk), default=0)
+                < 0.48
+                and all(_is_utility_or_demo_path(p) for p in item.target_files)
+            )
+
+        def _surface_tier(item: AuditSlice) -> int:
+            if any(p in truth_files for p in item.target_files):
+                return 0
+            if item.slice_type in {"call_chain", "second_order", "business_logic"}:
+                return 1
+            if item.entry_points or any(entries[p] for p in item.target_files):
+                return 2
+            if _is_pure_utility(item):
+                return 4
+            return 3
+
         def order(item):
             return (
                 item.priority,
+                _surface_tier(item),
                 -max(severity[p] for p in item.target_files),
                 -max((risk[p].risk_score for p in item.target_files if p in risk), default=0),
             )
@@ -493,7 +690,7 @@ class RiskWeightedSlicer:
             by_rank: dict[str, list[str]] = defaultdict(list)
             for path in sorted((non_test_sources | required).difference(owners)):
                 sig_ranks = [priority[s] for s in by_file[path]]
-                if path in recon_p0 or "P0" in sig_ranks:
+                if path in p0_boost_files or "P0" in sig_ranks:
                     rank = "P0"
                 elif path in recon_p1 or path in entries or "P1" in sig_ranks:
                     rank = "P1"
@@ -587,6 +784,15 @@ class RiskWeightedSlicer:
                         add("entrypoint_module", f"{label}: {directory}", chunk, rank)
                         planned.update(chunk)
 
+        if truth_files:
+            planned = {p for item in candidates for p in item.target_files}
+            grouped = defaultdict(list)
+            for path in sorted(truth_files - planned):
+                grouped[_module(path)].append(path)
+            for directory, paths in sorted(grouped.items()):
+                for chunk in _chunks(paths, by_file):
+                    add("entrypoint_module", f"Truth anomaly: {directory}", chunk, "P0")
+
         # Explicit file selections also cover files without a known sink or entrypoint.
         if required:
             remaining = defaultdict(list)
@@ -610,43 +816,43 @@ class RiskWeightedSlicer:
                 for chunk in _chunks(paths, by_file):
                     add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
 
-        # Reserve architect assignments first, then multi-hop call_chain slices (kept intact
-        # and never coalesced), then deterministic slices for remaining unowned files.
+        # Reserve architect assignments first, then multi-hop call_chain and Wave 14B slices
+        # (kept intact and never coalesced), then deterministic slices for remaining unowned files.
         owners = {}
         architect, deterministic = [], []
         chain_owned_files = {p for item in call_chain_slices for p in item.target_files}
+        special_owned_files = chain_owned_files | {
+            p for item in wave14b_slices for p in item.target_files
+        }
 
         candidates[proposal_count:] = sorted(candidates[proposal_count:], key=order)
         for i, item in enumerate(candidates):
             is_proposal = i < proposal_count
-            if is_proposal and chain_owned_files:
-                # Preserve non-chain files in partial proposals without splitting cross-dir chains.
-                for path in item.target_files:
-                    if path in owners:
-                        owners[path].priority = min(owners[path].priority, item.priority)
-                new = [
-                    p for p in item.target_files if p not in owners and p not in chain_owned_files
-                ]
-            else:
-                for path in item.target_files:
-                    if path in owners:
-                        owners[path].priority = min(owners[path].priority, item.priority)
-                new = [
-                    p for p in item.target_files if p not in owners and p not in chain_owned_files
-                ]
+            for path in item.target_files:
+                if path in owners:
+                    owners[path].priority = min(owners[path].priority, item.priority)
+            new = [p for p in item.target_files if p not in owners and p not in special_owned_files]
             if not new:
                 if item.entry_points and item.target_files and item.target_files[0] in owners:
                     owner = owners[item.target_files[0]]
                     owner.entry_points = sorted(set(owner.entry_points).union(item.entry_points))
                 continue
             item.target_files = sorted(new)
-            item.priority = _boost_rank(item.priority, new, recon_p0, recon_p1)
+            item.priority = _boost_rank(item.priority, new, p0_boost_files, recon_p1)
             item.signal_ids = sorted({s for p in new for s in by_file[p]})
             item.entry_points = sorted({*item.entry_points, *(e for p in new for e in entries[p])})
             owners.update(dict.fromkeys(new, item))
             (architect if is_proposal else deterministic).append(item)
 
-        result = call_chain_slices + architect + _coalesce(_coalesce(deterministic), mixed=True)
+        utility_det = [item for item in deterministic if _is_pure_utility(item)]
+        surface_det = [item for item in deterministic if not _is_pure_utility(item)]
+        result = (
+            call_chain_slices
+            + wave14b_slices
+            + architect
+            + _coalesce(_coalesce(surface_det), mixed=True)
+            + _coalesce(_coalesce(utility_det), mixed=True)
+        )
         used_ids = set()
         for item in result:
             while item.slice_id in used_ids:
@@ -654,10 +860,19 @@ class RiskWeightedSlicer:
             used_ids.add(item.slice_id)
         result.sort(key=lambda item: (*order(item), item.slice_id))
         _disambiguate_slice_titles(result)
-        if self.audit_profile == "standard" and recon_model is not None:
+        if self.audit_profile == "standard":
+            has_attack_surface = any(
+                item.priority in {"P0", "P1"} and not _is_pure_utility(item) for item in result
+            )
+            utility_kept = 0
             for item in result:
-                if item.priority == "P2":
+                if recon_model is not None and item.priority == "P2":
                     item.status = "skipped_scope"
+                elif has_attack_surface and _is_pure_utility(item):
+                    if utility_kept >= MAX_UTILITY_DEMO_SLICES_STANDARD:
+                        item.status = "skipped_scope"
+                    else:
+                        utility_kept += 1
         if self.cap is not None:
             for item in result[self.cap :]:
                 if item.status != "skipped_scope":

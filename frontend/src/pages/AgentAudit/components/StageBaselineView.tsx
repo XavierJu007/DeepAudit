@@ -1,7 +1,17 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowUpRight, Check, ChevronDown, ShieldAlert } from "lucide-react";
-import type { AgentTask, AuditSastSignal, AuditSlice } from "@/shared/api/agentTasks";
+import type {
+  AgentTask,
+  AuditSastSignal,
+  AuditSlice,
+  FrameworkTruthSummary,
+  FullstackGapsSummary,
+  GadgetReachabilitySummary,
+  LiveAuthzProbeSummary,
+  LiveConfirmationGateSummary,
+  SecondOrderBridgesSummary,
+} from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle, isTaskRunning } from "../utils";
 
@@ -551,14 +561,18 @@ export function StageBaselineView({
   const businessLogicAnomalies = useMemo<BusinessLogicAnomalyLike[]>(() => {
     const topLevel = asBusinessLogicAnomalies(task.repo_stats?.business_logic_anomalies);
     const nested = asBusinessLogicAnomalies(reconModel?.business_logic_anomalies);
-    const source = topLevel.length > 0 ? topLevel : nested;
+    const v14Hyp =
+      asObjectRecord(task.attack_surface_summary?.business_logic_hypotheses) ??
+      asObjectRecord(task.repo_stats?.business_logic_hypotheses);
+    const fromV14 = asBusinessLogicAnomalies(v14Hyp?.anomalies);
+    const source = topLevel.length > 0 ? topLevel : nested.length > 0 ? nested : fromV14;
     return [...source].sort((a, b) => {
       const sa = SEVERITY_RANK[(a.severity || "medium").toLowerCase()] ?? 4;
       const sb = SEVERITY_RANK[(b.severity || "medium").toLowerCase()] ?? 4;
       if (sa !== sb) return sa - sb;
       return (a.file_path || "").localeCompare(b.file_path || "") || (a.line ?? 0) - (b.line ?? 0);
     });
-  }, [task.repo_stats, reconModel?.business_logic_anomalies]);
+  }, [task.repo_stats, task.attack_surface_summary, reconModel?.business_logic_anomalies]);
 
   const businessLogicTotal = useMemo(() => {
     const topSummary = asObjectRecord(task.repo_stats?.summary);
@@ -651,6 +665,131 @@ export function StageBaselineView({
   const visibleDirs = expandDirs ? entrypointDirs : entrypointDirs.slice(0, DEFAULT_BAR_ROWS);
   const hiddenDirsCount = Math.max(0, entrypointDirs.length - visibleDirs.length);
   const maxDirCount = entrypointDirs[0]?.count || 1;
+
+  // v14 optional deterministic baseline panels (gracefully omitted on pre-v14 tasks)
+  const [expandTruth, setExpandTruth] = useState(false);
+  const [expandAuthz, setExpandAuthz] = useState(false);
+  const [expandSecondOrder, setExpandSecondOrder] = useState(false);
+  const [expandGadgets, setExpandGadgets] = useState(false);
+  const [expandFullstack, setExpandFullstack] = useState(false);
+
+  const liveGate = useMemo<LiveConfirmationGateSummary | null>(() => {
+    const raw =
+      asObjectRecord(task.attack_surface_summary?.live_confirmation_gate) ??
+      asObjectRecord(task.repo_stats?.live_confirmation_gate);
+    if (!raw) return null;
+    const hasCount = [
+      raw.live_confirmed_count,
+      raw.high_critical_needs_review_count,
+      raw.live_confirmed_chains_count,
+      raw.static_hypothesis_chains_count,
+    ].some((v) => typeof v === "number" && Number.isFinite(v));
+    return hasCount ? (raw as LiveConfirmationGateSummary) : null;
+  }, [task.attack_surface_summary, task.repo_stats]);
+
+  const frameworkTruth = useMemo<FrameworkTruthSummary | null>(() => {
+    const raw =
+      asObjectRecord(task.attack_surface_summary?.framework_truth) ??
+      asObjectRecord(task.repo_stats?.framework_truth);
+    if (!raw) return null;
+    const facts = Array.isArray(raw.config_facts) ? raw.config_facts : [];
+    const rules = Array.isArray(raw.filter_rules) ? raw.filter_rules : [];
+    const bindings = Array.isArray(raw.sql_binding_sites) ? raw.sql_binding_sites : [];
+    const anon = Array.isArray(raw.anonymous_paths) ? raw.anonymous_paths : [];
+    const fws = Array.isArray(raw.frameworks) ? raw.frameworks : [];
+    if (facts.length + rules.length + bindings.length + anon.length + fws.length === 0) return null;
+    return raw as FrameworkTruthSummary;
+  }, [task.attack_surface_summary, task.repo_stats]);
+
+  const liveAuthzProbe = useMemo<LiveAuthzProbeSummary | null>(() => {
+    const raw =
+      asObjectRecord(task.attack_surface_summary?.live_authz_probe) ??
+      asObjectRecord(task.repo_stats?.live_authz_probe);
+    if (!raw) return null;
+    const findingsList = Array.isArray(raw.findings) ? raw.findings : [];
+    const guardedList = Array.isArray(raw.guarded_routes) ? raw.guarded_routes : [];
+    const probed = typeof raw.routes_probed === "number" ? raw.routes_probed : 0;
+    const hasSummary = Boolean(asObjectRecord(raw.summary));
+    if (findingsList.length === 0 && guardedList.length === 0 && probed === 0 && !hasSummary) {
+      return null;
+    }
+    return raw as LiveAuthzProbeSummary;
+  }, [task.attack_surface_summary, task.repo_stats]);
+
+  const secondOrderBridges = useMemo<SecondOrderBridgesSummary | null>(() => {
+    const raw =
+      asObjectRecord(task.attack_surface_summary?.second_order_bridges) ??
+      asObjectRecord(task.repo_stats?.second_order_bridges);
+    if (!raw) return null;
+    const chains = Array.isArray(raw.second_order_chains) ? raw.second_order_chains : [];
+    const facts = Array.isArray(raw.server_only_storage_facts) ? raw.server_only_storage_facts : [];
+    if (chains.length === 0 && facts.length === 0) return null;
+    return raw as SecondOrderBridgesSummary;
+  }, [task.attack_surface_summary, task.repo_stats]);
+
+  const gadgetReachability = useMemo<GadgetReachabilitySummary | null>(() => {
+    const raw =
+      asObjectRecord(task.attack_surface_summary?.gadget_reachability) ??
+      asObjectRecord(task.repo_stats?.gadget_reachability);
+    if (!raw) return null;
+    const gadgets = Array.isArray(raw.gadgets) ? raw.gadgets : [];
+    if (gadgets.length === 0) return null;
+    return raw as GadgetReachabilitySummary;
+  }, [task.attack_surface_summary, task.repo_stats]);
+
+  const fullstackGaps = useMemo<FullstackGapsSummary | null>(() => {
+    const raw =
+      asObjectRecord(task.attack_surface_summary?.fullstack_gaps) ??
+      asObjectRecord(task.repo_stats?.fullstack_gaps);
+    if (!raw) return null;
+    const authz = Array.isArray(raw.frontend_only_authz_gaps) ? raw.frontend_only_authz_gaps : [];
+    const xss = Array.isArray(raw.stored_dom_xss_candidates) ? raw.stored_dom_xss_candidates : [];
+    const sinks = Array.isArray(raw.client_sinks) ? raw.client_sinks : [];
+    if (authz.length === 0 && xss.length === 0 && sinks.length === 0) return null;
+    return raw as FullstackGapsSummary;
+  }, [task.attack_surface_summary, task.repo_stats]);
+
+  const truthSqlInterpolatedCount = useMemo(() => {
+    const sites = Array.isArray(frameworkTruth?.sql_binding_sites)
+      ? frameworkTruth.sql_binding_sites
+      : [];
+    return sites.filter((s) => (s.kind || "").toLowerCase().includes("interp") || (s.snippet || "").includes("${")).length;
+  }, [frameworkTruth]);
+
+  const authzVerdictLabel = (verdict: string): { label: string; tone: string; dot: string } => {
+    switch (verdict) {
+      case "confirmed_unauth_exposure":
+        return {
+          label: translate("agent:v14AuthzUnauthExposure"),
+          tone: "text-severity-critical",
+          dot: "bg-severity-critical",
+        };
+      case "confirmed_vertical_privesc":
+        return {
+          label: translate("agent:v14AuthzVerticalPrivesc"),
+          tone: "text-severity-critical",
+          dot: "bg-severity-critical",
+        };
+      case "confirmed_horizontal_idor":
+        return {
+          label: translate("agent:v14AuthzHorizontalIdor"),
+          tone: "text-severity-high",
+          dot: "bg-severity-high",
+        };
+      case "confirmed_guarded":
+        return {
+          label: translate("agent:v14AuthzGuarded", { count: 0 }).replace(/\s*0$/, ""),
+          tone: "text-success",
+          dot: "bg-success",
+        };
+      default:
+        return {
+          label: verdict,
+          tone: "text-muted-foreground",
+          dot: "bg-muted-foreground/50",
+        };
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1522,6 +1661,632 @@ export function StageBaselineView({
           )}
         </section>
       )}
+
+      {/* v14 Live Confirmation Gate hairline summary */}
+      {liveGate && (
+        <section
+          data-live-confirmation-gate=""
+          aria-label={translate("agent:confirmationGateSummaryHeading")}
+          className="flex flex-wrap items-baseline justify-between gap-2 border-t border-border/50 pt-4 text-xs"
+        >
+          <h3 className="font-semibold text-foreground">
+            {translate("agent:confirmationGateSummaryHeading")}
+          </h3>
+          <p className="font-mono text-[11px] tabular-nums text-muted-foreground">
+            {translate("agent:confirmationGateCounts", {
+              confirmed: liveGate.live_confirmed_count ?? 0,
+              review: liveGate.high_critical_needs_review_count ?? 0,
+              liveChains: liveGate.live_confirmed_chains_count ?? 0,
+              staticChains: liveGate.static_hypothesis_chains_count ?? 0,
+            })}
+          </p>
+        </section>
+      )}
+
+      {/* v14 Framework Security Truth Table (masked config facts only — zero raw secrets) */}
+      {frameworkTruth && (() => {
+        const facts = Array.isArray(frameworkTruth.config_facts) ? frameworkTruth.config_facts : [];
+        const rules = Array.isArray(frameworkTruth.filter_rules) ? frameworkTruth.filter_rules : [];
+        const sqlSites = Array.isArray(frameworkTruth.sql_binding_sites)
+          ? frameworkTruth.sql_binding_sites
+          : [];
+        const anonPaths = Array.isArray(frameworkTruth.anonymous_paths)
+          ? frameworkTruth.anonymous_paths
+          : [];
+        const frameworks = Array.isArray(frameworkTruth.frameworks) ? frameworkTruth.frameworks : [];
+        const detailTotal = facts.length + rules.length + sqlSites.length;
+
+        return (
+          <section
+            data-v14-framework-truth=""
+            aria-label={translate("agent:v14TruthTitle")}
+            className="space-y-3 border-t border-border/50 pt-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {translate("agent:v14TruthTitle")}
+                </h3>
+                {frameworks.length > 0 && (
+                  <span className="font-mono text-[11px] text-primary">{frameworks.join(" / ")}</span>
+                )}
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {translate("agent:v14TruthSummary", {
+                    facts: facts.length,
+                    rules: rules.length,
+                    interp: truthSqlInterpolatedCount,
+                    anon: anonPaths.length,
+                  })}
+                </span>
+              </div>
+              {detailTotal > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={expandTruth}
+                  onClick={() => setExpandTruth((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <span>
+                    {expandTruth
+                      ? translate("agent:v14CollapseDetails")
+                      : translate("agent:v14ExpandDetails", { count: detailTotal })}
+                  </span>
+                  <ChevronDown
+                    className={cn("size-3.5 transition-transform", expandTruth && "rotate-180")}
+                  />
+                </button>
+              )}
+            </div>
+
+            {expandTruth && (
+              <div className="space-y-4 border-y border-border/60 py-3 text-xs">
+                {facts.length > 0 && (
+                  <div className="space-y-1.5">
+                    <h4 className="text-[11px] font-semibold text-muted-foreground">
+                      {translate("agent:v14TruthConfigFacts")}
+                    </h4>
+                    <ul className="divide-y divide-border/40">
+                      {facts.map((fact, idx) => (
+                        <li
+                          key={`${fact.key}-${fact.file_path || idx}-${idx}`}
+                          className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-1.5"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono text-[11px]">
+                            <span className="font-medium text-foreground">{fact.key}</span>
+                            <span className="break-all text-muted-foreground">
+                              {fact.value_masked}
+                            </span>
+                            {fact.framework && (
+                              <span className="text-muted-foreground/80">· {fact.framework}</span>
+                            )}
+                          </div>
+                          {fact.file_path && (
+                            <span className="break-all font-mono text-[11px] text-muted-foreground">
+                              {fact.line_start ? `${fact.file_path}:${fact.line_start}` : fact.file_path}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {rules.length > 0 && (
+                  <div className="space-y-1.5 border-t border-border/40 pt-3">
+                    <h4 className="text-[11px] font-semibold text-muted-foreground">
+                      {translate("agent:v14TruthFilterRules")}
+                    </h4>
+                    <ul className="divide-y divide-border/40">
+                      {rules.map((rule, idx) => (
+                        <li
+                          key={`${rule.pattern}-${idx}`}
+                          className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-1.5 font-mono text-[11px]"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                            <span className="break-all font-medium text-foreground">{rule.pattern}</span>
+                            {rule.expression && (
+                              <span className="text-muted-foreground">{rule.expression}</span>
+                            )}
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1 font-sans",
+                                rule.auth_required ? "text-success" : "text-warning",
+                              )}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  "size-1.5 rounded-full",
+                                  rule.auth_required ? "bg-success" : "bg-warning",
+                                )}
+                              />
+                              {rule.auth_required
+                                ? translate("agent:v14TruthAuthRequired")
+                                : translate("agent:v14TruthAuthOpen")}
+                            </span>
+                          </div>
+                          {rule.file_path && (
+                            <span className="break-all text-muted-foreground">
+                              {rule.line_start ? `${rule.file_path}:${rule.line_start}` : rule.file_path}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {sqlSites.length > 0 && (
+                  <div className="space-y-1.5 border-t border-border/40 pt-3">
+                    <h4 className="text-[11px] font-semibold text-muted-foreground">
+                      {translate("agent:v14TruthSqlBindings")}
+                    </h4>
+                    <ul className="divide-y divide-border/40">
+                      {sqlSites.map((site, idx) => {
+                        const isInterp =
+                          (site.kind || "").toLowerCase().includes("interp") ||
+                          (site.snippet || "").includes("${");
+                        return (
+                          <li
+                            key={`${site.file_path}-${site.line_start}-${idx}`}
+                            className="space-y-0.5 py-1.5 font-mono text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-baseline justify-between gap-2">
+                              <span className={cn("font-sans font-medium", isInterp ? "text-severity-high" : "text-success")}>
+                                {isInterp
+                                  ? translate("agent:v14TruthInterpolated")
+                                  : translate("agent:v14TruthParameterized")}
+                              </span>
+                              <span className="break-all text-muted-foreground">
+                                {site.file_path}:{site.line_start}
+                              </span>
+                            </div>
+                            {site.snippet && (
+                              <p className="overflow-x-auto break-all text-foreground/85">{site.snippet}</p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
+      {/* v14 Live Multi-Role Authz Matrix */}
+      {liveAuthzProbe && (() => {
+        const exposed = Array.isArray(liveAuthzProbe.findings) ? liveAuthzProbe.findings : [];
+        const guarded = Array.isArray(liveAuthzProbe.guarded_routes)
+          ? liveAuthzProbe.guarded_routes
+          : [];
+        const probedCount =
+          liveAuthzProbe.summary?.routes_probed ?? liveAuthzProbe.routes_probed ?? 0;
+        const totalRows = exposed.length + guarded.length;
+
+        return (
+          <section
+            data-v14-live-authz=""
+            aria-label={translate("agent:v14AuthzTitle")}
+            className="space-y-3 border-t border-border/50 pt-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {translate("agent:v14AuthzTitle")}
+                </h3>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {translate("agent:v14AuthzProbed", { count: probedCount })}
+                </span>
+                <span aria-hidden="true" className="text-border-strong">·</span>
+                <span
+                  className={cn(
+                    "font-mono text-[11px] tabular-nums",
+                    exposed.length > 0 ? "font-semibold text-severity-critical" : "text-muted-foreground",
+                  )}
+                >
+                  {translate("agent:v14AuthzExposed", { count: exposed.length })}
+                </span>
+                <span aria-hidden="true" className="text-border-strong">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-success">
+                  {translate("agent:v14AuthzGuarded", { count: guarded.length })}
+                </span>
+                <span aria-hidden="true" className="text-border-strong">·</span>
+                <span className="text-[11px] text-muted-foreground">
+                  {liveAuthzProbe.mutations_allowed
+                    ? translate("agent:v14AuthzMutationsAllowed")
+                    : translate("agent:v14AuthzReadOnly")}
+                </span>
+              </div>
+              {totalRows > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={expandAuthz}
+                  onClick={() => setExpandAuthz((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <span>
+                    {expandAuthz
+                      ? translate("agent:v14CollapseDetails")
+                      : translate("agent:v14ExpandDetails", { count: totalRows })}
+                  </span>
+                  <ChevronDown
+                    className={cn("size-3.5 transition-transform", expandAuthz && "rotate-180")}
+                  />
+                </button>
+              )}
+            </div>
+
+            {exposed.length === 0 && !expandAuthz && (
+              <p className="text-xs text-muted-foreground">{translate("agent:v14AuthzNoExposed")}</p>
+            )}
+
+            {(exposed.length > 0 || expandAuthz) && (
+              <ul className="divide-y divide-border/40 border-y border-border/60 text-xs">
+                {(expandAuthz ? [...exposed, ...guarded] : exposed.slice(0, 6)).map((row, idx) => {
+                  const meta = authzVerdictLabel(row.verdict);
+                  return (
+                    <li
+                      key={`${row.verdict}-${row.method || "ANY"}-${row.probed_path || row.path || idx}-${idx}`}
+                      className="space-y-0.5 py-2"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span className={cn("inline-flex shrink-0 items-center gap-1.5 font-medium", meta.tone)}>
+                            <span aria-hidden="true" className={cn("size-1.5 rounded-full", meta.dot)} />
+                            {meta.label}
+                          </span>
+                          <span className="break-all font-mono font-semibold text-foreground">
+                            {[row.method?.toUpperCase(), row.probed_path || row.path].filter(Boolean).join(" ")}
+                          </span>
+                        </div>
+                        {row.file_path && (
+                          <span className="break-all font-mono text-[11px] text-muted-foreground">
+                            {row.line_start ? `${row.file_path}:${row.line_start}` : row.file_path}
+                          </span>
+                        )}
+                      </div>
+                      {row.reason && (
+                        <p className="pl-3 text-[11px] text-muted-foreground">{row.reason}</p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        );
+      })()}
+
+      {/* v14 2nd-Order Storage Bridges */}
+      {secondOrderBridges && (() => {
+        const chains = Array.isArray(secondOrderBridges.second_order_chains)
+          ? secondOrderBridges.second_order_chains
+          : [];
+        const serverOnly = Array.isArray(secondOrderBridges.server_only_storage_facts)
+          ? secondOrderBridges.server_only_storage_facts
+          : [];
+        const total = chains.length + serverOnly.length;
+
+        return (
+          <section
+            data-v14-second-order=""
+            aria-label={translate("agent:v14SecondOrderTitle")}
+            className="space-y-3 border-t border-border/50 pt-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {translate("agent:v14SecondOrderTitle")}
+                </h3>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {translate("agent:v14SecondOrderCounts", {
+                    chains: chains.length,
+                    facts: serverOnly.length,
+                  })}
+                </span>
+              </div>
+              {total > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={expandSecondOrder}
+                  onClick={() => setExpandSecondOrder((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <span>
+                    {expandSecondOrder
+                      ? translate("agent:v14CollapseDetails")
+                      : translate("agent:v14ExpandDetails", { count: total })}
+                  </span>
+                  <ChevronDown
+                    className={cn("size-3.5 transition-transform", expandSecondOrder && "rotate-180")}
+                  />
+                </button>
+              )}
+            </div>
+
+            {expandSecondOrder && (
+              <div className="grid grid-cols-1 gap-4 border-y border-border/60 py-3 text-xs lg:grid-cols-2">
+                <div className="min-w-0 space-y-2">
+                  <h4 className="text-[11px] font-semibold text-severity-high">
+                    {translate("agent:v14SecondOrderChainsHeading")} ({chains.length})
+                  </h4>
+                  <ul className="divide-y divide-border/40">
+                    {chains.map((chain, idx) => (
+                      <li key={chain.chain_id || `${chain.target_name || "chain"}-${idx}`} className="space-y-0.5 py-1.5">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="font-mono font-semibold text-foreground">
+                            {chain.target_name || "—"}
+                          </span>
+                          {chain.read_sink?.sink_kind && (
+                            <span className="font-mono text-[11px] text-severity-high">
+                              → {chain.read_sink.sink_kind}
+                            </span>
+                          )}
+                          {chain.read_sink?.cwe_id && (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {chain.read_sink.cwe_id}
+                            </span>
+                          )}
+                        </div>
+                        <p className="break-all font-mono text-[11px] text-muted-foreground">
+                          {chain.write_site?.file_path}:{chain.write_site?.line_start ?? 0} →{" "}
+                          {chain.read_sink?.file_path}:{chain.read_sink?.line_start ?? 0}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="min-w-0 space-y-2 lg:border-l lg:border-border/50 lg:pl-4">
+                  <h4 className="text-[11px] font-semibold text-success">
+                    {translate("agent:v14SecondOrderServerOnlyHeading")} ({serverOnly.length})
+                  </h4>
+                  <ul className="divide-y divide-border/40">
+                    {serverOnly.map((fact, idx) => (
+                      <li key={`${fact.target_name || "fact"}-${idx}`} className="space-y-0.5 py-1.5">
+                        <span className="font-mono font-medium text-foreground">
+                          {fact.target_name || "—"}
+                        </span>
+                        {fact.reason && (
+                          <p className="text-[11px] text-muted-foreground">{fact.reason}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
+      {/* v14 Gadget Reachability Matrix */}
+      {gadgetReachability && (() => {
+        const gadgets = Array.isArray(gadgetReachability.gadgets) ? gadgetReachability.gadgets : [];
+        const reachableCount =
+          gadgetReachability.summary?.gadget_chain_reachable ??
+          gadgets.filter((g) => g.classification === "gadget_chain_reachable").length;
+        const sinkOnlyCount =
+          gadgetReachability.summary?.sink_without_known_gadget ??
+          gadgets.filter((g) => g.classification === "sink_without_known_gadget").length;
+        const unusedCount =
+          gadgetReachability.summary?.unused_transitive_dep ??
+          gadgets.filter((g) => g.classification === "unused_transitive_dep").length;
+
+        return (
+          <section
+            data-v14-gadgets=""
+            aria-label={translate("agent:v14GadgetTitle")}
+            className="space-y-3 border-t border-border/50 pt-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {translate("agent:v14GadgetTitle")}
+                </h3>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {translate("agent:v14GadgetCounts", {
+                    reachable: reachableCount,
+                    sinkOnly: sinkOnlyCount,
+                    unused: unusedCount,
+                  })}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-expanded={expandGadgets}
+                onClick={() => setExpandGadgets((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <span>
+                  {expandGadgets
+                    ? translate("agent:v14CollapseDetails")
+                    : translate("agent:v14ExpandDetails", { count: gadgets.length })}
+                </span>
+                <ChevronDown
+                  className={cn("size-3.5 transition-transform", expandGadgets && "rotate-180")}
+                />
+              </button>
+            </div>
+
+            {expandGadgets && (
+              <ul className="divide-y divide-border/40 border-y border-border/60 text-xs">
+                {gadgets.map((g, idx) => {
+                  const isReachable = g.classification === "gadget_chain_reachable";
+                  const isSinkOnly = g.classification === "sink_without_known_gadget";
+                  return (
+                    <li key={g.gadget_id || `${g.package || "g"}-${idx}`} className="space-y-0.5 py-2">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span
+                            className={cn(
+                              "inline-flex shrink-0 items-center gap-1.5 font-medium",
+                              isReachable
+                                ? "text-severity-critical"
+                                : isSinkOnly
+                                  ? "text-warning"
+                                  : "text-muted-foreground",
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "size-1.5 rounded-full",
+                                isReachable
+                                  ? "bg-severity-critical"
+                                  : isSinkOnly
+                                    ? "bg-warning"
+                                    : "bg-muted-foreground/45",
+                              )}
+                            />
+                            {isReachable
+                              ? translate("agent:v14GadgetReachable")
+                              : isSinkOnly
+                                ? translate("agent:v14GadgetSinkOnly")
+                                : translate("agent:v14GadgetUnused")}
+                          </span>
+                          <span className="break-all font-mono font-semibold text-foreground">
+                            {g.package ? `${g.package}${g.version ? `@${g.version}` : ""}` : g.sink_family || "—"}
+                          </span>
+                          {g.ecosystem && (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {g.ecosystem}
+                            </span>
+                          )}
+                          {g.entrypoint_reachable && (
+                            <span className="text-[11px] font-medium text-severity-high">
+                              {translate("agent:v14GadgetEntryReachable")}
+                            </span>
+                          )}
+                        </div>
+                        {g.cwe_id && (
+                          <span className="font-mono text-[11px] text-muted-foreground">{g.cwe_id}</span>
+                        )}
+                      </div>
+                      {g.reason && (
+                        <p className="pl-3 text-[11px] text-muted-foreground">{g.reason}</p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        );
+      })()}
+
+      {/* v14 Fullstack Authz & DOM-XSS Gaps */}
+      {fullstackGaps && (() => {
+        const authzGaps = Array.isArray(fullstackGaps.frontend_only_authz_gaps)
+          ? fullstackGaps.frontend_only_authz_gaps
+          : [];
+        const domXss = Array.isArray(fullstackGaps.stored_dom_xss_candidates)
+          ? fullstackGaps.stored_dom_xss_candidates
+          : [];
+        const clientSinks = Array.isArray(fullstackGaps.client_sinks)
+          ? fullstackGaps.client_sinks
+          : [];
+        const combined = [
+          ...authzGaps.map((g) => ({ label: translate("agent:v14FullstackAuthzGap"), item: g })),
+          ...domXss.map((g) => ({ label: translate("agent:v14FullstackStoredXss"), item: g })),
+          ...clientSinks.map((g) => ({ label: translate("agent:v14FullstackClientSink"), item: g })),
+        ];
+
+        return (
+          <section
+            data-v14-fullstack-gaps=""
+            aria-label={translate("agent:v14FullstackTitle")}
+            className="space-y-3 border-t border-border/50 pt-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {translate("agent:v14FullstackTitle")}
+                </h3>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {translate("agent:v14FullstackCounts", {
+                    authz: authzGaps.length,
+                    xss: domXss.length,
+                    sinks: clientSinks.length,
+                  })}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-expanded={expandFullstack}
+                onClick={() => setExpandFullstack((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <span>
+                  {expandFullstack
+                    ? translate("agent:v14CollapseDetails")
+                    : translate("agent:v14ExpandDetails", { count: combined.length })}
+                </span>
+                <ChevronDown
+                  className={cn("size-3.5 transition-transform", expandFullstack && "rotate-180")}
+                />
+              </button>
+            </div>
+
+            {expandFullstack && (
+              <ul className="divide-y divide-border/40 border-y border-border/60 text-xs">
+                {combined.map(({ label, item }, idx) => {
+                  const sev = (item.severity || "medium").toLowerCase();
+                  const target =
+                    [item.method?.toUpperCase(), item.backend_path || item.frontend_path]
+                      .filter(Boolean)
+                      .join(" ") ||
+                    item.sink_type ||
+                    item.kind ||
+                    "—";
+                  const loc =
+                    item.frontend_file || item.backend_file || item.file_path
+                      ? `${item.frontend_file || item.backend_file || item.file_path}${item.line_start ? `:${item.line_start}` : ""}`
+                      : "";
+                  return (
+                    <li key={`${label}-${target}-${idx}`} className="space-y-0.5 py-2">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "size-1.5 shrink-0 rounded-full",
+                              SEVERITY_DOT_CLASS[sev] ?? SEVERITY_DOT_CLASS.medium,
+                            )}
+                          />
+                          <span className="font-medium text-foreground">{label}</span>
+                          <span className="break-all font-mono text-primary">{target}</span>
+                          {item.sink_type && item.sink_type !== target && (
+                            <span className="font-mono text-[11px] text-severity-high">
+                              {item.sink_type}
+                            </span>
+                          )}
+                          {item.cwe_id && (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {item.cwe_id}
+                            </span>
+                          )}
+                        </div>
+                        {loc && (
+                          <span className="break-all font-mono text-[11px] text-muted-foreground">
+                            {loc}
+                          </span>
+                        )}
+                      </div>
+                      {item.reason && (
+                        <p className="pl-3.5 text-[11px] text-muted-foreground">{item.reason}</p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }

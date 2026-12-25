@@ -12,6 +12,7 @@ import {
   Play,
   Plus,
   Radar,
+  ShieldCheck,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -30,10 +31,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   blindReproduceAgentFinding,
+  verifyFindingPatch,
   type AgentFinding,
   type BlindReproHttpStep,
   type BlindReproResult,
   type BlindReproduceRequest,
+  type PatchVerificationOutcome,
 } from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { cn, copyToClipboard } from "@/shared/utils/utils";
@@ -131,6 +134,87 @@ export function isSandboxExecutedFinding(
     finding.verification_tier === "tier_a_poc" ||
     finding.verification_tier === "tier_b_script"
   );
+}
+
+const CONFIRMED_PROOF_TIERS = new Set(["tier_a_live_verified", "tier_a_poc"]);
+
+export function resolveConfirmationState(
+  finding: Partial<
+    Pick<
+      AgentFinding,
+      | "verification_tier"
+      | "verification_status"
+      | "critic_verdict"
+      | "severity"
+      | "finding_metadata"
+      | "confirmation_state"
+    >
+  >,
+): "confirmed" | "needs_review" | "rejected_fp" {
+  const explicit = finding.finding_metadata?.confirmation_state ?? finding.confirmation_state;
+  if (explicit === "rejected_fp" || finding.critic_verdict === "rejected_fp") {
+    return "rejected_fp";
+  }
+  if (explicit === "needs_review") return "needs_review";
+  const tier = String(finding.verification_tier ?? "unverified").trim().toLowerCase();
+  const vStatus = String(finding.verification_status ?? "").trim().toLowerCase();
+  if (
+    tier === "unreproducible" ||
+    vStatus === "unreproducible" ||
+    vStatus === "report_incomplete" ||
+    !CONFIRMED_PROOF_TIERS.has(tier)
+  ) {
+    return "needs_review";
+  }
+  if (explicit === "confirmed") return "confirmed";
+  if (tier === "tier_a_live_verified") return "confirmed";
+  return vStatus === "confirmed" || vStatus === "live_confirmed" || !vStatus
+    ? "confirmed"
+    : "needs_review";
+}
+
+function patchStatusMeta(
+  status: string,
+  translate: (key: string) => string,
+): { label: string; toneClass: string; dotClass: string } {
+  switch (status) {
+    case "patch_verified":
+      return {
+        label: translate("agent:patchStatusVerified"),
+        toneClass: "text-success",
+        dotClass: "bg-success",
+      };
+    case "still_vulnerable":
+      return {
+        label: translate("agent:patchStatusStillVulnerable"),
+        toneClass: "text-severity-critical",
+        dotClass: "bg-severity-critical",
+      };
+    case "patch_apply_error":
+      return {
+        label: translate("agent:patchStatusApplyError"),
+        toneClass: "text-severity-critical",
+        dotClass: "bg-severity-critical",
+      };
+    case "tests_failed":
+      return {
+        label: translate("agent:patchStatusTestsFailed"),
+        toneClass: "text-warning",
+        dotClass: "bg-warning",
+      };
+    case "patch_failed":
+      return {
+        label: translate("agent:patchStatusFailed"),
+        toneClass: "text-severity-critical",
+        dotClass: "bg-severity-critical",
+      };
+    default:
+      return {
+        label: translate("agent:patchStatusSkipped"),
+        toneClass: "text-muted-foreground",
+        dotClass: "bg-muted-foreground/60",
+      };
+  }
 }
 
 const HTTP_REQUEST_LINE_RE = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+\S+\s+HTTP\/1\.[01]\b/i;
@@ -909,9 +993,20 @@ export function VerificationPacketCard({
   const [sweepOpen, setSweepOpen] = useState(false);
   const [blindReproOpen, setBlindReproOpen] = useState(false);
   const [liveOverride, setLiveOverride] = useState<AgentFinding | null>(null);
+  const [verifyingPatch, setVerifyingPatch] = useState(false);
+  const [patchOutcomeOverride, setPatchOutcomeOverride] = useState<PatchVerificationOutcome | null>(
+    null,
+  );
+  const [patchError, setPatchError] = useState<string | null>(null);
 
   const effectiveFinding =
     liveOverride && liveOverride.id === finding.id ? liveOverride : finding;
+
+  const confirmationState = resolveConfirmationState(effectiveFinding);
+  const patchOutcome =
+    patchOutcomeOverride && patchOutcomeOverride.finding_id === effectiveFinding.id
+      ? patchOutcomeOverride
+      : (effectiveFinding.finding_metadata?.patch_verification ?? null);
 
   const isLiveVerified = isLiveBlindVerifiedFinding(effectiveFinding);
   const isUnreproducible = isUnreproducibleFinding(effectiveFinding);
@@ -952,6 +1047,8 @@ export function VerificationPacketCard({
       visibleSandboxOutput ||
       artifact ||
       blindRepro ||
+      patchOutcome ||
+      (!legacy && confirmationState !== "rejected_fp") ||
       isLiveVerified ||
       isUnreproducible ||
       isReportIncomplete ||
@@ -1006,8 +1103,36 @@ export function VerificationPacketCard({
 
   const formattedSteps = steps.map((step, idx) => `${idx + 1}. ${step}`).join("\n");
 
+  async function handleVerifyPatch() {
+    if (!effectiveTaskId || verifyingPatch) return;
+    setVerifyingPatch(true);
+    setPatchError(null);
+    try {
+      const outcome = await verifyFindingPatch(effectiveTaskId, effectiveFinding.id);
+      setPatchOutcomeOverride(outcome);
+      const merged: AgentFinding = {
+        ...effectiveFinding,
+        finding_metadata: {
+          ...(effectiveFinding.finding_metadata ?? {}),
+          patch_verification: outcome,
+        },
+      };
+      setLiveOverride(merged);
+      const meta = patchStatusMeta(outcome.patch_status, translate);
+      toast.success(translate("agent:verifyPatchCompletedToast", { status: meta.label }));
+      onFindingUpdated?.(merged);
+    } catch (err) {
+      const detail = extractApiErrorDetail(err, translate("agent:verifyPatchFailed"));
+      setPatchError(detail);
+      toast.error(detail);
+    } finally {
+      setVerifyingPatch(false);
+    }
+  }
+
   const hasHeaderStrip = Boolean(
-    isLiveVerified ||
+    (!legacy && confirmationState !== "rejected_fp") ||
+      isLiveVerified ||
       isUnreproducible ||
       isReportIncomplete ||
       isStatic ||
@@ -1025,6 +1150,26 @@ export function VerificationPacketCard({
       {hasHeaderStrip && (
         <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+          {!legacy && confirmationState !== "rejected_fp" && (
+            <span
+              data-confirmation-state={confirmationState}
+              className={cn(
+                "inline-flex items-center gap-1.5 font-medium",
+                confirmationState === "confirmed" ? "text-success" : "text-warning",
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 rounded-full",
+                  confirmationState === "confirmed" ? "bg-success" : "bg-warning",
+                )}
+              />
+              {confirmationState === "confirmed"
+                ? translate("agent:confirmationStateConfirmed")
+                : translate("agent:confirmationStateNeedsReview")}
+            </span>
+          )}
           {isLiveVerified ? (
             <span
               data-verification-status="tier_a_live_verified"
@@ -1261,6 +1406,54 @@ export function VerificationPacketCard({
       {/* Live blind reproduction summary & collapsible sanitized HTTP transcript */}
       {blindRepro && <BlindReproSummaryBlock result={blindRepro} />}
 
+      {/* v14 Automated Sandbox Patch Verification strip */}
+      {patchOutcome && (() => {
+        const meta = patchStatusMeta(patchOutcome.patch_status, translate);
+        const boolText = (val: boolean | null | undefined) =>
+          val == null
+            ? "—"
+            : val
+              ? translate("agent:patchYes")
+              : translate("agent:patchNo");
+        return (
+          <div
+            data-patch-status={patchOutcome.patch_status}
+            className="space-y-1 border-t border-border/60 pt-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <span className={cn("inline-flex items-center gap-1.5 font-medium", meta.toneClass)}>
+                <span aria-hidden="true" className={cn("size-1.5 rounded-full", meta.dotClass)} />
+                {meta.label}
+              </span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                <span>
+                  {translate("agent:patchBeforeExploit")}: {boolText(patchOutcome.before_exploit_succeeded)}
+                </span>
+                <span>
+                  {translate("agent:patchAfterBlocked")}: {boolText(patchOutcome.after_exploit_blocked)}
+                </span>
+                <span>
+                  {translate("agent:patchTestsPassed")}: {boolText(patchOutcome.tests_passed)}
+                </span>
+                {patchOutcome.language && <span>{patchOutcome.language}</span>}
+                <span>{patchOutcome.duration_ms} ms</span>
+              </div>
+            </div>
+            {patchOutcome.summary_excerpt && (
+              <p className="break-words text-[11px] text-muted-foreground">
+                {patchOutcome.summary_excerpt}
+              </p>
+            )}
+          </div>
+        );
+      })()}
+
+      {patchError && (
+        <p role="alert" className="text-[11px] text-severity-critical">
+          {patchError}
+        </p>
+      )}
+
       {/* Grounded evidence references (compact single line) */}
       {evidenceRefs.length > 0 && (
         <p className="font-mono text-[11px] text-muted-foreground">
@@ -1327,6 +1520,23 @@ export function VerificationPacketCard({
           >
             <PackageCheck className="size-3" />
             {translate("agent:verificationActionRegressionPack", { defaultValue: "生成回归补丁包" })}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={verifyingPatch}
+            className="h-7 gap-1.5 border-border/70 bg-transparent px-2 text-xs text-foreground hover:border-primary/60 hover:text-primary"
+            onClick={() => void handleVerifyPatch()}
+          >
+            {verifyingPatch ? (
+              <Loader2 className="size-3 motion-safe:animate-spin" />
+            ) : (
+              <ShieldCheck className="size-3" />
+            )}
+            {verifyingPatch
+              ? translate("agent:verifyPatchRunning")
+              : translate("agent:verifyPatchInSandboxBtn")}
           </Button>
         </div>
       )}

@@ -5,17 +5,24 @@ safely inspected local handler source snippets under ``root``:
 1. ``sibling_missing_authz``: peer-controller auth/authz ratio differential.
 2. ``horizontal_idor_candidate``: object-ID route/query parameter without ownership/tenant check.
 3. ``workflow_guard_missing``: sensitive state-transition action lacking role/permission or state guard.
+4. ``mass_assignment_candidate``: HTTP body/form bound directly to Entity/Model exposing sensitive fields.
+5. ``race_condition_toctou``: resource check-then-act missing locking or atomic conditional update.
+6. ``state_machine_skip``: terminal state transition lacking prior-state guard/WHERE check.
+7. ``numeric_tampering``: client-controlled numeric/billing field lacking catalog lookup or bounds check.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import stat
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 _MAX_SOURCE_BYTES = 2 * 1024 * 1024
+_MAX_MODEL_SCAN_FILES = 500
 _MAX_HANDLER_LINES = 120
 _PROTECTED_GUARD_STATUSES = frozenset({"explicit_authz", "authenticated_only", "router_inherited"})
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -200,6 +207,365 @@ _ROLE_MUTATION_VERBS = frozenset(
 )
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DECORATOR_OR_COMMENT_RE = re.compile(r"^\s*(?:@|#|//|/\*|\*|\]|\s*$)")
+
+_MODEL_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "target",
+        "vendor",
+        "coverage",
+        "test",
+        "tests",
+        "__tests__",
+        "fixtures",
+    }
+)
+_MODEL_SOURCE_SUFFIXES = frozenset({".py", ".java", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs"})
+_INFRA_PUBLIC_SEGMENTS = frozenset(
+    {
+        "health",
+        "healthz",
+        "ready",
+        "readyz",
+        "live",
+        "livez",
+        "ping",
+        "metrics",
+        "docs",
+        "redoc",
+        "openapi.json",
+        "openapi.yaml",
+        "swagger",
+        "swagger-ui",
+        "favicon.ico",
+        "robots.txt",
+        ".well-known",
+    }
+)
+
+# 4. Mass assignment detector patterns.
+_SENSITIVE_FIELD_NAMES = (
+    r"roles?|is_admin|isAdmin|is_superuser|isSuperuser|is_staff|isStaff|"
+    r"status|balance|price|permissions?|authorities|tenant_id|tenantId|"
+    r"org_id|orgId|owner_id|ownerId|verified|is_verified|isVerified|"
+    r"credits?|plan|tier|discount|amount"
+)
+_SENSITIVE_FIELD_RE = re.compile(rf"\b(?:{_SENSITIVE_FIELD_NAMES})\b", re.I)
+_DTO_TYPE_RE = re.compile(
+    r"(?:DTO|Dto|Request|Req|Input|Command|Cmd|Payload|Param|Params|VO|Vo|Query|Filter|Response|Resp|Res)$"
+)
+_NON_MODEL_TYPES = frozenset(
+    {
+        "String",
+        "Integer",
+        "Long",
+        "Double",
+        "Float",
+        "Boolean",
+        "Object",
+        "List",
+        "Set",
+        "Map",
+        "HashMap",
+        "ArrayList",
+        "JsonNode",
+        "ObjectNode",
+        "UUID",
+        "BigDecimal",
+        "MultipartFile",
+    }
+)
+_MASS_ASSIGN_ALLOWLIST_RE = re.compile(
+    r"\b(?:setAllowedFields|setDisallowedFields|InitBinder|ALLOWED_FIELDS|ALLOWLIST|"
+    r"allowed_fields|allowlist|editable_fields|SAFE_FIELDS|updatable_fields)\b"
+    r"|\b(?:model_dump|dict)\s*\([^)]*(?:include|exclude)\s*="
+    r"|\b(?:whitelist\s*:\s*true)\b"
+    r"|\.\s*(?:Select|Omit)\s*\(\s*[\"']"
+    r"|\b(?:_|lodash)?\.?\s*(?:pick|omit)\s*\(\s*req\.body\b"
+    r"|\b(?:Pick|Omit)\s*<",
+)
+_JAVA_REQUEST_BODY_RE = re.compile(
+    r"@(?:RequestBody|ModelAttribute)\b(?:\s*@\w+(?:\([^)]*\))?)*\s+"
+    r"(?:final\s+)?([A-Z][A-Za-z0-9_]*)(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+_JAVA_BEAN_COPY_RE = re.compile(
+    r"BeanUtils\.copyProperties\s*\(\s*([A-Za-z_][\w.]*)\s*,\s*([A-Za-z_][\w.]*)\s*\)"
+)
+_PY_MODEL_UNPACK_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9_]*)\s*\(\s*\*\*\s*"
+    r"((?:payload|body|data|req|form|request\.(?:json|data|POST|get_json\(\)))(?:\.(?:dict|model_dump)\s*\([^)]*\))?)"
+)
+_PY_ORM_UNPACK_RE = re.compile(
+    r"\.objects\.(?:create|update|update_or_create|get_or_create)\s*\(\s*\*\*\s*"
+    r"(?:payload|body|data|req|form|request\.(?:data|POST|json|get_json\(\)))"
+)
+_PY_SETATTR_LOOP_RE = re.compile(
+    r"for\s+([A-Za-z_]\w*)\s*,\s*[A-Za-z_]\w*\s+in\s+"
+    r"(?:payload|body|data|req|request\.(?:json|data|POST|get_json\(\)))"
+    r"[\s\S]{0,160}?setattr\s*\(\s*[A-Za-z_][\w.]*\s*,\s*\1\b"
+)
+_PY_FILTER_ALLOWLIST_RE = re.compile(
+    r"\bif\s+[A-Za-z_]\w*\s+in\s+[A-Za-z_][\w.]*"
+    r"|\bfor\s+[A-Za-z_]\w*\s*,\s*[A-Za-z_]\w*\s+in\s+[^{]*if\s+[A-Za-z_]\w*\s+in\b"
+    r"|\bfields\s*=\s*[\[(]"
+)
+_PY_MODEL_FORM_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Form|Serializer))\s*\(")
+_GO_BIND_RE = re.compile(
+    r"(?:(?:c|ctx)\.(?:ShouldBindJSON|ShouldBind|BindJSON|Bind|ShouldBindBodyWith)"
+    r"|json\.NewDecoder\s*\(\s*r\.Body\s*\)\.Decode"
+    r"|json\.Unmarshal\s*\([^,]+)"
+    r"\s*\(\s*&([A-Za-z_][A-Za-z0-9_]*)"
+)
+_GO_VAR_TYPE_RE = r"(?:var\s+{var}\s+\*?(?:[A-Za-z_]\w*\.)?([A-Za-z_][A-Za-z0-9_]*)|{var}\s*:=\s*&?(?:[A-Za-z_]\w*\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\{{)"
+_GO_INLINE_STRUCT_RE = r"var\s+{var}\s+struct\s*\{{([^}}]*)\}}"
+_NODE_MODEL_BODY_RE = re.compile(
+    r"\b(?:([A-Z][A-Za-z0-9_]*)\.(?:create|update|insert|insertMany|updateOne|updateMany|"
+    r"findByIdAndUpdate|findOneAndUpdate|upsert|build|save)|"
+    r"(?:this\.)?[A-Za-z_]\w*(?:Repo|Repository|Model)\.(?:create|save|update|merge))"
+    r"\s*\(\s*(?:[^,\n]+,\s*)?(?:req\.body|\{\s*\.\.\.req\.body\b)"
+)
+_NODE_OBJ_ASSIGN_RE = re.compile(
+    r"Object\.assign\s*\(\s*([A-Za-z_][\w.]*)\s*,\s*(?:req\.body|\{\s*\.\.\.req\.body\b)"
+)
+_NODE_SPREAD_ASSIGN_RE = re.compile(
+    r"\.(?:create|save|update|merge|findOneAndUpdate|updateOne)\s*\(\s*"
+    r"\{\s*\.\.\.[A-Za-z_][\w.]*\s*,\s*\.\.\.(?:req\.body|body|dto|payload)\b"
+)
+_NEST_BODY_RE = re.compile(r"@Body\s*\(\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^\n,)=]+)")
+_PERSIST_CALL_RE = (
+    r"\.(?:save|saveAndFlush|Save|update|updateById|Updates|Update|insert|insertSelective|"
+    r"Create|upsert|persist|merge|create|modify)\s*\(\s*&?\b{var}\b"
+)
+_GO_WRITE_CALL_RE = re.compile(r"\.(?:Create|Save|Updates|Update|Insert|Exec)\s*\(")
+_NODE_WRITE_CALL_RE = re.compile(
+    r"\.(?:save|update|create|merge|insert|upsert|updateOne|findOneAndUpdate)\s*\("
+)
+
+# 5. Race condition / TOCTOU detector patterns.
+_RACE_RESOURCE_NAMES = (
+    r"balance|quota|coupons?|vouchers?|promo|stock|inventory|points?|credits?|"
+    r"rewards?|wallet|funds|allowance|seats?|tickets?|limit|tokens?|gift_?card|"
+    r"redemption|redeem"
+)
+_RACE_RESOURCE_RE = re.compile(
+    rf"\b(?:{_RACE_RESOURCE_NAMES})\b"
+    r"|\b(?:get|set)(?:Balance|Stock|Quota|Points|Credit|Credits|Inventory|Seats|Used|Redeemed|Claimed)\b",
+    re.I,
+)
+_RACE_NUMERIC_FIELD_NAMES = (
+    r"balance|quota|stock|inventory|points?|credits?|wallet|funds|allowance|"
+    r"seats?|tickets?|limit|remaining|available"
+)
+_RACE_FLAG_FIELD_NAMES = (
+    r"used|is_used|isUsed|redeemed|is_redeemed|isRedeemed|claimed|is_claimed|"
+    r"isClaimed|consumed"
+)
+_RACE_CHECK_RE = re.compile(
+    rf"\bif\b[^\n]*(?:\b(?:{_RACE_NUMERIC_FIELD_NAMES})\b[^\n]*(?:>=|<=|>|<|==|!=|===|!==|\.compareTo\s*\()"
+    rf"|(?:>=|<=|>|<)\s*[\w.]*\b(?:{_RACE_NUMERIC_FIELD_NAMES})\b)"
+    rf"|\b(?:getBalance|getStock|getQuota|getPoints|getCredit|getCredits|getInventory|getSeats)\s*\([^)]*\)\s*(?:\.compareTo\s*\(|>=|<=|>|<|==|!=)"
+    rf"|\b(?:{_RACE_NUMERIC_FIELD_NAMES})\.compareTo\s*\("
+    rf"|\bif\b[^\n]*\b(?:{_RACE_FLAG_FIELD_NAMES}|already_used|already_redeemed|already_claimed)\b"
+    rf"|\bif\b[^\n]*(?:isUsed|isRedeemed|isClaimed)\s*\(\s*\)"
+    rf"|\bif\b[^\n]*(?:coupon|voucher|promo|gift_?card|token)\b[^\n]*(?:status|expired|exists|==\s*(?:None|null|nil)|!=\s*(?:None|null|nil))",
+    re.I,
+)
+_RACE_ACT_RE = re.compile(
+    rf"\b(?:{_RACE_NUMERIC_FIELD_NAMES}|uses?|usage|count)\s*(?:-=|\+=|=(?!=))"
+    rf"|\b(?:{_RACE_FLAG_FIELD_NAMES})\s*=\s*(?:True|true|1|[\"'](?:used|redeemed|claimed|consumed|spent)[\"'])"
+    rf"|\.(?:setBalance|setStock|setQuota|setPoints|setCredits|setUsed|setRedeemed|setClaimed|"
+    r"deduct|debit|withdraw|redeem|consume|decrement|increment)\s*\("
+    rf"|\bUPDATE\s+[A-Za-z_][\w.`\"']*\s+SET\b",
+    re.I,
+)
+_RACE_DELETE_ACT_RE = re.compile(r"\.(?:delete|remove|Delete)\s*\(")
+_RACE_LOCK_RE = re.compile(
+    r"\bFOR\s+UPDATE\b"
+    r"|\bPESSIMISTIC_WRITE\b"
+    r"|\bselect_for_update\b"
+    r"|\bwith_for_update\b"
+    r"|@Version\b"
+    r"|@Lock\b"
+    r"|\bsynchronized\b"
+    r"|\bSETNX\b"
+    r"|\bSetNX\b"
+    r"|\bnx\s*=\s*True\b"
+    r"|\b(?:ReentrantLock|RLock|Mutex|RWMutex|Redlock|redlock|distributed_lock|"
+    r"acquire_lock|with_lock|advisory_lock|pg_advisory_xact_lock)\b"
+    r"|\b(?:threading|asyncio|redis)\.(?:Lock|RLock|lock)\b"
+    r"|\.(?:Lock|RLock|acquire)\s*\(\s*\)",
+)
+_RACE_ATOMIC_SQL_RE = re.compile(
+    rf"\bUPDATE\b(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])*\bWHERE\b"
+    rf"(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])*\b"
+    rf"(?:{_RACE_NUMERIC_FIELD_NAMES}|{_RACE_FLAG_FIELD_NAMES}|version)\s*(?:>=|<=|>|<|=)",
+    re.I | re.S,
+)
+_RACE_ORM_ATOMIC_RE = re.compile(
+    rf"(?:\.filter|\.where|\.Where)\s*\([^)]*(?:{_RACE_NUMERIC_FIELD_NAMES}|{_RACE_FLAG_FIELD_NAMES}|version)"
+    r"(?:__(?:gte|lte|gt|lt|exact)\s*=|\s*(?:>=|<=|>|<|==|=|is_\(\s*False\s*\)))"
+    r"[^)]*\)\s*(?:\.\s*values\s*\([^)]*\))?\s*\.\s*(?:update|Update|Updates)\s*\("
+    rf"|\bupdate\s*\([^)]*\)\s*\.where\s*\([^)]*(?:{_RACE_NUMERIC_FIELD_NAMES}|{_RACE_FLAG_FIELD_NAMES}|version)\s*(?:>=|<=|>|<|==|is_\(\s*False\s*\))",
+    re.I,
+)
+_RACE_DOC_ATOMIC_RE = re.compile(
+    rf"(?:updateOne|updateMany|findOneAndUpdate)\s*\(\s*\{{[^}}]*\b(?:{_RACE_NUMERIC_FIELD_NAMES}|{_RACE_FLAG_FIELD_NAMES}|version)\s*:\s*(?:\{{\s*\$(?:gte|gt|lte|lt|eq)|false|0)",
+    re.I,
+)
+_ENTITY_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,})\b")
+
+# 6. State machine skip detector patterns.
+_TERMINAL_STATES = r"paid|approved|completed|verified|refunded|shipped|settled|activated"
+_STATE_FIELD_NAMES = (
+    r"status|state|order_status|orderStatus|payment_status|paymentStatus|"
+    r"approval_status|approvalStatus|verify_status|verifyStatus|tx_status|txStatus"
+)
+_TERMINAL_VAL_EXPR = rf"(?:[\"'](?:{_TERMINAL_STATES})[\"']|(?:[A-Za-z_][\w.]*\.)?(?:PAID|APPROVED|COMPLETED|VERIFIED|REFUNDED|SHIPPED|SETTLED|ACTIVATED)\b)"
+_STATE_ASSIGN_RE = re.compile(
+    rf"\b(?:{_STATE_FIELD_NAMES})\s*=(?!=)\s*{_TERMINAL_VAL_EXPR}"
+    rf"|\.(?:setStatus|setState|setOrderStatus|setPaymentStatus|setApprovalStatus)\s*\(\s*{_TERMINAL_VAL_EXPR}",
+    re.I,
+)
+_STATE_SQL_UPDATE_RE = re.compile(
+    rf"\bUPDATE\b(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])*\bSET\b"
+    rf"(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])*\b"
+    rf"(?:{_STATE_FIELD_NAMES})\s*=\s*[\"'](?:{_TERMINAL_STATES})[\"']"
+    rf"(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])*",
+    re.I | re.S,
+)
+_STATE_SQL_WHERE_GUARD_RE = re.compile(
+    rf"\bUPDATE\b(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])+?\bSET\b"
+    rf"(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])+?\b(?:{_STATE_FIELD_NAMES})\s*=(?!=)"
+    rf"(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])+?\bWHERE\b"
+    rf"(?:\s+(?:NOT\s+)?|(?:(?!\b(?:SELECT|UPDATE|DELETE|INSERT)\b)[^;])+?\b(?:AND|OR)(?:\s+NOT)?\s+)"
+    rf"\(*\s*(?:[A-Za-z_]\w*\.)?(?:{_STATE_FIELD_NAMES})\s*(?:=(?!=)|!=|<>|\bIN\b|\bNOT\s+IN\b)",
+    re.I | re.S,
+)
+_STATE_ORM_WRITE_RE = re.compile(
+    rf"\.(?:update|Updates|Update|updateOne|updateMany|findOneAndUpdate|findByIdAndUpdate)\s*\("
+    rf"[\s\S]{{0,180}}?[\"']?(?:{_STATE_FIELD_NAMES})[\"']?\s*(?:[:=,])\s*[\"']?(?:{_TERMINAL_STATES})[\"']?",
+    re.I,
+)
+_STATE_IMPERATIVE_GUARD_RE = re.compile(
+    rf"\bif\b[^\n]*\b(?:{_STATE_FIELD_NAMES})\s*(?:==|!=|===|!==|\bin\b|\bnot\s+in\b|\.equals\s*\()"
+    rf"|\b(?:getStatus|getState|getOrderStatus|getPaymentStatus)\s*\(\s*\)\s*(?:==|!=|\.equals\s*\()"
+    rf"|\.(?:status|state)\s*\.equals\s*\("
+    rf"|\.equals\s*\([^)]*(?:status|state|getStatus|getState)"
+    rf"|\bswitch\s*\([^)]*(?:status|state|getStatus|getState)"
+    rf"|\bmatch\s+[^\n]*(?:status|state)\s*:"
+    rf"|\b(?:can_transition|canTransition|validate_transition|validateTransition|"
+    r"validate_state|validateState|check_state|checkState|check_status|checkStatus|"
+    r"allowed_transitions|ALLOWED_TRANSITIONS|STATE_TRANSITIONS|valid_states|VALID_STATES|"
+    r"transition_to|transitionTo|assert_state|assertState|ensure_state|ensureState)\b",
+    re.I,
+)
+_STATE_ORM_WHERE_GUARD_RE = re.compile(
+    rf"(?:\.filter|\.exclude|\.where|\.Where|\.andWhere)\s*\([^)]*\b(?:{_STATE_FIELD_NAMES})(?:__(?:in|exact|ne))?\s*(?:=|!=|<>|==|\.in_\(|\.notin_\(|\bIN\b|\bNOT\s+IN\b)"
+    rf"|\bwhere\s*:\s*\{{[^}}]*\b(?:{_STATE_FIELD_NAMES})\b",
+    re.I,
+)
+_STATE_MONGO_CALL_RE = re.compile(
+    r"(?:updateOne|updateMany|findOneAndUpdate)\s*\(\s*\{([^}]*)\}",
+    re.I,
+)
+_TERMINAL_NAME_EXTRACT_RE = re.compile(rf"\b({_TERMINAL_STATES})\b", re.I)
+
+# 7. Numeric tampering detector patterns.
+_NUMERIC_FIELD_NAMES = (
+    r"unit_?price|unitPrice|price|amount|quantity|qty|discount|total|fee|rate|subtotal|tax|tip|cost"
+)
+_CATALOG_SENSITIVE_FIELDS = frozenset(
+    {"price", "unit_price", "unitprice", "discount", "total", "fee", "rate", "subtotal", "cost"}
+)
+_NUMERIC_INPUT_RE = re.compile(
+    rf"(?:request\.(?:json|get_json\(\)|data|POST|GET|args|form|values)(?:\.get\s*\(\s*|\[\s*)[\"']({_NUMERIC_FIELD_NAMES})[\"']"
+    rf"|request\.getParameter\s*\(\s*[\"']({_NUMERIC_FIELD_NAMES})[\"']"
+    rf"|(?:c|ctx)\.(?:Query|DefaultQuery|PostForm|QueryParam|FormValue)\s*\(\s*[\"']({_NUMERIC_FIELD_NAMES})[\"']"
+    rf"|r\.(?:FormValue|URL\.Query\(\)\.Get)\s*\(\s*[\"']({_NUMERIC_FIELD_NAMES})[\"']"
+    rf"|req\.(?:body|query)\.({_NUMERIC_FIELD_NAMES})\b"
+    rf"|\b(?:payload|body|data|req|dto|input|cmd|form|params|orderReq|order_req)\.(?:({_NUMERIC_FIELD_NAMES})\b|get(UnitPrice|Price|Amount|Quantity|Qty|Discount|Total|Fee|Rate|Subtotal|Tax|Tip|Cost)\s*\())",
+    re.I,
+)
+_NUMERIC_SIG_PARAM_RE = re.compile(
+    rf"(?:@(?:RequestParam|PathVariable)\s*(?:\([^)]*\))?\s*(?:BigDecimal|Double|Float|Integer|Long|int|double|float|long)\s+({_NUMERIC_FIELD_NAMES})\b"
+    rf"|\b({_NUMERIC_FIELD_NAMES})\s*:\s*(?:int|float|Decimal|str|Query|Body|Form)\b)",
+    re.I,
+)
+_NUMERIC_DESTRUCTURE_RE = re.compile(r"(?:const|let|var)\s*\{([^}]+)\}\s*=\s*req\.(?:body|query)\b")
+_NUMERIC_NAME_RE = re.compile(rf"^\s*({_NUMERIC_FIELD_NAMES})\s*$", re.I)
+_NUMERIC_BOUNDS_PATTERN = (
+    r"(?<![=!<>-])(?:<=|<|>=|>)\s*(?:(?:0(?:\.0*[1-9]?\d*)?|1)\b|"
+    r"Decimal\s*\(\s*[\"']0(?:\.0*[1-9]?\d*)?[\"']\s*\)|BigDecimal\.ZERO\b)"
+)
+_NUMERIC_NEG_CONST_CHECK_RE = (
+    r"\b(?:0(?:\.0*[1-9]?\d*)?|1|Decimal\s*\(\s*[\"']0(?:\.0*[1-9]?\d*)?[\"']\s*\)|BigDecimal\.ZERO)\s*"
+    r"(?:<=|<|>=|>)\s*[\w.]*\b{var}\b"
+)
+_NUMERIC_USE_OP_RE = (
+    r"(?:(?<!/)\*(?!\*)|/(?!/)|\+|-|\+=|-=|\.(?:multiply|add|subtract|divide)\s*\()"
+)
+_NUMERIC_BILLING_CALL_RE = re.compile(
+    r"\b(?:charge|pay|bill|transfer|withdraw|refund|debit|credit|checkout|"
+    r"createOrder|create_order|place_order|placeOrder|invoice|createPayment|"
+    r"paymentIntent|stripe|save|saveAndFlush|create|insert|update|Updates|Create|Save|execute)\s*\(",
+    re.I,
+)
+_NUMERIC_VALIDATOR_RE = re.compile(
+    r"@(?:Positive|PositiveOrZero|DecimalMin|Min)\s*\("
+    r"|binding\s*:\s*[\"'][^\"']*\b(?:gt=0|gte=0|min=[01])\b"
+    r"|Field\s*\([^)]*\b(?:gt|ge)\s*=\s*0"
+    r"|\.(?:positive|nonnegative)\s*\("
+    r"|\bmin\s*\(\s*(?:0|1)\s*\)"
+    r"|\.IsPositive\s*\(\s*\)"
+    r"|\.IsNegative\s*\(\s*\)"
+    r"|\.signum\s*\(\s*\)\s*(?:<=|<|>=|>)"
+    r"|\.compareTo\s*\(\s*BigDecimal\.ZERO\s*\)\s*(?:<=|<|>=|>)"
+    r"|\.LessThanOrEqual\s*\(|\.LessThan\s*\(",
+)
+_CATALOG_LOOKUP_RE = re.compile(
+    r"\b(?:product|item|sku|catalog|plan|tariff|pricing|price_?list|coupon|discount)"
+    r"(?:_?(?:repo|repository|service|svc|dao|mapper|model|db))?"
+    r"\s*\.\s*(?:findById|find_by_id|findOne|findUnique|find_one|get|getById|get_by_id|lookup|fetch|objects\.get|First)\s*\("
+    r"|\b(?:db|session|tx)\.(?:query|get|First|Find|find)\s*\(\s*&?(?:Product|Item|Sku|Catalog|Plan|Pricing)\b"
+    r"|\bSELECT\b[^;]*\bFROM\s+[`\"']?(?:products?|items?|skus?|catalog|plans?|pricing|coupons?|discounts?)[`\"']?",
+    re.I,
+)
+_SERVER_PRICE_REF_RE = re.compile(
+    r"\b(?:product|item|sku|catalog|plan|tariff|pricing)\.(?:price|unit_price|unitPrice|cost|rate|fee|discount|getPrice|getUnitPrice|getRate)\b",
+    re.I,
+)
+
+_SLICE_PRIORITY_BY_SEVERITY = {"critical": "P0", "high": "P0", "medium": "P1", "low": "P2"}
+_PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
+_CHECKLIST_TEMPLATES = {
+    "sibling_missing_authz": (
+        "Verify authentication and authorization guards on {route} match protected sibling routes."
+    ),
+    "horizontal_idor_candidate": (
+        "Verify object-ID ownership and tenant isolation checks on {route}."
+    ),
+    "workflow_guard_missing": (
+        "Verify role/permission and workflow precondition checks before executing {route}."
+    ),
+    "mass_assignment_candidate": (
+        "Verify HTTP body binding on {route} uses a strict DTO/allowlist and blocks sensitive fields."
+    ),
+    "race_condition_toctou": (
+        "Verify check-then-act logic on {route} uses row locking, optimistic locking, mutex, or atomic conditional UPDATE."
+    ),
+    "state_machine_skip": (
+        "Verify terminal state transition on {route} checks the prior state in an application guard or WHERE clause."
+    ),
+    "numeric_tampering": (
+        "Verify numeric/billing inputs on {route} use server-side catalog lookups or strict positive bounds checks."
+    ),
+}
 
 
 def _safe_rel(raw: str | None, root: Path) -> str:
@@ -407,6 +773,19 @@ def _is_handler_open_brace(line: str, col: int) -> bool:
     return True
 
 
+_BRACE_HANDLER_DEF_TMPL = r"(?:\bfunction\s+{name}\b|\b{name}\s*=\s*(?:async\s*)?\(|\bfunc\s+(?:\([^)]*\)\s*)?{name}\s*\()"
+_ROUTE_REG_CALL_RE = re.compile(
+    r"^\s*[A-Za-z_][\w.]*\.\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Any|Handle|HandleFunc|"
+    r"Get|Post|Put|Patch|Delete|Head|Options|get|post|put|patch|delete|head|options|all)\s*\("
+)
+
+
+def _is_named_handler_ident(handler: str) -> str:
+    """Return the trailing identifier for a named handler reference, or ``''``."""
+    ident = handler.rsplit(".", 1)[-1] if handler else ""
+    return ident if re.match(r"^[A-Za-z_$][\w$]*$", ident) else ""
+
+
 def _find_brace_handler_bounds(
     lines: list[str], line_no: int, handler: str
 ) -> tuple[int, int, int, int] | None:
@@ -414,10 +793,10 @@ def _find_brace_handler_bounds(
     n = len(lines)
     idx = max(0, min(line_no - 1, n - 1))
 
-    def _locate_open_from(start_idx: int) -> tuple[int, int] | None:
+    def _locate_open_from(start_idx: int, *, max_lines: int = 15) -> tuple[int, int] | None:
         in_block = False
         ann_paren_depth = 0
-        for probe in range(start_idx, min(n, start_idx + 15)):
+        for probe in range(start_idx, min(n, start_idx + max_lines)):
             text = lines[probe]
             stripped = text.lstrip()
             if ann_paren_depth > 0:
@@ -432,16 +811,23 @@ def _find_brace_handler_bounds(
                     return probe, col
         return None
 
-    found = _locate_open_from(idx)
-    if found is None and handler and re.match(r"^[A-Za-z_$][\w$]*$", handler):
-        pat = re.compile(
-            rf"(?:\bfunction\s+{re.escape(handler)}\b|\b{re.escape(handler)}\s*=\s*(?:async\s*)?\(|\bfunc\s+(?:\([^)]*\)\s*)?{re.escape(handler)}\s*\()"
-        )
+    handler_ident = _is_named_handler_ident(handler)
+    found = _locate_open_from(idx, max_lines=1)
+    if found is None and handler_ident:
+        pat = re.compile(_BRACE_HANDLER_DEF_TMPL.format(name=re.escape(handler_ident)))
         for probe, text in enumerate(lines):
+            if text.lstrip().startswith(("//", "/*", "*")):
+                continue
             if pat.search(text):
-                idx = probe
-                found = _locate_open_from(probe)
-                break
+                located = _locate_open_from(probe)
+                if located is not None:
+                    idx = probe
+                    found = located
+                    break
+        if found is None and _ROUTE_REG_CALL_RE.match(lines[idx]):
+            return None
+    if found is None:
+        found = _locate_open_from(idx)
     if found is None:
         return None
 
@@ -486,7 +872,7 @@ def _extract_handler_context(
     handler: str,
     rel_path: str,
     code_index: Any = None,
-) -> tuple[str, str]:
+) -> tuple[str, str] | None:
     """Return ``(header_and_decorators, body_only)`` for the route handler."""
     n = len(lines)
     if n == 0:
@@ -545,8 +931,11 @@ def _extract_handler_context(
             sig_start, open_idx, open_col, end_idx = brace_bounds
             if sym_bounds is not None and abs(sym_bounds[0] - sig_start) <= 3:
                 end_idx = max(end_idx, sym_bounds[1])
-            pre_lines = _collect_attached_pre_lines(lines, min(clamped - 1, sig_start))
-            header_lines = pre_lines + lines[min(clamped - 1, sig_start) : open_idx + 1]
+            pre_lines = _collect_attached_pre_lines(lines, sig_start)
+            if sig_start <= clamped - 1 <= open_idx:
+                header_lines = pre_lines + lines[sig_start : open_idx + 1]
+            else:
+                header_lines = [lines[clamped - 1]] + pre_lines + lines[sig_start : open_idx + 1]
             open_line = lines[open_idx]
             tail_on_open = open_line[open_col + 1 :] if open_col >= 0 else ""
             body_lines = ([tail_on_open] if tail_on_open.strip() else []) + lines[
@@ -556,6 +945,8 @@ def _extract_handler_context(
                 _strip_comments_for_guard_check("\n".join(header_lines), suffix),
                 _strip_comments_for_guard_check("\n".join(body_lines), suffix),
             )
+        if _is_named_handler_ident(handler) and _ROUTE_REG_CALL_RE.match(lines[clamped - 1]):
+            return None
 
     # Generic fallback window when language/syntax is unconventional.
     start_idx = clamped - 1
@@ -587,6 +978,788 @@ def _extract_object_id_params(path: str, header: str, body: str) -> list[str]:
             raw = next((g for g in match.groups() if g), "")
             _add(raw)
     return found
+
+
+def _is_infra_public_route(route: dict[str, Any]) -> bool:
+    path = str(route.get("path") or "").strip().lower().rstrip("/")
+    if not path or path == "/":
+        return False
+    segments = [seg for seg in path.split("/") if seg]
+    return any(seg in _INFRA_PUBLIC_SEGMENTS for seg in segments)
+
+
+def _extract_brace_block(lines: list[str], start_idx: int, max_lines: int = 120) -> list[str]:
+    in_block = False
+    depth = 0
+    started = False
+    collected: list[str] = []
+    limit = min(len(lines), start_idx + max_lines)
+    for idx in range(start_idx, limit):
+        line = lines[idx]
+        collected.append(line)
+        braces, in_block = _scan_code_braces(line, in_block)
+        for _col, ch in braces:
+            if ch == "{":
+                depth += 1
+                started = True
+            elif ch == "}":
+                depth -= 1
+                if started and depth <= 0:
+                    return collected
+    return collected
+
+
+def _inspect_model_in_lines(
+    model_name: str, lines: list[str], suffix: str
+) -> dict[str, Any] | None:
+    """Inspect a class/struct/interface definition in ``lines`` for sensitive fields & guards."""
+    if not model_name or not lines:
+        return None
+    escaped = re.escape(model_name)
+    if suffix == ".java":
+        pat = re.compile(rf"\bclass\s+{escaped}\b")
+        for idx, line in enumerate(lines):
+            if not pat.search(line):
+                continue
+            block_lines = _extract_brace_block(lines, idx)
+            block_text = "\n".join(block_lines)
+            class_ignored: set[str] = set()
+            for m in re.finditer(r"@JsonIgnoreProperties\s*\(([^)]*)\)", block_text):
+                for name in re.findall(r"""["']([A-Za-z_]\w*)["']""", m.group(1)):
+                    class_ignored.add(name.lower())
+            unprotected: list[str] = []
+            protected: list[str] = []
+            for j, bline in enumerate(block_lines[1:], 1):
+                field_m = re.match(
+                    r"^\s*(?:private|protected|public)\s+(?:final\s+)?[A-Za-z0-9_<>,.\[\]\s?]+\s+([A-Za-z_]\w*)\s*(?:=|;)",
+                    bline,
+                )
+                if not field_m:
+                    continue
+                fname = field_m.group(1)
+                if not _SENSITIVE_FIELD_RE.fullmatch(fname):
+                    continue
+                pre = "\n".join(block_lines[max(0, j - 3) : j])
+                is_guarded = (
+                    fname.lower() in class_ignored
+                    or bool(re.search(r"@JsonIgnore\b", pre))
+                    or bool(re.search(r"@JsonProperty\s*\([^)]*READ_ONLY", pre))
+                )
+                (protected if is_guarded else unprotected).append(fname)
+            return {
+                "found": True,
+                "unprotected": unprotected,
+                "protected": protected,
+                "has_version": "@Version" in block_text,
+                "block_text": block_text,
+            }
+        return None
+
+    if suffix == ".go":
+        pat = re.compile(rf"\btype\s+{escaped}\s+struct\s*\{{")
+        for idx, line in enumerate(lines):
+            if not pat.search(line):
+                continue
+            block_lines = _extract_brace_block(lines, idx)
+            unprotected = []
+            protected = []
+            for bline in block_lines[1:]:
+                fm = re.match(r"^\s*([A-Z][A-Za-z0-9_]*)\s+[^`]+(`[^`]*`)?", bline)
+                if not fm:
+                    continue
+                fname, tag = fm.group(1), fm.group(2) or ""
+                if not _SENSITIVE_FIELD_RE.fullmatch(fname):
+                    continue
+                is_guarded = bool(re.search(r'json:"-(?:,[^"]*)?"', tag))
+                (protected if is_guarded else unprotected).append(fname)
+            block_text = "\n".join(block_lines)
+            return {
+                "found": True,
+                "unprotected": unprotected,
+                "protected": protected,
+                "has_version": False,
+                "block_text": block_text,
+            }
+        return None
+
+    if suffix == ".py":
+        pat = re.compile(rf"^(\s*)class\s+{escaped}\b[^:]*:")
+        for idx, line in enumerate(lines):
+            m = pat.match(line)
+            if not m:
+                continue
+            base_indent = len(m.group(1))
+            block_lines = [line]
+            for probe in range(idx + 1, min(len(lines), idx + 120)):
+                raw = lines[probe]
+                stripped = raw.strip()
+                if not stripped:
+                    block_lines.append(raw)
+                    continue
+                if len(raw) - len(raw.lstrip(" \t")) <= base_indent:
+                    break
+                block_lines.append(raw)
+            block_text = "\n".join(block_lines)
+            fields_all = bool(re.search(r"""\bfields\s*=\s*["']__all__["']""", block_text))
+            explicit_fields_m = re.search(r"\bfields\s*=\s*[\[(]([^\])]+)[\])]", block_text)
+            explicit_fields = (
+                {
+                    n.lower()
+                    for n in re.findall(r"""["']([A-Za-z_]\w*)["']""", explicit_fields_m.group(1))
+                }
+                if explicit_fields_m
+                else None
+            )
+            ro_m = re.search(
+                r"\b(?:read_only_fields|exclude)\s*=\s*[\[(]([^\])]+)[\])]", block_text
+            )
+            ro_fields = (
+                {n.lower() for n in re.findall(r"""["']([A-Za-z_]\w*)["']""", ro_m.group(1))}
+                if ro_m
+                else set()
+            )
+            unprotected = []
+            protected = []
+            for bline in block_lines[1:]:
+                fm = re.match(r"^\s*([a-zA-Z_]\w*)\s*(?::|=)", bline)
+                if not fm:
+                    continue
+                fname = fm.group(1)
+                if not _SENSITIVE_FIELD_RE.fullmatch(fname):
+                    continue
+                low = fname.lower()
+                is_guarded = low in ro_fields or (
+                    explicit_fields is not None and low not in explicit_fields
+                )
+                (protected if is_guarded else unprotected).append(fname)
+            return {
+                "found": True,
+                "unprotected": unprotected,
+                "protected": protected,
+                "fields_all": fields_all,
+                "has_explicit_fields": explicit_fields is not None,
+                "has_version": False,
+                "block_text": block_text,
+            }
+        return None
+
+    # TS / JS class or interface.
+    pat = re.compile(rf"\b(?:class|interface)\s+{escaped}\b")
+    for idx, line in enumerate(lines):
+        if not pat.search(line):
+            continue
+        block_lines = _extract_brace_block(lines, idx)
+        block_text = "\n".join(block_lines)
+        unprotected = []
+        protected = []
+        for j, bline in enumerate(block_lines[1:], 1):
+            fm = re.match(
+                r"^\s*(?:(?:public|private|protected|readonly)\s+)*([A-Za-z_]\w*)\s*[?!]?\s*:",
+                bline,
+            )
+            if not fm:
+                continue
+            fname = fm.group(1)
+            if not _SENSITIVE_FIELD_RE.fullmatch(fname):
+                continue
+            pre = "\n".join(block_lines[max(0, j - 3) : j])
+            is_guarded = bool(re.search(r"@Exclude\s*\(", pre))
+            (protected if is_guarded else unprotected).append(fname)
+        return {
+            "found": True,
+            "unprotected": unprotected,
+            "protected": protected,
+            "has_version": False,
+            "block_text": block_text,
+        }
+    return None
+
+
+def _make_model_lookup(
+    root_path: Path,
+    root_resolved: Path,
+    file_cache: dict[str, list[str] | None],
+) -> Callable[[str, str, list[str] | None], dict[str, Any] | None]:
+    repo_files_cache: list[str] | None = None
+    result_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+
+    def _list_repo_files() -> list[str]:
+        nonlocal repo_files_cache
+        if repo_files_cache is not None:
+            return repo_files_cache
+        collected: list[str] = []
+        if root_path.is_dir():
+            for dirpath, dirnames, filenames in os.walk(root_path, topdown=True, followlinks=False):
+                dirnames[:] = [d for d in sorted(dirnames) if d not in _MODEL_SCAN_SKIP_DIRS]
+                cur = Path(dirpath)
+                for fname in sorted(filenames):
+                    if PurePosixPath(fname).suffix.lower() not in _MODEL_SOURCE_SUFFIXES:
+                        continue
+                    fpath = cur / fname
+                    if fpath.is_symlink():
+                        continue
+                    rel = _safe_rel(fpath.relative_to(root_path).as_posix(), root_path)
+                    if rel:
+                        collected.append(rel)
+                    if len(collected) >= _MAX_MODEL_SCAN_FILES:
+                        repo_files_cache = collected
+                        return collected
+        repo_files_cache = collected
+        return collected
+
+    def _lookup(
+        model_name: str, current_rel: str, current_lines: list[str] | None
+    ) -> dict[str, Any] | None:
+        key = (current_rel, model_name)
+        if key in result_cache:
+            return result_cache[key]
+        cur_suffix = PurePosixPath(current_rel).suffix.lower()
+        if current_lines:
+            local = _inspect_model_in_lines(model_name, current_lines, cur_suffix)
+            if local is not None:
+                result_cache[key] = local
+                return local
+        # Prefer files in matching language suffix whose stem matches model_name first.
+        target_low = model_name.lower()
+        if cur_suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
+            compat_suffixes = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs"})
+        else:
+            compat_suffixes = frozenset({cur_suffix})
+        candidates = [
+            p for p in _list_repo_files() if PurePosixPath(p).suffix.lower() in compat_suffixes
+        ]
+        ordered = sorted(
+            candidates,
+            key=lambda p: (
+                PurePosixPath(p).stem.lower() != target_low,
+                PurePosixPath(p).suffix.lower() != cur_suffix,
+                p,
+            ),
+        )
+        for rel in ordered:
+            if rel == current_rel:
+                continue
+            lines = _read_lines_safe(root_path, root_resolved, rel, file_cache)
+            if not lines:
+                continue
+            info = _inspect_model_in_lines(model_name, lines, PurePosixPath(rel).suffix.lower())
+            if info is not None:
+                result_cache[key] = info
+                return info
+        result_cache[key] = None
+        return None
+
+    return _lookup
+
+
+def _is_dto_or_non_model(type_name: str) -> bool:
+    clean = type_name.strip().lstrip("*").split(".")[-1]
+    if not clean or clean in _NON_MODEL_TYPES:
+        return True
+    return bool(_DTO_TYPE_RE.search(clean))
+
+
+def _detect_mass_assignment(
+    route: dict[str, Any],
+    header_text: str,
+    body_text: str,
+    same_file_lines: list[str] | None,
+    model_lookup: Callable[[str, str, list[str] | None], dict[str, Any] | None],
+) -> tuple[str, str] | None:
+    if route["method"] not in _STATE_CHANGING_METHODS and route["method"] != "ANY":
+        return None
+    if _is_infra_public_route(route):
+        return None
+    combined = f"{header_text}\n{body_text}"
+    if _MASS_ASSIGN_ALLOWLIST_RE.search(combined):
+        return None
+    rel = route["file_path"]
+    suffix = PurePosixPath(rel).suffix.lower()
+
+    def _check_model(
+        type_name: str, binding_desc: str, *, require_fields_if_found: bool = True
+    ) -> tuple[str, str] | None:
+        clean_type = type_name.strip().lstrip("*").split(".")[-1]
+        info = model_lookup(clean_type, rel, same_file_lines)
+        if info is not None:
+            if require_fields_if_found and not info["unprotected"]:
+                return None
+            fields_label = ", ".join(info["unprotected"][:4])
+            detail = (
+                f"exposing unprotected sensitive field(s) [{fields_label}]"
+                if fields_label
+                else "without allowlist/DTO protection"
+            )
+            return (
+                "high",
+                f"Mass assignment risk on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                f"{binding_desc} {detail}.",
+            )
+        return (
+            "high",
+            f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+            f"{binding_desc} without DTO/allowlist or field-level read-only guards.",
+        )
+
+    if suffix == ".java":
+        for m in _JAVA_REQUEST_BODY_RE.finditer(header_text):
+            type_name, var_name = m.group(1), m.group(2)
+            if _is_dto_or_non_model(type_name):
+                continue
+            direct_persist = re.search(_PERSIST_CALL_RE.format(var=re.escape(var_name)), body_text)
+            bean_copy = any(
+                cm.group(1) == var_name for cm in _JAVA_BEAN_COPY_RE.finditer(body_text)
+            )
+            if not direct_persist and not bean_copy:
+                continue
+            res = _check_model(
+                type_name, f"@RequestBody {type_name} {var_name} bound directly to persistence"
+            )
+            if res is not None:
+                return res
+        return None
+
+    if suffix == ".py":
+        for m in _PY_MODEL_UNPACK_RE.finditer(body_text):
+            model_name, source = m.group(1), m.group(2)
+            if _is_dto_or_non_model(model_name):
+                continue
+            res = _check_model(
+                model_name, f"{model_name}(**{source}) unpacks request payload directly"
+            )
+            if res is not None:
+                return res
+        if _PY_ORM_UNPACK_RE.search(body_text):
+            return (
+                "high",
+                f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                "ORM create/update unpacks request payload directly without allowlist.",
+            )
+        if _PY_SETATTR_LOOP_RE.search(body_text) and not _PY_FILTER_ALLOWLIST_RE.search(body_text):
+            return (
+                "high",
+                f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                "setattr loop applies request keys directly without an allowlist.",
+            )
+        for m in _PY_MODEL_FORM_REF_RE.finditer(body_text):
+            form_name = m.group(1)
+            info = model_lookup(form_name, rel, same_file_lines)
+            if info and info.get("fields_all") and not info.get("has_explicit_fields"):
+                return (
+                    "high",
+                    f"Mass assignment risk on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                    f"{form_name} uses fields='__all__' without explicit allowlist.",
+                )
+        return None
+
+    if suffix == ".go":
+        for m in _GO_BIND_RE.finditer(body_text):
+            var_name = m.group(1)
+            inline_m = re.search(
+                _GO_INLINE_STRUCT_RE.format(var=re.escape(var_name)), body_text, re.S
+            )
+            if inline_m:
+                struct_body = inline_m.group(1)
+                exposed = []
+                for sline in struct_body.splitlines():
+                    fm = re.match(r"^\s*([A-Z][A-Za-z0-9_]*)\s+[^`]+(`[^`]*`)?", sline)
+                    if fm and _SENSITIVE_FIELD_RE.fullmatch(fm.group(1)):
+                        if not re.search(r'json:"-(?:,[^"]*)?"', fm.group(2) or ""):
+                            exposed.append(fm.group(1))
+                if not exposed:
+                    continue
+                return (
+                    "high",
+                    f"Mass assignment risk on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                    f"inline struct bound via JSON exposes sensitive field(s) [{', '.join(exposed[:4])}].",
+                )
+            type_m = re.search(_GO_VAR_TYPE_RE.format(var=re.escape(var_name)), body_text)
+            type_name = (type_m.group(1) or type_m.group(2)) if type_m else ""
+            if type_name and _is_dto_or_non_model(type_name):
+                continue
+            if not _GO_WRITE_CALL_RE.search(body_text) and not type_name:
+                continue
+            if type_name:
+                res = _check_model(
+                    type_name, f"JSON/body bound directly to {type_name} (&{var_name})"
+                )
+                if res is not None:
+                    return res
+            elif re.search(_PERSIST_CALL_RE.format(var=re.escape(var_name)), body_text):
+                return (
+                    "high",
+                    f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                    f"request body bound directly to '&{var_name}' and persisted without DTO/allowlist.",
+                )
+        return None
+
+    # Node / TS (Express / NestJS)
+    model_body_m = _NODE_MODEL_BODY_RE.search(body_text)
+    if model_body_m:
+        model_name = model_body_m.group(1)
+        if model_name:
+            res = _check_model(model_name, f"{model_name} persists req.body directly")
+            if res is not None:
+                return res
+        else:
+            return (
+                "high",
+                f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+                "repository/model writes req.body directly without DTO/Pick/omit allowlist.",
+            )
+    if _NODE_OBJ_ASSIGN_RE.search(body_text):
+        return (
+            "high",
+            f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+            "Object.assign merges req.body directly into entity without allowlist.",
+        )
+    if _NODE_SPREAD_ASSIGN_RE.search(body_text):
+        return (
+            "high",
+            f"Mass assignment candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+            "spread of req.body passed directly to persistence call without allowlist.",
+        )
+    for m in _NEST_BODY_RE.finditer(header_text):
+        var_name, raw_type = m.group(1), m.group(2).strip()
+        if re.search(r"\b(?:Pick|Omit)\s*<", raw_type):
+            continue
+        partial_m = re.match(r"Partial\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>", raw_type)
+        type_name = partial_m.group(1) if partial_m else raw_type.split("<", 1)[0].strip()
+        if (
+            not type_name
+            or type_name.lower() in {"any", "object", "unknown", "record"}
+            or _is_dto_or_non_model(type_name)
+        ):
+            continue
+        if not _NODE_WRITE_CALL_RE.search(body_text) and not partial_m:
+            continue
+        if re.search(
+            _PERSIST_CALL_RE.format(var=re.escape(var_name)), body_text
+        ) or _NODE_WRITE_CALL_RE.search(body_text):
+            res = _check_model(type_name, f"@Body() {var_name}: {raw_type} persisted directly")
+            if res is not None:
+                return res
+    return None
+
+
+def _detect_race_condition_toctou(
+    route: dict[str, Any],
+    header_text: str,
+    body_text: str,
+    same_file_lines: list[str] | None,
+    model_lookup: Callable[[str, str, list[str] | None], dict[str, Any] | None],
+) -> tuple[str, str] | None:
+    if not _RACE_RESOURCE_RE.search(body_text):
+        return None
+    check_m = _RACE_CHECK_RE.search(body_text)
+    if not check_m:
+        return None
+    act_m = _RACE_ACT_RE.search(body_text)
+    if act_m is None:
+        # Allow delete/remove of a coupon/voucher/token after existence/state check.
+        if re.search(r"\b(?:coupon|voucher|promo|gift_?card|token)\b", body_text, re.I):
+            act_m = _RACE_DELETE_ACT_RE.search(body_text)
+    if act_m is None:
+        return None
+    # Require check before last matching act.
+    all_acts = list(_RACE_ACT_RE.finditer(body_text))
+    if not all_acts and act_m is not None:
+        all_acts = [act_m]
+    if check_m.start() >= all_acts[-1].end():
+        return None
+    combined = f"{header_text}\n{body_text}"
+    if (
+        _RACE_LOCK_RE.search(combined)
+        or _RACE_ATOMIC_SQL_RE.search(body_text)
+        or _RACE_ORM_ATOMIC_RE.search(body_text)
+        or _RACE_DOC_ATOMIC_RE.search(body_text)
+    ):
+        return None
+    # Check referenced Entity definitions for optimistic locking (@Version).
+    rel = route["file_path"]
+    if PurePosixPath(rel).suffix.lower() == ".java":
+        seen_entities: set[str] = set()
+        for em in _ENTITY_REF_RE.finditer(body_text):
+            ename = em.group(1)
+            if ename in seen_entities or _is_dto_or_non_model(ename):
+                continue
+            seen_entities.add(ename)
+            info = model_lookup(ename, rel, same_file_lines)
+            if info and info.get("has_version"):
+                return None
+    return (
+        "high",
+        f"TOCTOU race condition candidate on {route['method']} {route['path']} "
+        f"({rel}:{route['line']}): check-then-act on resource lacks locking "
+        "(FOR UPDATE / select_for_update / PESSIMISTIC_WRITE / @Version / Mutex / atomic UPDATE).",
+    )
+
+
+def _mongo_filter_has_state_guard(body_text: str) -> bool:
+    for m in _STATE_MONGO_CALL_RE.finditer(body_text):
+        if re.search(rf"\b(?:{_STATE_FIELD_NAMES})\b", m.group(1), re.I):
+            return True
+    return False
+
+
+def _detect_state_machine_skip(
+    route: dict[str, Any],
+    header_text: str,
+    body_text: str,
+) -> tuple[str, str] | None:
+    combined = f"{header_text}\n{body_text}"
+    # 1. Check SQL UPDATE statements (including Java @Update annotations in header_text).
+    for sql_m in _STATE_SQL_UPDATE_RE.finditer(combined):
+        stmt = sql_m.group(0)
+        if _STATE_SQL_WHERE_GUARD_RE.search(stmt):
+            continue
+        state_m = _TERMINAL_NAME_EXTRACT_RE.search(stmt)
+        target = state_m.group(1).lower() if state_m else "terminal"
+        if _STATE_IMPERATIVE_GUARD_RE.search(body_text):
+            # Allow imperative guard in body before SQL call (skip if SQL is pure annotation without body guard).
+            guard_m = _STATE_IMPERATIVE_GUARD_RE.search(body_text)
+            if guard_m and (
+                sql_m.start() < len(header_text)
+                or guard_m.start() < sql_m.start() - len(header_text) - 1
+            ):
+                continue
+        return (
+            "high",
+            f"State machine skip candidate on {route['method']} {route['path']} "
+            f"({route['file_path']}:{route['line']}): SQL UPDATE transitions to '{target}' "
+            "without checking prior state in guard or WHERE clause.",
+        )
+
+    # 2. Check imperative assignment / setter / ORM update in body_text.
+    write_m: re.Match[str] | None = None
+    target = ""
+    for line in body_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("if ", "if(", "elif ", "when ", "case ")):
+            continue
+        am = _STATE_ASSIGN_RE.search(line)
+        if am:
+            # Find position in body_text.
+            pos = body_text.find(line)
+            write_m = am
+            sm = _TERMINAL_NAME_EXTRACT_RE.search(am.group(0))
+            target = sm.group(1).lower() if sm else "terminal"
+            write_pos = pos
+            break
+    else:
+        write_pos = -1
+
+    if write_m is None:
+        orm_m = _STATE_ORM_WRITE_RE.search(body_text)
+        if orm_m:
+            write_m = orm_m
+            write_pos = orm_m.start()
+            sm = _TERMINAL_NAME_EXTRACT_RE.search(orm_m.group(0))
+            target = sm.group(1).lower() if sm else "terminal"
+
+    if write_m is None:
+        return None
+
+    # Suppress if SQL WHERE / ORM WHERE / Mongo filter checks prior state.
+    if (
+        _STATE_SQL_WHERE_GUARD_RE.search(body_text)
+        or _STATE_ORM_WHERE_GUARD_RE.search(body_text)
+        or _mongo_filter_has_state_guard(body_text)
+    ):
+        return None
+
+    guard_m = _STATE_IMPERATIVE_GUARD_RE.search(body_text)
+    if guard_m and guard_m.start() < write_pos:
+        return None
+
+    return (
+        "high",
+        f"State machine skip candidate on {route['method']} {route['path']} "
+        f"({route['file_path']}:{route['line']}): transitions state to '{target}' "
+        "without checking prior/current state in a guard or WHERE clause.",
+    )
+
+
+def _field_has_bounds_check(var_name: str, combined: str, body_text: str) -> bool:
+    escaped = re.escape(var_name)
+    # Direct comparison against 0/1/Decimal('0')/BigDecimal.ZERO.
+    direct_re = re.compile(
+        rf"\b{escaped}\s*(?:\(\s*\))?\s*(?:{_NUMERIC_BOUNDS_PATTERN}|\.compareTo\s*\(\s*BigDecimal\.ZERO\s*\)\s*(?:<=|<|>=|>)|\.signum\s*\(\s*\)\s*(?:<=|<|>=|>)|\.IsPositive\s*\(|\.IsNegative\s*\(|\.LessThanOrEqual\s*\(|\.LessThan\s*\()",
+        re.I,
+    )
+    if direct_re.search(body_text):
+        return True
+    rev_re = re.compile(_NUMERIC_NEG_CONST_CHECK_RE.format(var=escaped), re.I)
+    if rev_re.search(body_text):
+        return True
+    # Inline signature/decorator validator attached near the field name.
+    sig_val_re = re.compile(
+        rf"(?:@(?:Positive|PositiveOrZero|DecimalMin|Min)\s*\([^\n]*\n?\s*[^\n]*\b{escaped}\b"
+        rf"|\b{escaped}\b[^\n]{{0,60}}(?:Field\s*\([^)]*\b(?:gt|ge)\s*=\s*0|gt=0|gte=0|min=[01]|\.positive\s*\(|\.nonnegative\s*\(|Query\([^)]*\b(?:gt|ge)\s*=\s*0|Body\([^)]*\b(?:gt|ge)\s*=\s*0))",
+        re.I,
+    )
+    return bool(sig_val_re.search(combined))
+
+
+def _model_field_has_validator(
+    var_name: str,
+    header_text: str,
+    body_text: str,
+    rel: str,
+    same_file_lines: list[str] | None,
+    model_lookup: Callable[[str, str, list[str] | None], dict[str, Any] | None],
+) -> bool:
+    # Look for DTO/Model type names declared in header_text or body_text (e.g., payload: OrderReq, var req OrderReq).
+    type_names = set(
+        re.findall(
+            r"(?::\s*|@RequestBody\s+(?:final\s+)?|var\s+\w+\s+\*?(?:\w+\.)?)([A-Z][A-Za-z0-9_]*)",
+            f"{header_text}\n{body_text}",
+        )
+    )
+    for tname in sorted(type_names):
+        if tname in _NON_MODEL_TYPES:
+            continue
+        info = model_lookup(tname, rel, same_file_lines)
+        if not info:
+            continue
+        block = info.get("block_text") or ""
+        for line in block.splitlines():
+            if re.search(
+                rf"\b{re.escape(var_name)}\b", line, re.I
+            ) and _NUMERIC_VALIDATOR_RE.search(line):
+                return True
+        if re.search(
+            rf"@(?:Positive|PositiveOrZero|DecimalMin|Min)\b[\s\S]{{0,80}}?\b{re.escape(var_name)}\b",
+            block,
+            re.I,
+        ):
+            return True
+    return False
+
+
+def _detect_numeric_tampering(
+    route: dict[str, Any],
+    header_text: str,
+    body_text: str,
+    same_file_lines: list[str] | None,
+    model_lookup: Callable[[str, str, list[str] | None], dict[str, Any] | None],
+) -> tuple[str, str] | None:
+    if not body_text:
+        return None
+    rel = route["file_path"]
+    combined = f"{header_text}\n{body_text}"
+    fields: dict[str, str] = {}
+
+    for m in _NUMERIC_INPUT_RE.finditer(body_text):
+        raw = next((g for g in m.groups() if g), "")
+        if not raw:
+            continue
+        if raw.startswith("get"):
+            norm = raw[3:]
+            key = norm[:1].lower() + norm[1:]
+        else:
+            key = raw
+        fields.setdefault(key.lower(), key)
+
+    for m in _NUMERIC_SIG_PARAM_RE.finditer(header_text):
+        raw = next((g for g in m.groups() if g), "")
+        if raw:
+            fields.setdefault(raw.lower(), raw)
+
+    for m in _NUMERIC_DESTRUCTURE_RE.finditer(body_text):
+        for part in m.group(1).split(","):
+            lhs = part.split(":", 1)[0].split("=", 1)[0].strip()
+            nm = _NUMERIC_NAME_RE.match(lhs)
+            if nm:
+                name = nm.group(1)
+                fields.setdefault(name.lower(), name)
+
+    if not fields:
+        return None
+
+    has_catalog_lookup = bool(_CATALOG_LOOKUP_RE.search(body_text))
+    has_server_price = bool(_SERVER_PRICE_REF_RE.search(body_text))
+    has_billing_call = bool(_NUMERIC_BILLING_CALL_RE.search(body_text))
+
+    # Build simple alias map: local_var = payload.price -> check bounds on local_var too.
+    aliases: dict[str, set[str]] = {k: {v} for k, v in fields.items()}
+    for low_key, orig_name in fields.items():
+        for am in re.finditer(
+            rf"\b([A-Za-z_]\w*)\s*=(?!=)\s*[^\n;]*\b(?:{re.escape(orig_name)}|get{re.escape(orig_name[:1].upper() + orig_name[1:])})\b",
+            body_text,
+            re.I,
+        ):
+            aliases[low_key].add(am.group(1))
+
+    flagged: list[str] = []
+    for low_key, orig_name in sorted(fields.items()):
+        names = aliases[low_key]
+        # Must be used in arithmetic, billing/write call, or value assignment (not just read/logged).
+        used = False
+        for nm in names:
+            esc = re.escape(nm)
+            if re.search(
+                rf"\b{esc}\b\s*{_NUMERIC_USE_OP_RE}|{_NUMERIC_USE_OP_RE}\s*[\w.]*\b{esc}\b",
+                body_text,
+            ):
+                used = True
+                break
+            if has_billing_call and re.search(
+                r"\b(?:charge|pay|bill|transfer|withdraw|refund|debit|credit|checkout|"
+                r"createOrder|create_order|place_order|placeOrder|invoice|createPayment|"
+                rf"paymentIntent|stripe|save|saveAndFlush|create|insert|update|Updates|Create|Save|execute)\s*\([^)]*\b{esc}\b",
+                body_text,
+                re.I,
+            ):
+                used = True
+                break
+            if re.search(
+                rf"\.\s*(?:total|amount|price|balance|subtotal|fee|discount|charge)\s*=(?!=)\s*[^\n;]*\b{esc}\b",
+                body_text,
+                re.I,
+            ):
+                used = True
+                break
+        if not used:
+            continue
+
+        # Check server-side catalog validation / comparison for price-like fields.
+        if low_key in _CATALOG_SENSITIVE_FIELDS and has_catalog_lookup and has_server_price:
+            # If handler explicitly compares client field against server price or ignores client field, suppress.
+            if any(
+                re.search(
+                    rf"\b{re.escape(nm)}\b\s*(?:==|!=|===|!==|\.compareTo\s*\(|\.equals\s*\()\s*[^\n]*(?:product|item|sku|catalog|plan|tariff|pricing)",
+                    body_text,
+                    re.I,
+                )
+                or re.search(
+                    rf"(?:product|item|sku|catalog|plan|tariff|pricing)\.(?:price|unit_price|unitPrice|cost|rate|fee|discount|getPrice)\s*(?:==|!=|===|!==|\.compareTo\s*\(|\.equals\s*\()\s*[^\n]*\b{re.escape(nm)}\b",
+                    body_text,
+                    re.I,
+                )
+                for nm in names
+            ):
+                continue
+
+        # Check positive / non-negative bounds check.
+        if any(_field_has_bounds_check(nm, combined, body_text) for nm in names):
+            continue
+        if _model_field_has_validator(
+            orig_name, header_text, body_text, rel, same_file_lines, model_lookup
+        ):
+            continue
+
+        flagged.append(orig_name)
+
+    if not flagged:
+        return None
+    fields_label = ", ".join(flagged[:4])
+    return (
+        "high",
+        f"Numeric tampering candidate on {route['method']} {route['path']} ({rel}:{route['line']}): "
+        f"client-controlled [{fields_label}] used in arithmetic/billing/write without "
+        "server-side catalog validation or positive bounds check.",
+    )
 
 
 def _matched_workflow_action(method: str, path: str, handler: str) -> str | None:
@@ -687,6 +1860,7 @@ def analyze_business_logic_anomalies(
             route_contexts[rkey] = _extract_handler_context(
                 lines, route["line"], route["handler"], route["file_path"], code_index
             )
+    model_lookup = _make_model_lookup(root_path, root_resolved, file_cache)
 
     # 1. Sibling Missing Authz differential analysis (grouped by file_path).
     for rel_path, file_routes in by_file.items():
@@ -735,12 +1909,31 @@ def analyze_business_logic_anomalies(
                 cwe_id="CWE-862",
             )
 
-    # 2. Horizontal IDOR candidate & 3. Workflow guard missing.
+    # 2. Horizontal IDOR candidate & 3. Workflow guard missing & 4-7 deep business logic.
     for route in normalized_routes:
-        if _is_public_route(route):
-            continue
         rkey = (route["file_path"], route["line"], route["method"], route["path"])
         ctx = route_contexts.get(rkey)
+        same_file_lines = file_cache.get(route["file_path"])
+
+        # Detector 4: mass_assignment_candidate (still inspects /register & /signup).
+        if ctx is not None:
+            header_text, body_text = ctx
+            mass_hit = _detect_mass_assignment(
+                route, header_text, body_text, same_file_lines, model_lookup
+            )
+            if mass_hit is not None:
+                sev, ev = mass_hit
+                _emit(
+                    kind="mass_assignment_candidate",
+                    severity=sev,
+                    route=route,
+                    peer_protected_ratio=None,
+                    evidence=ev,
+                    cwe_id="CWE-915",
+                )
+
+        if _is_public_route(route):
+            continue
         guard_blob = " ".join(route["guards"])
 
         # Detector 2: horizontal_idor_candidate (requires readable handler source to avoid noise).
@@ -805,6 +1998,41 @@ def analyze_business_logic_anomalies(
                     cwe_id="CWE-841",
                 )
 
+        # Detectors 5-7 require readable handler source.
+        if ctx is not None:
+            header_text, body_text = ctx
+            for kind, cwe_id, result in (
+                (
+                    "race_condition_toctou",
+                    "CWE-362",
+                    _detect_race_condition_toctou(
+                        route, header_text, body_text, same_file_lines, model_lookup
+                    ),
+                ),
+                (
+                    "state_machine_skip",
+                    "CWE-841",
+                    _detect_state_machine_skip(route, header_text, body_text),
+                ),
+                (
+                    "numeric_tampering",
+                    "CWE-840",
+                    _detect_numeric_tampering(
+                        route, header_text, body_text, same_file_lines, model_lookup
+                    ),
+                ),
+            ):
+                if result is not None:
+                    sev, ev = result
+                    _emit(
+                        kind=kind,
+                        severity=sev,
+                        route=route,
+                        peer_protected_ratio=None,
+                        evidence=ev,
+                        cwe_id=cwe_id,
+                    )
+
     anomalies.sort(
         key=lambda item: (
             -_SEVERITY_RANK.get(item["severity"], 0),
@@ -821,4 +2049,78 @@ def analyze_business_logic_anomalies(
     return bounded
 
 
-__all__ = ["analyze_business_logic_anomalies"]
+def build_business_logic_slice_seeds(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Emit deterministic ``business_logic`` slice seeds from an analyzer/recon report dict."""
+    if not isinstance(report, dict):
+        return []
+    raw_anomalies = (
+        report.get("business_logic_anomalies")
+        if "business_logic_anomalies" in report
+        else report.get("anomalies")
+    )
+    if not isinstance(raw_anomalies, (list, tuple)):
+        return []
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in raw_anomalies:
+        if not isinstance(item, dict):
+            continue
+        file_path = str(item.get("file_path") or "").replace("\\", "/").strip()
+        if not file_path:
+            continue
+        grouped[file_path].append(item)
+
+    seeds: list[dict[str, Any]] = []
+    for file_path in sorted(grouped):
+        items = grouped[file_path]
+        kinds = sorted({str(it.get("kind") or "unknown") for it in items})
+        best_priority = min(
+            (
+                _SLICE_PRIORITY_BY_SEVERITY.get(str(it.get("severity") or "").lower(), "P2")
+                for it in items
+            ),
+            key=lambda p: _PRIORITY_RANK.get(p, 9),
+        )
+        entry_points = sorted(
+            {
+                f"{str(it.get('method') or 'ANY').upper()} {str(it.get('path') or '/')}"
+                for it in items
+            }
+        )
+        checklist_items: list[str] = []
+        seen_checks: set[str] = set()
+        for it in sorted(
+            items,
+            key=lambda x: (
+                str(x.get("kind") or ""),
+                str(x.get("method") or "ANY").upper(),
+                str(x.get("path") or "/"),
+                int(x.get("line") or 0),
+            ),
+        ):
+            kind = str(it.get("kind") or "")
+            route_label = f"{str(it.get('method') or 'ANY').upper()} {str(it.get('path') or '/')}"
+            template = _CHECKLIST_TEMPLATES.get(
+                kind,
+                "Review business logic invariants and authorization controls on {route}.",
+            )
+            text = template.format(route=route_label)
+            if text not in seen_checks:
+                seen_checks.add(text)
+                checklist_items.append(text)
+        seeds.append(
+            {
+                "slice_type": "business_logic",
+                "title": f"Business logic review: {file_path} ({', '.join(kinds)})",
+                "priority": best_priority,
+                "target_files": [file_path],
+                "entry_points": entry_points,
+                "checklist": checklist_items,
+            }
+        )
+
+    seeds.sort(key=lambda s: (_PRIORITY_RANK.get(s["priority"], 9), s["target_files"][0]))
+    return seeds
+
+
+__all__ = ["analyze_business_logic_anomalies", "build_business_logic_slice_seeds"]

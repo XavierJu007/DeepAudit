@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -38,6 +40,7 @@ import secrets
 import tarfile
 import time
 import urllib.parse
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Self
@@ -48,6 +51,7 @@ from pydantic import BaseModel, Field
 
 import docker
 
+from ..live_authz_prober import MultiRoleSessionJar, _classify_response_guard
 from ._workspace import MAX_ARCHIVE_FILES, MAX_ARCHIVE_TOTAL_BYTES, project_archive
 from .client import create_docker_client
 from .manager import _validate_exec_env
@@ -97,6 +101,7 @@ _ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
 _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
+_SAFE_JVM_PROP_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,80}$")
 _SAFE_GO_PKG_RE = re.compile(r"^\.(?:/[A-Za-z0-9_.-]+)*$")
 _SAFE_PY_ENTRYPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_NODE_ENTRY_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:m?js|cjs)$")
@@ -262,7 +267,151 @@ class StackBlueprint(BaseModel):
     db_name: str = "app"
     is_ruoyi: bool = False
     app_env: dict[str, str] = Field(default_factory=dict)
+    runtime_jvm_args: list[str] = Field(default_factory=list)
+    runtime_env_overrides: dict[str, str] = Field(default_factory=dict)
     detected_manifests: list[str] = Field(default_factory=list)
+
+
+def _norm_truth_key(key: str) -> str:
+    return re.sub(r"[-_.]", "", str(key or "")).lower()
+
+
+def _truth_table_views(
+    framework_truth: Any,
+) -> tuple[set[str], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Normalize a ``FrameworkTruthTable`` instance or public dict safely."""
+    if framework_truth is None:
+        return set(), [], {}
+    if isinstance(framework_truth, Mapping):
+        frameworks = {str(f).lower() for f in (framework_truth.get("frameworks") or [])}
+        raw_facts = framework_truth.get("config_facts") or []
+        raw_flags = framework_truth.get("feature_flags") or {}
+    else:
+        frameworks = {str(f).lower() for f in (getattr(framework_truth, "frameworks", None) or [])}
+        raw_facts = getattr(framework_truth, "config_facts", None) or []
+        raw_flags = getattr(framework_truth, "feature_flags", None) or {}
+
+    facts: list[dict[str, Any]] = []
+    for fact in raw_facts:
+        if isinstance(fact, Mapping):
+            facts.append(dict(fact))
+        else:
+            facts.append(
+                {
+                    "key": getattr(fact, "key", ""),
+                    "raw_bool": getattr(fact, "raw_bool", None),
+                    "value_masked": getattr(fact, "value_masked", ""),
+                    "framework": getattr(fact, "framework", ""),
+                }
+            )
+    flags: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_flags, Mapping):
+        for k, v in raw_flags.items():
+            flags[str(k)] = dict(v) if isinstance(v, Mapping) else {}
+    return frameworks, facts, flags
+
+
+def _fact_is_enabled(item: Mapping[str, Any]) -> bool:
+    if item.get("enabled") is True or item.get("raw_bool") is True:
+        return True
+    val = str(item.get("value_masked") or "").strip().lower()
+    return val in {"true", "1", "yes", "on"}
+
+
+def _extract_framework_runtime_overrides(
+    blueprint: StackBlueprint,
+    framework_truth: Any,
+) -> tuple[list[str], dict[str, str], list[str]]:
+    """Derive non-invasive isolated-container test overrides from ``framework_truth``.
+
+    NEVER modifies repository files on disk and is applied ONLY inside disposable
+    ``ManagedLiveStack`` containers (never ``external_staging``).
+    """
+    if framework_truth is None:
+        return [], {}, []
+
+    frameworks, facts, flags = _truth_table_views(framework_truth)
+    jvm_args: list[str] = []
+    env_overrides: dict[str, str] = {}
+    notes: list[str] = []
+
+    all_entries: list[tuple[str, Mapping[str, Any]]] = [
+        (str(f.get("key") or ""), f) for f in facts
+    ] + [(k, v) for k, v in flags.items()]
+
+    lang = blueprint.language.lower()
+    fw = blueprint.framework.lower()
+
+    if lang == "java":
+        captcha_props: list[str] = []
+        for key, entry in all_entries:
+            norm = _norm_truth_key(key)
+            entry_fw = str(entry.get("framework") or "").lower()
+            if (
+                ("shirocaptchaenabled" in norm or norm.endswith("captchaenabled"))
+                and _fact_is_enabled(entry)
+                and (
+                    "shiro" in norm
+                    or "shiro" in entry_fw
+                    or "shiro" in frameworks
+                    or "ruoyi" in norm
+                    or blueprint.is_ruoyi
+                )
+            ):
+                cleaned_key = key.strip()
+                prop = (
+                    cleaned_key
+                    if _SAFE_JVM_PROP_RE.match(cleaned_key)
+                    else (
+                        "shiro.user.captchaEnabled"
+                        if blueprint.is_ruoyi
+                        else "shiro.captchaEnabled"
+                    )
+                )
+                if prop not in captcha_props:
+                    captcha_props.append(prop)
+        if (
+            captcha_props
+            and blueprint.is_ruoyi
+            and "shiro.user.captchaEnabled" not in captcha_props
+        ):
+            captcha_props.insert(0, "shiro.user.captchaEnabled")
+        for prop in captcha_props:
+            flag = f"-D{prop}=false"
+            jvm_args.append(flag)
+            notes.append(f"Injected isolated JVM flag {flag}")
+    elif lang == "python":
+        has_captcha = any(
+            "captcha" in _norm_truth_key(key) and _fact_is_enabled(entry)
+            for key, entry in all_entries
+        )
+        if fw == "django" or "django" in frameworks:
+            env_overrides.setdefault("DJANGO_ALLOWED_HOSTS", "*")
+            notes.append("Injected isolated Django test env DJANGO_ALLOWED_HOSTS=*")
+            if has_captcha:
+                env_overrides["CAPTCHA_TEST_MODE"] = "true"
+                env_overrides["DJANGO_CAPTCHA_ENABLED"] = "0"
+                notes.append("Injected isolated Django captcha test-mode env")
+        elif fw == "fastapi" or "fastapi" in frameworks:
+            if has_captcha:
+                env_overrides["CAPTCHA_ENABLED"] = "false"
+                notes.append("Injected isolated FastAPI captcha override CAPTCHA_ENABLED=false")
+    elif lang == "node":
+        if any(
+            "captcha" in _norm_truth_key(key) and _fact_is_enabled(entry)
+            for key, entry in all_entries
+        ):
+            env_overrides["CAPTCHA_ENABLED"] = "false"
+            notes.append("Injected isolated Node captcha override CAPTCHA_ENABLED=false")
+    elif lang == "go":
+        if any(
+            "captcha" in _norm_truth_key(key) and _fact_is_enabled(entry)
+            for key, entry in all_entries
+        ):
+            env_overrides["CAPTCHA_ENABLED"] = "false"
+            notes.append("Injected isolated Go captcha override CAPTCHA_ENABLED=false")
+
+    return jvm_args, env_overrides, notes
 
 
 def _stack_ulimits() -> list[Ulimit]:
@@ -790,7 +939,11 @@ def _detect_node_blueprint(root: Path) -> StackBlueprint | None:
     )
 
 
-def detect_stack_blueprint(project_root: Path) -> StackBlueprint | None:
+def detect_stack_blueprint(
+    project_root: Path,
+    *,
+    framework_truth: Any = None,
+) -> StackBlueprint | None:
     """Inspect trusted language manifests to construct a controlled StackBlueprint.
 
     Explicitly ignores any ``docker-compose.yml``, ``compose.yml``, or
@@ -812,6 +965,14 @@ def detect_stack_blueprint(project_root: Path) -> StackBlueprint | None:
     ):
         blueprint = detector(root)
         if blueprint is not None:
+            if framework_truth is not None:
+                jvm_args, env_overrides, _ = _extract_framework_runtime_overrides(
+                    blueprint, framework_truth
+                )
+                if jvm_args:
+                    blueprint.runtime_jvm_args = list(jvm_args)
+                if env_overrides:
+                    blueprint.runtime_env_overrides = dict(env_overrides)
             return blueprint
     return None
 
@@ -922,6 +1083,7 @@ class ManagedLiveStack:
         mysql_image: str = DEFAULT_MYSQL_IMAGE,
         postgres_image: str = DEFAULT_POSTGRES_IMAGE,
         redis_image: str = DEFAULT_REDIS_IMAGE,
+        framework_truth: Any = None,
     ) -> None:
         if not task_id or not task_id.strip():
             raise ValueError("task_id must be a non-empty string")
@@ -944,6 +1106,26 @@ class ManagedLiveStack:
         self._mysql_image = mysql_image
         self._postgres_image = postgres_image
         self._redis_image = redis_image
+
+        extra_jvm, extra_rt_env, override_notes = _extract_framework_runtime_overrides(
+            self._blueprint, framework_truth
+        )
+        merged_jvm = list(self._blueprint.runtime_jvm_args)
+        for flag in extra_jvm:
+            if flag not in merged_jvm:
+                merged_jvm.append(flag)
+        self._runtime_jvm_args: list[str] = merged_jvm
+        self._runtime_env_overrides: dict[str, str] = {
+            **self._blueprint.runtime_env_overrides,
+            **extra_rt_env,
+        }
+        self._runtime_override_notes: list[str] = list(override_notes)
+        if not self._runtime_override_notes and (
+            self._runtime_jvm_args or self._runtime_env_overrides
+        ):
+            self._runtime_override_notes.append(
+                "Applied isolated test-runtime overrides from blueprint"
+            )
 
         self._network: Any = None
         self._containers: list[Any] = []
@@ -1435,6 +1617,7 @@ class ManagedLiveStack:
             "java",
             "-Xmx640m",
             "-Djava.io.tmpdir=/tmp",
+            *self._runtime_jvm_args,
             "-jar",
             "/workspace/app.jar",
             f"--server.port={self._blueprint.app_port}",
@@ -1506,7 +1689,12 @@ class ManagedLiveStack:
             pids_limit=self._pids_limit,
             read_only=True,
             user="65534:65534",
-            environment={**self._blueprint.app_env, **self._extra_env, "HOME": "/tmp"},
+            environment={
+                **self._blueprint.app_env,
+                **self._runtime_env_overrides,
+                **self._extra_env,
+                "HOME": "/tmp",
+            },
             volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
             working_dir="/workspace",
             tmpfs=java_tmpfs,
@@ -1515,14 +1703,11 @@ class ManagedLiveStack:
             if not app.put_archive("/workspace", prebuilt_tar):
                 raise RuntimeError("Failed to upload prebuilt JAR to app container")
         app.start()
-        self._runtime_notes = (
-            f"Isolated Java ({self._blueprint.framework}) service at {self.base_url}."
-            + (
-                f" {self._blueprint.seed_credentials_hint}"
-                if self._blueprint.seed_credentials_hint
-                else ""
-            )
-        )
+        notes = [f"Isolated Java ({self._blueprint.framework}) service at {self.base_url}."]
+        if self._blueprint.seed_credentials_hint:
+            notes.append(self._blueprint.seed_credentials_hint)
+        notes.extend(self._runtime_override_notes)
+        self._runtime_notes = " ".join(notes)
         return app
 
     def _start_python_app(self, client: docker.DockerClient) -> Any:
@@ -1547,6 +1732,7 @@ class ManagedLiveStack:
             "BENCH_DB_PATH": "/tmp/bench.db",
             "BENCH_EXPORT_DIR": "/tmp/exports",
             **self._blueprint.app_env,
+            **self._runtime_env_overrides,
             **self._extra_env,
         }
         if self._blueprint.needs_redis:
@@ -1579,9 +1765,9 @@ class ManagedLiveStack:
         )
         self._upload_project_source(app, "/workspace")
         app.start()
-        self._runtime_notes = (
-            f"Isolated Python ({self._blueprint.framework}) service at {self.base_url}."
-        )
+        notes = [f"Isolated Python ({self._blueprint.framework}) service at {self.base_url}."]
+        notes.extend(self._runtime_override_notes)
+        self._runtime_notes = " ".join(notes)
         return app
 
     def _start_go_app(self, client: docker.DockerClient) -> Any:
@@ -1604,6 +1790,7 @@ class ManagedLiveStack:
             "EXPORT_DIR": "/tmp/exports",
             "ARTIFACT_DIR": "/tmp/artifacts",
             **self._blueprint.app_env,
+            **self._runtime_env_overrides,
             **self._extra_env,
         }
         if (
@@ -1641,9 +1828,9 @@ class ManagedLiveStack:
         )
         self._upload_project_source(app, "/workspace")
         app.start()
-        self._runtime_notes = (
-            f"Isolated Go ({self._blueprint.framework}) service at {self.base_url}."
-        )
+        notes = [f"Isolated Go ({self._blueprint.framework}) service at {self.base_url}."]
+        notes.extend(self._runtime_override_notes)
+        self._runtime_notes = " ".join(notes)
         return app
 
     def _start_node_app(self, client: docker.DockerClient) -> Any:
@@ -1654,6 +1841,7 @@ class ManagedLiveStack:
             "TMPDIR": "/tmp",
             "PORT": str(self._blueprint.app_port),
             **self._blueprint.app_env,
+            **self._runtime_env_overrides,
             **self._extra_env,
         }
         app = self._create_hardened_container(
@@ -1676,9 +1864,9 @@ class ManagedLiveStack:
         )
         self._upload_project_source(app, "/workspace")
         app.start()
-        self._runtime_notes = (
-            f"Isolated Node ({self._blueprint.framework}) service at {self.base_url}."
-        )
+        notes = [f"Isolated Node ({self._blueprint.framework}) service at {self.base_url}."]
+        notes.extend(self._runtime_override_notes)
+        self._runtime_notes = " ".join(notes)
         return app
 
     def _probe_http_sync(
@@ -1911,6 +2099,525 @@ class ManagedLiveStack:
                 await job
 
 
+_SAFE_EPHEMERAL_USER_RE = re.compile(r"^[a-z0-9_]{3,32}$")
+_SAFE_HEX_RE = re.compile(r"^[0-9a-f]+$")
+_DEFAULT_LOGIN_PATHS: tuple[str, ...] = (
+    "/login",
+    "/api/auth/login",
+    "/api/login",
+    "/auth/login",
+    "/auth/token",
+    "/api/auth/token",
+)
+_DEFAULT_REGISTER_PATHS: tuple[str, ...] = (
+    "/register",
+    "/api/auth/register",
+    "/api/register",
+    "/auth/register",
+    "/signup",
+)
+_COOKIE_ATTR_SKIP: frozenset[str] = frozenset(
+    {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "partitioned"}
+)
+
+
+def _run_stack_coro_sync(awaitable: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(awaitable)
+
+    async def _wrap() -> Any:
+        return await awaitable
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, _wrap()).result()
+
+
+def _stack_probe_sync(
+    stack: Any,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: Any = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    if hasattr(stack, "_probe_http_sync") and callable(stack._probe_http_sync):
+        return dict(
+            stack._probe_http_sync(
+                method,
+                path,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+            )
+        )
+    if hasattr(stack, "probe_http") and callable(stack.probe_http):
+        res = stack.probe_http(
+            method=method,
+            path=path,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+        )
+        if inspect.isawaitable(res):
+            res = _run_stack_coro_sync(res)
+        return (
+            dict(res)
+            if isinstance(res, Mapping)
+            else {"status_code": 0, "error": "Invalid probe result"}
+        )
+    return {"status_code": 0, "error": "Stack provides no HTTP probe method"}
+
+
+def _extract_auth_paths(
+    route_matrix: Any,
+    *,
+    defaults: tuple[str, ...],
+    tokens: tuple[str, ...],
+) -> list[str]:
+    found: list[str] = []
+    routes: list[Any] = []
+    if isinstance(route_matrix, Mapping):
+        routes = list(route_matrix.get("routes") or [])
+    elif isinstance(route_matrix, list):
+        routes = list(route_matrix)
+    elif route_matrix is not None:
+        routes = list(getattr(route_matrix, "routes", None) or [])
+
+    for route in routes:
+        if not isinstance(route, Mapping):
+            continue
+        method = str(route.get("method") or "").strip().upper()
+        path = str(route.get("path") or "").strip()
+        if method not in {"POST", "ANY"} or not path.startswith("/") or "{" in path or ":" in path:
+            continue
+        low = path.lower().rstrip("/")
+        if any(low == t or low.endswith(f"/{t}") for t in tokens):
+            if path not in found:
+                found.append(path)
+    for dflt in defaults:
+        if dflt not in found:
+            found.append(dflt)
+    return found
+
+
+def _find_managed_db_container(stack: Any) -> tuple[str | None, Any | None]:
+    if getattr(stack, "mode", None) == "external_staging":
+        return None, None
+    containers = getattr(stack, "_containers", None) or []
+    for container in containers:
+        attrs = getattr(container, "attrs", None) or {}
+        labels = ((attrs.get("Config") or {}).get("Labels")) or attrs.get("Labels") or {}
+        if labels.get("shadowlens.managed") != "true":
+            continue
+        role = str(labels.get("shadowlens.role") or "").lower()
+        if role in {"mysql", "postgres"}:
+            return role, container
+    return None, None
+
+
+def _exec_mysql_sql_b64(
+    container: Any, db_name: str, db_password: str, sql: str
+) -> tuple[int, str, str]:
+    safe_db = db_name if _SAFE_DB_NAME_RE.match(db_name) else "app"
+    sql_b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
+    res = container.exec_run(
+        [
+            "sh",
+            "-ec",
+            'printf %s "$SL_SQL_B64" | base64 -d | mysql -N -B --protocol=TCP -h 127.0.0.1 -uroot "$SL_DB_NAME"',
+        ],
+        environment={
+            "MYSQL_PWD": db_password,
+            "SL_SQL_B64": sql_b64,
+            "SL_DB_NAME": safe_db,
+        },
+        demux=True,
+    )
+    raw = res.output if isinstance(res.output, tuple) else (res.output, b"")
+    stdout = (raw[0] or b"").decode("utf-8", errors="replace").strip()
+    stderr = (raw[1] or b"").decode("utf-8", errors="replace").strip()
+    return int(res.exit_code), stdout, stderr
+
+
+def _seed_ruoyi_mysql_accounts(
+    container: Any,
+    db_name: str,
+    db_password: str,
+    creds: Mapping[str, tuple[str, str]],
+) -> tuple[dict[str, str], list[str]]:
+    """Seed ephemeral RuoYi ``sys_user`` + ``sys_user_role`` accounts inside a disposable MySQL container."""
+    notes: list[str] = []
+    rc, tables_out, _ = _exec_mysql_sql_b64(container, db_name, db_password, "SHOW TABLES;")
+    if rc != 0:
+        notes.append("Disposable MySQL table inspection failed; skipping DB seeding")
+        return {}, notes
+    tables = {line.strip().lower() for line in tables_out.splitlines() if line.strip()}
+    if not {"sys_user", "sys_user_role"}.issubset(tables):
+        notes.append("No supported RuoYi auth schema (sys_user/sys_user_role) in disposable MySQL")
+        return {}, notes
+
+    admin_role_id = "1"
+    common_role_id = "2"
+    if "sys_role" in tables:
+        rc_r, roles_out, _ = _exec_mysql_sql_b64(
+            container, db_name, db_password, "SELECT role_id, role_key FROM sys_role;"
+        )
+        if rc_r == 0:
+            for line in roles_out.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[0].strip().isdigit():
+                    rid, rkey = parts[0].strip(), parts[1].strip().lower()
+                    if rkey == "admin":
+                        admin_role_id = rid
+                    elif rkey in {"common", "user", "member"}:
+                        common_role_id = rid
+
+    # RuoYi's default ry_*.sql leaves sys_role_menu empty for role_id=1 (relying on
+    # user_id == 1L in UserRealm.java) while granting broad admin menus to role_id=2.
+    # Inside the disposable container DB only, populate empty admin role menus and
+    # create a zero-menu low-privilege role so seeded admin vs user_a/user_b are distinct.
+    lowpriv_role_id = common_role_id
+    if {"sys_role_menu", "sys_menu"}.issubset(tables) and admin_role_id.isdigit():
+        rc_cnt, cnt_out, _ = _exec_mysql_sql_b64(
+            container,
+            db_name,
+            db_password,
+            f"SELECT COUNT(*) FROM sys_role_menu WHERE role_id = {admin_role_id};",
+        )
+        if rc_cnt == 0 and cnt_out and cnt_out.splitlines()[-1].strip() == "0":
+            rc_adm_m, _, _ = _exec_mysql_sql_b64(
+                container,
+                db_name,
+                db_password,
+                f"INSERT IGNORE INTO sys_role_menu (role_id, menu_id) "
+                f"SELECT {admin_role_id}, menu_id FROM sys_menu;",
+            )
+            if rc_adm_m == 0:
+                notes.append(
+                    f"Populated empty sys_role_menu for disposable admin role_id={admin_role_id}"
+                )
+    if {"sys_role", "sys_role_menu"}.issubset(tables):
+        lp_key = f"sl_lp_{secrets.token_hex(3)}"
+        rc_lp, out_lp, _ = _exec_mysql_sql_b64(
+            container,
+            db_name,
+            db_password,
+            "INSERT INTO sys_role "
+            "(role_name, role_key, role_sort, data_scope, status, del_flag, create_by, create_time) "
+            f"VALUES ('{lp_key}', '{lp_key}', 99, '5', '0', '0', 'shadowlens', NOW()); "
+            "SELECT LAST_INSERT_ID();",
+        )
+        if rc_lp == 0 and out_lp:
+            lp_rid = out_lp.splitlines()[-1].strip()
+            if lp_rid.isdigit():
+                lowpriv_role_id = lp_rid
+                notes.append(
+                    "Created minimal low-privilege disposable role (0 menus) for non-admin accounts"
+                )
+
+    seeded_ids: dict[str, str] = {}
+    for role, (username, password) in creds.items():
+        if not _SAFE_EPHEMERAL_USER_RE.match(username):
+            continue
+        salt = secrets.token_hex(3)
+        pw_hash = hashlib.md5(f"{username}{password}{salt}".encode()).hexdigest()
+        if not _SAFE_HEX_RE.match(salt) or not _SAFE_HEX_RE.match(pw_hash):
+            continue
+        role_id = admin_role_id if role == "admin" else lowpriv_role_id
+        sql = (
+            "INSERT INTO sys_user "
+            "(login_name, user_name, user_type, password, salt, status, del_flag, create_by, create_time) "
+            f"VALUES ('{username}', '{username}', '00', '{pw_hash}', '{salt}', '0', '0', 'shadowlens', NOW()); "
+            "SELECT LAST_INSERT_ID();"
+        )
+        rc_u, out_u, _ = _exec_mysql_sql_b64(container, db_name, db_password, sql)
+        if rc_u != 0 or not out_u:
+            notes.append(f"Failed to seed ephemeral {role} account in disposable MySQL")
+            continue
+        uid = out_u.splitlines()[-1].strip()
+        if not uid.isdigit():
+            notes.append(f"Unexpected user_id after seeding {role} in disposable MySQL")
+            continue
+        rc_m, _, _ = _exec_mysql_sql_b64(
+            container,
+            db_name,
+            db_password,
+            f"INSERT INTO sys_user_role (user_id, role_id) VALUES ({uid}, {role_id});",
+        )
+        if rc_m == 0:
+            seeded_ids[role] = uid
+        else:
+            notes.append(f"Failed to assign role_id={role_id} to ephemeral {role} account")
+    if seeded_ids:
+        notes.append(f"Seeded ephemeral accounts in disposable MySQL: {sorted(seeded_ids)}")
+    return seeded_ids, notes
+
+
+def _parse_set_cookies(set_cookies: list[str]) -> dict[str, str]:
+    jar: dict[str, str] = {}
+    for raw in set_cookies:
+        first = str(raw or "").split(";", 1)[0].strip()
+        if "=" not in first:
+            continue
+        name, val = first.split("=", 1)
+        clean_name = name.strip()
+        clean_val = val.strip()
+        if clean_name and clean_val and clean_name.lower() not in _COOKIE_ATTR_SKIP:
+            jar[clean_name] = clean_val
+    return jar
+
+
+def _extract_login_credentials(
+    resp: Mapping[str, Any],
+) -> tuple[dict[str, str], dict[str, str], str | int | None]:
+    status = int(resp.get("status_code", 0) or 0)
+    if resp.get("error") or status == 0 or status >= 400:
+        return {}, {}, None
+    guarded, _ = _classify_response_guard(resp)
+    if guarded:
+        return {}, {}, None
+
+    cookies = _parse_set_cookies(list(resp.get("set_cookies") or []))
+    headers: dict[str, str] = {}
+    user_id: str | int | None = None
+
+    body = str(resp.get("body_preview") or "").strip()
+    if body.startswith("{"):
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            code = parsed.get("code")
+            if code is not None and code not in {0, 200, "0", "200"}:
+                return {}, {}, None
+            containers: list[dict[str, Any]] = [parsed]
+            data_field = parsed.get("data")
+            if isinstance(data_field, dict):
+                containers.append(data_field)
+            for box in containers:
+                for tkey in ("access_token", "accessToken", "token", "jwt"):
+                    val = box.get(tkey)
+                    if isinstance(val, str) and len(val.strip()) >= 8:
+                        headers["Authorization"] = f"Bearer {val.strip()}"
+                        break
+                if headers:
+                    break
+            for box in containers:
+                for ikey in ("user_id", "userId", "id"):
+                    val = box.get(ikey)
+                    if (
+                        isinstance(val, (str, int))
+                        and not isinstance(val, bool)
+                        and str(val).strip()
+                    ):
+                        user_id = val
+                        break
+                if user_id is not None:
+                    break
+                user_obj = box.get("user")
+                if isinstance(user_obj, dict):
+                    for ikey in ("user_id", "userId", "id"):
+                        val = user_obj.get(ikey)
+                        if (
+                            isinstance(val, (str, int))
+                            and not isinstance(val, bool)
+                            and str(val).strip()
+                        ):
+                            user_id = val
+                            break
+    return headers, cookies, user_id
+
+
+def _attempt_http_login(
+    stack: Any,
+    login_paths: list[str],
+    username: str,
+    password: str,
+    *,
+    is_ruoyi: bool,
+) -> tuple[dict[str, str], dict[str, str], str | int | None]:
+    for path in login_paths:
+        attempts: list[tuple[dict[str, str] | None, Any]] = []
+        if is_ruoyi or path.lower().endswith("/login"):
+            attempts.append(
+                (
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                    urllib.parse.urlencode(
+                        {"username": username, "password": password, "rememberMe": "false"}
+                    ),
+                )
+            )
+        attempts.append((None, {"username": username, "password": password}))
+        if path.lower().endswith("/token"):
+            attempts.insert(
+                0,
+                (
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                    urllib.parse.urlencode({"username": username, "password": password}),
+                ),
+            )
+        for req_headers, req_body in attempts:
+            resp = _stack_probe_sync(
+                stack,
+                "POST",
+                path,
+                headers=req_headers,
+                body=req_body,
+                timeout=8.0,
+            )
+            headers, cookies, uid = _extract_login_credentials(resp)
+            if headers or cookies:
+                return headers, cookies, uid
+    return {}, {}, None
+
+
+def _attempt_http_register(
+    stack: Any,
+    register_paths: list[str],
+    username: str,
+    password: str,
+) -> tuple[bool, str | int | None]:
+    for path in register_paths:
+        resp = _stack_probe_sync(
+            stack,
+            "POST",
+            path,
+            body={
+                "username": username,
+                "email": f"{username}@shadowlens.invalid",
+                "password": password,
+            },
+            timeout=8.0,
+        )
+        status = int(resp.get("status_code", 0) or 0)
+        if resp.get("error") or not (200 <= status < 300):
+            continue
+        guarded, _ = _classify_response_guard(resp)
+        if guarded:
+            continue
+        uid: str | int | None = None
+        body = str(resp.get("body_preview") or "").strip()
+        if body.startswith("{"):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                code = parsed.get("code")
+                if code is not None and code not in {0, 200, "0", "200"}:
+                    continue
+                for box in (
+                    parsed,
+                    parsed.get("data") if isinstance(parsed.get("data"), dict) else {},
+                ):
+                    for ikey in ("user_id", "userId", "id"):
+                        val = box.get(ikey)
+                        if (
+                            isinstance(val, (str, int))
+                            and not isinstance(val, bool)
+                            and str(val).strip()
+                        ):
+                            uid = val
+                            break
+        return True, uid
+    return False, None
+
+
+def provision_multirole_sessions(
+    stack: Any,
+    truth_table: Any = None,
+    route_matrix: Any = None,
+    *,
+    seed_accounts: bool = True,
+) -> MultiRoleSessionJar:
+    """Bootstrap ephemeral ``admin``, ``user_a``, and ``user_b`` sessions for an isolated stack.
+
+    Uses per-run ``secrets.token_urlsafe(12)`` (16-char) credentials that fit
+    within typical 20-char app password limits (e.g. RuoYi ``UserConstants``),
+    are registered for redaction, and are NEVER printed or returned in public
+    dicts. Refuses DB seeding against ``external_staging`` targets.
+    """
+    jar = MultiRoleSessionJar()
+    run_tag = secrets.token_hex(3)
+    creds: dict[str, tuple[str, str]] = {}
+    for role in ("admin", "user_a", "user_b"):
+        uname = f"sl_{role}_{run_tag}"
+        pw = secrets.token_urlsafe(12)
+        creds[role] = (uname, pw)
+        jar.add_redaction_secret(pw)
+
+    blueprint = getattr(stack, "blueprint", None)
+    is_ruoyi = bool(getattr(blueprint, "is_ruoyi", False))
+    db_name = str(getattr(blueprint, "db_name", "app") or "app")
+    if truth_table is not None:
+        frameworks, _, _ = _truth_table_views(truth_table)
+        if "shiro" in frameworks and getattr(blueprint, "language", "") == "java":
+            is_ruoyi = is_ruoyi or "ruoyi" in str(getattr(blueprint, "framework", "")).lower()
+
+    seeded_user_ids: dict[str, str | int] = {}
+    if getattr(stack, "mode", None) == "external_staging":
+        jar.notes.append("External staging target: disposable DB seeding disabled")
+    elif seed_accounts:
+        db_kind, db_container = _find_managed_db_container(stack)
+        db_password = str(getattr(stack, "_db_password", "") or "")
+        if db_kind == "mysql" and db_container is not None and db_password:
+            mysql_ids, mysql_notes = _seed_ruoyi_mysql_accounts(
+                db_container, db_name, db_password, creds
+            )
+            seeded_user_ids.update(mysql_ids)
+            jar.notes.extend(mysql_notes)
+        elif db_kind == "postgres":
+            jar.notes.append(
+                "No supported disposable PostgreSQL auth schema configured; attempting HTTP bootstrap"
+            )
+
+    login_paths = _extract_auth_paths(
+        route_matrix,
+        defaults=_DEFAULT_LOGIN_PATHS,
+        tokens=("login", "signin", "sign-in", "token"),
+    )
+    register_paths = _extract_auth_paths(
+        route_matrix,
+        defaults=_DEFAULT_REGISTER_PATHS,
+        tokens=("register", "signup", "sign-up"),
+    )
+
+    for role in ("admin", "user_a", "user_b"):
+        username, password = creds[role]
+        uid: str | int | None = seeded_user_ids.get(role)
+
+        if role not in seeded_user_ids and role != "admin":
+            reg_ok, reg_uid = _attempt_http_register(stack, register_paths, username, password)
+            if reg_ok and uid is None:
+                uid = reg_uid
+
+        headers, cookies, login_uid = _attempt_http_login(
+            stack, login_paths, username, password, is_ruoyi=is_ruoyi
+        )
+        if headers or cookies:
+            jar.set_session(
+                role,
+                headers=headers,
+                cookies=cookies,
+                user_id=login_uid if login_uid is not None else uid,
+                username=username,
+            )
+        else:
+            reason = (
+                "DB-seeded account login failed or unsupported login protocol"
+                if role in seeded_user_ids
+                else "No supported DB auth schema or HTTP /register + /login bootstrap succeeded"
+            )
+            jar.skipped_roles[role] = reason
+            jar.notes.append(f"Skipped role '{role}': {reason}")
+
+    return jar
+
+
 __all__ = [
     "DEFAULT_APP_PORT",
     "DEFAULT_BASE_SANDBOX_IMAGE",
@@ -1920,4 +2627,5 @@ __all__ = [
     "ManagedLiveStack",
     "StackBlueprint",
     "detect_stack_blueprint",
+    "provision_multirole_sessions",
 ]

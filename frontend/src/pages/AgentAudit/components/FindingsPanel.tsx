@@ -11,13 +11,25 @@ import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { uiLocale } from "@/i18n";
-import { getAgentFindingReviews, localizeAgentFindings, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
+import {
+  distillFindingRule,
+  getAgentFindingReviews,
+  localizeAgentFindings,
+  updateAgentFinding,
+  type AgentFinding,
+  type DistillRuleResponse,
+  type EvidenceStep,
+} from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
 import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
-import { isStaticVerificationTemplate, VerificationPacketCard } from "./VerificationPacketCard";
+import {
+  isStaticVerificationTemplate,
+  resolveConfirmationState,
+  VerificationPacketCard,
+} from "./VerificationPacketCard";
 import { findingGroup, groupLabels, localizeFinding, locationLabel, needsFindingLocalization, orderedEvidence, severityLabels, statusLabels, tierLabel, verdictLabel, type FindingGroup } from "../workbench";
 
 const roles: Record<string, string> = {
@@ -259,6 +271,20 @@ function HistoricalFpBanner({
   );
 }
 
+const FP_TRIAGE_REASONS = [
+  { value: "dead_code", labelKey: "agent:triageReasonDeadCode" },
+  { value: "default_disabled", labelKey: "agent:triageReasonDefaultDisabled" },
+  { value: "strict_allowlist", labelKey: "agent:triageReasonStrictAllowlist" },
+  { value: "server_only_storage", labelKey: "agent:triageReasonServerOnlyStorage" },
+] as const;
+
+const CONFIRMED_TRIAGE_REASONS = [
+  { value: "true_exploit", labelKey: "agent:triageReasonTrueExploit" },
+  { value: "authz_bypass", labelKey: "agent:triageReasonAuthzBypass" },
+] as const;
+
+const CONFIRMED_REASON_SET = new Set<string>(CONFIRMED_TRIAGE_REASONS.map((r) => r.value));
+
 function VerificationCard({
   finding,
   legacy,
@@ -281,14 +307,22 @@ function VerificationCard({
   const { t: translate } = useTranslation();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [triageReason, setTriageReason] = useState("");
+  const [triageNote, setTriageNote] = useState("");
+  const [distilling, setDistilling] = useState(false);
+  const [distilled, setDistilled] = useState<DistillRuleResponse | null>(null);
+  const [distillError, setDistillError] = useState("");
+
   async function triage(status: string, note?: string, options?: ReviewSubmitOptions) {
     if (saving || legacy || !canTriage) return;
     setSaving(true);
     setError("");
+    const effectiveNote = note ?? (triageNote.trim() || undefined);
     try {
       await updateAgentFinding(finding.task_id, finding.id, {
         status,
-        ...(note ? { note } : {}),
+        ...(effectiveNote ? { note: effectiveNote, triage_note: effectiveNote } : {}),
+        ...(triageReason ? { triage_reason: triageReason } : {}),
         ...(options?.rememberFp ? { remember_fp: true, memory_days: options.memoryDays ?? 90 } : {}),
       });
       refresh();
@@ -297,6 +331,35 @@ function VerificationCard({
       if (note !== undefined || options?.rememberFp) throw err;
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleDistillRule() {
+    if (distilling || legacy || !canTriage) return;
+    setDistilling(true);
+    setDistillError("");
+    const verdict: "confirmed" | "false_positive" = triageReason
+      ? CONFIRMED_REASON_SET.has(triageReason)
+        ? "confirmed"
+        : "false_positive"
+      : finding.status === "confirmed" || finding.status === "verified"
+        ? "confirmed"
+        : "false_positive";
+    try {
+      const res = await distillFindingRule(finding.task_id, finding.id, {
+        verdict,
+        ...(triageReason ? { triage_reason: triageReason } : {}),
+      });
+      setDistilled(res);
+      toast.success(translate("agent:distillSuccessToast", { path: res.relative_path }));
+    } catch (err) {
+      const message = err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : translate("agent:distillFailed");
+      setDistillError(message);
+      toast.error(message);
+    } finally {
+      setDistilling(false);
     }
   }
   const normalizedStatus = finding.status === "open" ? "new" : finding.status;
@@ -325,12 +388,88 @@ function VerificationCard({
       pocScript={isStaticVerificationTemplate(finding) ? undefined : (finding.poc_script ?? finding.poc_code)}
       defaultExpanded
     />
-    <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-      <span className="mr-auto text-xs text-muted-foreground">{translate("agent:manualTriage")} <strong className="font-medium text-foreground">{formatStatus(finding.status)}</strong></span>
-      {!legacy && canTriage && triageActions.map(({ status, label }) =>
-        <Button key={status} size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={saving || finding.status === status} onClick={() => void triage(status)}>
-          {finding.status === status && <Check size={12} />}{translate(label)}
-        </Button>)}
+    <div className="space-y-2.5 border-t border-border pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-auto text-xs text-muted-foreground">{translate("agent:manualTriage")} <strong className="font-medium text-foreground">{formatStatus(finding.status)}</strong></span>
+        {!legacy && canTriage && triageActions.map(({ status, label }) =>
+          <Button key={status} size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={saving || finding.status === status} onClick={() => void triage(status)}>
+            {finding.status === status && <Check size={12} />}{translate(label)}
+          </Button>)}
+      </div>
+      {!legacy && canTriage && (
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="sr-only" htmlFor={`triage-reason-${finding.id}`}>
+            {translate("agent:triageReasonLabel")}
+          </label>
+          <select
+            id={`triage-reason-${finding.id}`}
+            aria-label={translate("agent:triageReasonLabel")}
+            value={triageReason}
+            onChange={(e) => setTriageReason(e.target.value)}
+            className="h-7 rounded border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          >
+            <option value="">{translate("agent:triageReasonPlaceholder")}</option>
+            <optgroup label={translate("agent:triageReasonGroupFp")}>
+              {FP_TRIAGE_REASONS.map((r) => (
+                <option key={r.value} value={r.value}>
+                  {translate(r.labelKey)}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label={translate("agent:triageReasonGroupConfirmed")}>
+              {CONFIRMED_TRIAGE_REASONS.map((r) => (
+                <option key={r.value} value={r.value}>
+                  {translate(r.labelKey)}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+          <Input
+            type="text"
+            aria-label={translate("agent:triageNotePlaceholder")}
+            placeholder={translate("agent:triageNotePlaceholder")}
+            value={triageNote}
+            onChange={(e) => setTriageNote(e.target.value)}
+            className="h-7 min-w-[10rem] flex-1 px-2 text-xs"
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={distilling}
+            onClick={() => void handleDistillRule()}
+            className="h-7 gap-1.5 border-border/70 bg-transparent px-2 text-xs hover:border-primary/60 hover:text-primary"
+          >
+            {distilling && <Loader2 className="size-3 motion-safe:animate-spin" />}
+            {distilling
+              ? translate("agent:distillRunning")
+              : translate("agent:distillToPrivatePackBtn")}
+          </Button>
+        </div>
+      )}
+      {distilled && (
+        <div
+          data-distilled-rule-path={distilled.relative_path}
+          className={cn(
+            "flex flex-wrap items-baseline gap-x-2 gap-y-0.5 border-l-2 pl-2.5 text-[11px]",
+            distilled.relative_path.startsWith("packs/private/")
+              ? "border-success/70 text-foreground/90"
+              : "border-warning/70 text-warning",
+          )}
+        >
+          <span className="font-medium">{translate("agent:distillIsolatedLabel")}:</span>
+          <code className="break-all font-mono">{distilled.relative_path}</code>
+          <span className="text-muted-foreground">({distilled.rule_kind})</span>
+          {!distilled.relative_path.startsWith("packs/private/") && (
+            <span className="text-warning">{translate("agent:distillNonPrivateWarning")}</span>
+          )}
+        </div>
+      )}
+      {distillError && (
+        <p role="alert" className="text-[11px] text-destructive">
+          {distillError}
+        </p>
+      )}
     </div>
     {!legacy && (
       <FindingReviewTimeline
@@ -559,6 +698,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
           !!item.counter_evidence?.length &&
           (item.critic_verdict === "rejected_fp" || item.critic_verdict === "downgraded" || item.status === "needs_review");
         const findingLoc = locationLabel(item.file_path, item.line_start, item.line_end);
+        const confState = legacy ? "rejected_fp" : resolveConfirmationState(item);
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
           <div className="flex w-full items-start gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
             <div className="min-w-0 flex-1 space-y-1.5">
@@ -571,6 +711,26 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
               >
                 <Severity value={item.severity} />
                 <strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong>
+                {!legacy && confState !== "rejected_fp" && (
+                  <span
+                    data-confirmation-state={confState}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 text-xs font-medium",
+                      confState === "confirmed" ? "text-success" : "text-warning",
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        confState === "confirmed" ? "bg-success" : "bg-warning",
+                      )}
+                    />
+                    {confState === "confirmed"
+                      ? translate("agent:confirmationStateConfirmed")
+                      : translate("agent:confirmationStateNeedsReview")}
+                  </span>
+                )}
                 <GroundingPill status={item.grounding_status} />
                 {item.historical_review && (
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">

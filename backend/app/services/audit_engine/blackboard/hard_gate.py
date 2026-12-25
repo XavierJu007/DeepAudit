@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cached_property
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from pygments.lexer import Lexer
 from pygments.lexers import get_lexer_for_filename
@@ -165,10 +165,11 @@ def _is_config_file(path: Path) -> bool:
 
 
 class HardGateValidator:
-    def __init__(self, project_root: Path):
+    def __init__(self, project_root: Path, *, framework_truth: Any = None):
         self.project_root = Path(project_root).resolve(strict=True)
         if not self.project_root.is_dir():
             raise NotADirectoryError(self.project_root)
+        self.framework_truth = framework_truth
 
     def validate(self, finding: CandidateFinding) -> tuple[bool, list[str], dict[int, str]]:
         passed, errors, matches = self.validate_aligned(finding)
@@ -296,11 +297,31 @@ class HardGateValidator:
             )
             finding.code_context = ground.code_context
             finding.grounding_status = (
-                "reanchored" if primary_drifted and ground.grounding_status == "grounded" else ground.grounding_status
+                "reanchored"
+                if primary_drifted and ground.grounding_status == "grounded"
+                else ground.grounding_status
             )
         else:
             finding.code_context = None
             finding.grounding_status = "ungrounded"
+        if self.framework_truth is not None:
+            expected_mod = (
+                f"{__package__.rsplit('.', 1)[0]}.framework_truth"
+                if __package__ and "." in __package__
+                else "framework_truth"
+            )
+            try:
+                from ..framework_truth import check_finding_against_truth
+            except ModuleNotFoundError as exc:
+                if exc.name not in {expected_mod, "framework_truth"}:
+                    raise
+                check_finding_against_truth = None
+            if check_finding_against_truth is not None:
+                for conflict in check_finding_against_truth(finding, self.framework_truth):
+                    errors.append(
+                        f"Framework truth conflict ({conflict.file_path}:{conflict.line_start}) "
+                        f"[{conflict.code}]: {conflict.message}"
+                    )
         finding.hard_gate_passed = not errors
         finding.hard_gate_errors = errors.copy()
         return finding.hard_gate_passed, errors, repairs

@@ -8,7 +8,7 @@ import posixpath
 import re
 import statistics
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import asdict
@@ -26,7 +26,7 @@ from app.utils.async_utils import prepare_in_thread
 from app.utils.redaction import redact_secrets
 from docker.errors import DockerException
 
-from ..attack_chain_composer import compose_attack_chains
+from ..attack_chain_composer import compose_attack_chains, is_chain_live_confirmed
 from ..blackboard import (
     AuditBlackboard,
     AuditSlice,
@@ -47,6 +47,11 @@ from ..blind_reproducer import (
     apply_blind_repro_to_candidate,
     deserialize_live_verification_from_storage,
     run_blind_reproduction_for_finding,
+    run_composite_chain_live_verification,
+)
+from ..business_logic_analyzer import (
+    analyze_business_logic_anomalies,
+    build_business_logic_slice_seeds,
 )
 from ..call_chain_engine import (
     CallSupergraph,
@@ -61,6 +66,12 @@ from ..extensions.pack_loader import (
     load_external_pack,
     redact_checkpoint_history,
 )
+from ..framework_truth import (
+    FrameworkTruthTable,
+    extract_framework_truth,
+    format_truth_prompt_digest,
+)
+from ..fullstack_analyzer import analyze_fullstack_gaps, build_fullstack_slice_seeds
 from ..grounding import (
     RepoSymbolIndex,
     _line_is_entrypoint,
@@ -75,6 +86,8 @@ from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create_taint_backend
 from ..intelligence.hybrid_joern import run_hybrid_joern_enrichment
+from ..live_authz_prober import probe_live_authz_matrix
+from ..patch_auto_verifier import auto_verify_top_patches
 from ..pipeline import (
     AgentTreeNodeRecord,
     AuditCoverage,
@@ -86,15 +99,19 @@ from ..pipeline import (
     SteeringCheck,
     _compact_agent_checkpoint,
     _steering_callback_var,
+    build_adaptive_tier_llms,
     build_role_llm_overrides,
+    select_adaptive_role_llm,
 )
 from ..poc_template_synthesizer import (
     build_verification_artifact,
     synthesize_static_verification_template,
 )
 from ..project_security_memory import ProjectSecurityMemory
+from ..reachable_sca import analyze_gadget_reachability
 from ..recon_model import build_recon_model, format_recon_prompt_context
 from ..review_batcher import group_findings_for_critic
+from ..route_matrix import extract_route_matrix
 from ..runtime import (
     AgentConfig,
     AgentRunner,
@@ -113,8 +130,10 @@ from ..sandbox import (
     SandboxSpec,
     detect_stack_blueprint,
 )
+from ..sandbox.live_stack_deployer import provision_multirole_sessions
 from ..sast import BaselineSastRunner, CustomRuleRunner
 from ..sast.local_fallback import is_host_sast_fallback_enabled, run_host_static_fallback
+from ..second_order_bridge import build_second_order_bridges
 from ..semantic_cache import SemanticCache
 from ..tools import AuditToolContext
 from ..tools._base import NonEmpty, ToolArgs
@@ -149,6 +168,27 @@ _REACHABILITY_RANK = {
 }
 _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
+_LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
+_HIGH_SEVERITIES = frozenset({"critical", "high"})
+_TRUTH_ANOMALY_AUTH_FRAMEWORKS = frozenset(
+    {"shiro", "spring_security", "fastapi", "flask", "django"}
+)
+_PUBLIC_RULE_PREFIXES = (
+    "/static",
+    "/css",
+    "/js",
+    "/img",
+    "/images",
+    "/fonts",
+    "/favicon",
+    "/assets",
+    "/public",
+    "/health",
+    "/login",
+    "/logout",
+    "/register",
+    "/captcha",
+)
 _TERMINAL_VERIFICATION_STATUSES = frozenset(
     {
         "confirmed",
@@ -166,6 +206,58 @@ _TERMINAL_VERIFICATION_STATUSES = frozenset(
 def _is_verification_complete(finding: dict[str, Any]) -> bool:
     status = str(finding.get("verification_status") or "").strip().lower()
     return status in _TERMINAL_VERIFICATION_STATUSES
+
+
+def _extract_truth_anomalies(truth_table: FrameworkTruthTable | None) -> list[str]:
+    """Return repo-relative file paths for ground-truth anomalies to boost in slicing."""
+    if truth_table is None:
+        return []
+    paths: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        norm = str(raw or "").replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm:
+            paths.add(norm)
+
+    for site in truth_table.sql_binding_sites:
+        if site.kind == "interpolated":
+            _add(site.file_path)
+    for info in truth_table.feature_flags.values():
+        if isinstance(info, Mapping) and info.get("kind") == "feature" and info.get("enabled"):
+            _add(info.get("file_path"))
+    for rule in truth_table.filter_rules:
+        if rule.auth_required or rule.framework not in _TRUTH_ANOMALY_AUTH_FRAMEWORKS:
+            continue
+        pattern = str(rule.pattern or "").strip().lower()
+        if pattern in {"/**", "/*", "*"} or not pattern.startswith(_PUBLIC_RULE_PREFIXES):
+            _add(rule.file_path)
+    return sorted(paths)
+
+
+def _evaluate_finding_confirmation(finding: Mapping[str, Any]) -> tuple[str, bool]:
+    """Return (confirmation_state, is_verified) under the v14 zero-tolerance live gate."""
+    if finding.get("critic_verdict") == "rejected_fp":
+        return "rejected_fp", False
+    tier = str(finding.get("verification_tier") or "unverified").strip().lower()
+    v_status = str(finding.get("verification_status") or "").strip().lower()
+    severity = str(finding.get("severity") or "").strip().lower()
+    if tier == "unreproducible" or v_status in {"unreproducible", "report_incomplete"}:
+        return "needs_review", False
+    if severity in _HIGH_SEVERITIES and tier not in _LIVE_CONFIRMED_TIERS:
+        return "needs_review", False
+    if tier == "tier_a_live_verified" or v_status == "live_confirmed":
+        return "confirmed", True
+    if tier == "tier_a_poc":
+        return (
+            ("confirmed", True)
+            if v_status in {"confirmed", "live_confirmed", ""}
+            else ("needs_review", False)
+        )
+    if v_status == "confirmed":
+        return "confirmed", True
+    return "needs_review", False
 
 
 def _finding_sink_file(finding: dict[str, Any]) -> str:
@@ -620,6 +712,13 @@ class AuditOrchestrator:
             config.token_budget or None,
             max_cost_usd=config.max_cost_usd,
         )
+        self._role_overrides = role_overrides
+        self._default_llm = llm_service
+        self._tier_llms = build_adaptive_tier_llms(
+            llm_service,
+            role_models=getattr(config, "role_models", None),
+            legacy_role_routing=getattr(config, "role_routing", None),
+        )
         self.gateway = AuditGateway(
             llm_service,
             self.budget,
@@ -628,7 +727,14 @@ class AuditOrchestrator:
         )
         self.slots = asyncio.Semaphore(config.max_concurrency)
         self.slicer = RiskWeightedSlicer(config.audit_profile)
-        self.hard_gate = HardGateValidator(self.root)
+        self.framework_truth: FrameworkTruthTable | None = None
+        self.hard_gate = HardGateValidator(self.root, framework_truth=self.framework_truth)
+        self._second_order_seeds: list[dict[str, Any]] = []
+        self._business_logic_seeds: list[dict[str, Any]] = []
+        self._fullstack_seeds: list[dict[str, Any]] = []
+        self._server_only_storage_facts: list[dict[str, Any]] = []
+        self._triage_memory_digest: str = ""
+        self._raw_route_matrix: dict[str, Any] | None = None
         self.root_node = AgentTreeNodeRecord(
             agent_id="orchestrator", role="orchestrator", name="Audit orchestrator"
         )
@@ -879,6 +985,374 @@ class AuditOrchestrator:
             }
             self.repo_stats["project_map"] = _sanitize_ux_value(merged, root)
 
+    def _gateway_for_adaptive_role(
+        self,
+        role: ModelRole,
+        *,
+        slice_priority: str = "P1",
+        slice_type: str = "",
+        hop_count: int = 0,
+        severity: str = "",
+        critic_disagreement: bool = False,
+    ) -> AuditGateway:
+        base_gateway = self.gateway
+        overrides = getattr(base_gateway, "_overrides", getattr(self, "_role_overrides", {}))
+        default_llm = getattr(self, "_default_llm", base_gateway.service)
+        selected = select_adaptive_role_llm(
+            role,
+            overrides,
+            default_llm,
+            tier_llms=getattr(self, "_tier_llms", None),
+            slice_priority=slice_priority,
+            slice_type=slice_type,
+            hop_count=hop_count,
+            severity=severity,
+            critic_disagreement=critic_disagreement,
+        )
+        if selected is base_gateway.for_role(role):
+            return base_gateway
+        return AuditGateway(
+            selected,
+            self.budget,
+            role_overrides={role: selected},
+            cancel_event=self.cancel,
+        )
+
+    def _refresh_live_confirmation_gate(
+        self,
+        findings: Sequence[Mapping[str, Any]],
+        *,
+        slices_completed: int | None = None,
+    ) -> dict[str, Any]:
+        finding_states: dict[str, str] = {}
+        finding_is_verified: dict[str, bool] = {}
+        live_confirmed_count = 0
+        high_critical_needs_review_count = 0
+        for finding in findings:
+            fid = str(finding.get("finding_id") or "")
+            state, is_verified = _evaluate_finding_confirmation(finding)
+            if fid:
+                finding_states[fid] = state
+                finding_is_verified[fid] = is_verified
+            if state == "rejected_fp":
+                continue
+            if is_verified:
+                live_confirmed_count += 1
+            if (
+                str(finding.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
+                and state == "needs_review"
+            ):
+                high_critical_needs_review_count += 1
+        chains = self.repo_stats.get("composed_attack_chains") or ()
+        live_confirmed_chains = sum(
+            1 for c in chains if isinstance(c, Mapping) and is_chain_live_confirmed(c)
+        )
+        static_hypothesis_chains = sum(
+            1 for c in chains if isinstance(c, Mapping) and not is_chain_live_confirmed(c)
+        )
+        deductions = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 1}
+        headline_score: int | None = None
+        if self.status == "completed" and (slices_completed or 0) > 0:
+            confirmed_accepted = [
+                f
+                for f in findings
+                if f.get("critic_verdict") in {"accepted", "downgraded"}
+                and _evaluate_finding_confirmation(f)[1]
+            ]
+            headline_score = max(
+                0,
+                100
+                - sum(
+                    deductions.get(str(f.get("severity") or "").lower(), 3)
+                    for f in confirmed_accepted
+                ),
+            )
+        summary_counts: dict[str, Any] = {
+            "live_confirmed_count": live_confirmed_count,
+            "high_critical_needs_review_count": high_critical_needs_review_count,
+            "live_confirmed_chains_count": live_confirmed_chains,
+            "static_hypothesis_chains_count": static_hypothesis_chains,
+            "headline_security_score": headline_score,
+        }
+        self.repo_stats["live_confirmation_gate"] = {
+            **summary_counts,
+            "finding_states": finding_states,
+            "finding_is_verified": finding_is_verified,
+        }
+        return summary_counts
+
+    def _server_only_facts_for_prompt(
+        self,
+        files: Sequence[str] | set[str],
+        *,
+        texts: Iterable[str] = (),
+        limit: int = 16,
+    ) -> list[dict[str, Any]]:
+        raw_facts = list(getattr(self, "_server_only_storage_facts", ()) or ())
+        if not raw_facts:
+            bridges = self.repo_stats.get("second_order_bridges")
+            if isinstance(bridges, Mapping):
+                raw_facts = list(bridges.get("server_only_storage_facts") or ())
+        if not raw_facts and isinstance(self.recon_model, Mapping):
+            raw_facts = list(self.recon_model.get("server_only_storage_facts") or ())
+        if not raw_facts:
+            return []
+        file_set = {str(p).replace("\\", "/").lstrip("./") for p in files if p}
+        blob = " ".join(str(t or "").lower() for t in texts)
+        matched: list[dict[str, Any]] = []
+        others: list[dict[str, Any]] = []
+        for fact in raw_facts:
+            if not isinstance(fact, Mapping):
+                continue
+            item = dict(fact)
+            writers = {
+                str(w).replace("\\", "/").lstrip("./") for w in (item.get("writer_files") or ())
+            }
+            target_name = str(item.get("target_name") or "").lower()
+            columns = [str(c).lower() for c in (item.get("columns") or ())]
+            is_hit = (
+                bool(file_set and writers.intersection(file_set))
+                or (bool(target_name) and target_name in blob)
+                or any(col and col in blob for col in columns)
+            )
+            (matched if is_hit else others).append(item)
+        return [*matched, *others][:limit]
+
+    def _live_guarded_routes_for_prompt(
+        self,
+        files: Sequence[str] | set[str],
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        probe = self.repo_stats.get("live_authz_probe")
+        if not isinstance(probe, Mapping):
+            return []
+        raw_guarded = probe.get("guarded_routes") or ()
+        if not raw_guarded:
+            return []
+        file_set = {str(p).replace("\\", "/").lstrip("./") for p in files if p}
+        matched: list[dict[str, Any]] = []
+        others: list[dict[str, Any]] = []
+        for entry in raw_guarded:
+            if not isinstance(entry, Mapping):
+                continue
+            item = {
+                "method": entry.get("method"),
+                "path": entry.get("path"),
+                "verdict": entry.get("verdict"),
+                "reason": entry.get("reason"),
+            }
+            if entry.get("file_path"):
+                item["file_path"] = entry.get("file_path")
+            if entry.get("status_code") is not None:
+                item["status_code"] = entry.get("status_code")
+            norm_file = str(entry.get("file_path") or "").replace("\\", "/").lstrip("./")
+            (matched if (norm_file and norm_file in file_set) else others).append(item)
+        return [*matched, *others][:limit]
+
+    async def _annotate_triage_memory_matches(
+        self,
+        findings: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        project_id = getattr(self.config, "project_id", None)
+        if (
+            not project_id
+            or not findings
+            or not getattr(self.config, "enable_project_security_memory", True)
+        ):
+            return list(findings)
+
+        def _match_all() -> dict[str, dict[str, Any]]:
+            mem = ProjectSecurityMemory()
+            matches: dict[str, dict[str, Any]] = {}
+            for item in findings:
+                fid = str(item.get("finding_id") or "")
+                if not fid:
+                    continue
+                hit = mem.match_triage_memory(str(project_id), item)
+                if isinstance(hit, dict) and hit.get("verdict") == "false_positive":
+                    matches[fid] = hit
+            return matches
+
+        try:
+            matches = await asyncio.to_thread(_match_all)
+        except Exception:
+            return list(findings)
+        if not matches:
+            return list(findings)
+
+        updated_list: list[dict[str, Any]] = []
+        board_updates: dict[str, tuple[list[dict[str, Any]], str | None]] = {}
+        for item in findings:
+            fid = str(item.get("finding_id") or "")
+            hit = matches.get(fid)
+            if hit is None:
+                updated_list.append(item)
+                continue
+            match_kind = str(hit.get("match_kind") or "memory")
+            reason = str(hit.get("triage_reason") or "").strip()
+            note_text = str(hit.get("note") or "").strip()
+            msg = f"Prior human-confirmed false_positive ({match_kind})"
+            if reason:
+                msg += f": {reason}"
+            if note_text:
+                msg += f" ({note_text})"
+            copied = dict(item)
+            counter = list(copied.get("counter_evidence") or ())
+            if not any(
+                isinstance(e, Mapping)
+                and e.get("source") == "project_triage_memory"
+                and e.get("evidence") == msg
+                for e in counter
+            ):
+                counter.append({"source": "project_triage_memory", "evidence": msg})
+            copied["counter_evidence"] = counter
+            copied["critic_reasoning"] = _append_reasoning_notes(
+                copied.get("critic_reasoning"), [f"[project_triage_memory] {msg}"]
+            )
+            board_updates[fid] = (counter, copied["critic_reasoning"])
+            updated_list.append(copied)
+
+        if board_updates and hasattr(self, "board"):
+            async with self.board._lock:
+                for fid, (counter, reasoning) in board_updates.items():
+                    cand = self.board._state.findings.get(fid)
+                    if cand is not None:
+                        cand.counter_evidence = counter
+                        cand.critic_reasoning = reasoning
+        return updated_list
+
+    async def _run_wave14b_analyzers(
+        self,
+        raw_route_matrix: dict[str, Any] | None = None,
+    ) -> None:
+        """Run deterministic Wave 14B analyzers off the event loop without double-scanning."""
+        route_matrix = raw_route_matrix
+        if route_matrix is None:
+            route_matrix = await asyncio.to_thread(extract_route_matrix, self.root)
+        raw_routes = (
+            route_matrix.get("routes") if isinstance(route_matrix, Mapping) else route_matrix
+        )
+
+        def _norm_rel(value: Any) -> str:
+            text = str(value or "").replace("\\", "/").strip()
+            while text.startswith("./"):
+                text = text[2:]
+            return text
+
+        scoped_routes = [
+            r
+            for r in (raw_routes or ())
+            if isinstance(r, Mapping)
+            and (
+                self.in_scope_files is None or _norm_rel(r.get("file_path")) in self.in_scope_files
+            )
+        ]
+        scoped_matrix: dict[str, Any] = (
+            {**route_matrix, "routes": scoped_routes}
+            if isinstance(route_matrix, Mapping)
+            else {"routes": scoped_routes}
+        )
+
+        # 1. Storage-mediated second-order bridges & server-only storage counter-evidence.
+        so_report = await asyncio.to_thread(
+            build_second_order_bridges,
+            self.root,
+            route_matrix=scoped_matrix,
+            call_supergraph=self.call_supergraph,
+        )
+        so_dict = so_report.to_dict()
+        server_only_facts = _sanitize_ux_value(
+            list(so_dict.get("server_only_storage_facts") or ())[:60], self.root
+        )
+        self._server_only_storage_facts = server_only_facts
+        self._second_order_seeds = _sanitize_ux_value(so_report.to_slice_seeds()[:40], self.root)
+        self.repo_stats["second_order_bridges"] = _sanitize_ux_value(
+            {
+                "summary": dict(so_dict.get("summary") or {}),
+                "second_order_chains": list(so_dict.get("second_order_chains") or ())[:60],
+                "server_only_storage_facts": server_only_facts,
+                "notes": list(so_dict.get("notes") or ())[:20],
+            },
+            self.root,
+        )
+        if isinstance(self.recon_model, dict) and server_only_facts:
+            self.recon_model["server_only_storage_facts"] = list(server_only_facts)
+
+        # 2. Business logic hypotheses (reuse recon_model output when already computed).
+        if isinstance(self.recon_model, dict) and "business_logic_anomalies" in self.recon_model:
+            bl_anomalies = list(self.recon_model.get("business_logic_anomalies") or ())
+        else:
+            bl_anomalies = await asyncio.to_thread(
+                analyze_business_logic_anomalies, self.root, scoped_routes
+            )
+            if self.in_scope_files is not None:
+                bl_anomalies = [
+                    a
+                    for a in bl_anomalies
+                    if isinstance(a, Mapping)
+                    and _norm_rel(a.get("file_path")) in self.in_scope_files
+                ]
+        bl_seeds = build_business_logic_slice_seeds({"business_logic_anomalies": bl_anomalies})
+        by_kind: dict[str, int] = defaultdict(int)
+        for item in bl_anomalies:
+            if isinstance(item, Mapping):
+                by_kind[str(item.get("kind") or "unknown")] += 1
+        self._business_logic_seeds = _sanitize_ux_value(bl_seeds[:40], self.root)
+        self.repo_stats["business_logic_hypotheses"] = _sanitize_ux_value(
+            {
+                "summary": {
+                    "anomalies_count": len(bl_anomalies),
+                    "seeds_count": len(bl_seeds),
+                    "by_kind": dict(sorted(by_kind.items())),
+                },
+                "anomalies": bl_anomalies[:40],
+                "slice_seeds": self._business_logic_seeds,
+            },
+            self.root,
+        )
+
+        # 3. Gadget-chain reachable SCA.
+        sast_signals: list[Any] = []
+        if hasattr(self, "board"):
+            board_snap = await self.board.to_snapshot()
+            sast_signals = list((board_snap.get("signals") or {}).values())
+        gadget_report = await asyncio.to_thread(
+            analyze_gadget_reachability,
+            self.root,
+            call_supergraph=self.call_supergraph,
+            sast_signals=sast_signals,
+        )
+        self.repo_stats["gadget_reachability"] = _sanitize_ux_value(
+            {
+                "summary": dict(gadget_report.get("summary") or {}),
+                "gadgets": list(gadget_report.get("gadgets") or ())[:60],
+                "dependencies_count": len(gadget_report.get("dependencies_scanned") or ()),
+            },
+            self.root,
+        )
+
+        # 4. Fullstack frontend <-> backend gaps.
+        fs_report = await asyncio.to_thread(
+            analyze_fullstack_gaps, self.root, route_matrix=scoped_matrix
+        )
+        fs_seeds = build_fullstack_slice_seeds(fs_report)
+        self._fullstack_seeds = _sanitize_ux_value(fs_seeds[:40], self.root)
+        self.repo_stats["fullstack_gaps"] = _sanitize_ux_value(
+            {
+                "summary": dict(fs_report.get("summary") or {}),
+                "frontend_only_authz_gaps": list(fs_report.get("frontend_only_authz_gaps") or ())[
+                    :40
+                ],
+                "stored_dom_xss_candidates": list(fs_report.get("stored_dom_xss_candidates") or ())[
+                    :40
+                ],
+                "client_sinks": list(fs_report.get("client_sinks") or ())[:40],
+                "slice_seeds": self._fullstack_seeds,
+            },
+            self.root,
+        )
+
     def _refresh_stage_telemetry(self, snapshot: dict[str, Any] | None = None) -> None:
         if snapshot is not None:
             slices = _items_from_collection(snapshot.get("slices"))
@@ -1042,11 +1516,16 @@ class AuditOrchestrator:
             verification_breakdown["tier_a_live_verified"] = tier_a_live_verified
             verification_breakdown["unreproducible"] = unreproducible
 
+        slices_completed = sum(s.get("status") == "completed" for s in slices)
+        gate_summary = self._refresh_live_confirmation_gate(
+            findings, slices_completed=slices_completed
+        )
         self.repo_stats["stage_telemetry"] = {
             "eta_seconds": eta_seconds,
             "last_progress_at": self._last_progress_at,
             "critic_funnel": critic_funnel,
             "verification_breakdown": verification_breakdown,
+            "live_confirmation_gate": gate_summary,
         }
 
     async def _snapshot(self, board: dict | None = None) -> AuditPipelineResult:
@@ -1486,6 +1965,8 @@ class AuditOrchestrator:
         )
         self.repo_stats["coverage_ledger"] = self.coverage_ledger.to_dict()
         self.call_supergraph = await self.index.read_in_thread(CallSupergraph.from_code_index)
+        raw_route_matrix = await asyncio.to_thread(extract_route_matrix, self.root)
+        self._raw_route_matrix = raw_route_matrix
         if self.config.use_offline_vuln_db and self.recon_model is None:
 
             def _run_recon(index):
@@ -1495,11 +1976,16 @@ class AuditOrchestrator:
                     target_files=self._effective_target_files,
                     code_index=index,
                     call_supergraph=self.call_supergraph,
+                    route_matrix=raw_route_matrix,
                 )
 
             self.recon_model = await self.index.read_in_thread(_run_recon)
             self.repo_stats["recon_model"] = self.recon_model
         self._sync_phase0_ux_stats()
+        self.framework_truth = await asyncio.to_thread(extract_framework_truth, self.root)
+        self.repo_stats["framework_truth"] = self.framework_truth.to_public_dict()
+        self.hard_gate = HardGateValidator(self.root, framework_truth=self.framework_truth)
+        await self._run_wave14b_analyzers(raw_route_matrix)
         await self._hydrate_project_security_memory()
         await self._refresh_call_chains_and_summaries(
             allow_llm_summaries=not self.baseline_completed
@@ -1560,6 +2046,14 @@ class AuditOrchestrator:
         self.repo_stats["memory_cache_hits"] = 0
         self.repo_stats["memory_reused_files"] = 0
         self.repo_stats["slices_skipped_memory"] = 0
+        try:
+            self._triage_memory_digest = await asyncio.to_thread(
+                ProjectSecurityMemory().format_triage_memory_digest,
+                str(project_id),
+            )
+        except Exception as exc:
+            self._triage_memory_digest = ""
+            await self._warn(f"Project triage memory digest unavailable: {exc}")
         if getattr(self.config, "force_full_reaudit", False):
             return
         scope_files: Iterable[str] = (
@@ -2353,9 +2847,14 @@ class AuditOrchestrator:
         max_extension_iterations: int = 0,
         resume_checkpoint: dict | None = None,
         is_external_prompt: bool = False,
+        gateway_override: AuditGateway | None = None,
     ):
+        active_gateway = gateway_override if gateway_override is not None else self.gateway
         if self.gateway.fatal_error is not None:
             raise self.gateway.fatal_error
+        if active_gateway.fatal_error is not None:
+            self.gateway.fatal_error = active_gateway.fatal_error
+            raise active_gateway.fatal_error
         if self.budget_limited or self.cancel.is_set():
             return
         if resume_checkpoint:
@@ -2578,7 +3077,7 @@ class AuditOrchestrator:
                 temperature=self.config.audit_temperature,
                 tool_memo=self.tool_memo,
             ),
-            self.gateway,
+            active_gateway,
             self.bus,
             tools,
             context=context,
@@ -2691,7 +3190,7 @@ class AuditOrchestrator:
                     temperature=retry_temp,
                     tool_memo=self.tool_memo,
                 ),
-                self.gateway,
+                active_gateway,
                 self.bus,
                 fresh_tools,
                 context=fresh_context,
@@ -2740,6 +3239,7 @@ class AuditOrchestrator:
                 and self.config.max_auto_retries >= 1
                 and not self.cancel.is_set()
                 and self.gateway.fatal_error is None
+                and active_gateway.fatal_error is None
                 and not self.budget_limited
                 and not state["in_flight_write"]
                 and state.get("retryable", True)
@@ -2787,6 +3287,8 @@ class AuditOrchestrator:
                     if is_chinese_output(self.config.output_language)
                     else f"Reached max iterations ({node.iterations}/{runner.config.max_iterations}) without submitting terminal result"
                 )
+            if active_gateway.fatal_error is not None:
+                self.gateway.fatal_error = self.gateway.fatal_error or active_gateway.fatal_error
             if result.status == "failed" and self.gateway.fatal_error is not None:
                 raise self.gateway.fatal_error
             artifacts = result.submitted_artifacts
@@ -2889,6 +3391,10 @@ class AuditOrchestrator:
             recon_model=self.recon_model,
             call_chains=self.call_chains,
             coverage_ledger=self.coverage_ledger,
+            truth_anomalies=_extract_truth_anomalies(getattr(self, "framework_truth", None)),
+            second_order_seeds=getattr(self, "_second_order_seeds", ()),
+            business_logic_seeds=getattr(self, "_business_logic_seeds", ()),
+            fullstack_seeds=getattr(self, "_fullstack_seeds", ()),
         )
         if self.budget_limited:
             for item in self.slices:
@@ -2928,6 +3434,13 @@ class AuditOrchestrator:
             recon_context = format_recon_prompt_context(self.recon_model, max_chars=4500)
             if recon_context:
                 task["recon_context"] = recon_context
+        truth_digest = format_truth_prompt_digest(
+            getattr(self, "framework_truth", None),
+            target_files=self._effective_target_files,
+            max_chars=2500,
+        )
+        if truth_digest:
+            task["framework_truth_digest"] = truth_digest
         if self.config.target_vulnerabilities:
             task["target_vulnerabilities"] = self.config.target_vulnerabilities
         if self.config.output_language:
@@ -3298,6 +3811,11 @@ class AuditOrchestrator:
         if self.config.output_language:
             task_payload["output_language"] = self.config.output_language
         arbiter_prompt = self._localize_prompt(_ARBITER_SYSTEM_PROMPT, include_template=False)
+        arbiter_gateway = self._gateway_for_adaptive_role(
+            ModelRole.CRITIC,
+            severity=str(finding.get("severity") or ""),
+            critic_disagreement=True,
+        )
         runner = AgentRunner(
             AgentConfig(
                 agent_id=agent_id,
@@ -3311,7 +3829,7 @@ class AuditOrchestrator:
                 temperature=self.config.audit_temperature,
                 tool_memo=self.tool_memo,
             ),
-            self.gateway,
+            arbiter_gateway,
             self.bus,
             tools,
             context=ContextManager(
@@ -3325,6 +3843,9 @@ class AuditOrchestrator:
             phase=self.phase,
         )
         result = await runner.run()
+        if arbiter_gateway.fatal_error is not None:
+            self.gateway.fatal_error = self.gateway.fatal_error or arbiter_gateway.fatal_error
+            raise self.gateway.fatal_error
         node.status = result.status
         node.iterations = result.iterations
         node.tool_calls = result.tool_calls
@@ -3413,6 +3934,9 @@ class AuditOrchestrator:
             self.compositional_summaries,
             signals=signals,
             recon_model=self.recon_model,
+            framework_truth=getattr(self, "framework_truth", None),
+            route_matrix=_extract_recon_routes(self.recon_model),
+            repo_root=self.root,
         )
         matched_cpg_flows = self._match_hybrid_joern_flows_for_slice(slice_)
         if matched_cpg_flows:
@@ -3491,13 +4015,17 @@ class AuditOrchestrator:
         secondary_prompt = self._localize_prompt(
             f"{base_prompt.rstrip()}\n\n{CRITIC_SKEPTIC_ADDENDUM}"
         )
+        primary_gateway = self._gateway_for_adaptive_role(
+            ModelRole.CRITIC,
+            severity=orig_sev,
+        )
         secondary_llm = getattr(self.config, "secondary_critic_llm", None) or getattr(
             self, "_secondary_critic_llm", None
         )
         secondary_gateway = (
             AuditGateway(secondary_llm, self.budget, cancel_event=self.cancel)
             if secondary_llm is not None
-            else self.gateway
+            else primary_gateway
         )
 
         primary_board = await AuditBlackboard.from_snapshot(live_board, self.task_dir)
@@ -3614,7 +4142,7 @@ class AuditOrchestrator:
             return review_art, shadow_finding, node.status
 
         (p_art, p_finding, p_status), (s_art, s_finding, s_status) = await asyncio.gather(
-            _run_side(primary_node, primary_prompt, self.gateway, primary_board),
+            _run_side(primary_node, primary_prompt, primary_gateway, primary_board),
             _run_side(secondary_node, secondary_prompt, secondary_gateway, secondary_board),
         )
 
@@ -3828,10 +4356,14 @@ class AuditOrchestrator:
                 checkpoint = None
         files = {step["file_path"] for step in finding["evidence_chain"]}
         digest = await self.board.render_prompt_digest(relevant_files=files)
+        prompt_findings = [finding]
+        if not verify:
+            prompt_findings = await self._annotate_triage_memory_matches([finding])
+            finding = prompt_findings[0]
         task = {
             "finding_ids": ids,
             "blackboard_digest": digest,
-            "findings": await self._packet([finding]),
+            "findings": await self._packet(prompt_findings),
         }
         if self.shared_context_prefix and not verify:
             task["shared_context_prefix"] = self.shared_context_prefix
@@ -3876,6 +4408,23 @@ class AuditOrchestrator:
                     assigned_findings=[finding],
                 )
             )
+            truth_digest = format_truth_prompt_digest(
+                getattr(self, "framework_truth", None),
+                target_files=files,
+                max_chars=2000,
+            )
+            if truth_digest:
+                task["framework_truth_digest"] = truth_digest
+            server_only_facts = self._server_only_facts_for_prompt(
+                files,
+                texts=(str(finding.get("title") or ""), str(finding.get("summary") or "")),
+            )
+            if server_only_facts:
+                task["server_only_storage_facts"] = server_only_facts
+            if triage_digest := getattr(self, "_triage_memory_digest", ""):
+                task["triage_memory_digest"] = triage_digest
+            if guarded_routes := self._live_guarded_routes_for_prompt(files):
+                task["live_guarded_routes"] = guarded_routes
             resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
             if self._should_use_dual_critic(finding):
                 return await self._run_dual_critic(
@@ -3884,6 +4433,10 @@ class AuditOrchestrator:
                     live_board,
                     resolved.content,
                 )
+            critic_gateway = self._gateway_for_adaptive_role(
+                ModelRole.CRITIC,
+                severity=str(finding.get("severity") or ""),
+            )
             await self._agent(
                 ModelRole.CRITIC,
                 "Review " + ", ".join(ids),
@@ -3893,6 +4446,7 @@ class AuditOrchestrator:
                 iterations=max(30, 15 * len(ids)),
                 resume_checkpoint=checkpoint,
                 is_external_prompt=resolved.is_external,
+                gateway_override=critic_gateway,
             )
         post_snapshot = await self.board.to_snapshot()
         updated = post_snapshot["findings"].get(ids[0])
@@ -3930,6 +4484,7 @@ class AuditOrchestrator:
             for step in (finding.get("evidence_chain") or ())
             if step.get("file_path")
         } | {finding["file_path"] for finding in batch if finding.get("file_path")}
+        batch = await self._annotate_triage_memory_matches(batch)
         digest = await self.board.render_prompt_digest(relevant_files=files)
         task: dict[str, Any] = {
             "finding_ids": ids,
@@ -3958,6 +4513,34 @@ class AuditOrchestrator:
                 assigned_findings=batch,
             )
         )
+        truth_digest = format_truth_prompt_digest(
+            getattr(self, "framework_truth", None),
+            target_files=files,
+            max_chars=2000,
+        )
+        if truth_digest:
+            task["framework_truth_digest"] = truth_digest
+        server_only_facts = self._server_only_facts_for_prompt(
+            files,
+            texts=(
+                f"{finding.get('title') or ''} {finding.get('summary') or ''}" for finding in batch
+            ),
+        )
+        if server_only_facts:
+            task["server_only_storage_facts"] = server_only_facts
+        if triage_digest := getattr(self, "_triage_memory_digest", ""):
+            task["triage_memory_digest"] = triage_digest
+        if guarded_routes := self._live_guarded_routes_for_prompt(files):
+            task["live_guarded_routes"] = guarded_routes
+        top_sev = max(
+            (str(f.get("severity") or "").strip().lower() for f in batch),
+            key=lambda s: _SEVERITY_RANK.get(s, -1),
+            default="",
+        )
+        critic_gateway = self._gateway_for_adaptive_role(
+            ModelRole.CRITIC,
+            severity=top_sev,
+        )
         resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
         await self._agent(
             ModelRole.CRITIC,
@@ -3968,6 +4551,7 @@ class AuditOrchestrator:
             iterations=max(30, 15 * len(ids)),
             resume_checkpoint=checkpoint,
             is_external_prompt=resolved.is_external,
+            gateway_override=critic_gateway,
         )
         post_snapshot = await self.board.to_snapshot()
         reviewed: list[dict] = []
@@ -4081,6 +4665,17 @@ class AuditOrchestrator:
                 QUICK_REVIEW_SYSTEM_PROMPT if is_quick else HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
             )
             resolved = self.external_pack.resolve_prompt(f"hunter.{slice_.slice_type}", base_prompt)
+            slice_targets = set(slice_.target_files)
+            hop_count = max(
+                (c.hop_count for c in self.call_chains if slice_targets.intersection(c.files)),
+                default=0,
+            )
+            hunter_gateway = self._gateway_for_adaptive_role(
+                ModelRole.HUNTER,
+                slice_priority=slice_.priority,
+                slice_type=slice_.slice_type,
+                hop_count=hop_count,
+            )
             await self._agent(
                 ModelRole.HUNTER,
                 slice_.title,
@@ -4092,6 +4687,7 @@ class AuditOrchestrator:
                 max_extension_iterations=ext_iters,
                 resume_checkpoint=self.slice_checkpoints.get(slice_.slice_id),
                 is_external_prompt=resolved.is_external,
+                gateway_override=hunter_gateway,
             )
             if slice_.status == "completed" and self.coverage_ledger is not None:
                 for rel_path in slice_.target_files:
@@ -4627,6 +5223,11 @@ class AuditOrchestrator:
             route_matrix=route_matrix,
             output_language=self.config.output_language,
         )
+        all_findings = [
+            updated[fid].model_dump() if fid in updated else raw
+            for fid, raw in raw_findings.items()
+        ]
+        self._refresh_live_confirmation_gate(all_findings)
 
     async def _run_blind_live_reproduction(self) -> None:
         """Phase 4.5: Zero-source blind live reproduction gated by config.live_verification."""
@@ -4719,6 +5320,7 @@ class AuditOrchestrator:
             *,
             runtime_credentials: dict[str, str] | None = None,
             runtime_notes: str | None = None,
+            sessions: Any = None,
         ) -> None:
             for cand in eligible:
                 if self.cancel.is_set():
@@ -4735,7 +5337,7 @@ class AuditOrchestrator:
                     continue
 
                 await self._event(
-                    "info",
+                    "progress",
                     f"Blind live reproduction ({live_cfg.mode}) · {cand.finding_id}",
                     finding_id=cand.finding_id,
                     mode=live_cfg.mode,
@@ -4750,6 +5352,7 @@ class AuditOrchestrator:
                         runtime_credentials=runtime_credentials,
                         runtime_notes=runtime_notes,
                         output_language=self.config.output_language,
+                        sessions=sessions,
                     )
                 except Exception as exc:
                     res = BlindReproResult(
@@ -4767,27 +5370,113 @@ class AuditOrchestrator:
                 if res.verdict in summary:
                     summary[res.verdict] += 1
 
+        async def _verify_composite_chains_live(
+            transport: Any,
+            *,
+            sessions: Any = None,
+        ) -> None:
+            chains = list(self.repo_stats.get("composed_attack_chains") or ())
+            if not chains or self.cancel.is_set():
+                return
+            current_findings = (await self.board.to_snapshot()).get("findings") or {}
+            updated_chains: list[dict[str, Any]] = []
+            verified_any = False
+            for attack_chain in chains:
+                if (
+                    isinstance(attack_chain, Mapping)
+                    and str(
+                        attack_chain.get("composite_severity") or attack_chain.get("severity") or ""
+                    )
+                    .strip()
+                    .lower()
+                    in _HIGH_SEVERITIES
+                    and not self.cancel.is_set()
+                ):
+                    verified_any = True
+                    try:
+                        updated_chain = await run_composite_chain_live_verification(
+                            attack_chain,
+                            current_findings,
+                            transport,
+                            sessions=sessions,
+                        )
+                        updated_chains.append(updated_chain)
+                    except Exception as exc:
+                        await self._warn(
+                            redact_secrets(f"Composite chain live verification failed: {exc}")
+                        )
+                        updated_chains.append(dict(attack_chain))
+                else:
+                    updated_chains.append(
+                        dict(attack_chain) if isinstance(attack_chain, Mapping) else attack_chain
+                    )
+            if verified_any:
+                self.repo_stats["composed_attack_chains"] = updated_chains
+                self._refresh_live_confirmation_gate(list(current_findings.values()))
+
         if live_cfg.mode == "managed_stack":
-            blueprint = await asyncio.to_thread(detect_stack_blueprint, self.root)
+            framework_truth = getattr(self, "framework_truth", None)
+            if framework_truth is not None:
+                blueprint = await asyncio.to_thread(
+                    detect_stack_blueprint, self.root, framework_truth=framework_truth
+                )
+            else:
+                blueprint = await asyncio.to_thread(detect_stack_blueprint, self.root)
             if blueprint is None:
                 await _record_env_error_for_all(
                     "Could not detect a supported runnable application stack blueprint"
                 )
                 return
-            stack = ManagedLiveStack(
-                blueprint,
-                self.root,
-                task_id=self.config.task_id,
-                allow_dependency_cache=live_cfg.allow_dependency_cache,
-            )
+            stack_kwargs: dict[str, Any] = {
+                "task_id": self.config.task_id,
+                "allow_dependency_cache": live_cfg.allow_dependency_cache,
+            }
+            if framework_truth is not None:
+                stack_kwargs["framework_truth"] = framework_truth
+            stack = ManagedLiveStack(blueprint, self.root, **stack_kwargs)
             try:
                 await stack.start()
                 transport = ManagedStackHttpTransport(stack)
+                raw_route_matrix = getattr(
+                    self, "_raw_route_matrix", None
+                ) or _extract_recon_routes(getattr(self, "recon_model", None))
+                if raw_route_matrix is None:
+                    raw_route_matrix = await asyncio.to_thread(extract_route_matrix, self.root)
+                    self._raw_route_matrix = raw_route_matrix
+                sessions: Any = None
+                try:
+                    sessions = await asyncio.to_thread(
+                        provision_multirole_sessions,
+                        stack,
+                        framework_truth,
+                        raw_route_matrix,
+                    )
+                    if sessions is not None and hasattr(sessions, "to_public_dict"):
+                        summary["sessions"] = sessions.to_public_dict()
+                except Exception as exc:
+                    await self._warn(
+                        redact_secrets(f"Multi-role session provisioning skipped: {exc}")
+                    )
+                    sessions = None
+                if raw_route_matrix:
+                    try:
+                        probe_report = await asyncio.to_thread(
+                            probe_live_authz_matrix,
+                            raw_route_matrix,
+                            transport,
+                            sessions,
+                            allow_mutations=True,
+                        )
+                        self.repo_stats["live_authz_probe"] = probe_report
+                    except Exception as exc:
+                        await self._warn(redact_secrets(f"Live authz probe skipped: {exc}"))
                 await _execute_against_transport(
                     transport,
                     runtime_credentials=stack.runtime_credentials,
                     runtime_notes=stack.runtime_notes,
+                    sessions=sessions,
                 )
+                await _verify_composite_chains_live(transport, sessions=sessions)
             except Exception as exc:
                 await _record_env_error_for_all(f"ManagedLiveStack failed: {exc}")
                 return
@@ -4808,6 +5497,7 @@ class AuditOrchestrator:
                 return
             async with transport:
                 await _execute_against_transport(transport)
+                await _verify_composite_chains_live(transport)
 
         self.repo_stats["blind_live_reproduction"] = summary
 
@@ -4897,6 +5587,57 @@ class AuditOrchestrator:
             "results": results,
         }
 
+    async def _run_auto_patch_verification(self) -> None:
+        if (
+            self.cancel.is_set()
+            or self.status in {"cancelled", "failed", "timed_out"}
+            or not hasattr(self, "board")
+        ):
+            return
+        blind_summary = self.repo_stats.get("blind_live_reproduction")
+        if not isinstance(blind_summary, Mapping):
+            return
+        if blind_summary.get("mode") in (None, "", "disabled"):
+            return
+        if (
+            int(blind_summary.get("attempted") or 0) <= 0
+            and int(blind_summary.get("live_reproduced") or 0) <= 0
+        ):
+            return
+        sandbox_available = self.sandbox is not None or bool(
+            getattr(self, "_baseline_had_sandbox", False)
+        )
+        if not sandbox_available:
+            return
+        raw_findings = (await self.board.to_snapshot()).get("findings") or {}
+        eligible_dicts = [
+            raw
+            for raw in raw_findings.values()
+            if isinstance(raw, Mapping)
+            and raw.get("critic_verdict") != "rejected_fp"
+            and str(raw.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
+            and str(raw.get("verification_tier") or "").strip().lower() in _LIVE_CONFIRMED_TIERS
+            and isinstance(raw.get("fix_diff"), str)
+            and raw["fix_diff"].strip()
+        ]
+        if not eligible_dicts:
+            return
+        try:
+            outcomes = await asyncio.to_thread(
+                auto_verify_top_patches,
+                eligible_dicts,
+                self.root,
+                max_auto=5,
+            )
+        except Exception as exc:
+            await self._warn(redact_secrets(f"Auto patch verification skipped: {exc}"))
+            return
+        if outcomes:
+            self.repo_stats["patch_verification"] = {
+                str(fid): (out.to_dict() if hasattr(out, "to_dict") else dict(out))
+                for fid, out in outcomes.items()
+            }
+
     async def run(self) -> AuditPipelineResult:
         if self.started:
             raise RuntimeError("An audit orchestrator owns a single task run")
@@ -4953,6 +5694,7 @@ class AuditOrchestrator:
                 self.phase = "reporting"
                 await self._persist_project_security_memory()
                 await self._run_auto_dual_proof()
+                await self._run_auto_patch_verification()
                 self.root_node.status = self.status
                 self.root_node.duration_ms = self._prior_duration_ms + round(
                     (monotonic() - self._run_started) * 1000

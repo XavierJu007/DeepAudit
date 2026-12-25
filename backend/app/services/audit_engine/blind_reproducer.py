@@ -25,6 +25,7 @@ Security & Checkpoint #5 invariants:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
@@ -36,7 +37,7 @@ import secrets
 import socket
 import time
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1847,6 +1848,155 @@ async def enrich_finding_report_for_repro(
     return enriched
 
 
+# ============ Multi-Role Session Helpers (Duck-Typed MultiRoleSessionJar) ============
+
+_CHAIN_TEMPLATE_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
+_CHAIN_HTTP_LINE_RE = re.compile(
+    r"^\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)",
+    re.IGNORECASE,
+)
+_CHAIN_CURL_METHOD_RE = re.compile(r"(?:-X|--request)\s+([A-Za-z]+)")
+_CHAIN_CURL_URL_RE = re.compile(r"""https?://[^\s'"]+|/[A-Za-z0-9_./?=&%+-]+""")
+_CHAIN_CURL_HEADER_RE = re.compile(r"""(?:-H|--header)\s+(['"])([^'"]+)\1""")
+_CHAIN_CURL_DATA_RE = re.compile(r"""(?:-d|--data|--data-raw|--data-binary)\s+(['"])(.*?)\1""")
+_CHAIN_ID_KEY_RE = re.compile(
+    r"(?:^|_)(?:id|ids|uuid|order_?id|user_?id|item_?id|file_?id|job_?id|record_?id|doc_?id)$",
+    re.IGNORECASE,
+)
+_CHAIN_CSRF_KEY_RE = re.compile(r"(?:csrf|xsrf)", re.IGNORECASE)
+_CHAIN_TOKEN_KEY_RE = re.compile(
+    r"(?:^|_)(?:token|access_?token|refresh_?token|auth_?token|id_?token|jwt|session_?id|session|ticket|nonce|api_?key)$",
+    re.IGNORECASE,
+)
+_CHAIN_PATH_KEY_RE = re.compile(
+    r"(?:^|_)(?:path|file|filename|url|upload_?path|download_?url)$", re.IGNORECASE
+)
+_ROLE_HINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "admin",
+        re.compile(r"\b(?:admin|administrator|superuser|privileged|role=admin)\b", re.IGNORECASE),
+    ),
+    ("user_b", re.compile(r"\b(?:user_b|second user|other user|victim)\b", re.IGNORECASE)),
+    (
+        "user_a",
+        re.compile(
+            r"\b(?:authenticated|logged[- ]in|user_a|idor|cross[- ]account|ownership|session cookie)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "unauth",
+        re.compile(
+            r"\b(?:unauth(?:enticated|orized)?|anonymous|no auth|without auth|public endpoint)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _collect_session_secrets(sessions: Any) -> list[str]:
+    if sessions is None:
+        return []
+    fn = getattr(sessions, "secret_values", None)
+    if not callable(fn):
+        return []
+    collected: list[str] = []
+    for raw in fn() or []:
+        text = str(raw or "")
+        if not text:
+            continue
+        collected.append(text)
+        scheme_match = _AUTH_SCHEME_RE.match(text.strip())
+        if scheme_match:
+            token = scheme_match.group(2).strip()
+            if len(token) >= 4:
+                collected.append(token)
+    return list(dict.fromkeys(collected))
+
+
+def _resolve_session_roles(sessions: Any) -> list[str]:
+    if sessions is None:
+        return []
+    fn = getattr(sessions, "available_roles", None)
+    if not callable(fn):
+        return []
+    return [str(r).strip() for r in (fn() or []) if str(r or "").strip()]
+
+
+def _infer_suggested_role(finding: Any, available_roles: Sequence[str]) -> str | None:
+    if not available_roles:
+        return None
+    available_set = set(available_roles)
+    explicit = _extract_attr(finding, "role", "required_role", "auth_role")
+    if isinstance(explicit, str) and explicit.strip() in available_set:
+        return explicit.strip()
+    precond = _extract_attr(finding, "attack_preconditions")
+    precond_text = (
+        " ".join(str(x) for x in precond) if isinstance(precond, list) else str(precond or "")
+    )
+    haystack = " ".join(
+        str(x or "")
+        for x in (
+            _extract_attr(finding, "title"),
+            _extract_attr(finding, "summary", "description"),
+            precond_text,
+        )
+    )
+    for role_name, pattern in _ROLE_HINT_PATTERNS:
+        if role_name in available_set and pattern.search(haystack):
+            return role_name
+    return None
+
+
+def _build_blind_tools_schema(available_roles: Sequence[str]) -> list[dict[str, Any]]:
+    if not available_roles:
+        return _BLIND_TOOLS_SCHEMA
+    schema = deepcopy(_BLIND_TOOLS_SCHEMA)
+    props = schema[0]["function"]["parameters"]["properties"]
+    role_choices = list(dict.fromkeys([*available_roles, "unauth"]))
+    props["role"] = {
+        "type": "string",
+        "enum": role_choices,
+        "description": (
+            "Optional pre-authenticated session role to attach server-side "
+            "(session credentials are never exposed in responses or transcripts)."
+        ),
+    }
+    return schema
+
+
+def _apply_session_to_request(
+    sessions: Any,
+    role: str | None,
+    headers: dict[str, str] | None,
+    cookies: dict[str, str] | None,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    if sessions is None or not role or role == "unauth":
+        return headers, cookies
+    get_sess = getattr(sessions, "get_session", None)
+    if callable(get_sess) and get_sess(role) is None:
+        return headers, cookies
+    as_headers = getattr(sessions, "as_headers", None)
+    as_cookies = getattr(sessions, "as_cookies", None)
+    sess_headers = dict(as_headers(role) or {}) if callable(as_headers) else {}
+    sess_cookies = dict(as_cookies(role) or {}) if callable(as_cookies) else {}
+
+    merged_headers: dict[str, str] = dict(sess_headers)
+    if headers:
+        existing_lower = {k.lower(): k for k in merged_headers}
+        for k, v in headers.items():
+            prior_key = existing_lower.get(k.lower())
+            if prior_key is not None and prior_key != k:
+                merged_headers.pop(prior_key, None)
+            merged_headers[k] = v
+
+    merged_cookies: dict[str, str] = dict(sess_cookies)
+    if cookies:
+        merged_cookies.update(cookies)
+
+    return (merged_headers or None), (merged_cookies or None)
+
+
 # ============ Zero-Source Blind Reproducer LLM Loop ============
 
 
@@ -1891,9 +2041,15 @@ async def _run_single_blind_attempt(
     runtime_credentials: dict[str, str] | None = None,
     runtime_notes: str | None = None,
     vulnerability_type: str | None = None,
+    sessions: Any = None,
+    session_secrets: Sequence[str] = (),
+    suggested_role: str | None = None,
 ) -> tuple[str, str, list[str], str | None, list[dict[str, Any]]]:
     """Execute one zero-source blind reproduction attempt (strictly 2 actions: http + verdict)."""
     session_nonce = generate_fence_nonce()
+    available_roles = _resolve_session_roles(sessions)
+    active_tools_schema = _build_blind_tools_schema(available_roles)
+    role_choices = set(available_roles) | {"unauth"} if available_roles else set()
     system_prompt = (
         "You are ShadowLens Blind Reproducer Oracle.\n"
         "STRICT RULES:\n"
@@ -1925,6 +2081,14 @@ async def _run_single_blind_attempt(
         f"Maximum HTTP steps allowed: {max_steps}",
         f"Report Brief (zero-source):\n{json.dumps(blind_brief, ensure_ascii=False, indent=2)}",
     ]
+    if available_roles:
+        role_note = (
+            f"Pre-authenticated session roles available (pass via `role` field on `blind_http_request`; "
+            f"omitting `role` sends an unauthenticated request): {json.dumps(sorted(role_choices))}."
+        )
+        if suggested_role:
+            role_note += f" Suggested starting role from report context: {suggested_role!r}."
+        user_parts.append(role_note)
     if runtime_notes:
         user_parts.append(f"Target Runtime Notes: {runtime_notes}")
     if runtime_credentials:
@@ -1948,7 +2112,7 @@ async def _run_single_blind_attempt(
 
     for _turn_idx in range(max_turns):
         tools_for_turn = (
-            _BLIND_TOOLS_SCHEMA if http_steps_used < max_steps else [_BLIND_TOOLS_SCHEMA[1]]
+            active_tools_schema if http_steps_used < max_steps else [active_tools_schema[1]]
         )
         try:
             turn = await llm_service.chat_completion(
@@ -2010,27 +2174,41 @@ async def _run_single_blind_attempt(
         req_params = args.get("params") if isinstance(args.get("params"), dict) else None
         req_body = args.get("body")
         req_cookies = args.get("cookies") if isinstance(args.get("cookies"), dict) else None
-
-        resp = await transport.probe_http(
-            method=method,
-            path=path,
-            headers=req_headers,
-            params=req_params,
-            body=req_body,
-            cookies=req_cookies,
-            timeout=10.0,
+        raw_role = args.get("role")
+        requested_role = (
+            str(raw_role).strip() if isinstance(raw_role, str) and raw_role.strip() else None
         )
+
+        if requested_role and sessions is not None and requested_role not in role_choices:
+            resp = _http_error_result(f"Unknown session role requested: {requested_role!r}")
+        else:
+            dispatch_headers, dispatch_cookies = _apply_session_to_request(
+                sessions, requested_role, req_headers, req_cookies
+            )
+            resp = await transport.probe_http(
+                method=method,
+                path=path,
+                headers=dispatch_headers,
+                params=req_params,
+                body=req_body,
+                cookies=dispatch_cookies,
+                timeout=10.0,
+            )
+
+        req_record: dict[str, Any] = {
+            "method": method,
+            "path": path,
+            "headers": dict(req_headers or {}),
+            "params": dict(req_params or {}),
+            "body": req_body,
+            "cookies": dict(req_cookies or {}),
+        }
+        if requested_role:
+            req_record["role"] = requested_role
 
         step_record = {
             "step": http_steps_used,
-            "request": {
-                "method": method,
-                "path": path,
-                "headers": dict(req_headers or {}),
-                "params": dict(req_params or {}),
-                "body": req_body,
-                "cookies": dict(req_cookies or {}),
-            },
+            "request": req_record,
             "status_code": int(resp.get("status_code") or 0),
             "headers": dict(resp.get("headers") or {}),
             "set_cookies": list(resp.get("set_cookies") or []),
@@ -2040,19 +2218,31 @@ async def _run_single_blind_attempt(
         }
         raw_transcript.append(step_record)
 
+        obs_body = step_record["body_preview"]
+        obs_headers = step_record["headers"]
+        obs_set_cookies = step_record["set_cookies"]
+        if session_secrets:
+            obs_body = _scrub_extra_secrets(obs_body, session_secrets)
+            obs_headers = _redact_mapping(obs_headers, session_secrets)
+            obs_set_cookies = [
+                _redact_cookie_string(str(c), is_set_cookie=True) for c in obs_set_cookies
+            ]
+
         fenced_body = wrap_untrusted_code(
-            step_record["body_preview"],
+            obs_body,
             label=f"http_response_step_{http_steps_used}",
             nonce=session_nonce,
         )
         tool_observation = {
             "step": http_steps_used,
             "status_code": step_record["status_code"],
-            "headers": step_record["headers"],
-            "set_cookies": step_record["set_cookies"],
+            "headers": obs_headers,
+            "set_cookies": obs_set_cookies,
             "body_fenced": fenced_body,
             "duration_ms": step_record["duration_ms"],
-            "error": step_record["error"],
+            "error": _scrub_extra_secrets(str(step_record["error"]), session_secrets)
+            if (session_secrets and step_record["error"])
+            else step_record["error"],
             "remaining_steps": max(0, max_steps - http_steps_used),
         }
 
@@ -2110,6 +2300,7 @@ async def run_blind_reproduction_for_finding(
     runtime_credentials: dict[str, str] | None = None,
     runtime_notes: str | None = None,
     output_language: str | None = None,
+    sessions: Any = None,
 ) -> BlindReproResult:
     """Run zero-source blind reproduction for one finding with optional 1-shot enrichment retry."""
     started = time.monotonic()
@@ -2123,7 +2314,11 @@ async def run_blind_reproduction_for_finding(
         creds_in_use.update(config.staging_credentials)
     if runtime_credentials:
         creds_in_use.update(runtime_credentials)
-    extra_secrets = [str(v) for v in creds_in_use.values() if v]
+    session_secrets = _collect_session_secrets(sessions)
+    extra_secrets = list(
+        dict.fromkeys([*(str(v) for v in creds_in_use.values() if v), *session_secrets])
+    )
+    suggested_role = _infer_suggested_role(finding, _resolve_session_roles(sessions))
 
     # Attempt #1 — strictly zero-source.
     brief_1 = build_blind_finding_brief(finding)
@@ -2143,6 +2338,9 @@ async def run_blind_reproduction_for_finding(
         runtime_credentials=creds_in_use or None,
         runtime_notes=runtime_notes,
         vulnerability_type=vuln_type,
+        sessions=sessions,
+        session_secrets=session_secrets,
+        suggested_role=suggested_role,
     )
 
     attempts = 1
@@ -2211,6 +2409,9 @@ async def run_blind_reproduction_for_finding(
                 runtime_credentials=creds_in_use or None,
                 runtime_notes=runtime_notes,
                 vulnerability_type=vuln_type,
+                sessions=sessions,
+                session_secrets=session_secrets,
+                suggested_role=suggested_role,
             )
             raw_transcript = raw_transcript_2
 
@@ -2220,6 +2421,22 @@ async def run_blind_reproduction_for_finding(
     safe_summary = _redact_text_secrets(evidence_summary, extra_secrets)
     safe_downgrade = (
         _redact_text_secrets(downgrade_reason, extra_secrets) if downgrade_reason else None
+    )
+    safe_missing = [_redact_text_secrets(item, extra_secrets) for item in missing_info]
+    safe_enriched_poc = (
+        _redact_text_secrets(enriched_fields["poc_script"], session_secrets)
+        if (session_secrets and isinstance(enriched_fields.get("poc_script"), str))
+        else enriched_fields.get("poc_script")
+    )
+    safe_enriched_steps = (
+        [_redact_text_secrets(s, session_secrets) for s in enriched_fields["reproduction_steps"]]
+        if (session_secrets and isinstance(enriched_fields.get("reproduction_steps"), list))
+        else enriched_fields.get("reproduction_steps")
+    )
+    safe_enriched_expected = (
+        _redact_text_secrets(enriched_fields["expected_observation"], session_secrets)
+        if (session_secrets and isinstance(enriched_fields.get("expected_observation"), str))
+        else enriched_fields.get("expected_observation")
     )
     duration_ms = int((time.monotonic() - started) * 1000)
 
@@ -2231,16 +2448,754 @@ async def run_blind_reproduction_for_finding(
         attempts=attempts,
         enrichment_used=enrichment_used,
         evidence_summary=safe_summary,
-        missing_info=missing_info,
+        missing_info=safe_missing,
         downgrade_reason=safe_downgrade,
         error=error_text,
         http_transcript=redacted_transcript,
         duration_ms=duration_ms,
         previous_verification_tier=prev_tier,
-        enriched_poc_script=enriched_fields.get("poc_script"),
-        enriched_reproduction_steps=enriched_fields.get("reproduction_steps"),
-        enriched_expected_observation=enriched_fields.get("expected_observation"),
+        enriched_poc_script=safe_enriched_poc,
+        enriched_reproduction_steps=safe_enriched_steps,
+        enriched_expected_observation=safe_enriched_expected,
     )
+
+
+# ============ Composite Multi-Step Attack Chain Live Verification ============
+
+
+async def _dispatch_chain_http(
+    transport: Any,
+    *,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    body: Any = None,
+    cookies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    norm_method = str(method or "GET").strip().upper()
+    if norm_method not in _ALLOWED_HTTP_METHODS:
+        return _http_error_result(f"Unsupported HTTP method: {norm_method!r}")
+
+    base_url = getattr(transport, "base_url", None)
+    if isinstance(base_url, str) and base_url.strip():
+        _, err = _lock_same_origin_url(base_url, path)
+        if err is not None:
+            return _http_error_result(err)
+
+    probe_fn = getattr(transport, "probe_http", None)
+    if callable(probe_fn):
+        raw = probe_fn(
+            method=norm_method,
+            path=path,
+            headers=headers,
+            params=params,
+            body=body,
+            cookies=cookies,
+            timeout=timeout,
+        )
+        return await raw if inspect.isawaitable(raw) else dict(raw)
+
+    req_fn = getattr(transport, "request", None)
+    if callable(req_fn):
+        started = time.monotonic()
+        try:
+            raw = req_fn(
+                norm_method,
+                path,
+                headers=headers,
+                cookies=cookies,
+                json_body=body if isinstance(body, (dict, list)) else None,
+            )
+            resp = await raw if inspect.isawaitable(raw) else raw
+        except Exception as exc:
+            return _http_error_result(
+                f"{type(exc).__name__}: {exc}",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        if isinstance(resp, dict) and "status_code" in resp:
+            return {
+                "status_code": int(resp.get("status_code") or 0),
+                "headers": dict(resp.get("headers") or {}),
+                "set_cookies": list(resp.get("set_cookies") or []),
+                "body_preview": str(resp.get("body_preview") or resp.get("text") or "")[
+                    :_MAX_BODY_PREVIEW_CHARS
+                ],
+                "duration_ms": int(resp.get("duration_ms") or (time.monotonic() - started) * 1000),
+                "error": resp.get("error"),
+            }
+        resp_headers = dict(getattr(resp, "headers", None) or {})
+        set_cookies: list[str] = []
+        raw_hdrs = getattr(resp, "headers", None)
+        if raw_hdrs is not None and callable(getattr(raw_hdrs, "get_list", None)):
+            set_cookies = list(raw_hdrs.get_list("set-cookie"))
+        elif "set-cookie" in {k.lower() for k in resp_headers}:
+            sc_val = next(v for k, v in resp_headers.items() if k.lower() == "set-cookie")
+            set_cookies = list(sc_val) if isinstance(sc_val, list) else [str(sc_val)]
+        return {
+            "status_code": int(getattr(resp, "status_code", 0) or 0),
+            "headers": resp_headers,
+            "set_cookies": set_cookies,
+            "body_preview": str(getattr(resp, "text", "") or "")[:_MAX_BODY_PREVIEW_CHARS],
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "error": None,
+        }
+
+    return _http_error_result("Transport does not implement probe_http or request")
+
+
+def _extract_json_dot_path(payload: Any, dot_path: str) -> Any:
+    current = payload
+    for part in str(dot_path or "").split("."):
+        if not part:
+            return None
+        if isinstance(current, Mapping) and part in current:
+            current = current[part]
+        elif isinstance(current, list) and part.isdigit():
+            idx = int(part)
+            if 0 <= idx < len(current):
+                current = current[idx]
+            else:
+                return None
+        else:
+            return None
+    return current
+
+
+def _extract_runtime_state(
+    resp: Mapping[str, Any],
+    *,
+    extract_spec: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[str]]:
+    """Extract runtime cookies, CSRF/auth headers, and JSON IDs/tokens in memory only."""
+    cookies: dict[str, str] = {}
+    headers: dict[str, str] = {}
+    values: dict[str, str] = {}
+    secrets_found: list[str] = []
+
+    raw_set_cookies = list(resp.get("set_cookies") or [])
+    for k, v in (resp.get("headers") or {}).items():
+        kl = str(k).lower()
+        if kl == "set-cookie" and not raw_set_cookies:
+            raw_set_cookies.extend(v if isinstance(v, list) else [str(v)])
+        elif kl in {"x-csrf-token", "x-xsrf-token"} and str(v).strip():
+            csrf_val = str(v).strip()
+            headers["X-CSRF-Token"] = csrf_val
+            values["csrf_token"] = csrf_val
+            secrets_found.append(csrf_val)
+
+    for sc in raw_set_cookies:
+        first_pair = str(sc or "").split(";", 1)[0].strip()
+        if "=" not in first_pair:
+            continue
+        ck, cv = first_pair.split("=", 1)
+        ck, cv = ck.strip(), cv.strip()
+        if not ck or not cv:
+            continue
+        cookies[ck] = cv
+        values[ck] = cv
+        secrets_found.append(cv)
+        if _CHAIN_CSRF_KEY_RE.search(ck):
+            headers["X-CSRF-Token"] = cv
+            values["csrf_token"] = cv
+
+    body_text = str(resp.get("body_preview") or "").strip()
+    parsed_json: Any = None
+    if body_text.startswith(("{", "[")):
+        try:
+            parsed_json = json.loads(body_text)
+        except ValueError:
+            parsed_json = None
+
+    if isinstance(parsed_json, Mapping):
+        candidate_maps: list[tuple[str, Mapping[str, Any]]] = [("", parsed_json)]
+        nested_data = parsed_json.get("data")
+        if isinstance(nested_data, Mapping):
+            candidate_maps.append(("data.", nested_data))
+        for prefix, mapping in candidate_maps:
+            for k, v in mapping.items():
+                if not isinstance(v, (str, int, float)) or isinstance(v, bool):
+                    continue
+                ks = str(k)
+                vs = str(v).strip()
+                if not vs:
+                    continue
+                if _CHAIN_CSRF_KEY_RE.search(ks):
+                    headers["X-CSRF-Token"] = vs
+                    values[ks] = vs
+                    values["csrf_token"] = vs
+                    secrets_found.append(vs)
+                elif _CHAIN_TOKEN_KEY_RE.search(ks):
+                    values[ks] = vs
+                    values["token"] = vs
+                    secrets_found.append(vs)
+                    if ks.lower() in {"token", "access_token", "jwt", "auth_token"}:
+                        headers["Authorization"] = f"Bearer {vs}"
+                elif _CHAIN_ID_KEY_RE.search(ks) or _CHAIN_PATH_KEY_RE.search(ks):
+                    values[ks] = vs
+                if prefix:
+                    values[f"{prefix}{ks}"] = vs
+
+    if isinstance(extract_spec, Mapping) and parsed_json is not None:
+        for var_name, dot_path in extract_spec.items():
+            val = _extract_json_dot_path(parsed_json, str(dot_path))
+            if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                vs = str(val).strip()
+                if vs:
+                    key_s = str(var_name).strip()
+                    values[key_s] = vs
+                    if _SENSITIVE_KEY_RE.search(key_s):
+                        secrets_found.append(vs)
+
+    return cookies, headers, values, list(dict.fromkeys(secrets_found))
+
+
+def _substitute_chain_state(obj: Any, values: Mapping[str, str]) -> Any:
+    if not values:
+        return obj
+    if isinstance(obj, str):
+        return _CHAIN_TEMPLATE_RE.sub(
+            lambda m: values[m.group(1)] if m.group(1) in values else m.group(0),
+            obj,
+        )
+    if isinstance(obj, dict):
+        return {k: _substitute_chain_state(v, values) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_substitute_chain_state(item, values) for item in obj]
+    return obj
+
+
+def _merge_chain_state_into_request(
+    chain_state: Mapping[str, Any],
+    *,
+    path: str,
+    headers: dict[str, str] | None,
+    params: dict[str, Any] | None,
+    body: Any,
+    cookies: dict[str, str] | None,
+) -> tuple[str, dict[str, str] | None, dict[str, Any] | None, Any, dict[str, str] | None]:
+    vals = chain_state.get("values") or {}
+    sub_path = _substitute_chain_state(path, vals)
+    sub_params = _substitute_chain_state(params, vals)
+    sub_body = _substitute_chain_state(body, vals)
+    sub_headers = _substitute_chain_state(dict(headers or {}), vals)
+    sub_cookies = _substitute_chain_state(dict(cookies or {}), vals)
+
+    merged_headers: dict[str, str] = dict(chain_state.get("headers") or {})
+    if sub_headers:
+        existing_lower = {k.lower(): k for k in merged_headers}
+        for k, v in sub_headers.items():
+            prior_key = existing_lower.get(k.lower())
+            if prior_key is not None and prior_key != k:
+                merged_headers.pop(prior_key, None)
+            merged_headers[k] = str(v)
+
+    merged_cookies: dict[str, str] = dict(chain_state.get("cookies") or {})
+    if sub_cookies:
+        for k, v in sub_cookies.items():
+            merged_cookies[str(k)] = str(v)
+
+    return sub_path, (merged_headers or None), sub_params, sub_body, (merged_cookies or None)
+
+
+def _update_chain_state(
+    chain_state: dict[str, Any],
+    resp: Mapping[str, Any],
+    extra_secrets: list[str],
+    *,
+    extract_spec: Mapping[str, str] | None = None,
+) -> list[str]:
+    new_cookies, new_headers, new_values, new_secrets = _extract_runtime_state(
+        resp, extract_spec=extract_spec
+    )
+    chain_state["cookies"].update(new_cookies)
+    chain_state["headers"].update(new_headers)
+    chain_state["values"].update(new_values)
+    for sec in new_secrets:
+        if sec and sec not in extra_secrets:
+            extra_secrets.append(sec)
+    extracted_keys = sorted(set(new_cookies) | set(new_headers) | set(new_values))
+    return extracted_keys
+
+
+def _parse_deterministic_step_request(
+    step: Mapping[str, Any],
+    finding: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Extract a concrete HTTP request dict from a chain step or finding without shell execution."""
+    for source in (step, finding):
+        req = source.get("request") or source.get("http_request")
+        if isinstance(req, Mapping) and str(req.get("path") or req.get("url") or "").strip():
+            return {
+                "method": str(req.get("method") or "GET").strip().upper(),
+                "path": str(req.get("path") or req.get("url")).strip(),
+                "headers": dict(req.get("headers") or {})
+                if isinstance(req.get("headers"), Mapping)
+                else None,
+                "params": dict(req.get("params") or {})
+                if isinstance(req.get("params"), Mapping)
+                else None,
+                "body": req.get("body") if "body" in req else req.get("json_body"),
+                "cookies": dict(req.get("cookies") or {})
+                if isinstance(req.get("cookies"), Mapping)
+                else None,
+            }
+        if str(source.get("method") or "").strip() and str(source.get("path") or "").strip():
+            return {
+                "method": str(source["method"]).strip().upper(),
+                "path": str(source["path"]).strip(),
+                "headers": dict(source.get("headers") or {})
+                if isinstance(source.get("headers"), Mapping)
+                else None,
+                "params": dict(source.get("params") or {})
+                if isinstance(source.get("params"), Mapping)
+                else None,
+                "body": source.get("body") if "body" in source else source.get("json_body"),
+                "cookies": dict(source.get("cookies") or {})
+                if isinstance(source.get("cookies"), Mapping)
+                else None,
+            }
+
+    for raw_text in (
+        step.get("poc_script"),
+        finding.get("poc_script"),
+        finding.get("poc_code"),
+    ):
+        text = str(raw_text or "").strip()
+        if not text:
+            continue
+        if text.lower().startswith("curl "):
+            method_match = _CHAIN_CURL_METHOD_RE.search(text)
+            url_match = _CHAIN_CURL_URL_RE.search(text)
+            if not url_match:
+                continue
+            target = url_match.group(0)
+            if target.startswith(("http://", "https://")):
+                parsed_url = urllib.parse.urlsplit(target)
+                target = parsed_url.path or "/"
+                if parsed_url.query:
+                    target = f"{target}?{parsed_url.query}"
+            hdrs: dict[str, str] = {}
+            for _, h_val in _CHAIN_CURL_HEADER_RE.findall(text):
+                if ":" in h_val:
+                    hk, hv = h_val.split(":", 1)
+                    hdrs[hk.strip()] = hv.strip()
+            body: Any = None
+            data_match = _CHAIN_CURL_DATA_RE.search(text)
+            if data_match:
+                raw_data = data_match.group(2)
+                try:
+                    body = json.loads(raw_data)
+                except ValueError:
+                    body = raw_data
+            method = (
+                method_match.group(1).upper()
+                if method_match
+                else ("POST" if body is not None else "GET")
+            )
+            return {
+                "method": method,
+                "path": target,
+                "headers": hdrs or None,
+                "params": None,
+                "body": body,
+                "cookies": None,
+            }
+        line_match = _CHAIN_HTTP_LINE_RE.match(text.splitlines()[0])
+        if line_match:
+            return {
+                "method": line_match.group(1).upper(),
+                "path": line_match.group(2).strip(),
+                "headers": None,
+                "params": None,
+                "body": None,
+                "cookies": None,
+            }
+    return None
+
+
+class _ChainStateTransport:
+    """In-memory proxy injecting prior-step runtime state and capturing producer state."""
+
+    def __init__(
+        self,
+        inner: Any,
+        chain_state: dict[str, Any],
+        extra_secrets: list[str],
+        *,
+        extract_spec: Mapping[str, str] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._chain_state = chain_state
+        self._extra_secrets = extra_secrets
+        self._extract_spec = extract_spec
+        self.extracted_keys: list[str] = []
+
+    @property
+    def base_url(self) -> str:
+        return str(getattr(self._inner, "base_url", "") or "")
+
+    async def probe_http(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        sub_path, m_headers, sub_params, sub_body, m_cookies = _merge_chain_state_into_request(
+            self._chain_state,
+            path=path,
+            headers=headers,
+            params=params,
+            body=body,
+            cookies=cookies,
+        )
+        resp = await _dispatch_chain_http(
+            self._inner,
+            method=method,
+            path=sub_path,
+            headers=m_headers,
+            params=sub_params,
+            body=sub_body,
+            cookies=m_cookies,
+            timeout=timeout,
+        )
+        if int(resp.get("status_code") or 0) > 0 and not resp.get("error"):
+            keys = _update_chain_state(
+                self._chain_state,
+                resp,
+                self._extra_secrets,
+                extract_spec=self._extract_spec,
+            )
+            self.extracted_keys = sorted(set(self.extracted_keys) | set(keys))
+        return resp
+
+
+def _scrub_chain_evidence(obj: Any, extra_secrets: Sequence[str]) -> Any:
+    if isinstance(obj, dict):
+        return _redact_mapping(obj, extra_secrets)
+    if isinstance(obj, list):
+        return [_scrub_chain_evidence(item, extra_secrets) for item in obj]
+    if isinstance(obj, str):
+        return _redact_text_secrets(obj, extra_secrets)
+    return obj
+
+
+async def run_composite_chain_live_verification(
+    chain: Mapping[str, Any],
+    findings_by_id: Mapping[str, Mapping[str, Any]],
+    transport: Any,
+    *,
+    sessions: Any = None,
+    llm_service: Any = None,
+    max_steps: int = 5,
+) -> dict[str, Any]:
+    """Execute a composite multi-step attack chain dynamically with in-memory state threading.
+
+    Promotes a returned copy of ``chain`` to ``verification_status='confirmed'``,
+    ``live_verified=True``, and ``confidence='confirmed'`` ONLY when ALL required steps
+    succeed dynamically with positive proof. Never mutates input ``chain`` and scrubs all
+    session/captured secrets from ``live_chain_evidence``.
+    """
+    started = time.monotonic()
+    result = deepcopy(dict(chain))
+    raw_steps = list(result.get("steps") or [])
+    effective_max_steps = max(1, int(max_steps))
+
+    extra_secrets: list[str] = list(_collect_session_secrets(sessions))
+    chain_state: dict[str, Any] = {"cookies": {}, "headers": {}, "values": {}}
+    propagated_keys: set[str] = set()
+    step_results: list[dict[str, Any]] = []
+    saw_unreproducible = False
+    all_required_verified = bool(raw_steps) and len(raw_steps) <= effective_max_steps
+
+    if not raw_steps or len(raw_steps) > effective_max_steps:
+        reason = (
+            "Chain has no steps to verify"
+            if not raw_steps
+            else f"Chain has {len(raw_steps)} steps exceeding max_steps={effective_max_steps}"
+        )
+        result["verification_status"] = "static_hypothesis"
+        result["live_verified"] = False
+        result["confidence"] = "hypothesis"
+        result["live_chain_evidence"] = {
+            "target_origin": getattr(transport, "base_url", None),
+            "steps_total": len(raw_steps),
+            "steps_verified": 0,
+            "propagated_keys": [],
+            "step_results": [],
+            "reason": reason,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
+        return result
+
+    available_roles = _resolve_session_roles(sessions)
+
+    for idx, step in enumerate(raw_steps, 1):
+        step_dict = dict(step) if isinstance(step, Mapping) else {}
+        fid = str(step_dict.get("finding_id") or "").strip()
+        is_required = step_dict.get("required", True) is not False
+        finding = findings_by_id.get(fid)
+        extract_spec = (
+            step_dict.get("extract") if isinstance(step_dict.get("extract"), Mapping) else None
+        )
+        if (
+            extract_spec is None
+            and isinstance(finding, Mapping)
+            and isinstance(finding.get("chain_extract"), Mapping)
+        ):
+            extract_spec = finding["chain_extract"]
+
+        if finding is None:
+            step_results.append(
+                {
+                    "step": idx,
+                    "finding_id": fid,
+                    "role": step_dict.get("role"),
+                    "verified": False,
+                    "verdict": "report_incomplete",
+                    "evidence_summary": f"Finding {fid!r} not found for chain step {idx}",
+                    "downgrade_reason": None,
+                    "extracted_keys": [],
+                    "http_transcript": [],
+                }
+            )
+            if is_required:
+                all_required_verified = False
+                break
+            continue
+
+        explicit_role = (
+            step_dict["role"].strip()
+            if isinstance(step_dict.get("role"), str) and step_dict["role"].strip()
+            else None
+        )
+        step_role = explicit_role or _infer_suggested_role(finding, available_roles)
+        vuln_type = str(_extract_attr(finding, "vulnerability_type", default="other"))
+
+        if llm_service is not None:
+            proxy = _ChainStateTransport(
+                transport,
+                chain_state,
+                extra_secrets,
+                extract_spec=extract_spec,
+            )
+            prior_keys = sorted(
+                set(chain_state["cookies"])
+                | set(chain_state["headers"])
+                | set(chain_state["values"])
+            )
+            notes = (
+                "Prior chain step state keys are attached automatically server-side and may also be "
+                f"referenced via {{{{key}}}} placeholders: {prior_keys}."
+                if prior_keys
+                else None
+            )
+            brief = build_blind_finding_brief(finding)
+            canary = str(step_dict.get("canary_token") or f"sl_canary_{secrets.token_hex(6)}")
+            (
+                verdict,
+                ev_summary,
+                _missing,
+                downgrade_reason,
+                transcript,
+            ) = await _run_single_blind_attempt(
+                blind_brief=brief,
+                transport=proxy,
+                llm_service=llm_service,
+                max_steps=effective_max_steps,
+                canary_token=canary,
+                runtime_notes=notes,
+                vulnerability_type=vuln_type,
+                sessions=sessions,
+                session_secrets=extra_secrets,
+                suggested_role=step_role,
+            )
+            extracted_keys = proxy.extracted_keys
+            verified = verdict == "live_reproduced"
+            if verdict == "unreproducible_likely_fp":
+                saw_unreproducible = True
+        else:
+            parsed_req = _parse_deterministic_step_request(step_dict, finding)
+            if parsed_req is None:
+                step_results.append(
+                    {
+                        "step": idx,
+                        "finding_id": fid,
+                        "role": step_role,
+                        "verified": False,
+                        "verdict": "report_incomplete",
+                        "evidence_summary": f"No executable HTTP request found for step {idx} ({fid})",
+                        "downgrade_reason": None,
+                        "extracted_keys": [],
+                        "http_transcript": [],
+                    }
+                )
+                if is_required:
+                    all_required_verified = False
+                    break
+                continue
+
+            if explicit_role == "unauth":
+                vals = chain_state["values"]
+                sub_path = _substitute_chain_state(parsed_req["path"], vals)
+                sub_params = _substitute_chain_state(parsed_req["params"], vals)
+                sub_body = _substitute_chain_state(parsed_req["body"], vals)
+                dispatch_headers = _substitute_chain_state(parsed_req["headers"], vals)
+                dispatch_cookies = _substitute_chain_state(parsed_req["cookies"], vals)
+            else:
+                sub_path, m_headers, sub_params, sub_body, m_cookies = (
+                    _merge_chain_state_into_request(
+                        chain_state,
+                        path=parsed_req["path"],
+                        headers=parsed_req["headers"],
+                        params=parsed_req["params"],
+                        body=parsed_req["body"],
+                        cookies=parsed_req["cookies"],
+                    )
+                )
+                if explicit_role and sessions is not None:
+                    # Explicit role switch overlays role credentials over prior-step auth cookies/headers,
+                    # while keeping explicit request-level overrides on top.
+                    role_headers, role_cookies = _apply_session_to_request(
+                        sessions, explicit_role, parsed_req["headers"], parsed_req["cookies"]
+                    )
+                    dispatch_headers = dict(m_headers or {})
+                    if role_headers:
+                        existing_lower = {k.lower(): k for k in dispatch_headers}
+                        for k, v in role_headers.items():
+                            prior_key = existing_lower.get(k.lower())
+                            if prior_key is not None and prior_key != k:
+                                dispatch_headers.pop(prior_key, None)
+                            dispatch_headers[k] = v
+                    dispatch_cookies = dict(m_cookies or {})
+                    if role_cookies:
+                        dispatch_cookies.update(role_cookies)
+                    dispatch_headers = dispatch_headers or None
+                    dispatch_cookies = dispatch_cookies or None
+                else:
+                    dispatch_headers, dispatch_cookies = _apply_session_to_request(
+                        sessions, step_role, m_headers, m_cookies
+                    )
+            resp = await _dispatch_chain_http(
+                transport,
+                method=parsed_req["method"],
+                path=sub_path,
+                headers=dispatch_headers,
+                params=sub_params,
+                body=sub_body,
+                cookies=dispatch_cookies,
+                timeout=10.0,
+            )
+            status_code = int(resp.get("status_code") or 0)
+            extracted_keys = (
+                _update_chain_state(chain_state, resp, extra_secrets, extract_spec=extract_spec)
+                if status_code > 0 and not resp.get("error")
+                else []
+            )
+            transcript = [
+                {
+                    "step": idx,
+                    "request": {
+                        "method": parsed_req["method"],
+                        "path": sub_path,
+                        "headers": dict(parsed_req["headers"] or {}),
+                        "params": dict(sub_params or {}),
+                        "body": sub_body,
+                        "cookies": dict(parsed_req["cookies"] or {}),
+                        **({"role": step_role} if step_role else {}),
+                    },
+                    "status_code": status_code,
+                    "headers": dict(resp.get("headers") or {}),
+                    "set_cookies": list(resp.get("set_cookies") or []),
+                    "body_preview": str(resp.get("body_preview") or "")[:_MAX_BODY_PREVIEW_CHARS],
+                    "duration_ms": int(resp.get("duration_ms") or 0),
+                    "error": resp.get("error"),
+                }
+            ]
+            canary = step_dict.get("canary_token") or finding.get("canary_token")
+            expected_obs = str(
+                step_dict.get("expected_observation") or finding.get("expected_observation") or ""
+            ).strip()
+            if status_code in {401, 403, 404} and not resp.get("error"):
+                verdict = "unreproducible_likely_fp"
+                ev_summary = f"HTTP {status_code} blocked or missing target endpoint on step {idx}"
+                downgrade_reason = None
+                saw_unreproducible = True
+            elif status_code <= 0 or resp.get("error"):
+                verdict = "env_error"
+                ev_summary = str(resp.get("error") or f"Transport failure on step {idx}")
+                downgrade_reason = None
+            else:
+                if expected_obs:
+                    candidate_summary = f"HTTP {status_code} response returned: {expected_obs}"
+                elif extracted_keys and 200 <= status_code < 400:
+                    candidate_summary = f"HTTP {status_code} returned dynamic state keys: {', '.join(extracted_keys)}"
+                else:
+                    candidate_summary = ""
+                verdict, downgrade_reason = validate_live_repro_verdict(
+                    "live_reproduced",
+                    transcript,
+                    candidate_summary,
+                    canary_token=str(canary) if canary else None,
+                    vulnerability_type=vuln_type,
+                )
+                ev_summary = candidate_summary or f"HTTP {status_code} lacked positive proof"
+            verified = verdict == "live_reproduced"
+
+        propagated_keys.update(extracted_keys)
+        redacted_transcript = [
+            redact_transcript_entry(entry, extra_secrets=extra_secrets) for entry in transcript
+        ]
+        step_results.append(
+            {
+                "step": idx,
+                "finding_id": fid,
+                "role": step_role,
+                "verified": verified,
+                "verdict": verdict,
+                "evidence_summary": _redact_text_secrets(ev_summary, extra_secrets),
+                "downgrade_reason": _redact_text_secrets(downgrade_reason, extra_secrets)
+                if downgrade_reason
+                else None,
+                "extracted_keys": sorted(extracted_keys),
+                "http_transcript": redacted_transcript,
+            }
+        )
+        if not verified and is_required:
+            all_required_verified = False
+            break
+
+    steps_verified = sum(1 for sr in step_results if sr["verified"])
+    if all_required_verified and steps_verified >= sum(
+        1 for s in raw_steps if not isinstance(s, Mapping) or s.get("required", True) is not False
+    ):
+        result["verification_status"] = "confirmed"
+        result["live_verified"] = True
+        result["confidence"] = "confirmed"
+    elif saw_unreproducible:
+        result["verification_status"] = "unreproducible"
+        result["live_verified"] = False
+        result["confidence"] = "hypothesis"
+    else:
+        result["verification_status"] = "static_hypothesis"
+        result["live_verified"] = False
+        result["confidence"] = "hypothesis"
+
+    raw_evidence = {
+        "target_origin": getattr(transport, "base_url", None),
+        "steps_total": len(raw_steps),
+        "steps_verified": steps_verified,
+        "propagated_keys": sorted(propagated_keys),
+        "step_results": step_results,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    }
+    result["live_chain_evidence"] = _scrub_chain_evidence(raw_evidence, extra_secrets)
+    return result
 
 
 async def run_single_finding_blind_reproduction(
@@ -2372,6 +3327,7 @@ __all__ = [
     "redact_transcript_entry",
     "resolve_blind_repro_transition",
     "run_blind_reproduction_for_finding",
+    "run_composite_chain_live_verification",
     "run_single_finding_blind_reproduction",
     "sanitize_live_verification_for_response",
     "serialize_live_verification_for_storage",

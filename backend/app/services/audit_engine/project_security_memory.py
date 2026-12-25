@@ -4,18 +4,50 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from app.utils.redaction import redact_secrets
+
+from .impact_cone import _canonical_cwe_or_type, _clean_rel_path, _norm_symbol
+from .vuln_db.iac_secrets import redact_secret_text
+
 DEFAULT_CORE_VERSION = "v11"
 _SQLITE_TIMEOUT_SECONDS = 5.0
 _BUSY_TIMEOUT_MS = 5000
 _QUERY_BATCH_SIZE = 400
+_VALID_TRIAGE_VERDICTS: frozenset[str] = frozenset({"confirmed", "false_positive"})
+_WS_RE = re.compile(r"\s+")
+_EXTRA_SECRET_ASSIGN_RE = re.compile(
+    r"""(?ix)
+    ((?<![a-z0-9_])(?:[a-z0-9]+[-_])+(?:pass(?:word|wd)?|secret|token|api[-_]?key|private[-_]?key|access[-_]?key)
+      \b\s*(?::=|[=:]))\s*
+    (?:"(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | `(?:\\.|[^`\\])*` | [^\s,;&}"'\]]+)
+    """
+)
+_MAX_SIGNATURE_CHARS = 240
+_MAX_TRIAGE_TEXT_CHARS = 1000
+_TRIAGE_SELECT_COLS = """
+    id,
+    project_id,
+    fingerprint,
+    cwe_id,
+    file_path,
+    symbol_name,
+    verdict,
+    triage_reason,
+    note,
+    code_signature,
+    created_at,
+    updated_at
+"""
 
 
 def _default_db_path() -> Path:
@@ -71,6 +103,71 @@ def _extract_defenses_json(entry: dict[str, Any]) -> str:
     if "defenses_json" in entry and entry["defenses_json"] is not None:
         return _serialize_json_field(entry["defenses_json"], default=[])
     return "[]"
+
+
+def _normalize_triage_verdict(verdict: str) -> str:
+    norm = str(verdict or "").strip().lower()
+    if norm not in _VALID_TRIAGE_VERDICTS:
+        raise ValueError(
+            f"Invalid triage verdict {verdict!r}; expected 'confirmed' or 'false_positive'"
+        )
+    return norm
+
+
+def _clean_triage_text(value: Any, *, max_len: int = _MAX_TRIAGE_TEXT_CHARS) -> str:
+    text = str(value or "").replace("\x00", "").strip()
+    if not text:
+        return ""
+    cleaned = redact_secrets(redact_secret_text(text))
+    return _EXTRA_SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", cleaned)[:max_len]
+
+
+def _extract_code_signature(finding: Mapping[str, Any]) -> str:
+    raw = finding.get("code_signature") or finding.get("code_snippet")
+    if not (isinstance(raw, str) and raw.strip()):
+        chain = finding.get("evidence_chain")
+        if isinstance(chain, list):
+            for step in reversed(chain):
+                if isinstance(step, Mapping):
+                    snippet = step.get("code_snippet")
+                    if isinstance(snippet, str) and snippet.strip():
+                        raw = snippet
+                        break
+    if not (isinstance(raw, str) and raw.strip()):
+        raw = finding.get("code_context")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    collapsed = _WS_RE.sub(" ", raw.replace("\x00", "")).strip()
+    return _clean_triage_text(collapsed, max_len=_MAX_SIGNATURE_CHARS)
+
+
+def _extract_triage_identity(finding: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    fingerprint = str(finding.get("fingerprint") or "").replace("\x00", "").strip()
+    cwe_key = _canonical_cwe_or_type(finding)
+    raw_path = finding.get("file_path")
+    file_path = _clean_rel_path(str(raw_path or "")) if raw_path is not None else ""
+    raw_symbol = (
+        str(finding.get("symbol_name") or finding.get("symbol") or "").replace("\x00", "").strip()
+    )
+    norm_symbol = _norm_symbol(raw_symbol)
+    return fingerprint, cwe_key, file_path, raw_symbol, norm_symbol
+
+
+def _triage_row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "id": int(row[0]),
+        "project_id": str(row[1]),
+        "fingerprint": str(row[2] or ""),
+        "cwe_id": str(row[3] or ""),
+        "file_path": str(row[4] or ""),
+        "symbol_name": str(row[5] or ""),
+        "verdict": str(row[6]),
+        "triage_reason": str(row[7] or ""),
+        "note": str(row[8] or ""),
+        "code_signature": str(row[9] or ""),
+        "created_at": float(row[10] or 0.0),
+        "updated_at": float(row[11] or 0.0),
+    }
 
 
 class ProjectSecurityMemory:
@@ -154,6 +251,36 @@ class ProjectSecurityMemory:
             """
             CREATE INDEX IF NOT EXISTS idx_sam_project_slice
                 ON slice_audit_memory(project_id, slice_key)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS triage_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                cwe_id TEXT NOT NULL DEFAULT '',
+                file_path TEXT NOT NULL DEFAULT '',
+                symbol_name TEXT NOT NULL DEFAULT '',
+                verdict TEXT NOT NULL CHECK (verdict IN ('confirmed', 'false_positive')),
+                triage_reason TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                code_signature TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_tm_project_fp
+                ON triage_memories(project_id, fingerprint)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_tm_project_tuple
+                ON triage_memories(project_id, cwe_id, file_path)
             """
         )
 
@@ -468,6 +595,281 @@ class ProjectSecurityMemory:
                     conn.execute("ROLLBACK")
                     raise
 
+    def record_triage_feedback(
+        self,
+        project_id: str,
+        finding: Mapping[str, Any],
+        verdict: str,
+        triage_reason: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Persist or update a human triage verdict ('confirmed' | 'false_positive')."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            raise ValueError("project_id is required")
+        if not isinstance(finding, Mapping):
+            raise TypeError("finding must be a mapping")
+        norm_verdict = _normalize_triage_verdict(verdict)
+        fingerprint, cwe_key, file_path, raw_symbol, norm_symbol = _extract_triage_identity(finding)
+        clean_reason = _clean_triage_text(triage_reason)
+        clean_note = _clean_triage_text(note)
+        code_sig = _extract_code_signature(finding)
+        now = time.time()
+
+        with self._lock:
+            with closing(self._connect_rw()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing_row: tuple[Any, ...] | None = None
+                    if fingerprint:
+                        existing_row = conn.execute(
+                            f"""
+                            SELECT {_TRIAGE_SELECT_COLS}
+                            FROM triage_memories
+                            WHERE project_id = ? AND fingerprint = ?
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT 1
+                            """,
+                            (pid, fingerprint),
+                        ).fetchone()
+                    elif cwe_key and file_path:
+                        candidates = conn.execute(
+                            f"""
+                            SELECT {_TRIAGE_SELECT_COLS}
+                            FROM triage_memories
+                            WHERE project_id = ?
+                              AND fingerprint = ''
+                              AND cwe_id = ?
+                              AND file_path = ?
+                            ORDER BY updated_at DESC, id DESC
+                            """,
+                            (pid, cwe_key, file_path),
+                        ).fetchall()
+                        for cand in candidates:
+                            if _norm_symbol(cand[5]) == norm_symbol:
+                                existing_row = cand
+                                break
+
+                    if existing_row is not None:
+                        row_id = int(existing_row[0])
+                        created_at = float(existing_row[10] or now)
+                        next_cwe = cwe_key or str(existing_row[3] or "")
+                        next_file = file_path or str(existing_row[4] or "")
+                        next_symbol = raw_symbol or str(existing_row[5] or "")
+                        next_sig = code_sig or str(existing_row[9] or "")
+                        conn.execute(
+                            """
+                            UPDATE triage_memories
+                            SET cwe_id = ?,
+                                file_path = ?,
+                                symbol_name = ?,
+                                verdict = ?,
+                                triage_reason = ?,
+                                note = ?,
+                                code_signature = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                next_cwe,
+                                next_file,
+                                next_symbol,
+                                norm_verdict,
+                                clean_reason,
+                                clean_note,
+                                next_sig,
+                                now,
+                                row_id,
+                            ),
+                        )
+                        saved_row = (
+                            row_id,
+                            pid,
+                            fingerprint,
+                            next_cwe,
+                            next_file,
+                            next_symbol,
+                            norm_verdict,
+                            clean_reason,
+                            clean_note,
+                            next_sig,
+                            created_at,
+                            now,
+                        )
+                    else:
+                        cursor = conn.execute(
+                            """
+                            INSERT INTO triage_memories (
+                                project_id,
+                                fingerprint,
+                                cwe_id,
+                                file_path,
+                                symbol_name,
+                                verdict,
+                                triage_reason,
+                                note,
+                                code_signature,
+                                created_at,
+                                updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                pid,
+                                fingerprint,
+                                cwe_key,
+                                file_path,
+                                raw_symbol,
+                                norm_verdict,
+                                clean_reason,
+                                clean_note,
+                                code_sig,
+                                now,
+                                now,
+                            ),
+                        )
+                        saved_row = (
+                            int(cursor.lastrowid or 0),
+                            pid,
+                            fingerprint,
+                            cwe_key,
+                            file_path,
+                            raw_symbol,
+                            norm_verdict,
+                            clean_reason,
+                            clean_note,
+                            code_sig,
+                            now,
+                            now,
+                        )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+        return _triage_row_to_dict(saved_row)
+
+    def list_project_triage_memories(
+        self,
+        project_id: str,
+        *,
+        verdict: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List stored human triage memories for a project without creating the DB file."""
+        pid = str(project_id or "").strip()
+        if not pid or limit <= 0:
+            return []
+        norm_verdict = _normalize_triage_verdict(verdict) if verdict is not None else None
+        cap = int(limit)
+
+        with self._lock:
+            if not self._db_path.is_file():
+                return []
+            try:
+                with closing(self._connect_ro()) as conn:
+                    if norm_verdict is not None:
+                        rows = conn.execute(
+                            f"""
+                            SELECT {_TRIAGE_SELECT_COLS}
+                            FROM triage_memories
+                            WHERE project_id = ? AND verdict = ?
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT ?
+                            """,
+                            (pid, norm_verdict, cap),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            f"""
+                            SELECT {_TRIAGE_SELECT_COLS}
+                            FROM triage_memories
+                            WHERE project_id = ?
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT ?
+                            """,
+                            (pid, cap),
+                        ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [_triage_row_to_dict(row) for row in rows]
+
+    def match_triage_memory(
+        self,
+        project_id: str,
+        finding: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Match a finding by exact fingerprint first, then (canonical_cwe_or_type, file, symbol)."""
+        pid = str(project_id or "").strip()
+        if not pid or not isinstance(finding, Mapping):
+            return None
+        fingerprint, cwe_key, file_path, _raw_symbol, norm_symbol = _extract_triage_identity(
+            finding
+        )
+        if not fingerprint and not (cwe_key and file_path):
+            return None
+
+        with self._lock:
+            if not self._db_path.is_file():
+                return None
+            try:
+                with closing(self._connect_ro()) as conn:
+                    if fingerprint:
+                        row = conn.execute(
+                            f"""
+                            SELECT {_TRIAGE_SELECT_COLS}
+                            FROM triage_memories
+                            WHERE project_id = ? AND fingerprint = ?
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT 1
+                            """,
+                            (pid, fingerprint),
+                        ).fetchone()
+                        if row is not None:
+                            matched = _triage_row_to_dict(row)
+                            matched["match_kind"] = "fingerprint"
+                            return matched
+                    if cwe_key and file_path:
+                        rows = conn.execute(
+                            f"""
+                            SELECT {_TRIAGE_SELECT_COLS}
+                            FROM triage_memories
+                            WHERE project_id = ? AND cwe_id = ? AND file_path = ?
+                            ORDER BY updated_at DESC, id DESC
+                            """,
+                            (pid, cwe_key, file_path),
+                        ).fetchall()
+                        for row in rows:
+                            if _norm_symbol(row[5]) == norm_symbol:
+                                matched = _triage_row_to_dict(row)
+                                matched["match_kind"] = "tuple"
+                                return matched
+            except sqlite3.OperationalError:
+                return None
+        return None
+
+    def format_triage_memory_digest(self, project_id: str, *, max_items: int = 30) -> str:
+        """Format a compact project triage digest for Phase 0 Blackboard/Critic recall."""
+        if max_items <= 0:
+            return ""
+        items = self.list_project_triage_memories(project_id, limit=max_items)
+        if not items:
+            return ""
+        lines = [f"### Historical Triage Memory ({len(items)} items)"]
+        for item in items:
+            verdict_tag = str(item["verdict"]).upper()
+            cwe_label = item["cwe_id"] or "unspecified"
+            loc = item["file_path"] or "<unknown>"
+            sym = f" (`{item['symbol_name']}`)" if item["symbol_name"] else ""
+            details: list[str] = []
+            if item["triage_reason"]:
+                details.append(f"reason: {item['triage_reason'][:80]}")
+            if item["note"]:
+                details.append(f"note: {item['note'][:80]}")
+            elif item["fingerprint"]:
+                details.append(f"fp: `{item['fingerprint'][:16]}`")
+            suffix = f" — {' | '.join(details)}" if details else ""
+            lines.append(f"- [{verdict_tag}] {cwe_label} `{loc}`{sym}{suffix}")
+        return "\n".join(lines)
+
     def get_project_memory_stats(self, project_id: str | None = None) -> dict[str, Any]:
         """Return memory statistics without creating the SQLite file on read."""
         pid = str(project_id).strip() if project_id is not None else None
@@ -477,6 +879,7 @@ class ProjectSecurityMemory:
                 "project_id": pid,
                 "entries": 0,
                 "slice_entries": 0,
+                "triage_entries": 0,
                 "projects": 0,
                 "files": 0,
                 "size_bytes": 0,
@@ -487,6 +890,7 @@ class ProjectSecurityMemory:
         with self._lock:
             entries = 0
             slice_entries = 0
+            triage_entries = 0
             files = 0
             project_ids: set[str] = set()
             latest_verified_at: float | None = None
@@ -571,9 +975,51 @@ class ProjectSecurityMemory:
                                     project_ids.add(str(proj_row))
                     except sqlite3.OperationalError:
                         slice_entries = 0
+
+                    try:
+                        if pid is not None:
+                            trow = conn.execute(
+                                """
+                                SELECT COUNT(*), MAX(updated_at)
+                                FROM triage_memories
+                                WHERE project_id = ?
+                                """,
+                                (pid,),
+                            ).fetchone()
+                            if trow and int(trow[0] or 0) > 0:
+                                triage_entries = int(trow[0] or 0)
+                                project_ids.add(pid)
+                                if trow[1] is not None:
+                                    ts = float(trow[1])
+                                    latest_verified_at = (
+                                        ts
+                                        if latest_verified_at is None
+                                        else max(latest_verified_at, ts)
+                                    )
+                        else:
+                            trow = conn.execute(
+                                "SELECT COUNT(*), MAX(updated_at) FROM triage_memories"
+                            ).fetchone()
+                            if trow:
+                                triage_entries = int(trow[0] or 0)
+                                if trow[1] is not None:
+                                    ts = float(trow[1])
+                                    latest_verified_at = (
+                                        ts
+                                        if latest_verified_at is None
+                                        else max(latest_verified_at, ts)
+                                    )
+                            for (proj_row,) in conn.execute(
+                                "SELECT DISTINCT project_id FROM triage_memories"
+                            ).fetchall():
+                                if proj_row:
+                                    project_ids.add(str(proj_row))
+                    except sqlite3.OperationalError:
+                        triage_entries = 0
             except sqlite3.OperationalError:
                 entries = 0
                 slice_entries = 0
+                triage_entries = 0
                 project_ids = set()
                 files = 0
                 latest_verified_at = None
@@ -583,6 +1029,7 @@ class ProjectSecurityMemory:
                 "project_id": pid,
                 "entries": entries,
                 "slice_entries": slice_entries,
+                "triage_entries": triage_entries,
                 "projects": len(project_ids),
                 "files": files,
                 "size_bytes": self._db_size_bytes(),
@@ -591,11 +1038,11 @@ class ProjectSecurityMemory:
             }
 
     def get_stats(self, project_id: str | None = None) -> dict[str, Any]:
-        """Alias for get_project_memory_stats including function and slice memory counts."""
+        """Alias for get_project_memory_stats including function, slice, and triage counts."""
         return self.get_project_memory_stats(project_id)
 
     def purge_project_memory(self, project_id: str | None = None) -> int:
-        """Delete matching project memory & slice memory entries and return deleted count."""
+        """Delete matching project, slice, and triage memory entries and return deleted count."""
         pid = str(project_id).strip() if project_id is not None else None
         with self._lock:
             if not self._db_path.is_file():
@@ -606,6 +1053,7 @@ class ProjectSecurityMemory:
                     if pid is None:
                         cursor = conn.execute("DELETE FROM project_security_memory")
                         slice_cursor = conn.execute("DELETE FROM slice_audit_memory")
+                        triage_cursor = conn.execute("DELETE FROM triage_memories")
                     else:
                         cursor = conn.execute(
                             "DELETE FROM project_security_memory WHERE project_id = ?",
@@ -615,8 +1063,14 @@ class ProjectSecurityMemory:
                             "DELETE FROM slice_audit_memory WHERE project_id = ?",
                             (pid,),
                         )
-                    deleted = max(0, int(cursor.rowcount or 0)) + max(
-                        0, int(slice_cursor.rowcount or 0)
+                        triage_cursor = conn.execute(
+                            "DELETE FROM triage_memories WHERE project_id = ?",
+                            (pid,),
+                        )
+                    deleted = (
+                        max(0, int(cursor.rowcount or 0))
+                        + max(0, int(slice_cursor.rowcount or 0))
+                        + max(0, int(triage_cursor.rowcount or 0))
                     )
                     conn.execute("COMMIT")
                 except BaseException:

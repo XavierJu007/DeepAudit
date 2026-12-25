@@ -1010,6 +1010,7 @@ def build_recon_model(
     target_files: Collection[str] | None = None,
     code_index: Any | None = None,
     call_supergraph: Any | None = None,
+    route_matrix: dict[str, Any] | None = None,
     store: Any | None = None,
     max_files: int = 500,
 ) -> dict[str, Any]:
@@ -1032,7 +1033,8 @@ def build_recon_model(
     repo_index.build()
 
     # 2. Route x Authz matrix.
-    route_matrix = extract_route_matrix(root, max_files=max_files)
+    if route_matrix is None:
+        route_matrix = extract_route_matrix(root, max_files=max_files)
     in_scope_routes = [
         r
         for r in route_matrix.get("routes", ())
@@ -1415,6 +1417,17 @@ def format_recon_prompt_context(
                 f"- [{str(item.get('severity', '')).upper()}] ({item.get('kind')}) "
                 f"{item.get('method')} {item.get('path')} ({item.get('file_path')}:{item.get('line')}): "
                 f"{item.get('evidence')}"
+            )
+
+    server_only_facts = list(recon_model.get("server_only_storage_facts") or ())[:10]
+    if server_only_facts:
+        lines.append("\n### Server-Only Storage Facts (Counter-Evidence)")
+        for fact in server_only_facts:
+            cols = ",".join(str(c) for c in (fact.get("columns") or ())[:4])
+            col_suffix = f" [{cols}]" if cols else ""
+            lines.append(
+                f"- {fact.get('storage_kind')}:{fact.get('target_name')}{col_suffix}: "
+                f"{fact.get('reason')}"
             )
 
     paths = _prioritize_for_targets(

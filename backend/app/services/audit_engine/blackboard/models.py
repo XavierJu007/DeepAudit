@@ -55,7 +55,13 @@ class FunctionSummary(BaseModel):
 class AuditSlice(BaseModel):
     slice_id: str
     slice_type: Literal[
-        "sast_cluster", "entrypoint_module", "sink_family", "variant_expansion", "call_chain"
+        "sast_cluster",
+        "entrypoint_module",
+        "sink_family",
+        "variant_expansion",
+        "call_chain",
+        "second_order",
+        "business_logic",
     ]
     title: str
     priority: Literal["P0", "P1", "P2"]

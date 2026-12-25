@@ -1,0 +1,11 @@
+server:
+  port: 8080
+druid:
+  statViewServlet:
+    enabled: true
+    urlPattern: /druid/*
+    loginUsername: admin
+    loginPassword: demo_pass_2026
+shiro:
+  cookie:
+    cipherKey: DEMO_SYNTH_CIPHER_2026

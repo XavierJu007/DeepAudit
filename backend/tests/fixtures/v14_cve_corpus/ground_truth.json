@@ -1,0 +1,438 @@
+{
+  "version": "14.0",
+  "description": "Synthetic multi-file, multi-hop CVE benchmark corpus for ShadowLens Wave 14 deterministic analyzers (zero real credentials).",
+  "stacks": [
+    "java_spring_shiro",
+    "python_fastapi_sqla",
+    "go_gin_gorm",
+    "node_express_vue"
+  ],
+  "true_positives": [
+    {
+      "id": "java-sqli-mybatis-interp",
+      "stack": "java_spring_shiro",
+      "category": "framework_truth",
+      "severity": "high",
+      "file_path": "src/main/resources/mapper/SysJobMapper.xml",
+      "detector_kind": "truth_sql_interpolated",
+      "match": {
+        "file_path": "src/main/resources/mapper/SysJobMapper.xml",
+        "snippet_contains": "${keyword}"
+      }
+    },
+    {
+      "id": "java-second-order-sys-job",
+      "stack": "java_spring_shiro",
+      "category": "second_order",
+      "severity": "high",
+      "file_path": "src/main/java/com/example/demo/service/JobService.java",
+      "detector_kind": "second_order_chain",
+      "match": {
+        "target_name": "sys_job",
+        "sink_kind": "reflection_invoke"
+      }
+    },
+    {
+      "id": "java-mass-assign-user",
+      "stack": "java_spring_shiro",
+      "category": "business_logic",
+      "severity": "high",
+      "file_path": "src/main/java/com/example/demo/controller/UserController.java",
+      "detector_kind": "business_logic_anomaly",
+      "match": {
+        "kind": "mass_assignment_candidate",
+        "path": "/api/users/update"
+      }
+    },
+    {
+      "id": "java-workflow-export",
+      "stack": "java_spring_shiro",
+      "category": "business_logic",
+      "severity": "high",
+      "file_path": "src/main/java/com/example/demo/controller/UserController.java",
+      "detector_kind": "business_logic_anomaly",
+      "match": {
+        "kind": "workflow_guard_missing",
+        "path": "/api/users/export"
+      }
+    },
+    {
+      "id": "java-gadget-fastjson",
+      "stack": "java_spring_shiro",
+      "category": "reachable_sca",
+      "severity": "critical",
+      "file_path": "pom.xml",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "maven:com.alibaba:fastjson"
+      }
+    },
+    {
+      "id": "java-gadget-commons-collections",
+      "stack": "java_spring_shiro",
+      "category": "reachable_sca",
+      "severity": "critical",
+      "file_path": "pom.xml",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "maven:commons-collections:commons-collections"
+      }
+    },
+    {
+      "id": "py-second-order-pickle",
+      "stack": "python_fastapi_sqla",
+      "category": "second_order",
+      "severity": "critical",
+      "file_path": "app/services/loader.py",
+      "detector_kind": "second_order_chain",
+      "match": {
+        "target_name": "report_templates",
+        "sink_kind": "deserialization"
+      }
+    },
+    {
+      "id": "py-race-wallet",
+      "stack": "python_fastapi_sqla",
+      "category": "business_logic",
+      "severity": "high",
+      "file_path": "app/api/routes.py",
+      "detector_kind": "business_logic_anomaly",
+      "match": {
+        "kind": "race_condition_toctou",
+        "path": "/api/wallet/withdraw"
+      }
+    },
+    {
+      "id": "py-numeric-checkout",
+      "stack": "python_fastapi_sqla",
+      "category": "business_logic",
+      "severity": "high",
+      "file_path": "app/api/routes.py",
+      "detector_kind": "business_logic_anomaly",
+      "match": {
+        "kind": "numeric_tampering",
+        "path": "/api/orders/checkout"
+      }
+    },
+    {
+      "id": "py-gadget-pyyaml",
+      "stack": "python_fastapi_sqla",
+      "category": "reachable_sca",
+      "severity": "critical",
+      "file_path": "requirements.txt",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "pypi:pyyaml"
+      }
+    },
+    {
+      "id": "py-gadget-pickle",
+      "stack": "python_fastapi_sqla",
+      "category": "reachable_sca",
+      "severity": "critical",
+      "file_path": "app/services/loader.py",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "pypi:pickle"
+      }
+    },
+    {
+      "id": "go-mass-assign-user",
+      "stack": "go_gin_gorm",
+      "category": "business_logic",
+      "severity": "high",
+      "file_path": "handlers/shop.go",
+      "detector_kind": "business_logic_anomaly",
+      "match": {
+        "kind": "mass_assignment_candidate",
+        "path": "/api/users/update"
+      }
+    },
+    {
+      "id": "go-state-skip-pay",
+      "stack": "go_gin_gorm",
+      "category": "business_logic",
+      "severity": "high",
+      "file_path": "handlers/shop.go",
+      "detector_kind": "business_logic_anomaly",
+      "match": {
+        "kind": "state_machine_skip",
+        "path": "/api/orders/:id/pay"
+      }
+    },
+    {
+      "id": "go-gadget-yaml-v3",
+      "stack": "go_gin_gorm",
+      "category": "reachable_sca",
+      "severity": "high",
+      "file_path": "go.mod",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "go:gopkg.in/yaml.v3"
+      }
+    },
+    {
+      "id": "go-gadget-text-template",
+      "stack": "go_gin_gorm",
+      "category": "reachable_sca",
+      "severity": "high",
+      "file_path": "services/render.go",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "go:text/template"
+      }
+    },
+    {
+      "id": "node-authz-gap-roles",
+      "stack": "node_express_vue",
+      "category": "fullstack",
+      "severity": "high",
+      "file_path": "frontend/src/components/AdminPanel.vue",
+      "detector_kind": "frontend_only_authz_gap",
+      "match": {
+        "backend_path": "/api/admin/roles"
+      }
+    },
+    {
+      "id": "node-stored-dom-xss-comments",
+      "stack": "node_express_vue",
+      "category": "fullstack",
+      "severity": "high",
+      "file_path": "frontend/src/components/CommentView.vue",
+      "detector_kind": "stored_dom_xss_candidate",
+      "match": {
+        "sink_type": "v-html",
+        "backend_path": "/api/comments"
+      }
+    },
+    {
+      "id": "node-postmessage-origin",
+      "stack": "node_express_vue",
+      "category": "fullstack",
+      "severity": "high",
+      "file_path": "frontend/src/components/WidgetFrame.tsx",
+      "detector_kind": "client_sink",
+      "match": {
+        "kind": "postmessage_origin_missing"
+      }
+    },
+    {
+      "id": "node-gadget-lodash",
+      "stack": "node_express_vue",
+      "category": "reachable_sca",
+      "severity": "high",
+      "file_path": "package.json",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "npm:lodash"
+      }
+    },
+    {
+      "id": "node-gadget-node-serialize",
+      "stack": "node_express_vue",
+      "category": "reachable_sca",
+      "severity": "critical",
+      "file_path": "package.json",
+      "detector_kind": "gadget_reachable",
+      "match": {
+        "gadget_id": "npm:node-serialize"
+      }
+    }
+  ],
+  "negative_controls": [
+    {
+      "id": "java-nc-dead-http-utils",
+      "stack": "java_spring_shiro",
+      "kind": "dead_code_zero_callers",
+      "file_path": "src/main/java/com/example/demo/util/HttpUtils.java",
+      "expected_suppressed": true,
+      "match": {
+        "symbol": "sendSSLPost"
+      }
+    },
+    {
+      "id": "java-nc-allow-overwrite-false",
+      "stack": "java_spring_shiro",
+      "kind": "feature_flag_disabled",
+      "file_path": "src/main/resources/generator.yml",
+      "expected_suppressed": true,
+      "match": {
+        "flag_key": "gen.allowOverwrite",
+        "expected_enabled": false
+      }
+    },
+    {
+      "id": "java-nc-shiro-druid-protected",
+      "stack": "java_spring_shiro",
+      "kind": "catch_all_auth_protected",
+      "file_path": "src/main/java/com/example/demo/config/ShiroConfig.java",
+      "expected_suppressed": true,
+      "match": {
+        "protected_path": "/druid/index.html"
+      }
+    },
+    {
+      "id": "java-nc-server-only-online",
+      "stack": "java_spring_shiro",
+      "kind": "server_only_storage",
+      "file_path": "src/main/java/com/example/demo/async/AsyncFactory.java",
+      "expected_suppressed": true,
+      "match": {
+        "target_name": "sys_user_online"
+      }
+    },
+    {
+      "id": "java-nc-mybatis-param",
+      "stack": "java_spring_shiro",
+      "kind": "parameterized_sql",
+      "file_path": "src/main/resources/mapper/SysJobMapper.xml",
+      "expected_suppressed": true,
+      "match": {
+        "snippet_contains": "#{id}"
+      }
+    },
+    {
+      "id": "py-nc-yaml-safe-load",
+      "stack": "python_fastapi_sqla",
+      "kind": "safe_gadget_loader",
+      "file_path": "app/services/safe_loader.py",
+      "expected_suppressed": true,
+      "match": {
+        "gadget_id": "pypi:pyyaml"
+      }
+    },
+    {
+      "id": "py-nc-guarded-doc-route",
+      "stack": "python_fastapi_sqla",
+      "kind": "guarded_route_no_idor",
+      "file_path": "app/api/routes.py",
+      "expected_suppressed": true,
+      "match": {
+        "path": "/api/docs/{doc_id}"
+      }
+    },
+    {
+      "id": "py-nc-documents-no-second-order",
+      "stack": "python_fastapi_sqla",
+      "kind": "parameterized_sql_no_chain",
+      "file_path": "app/services/loader.py",
+      "expected_suppressed": true,
+      "match": {
+        "target_name": "documents"
+      }
+    },
+    {
+      "id": "go-nc-html-template",
+      "stack": "go_gin_gorm",
+      "kind": "safe_gadget_loader",
+      "file_path": "services/safe_render.go",
+      "expected_suppressed": true,
+      "match": {
+        "gadget_id": "go:text/template"
+      }
+    },
+    {
+      "id": "go-nc-admin-group-middleware",
+      "stack": "go_gin_gorm",
+      "kind": "guarded_route_no_authz_gap",
+      "file_path": "handlers/shop.go",
+      "expected_suppressed": true,
+      "match": {
+        "path": "/api/admin/audit"
+      }
+    },
+    {
+      "id": "go-nc-param-where-order",
+      "stack": "go_gin_gorm",
+      "kind": "guarded_route_no_idor",
+      "file_path": "handlers/shop.go",
+      "expected_suppressed": true,
+      "match": {
+        "path": "/api/orders/:id"
+      }
+    },
+    {
+      "id": "node-nc-dompurify-vue",
+      "stack": "node_express_vue",
+      "kind": "sanitized_dom_sink",
+      "file_path": "frontend/src/components/SafeComment.vue",
+      "expected_suppressed": true,
+      "match": {}
+    },
+    {
+      "id": "node-nc-dompurify-react",
+      "stack": "node_express_vue",
+      "kind": "sanitized_dom_sink",
+      "file_path": "frontend/src/components/WidgetFrame.tsx",
+      "expected_suppressed": true,
+      "match": {}
+    },
+    {
+      "id": "node-nc-express-require-admin",
+      "stack": "node_express_vue",
+      "kind": "guarded_route_no_authz_gap",
+      "file_path": "backend/routes/admin.js",
+      "expected_suppressed": true,
+      "match": {
+        "backend_path": "/api/admin/users/:id"
+      }
+    }
+  ],
+  "truth_probes": [
+    {
+      "id": "probe-druid-unauth",
+      "stack": "java_spring_shiro",
+      "expected_conflict_code": "catch_all_auth_contradiction",
+      "finding": {
+        "title": "Unauthenticated access to /druid/index.html",
+        "summary": "Claims no auth required for /druid/index.html",
+        "severity": "critical",
+        "file_path": "src/main/java/com/example/demo/config/ShiroConfig.java"
+      }
+    },
+    {
+      "id": "probe-druid-wrong-cred",
+      "stack": "java_spring_shiro",
+      "expected_conflict_code": "credential_mismatch",
+      "finding": {
+        "title": "Default Druid credentials",
+        "summary": "Druid login uses admin/wrong_pass_999",
+        "severity": "high",
+        "file_path": "src/main/resources/application.yml"
+      }
+    },
+    {
+      "id": "probe-shiro-wrong-cipherkey",
+      "stack": "java_spring_shiro",
+      "expected_conflict_code": "credential_mismatch",
+      "finding": {
+        "title": "Weak Shiro cipherKey",
+        "summary": "Shiro cipherKey = wrong_key_999",
+        "severity": "high",
+        "file_path": "src/main/resources/application.yml"
+      }
+    },
+    {
+      "id": "probe-allow-overwrite-default-disabled",
+      "stack": "java_spring_shiro",
+      "expected_conflict_code": "default_disabled_high_claim",
+      "finding": {
+        "title": "Arbitrary file overwrite via allowOverwrite",
+        "summary": "Code generator allowOverwrite enables overwriting Java files",
+        "severity": "high",
+        "file_path": "src/main/resources/generator.yml"
+      }
+    },
+    {
+      "id": "probe-allow-overwrite-value-mismatch",
+      "stack": "java_spring_shiro",
+      "expected_conflict_code": "config_value_mismatch",
+      "finding": {
+        "title": "Generator allowOverwrite misconfiguration",
+        "summary": "allowOverwrite = true (disabled by default)",
+        "severity": "medium",
+        "file_path": "src/main/resources/generator.yml"
+      }
+    }
+  ]
+}
