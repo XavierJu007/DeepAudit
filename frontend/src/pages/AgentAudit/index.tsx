@@ -1,11 +1,11 @@
 import { useTranslation } from "react-i18next";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { isAxiosError } from "axios";
-import { AlertTriangle, ChevronDown, Fingerprint, ListFilter, ShieldCheck, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, Fingerprint, Layers, ListFilter, ShieldCheck, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cancelAgentTask, resumeAgentTask } from "@/shared/api/agentTasks";
+import { cancelAgentTask, resumeAgentTask, type AgentFinding, type AgentTask } from "@/shared/api/agentTasks";
 import CreateAgentTaskDialog from "@/components/agent/CreateAgentTaskDialog";
 import { AgentErrorBoundary } from "./components/AgentErrorBoundary";
 import { SplashScreen } from "./components/SplashScreen";
@@ -19,9 +19,20 @@ import { SignalsPanel } from "./components/SignalsPanel";
 import { SteeringBar } from "./components/SteeringBar";
 import { ResourceView } from "./components/WorkbenchUI";
 import ReportExportDialog from "./components/LazyReportExportDialog";
+import { StagePipelineHeader, type StageKey } from "./components/StagePipelineHeader";
+import { StageBaselineView } from "./components/StageBaselineView";
+import { StageArchitectView } from "./components/StageArchitectView";
+import {
+  StageCriticView,
+  StageHuntingView,
+  StageReportingView,
+  StageVerificationView,
+} from "./components/StageExecutionViews";
+import { LiveActivityRail } from "./components/LiveActivityRail";
 import { useAuth } from "@/shared/context/AuthContext";
 import { useTaskPermissions } from "@/shared/utils/permissions";
-import { useAgentAuditState } from "./hooks/useAgentAuditState";
+import { useAgentAuditState, type AgentAuditStateHook } from "./hooks/useAgentAuditState";
+import type { TraceState } from "./trace";
 import { extractInterruptionReasons, statusLabels } from "./workbench";
 import { formatTitle } from "./utils";
 import "./workbench.css";
@@ -32,6 +43,7 @@ const ROLE_DISPLAY_LABELS: Record<string, string> = {
   architect: "Architect",
   hunter: "Hunter",
   critic: "Critic",
+  arbiter: "Arbiter",
   verifier: "Verifier",
   orchestrator: "Orchestrator",
 };
@@ -40,11 +52,89 @@ function formatRoleLabel(role: string): string {
   return ROLE_DISPLAY_LABELS[role.toLowerCase()] ?? formatTitle(role);
 }
 
+function resolveDefaultStage(task: AgentTask): StageKey {
+  const phase = (task.current_phase ?? "").trim().toLowerCase();
+  if (phase === "baseline" || phase === "recon" || phase === "indexing" || phase === "initializing") {
+    return "baseline";
+  }
+  if (phase === "architect" || phase === "planning") return "architect";
+  if (phase === "hunting" || phase === "analyzing" || phase === "deep_hunt" || phase === "variant_expansion") {
+    return "hunting";
+  }
+  if (phase === "critic" || phase === "review" || phase === "arbitration") return "critic";
+  if (phase === "verification" || phase === "verifying") return "verification";
+  if (phase === "reporting" || phase === "report" || phase === "completed") return "reporting";
+  if (task.status === "completed") return "reporting";
+  return "baseline";
+}
+
+function latestTraceTimestamp(state: TraceState): number | null {
+  for (let i = state.rows.length - 1; i >= 0; i--) {
+    const row = state.rows[i];
+    if (row.kind === "tools") {
+      for (let c = row.calls.length - 1; c >= 0; c--) {
+        const started = row.calls[c].started;
+        if (started) {
+          const parsed = Date.parse(started);
+          if (Number.isFinite(parsed)) return parsed;
+        }
+      }
+    }
+    if (row.timestamp) {
+      const parsed = Date.parse(row.timestamp);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function StageHeaderBridge({
+  trace,
+  task,
+  findings,
+  activeStage,
+  onSelectStage,
+  isRunning,
+  viewMode,
+  onToggleViewMode,
+}: {
+  trace: AgentAuditStateHook["trace"];
+  task: AgentTask;
+  findings: AgentFinding[] | null;
+  activeStage: StageKey;
+  onSelectStage: (stage: StageKey) => void;
+  isRunning: boolean;
+  viewMode: "stages" | "debug";
+  onToggleViewMode: () => void;
+}) {
+  const lastActivityAt = useSyncExternalStore(
+    trace.journal.subscribe,
+    () => latestTraceTimestamp(trace.journal.getSnapshot()),
+  );
+  return (
+    <StagePipelineHeader
+      task={task}
+      findings={findings}
+      activeStage={activeStage}
+      onSelectStage={onSelectStage}
+      isRunning={isRunning}
+      viewMode={viewMode}
+      onToggleViewMode={onToggleViewMode}
+      lastActivityAt={lastActivityAt}
+    />
+  );
+}
+
 function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const { t: translate } = useTranslation();
   const audit = useAgentAuditState(taskId);
   const { user } = useAuth();
   const { canCancel, canScan, canTriage } = useTaskPermissions(audit.task.data, user);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [viewMode, setViewModeState] = useState<"stages" | "debug">(() =>
+    searchParams.get("view") === "debug" ? "debug" : "stages",
+  );
+  const [manualStage, setManualStage] = useState<StageKey | null>(null);
   const [tab, setTab] = useState("trace");
   const [sideTab, setSideTab] = useState("tree");
   const [signalId, setSignalId] = useState<string | null>(null);
@@ -54,13 +144,56 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const [cancelling, setCancelling] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [showInterruptDetails, setShowInterruptDetails] = useState(false);
+
+  const setViewMode = useCallback((next: "stages" | "debug") => {
+    setViewModeState(next);
+    setSearchParams(
+      prev => {
+        const updated = new URLSearchParams(prev);
+        if (next === "debug") updated.set("view", "debug");
+        else updated.delete("view");
+        return updated;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+
+  const toggleViewMode = useCallback(() => {
+    setViewMode(viewMode === "stages" ? "debug" : "stages");
+  }, [viewMode, setViewMode]);
+
   const selectAgent = useCallback((id: string) => {
     setAgent(id);
     setSideTab("tree");
-    if (id) setTab("trace");
-  }, []);
+    if (id) {
+      setTab("trace");
+      if (audit.v2) setViewMode("debug");
+    }
+  }, [audit.v2, setViewMode]);
+
   const selectSideTab = (key: string) => { setAgent(""); setSideTab(key); };
-  const selectSignal = (id: string) => { setSignalId(id); setTab("signals"); };
+  const selectSignal = useCallback((id: string) => {
+    setSignalId(id);
+    setTab("signals");
+    if (audit.v2) setViewMode("debug");
+  }, [audit.v2, setViewMode]);
+
+  const jumpSignals = useCallback(() => {
+    setSignalId(null);
+    setTab("signals");
+    setViewMode("debug");
+  }, [setViewMode]);
+
+  const openDebugTrace = useCallback(() => {
+    setAgent("");
+    setTab("trace");
+    setViewMode("debug");
+  }, [setViewMode]);
+
+  const selectSlice = useCallback((_sliceId: string) => {
+    setManualStage("hunting");
+  }, []);
+
   const { data: findings, refresh: refreshFindings } = audit.findings;
   const findingsById = useMemo(() => {
     const byId = new Map(findings?.map(finding => [finding.id, finding]));
@@ -69,12 +202,18 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
     }
     return byId;
   }, [findings]);
+
   const selectFinding = useCallback((id: string) => {
     const finding = findingsById.get(id);
     if (!finding) refreshFindings();
     setFocusId(finding?.id ?? id);
-    setTab("findings");
-  }, [findingsById, refreshFindings]);
+    if (audit.v2 && viewMode === "stages") {
+      setManualStage("reporting");
+    } else {
+      setTab("findings");
+    }
+  }, [audit.v2, findingsById, refreshFindings, viewMode]);
+
   async function cancel() {
     if (!canCancel || !audit.v2 || cancelling) return;
     setCancelling(true);
@@ -120,6 +259,8 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
         (audit.slices.data?.some(s => s.status === "failed") ?? false) ||
         (task.slices_total > 0 && task.slices_completed === 0)
       );
+      const effectiveViewMode: "stages" | "debug" = audit.v2 ? viewMode : "debug";
+      const activeStage: StageKey = manualStage ?? resolveDefaultStage(task);
       const panels = [
         { key: "trace", label: translate("agent:liveTrace"), icon: Terminal },
         { key: "findings", label: translate("agent:findingsAndEvidenceChains"), icon: ShieldCheck, count: audit.findings.data?.filter(f => !audit.v2 || f.critic_verdict !== "rejected_fp").length ?? task.findings_count },
@@ -197,38 +338,134 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
             onRefresh={audit.task.refresh}
           />
         )}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
-          <Tabs value={tab} onValueChange={key => { setTab(key); setFocusId(null); setSignalId(null); }}
-            className="audit-main min-h-0 min-w-0 flex-1 gap-0 border-border lg:overflow-hidden lg:border-r">
-            <TraceSection active={tab === "trace"} trace={audit.trace} tree={audit.treeNodes} findingsById={findingsById}
-              task={task} running={audit.running} agent={agent} onAgent={selectAgent} onFinding={selectFinding}>
-              <div className="audit-tab-strip min-w-0">
-                <TabsList aria-label={translate("agent:auditWorkbench")} className="h-auto w-full flex-wrap items-center justify-start gap-x-4 gap-y-0 rounded-none border-0 bg-transparent p-0">
-                  {panels.map(({ key, label, icon: Icon, count }) => <TabsTrigger key={key} value={key} aria-label={label}
-                    className="h-10 flex-none gap-1.5 rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 py-0 text-xs font-medium tracking-normal text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none [&_svg]:size-3.5">
-                    <Icon className="size-3.5 shrink-0" /><span>{label}</span>
-                    {count != null && <span className={key === "findings" ? "font-mono text-[11px] tabular-nums text-severity-critical" : "font-mono text-[11px] tabular-nums text-muted-foreground"}>{count}</span>}
-                  </TabsTrigger>)}
-                </TabsList>
-              </div>
-            </TraceSection>
-            <TabsContent value="findings" className={content}>
-              <ResourceView resource={audit.findings} label={translate("agent:vulnerabilityFindings")}>{findings => <FindingsPanel key={focusId} findings={findings} legacy={!audit.v2} canTriage={canTriage} projectId={task.project_id} canVerify={canTriage || canScan} focusId={focusId} refresh={audit.findings.refresh} />}</ResourceView>
-            </TabsContent>
-            {audit.v2 && <>
-              <TabsContent value="surface" className={content}>
-                <ResourceView resource={audit.blackboard} label={translate("agent:sharedBlackboard")}>{notes => <SurfacePanel task={task} notes={notes} signals={audit.signals.data} onSignal={selectSignal} />}</ResourceView>
+        {effectiveViewMode === "stages" ? (
+          <>
+            <StageHeaderBridge
+              trace={audit.trace}
+              task={task}
+              findings={audit.findings.data}
+              activeStage={activeStage}
+              onSelectStage={setManualStage}
+              isRunning={audit.running}
+              viewMode="stages"
+              onToggleViewMode={toggleViewMode}
+            />
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
+              <main
+                aria-label={translate("agent:auditWorkbench")}
+                className="audit-main custom-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-background p-4 lg:p-6"
+              >
+                {activeStage === "baseline" && (
+                  <StageBaselineView
+                    task={task}
+                    signals={audit.signals.data}
+                    slices={audit.slices.data}
+                    onOpenSignal={selectSignal}
+                    onJumpSignals={jumpSignals}
+                  />
+                )}
+                {activeStage === "architect" && (
+                  <StageArchitectView
+                    task={task}
+                    slices={audit.slices.data}
+                    notes={audit.blackboard.data}
+                    onSelectSlice={selectSlice}
+                  />
+                )}
+                {activeStage === "hunting" && (
+                  <StageHuntingView
+                    task={task}
+                    slices={audit.slices.data}
+                    treeNodes={audit.treeNodes}
+                    notes={audit.blackboard.data}
+                    onSelectAgent={selectAgent}
+                    onSelectFinding={selectFinding}
+                  />
+                )}
+                {activeStage === "critic" && (
+                  <StageCriticView
+                    task={task}
+                    findings={audit.findings.data}
+                    onSelectFinding={selectFinding}
+                  />
+                )}
+                {activeStage === "verification" && (
+                  <StageVerificationView
+                    task={task}
+                    findings={audit.findings.data}
+                    onSelectFinding={selectFinding}
+                  />
+                )}
+                {activeStage === "reporting" && (
+                  <StageReportingView
+                    task={task}
+                    findings={audit.findings.data}
+                    legacy={!audit.v2}
+                    canTriage={canTriage}
+                    focusId={focusId}
+                    refreshFindings={audit.findings.refresh}
+                    projectId={task.project_id}
+                    canVerify={canTriage || canScan}
+                    onSelectFinding={selectFinding}
+                  />
+                )}
+              </main>
+              <LiveActivityRail
+                task={task}
+                findings={audit.findings.data}
+                trace={audit.trace}
+                treeNodes={audit.treeNodes}
+                isRunning={audit.running}
+                onSelectFinding={selectFinding}
+                onOpenDebugTrace={openDebugTrace}
+              />
+            </div>
+          </>
+        ) : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
+            <Tabs value={tab} onValueChange={key => { setTab(key); setFocusId(null); setSignalId(null); }}
+              className="audit-main min-h-0 min-w-0 flex-1 gap-0 border-border lg:overflow-hidden lg:border-r">
+              <TraceSection active={tab === "trace"} trace={audit.trace} tree={audit.treeNodes} findingsById={findingsById}
+                task={task} running={audit.running} agent={agent} onAgent={selectAgent} onFinding={selectFinding}>
+                <div className="audit-tab-strip flex min-w-0 items-center justify-between gap-3">
+                  <TabsList aria-label={translate("agent:auditWorkbench")} className="h-auto flex-1 flex-wrap items-center justify-start gap-x-4 gap-y-0 rounded-none border-0 bg-transparent p-0">
+                    {panels.map(({ key, label, icon: Icon, count }) => <TabsTrigger key={key} value={key} aria-label={label}
+                      className="h-10 flex-none gap-1.5 rounded-none border-0 border-b-2 border-transparent bg-transparent px-1 py-0 text-xs font-medium tracking-normal text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none [&_svg]:size-3.5">
+                      <Icon className="size-3.5 shrink-0" /><span>{label}</span>
+                      {count != null && <span className={key === "findings" ? "font-mono text-[11px] tabular-nums text-severity-critical" : "font-mono text-[11px] tabular-nums text-muted-foreground"}>{count}</span>}
+                    </TabsTrigger>)}
+                  </TabsList>
+                  {audit.v2 && (
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("stages")}
+                      aria-pressed={false}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded border border-border/70 bg-transparent px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/60 hover:bg-surface-hover hover:text-foreground"
+                    >
+                      <Layers className="size-3.5 text-primary" />
+                      <span>{translate("agent:stageViewStages", { defaultValue: "阶段全景" })}</span>
+                    </button>
+                  )}
+                </div>
+              </TraceSection>
+              <TabsContent value="findings" className={content}>
+                <ResourceView resource={audit.findings} label={translate("agent:vulnerabilityFindings")}>{findings => <FindingsPanel key={focusId} findings={findings} legacy={!audit.v2} canTriage={canTriage} projectId={task.project_id} canVerify={canTriage || canScan} focusId={focusId} refresh={audit.findings.refresh} />}</ResourceView>
               </TabsContent>
-              <TabsContent value="signals" className={content}>
-                <ResourceView resource={audit.signals} label={translate("agent:sastSignals")}>{signals => <SignalsPanel key={signalId} signals={signals} focusId={signalId} onFinding={selectFinding} />}</ResourceView>
-              </TabsContent>
-            </>}
-          </Tabs>
-          <aside aria-label={translate("agent:auditNavigation")} className="flex min-h-0 w-full shrink-0 flex-col border-t border-border bg-background lg:w-[320px] lg:border-t-0 xl:w-[360px]">
-            <AuditSidebar audit={audit} agent={agent} onAgent={selectAgent} tab={sideTab} onTab={selectSideTab} />
-            <StatsPanel task={task} findings={audit.findings.data} onFindings={() => { setFocusId(null); setTab("findings"); }} />
-          </aside>
-        </div>
+              {audit.v2 && <>
+                <TabsContent value="surface" className={content}>
+                  <ResourceView resource={audit.blackboard} label={translate("agent:sharedBlackboard")}>{notes => <SurfacePanel task={task} notes={notes} signals={audit.signals.data} onSignal={selectSignal} onSelectFinding={selectFinding} />}</ResourceView>
+                </TabsContent>
+                <TabsContent value="signals" className={content}>
+                  <ResourceView resource={audit.signals} label={translate("agent:sastSignals")}>{signals => <SignalsPanel key={signalId} signals={signals} focusId={signalId} onFinding={selectFinding} />}</ResourceView>
+                </TabsContent>
+              </>}
+            </Tabs>
+            <aside aria-label={translate("agent:auditNavigation")} className="flex min-h-0 w-full shrink-0 flex-col border-t border-border bg-background lg:w-[320px] lg:border-t-0 xl:w-[360px]">
+              <AuditSidebar audit={audit} agent={agent} onAgent={selectAgent} tab={sideTab} onTab={selectSideTab} />
+              <StatsPanel task={task} findings={audit.findings.data} onFindings={() => { setFocusId(null); setTab("findings"); }} />
+            </aside>
+          </div>
+        )}
         {exportOpen && <ReportExportDialog open={exportOpen} onOpenChange={setExportOpen} task={task} findings={audit.findings.data ?? []} />}
       </>;
     }}</ResourceView>

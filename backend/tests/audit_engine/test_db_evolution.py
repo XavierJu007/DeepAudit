@@ -24,7 +24,6 @@ from app.models import (
     CriticVerdict,
     EngineMode,
     FindingReview,
-    PatchVerificationRun,
     ProjectTestProfile,
     SecurityAuditLog,
     TaskControlEvent,
@@ -339,7 +338,7 @@ def test_v2_records_and_task_scoped_agent_ids(database):
             "v2",
             EngineMode.STANDARD,
             AuditProfile.STANDARD,
-            6,
+            2,
         )
         assert task.progress_percentage == 0.0
         assert (
@@ -956,7 +955,6 @@ def test_migration_015_round_trip_and_research_wb(database):
             {"tree": "a" * 64, "patch": "b" * 64},
         )
     with Session(engine) as session:
-
         with pytest.raises(sa.exc.IntegrityError), session.begin_nested():
             session.add(
                 ProjectTestProfile(

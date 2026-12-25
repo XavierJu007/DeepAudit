@@ -19,12 +19,71 @@ from ._base import AuditTool, NonEmpty, ToolArgs
 from .blackboard import SignalTriage
 
 
+class EntrypointReconciliation(ToolArgs):
+    scanned_count: int = 0
+    added_from_code: int = 0
+    removed_non_entrypoints: int = 0
+    final_audit_count: int = 0
+    added_items: list[str] = Field(default_factory=list)
+    removed_items: list[str] = Field(default_factory=list)
+
+    @field_validator("added_items", "removed_items", mode="before")
+    @classmethod
+    def _none_list_to_empty(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+
+class ProjectSecurityMap(ToolArgs):
+    source: str = "architect"
+    system_overview: str = ""
+    modules: list[dict[str, Any]] = Field(default_factory=list)
+    roles_and_identities: list[dict[str, Any]] = Field(default_factory=list)
+    trust_boundaries: list[dict[str, Any]] = Field(default_factory=list)
+    crown_jewels: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    security_controls: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator(
+        "modules",
+        "roles_and_identities",
+        "trust_boundaries",
+        "security_controls",
+        mode="before",
+    )
+    @classmethod
+    def _none_list_to_empty(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("crown_jewels", mode="before")
+    @classmethod
+    def _none_crown_jewels_to_empty(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            return {k: ([] if v is None else v) for k, v in value.items()}
+        return value
+
+    @field_validator("source", "system_overview", mode="before")
+    @classmethod
+    def _none_str_to_default(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return "architect" if info.field_name == "source" else ""
+        return value
+
+
 class ArchitecturePlan(ToolArgs):
     defense_primitives: list[DefensePrimitive]
     taint_spec: CustomTaintSpec
     entry_points: list[NonEmpty]
     slices: list[AuditSlice]
     summary: NonEmpty
+    entrypoint_reconciliation: EntrypointReconciliation | None = None
+    high_risk_flows: list[str] = Field(default_factory=list)
+    project_map: ProjectSecurityMap | None = None
+
+    @field_validator("high_risk_flows", mode="before")
+    @classmethod
+    def _none_flows_to_empty(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 class FindingInput(CandidateFinding):
@@ -58,7 +117,9 @@ class CriticReview(ToolArgs):
     attack_preconditions: str | list[str] | None = None
     caller_checked: bool = False
     defense_checked: bool = False
-    reachability: Literal["external_proven", "internal_unproven", "unreachable_or_guarded"] | None = None
+    reachability: (
+        Literal["external_proven", "internal_unproven", "unreachable_or_guarded"] | None
+    ) = None
     remediation_guide: str | None = None
     fix_diff: str | None = None
 

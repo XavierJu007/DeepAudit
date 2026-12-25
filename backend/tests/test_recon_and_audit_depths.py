@@ -238,6 +238,8 @@ def test_build_recon_model_extracts_signals_without_host_paths(tmp_path: Path):
         "matched_knowledge_cards",
         "iac_findings",
         "secret_findings",
+        "scan_breakdown",
+        "baseline_project_map",
     }
     _assert_no_host_path(recon, tmp_path)
 

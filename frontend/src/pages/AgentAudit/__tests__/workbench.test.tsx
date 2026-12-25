@@ -122,7 +122,7 @@ describe("audit presentation", () => {
   });
 });
 
-const renderTask = () => render(<MemoryRouter initialEntries={["/agent-audit/task"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+const renderTask = () => render(<MemoryRouter initialEntries={["/agent-audit/task?view=debug"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
   <Routes><Route path="/agent-audit/:taskId" element={<AgentAuditPage />} /></Routes>
 </MemoryRouter>);
 
@@ -175,12 +175,12 @@ describe("workbench route", () => {
     expect(!!screen.queryByRole("button", { name: "停止任务" })).toBe(allowed);
   });
 
-  it.each(["/", "/agent-audit", "/agent-audit/task"])("loads the matching audit page at %s", async path => {
+  it.each(["/", "/agent-audit", "/agent-audit/task?view=debug"])("loads the matching audit page at %s", async path => {
     function AppRoutes() { return useRoutes(routes); }
     render(<MemoryRouter initialEntries={[path]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
       <Suspense fallback={null}><AppRoutes /></Suspense>
     </MemoryRouter>);
-    if (path.endsWith("/task")) expect(await screen.findByRole("tab", { name: "实时执行流" })).toBeVisible();
+    if (path.includes("/task")) expect(await screen.findByRole("tab", { name: "实时执行流" })).toBeVisible();
     else expect(await screen.findByRole("button", { name: /发起安全审计|Start Security Audit/ })).toBeVisible();
   });
 

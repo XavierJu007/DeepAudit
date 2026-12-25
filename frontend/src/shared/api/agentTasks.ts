@@ -82,6 +82,126 @@ export interface AuditBlackboardNote {
   created_at: string;
 }
 
+export interface ScanBreakdownEntrypointDir {
+  dir: string;
+  count: number;
+}
+
+export interface ScanBreakdownDangerousOp {
+  name: string;
+  category: string;
+  count: number;
+}
+
+export interface ScanBreakdownSignalRule {
+  rule_id: string;
+  label: string;
+  files_count: number;
+  hits: number;
+  triaged: number;
+}
+
+export interface ScanBreakdown {
+  files_scanned: number;
+  entrypoints_total: number;
+  entrypoint_dir_count: number;
+  entrypoint_dirs: ScanBreakdownEntrypointDir[];
+  dangerous_ops_total: number;
+  dangerous_op_categories: number;
+  dangerous_ops: ScanBreakdownDangerousOp[];
+  signal_rules: ScanBreakdownSignalRule[];
+}
+
+export interface ProjectSecurityMapModule {
+  name: string;
+  files_count: number;
+  entrypoints_count: number;
+}
+
+export interface ProjectSecurityMapRole {
+  role: string;
+  summary: string;
+  evidence_refs?: string[];
+}
+
+export interface ProjectSecurityMapTrustBoundary {
+  title: string;
+  detail: string;
+  file_path?: string | null;
+  line?: number | null;
+}
+
+export interface ProjectSecurityMapAsset {
+  label: string;
+  detail: string;
+  evidence_refs?: string[];
+}
+
+export interface ProjectSecurityMapControl {
+  name: string;
+  category?: string;
+  scope?: string;
+  file_path?: string | null;
+  line?: number | null;
+  status?: string;
+}
+
+export interface ProjectSecurityMap {
+  source?: "phase0_static" | "architect" | string;
+  system_overview?: string;
+  modules?: ProjectSecurityMapModule[];
+  roles_and_identities?: ProjectSecurityMapRole[];
+  trust_boundaries?: ProjectSecurityMapTrustBoundary[];
+  crown_jewels?: {
+    data_and_storage?: ProjectSecurityMapAsset[];
+    credentials_and_secrets?: ProjectSecurityMapAsset[];
+  };
+  security_controls?: ProjectSecurityMapControl[];
+}
+
+export interface EntrypointReconciliation {
+  scanned_count: number;
+  added_from_code: number;
+  removed_non_entrypoints: number;
+  final_audit_count: number;
+  added_items?: string[];
+  removed_items?: string[];
+}
+
+export interface StageTelemetryCriticFunnel {
+  candidates: number;
+  hard_gate_passed: number;
+  accepted: number;
+  downgraded: number;
+  rejected_fp: number;
+  arbitrated: number;
+}
+
+export interface StageTelemetryVerificationBreakdown {
+  tier_a_poc: number;
+  tier_b_script: number;
+  tier_c_static: number;
+  unverified: number;
+  dual_proof_verified: number;
+}
+
+export interface StageTelemetry {
+  eta_seconds: number | null;
+  last_progress_at?: string | null;
+  critic_funnel: StageTelemetryCriticFunnel;
+  verification_breakdown: StageTelemetryVerificationBreakdown;
+}
+
+export interface AgentTaskRepoStats {
+  scan_breakdown?: ScanBreakdown | null;
+  project_map?: ProjectSecurityMap | null;
+  entrypoint_reconciliation?: EntrypointReconciliation | null;
+  high_risk_flows?: string[] | null;
+  stage_telemetry?: StageTelemetry | null;
+  composed_attack_chains?: ComposedAttackChain[] | null;
+  [key: string]: unknown;
+}
+
 export interface AgentTask {
   id: string;
   project_id: string;
@@ -102,7 +222,7 @@ export interface AgentTask {
   commit_sha?: string | null;
   diff_base?: string | null;
   provenance?: Record<string, unknown> | null;
-  repo_stats: Record<string, unknown> | null;
+  repo_stats: AgentTaskRepoStats | null;
   attack_surface_summary: Record<string, unknown> | null;
   slices_total: number;
   slices_completed: number;

@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .blackboard.models import FunctionSummary
+from .call_chain_bridges import (
+    apply_go_bridges,
+    apply_java_bridges,
+    apply_node_php_bridges,
+    apply_python_bridges,
+)
 from .intelligence._detection import TEST_PATH
 from .intelligence._resolution import family
 from .taint_flow_multilang import analyze_function_taint
@@ -136,14 +142,19 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "sql_exec",
-        re.compile(r"\b(?:execute|executemany|raw|execQuery|query|mysqli_query|mysql_query)\s*\("),
+        re.compile(
+            r"\b(?:execute|executemany|raw|execQuery|query|whereRaw|mysqli_query|mysql_query)\s*\("
+            r"|\b[A-Za-z_]\w*\.Raw\s*\("
+            r"|\b(?i:[a-z_]*?(?:db|sql|tx|conn|gorm|stmt|pool|database|dao|pgx|sqlx))\."
+            r"(?:Exec|ExecContext|Query|QueryRow|QueryContext|QueryRowContext)\s*\("
+        ),
     ),
     (
         "ssrf",
         re.compile(
             r"\b(?:requests\.(?:get|post|put|request)|httpx\.(?:get|post|put|request)|"
             r"urllib\.request\.urlopen|fetch|axios\.(?:get|post|put|request)|"
-            r"undici\.request|http\.(?:Get|Post|NewRequest|NewRequestWithContext)|"
+            r"undici\.request|http\.(?:Get|Post|Head|PostForm|NewRequest|NewRequestWithContext)|"
             r"WebClient|RestTemplate|URL\.openConnection|curl_exec)\s*\("
         ),
     ),
@@ -159,7 +170,9 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"FileUtils\.(?:writeBytes|deleteFile|readFileToByteArray|readFileToString|"
             r"writeByteArrayToFile|writeStringToFile|copyFile|forceDelete)|"
             r"FileSystemResource|PathResource|ResourceUtils\.getFile|"
-            r"os\.(?:Open|OpenFile|ReadFile|WriteFile|Create))\s*\("
+            r"os\.(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll)|"
+            r"http\.ServeFile|"
+            r"(?:c|ctx|context|echoCtx|ginCtx|fiberCtx)\.(?:File|SendFile))\s*\("
             r"|\.transferTo\s*\("
         ),
     ),
@@ -182,8 +195,10 @@ _SAFE_SINK_LINE_RE = re.compile(
     r"allowed_classes['\"]?\s*=>\s*false|ObjectInputFilter)",
     re.I,
 )
+_SAFE_SQL_LITERAL = r"""(?:'[^'{}]*'|"(?:[^"{}$]|\$(?![A-Za-z_{]))*")"""
 _SAFE_SQL_LINE_RE = re.compile(
-    r"""\b(?:execute|executemany|query|Query|Exec|QueryRow|QueryContext|ExecContext)\s*\(\s*['"][^'"{}]*['"]\s*(?:,|\))"""
+    rf"""\b(?:execute|executemany|query|raw|whereRaw|Raw|Query|Exec|QueryRow)\s*\(\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
+    rf"""|\b(?:QueryContext|ExecContext|QueryRowContext)\s*\(\s*[\w.]+(?:\(\s*\))?\s*,\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
 )
 _JINJA_IMPORT_RE = re.compile(r"\b(?:from\s+jinja2\b|import\s+jinja2\b)")
 _JINJA_BARE_TEMPLATE_RE = re.compile(r"\bTemplate\s*\(")
@@ -192,7 +207,10 @@ _AUTH_GUARD_RE = re.compile(
     r"(?:require_auth|require_role|require_admin|verify_token|check_permission|"
     r"has_permission|is_authenticated|authorize|login_required|permission_required|"
     r"current_user|rbac|authz|HTTPException\s*\([^)]*(?:401|403)|"
-    r"status_code\s*=\s*(?:401|403)|PermissionError|Unauthorized|Forbidden)",
+    r"status_code\s*=\s*(?:401|403)|PermissionError|Unauthorized|Forbidden|"
+    r"IsAuthenticated|IsAdminUser|IsAuthenticatedOrReadOnly|DjangoModelPermissions|"
+    r"@UseGuards|AuthGuard|@PreAuthorize|@Secured|@RolesAllowed|hasAuthority|hasRole|"
+    r"SecurityContextHolder|StatusUnauthorized|StatusForbidden|Gate::authorize)",
     re.I,
 )
 
@@ -201,7 +219,9 @@ _SANITIZER_RE = re.compile(
     r"html\.escape|markupsafe\.escape|escapeHtml|parameterized|PreparedStatement|"
     r"allowlist|whitelist|isinstance\s*\(|re\.fullmatch|json\.loads|"
     r"SimpleEvaluationContext|SafeConstructor|SafeLoader|"
-    r"allowed_classes['\"]?\s*=>\s*false|ObjectInputFilter)",
+    r"allowed_classes['\"]?\s*=>\s*false|ObjectInputFilter|"
+    r"filepath\.Clean|filepath\.Base|strings\.HasPrefix|strconv\.(?:Atoi|ParseInt|ParseUint)|"
+    r"\bbasename\s*\(|\bprepare\s*\(|bindParam|bindValue|escapeshellarg|\.safeParse\s*\()",
     re.I,
 )
 
@@ -288,11 +308,6 @@ _C_FNPTR_ASSIGN_RE = re.compile(
     r"\b([A-Za-z_]\w*)(?:\.|->)([A-Za-z_]\w*)\s*=\s*&?([A-Za-z_]\w*)\s*;"
 )
 
-_PY_CELERY_CALL_RE = re.compile(r"\b([A-Za-z_][\w.]*)\.(?:delay|apply_async)\s*\(")
-_DJANGO_MW_BLOCK_RE = re.compile(
-    r"\bMIDDLEWARE\s*=\s*(?:\[([^\]]*)\]|\(([^)]*)\))",
-    re.S,
-)
 _SPRING_PUB_NEW_RE = re.compile(r"\bpublishEvent\s*\(\s*new\s+([A-Za-z_]\w*)\s*\(")
 _SPRING_PUB_VAR_RE = re.compile(r"\bpublishEvent\s*\(\s*([A-Za-z_]\w*)\s*\)")
 _SPRING_EVENT_ANN_RE = re.compile(
@@ -305,86 +320,23 @@ _SPRING_FILTER_BASE_RE = re.compile(
 _SPRING_ROUTE_DECORATOR_RE = re.compile(
     r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping)\b"
 )
-_SPRING_ASPECT_ANN_RE = re.compile(r"@Aspect\b")
-_SPRING_POINTCUT_RE = re.compile(r'@Pointcut\s*\(\s*(?:value\s*=\s*)?"([^"]+)"')
-_SPRING_ADVICE_RE = re.compile(
-    r'@(?:Before|Around|After|AfterReturning|AfterThrowing)\s*\(\s*(?:(?:value|pointcut)\s*=\s*)?"([^"]+)"'
-)
-_SPRING_ANN_EXPR_RE = re.compile(r"@annotation\s*\(\s*([A-Za-z_][\w.$]*)\s*\)")
-_JAVA_METHOD_ANN_RE = re.compile(r"@([A-Z][A-Za-z0-9_]*)\b")
-_NON_AOP_JAVA_ANNS = frozenset(
-    {
-        "Override",
-        "SuppressWarnings",
-        "Deprecated",
-        "Bean",
-        "Autowired",
-        "Resource",
-        "Inject",
-        "RequestMapping",
-        "GetMapping",
-        "PostMapping",
-        "PutMapping",
-        "DeleteMapping",
-        "PatchMapping",
-        "ResponseBody",
-        "Transactional",
-        "Pointcut",
-        "Before",
-        "Around",
-        "After",
-        "AfterReturning",
-        "AfterThrowing",
-    }
-)
-_QUARTZ_JOB_BASE_RE = re.compile(
-    r"\b(?:implements|extends)\b[^{]*\b(?:Job|QuartzJobBean|InterruptableJob)\b"
-)
-_QUARTZ_NEW_JOB_RE = re.compile(r"\bJobBuilder\.newJob\s*\(\s*([A-Za-z_]\w*(?:\.class)?)\s*\)")
-_QUARTZ_SCHEDULE_RE = re.compile(r"\b[A-Za-z_]\w*\.scheduleJob\s*\(")
-_JAVA_CLASS_LITERAL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.class\b")
-_JVM_NEW_TASK_RE = re.compile(
-    r"\b(?:submit|execute|schedule|scheduleAtFixedRate|scheduleWithFixedDelay|Thread)\s*\(\s*new\s+([A-Z][A-Za-z0-9_]*)\s*\("
-)
 _JS_THEN_RE = re.compile(r"\.(?:then|catch|finally)\s*\(\s*([A-Za-z_$][\w.$]*)\s*[,)]")
 _JS_TIMER_RE = re.compile(
     r"\b(?:setTimeout|setInterval|setImmediate|queueMicrotask|process\.nextTick)\s*\(\s*([A-Za-z_$][\w.$]*)\s*[,)]"
 )
 _JS_CALL_RE = re.compile(r"\b([A-Za-z_$][\w.$]*)\s*\(([^()\n]{1,200})\)")
-_GO_LAUNCH_RE = re.compile(r"\bgo\s+(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)\s*\(")
-_GIN_GROUP_RE = re.compile(
-    r"\b([A-Za-z_]\w*)\s*:?=\s*([A-Za-z_]\w*)\.Group\s*\(\s*['\"][^'\"]*['\"](?:\s*,([^)]*))?\)"
-)
-_GIN_USE_RE = re.compile(r"\b([A-Za-z_]\w*)\.Use\s*\(([^)]+)\)")
-_GIN_ROUTE_RE = re.compile(
-    r"\b([A-Za-z_]\w*)\.(?:GET|POST|PUT|PATCH|DELETE|Any|Handle)\s*\(\s*['\"][^'\"]*['\"]\s*,([^)]+)\)"
-)
-_FASTAPI_ROUTER_DEF_RE = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*APIRouter\s*\(")
-_FASTAPI_ROUTE_DEC_RE = re.compile(
-    r"@([A-Za-z_]\w*)\.(?:get|post|put|patch|delete|api_route|websocket)\s*\("
-)
 _GO_STRUCT_FIELD_RE = re.compile(
     r"^\s*([A-Za-z_]\w*)\s+\*?(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*(?:`[^`]*`)?\s*(?://.*)?$"
-)
-_GO_HTTP_HANDLE_RE = re.compile(
-    r"\b(?:http|mux|r|router)\.(?:HandleFunc|Handle)\s*\(\s*['\"][^'\"]+['\"]\s*,\s*([A-Za-z_][\w.]*)"
 )
 _NEST_ROUTE_RE = re.compile(r"@(?:Get|Post|Put|Patch|Delete|All)\s*\(")
 _NEST_MW_RE = re.compile(r"@(?:UseGuards|UseInterceptors|UsePipes)\s*\(([^)]+)\)")
 _NEXT_APP_ROUTE_RE = re.compile(r"(?:^|/)app/api/.+/route\.[cm]?[jt]sx?$")
 _NEXT_PAGES_API_RE = re.compile(r"(?:^|/)pages/api/.+\.[cm]?[jt]sx?$")
-_PY_BG_TASK_RE = re.compile(r"\badd_task\s*\(\s*([A-Za-z_][\w.]*)")
-_FLASK_BEFORE_REQ_RE = re.compile(r"@[A-Za-z_][\w.]*\.before_request\b")
-_DJANGO_URL_RE = re.compile(
-    r"\b(?:path|re_path|url)\s*\(\s*r?['\"][^'\"]*['\"]\s*,\s*([A-Za-z_][\w.]*)(?:\.as_view\s*\(\s*\))?"
-)
 _JVM_CTOR_ASSIGN_RE = re.compile(r"\bthis\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;")
 _JVM_ASYNC_METHOD_REF_RE = re.compile(
     r"\b(?:CompletableFuture\.(?:supplyAsync|runAsync)|[A-Za-z_]\w*\.(?:submit|execute))\s*\(\s*([A-Za-z_]\w*)::([A-Za-z_]\w*)"
 )
-_LARAVEL_ROUTE_RE = re.compile(
-    r"\bRoute::(?:get|post|put|patch|delete|any|match)\s*\(([^;]+)"
-)
+_LARAVEL_ROUTE_RE = re.compile(r"\bRoute::(?:get|post|put|patch|delete|any|match)\s*\(([^;]+)")
 _LARAVEL_MW_RE = re.compile(r"->middleware\s*\(([^)]+)\)")
 _PHP_WEB_SOURCE_RE = re.compile(r"\$_(?:GET|POST|REQUEST|FILES)\b")
 _SKIP_JS_CB_CALLEES = frozenset(
@@ -750,8 +702,93 @@ class CallSupergraph:
         self._file_lines: dict[str, list[str]] = {}
         self._di_field_types: dict[tuple[str, str], list[str]] = defaultdict(list)
         self._route_middleware: dict[str, list[str]] = defaultdict(list)
+        self._bridge_guards: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._bridge_metadata: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._max_impls_per_interface: int = 8
         self._c_fnptr_targets: dict[str, list[str]] = defaultdict(list)
         self._c_fnptr_var_targets: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    @property
+    def entrypoints(self) -> list[str]:
+        return [sid for sid, sym in self.symbols.items() if sym.is_entrypoint]
+
+    def add_bridge_edge(
+        self,
+        src_id: str,
+        dst_id: str,
+        edge_kind: EdgeKind,
+        line: int,
+        *,
+        confidence: float = 0.85,
+        detail: str = "",
+        evidence: str = "",
+        approximate: bool = False,
+        upgrade_direct: bool = False,
+        record_middleware: bool | None = None,
+    ) -> bool:
+        if src_id == dst_id or src_id not in self.symbols or dst_id not in self.symbols:
+            return False
+        if detail and evidence and evidence not in detail:
+            text = f"{detail} ({evidence})"
+        else:
+            text = detail or evidence
+        if approximate and "approximate" not in text.lower():
+            text = f"{text} [approximate]" if text else "approximate"
+        if upgrade_direct:
+            added = self._upgrade_or_add_edge(
+                src_id,
+                dst_id,
+                edge_kind,
+                line,
+                confidence=confidence,
+                detail=text,
+            )
+        else:
+            added = self._add_edge(
+                SupergraphEdge(
+                    src_id=src_id,
+                    dst_id=dst_id,
+                    edge_kind=edge_kind,
+                    line=line,
+                    confidence=confidence,
+                    detail=text,
+                )
+            )
+        should_record_mw = (
+            (edge_kind == "middleware") if record_middleware is None else record_middleware
+        )
+        if should_record_mw and dst_id not in self._route_middleware[src_id]:
+            self._route_middleware[src_id].append(dst_id)
+        return added
+
+    def add_bridge_guard(
+        self,
+        symbol_id: str,
+        *,
+        kind: str,
+        file_path: str,
+        line: int,
+        symbol: str = "",
+        detail: str = "",
+    ) -> None:
+        if symbol_id not in self.symbols:
+            return
+        sym = self.symbols[symbol_id]
+        entry = {
+            "file_path": file_path or sym.file_path,
+            "line": int(line or sym.line_start),
+            "symbol": symbol or sym.qualified_name,
+            "kind": kind,
+            "detail": detail[:160],
+        }
+        existing = self._bridge_guards[symbol_id]
+        if not any(
+            g["kind"] == entry["kind"]
+            and g["line"] == entry["line"]
+            and g["detail"] == entry["detail"]
+            for g in existing
+        ):
+            existing.append(entry)
 
     def _add_edge(self, edge: SupergraphEdge) -> bool:
         if edge.src_id == edge.dst_id:
@@ -1359,24 +1396,19 @@ class CallSupergraph:
         max_impls_per_interface: int,
         resolved_qualified_edges: list[tuple[str, str, str, str, int]] = (),
     ) -> None:
+        self._max_impls_per_interface = max_impls_per_interface
         emitters: dict[str, list[tuple[str, int]]] = defaultdict(list)
         listeners: dict[str, list[tuple[str, int]]] = defaultdict(list)
         spring_emitters: dict[str, list[tuple[str, int]]] = defaultdict(list)
         spring_listeners: dict[str, list[tuple[str, int]]] = defaultdict(list)
         spring_async_ids: set[str] = set()
         spring_filter_mids: list[str] = []
-        spring_aspect_advices: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        jvm_annotated_methods: dict[str, list[str]] = defaultdict(list)
-        quartz_job_classes: set[str] = set()
-        quartz_callers: list[tuple[str, str, int, list[str]]] = []
-        jvm_task_callers: list[tuple[str, str, int, str]] = []
-        django_mw_targets: list[tuple[str, str]] = []
-        fastapi_router_mws: dict[str, list[str]] = defaultdict(list)  # router_file -> [mw_name]
-        fastapi_local_router_mws: dict[tuple[str, str], list[str]] = defaultdict(list)
         var_types: dict[tuple[str, str], list[str]] = defaultdict(
             list
         )  # (caller_symbol_id, var) -> types
         mw_by_file: dict[str, list[str]] = defaultdict(list)
+        file_lines: dict[str, list[str]] = {}
+        syms_by_file: dict[str, list[_SymbolNode]] = {}
 
         def record_field(scope_key: str, field_name: str, type_name: str) -> None:
             clean = _strip_generics(type_name)
@@ -1398,6 +1430,8 @@ class CallSupergraph:
                 continue
             source = "\n".join(lines)
             sids = self.by_file.get(rel, ())
+            file_lines[rel] = lines
+            syms_by_file[rel] = [self.symbols[sid] for sid in sids]
             # Map class name -> class symbol_id for field assignments.
             local_classes = {
                 self.symbols[sid].name: sid
@@ -1597,7 +1631,11 @@ class CallSupergraph:
                                 " ".join(str(d) for d in msym.decorators)
                                 + "\n"
                                 + "\n".join(
-                                    lines[max(0, msym.line_start - 3) : min(len(lines), msym.line_start)]
+                                    lines[
+                                        max(0, msym.line_start - 3) : min(
+                                            len(lines), msym.line_start
+                                        )
+                                    ]
                                 )
                             )
                             if _NEST_ROUTE_RE.search(m_blob):
@@ -1605,7 +1643,12 @@ class CallSupergraph:
                                 all_mws = list(class_mws)
                                 for mw_match in _NEST_MW_RE.finditer(m_blob):
                                     for raw_mw in mw_match.group(1).split(","):
-                                        tok = raw_mw.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
+                                        tok = (
+                                            raw_mw.strip()
+                                            .split("(", 1)[0]
+                                            .strip()
+                                            .rsplit(".", 1)[-1]
+                                        )
                                         if re.match(r"^[A-Za-z_$][\w$]*$", tok):
                                             all_mws.append(tok)
                                 for mw_name in dict.fromkeys(all_mws):
@@ -1660,7 +1703,9 @@ class CallSupergraph:
                 for sid in sids:
                     sym = self.symbols[sid]
                     if sym.kind in {"method", "function"}:
-                        if rm := re.search(r"\(\s*([A-Za-z_]\w*)\s+\*?([A-Za-z_]\w*)\s*\)", sym.signature):
+                        if rm := re.search(
+                            r"\(\s*([A-Za-z_]\w*)\s+\*?([A-Za-z_]\w*)\s*\)", sym.signature
+                        ):
                             record_var(sid, rm.group(1), rm.group(2))
             elif lang == "php":
                 for _cname, cid in local_classes.items():
@@ -1720,45 +1765,8 @@ class CallSupergraph:
                     if target_sid:
                         listeners[topic].append((target_sid, lineno))
 
-                # 3a. Python Celery task dispatch (.delay / .apply_async) & FastAPI BackgroundTasks
-                if lang == "python":
-                    for m in _PY_CELERY_CALL_RE.finditer(line_text):
-                        caller = self._enclosing_symbol(rel, lineno)
-                        if caller is None:
-                            continue
-                        task_name = m.group(1).rsplit(".", 1)[-1]
-                        if task_name in GENERIC_UTILITY_NAMES:
-                            continue
-                        dst_id = self._find_preferred_symbol(rel, task_name)
-                        if dst_id and dst_id != caller.symbol_id:
-                            self._upgrade_or_add_edge(
-                                caller.symbol_id,
-                                dst_id,
-                                "async_task",
-                                lineno,
-                                confidence=0.88,
-                                detail=f"celery_task:{task_name}",
-                            )
-                    for m in _PY_BG_TASK_RE.finditer(line_text):
-                        caller = self._enclosing_symbol(rel, lineno)
-                        if caller is None:
-                            continue
-                        task_name = m.group(1).rsplit(".", 1)[-1]
-                        if task_name in GENERIC_UTILITY_NAMES:
-                            continue
-                        dst_id = self._find_preferred_symbol(rel, task_name)
-                        if dst_id and dst_id != caller.symbol_id:
-                            self._upgrade_or_add_edge(
-                                caller.symbol_id,
-                                dst_id,
-                                "async_task",
-                                lineno,
-                                confidence=0.87,
-                                detail=f"bg_task:{task_name}",
-                            )
-
-                # 3b. JS/TS promises, timers, and callback identifiers passed to helpers
-                elif lang in {"javascript", "typescript"}:
+                # 3a. JS/TS promises, timers, and callback identifiers passed to helpers
+                if lang in {"javascript", "typescript"}:
                     caller = self._enclosing_symbol(rel, lineno)
                     if caller is not None:
                         for m in _JS_THEN_RE.finditer(line_text):
@@ -1830,36 +1838,6 @@ class CallSupergraph:
                                         )
                                         break
 
-                # 3c. Go goroutine dispatch (`go fn(...)` / `go obj.Method(...)`)
-                elif lang == "go":
-                    for m in _GO_LAUNCH_RE.finditer(line_text):
-                        qual, fn_name = m.groups()
-                        if fn_name == "func" or fn_name in GENERIC_UTILITY_NAMES:
-                            continue
-                        caller = self._enclosing_symbol(rel, lineno)
-                        if caller is None:
-                            continue
-                        dst_id = None
-                        if qual:
-                            inferred = var_types.get((caller.symbol_id, qual), [])
-                            if inferred:
-                                for tid in self._resolve_type_ids(rel, inferred[0], caller.family):
-                                    mids = self.methods_by_class.get(tid, {}).get(fn_name, ())
-                                    if mids:
-                                        dst_id = mids[0]
-                                        break
-                        if dst_id is None:
-                            dst_id = self._find_preferred_symbol(rel, fn_name)
-                        if dst_id and dst_id != caller.symbol_id:
-                            self._upgrade_or_add_edge(
-                                caller.symbol_id,
-                                dst_id,
-                                "async_task",
-                                lineno,
-                                confidence=0.88,
-                                detail=f"goroutine:{fn_name}",
-                            )
-
                 # 3d. Java/Kotlin Spring publishEvent(...) & CompletableFuture/executor async refs
                 elif lang in {"java", "kotlin"}:
                     for m in _SPRING_PUB_NEW_RE.finditer(line_text):
@@ -1911,201 +1889,9 @@ class CallSupergraph:
                                 confidence=0.88,
                                 detail=f"jvm_async:{target_owner}::{method_name}",
                             )
-                    for m in _QUARTZ_NEW_JOB_RE.finditer(line_text):
-                        caller = self._enclosing_symbol(rel, lineno)
-                        if caller is None:
-                            continue
-                        arg = m.group(1)
-                        hints: list[str] = []
-                        if arg.endswith(".class"):
-                            hints.append(arg[:-6])
-                        else:
-                            # Trace local variable assignment like `jobClass = getQuartzJobClass(...)`
-                            c_body = "\n".join(
-                                lines[max(0, caller.line_start - 1) : min(len(lines), caller.line_end)]
-                            )
-                            assign_m = re.search(
-                                rf"\b{re.escape(arg)}\s*=\s*([A-Za-z_]\w*)\s*\(", c_body
-                            )
-                            if assign_m:
-                                helper_name = assign_m.group(1)
-                                helper_sids = (
-                                    self.methods_by_class.get(
-                                        local_classes.get(caller.parent_name or "", ""), {}
-                                    ).get(helper_name, ())
-                                )
-                                for hsid in helper_sids:
-                                    hsym = self.symbols[hsid]
-                                    h_body = "\n".join(
-                                        lines[
-                                            max(0, hsym.line_start - 1) : min(len(lines), hsym.line_end)
-                                        ]
-                                    )
-                                    for cls_lit in _JAVA_CLASS_LITERAL_RE.findall(h_body):
-                                        if cls_lit not in hints:
-                                            hints.append(cls_lit)
-                            for cls_lit in _JAVA_CLASS_LITERAL_RE.findall(c_body):
-                                if cls_lit not in hints:
-                                    hints.append(cls_lit)
-                        quartz_callers.append((caller.symbol_id, rel, lineno, hints))
-                    if _QUARTZ_SCHEDULE_RE.search(line_text):
-                        caller = self._enclosing_symbol(rel, lineno)
-                        if caller is not None:
-                            quartz_callers.append((caller.symbol_id, rel, lineno, []))
-                    for m in _JVM_NEW_TASK_RE.finditer(line_text):
-                        caller = self._enclosing_symbol(rel, lineno)
-                        if caller is not None:
-                            jvm_task_callers.append((caller.symbol_id, rel, lineno, m.group(1)))
 
             # 3e. File-level framework middleware & Spring @Async / @EventListener discovery.
-            if lang == "python":
-                if "MIDDLEWARE" in source:
-                    for m in _DJANGO_MW_BLOCK_RE.finditer(source):
-                        block = m.group(1) or m.group(2) or ""
-                        for entry in re.findall(r"['\"]([A-Za-z_][\w.]*)['\"]", block):
-                            cls_name = entry.rsplit(".", 1)[-1]
-                            if cls_name and cls_name not in GENERIC_UTILITY_NAMES:
-                                django_mw_targets.append((cls_name, entry))
-                if "include_router" in source or "APIRouter" in source:
-                    local_router_mws: dict[str, list[str]] = defaultdict(list)
-                    for m in _FASTAPI_ROUTER_DEF_RE.finditer(source):
-                        rvar = m.group(1)
-                        args_txt = _extract_balanced_call_args(source, m.end() - 1)
-                        for dep in _PY_DEPENDS_RE.findall(args_txt):
-                            dep_name = dep.rsplit(".", 1)[-1]
-                            local_router_mws[rvar].append(dep_name)
-                            fastapi_local_router_mws[(rel, rvar)].append(dep_name)
-                    for m in re.finditer(r"\binclude_router\s*\(", source):
-                        args_txt = _extract_balanced_call_args(source, m.end() - 1)
-                        first_arg = args_txt.split(",", 1)[0].strip()
-                        rvar = first_arg.rsplit(".", 1)[-1]
-                        deps = [d.rsplit(".", 1)[-1] for d in _PY_DEPENDS_RE.findall(args_txt)]
-                        if not deps:
-                            continue
-                        # Find the file where rvar was imported from (or local file).
-                        target_files: set[str] = set()
-                        for _mod, imp_name, alias, resolved in self.imports_by_file.get(rel, ()):
-                            if resolved and rvar in {imp_name, alias}:
-                                target_files.add(resolved)
-                        if not target_files and rvar in local_router_mws:
-                            fastapi_local_router_mws[(rel, rvar)].extend(deps)
-                        elif not target_files:
-                            target_files.add(rel)
-                        for tf in target_files:
-                            fastapi_router_mws[tf].extend(deps)
-                # Flask @app.before_request / @bp.before_request hooks in this file
-                before_req_ids: list[str] = []
-                for sid in sids:
-                    sym = self.symbols[sid]
-                    if sym.kind in {"function", "method"}:
-                        dec_blob = (
-                            " ".join(str(d) for d in sym.decorators)
-                            + "\n"
-                            + (lines[sym.line_start - 2] if sym.line_start >= 2 else "")
-                        )
-                        if _FLASK_BEFORE_REQ_RE.search(dec_blob):
-                            before_req_ids.append(sid)
-                if before_req_ids:
-                    for sid in sids:
-                        sym = self.symbols[sid]
-                        if (sym.is_entrypoint or sym.kind == "route") and sid not in before_req_ids:
-                            for mw_id in before_req_ids:
-                                if self._add_edge(
-                                    SupergraphEdge(
-                                        src_id=sid,
-                                        dst_id=mw_id,
-                                        edge_kind="middleware",
-                                        line=sym.line_start,
-                                        confidence=0.84,
-                                        detail=f"flask_before_request:{self.symbols[mw_id].qualified_name}",
-                                    )
-                                ):
-                                    self._route_middleware[sid].append(mw_id)
-                # Django urls.py route registrations
-                if rel.endswith("urls.py") or "urlpatterns" in source:
-                    for um in _DJANGO_URL_RE.finditer(source):
-                        target_expr = um.group(1).strip()
-                        view_tok = target_expr.rsplit(".", 1)[-1]
-                        if not view_tok or view_tok in {"include", "RedirectView"}:
-                            continue
-                        vid = self._find_preferred_symbol(rel, view_tok)
-                        if vid is None and "." in target_expr:
-                            mod_alias = target_expr.split(".", 1)[0]
-                            for _mod, imp_name, alias, resolved in self.imports_by_file.get(rel, ()):
-                                if resolved and mod_alias in {imp_name, alias}:
-                                    for csid in self.by_file.get(resolved, ()):
-                                        if self.symbols[csid].name == view_tok:
-                                            vid = csid
-                                            break
-                        if vid is not None:
-                            self.symbols[vid].is_entrypoint = True
-
-            elif lang == "go":
-                group_mws: dict[str, list[str]] = defaultdict(list)
-                if ".Group(" in source or ".Use(" in source:
-                    for m in _GIN_GROUP_RE.finditer(source):
-                        gvar, parent_var, raw_args = m.groups()
-                        inherited = list(group_mws.get(parent_var, ()))
-                        if raw_args:
-                            for part in raw_args.split(","):
-                                tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
-                                if (
-                                    re.match(r"^[A-Za-z_]\w*$", tok)
-                                    and tok not in GENERIC_UTILITY_NAMES
-                                ):
-                                    inherited.append(tok)
-                        group_mws[gvar] = list(dict.fromkeys(inherited))
-                    for m in _GIN_USE_RE.finditer(source):
-                        gvar, raw_args = m.groups()
-                        for part in raw_args.split(","):
-                            tok = part.strip().split("(", 1)[0].strip().rsplit(".", 1)[-1]
-                            if re.match(r"^[A-Za-z_]\w*$", tok) and tok not in GENERIC_UTILITY_NAMES:
-                                if tok not in group_mws[gvar]:
-                                    group_mws[gvar].append(tok)
-
-                def _resolve_go_handler(expr: str, lineno: int) -> str | None:
-                    clean = expr.split("(", 1)[0].strip()
-                    if "." in clean:
-                        obj_name, meth_name = clean.rsplit(".", 1)
-                        encl = self._enclosing_symbol(rel, lineno)
-                        if encl is not None:
-                            for ot in var_types.get((encl.symbol_id, obj_name), ()):
-                                for tid in self._resolve_type_ids(rel, ot, "go"):
-                                    mids = self.methods_by_class.get(tid, {}).get(meth_name, ())
-                                    if mids:
-                                        return mids[0]
-                        return self._find_preferred_symbol(rel, meth_name)
-                    return self._find_preferred_symbol(rel, clean)
-
-                for m in _GIN_ROUTE_RE.finditer(source):
-                    gvar, raw_args = m.groups()
-                    lineno = source.count("\n", 0, m.start()) + 1
-                    args = [a.strip() for a in raw_args.split(",") if a.strip()]
-                    if not args:
-                        continue
-                    handler_id = _resolve_go_handler(args[-1], lineno)
-                    if handler_id is not None:
-                        self.symbols[handler_id].is_entrypoint = True
-                    else:
-                        encl = self._enclosing_symbol(rel, lineno)
-                        handler_id = encl.symbol_id if encl else None
-                    mws = list(group_mws.get(gvar, ()))
-                    if len(args) >= 2:
-                        for part in args[:-1]:
-                            tok = part.split("(", 1)[0].strip().rsplit(".", 1)[-1]
-                            if re.match(r"^[A-Za-z_]\w*$", tok) and tok not in GENERIC_UTILITY_NAMES:
-                                mws.append(tok)
-                    if handler_id is not None and mws:
-                        for mw_name in dict.fromkeys(mws):
-                            self._link_middleware_target(handler_id, rel, mw_name, lineno)
-
-                for m in _GO_HTTP_HANDLE_RE.finditer(source):
-                    lineno = source.count("\n", 0, m.start()) + 1
-                    handler_id = _resolve_go_handler(m.group(1), lineno)
-                    if handler_id is not None:
-                        self.symbols[handler_id].is_entrypoint = True
-
-            elif lang == "php" and "Route::" in source:
+            if lang == "php" and "Route::" in source:
                 for rm in _LARAVEL_ROUTE_RE.finditer(source):
                     stmt = rm.group(1)
                     lineno = source.count("\n", 0, rm.start()) + 1
@@ -2132,7 +1918,9 @@ class CallSupergraph:
                     if route_id is not None:
                         self.symbols[route_id].is_entrypoint = True
                         for mw_m in _LARAVEL_MW_RE.finditer(stmt):
-                            for raw_mw in re.findall(r"['\"]([A-Za-z_][\w.:-]*)['\"]", mw_m.group(1)):
+                            for raw_mw in re.findall(
+                                r"['\"]([A-Za-z_][\w.:-]*)['\"]", mw_m.group(1)
+                            ):
                                 mw_tok = raw_mw.split(":", 1)[0].rsplit(".", 1)[-1]
                                 if mw_tok:
                                     self._link_middleware_target(route_id, rel, mw_tok, lineno)
@@ -2141,64 +1929,17 @@ class CallSupergraph:
                 for sid in sids:
                     sym = self.symbols[sid]
                     if sym.kind in {"class", "interface"}:
-                        c_dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
                         if _SPRING_FILTER_BASE_RE.search(sym.signature):
                             for mname in ("preHandle", "doFilterInternal", "doFilter"):
                                 spring_filter_mids.extend(
                                     self.methods_by_class.get(sid, {}).get(mname, ())
                                 )
-                        if _QUARTZ_JOB_BASE_RE.search(sym.signature):
-                            quartz_job_classes.add(sid)
-                            quartz_job_classes.update(self.class_impls.get(sid, ()))
-                        if _SPRING_ASPECT_ANN_RE.search(c_dec_blob):
-                            pointcut_anns: dict[str, set[str]] = {}
-                            class_methods = [
-                                self.symbols[mid]
-                                for mlist in self.methods_by_class.get(sid, {}).values()
-                                for mid in mlist
-                            ]
-                            for ms in class_methods:
-                                m_blob = " ".join(str(d) for d in ms.decorators) + "\n" + ms.signature
-                                for pc_m in _SPRING_POINTCUT_RE.finditer(m_blob):
-                                    anns = {
-                                        tok.rsplit(".", 1)[-1]
-                                        for tok in _SPRING_ANN_EXPR_RE.findall(pc_m.group(1))
-                                        if tok
-                                    }
-                                    if anns:
-                                        pointcut_anns[ms.name] = anns
-                            for ms in class_methods:
-                                m_blob = " ".join(str(d) for d in ms.decorators) + "\n" + ms.signature
-                                for adv_m in _SPRING_ADVICE_RE.finditer(m_blob):
-                                    expr = adv_m.group(1)
-                                    matched_anns: set[str] = set()
-                                    for tok in _SPRING_ANN_EXPR_RE.findall(expr):
-                                        if "." in tok or tok[:1].isupper():
-                                            matched_anns.add(tok.rsplit(".", 1)[-1])
-                                        else:
-                                            pm = re.search(
-                                                rf"\b([A-Z][A-Za-z0-9_]*)\s+{re.escape(tok)}\b",
-                                                ms.signature,
-                                            )
-                                            if pm:
-                                                matched_anns.add(pm.group(1))
-                                    for ref_name in re.findall(r"\b([A-Za-z_]\w*)\s*\(\s*\)", expr):
-                                        matched_anns.update(pointcut_anns.get(ref_name, ()))
-                                    for ann_name in matched_anns:
-                                        spring_aspect_advices[ann_name].append(
-                                            (ms.symbol_id, ms.line_start)
-                                        )
                     elif sym.kind in {"method", "function"}:
                         dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + sym.signature
                         if _SPRING_ROUTE_DECORATOR_RE.search(dec_blob):
                             sym.is_entrypoint = True
                         if "@Async" in dec_blob:
                             spring_async_ids.add(sid)
-                        for ann_name in _JAVA_METHOD_ANN_RE.findall(
-                            " ".join(str(d) for d in sym.decorators)
-                        ):
-                            if ann_name not in _NON_AOP_JAVA_ANNS:
-                                jvm_annotated_methods[ann_name].append(sid)
                         ev_m = _SPRING_EVENT_ANN_RE.search(dec_blob)
                         if ev_m:
                             ev_type = ev_m.group(1)
@@ -2263,146 +2004,6 @@ class CallSupergraph:
                             detail="spring_async",
                         )
 
-        # Wire Spring AOP @Aspect advice edges to annotated JVM methods.
-        for ann_name, advices in spring_aspect_advices.items():
-            targets = jvm_annotated_methods.get(ann_name)
-            if not targets:
-                continue
-            for target_sid in targets[:80]:
-                target_sym = self.symbols[target_sid]
-                for advice_sid, _ in advices[:max_impls_per_interface]:
-                    if target_sid != advice_sid:
-                        self._add_edge(
-                            SupergraphEdge(
-                                src_id=target_sid,
-                                dst_id=advice_sid,
-                                edge_kind="middleware",
-                                line=target_sym.line_start,
-                                confidence=0.88,
-                                detail=f"spring_aop:@{ann_name}",
-                            )
-                        )
-
-        # Wire Quartz JobBuilder / scheduleJob async bridges.
-        if quartz_callers and quartz_job_classes:
-            super_map: dict[str, list[str]] = defaultdict(list)
-            for base_cid, impls in self.class_impls.items():
-                for impl_cid in impls:
-                    super_map[impl_cid].append(base_cid)
-
-            def _job_entry_methods(job_cid: str) -> list[str]:
-                entries: list[str] = []
-                for mname in ("execute", "executeInternal"):
-                    for mid in self.methods_by_class.get(job_cid, {}).get(mname, ()):
-                        if not self.symbols[mid].is_declaration:
-                            entries.append(mid)
-                if not entries:
-                    for base_cid in super_map.get(job_cid, ()):
-                        for mname in ("execute", "executeInternal"):
-                            for mid in self.methods_by_class.get(base_cid, {}).get(mname, ()):
-                                if not self.symbols[mid].is_declaration:
-                                    entries.append(mid)
-                if not entries:
-                    for mid in self.methods_by_class.get(job_cid, {}).get("doExecute", ()):
-                        if not self.symbols[mid].is_declaration:
-                            entries.append(mid)
-                return list(dict.fromkeys(entries))
-
-            # Ensure abstract execute() bridges to concrete doExecute() when lacking out-edges.
-            for job_cid in quartz_job_classes:
-                for exec_mid in self.methods_by_class.get(job_cid, {}).get("execute", ()):
-                    exec_sym = self.symbols[exec_mid]
-                    if exec_sym.is_declaration:
-                        continue
-                    has_do_edge = any(
-                        self.symbols[e.dst_id].name == "doExecute"
-                        for e in self.out_edges.get(exec_mid, ())
-                    )
-                    if not has_do_edge:
-                        for sub_cid in self.class_impls.get(job_cid, ())[:max_impls_per_interface]:
-                            for do_mid in self.methods_by_class.get(sub_cid, {}).get("doExecute", ()):
-                                if not self.symbols[do_mid].is_declaration:
-                                    self._add_edge(
-                                        SupergraphEdge(
-                                            src_id=exec_mid,
-                                            dst_id=do_mid,
-                                            edge_kind="polymorphic_impl",
-                                            line=self.symbols[do_mid].line_start,
-                                            confidence=0.86,
-                                            detail="quartz_do_execute",
-                                        )
-                                    )
-
-            linked_quartz_callers: set[str] = set()
-            # Process explicit/hinted JobBuilder.newJob callers first.
-            for caller_id, rel, lineno, hints in quartz_callers:
-                if not hints:
-                    continue
-                matched_cids: list[tuple[str, float, str]] = []
-                for hint in hints:
-                    for cid in self.classes_by_name.get(hint, ()):
-                        if cid in quartz_job_classes:
-                            conf = 0.9 if len(hints) == 1 else 0.88
-                            matched_cids.append((cid, conf, f"quartz_job:{hint}"))
-                if matched_cids:
-                    for cid, conf, detail in matched_cids[:max_impls_per_interface]:
-                        for entry_mid in _job_entry_methods(cid):
-                            if caller_id != entry_mid:
-                                self._add_edge(
-                                    SupergraphEdge(
-                                        src_id=caller_id,
-                                        dst_id=entry_mid,
-                                        edge_kind="async_task",
-                                        line=lineno,
-                                        confidence=conf,
-                                        detail=detail,
-                                    )
-                                )
-                                linked_quartz_callers.add(caller_id)
-            # Fallback for unresolved JobBuilder.newJob / scheduler.scheduleJob callers.
-            for caller_id, rel, lineno, _hints in quartz_callers:
-                if caller_id in linked_quartz_callers:
-                    continue
-                caller_mod = rel.split("/", 1)[0] if "/" in rel else ""
-                ordered_jobs = sorted(
-                    quartz_job_classes,
-                    key=lambda cid: (
-                        0 if self.symbols[cid].file_path.split("/", 1)[0] == caller_mod else 1,
-                        self.symbols[cid].file_path,
-                    ),
-                )
-                for cid in ordered_jobs[:max_impls_per_interface]:
-                    for entry_mid in _job_entry_methods(cid):
-                        if caller_id != entry_mid:
-                            self._add_edge(
-                                SupergraphEdge(
-                                    src_id=caller_id,
-                                    dst_id=entry_mid,
-                                    edge_kind="async_task",
-                                    line=lineno,
-                                    confidence=0.82,
-                                    detail="quartz_schedule",
-                                )
-                            )
-                            linked_quartz_callers.add(caller_id)
-
-        # Wire Java executor/Thread inline task instantiations (`submit(new MyRunnable())`).
-        for caller_id, rel, lineno, task_cls in jvm_task_callers:
-            for cid in self.classes_by_name.get(task_cls, ())[:max_impls_per_interface]:
-                for mname in ("run", "call"):
-                    for mid in self.methods_by_class.get(cid, {}).get(mname, ()):
-                        if caller_id != mid and not self.symbols[mid].is_declaration:
-                            self._add_edge(
-                                SupergraphEdge(
-                                    src_id=caller_id,
-                                    dst_id=mid,
-                                    edge_kind="async_task",
-                                    line=lineno,
-                                    confidence=0.88,
-                                    detail=f"jvm_task:{task_cls}",
-                                )
-                            )
-
         # Wire Spring global HandlerInterceptor / OncePerRequestFilter to controller entrypoints.
         if spring_filter_mids:
             jvm_entries = [
@@ -2433,73 +2034,9 @@ class CallSupergraph:
                     ):
                         self._route_middleware[ep_id].append(mw_id)
 
-        # Wire Django MIDDLEWARE classes to Python view entrypoints.
-        if django_mw_targets:
-            resolved_django_mws: list[tuple[str, str]] = []
-            for cls_name, dotted in django_mw_targets:
-                cands = [
-                    cid
-                    for cid in self.classes_by_name.get(cls_name, ())
-                    if self.symbols[cid].language == "python"
-                ]
-                if not cands:
-                    continue
-                mod_suffix = dotted.rsplit(".", 1)[0].replace(".", "/")
-                chosen = next(
-                    (cid for cid in cands if mod_suffix in self.symbols[cid].file_path),
-                    cands[0],
-                )
-                target_id = chosen
-                for mname in ("__call__", "process_request", "process_view"):
-                    mids = self.methods_by_class.get(chosen, {}).get(mname, ())
-                    if mids:
-                        target_id = mids[0]
-                        break
-                resolved_django_mws.append((cls_name, target_id))
-            if resolved_django_mws:
-                py_entries = [
-                    sid
-                    for sid, sym in self.symbols.items()
-                    if sym.language == "python"
-                    and (sym.is_entrypoint or sym.kind == "route")
-                    and sym.kind in {"function", "method", "route"}
-                ][:40]
-                for ep_id in py_entries:
-                    ep_sym = self.symbols[ep_id]
-                    for cls_name, mw_id in resolved_django_mws:
-                        if ep_id != mw_id and self._add_edge(
-                            SupergraphEdge(
-                                src_id=ep_id,
-                                dst_id=mw_id,
-                                edge_kind="middleware",
-                                line=ep_sym.line_start,
-                                confidence=0.84,
-                                detail=f"django_middleware:{cls_name}",
-                            )
-                        ):
-                            self._route_middleware[ep_id].append(mw_id)
-
-        # Wire FastAPI include_router / APIRouter(dependencies=[Depends(mw)]).
-        for router_file, mw_names in fastapi_router_mws.items():
-            dedup_mws = list(dict.fromkeys(mw_names))
-            for sid in self.by_file.get(router_file, ()):
-                sym = self.symbols[sid]
-                if sym.is_entrypoint or sym.kind == "route":
-                    for mw_name in dedup_mws:
-                        self._link_middleware_target(sid, router_file, mw_name, sym.line_start)
-        for (router_file, rvar), mw_names in fastapi_local_router_mws.items():
-            dedup_mws = list(dict.fromkeys(mw_names))
-            rlines = self._read_lines(router_file)
-            for idx, ltxt in enumerate(rlines, 1):
-                if m := _FASTAPI_ROUTE_DEC_RE.search(ltxt):
-                    if m.group(1) == rvar:
-                        # Handler def follows decorator.
-                        encl = self._enclosing_symbol(router_file, idx + 1)
-                        if encl is not None:
-                            for mw_name in dedup_mws:
-                                self._link_middleware_target(
-                                    encl.symbol_id, router_file, mw_name, idx
-                                )
+        # Delegate TS/Node & PHP enterprise bridges before DI unresolved-edge wiring
+        # so NestJS constructor/@Inject field bindings participate in DI resolution.
+        apply_node_php_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
 
         # Wire C/C++ function-pointer calls to bound target functions.
         if self._c_fnptr_targets:
@@ -2602,6 +2139,12 @@ class CallSupergraph:
                 if edge.src_id == caller_id and edge.line == line and edge.edge_kind == "direct":
                     edge.edge_kind = "di_binding"
                     edge.detail = f"di:{field_name}->{','.join(inferred_types[:2])}"
+
+        # Delegate Go, Python, and Java enterprise bridges after DI wiring so closures,
+        # views, AOP aspects, and Quartz jobs observe resolved DI edges alongside direct calls.
+        apply_go_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
+        apply_python_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
+        apply_java_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
 
     def _find_preferred_symbol(self, from_file: str, name: str) -> str | None:
         cands = self.by_name.get(name, ())
@@ -2796,6 +2339,7 @@ class CallSupergraph:
                         node.file_path, node.qualified_name, lines, node.line_start, node.line_end
                     )[:4]
                 )
+            guards.extend(self._bridge_guards.get(sid, ())[:4])
         return {
             "found": True,
             "root": self._node_dict(root_id),
@@ -2833,7 +2377,9 @@ class CallSupergraph:
                 if _SAFE_SINK_LINE_RE.search(line_text):
                     continue
                 matched_families = [
-                    family_name for family_name, pat in _DANGEROUS_SINK_PATTERNS if pat.search(line_text)
+                    family_name
+                    for family_name, pat in _DANGEROUS_SINK_PATTERNS
+                    if pat.search(line_text)
                 ]
                 if file_has_jinja and _JINJA_BARE_TEMPLATE_RE.search(line_text):
                     if "ssti" not in matched_families:
@@ -2947,6 +2493,7 @@ class CallSupergraph:
                                     s.file_path, s.qualified_name, lines, s.line_start, s.line_end
                                 )[:4]
                             )
+                        guards.extend(self._bridge_guards.get(sid, ())[:4])
                     # Include guards from FastAPI Depends / middleware attached to the entrypoint.
                     ep_id = ordered[0][0]
                     for mw_id in self._route_middleware.get(ep_id, ()):
@@ -2962,6 +2509,7 @@ class CallSupergraph:
                                     mw_sym.line_end,
                                 )[:3]
                             )
+                        guards.extend(self._bridge_guards.get(mw_id, ())[:3])
 
                     ep_sym = self.symbols[ep_id]
                     ep_label = ep_labels.get(ep_id, ep_sym.qualified_name)
@@ -3195,6 +2743,14 @@ class CallSupergraph:
                 regex_auth_checks.append(line.strip()[:120])
             if _SANITIZER_RE.search(line):
                 regex_sanitizers.append(line.strip()[:120])
+        for bg in self._bridge_guards.get(sym.symbol_id, ()):
+            detail = str(bg.get("detail") or "")[:120]
+            if not detail:
+                continue
+            if bg.get("kind") == "auth_check":
+                regex_auth_checks.append(detail)
+            elif bg.get("kind") == "sanitizer":
+                regex_sanitizers.append(detail)
 
         callee_map: dict[str, Any] = {}
         for c in callee_summaries:
@@ -3324,9 +2880,7 @@ class CallSupergraph:
         sanitized_hops: list[dict[str, Any]] = []
         sink_has_taint = False
         upstream_propagates = False
-        auth_guard_count = sum(
-            1 for g in chain.guards_along_chain if g.get("kind") == "auth_check"
-        )
+        auth_guard_count = sum(1 for g in chain.guards_along_chain if g.get("kind") == "auth_check")
         for idx, entry in enumerate(hop_packets):
             summary = entry.get("summary")
             if not isinstance(summary, dict):

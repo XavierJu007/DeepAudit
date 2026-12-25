@@ -6,16 +6,18 @@ import json
 import os
 import posixpath
 import re
+import statistics
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import asdict
+from datetime import UTC, datetime
 from itertools import chain, islice
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 
 from app.services.llm import LLMService
 from app.services.llm.prompt_cache import build_stable_shared_prefix
@@ -90,6 +92,7 @@ from ..semantic_cache import SemanticCache
 from ..tools import AuditToolContext
 from ..tools._base import NonEmpty, ToolArgs
 from ..tools.source import CodeSearchTool, ReadCodeTool, SymbolNavTool, TraceCallChainTool
+from ..vuln_db.iac_secrets import redact_secret_text
 from ..workspace_loader import DiffScope, resolve_git_diff_scope
 from .assignments import _AssignedSubmission, assignment_tools
 from .budget import AuditGateway, AuditTokenBudget
@@ -333,6 +336,41 @@ def _append_reasoning_notes(existing: str | None, notes: list[str]) -> str | Non
     return f"{base}\n[Balanced FP Gate] {suffix}" if base else f"[Balanced FP Gate] {suffix}"
 
 
+def _sanitize_ux_string(text: str, root: Path | None) -> str:
+    cleaned = redact_secret_text(redact_secrets(text))
+    if root is not None:
+        for candidate in (str(root), str(root.resolve(strict=False))):
+            if candidate and candidate in cleaned:
+                cleaned = cleaned.replace(candidate, "<repo>")
+    return cleaned
+
+
+def _sanitize_ux_value(value: Any, root: Path | None) -> Any:
+    if isinstance(value, str):
+        return _sanitize_ux_string(value, root)
+    if isinstance(value, list):
+        return [_sanitize_ux_value(item, root) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _sanitize_ux_value(v, root) for k, v in value.items()}
+    return value
+
+
+def _items_from_collection(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        values = raw.values()
+    elif isinstance(raw, (list, tuple)):
+        values = raw
+    else:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in values:
+        if isinstance(item, dict):
+            out.append(item)
+        elif hasattr(item, "model_dump"):
+            out.append(item.model_dump())
+    return out
+
+
 class AuditOrchestrator:
     def __init__(
         self,
@@ -423,6 +461,8 @@ class AuditOrchestrator:
         self._streaming_critic_locks: dict[str, asyncio.Lock] = {}
         self._streaming_active = False
         self._used_streaming = False
+        self._last_progress_signature: tuple | None = None
+        self._last_progress_at: str = datetime.now(UTC).isoformat()
 
     def _localize_prompt(self, prompt: str, *, include_template: bool = True) -> str:
         effective = (
@@ -488,6 +528,283 @@ class AuditOrchestrator:
                     node.checkpoint_state, node.status
                 )
 
+    def _sync_phase0_ux_stats(self) -> None:
+        if not isinstance(self.recon_model, dict):
+            return
+        scan_breakdown = self.recon_model.get("scan_breakdown")
+        if isinstance(scan_breakdown, dict) and not isinstance(
+            self.repo_stats.get("scan_breakdown"), dict
+        ):
+            self.repo_stats["scan_breakdown"] = deepcopy(scan_breakdown)
+        baseline_map = self.recon_model.get("baseline_project_map")
+        if isinstance(baseline_map, dict) and not isinstance(
+            self.repo_stats.get("project_map"), dict
+        ):
+            self.repo_stats["project_map"] = deepcopy(baseline_map)
+
+    def _apply_architecture_plan_artifacts(self, plan_artifact: dict[str, Any]) -> None:
+        if not isinstance(plan_artifact, dict):
+            return
+        root = getattr(self, "root", None)
+        raw_recon = plan_artifact.get("entrypoint_reconciliation")
+        if isinstance(raw_recon, dict):
+            added_items = [
+                _sanitize_ux_string(str(item), root).strip()
+                for item in (raw_recon.get("added_items") or ())
+                if str(item).strip()
+            ]
+            removed_items = [
+                _sanitize_ux_string(str(item), root).strip()
+                for item in (raw_recon.get("removed_items") or ())
+                if str(item).strip()
+            ]
+            self.repo_stats["entrypoint_reconciliation"] = {
+                "scanned_count": int(raw_recon.get("scanned_count") or 0),
+                "added_from_code": int(raw_recon.get("added_from_code") or 0),
+                "removed_non_entrypoints": int(raw_recon.get("removed_non_entrypoints") or 0),
+                "final_audit_count": int(raw_recon.get("final_audit_count") or 0),
+                "added_items": added_items,
+                "removed_items": removed_items,
+            }
+
+        raw_flows = plan_artifact.get("high_risk_flows")
+        if isinstance(raw_flows, list):
+            flows = [
+                _sanitize_ux_string(str(flow), root).strip()
+                for flow in raw_flows
+                if str(flow).strip()
+            ]
+            if flows:
+                self.repo_stats["high_risk_flows"] = flows
+
+        raw_map = plan_artifact.get("project_map")
+        if isinstance(raw_map, dict):
+            baseline = (
+                deepcopy(self.recon_model["baseline_project_map"])
+                if isinstance(self.recon_model, dict)
+                and isinstance(self.recon_model.get("baseline_project_map"), dict)
+                else deepcopy(self.repo_stats.get("project_map"))
+                if isinstance(self.repo_stats.get("project_map"), dict)
+                else {}
+            )
+            arch_cj = (
+                raw_map.get("crown_jewels") if isinstance(raw_map.get("crown_jewels"), dict) else {}
+            )
+            base_cj = (
+                baseline.get("crown_jewels")
+                if isinstance(baseline.get("crown_jewels"), dict)
+                else {}
+            )
+            merged_controls = (
+                raw_map.get("security_controls")
+                if isinstance(raw_map.get("security_controls"), list)
+                and raw_map.get("security_controls")
+                else baseline.get("security_controls")
+                if isinstance(baseline.get("security_controls"), list)
+                and baseline.get("security_controls")
+                else [
+                    {
+                        "name": str(d.get("name") or d.get("category") or "control"),
+                        "category": str(d.get("category") or "other"),
+                        "scope": str(d.get("scope") or ""),
+                        "file_path": str(d.get("file_path") or ""),
+                        "line": int(d["line_start"]) if d.get("line_start") else None,
+                        "status": "verified",
+                    }
+                    for d in (plan_artifact.get("defense_primitives") or ())
+                    if isinstance(d, dict)
+                ]
+            )
+            merged = {
+                "source": str(raw_map.get("source") or "architect"),
+                "system_overview": (
+                    str(raw_map.get("system_overview") or "").strip()
+                    or str(baseline.get("system_overview") or "")
+                ),
+                "modules": (
+                    raw_map["modules"]
+                    if isinstance(raw_map.get("modules"), list) and raw_map["modules"]
+                    else baseline.get("modules") or []
+                ),
+                "roles_and_identities": (
+                    raw_map["roles_and_identities"]
+                    if isinstance(raw_map.get("roles_and_identities"), list)
+                    and raw_map["roles_and_identities"]
+                    else baseline.get("roles_and_identities") or []
+                ),
+                "trust_boundaries": (
+                    raw_map["trust_boundaries"]
+                    if isinstance(raw_map.get("trust_boundaries"), list)
+                    and raw_map["trust_boundaries"]
+                    else baseline.get("trust_boundaries") or []
+                ),
+                "crown_jewels": {
+                    "data_and_storage": (
+                        arch_cj["data_and_storage"]
+                        if isinstance(arch_cj.get("data_and_storage"), list)
+                        and arch_cj["data_and_storage"]
+                        else base_cj.get("data_and_storage") or []
+                    ),
+                    "credentials_and_secrets": (
+                        arch_cj["credentials_and_secrets"]
+                        if isinstance(arch_cj.get("credentials_and_secrets"), list)
+                        and arch_cj["credentials_and_secrets"]
+                        else base_cj.get("credentials_and_secrets") or []
+                    ),
+                },
+                "security_controls": merged_controls,
+            }
+            self.repo_stats["project_map"] = _sanitize_ux_value(merged, root)
+
+    def _refresh_stage_telemetry(self, snapshot: dict[str, Any] | None = None) -> None:
+        if snapshot is not None:
+            slices = _items_from_collection(snapshot.get("slices"))
+            signals = _items_from_collection(snapshot.get("signals"))
+            findings = _items_from_collection(snapshot.get("findings"))
+        elif hasattr(self, "board") and hasattr(self.board, "_state"):
+            state = self.board._state
+            slices = _items_from_collection(state.slices)
+            signals = _items_from_collection(state.signals)
+            findings = _items_from_collection(state.findings)
+        else:
+            slices, signals, findings = [], [], []
+
+        root = getattr(self, "root", None)
+        if signals:
+            scan_breakdown = self.repo_stats.get("scan_breakdown")
+            if not isinstance(scan_breakdown, dict):
+                scan_breakdown = {
+                    "files_scanned": int(self.repo_stats.get("indexed_files") or 0),
+                    "entrypoints_total": 0,
+                    "entrypoint_dir_count": 0,
+                    "entrypoint_dirs": [],
+                    "dangerous_ops_total": 0,
+                    "dangerous_op_categories": 0,
+                    "dangerous_ops": [],
+                    "signal_rules": [],
+                }
+                self.repo_stats["scan_breakdown"] = scan_breakdown
+            known_labels: dict[str, str] = {}
+            for src_rules in (
+                (self.recon_model or {}).get("scan_breakdown", {}).get("signal_rules")
+                if isinstance(self.recon_model, dict)
+                else (),
+                scan_breakdown.get("signal_rules") or (),
+            ):
+                if isinstance(src_rules, list):
+                    for row in src_rules:
+                        if isinstance(row, dict) and row.get("rule_id") and row.get("label"):
+                            known_labels.setdefault(str(row["rule_id"]), str(row["label"]))
+
+            rule_files: dict[str, set[str]] = defaultdict(set)
+            rule_hits: dict[str, int] = defaultdict(int)
+            rule_triaged: dict[str, int] = defaultdict(int)
+            rule_labels: dict[str, str] = {}
+            for sig in signals:
+                rid = str(sig.get("rule_id") or sig.get("cwe_id") or "signal")
+                rule_hits[rid] += 1
+                fp = str(sig.get("file_path") or "").strip()
+                if fp:
+                    rule_files[rid].add(fp)
+                if str(sig.get("triage_status") or "pending") != "pending":
+                    rule_triaged[rid] += 1
+                if rid not in rule_labels:
+                    if rid in known_labels:
+                        rule_labels[rid] = known_labels[rid]
+                    else:
+                        first_line = str(sig.get("message") or "").splitlines()[0:1]
+                        raw_label = first_line[0].strip() if first_line else rid
+                        rule_labels[rid] = _sanitize_ux_string(raw_label or rid, root)[:120]
+
+            scan_breakdown["signal_rules"] = [
+                {
+                    "rule_id": rid,
+                    "label": rule_labels.get(rid) or rid,
+                    "files_count": len(rule_files[rid]),
+                    "hits": hits,
+                    "triaged": rule_triaged[rid],
+                }
+                for rid, hits in sorted(rule_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:50]
+            ]
+
+        completed_durations = [
+            int(s.get("duration_ms") or 0)
+            for s in slices
+            if s.get("status") == "completed" and int(s.get("duration_ms") or 0) > 0
+        ]
+        remaining_count = sum(1 for s in slices if s.get("status") in {"pending", "running"})
+        concurrency = max(1, int(getattr(self.config, "max_concurrency", 1) or 1))
+        if self.status != "running" or remaining_count == 0 or not completed_durations:
+            eta_seconds: int | None = None
+        else:
+            median_ms = statistics.median(completed_durations[-20:])
+            eta_seconds = int(round((median_ms / 1000.0) * remaining_count / concurrency))
+
+        arbitrations = self._arbitrations or self.repo_stats.get("arbitrations") or ()
+        nodes = getattr(self, "nodes", {}) or {}
+        progress_sig = (
+            self.phase,
+            self.status,
+            sum(1 for s in slices if s.get("status") == "completed"),
+            sum(1 for s in slices if s.get("status") == "running"),
+            sum(1 for sig in signals if str(sig.get("triage_status") or "pending") != "pending"),
+            len(findings),
+            sum(1 for f in findings if f.get("critic_verdict") is not None),
+            sum(1 for f in findings if f.get("verification_status") is not None),
+            sum(getattr(n, "iterations", 0) for n in nodes.values()),
+            sum(getattr(n, "tool_calls", 0) for n in nodes.values()),
+            len(arbitrations),
+        )
+        if progress_sig != getattr(self, "_last_progress_signature", None):
+            self._last_progress_signature = progress_sig
+            self._last_progress_at = datetime.now(UTC).isoformat()
+
+        critic_funnel = {
+            "candidates": len(findings),
+            "hard_gate_passed": sum(1 for f in findings if bool(f.get("hard_gate_passed"))),
+            "accepted": sum(1 for f in findings if f.get("critic_verdict") == "accepted"),
+            "downgraded": sum(1 for f in findings if f.get("critic_verdict") == "downgraded"),
+            "rejected_fp": sum(1 for f in findings if f.get("critic_verdict") == "rejected_fp"),
+            "arbitrated": len(arbitrations),
+        }
+
+        tier_a_poc = 0
+        tier_b_script = 0
+        tier_c_static = 0
+        unverified = 0
+        for finding in findings:
+            if finding.get("critic_verdict") == "rejected_fp":
+                continue
+            tier = str(finding.get("verification_tier") or "unverified")
+            if tier == "tier_a_poc":
+                tier_a_poc += 1
+            elif tier == "tier_b_script":
+                tier_b_script += 1
+            elif tier == "tier_c_static":
+                tier_c_static += 1
+            else:
+                unverified += 1
+
+        dual_proof_summary = self.repo_stats.get("dual_proof_summary")
+        dual_proof_verified = (
+            int(dual_proof_summary.get("verified_fix") or 0)
+            if isinstance(dual_proof_summary, dict)
+            else 0
+        )
+
+        self.repo_stats["stage_telemetry"] = {
+            "eta_seconds": eta_seconds,
+            "last_progress_at": self._last_progress_at,
+            "critic_funnel": critic_funnel,
+            "verification_breakdown": {
+                "tier_a_poc": tier_a_poc,
+                "tier_b_script": tier_b_script,
+                "tier_c_static": tier_c_static,
+                "unverified": unverified,
+                "dual_proof_verified": dual_proof_verified,
+            },
+        }
+
     async def _snapshot(self, board: dict | None = None) -> AuditPipelineResult:
         board = board.copy() if board is not None else await self.board.to_snapshot()
         slices = list(board.pop("slices").values())
@@ -498,6 +815,7 @@ class AuditOrchestrator:
             )
         signals = list(board.pop("signals").values())
         findings = list(board.pop("findings").values())
+        self._refresh_stage_telemetry({"slices": slices, "signals": signals, "findings": findings})
         coverage = AuditCoverage(
             slices_total=len(slices),
             slices_completed=sum(s["status"] == "completed" for s in slices),
@@ -614,6 +932,13 @@ class AuditOrchestrator:
         saved_recon = self.repo_stats.get("recon_model")
         if isinstance(saved_recon, dict):
             self.recon_model = saved_recon
+            self._sync_phase0_ux_stats()
+        saved_arbs = self.repo_stats.get("arbitrations")
+        if isinstance(saved_arbs, list):
+            self._arbitrations = list(saved_arbs)
+        saved_tel = self.repo_stats.get("stage_telemetry")
+        if isinstance(saved_tel, dict) and isinstance(saved_tel.get("last_progress_at"), str):
+            self._last_progress_at = saved_tel["last_progress_at"]
         self.p0_signals = set(state.get("p0_signals", []))
         self.warnings = list(state.get("warnings", []))
         self.nodes.update(
@@ -781,6 +1106,7 @@ class AuditOrchestrator:
 
             self.recon_model = await self.index.read_in_thread(_run_recon)
             self.repo_stats["recon_model"] = self.recon_model
+        self._sync_phase0_ux_stats()
         await self._refresh_call_chains_and_summaries(
             allow_llm_summaries=not self.baseline_completed
         )
@@ -1372,6 +1698,10 @@ class AuditOrchestrator:
                             duration_ms=node.duration_ms, result_summary=node.result_summary
                         )
                     if wrote:
+                        if role == ModelRole.ARCHITECT:
+                            for art in state.get("submitted_artifacts") or ():
+                                if art.get("artifact_type") == "architecture_plan":
+                                    self._apply_architecture_plan_artifacts(art)
                         board = await self.board.to_snapshot()
                         if self._last_checkpoint_board is not None:
                             metadata["blackboard_delta"] = blackboard_delta(
@@ -1553,6 +1883,8 @@ class AuditOrchestrator:
                 )
             if submitted and node.status == "completed":
                 node.result_summary = submitted[-1].get("summary", node.result_summary)
+                if role == ModelRole.ARCHITECT:
+                    self._apply_architecture_plan_artifacts(submitted[-1])
             if node.status == "budget_exhausted":
                 self.budget_limited = True
             elif node.status not in {"completed", "cancelled"}:
