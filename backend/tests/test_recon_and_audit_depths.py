@@ -240,6 +240,7 @@ def test_build_recon_model_extracts_signals_without_host_paths(tmp_path: Path):
         "secret_findings",
         "scan_breakdown",
         "baseline_project_map",
+        "business_logic_anomalies",
     }
     _assert_no_host_path(recon, tmp_path)
 
@@ -533,7 +534,7 @@ async def test_standard_depth_skips_p2_and_variants_but_runs_critic_and_verifier
     assert not variant_called
 
     p2_slices = [s for s in result.slices if s.priority == "P2"]
-    assert p2_slices and all(s.status == "skipped_budget" for s in p2_slices)
+    assert p2_slices and all(s.status == "skipped_scope" for s in p2_slices)
     assert any("app/low_util.py" in s.target_files for s in p2_slices)
 
     active_slices = [s for s in result.slices if s.priority in {"P0", "P1"}]

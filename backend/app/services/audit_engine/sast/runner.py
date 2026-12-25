@@ -48,6 +48,26 @@ TOOL_LANGUAGES = {
     "cppcheck": {"c", "cpp"},
     "phpstan": {"php"},
 }
+# Pin Go build/module caches into tmpfs, prevent offline network/toolchain fetches,
+# match the container's 2-CPU budget, and skip compiler optimizations/inlining when
+# `packages.Load` builds stdlib export data inside a 1 GiB sandbox container.
+_GOSEC_ENV = {
+    "GOCACHE": "/tmp/gocache",
+    "GOMODCACHE": "/tmp/gomodcache",
+    "GOPROXY": "off",
+    "GOSUMDB": "off",
+    "GOTOOLCHAIN": "local",
+    "GOMAXPROCS": "2",
+    "GOFLAGS": "'-gcflags=all=-N -l'",
+}
+_GOSEC_EXCLUDE_DIRS = tuple(sorted(name for name in SKIP_DIRS if not name.startswith(".")))
+_GOSEC_OFFLINE_ERR_MARKERS = (
+    "missing go.sum",
+    "goproxy=off",
+    "requires go >=",
+    "cannot find module providing package",
+    "disabled by goproxy=off",
+)
 
 
 @dataclass(slots=True)
@@ -81,6 +101,22 @@ def _diagnostics(report: dict) -> list[str]:
             )
         errors.append(str(error))
     return errors
+
+
+def _gosec_first_golang_error(report: dict) -> str | None:
+    golang_errors = report.get("Golang errors")
+    if not isinstance(golang_errors, dict) or not golang_errors:
+        return None
+    for entries in golang_errors.values():
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("error"):
+                    return str(entry["error"]).strip()
+                if entry:
+                    return str(entry).strip()
+        elif entries:
+            return str(entries).strip()
+    return None
 
 
 def check_result(tool: str, result: ExecResult, codes: tuple[int, ...] = (0,)) -> None:
@@ -207,6 +243,9 @@ class BaselineSastRunner:
         self.external_rules: list[ExternalRuleFile] = list(external_rules or ())
         self._slots = asyncio.Semaphore(2)
         self._gitleaks = asyncio.Lock()
+        # Semgrep and gosec each consume ~350-650 MiB (including Go's tmpfs build cache);
+        # serialize them so a 1 GiB sandbox container never OOM-thrashes or times out.
+        self._heavy_scan = asyncio.Lock()
 
     @staticmethod
     def _filter_signals(signals: Iterable[SastSignal]) -> list[SastSignal]:
@@ -241,7 +280,8 @@ class BaselineSastRunner:
                 rel_path = f"{_EXT_RULES_REL_DIR}/{rule.content_sha256}.yml"
                 await self.sandbox.write_work_file(rel_path, rule.content)
                 configs.append(f"/work/{rel_path}")
-            result = await run_semgrep(self.sandbox, configs, baseline=True)
+            async with self._heavy_scan:
+                result = await run_semgrep(self.sandbox, configs, baseline=True)
             check_result("semgrep", result)
             data = json.loads(result.stdout)
             signals = [
@@ -352,7 +392,8 @@ class BaselineSastRunner:
                 raise _Skip(f"{tool} is unavailable in this sandbox image")
         options = {"timeout": SCAN_TIMEOUT, "max_output_bytes": REPORT_BYTES}
         if tool == "semgrep":
-            result = await self._semgrep(languages)
+            async with self._heavy_scan:
+                result = await self._semgrep(languages)
         elif tool == "gitleaks":
             async with self._gitleaks:
                 await self.sandbox.write_work_file("gitleaks.json", "[]")
@@ -414,9 +455,27 @@ class BaselineSastRunner:
                 ["bandit", "-r", "/workspace", "-f", "json", "-q", "-x", excluded], **options
             )
         elif tool == "gosec":
-            result = await self.sandbox.exec(
-                ["gosec", "-fmt=json", "./..."], env={"GOPROXY": "off", "GOSUMDB": "off"}, **options
-            )
+            cmd = [
+                "gosec",
+                "-fmt=json",
+                "-no-fail",
+                "-exclude-generated",
+                "-tests=false",
+                "-concurrency=1",
+            ]
+            for name in _GOSEC_EXCLUDE_DIRS:
+                cmd.extend(["-exclude-dir", name])
+            cmd.append("./...")
+            async with self._heavy_scan:
+                result = await self.sandbox.exec(cmd, env=dict(_GOSEC_ENV), **options)
+            if not result.timed_out and not result.stdout.strip():
+                stderr_lower = result.stderr.lower()
+                if any(marker in stderr_lower for marker in _GOSEC_OFFLINE_ERR_MARKERS):
+                    first_line = next(
+                        (line.strip() for line in result.stderr.splitlines() if line.strip()),
+                        "offline Go module resolution unavailable",
+                    )
+                    raise _Skip(f"gosec skipped offline: {first_line[:200]}")
         elif tool == "phpstan":
             result = await self.sandbox.exec(
                 [
@@ -446,6 +505,13 @@ class BaselineSastRunner:
         if tool == "cppcheck":
             return normalize_report(tool, result.stderr), []
         data = json.loads(result.stdout)
+        if tool == "gosec":
+            stats = data.get("Stats") if isinstance(data, dict) else None
+            scanned_files = int((stats or {}).get("files", 0)) if isinstance(stats, dict) else 0
+            issues = data.get("Issues") if isinstance(data, dict) else None
+            if not issues and scanned_files == 0:
+                if first_err := _gosec_first_golang_error(data):
+                    raise _Skip(f"gosec skipped offline: {first_err[:200]}")
         return normalize_report(tool, data), _diagnostics(data)
 
     async def run(self, languages: Iterable[str] | None = None) -> BaselineScanReport:

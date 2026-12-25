@@ -15,15 +15,18 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from .business_logic_analyzer import analyze_business_logic_anomalies
 from .grounding import RepoSymbolIndex, _is_test_or_dead_path, _line_is_entrypoint
 from .intelligence._detection import TEST_PATH
 from .intelligence.indexer import excluded_path, normalized_exclude_patterns
 from .intelligence.languages import LANGUAGE_BY_SUFFIX
+from .reachable_sca import classify_cve_reachability
 from .route_matrix import extract_route_matrix
 from .vuln_db.iac_secrets import redact_secret_text
 
 MAX_ENTRYPOINTS = 100
 MAX_ROUTE_ANOMALIES = 50
+MAX_BUSINESS_LOGIC_ANOMALIES = 40
 MAX_OFFLINE_HITS = 100
 MAX_DEPENDENCY_CVES = 50
 MAX_DEFENSES = 40
@@ -32,6 +35,7 @@ MAX_KNOWLEDGE_CARDS = 12
 MAX_IAC_FINDINGS = 80
 MAX_SECRET_FINDINGS = 80
 _MAX_HOPS = 8
+_REACHABILITY_ORDER = {"reachable": 3, "imported_only": 2, "unreachable": 1}
 _IAC_SECRET_SKIP_DIRS = frozenset(
     {
         ".git",
@@ -1024,6 +1028,18 @@ def build_recon_model(
         if r.get("anomaly")
     ]
 
+    # 5b. Business Logic / IDOR / Sibling Missing-Authz differential anomalies.
+    business_logic_anomalies = [
+        item
+        for item in analyze_business_logic_anomalies(
+            root,
+            in_scope_routes,
+            code_index=code_index,
+            max_anomalies=MAX_BUSINESS_LOGIC_ANOMALIES,
+        )
+        if _in_scope(item.get("file_path", ""), target_set, exclude_tuple)
+    ]
+
     # 6. Defenses & guards (RepoSymbolIndex + route matrix explicit/auth guards).
     def_seen: set[tuple[str, int, str]] = set()
     all_defenses: list[dict[str, Any]] = []
@@ -1080,9 +1096,30 @@ def build_recon_model(
 
     raw_cves = scan_dependencies_offline(root, store=vuln_store)
     all_cves = [_sanitize_cve(item, root) for item in raw_cves]
-    all_cves.sort(
-        key=lambda c: (-_severity_rank(c["severity"]), -(float(c.get("cvss") or 0)), c["id"])
+
+    active_supergraph = call_supergraph
+    if active_supergraph is None and code_index is not None and (all_hits or all_cves):
+        from .call_chain_engine import CallSupergraph
+
+        active_supergraph = CallSupergraph.from_code_index(code_index)
+
+    all_cves = classify_cve_reachability(
+        root,
+        all_cves,
+        code_index=code_index,
+        call_supergraph=active_supergraph,
     )
+    all_cves.sort(
+        key=lambda c: (
+            -_REACHABILITY_ORDER.get(str(c.get("reachability") or ""), 0),
+            -_severity_rank(c["severity"]),
+            -(float(c.get("cvss") or 0)),
+            c["id"],
+        )
+    )
+    reachable_cves_count = sum(1 for c in all_cves if c.get("reachability") == "reachable")
+    imported_only_cves_count = sum(1 for c in all_cves if c.get("reachability") == "imported_only")
+    unreachable_cves_count = sum(1 for c in all_cves if c.get("reachability") == "unreachable")
 
     cwes = list(
         dict.fromkeys(
@@ -1149,7 +1186,7 @@ def build_recon_model(
                         break
 
     all_paths = _trace_candidate_paths(
-        all_hits, entrypoint_by_file, repo_index, code_index, call_supergraph=call_supergraph
+        all_hits, entrypoint_by_file, repo_index, code_index, call_supergraph=active_supergraph
     )
 
     if code_index is not None and hasattr(code_index, "file_paths"):
@@ -1196,8 +1233,12 @@ def build_recon_model(
             "entrypoints_count": len(all_entrypoints),
             "routes_count": len(in_scope_routes),
             "authz_anomalies_count": len(all_anomalies),
+            "business_logic_anomalies_count": len(business_logic_anomalies),
             "offline_hits_count": len(all_hits),
             "cve_hits_count": len(all_cves),
+            "reachable_cves_count": reachable_cves_count,
+            "imported_only_cves_count": imported_only_cves_count,
+            "unreachable_cves_count": unreachable_cves_count,
             "defenses_count": len(all_defenses),
             "candidate_paths_count": len(all_paths),
             "iac_findings_count": len(iac_findings),
@@ -1205,6 +1246,7 @@ def build_recon_model(
         },
         "entrypoints": all_entrypoints[:MAX_ENTRYPOINTS],
         "route_anomalies": all_anomalies[:MAX_ROUTE_ANOMALIES],
+        "business_logic_anomalies": business_logic_anomalies[:MAX_BUSINESS_LOGIC_ANOMALIES],
         "offline_hits": all_hits[:MAX_OFFLINE_HITS],
         "dependency_cves": all_cves[:MAX_DEPENDENCY_CVES],
         "defenses": all_defenses[:MAX_DEFENSES],
@@ -1281,6 +1323,18 @@ def format_recon_prompt_context(
                 f"[{item.get('guard_status')}]: {item.get('anomaly_reason')}"
             )
 
+    biz_anomalies = _prioritize_for_targets(
+        list(recon_model.get("business_logic_anomalies") or ()), targets, ("file_path",), 8
+    )
+    if biz_anomalies:
+        lines.append("\n### Business Logic & IDOR Anomalies")
+        for item in biz_anomalies:
+            lines.append(
+                f"- [{str(item.get('severity', '')).upper()}] ({item.get('kind')}) "
+                f"{item.get('method')} {item.get('path')} ({item.get('file_path')}:{item.get('line')}): "
+                f"{item.get('evidence')}"
+            )
+
     paths = _prioritize_for_targets(
         list(recon_model.get("candidate_paths") or ()), targets, ("file_path", "sink_file"), 10
     )
@@ -1306,8 +1360,9 @@ def format_recon_prompt_context(
         lines.append("\n### Dependency CVEs")
         for item in cves:
             fixed = f" -> fix {item.get('fixed_version')}" if item.get("fixed_version") else ""
+            reach = f" [{item['reachability']}]" if item.get("reachability") else ""
             lines.append(
-                f"- [{str(item.get('severity', '')).upper()}] {item.get('id')} "
+                f"- [{str(item.get('severity', '')).upper()}]{reach} {item.get('id')} "
                 f"{item.get('package')}@{item.get('installed_version')}{fixed} "
                 f"({item.get('manifest_path')})"
             )

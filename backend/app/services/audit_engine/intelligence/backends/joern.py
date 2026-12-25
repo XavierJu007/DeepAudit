@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import operator
+import re
 from pathlib import Path
 from string import Template
 
@@ -33,6 +34,16 @@ _CPG = "/work/.joern/cpg.bin"
 _CPG_REL = ".joern/cpg.bin"
 _START = "__DEEPAUDIT_JOERN_JSON_START__"
 _END = "__DEEPAUDIT_JOERN_JSON_END__"
+# PersistentSandbox mounts /tmp, /work, and /home/sandbox as noexec tmpfs.
+# Joern's flatgraph/zstd-jni and jline-native extract .so libraries into
+# java.io.tmpdir and dlopen() them, so route child JVMs to /var/tmp.
+_JOERN_TMPDIR = "/var/tmp"
+_JOERN_ENV = {
+    "JAVA_TOOL_OPTIONS": f"-Djava.io.tmpdir={_JOERN_TMPDIR}",
+    "TMPDIR": _JOERN_TMPDIR,
+}
+_JOERN_LOG_LINE = re.compile(r"^\[(?:TRACE|DEBUG|INFO|WARN|ERROR)\s*\]")
+_JOERN_JAR_VERSION = re.compile(r"io\.joern\.joern-cli-([0-9][A-Za-z0-9._-]*)\.jar$")
 _FRONTENDS = {
     "c": "NEWC",
     "cpp": "NEWC",
@@ -164,7 +175,7 @@ def _parse_output(output: str, result: TaintBackendResult) -> None:
         raise ValueError("Incomplete Joern JSON output (missing sentinel)") from exc
     skipped = 0
     for line in lines[start + 1 : stop]:
-        if not line:
+        if not line or _JOERN_LOG_LINE.match(line):
             continue
         try:
             row = json.loads(line)
@@ -210,14 +221,33 @@ class JoernBackend(TaintBackend):
 
     async def _detect_version(self, sandbox: SandboxProtocol) -> str:
         try:
-            run = await sandbox.exec(["joern", "--version"], workdir="/work", timeout=5)
+            jar_probe = await sandbox.exec(
+                [
+                    "sh",
+                    "-c",
+                    "for f in /opt/joern/joern-cli/lib/io.joern.joern-cli-*.jar; "
+                    'do [ -e "$f" ] && basename "$f" && exit 0; done; exit 1',
+                ],
+                workdir="/work",
+                timeout=5,
+            )
+            if jar_probe.exit_code == 0 and not jar_probe.timed_out:
+                for line in jar_probe.stdout.splitlines():
+                    if match := _JOERN_JAR_VERSION.search(line.strip()):
+                        return match.group(1)
+        except (OSError, RuntimeError):
+            pass
+        try:
+            run = await sandbox.exec(
+                ["joern", "--version"], workdir="/work", timeout=5, env=dict(_JOERN_ENV)
+            )
         except (OSError, RuntimeError):
             return "unknown"
         if run.exit_code != 0 or run.timed_out:
             return "unknown"
         for line in run.stdout.splitlines():
             stripped = line.strip()
-            if stripped:
+            if stripped and not stripped.startswith(("Warning:", "Usage:")):
                 return stripped
         return "unknown"
 
@@ -271,7 +301,10 @@ class JoernBackend(TaintBackend):
             # A killed parser can leave a partially written binary.
             await sandbox.write_work_file(".joern/building", "")
             check_result(
-                "joern-parse", await sandbox.exec(cmd, workdir="/work/.joern", timeout=timeout)
+                "joern-parse",
+                await sandbox.exec(
+                    cmd, workdir="/work/.joern", timeout=timeout, env=dict(_JOERN_ENV)
+                ),
             )
             check_result("Joern CPG", await sandbox.exec(["test", "-s", _CPG]))
             check_result("Joern build marker", await sandbox.exec(["rm", "/work/.joern/building"]))
@@ -317,6 +350,7 @@ class JoernBackend(TaintBackend):
             workdir="/work/.joern",
             timeout=timeout,
             max_output_bytes=REPORT_BYTES,
+            env=dict(_JOERN_ENV),
         )
         check_result("joern", run)
         _parse_output(run.stdout, result)

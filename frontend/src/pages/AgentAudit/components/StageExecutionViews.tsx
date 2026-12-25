@@ -37,6 +37,10 @@ import {
   ComposedAttackChainsSection,
   type CallChainItem,
 } from "./AttackPathGraph";
+import {
+  AttackSurfaceDriftPanel,
+  type DriftBaselineCandidate,
+} from "./AttackSurfaceDriftPanel";
 import { FindingsPanel } from "./FindingsPanel";
 import {
   extractVerificationTemplates,
@@ -1521,7 +1525,7 @@ export interface StageReportingViewProps {
   refreshFindings: () => void;
   projectId?: string;
   canVerify?: boolean;
-  baselineCandidates?: any[];
+  baselineCandidates?: DriftBaselineCandidate[];
   onSelectFinding: (id: string) => void;
 }
 
@@ -1707,6 +1711,16 @@ export function StageReportingView({
         />
       )}
 
+      {/* Multi-Run Attack Surface Drift Comparison */}
+      {(Boolean(baselineCandidates?.length) || Boolean(projectId)) && (
+        <AttackSurfaceDriftPanel
+          projectId={projectId}
+          task={task}
+          baselineCandidates={baselineCandidates}
+          defaultExpanded={Boolean(baselineCandidates?.length)}
+        />
+      )}
+
       {/* Embedded Full FindingsPanel */}
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-foreground">
@@ -1733,7 +1747,11 @@ export function StageReportingView({
             taskId={task.id}
             projectId={projectId ?? task.project_id}
             canVerify={canVerify}
-            baselineCandidates={baselineCandidates}
+            baselineCandidates={baselineCandidates?.map((candidate) => ({
+              id: candidate.id,
+              label: candidate.label ?? candidate.name ?? candidate.id.slice(0, 8),
+              createdAt: candidate.createdAt ?? candidate.created_at ?? null,
+            }))}
           />
         )}
       </section>

@@ -7,14 +7,16 @@ ShadowLens executes static analysis and verification tools inside isolated, offl
 Pull the prebuilt multi-arch images from GHCR and tag them locally so ShadowLens finds them immediately with zero fallback warnings:
 
 ```bash
-# Pull official base and JVM/Go sandbox images
+# Pull official base, JVM/Go, and Deep (Joern) sandbox images
 docker pull ghcr.io/lintsinghua/deepaudit-sandbox:latest
 docker pull ghcr.io/lintsinghua/deepaudit-sandbox:jvm-go-latest
+docker pull ghcr.io/lintsinghua/deepaudit-sandbox:deep-latest
 
 # Tag locally for SandboxImageRouter and legacy SANDBOX_IMAGE default
 docker tag ghcr.io/lintsinghua/deepaudit-sandbox:latest deepaudit/sandbox-base:latest
 docker tag ghcr.io/lintsinghua/deepaudit-sandbox:latest deepaudit/sandbox:latest
 docker tag ghcr.io/lintsinghua/deepaudit-sandbox:jvm-go-latest deepaudit/sandbox-jvm-go:latest
+docker tag ghcr.io/lintsinghua/deepaudit-sandbox:deep-latest deepaudit/sandbox-deep:latest
 ```
 
 | Profile | Local Tag | Tools Included |
@@ -26,7 +28,7 @@ docker tag ghcr.io/lintsinghua/deepaudit-sandbox:jvm-go-latest deepaudit/sandbox
 
 ## 2. Offline Verification (`--network none`)
 
-Verify both images work completely offline as the non-root `sandbox` user (`uid=1000`):
+Verify all pulled images work completely offline as the non-root `sandbox` user (`uid=1000`):
 
 ```bash
 # Verify base image offline
@@ -50,14 +52,25 @@ docker run --rm --network none deepaudit/sandbox-jvm-go:latest sh -ec '
   gopls version
   jdtls --help >/dev/null && echo JDTLS_OK
 '
+
+# Verify Deep (Joern + Zulu JDK 21) extension offline
+docker run --rm --network none deepaudit/sandbox-deep:latest sh -ec '
+  id
+  java -version
+  joern --help >/dev/null && echo JOERN_OK
+  joern-parse --help >/dev/null && echo JOERN_PARSE_OK
+  joern-parse --list-languages | head -n 20
+'
 ```
+
+> **Note (`noexec` tmpfs & Joern JNI)**: `PersistentSandbox` mounts `/tmp`, `/work`, and `/home/sandbox` as `noexec` tmpfs. `JoernBackend` sets `JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/var/tmp` and `TMPDIR=/var/tmp` so Joern's `flatgraph` (`zstd-jni`) and `jline-native` extract and load shared libraries cleanly inside offline containers on both `linux/amd64` and `linux/arm64`.
 
 Inspect exact local image IDs and GHCR `RepoDigests` for provenance checks:
 
 ```bash
 docker image inspect \
   --format '{{.RepoTags}} id={{.Id}} arch={{.Architecture}} digests={{.RepoDigests}}' \
-  deepaudit/sandbox-base:latest deepaudit/sandbox-jvm-go:latest
+  deepaudit/sandbox-base:latest deepaudit/sandbox-jvm-go:latest deepaudit/sandbox-deep:latest
 ```
 
 ## 3. Local & Mirror-Friendly Builds

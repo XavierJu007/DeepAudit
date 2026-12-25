@@ -423,6 +423,68 @@ _PRIMITIVE_LABEL_ZH: dict[str, str] = {
 }
 
 
+_RECON_CVE_PACKAGE_PRIMITIVES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "deserialization",
+        (
+            "pyyaml",
+            "snakeyaml",
+            "fastjson",
+            "jackson-databind",
+            "xstream",
+            "commons-collections",
+            "jsonpickle",
+            "js-yaml",
+            "serialize-javascript",
+        ),
+    ),
+    (
+        "code_exec_rce",
+        (
+            "log4j",
+            "spring-expression",
+            "ognl",
+            "vm2",
+            "jinja2",
+            "freemarker",
+            "handlebars",
+            "ejs",
+            "twig",
+            "commons-text",
+        ),
+    ),
+    (
+        "file_read_ssrf",
+        (
+            "axios",
+            "node-fetch",
+            "got",
+            "requests",
+            "urllib3",
+            "aiohttp",
+            "guzzle",
+            "xmldom",
+            "fast-xml-parser",
+            "lxml",
+        ),
+    ),
+    (
+        "auth_bypass",
+        (
+            "shiro",
+            "pyjwt",
+            "jsonwebtoken",
+            "python-jose",
+            "jwt-go",
+            "golang-jwt",
+            "nimbus-jose-jwt",
+            "spring-security",
+        ),
+    ),
+)
+_RECON_ANOMALY_KINDS = frozenset({"sibling_missing_authz", "horizontal_idor_candidate"})
+
+
 @dataclass(frozen=True)
 class _PreparedFinding:
     finding_id: str
@@ -436,6 +498,9 @@ class _PreparedFinding:
     dynamically_confirmed: bool
     evidence_refs: tuple[str, ...]
     assets: frozenset[str]
+    source_kind: str = "finding"
+    recon_kind: str | None = None
+    evidence_files: frozenset[str] = frozenset()
 
 
 def _as_dict(item: Any) -> dict[str, Any]:
@@ -736,6 +801,7 @@ def _deduplicate_findings(items: list[_PreparedFinding]) -> list[_PreparedFindin
     ranked = sorted(
         items,
         key=lambda f: (
+            -int(f.source_kind == "finding"),
             -int(f.dynamically_confirmed),
             -int(f.hard_gate_passed),
             -_SEVERITY_RANK.get(f.severity, 0),
@@ -748,6 +814,216 @@ def _deduplicate_findings(items: list[_PreparedFinding]) -> list[_PreparedFindin
             continue
         kept.append(item)
     return sorted(kept, key=lambda f: f.finding_id)
+
+
+def _parse_evidence_ref(raw_ref: Any) -> tuple[str | None, int | None]:
+    text = str(raw_ref or "").strip()
+    if not text:
+        return None, None
+    if ":" in text:
+        maybe_path, maybe_line = text.rsplit(":", 1)
+        if maybe_line.isdigit():
+            return _norm_path(maybe_path), int(maybe_line)
+    return _norm_path(text), None
+
+
+def _classify_cve_primitive(cve: Mapping[str, Any]) -> str | None:
+    package = str(cve.get("package") or "")
+    summary = str(cve.get("summary") or "")
+    blob = f"{package}\n{summary}"
+
+    for raw_cwe in cve.get("cwe_ids") or ():
+        cwe = _normalize_cwe(raw_cwe)
+        if not cwe:
+            continue
+        if cwe in _CWE_PRIMITIVE_MAP:
+            return _CWE_PRIMITIVE_MAP[cwe]
+        if cwe in _PATH_TRAVERSAL_CWES:
+            if _FILE_WRITE_HINT_RE.search(blob) and not _FILE_READ_HINT_RE.search(blob):
+                return "file_write"
+            return "file_read_ssrf"
+
+    for primitive, pattern in _KEYWORD_PRIMITIVE_RULES:
+        if pattern.search(blob):
+            return primitive
+
+    pkg_lower = package.lower()
+    for primitive, tokens in _RECON_CVE_PACKAGE_PRIMITIVES:
+        if any(tok in pkg_lower for tok in tokens):
+            return primitive
+    return None
+
+
+def _build_effective_route_matrix(
+    route_matrix: list[dict[str, Any]] | None,
+    recon_model: Mapping[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    if recon_model is None:
+        return route_matrix
+    merged: list[dict[str, Any]] = list(route_matrix or ())
+    seen: set[tuple[str, int, str]] = {
+        (_norm_path(r.get("file_path")) or "", int(r.get("line") or 0), str(r.get("path") or ""))
+        for r in merged
+        if isinstance(r, Mapping)
+    }
+
+    def _add_route(fp: Any, line: Any, path: Any, symbol: Any = "") -> None:
+        norm_fp = _norm_path(fp)
+        clean_path = str(path or "").strip()
+        if not norm_fp or not clean_path.startswith("/"):
+            return
+        ln = int(line or 0)
+        key = (norm_fp, ln, clean_path)
+        if key in seen:
+            return
+        seen.add(key)
+        merged.append(
+            {
+                "file_path": norm_fp,
+                "line": ln,
+                "path": clean_path,
+                "symbol": str(symbol or clean_path),
+            }
+        )
+
+    for ep in recon_model.get("entrypoints") or ():
+        if not isinstance(ep, Mapping) or ep.get("kind") != "route":
+            continue
+        sym = str(ep.get("symbol") or "")
+        path = sym.split(" ", 1)[1] if " " in sym else sym
+        _add_route(ep.get("file_path"), ep.get("line"), path, sym)
+
+    for bucket in ("route_anomalies", "business_logic_anomalies"):
+        for item in recon_model.get(bucket) or ():
+            if not isinstance(item, Mapping):
+                continue
+            _add_route(item.get("file_path"), item.get("line"), item.get("path"))
+
+    return merged or None
+
+
+def _prepare_recon_nodes(
+    recon_model: Mapping[str, Any],
+    effective_route_matrix: list[dict[str, Any]] | None,
+) -> list[_PreparedFinding]:
+    """Build read-only context nodes from reachable high/critical CVEs and authz/IDOR anomalies."""
+    nodes: list[_PreparedFinding] = []
+    seen_ids: set[str] = set()
+
+    # 1. Reachable high/critical CVEs with concrete file:line evidence.
+    for idx, raw_cve in enumerate(recon_model.get("dependency_cves") or (), 1):
+        if not isinstance(raw_cve, Mapping):
+            continue
+        if str(raw_cve.get("reachability") or "").strip().lower() != "reachable":
+            continue
+        sev = _norm_severity(raw_cve.get("severity"))
+        if sev not in {"high", "critical"}:
+            continue
+        primitive = _classify_cve_primitive(raw_cve)
+        if primitive is None:
+            continue
+
+        parsed_refs: list[tuple[str, int | None]] = []
+        for raw_ref in raw_cve.get("reachability_evidence") or ():
+            fp, ln = _parse_evidence_ref(raw_ref)
+            if fp:
+                parsed_refs.append((fp, ln))
+        if not parsed_refs:
+            continue
+
+        primary_fp, primary_ln = parsed_refs[0]
+        ev_refs = tuple(
+            dict.fromkeys(f"{fp}:{ln}" if ln is not None else fp for fp, ln in parsed_refs)
+        )
+        ev_files = frozenset(fp for fp, _ in parsed_refs)
+        cve_id = str(raw_cve.get("id") or f"cve-{idx}").strip()
+        pkg = str(raw_cve.get("package") or "dependency").strip()
+        fid = f"sca:{cve_id}"
+        if fid in seen_ids:
+            fid = f"sca:{cve_id}:{idx}"
+        seen_ids.add(fid)
+
+        summary = str(raw_cve.get("summary") or "")
+        reason = str(raw_cve.get("reachability_reason") or "")
+        synthetic = {
+            "title": f"Reachable {cve_id} in {pkg}",
+            "summary": f"{summary}\n{reason}".strip(),
+            "file_path": primary_fp,
+            "line_start": primary_ln,
+            "evidence_chain": [
+                {"file_path": fp, "line_start": ln} for fp, ln in parsed_refs if ln is not None
+            ],
+        }
+        assets = extract_shared_assets(synthetic, route_matrix=effective_route_matrix)
+        nodes.append(
+            _PreparedFinding(
+                finding_id=fid,
+                title=f"Reachable {cve_id} ({pkg})",
+                primitive=primitive,
+                severity=sev,
+                file_path=primary_fp,
+                line_start=primary_ln,
+                line_end=primary_ln,
+                hard_gate_passed=False,
+                dynamically_confirmed=False,
+                evidence_refs=ev_refs,
+                assets=frozenset(assets),
+                source_kind="recon_cve",
+                recon_kind="reachable_cve",
+                evidence_files=ev_files,
+            )
+        )
+
+    # 2. Sibling missing-authz and horizontal IDOR anomalies.
+    for idx, raw_anom in enumerate(recon_model.get("business_logic_anomalies") or (), 1):
+        if not isinstance(raw_anom, Mapping):
+            continue
+        kind = str(raw_anom.get("kind") or "").strip().lower()
+        if kind not in _RECON_ANOMALY_KINDS:
+            continue
+        fp = _norm_path(raw_anom.get("file_path"))
+        if not fp:
+            continue
+        ln = int(raw_anom["line"]) if raw_anom.get("line") is not None else None
+        aid = str(raw_anom.get("anomaly_id") or f"bla-{idx:03d}").strip()
+        fid = f"recon:{aid}"
+        if fid in seen_ids:
+            fid = f"recon:{aid}:{idx}"
+        seen_ids.add(fid)
+
+        method = str(raw_anom.get("method") or "ANY").upper()
+        route_path = str(raw_anom.get("path") or "").strip()
+        evidence = str(raw_anom.get("evidence") or "")
+        synthetic = {
+            "title": f"{kind} on {method} {route_path}".strip(),
+            "summary": f"{method} {route_path}\n{evidence}".strip(),
+            "file_path": fp,
+            "line_start": ln,
+        }
+        assets = extract_shared_assets(synthetic, route_matrix=effective_route_matrix)
+        if prefix := _normalize_route_prefix(route_path):
+            assets.add(prefix)
+        ev_refs = (f"{fp}:{ln}",) if ln is not None else (fp,)
+        nodes.append(
+            _PreparedFinding(
+                finding_id=fid,
+                title=f"{kind}: {method} {route_path}".strip(),
+                primitive="auth_bypass",
+                severity=_norm_severity(raw_anom.get("severity") or "medium"),
+                file_path=fp,
+                line_start=ln,
+                line_end=ln,
+                hard_gate_passed=False,
+                dynamically_confirmed=False,
+                evidence_refs=ev_refs,
+                assets=frozenset(assets),
+                source_kind="recon_anomaly",
+                recon_kind=kind,
+                evidence_files=frozenset({fp}),
+            )
+        )
+
+    return nodes
 
 
 def _compute_composite_severity(
@@ -802,6 +1078,44 @@ def _build_chain_text(
                 f"Constituent finding(s) {joined} have not all passed static hard-gate validation."
             )
 
+    has_recon = any(n.source_kind != "finding" for n in nodes)
+    has_real_finding = any(n.source_kind == "finding" for n in nodes)
+    idor_nodes = [n.finding_id for n in nodes if n.recon_kind == "horizontal_idor_candidate"]
+    recon_nodes = [n.finding_id for n in nodes if n.source_kind != "finding"]
+
+    if chain_confidence == "candidate":
+        if idor_nodes:
+            joined = ", ".join(idor_nodes)
+            if zh:
+                assumptions.append(
+                    f"节点 {joined} 为基于静态启发式的水平越权候选（horizontal_idor_candidate），"
+                    "需人工确认下游服务或中间件是否已实施对象归属/租户隔离校验。"
+                )
+            else:
+                assumptions.append(
+                    f"Node(s) {joined} are static horizontal_idor_candidate heuristics; "
+                    "verify that downstream services or middleware do not enforce object ownership."
+                )
+        if has_recon and not has_real_finding:
+            joined = ", ".join(recon_nodes)
+            if zh:
+                assumptions.append(
+                    f"该链条仅由 Phase 0 静态侦察上下文（{joined}）关联构成，尚未经端到端漏洞验证确认。"
+                )
+            else:
+                assumptions.append(
+                    f"This chain correlates Phase 0 static recon context ({joined}) without an "
+                    "end-to-end verified finding; runtime exploitability must be confirmed."
+                )
+        if not assumptions:
+            if zh:
+                assumptions.append("链条包含静态侦察推断节点，跨步骤可达性与利用前置条件仍需验证。")
+            else:
+                assumptions.append(
+                    "Chain incorporates static recon context; cross-step exploitability and "
+                    "runtime preconditions must be verified."
+                )
+
     step_phrases = [f"{n.finding_id} ({n.title})" if n.title else n.finding_id for n in nodes]
     if zh:
         chain_desc = " -> ".join(step_phrases)
@@ -811,14 +1125,20 @@ def _build_chain_text(
                 f"且相邻步骤通过共享资产（{', '.join(shared_assets)}）建立确定性关联。"
             )
         elif chain_confidence == "supported":
-            narrative = (
-                f"静态证据支撑的组合攻击链：{chain_desc}。所有节点均通过硬门控校验，"
-                f"且相邻步骤共享上下文资产（{', '.join(shared_assets)}）。"
-            )
+            if has_recon:
+                narrative = (
+                    f"静态证据支撑的组合攻击链（含 Phase 0 可达组件/鉴权异常上下文）：{chain_desc}。"
+                    f"相邻步骤共享确定性上下文资产（{', '.join(shared_assets)}）。"
+                )
+            else:
+                narrative = (
+                    f"静态证据支撑的组合攻击链：{chain_desc}。所有节点均通过硬门控校验，"
+                    f"且相邻步骤共享上下文资产（{', '.join(shared_assets)}）。"
+                )
         else:
             narrative = (
                 f"候选能力组合链（待验证）：{chain_desc}。各节点在能力原语上可衔接，"
-                "但缺少跨步骤共享资产证据，仅作为人工复核优先级线索。"
+                "但存在未完全证实的关联或侦察假设，仅作为人工复核优先级线索。"
             )
     else:
         chain_desc = " -> ".join(step_phrases)
@@ -828,15 +1148,22 @@ def _build_chain_text(
                 f"dynamically verified and every adjacent hop is linked by shared assets ({', '.join(shared_assets)})."
             )
         elif chain_confidence == "supported":
-            narrative = (
-                f"Statically supported multi-hop attack chain: {chain_desc}. All constituent findings "
-                f"passed hard-gate grounding and every adjacent hop shares deterministic assets ({', '.join(shared_assets)})."
-            )
+            if has_recon:
+                narrative = (
+                    f"Statically supported multi-hop attack chain (with grounded Phase 0 recon context): "
+                    f"{chain_desc}. Every adjacent hop shares deterministic module/route/file evidence "
+                    f"({', '.join(shared_assets)})."
+                )
+            else:
+                narrative = (
+                    f"Statically supported multi-hop attack chain: {chain_desc}. All constituent findings "
+                    f"passed hard-gate grounding and every adjacent hop shares deterministic assets ({', '.join(shared_assets)})."
+                )
         else:
             narrative = (
                 f"Candidate capability-compatible chain (unproven linkage): {chain_desc}. "
                 "Steps match producer-to-consumer capability transitions within the same repository "
-                "but lack shared-asset linkage across every hop."
+                "but retain unproven linkage or static recon assumptions."
             )
     return title, narrative, assumptions
 
@@ -845,15 +1172,20 @@ def compose_attack_chains(
     findings: Iterable[Any],
     *,
     route_matrix: list[dict[str, Any]] | None = None,
+    recon_model: dict[str, Any] | None = None,
     output_language: str | None = None,
     max_chains: int = 12,
 ) -> list[dict[str, Any]]:
     """Deterministically compose 2-to-3-hop cross-finding attack chains.
 
-    Accepts CandidateFinding models or plain dicts. Never mutates input items.
+    Accepts CandidateFinding models or plain dicts, plus optional ``recon_model``
+    context (reachable high/critical CVEs and sibling authz / IDOR anomalies).
+    Never mutates input items or finding severities.
     """
     if max_chains <= 0:
         return []
+
+    effective_route_matrix = _build_effective_route_matrix(route_matrix, recon_model)
 
     prepared: list[_PreparedFinding] = []
     for raw_item in findings:
@@ -869,27 +1201,35 @@ def compose_attack_chains(
         steps = _evidence_steps(data)
         tier = str(data.get("verification_tier") or "unverified").strip().lower()
         v_status = str(data.get("verification_status") or "").strip().lower()
+        fp = _norm_path(data.get("file_path"))
+        ev_files = {p for p in (fp, *(_norm_path(st.get("file_path")) for st in steps)) if p}
         prepared.append(
             _PreparedFinding(
                 finding_id=fid,
                 title=str(data.get("title") or fid),
                 primitive=primitive,
                 severity=_norm_severity(data.get("severity")),
-                file_path=_norm_path(data.get("file_path")),
+                file_path=fp,
                 line_start=int(data["line_start"]) if data.get("line_start") is not None else None,
                 line_end=int(data["line_end"]) if data.get("line_end") is not None else None,
                 hard_gate_passed=bool(data.get("hard_gate_passed")),
                 dynamically_confirmed=(tier in _DYNAMIC_TIERS and v_status == "confirmed"),
                 evidence_refs=_evidence_refs(data, steps),
-                assets=frozenset(extract_shared_assets(data, route_matrix=route_matrix)),
+                assets=frozenset(extract_shared_assets(data, route_matrix=effective_route_matrix)),
+                source_kind="finding",
+                recon_kind=None,
+                evidence_files=frozenset(ev_files),
             )
         )
+
+    if isinstance(recon_model, Mapping):
+        prepared.extend(_prepare_recon_nodes(recon_model, effective_route_matrix))
 
     nodes = _deduplicate_findings(prepared)
     if len(nodes) < 2:
         return []
 
-    # Build directed capability-compatible edges between distinct non-duplicate findings.
+    # Build directed capability-compatible edges between distinct non-duplicate nodes.
     outgoing: dict[str, list[tuple[_PreparedFinding, frozenset[str]]]] = {
         n.finding_id: [] for n in nodes
     }
@@ -900,7 +1240,16 @@ def compose_attack_chains(
         for dst in nodes:
             if dst.primitive not in allowed or _is_same_location(src, dst):
                 continue
-            outgoing[src.finding_id].append((dst, src.assets & dst.assets))
+            shared = src.assets & dst.assets
+            involves_recon = src.source_kind != "finding" or dst.source_kind != "finding"
+            if involves_recon:
+                shared_files = src.evidence_files & dst.evidence_files
+                if shared_files:
+                    shared = shared | shared_files
+                # Recon context nodes participate ONLY when deterministic module/route/file evidence overlaps.
+                if not shared:
+                    continue
+            outgoing[src.finding_id].append((dst, shared))
 
     def _evaluate(
         chain_nodes: tuple[_PreparedFinding, ...],
@@ -912,17 +1261,46 @@ def compose_attack_chains(
             for i, shared in enumerate(pair_shared)
             if not shared
         ]
-        all_dynamic = all(n.dynamically_confirmed for n in chain_nodes)
-        all_hard_gate = all(n.hard_gate_passed for n in chain_nodes)
-        if all_linked and all_dynamic:
-            confidence = "confirmed"
-            ungrounded: list[str] = []
-        elif all_linked and all_hard_gate:
-            confidence = "supported"
-            ungrounded = []
+        has_recon = any(n.source_kind != "finding" for n in chain_nodes)
+        if not has_recon:
+            all_dynamic = all(n.dynamically_confirmed for n in chain_nodes)
+            all_hard_gate = all(n.hard_gate_passed for n in chain_nodes)
+            if all_linked and all_dynamic:
+                confidence = "confirmed"
+                ungrounded: list[str] = []
+            elif all_linked and all_hard_gate:
+                confidence = "supported"
+                ungrounded = []
+            else:
+                confidence = "candidate"
+                ungrounded = [n.finding_id for n in chain_nodes if not n.hard_gate_passed]
         else:
-            confidence = "candidate"
-            ungrounded = [n.finding_id for n in chain_nodes if not n.hard_gate_passed]
+            has_real_finding = any(n.source_kind == "finding" for n in chain_nodes)
+            all_real_hard_gate = all(
+                n.hard_gate_passed for n in chain_nodes if n.source_kind == "finding"
+            )
+            all_recon_grounded = all(
+                bool(n.evidence_refs) for n in chain_nodes if n.source_kind != "finding"
+            )
+            has_heuristic_idor = any(
+                n.recon_kind == "horizontal_idor_candidate" for n in chain_nodes
+            )
+            if (
+                all_linked
+                and has_real_finding
+                and all_real_hard_gate
+                and all_recon_grounded
+                and not has_heuristic_idor
+            ):
+                confidence = "supported"
+                ungrounded = []
+            else:
+                confidence = "candidate"
+                ungrounded = [
+                    n.finding_id
+                    for n in chain_nodes
+                    if n.source_kind == "finding" and not n.hard_gate_passed
+                ]
         merged_shared = sorted(set().union(*pair_shared)) if pair_shared else []
         return confidence, merged_shared, unlinked, ungrounded
 
@@ -1007,6 +1385,7 @@ def compose_attack_chains(
                         "file_path": n.file_path,
                         "line_start": n.line_start,
                         "evidence_refs": list(n.evidence_refs),
+                        **({"source_kind": n.source_kind} if n.source_kind != "finding" else {}),
                     }
                     for idx, n in enumerate(chain_nodes, 1)
                 ],

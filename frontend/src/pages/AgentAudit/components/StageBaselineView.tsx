@@ -43,19 +43,63 @@ interface ReconOfflineHitLike {
   file_path?: string;
 }
 
+type ReachabilityStatus = "reachable" | "imported_only" | "unreachable";
+
+interface DependencyCveLike {
+  id?: string;
+  ecosystem?: string;
+  package?: string;
+  installed_version?: string;
+  fixed_version?: string;
+  severity?: string;
+  cvss?: number | null;
+  cwe_ids?: string[];
+  manifest_path?: string;
+  summary?: string;
+  reachability?: string;
+  reachability_evidence?: string[];
+  reachability_reason?: string;
+}
+
+interface BusinessLogicAnomalyLike {
+  anomaly_id?: string;
+  kind?: string;
+  severity?: string;
+  method?: string;
+  path?: string;
+  file_path?: string;
+  line?: number;
+  peer_protected_ratio?: number | null;
+  evidence?: string;
+  cwe_id?: string;
+}
+
+interface ReconSummaryLike {
+  files_indexed?: number;
+  entrypoints_count?: number;
+  routes_count?: number;
+  offline_hits_count?: number;
+  candidate_paths_count?: number;
+  reachable_cves_count?: number;
+  imported_only_cves_count?: number;
+  unreachable_cves_count?: number;
+  business_logic_anomalies_count?: number;
+}
+
 interface ReconModelLike {
   languages?: string[];
   frameworks?: string[];
-  summary?: {
-    files_indexed?: number;
-    entrypoints_count?: number;
-    routes_count?: number;
-    offline_hits_count?: number;
-    candidate_paths_count?: number;
-  };
+  summary?: ReconSummaryLike;
   offline_hits?: ReconOfflineHitLike[];
   route_anomalies?: Array<{ file_path?: string }>;
   candidate_paths?: Array<{ file_path?: string; sink_file?: string; pattern_id?: string }>;
+  dependency_cves?: DependencyCveLike[];
+  business_logic_anomalies?: BusinessLogicAnomalyLike[];
+}
+
+function asObjectRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
 }
 
 function asScanBreakdown(value: unknown): ScanBreakdownLike | null {
@@ -67,6 +111,75 @@ function asReconModel(value: unknown): ReconModelLike | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as ReconModelLike;
 }
+
+function asDependencyCves(value: unknown): DependencyCveLike[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (item): item is DependencyCveLike =>
+      Boolean(item) && typeof item === "object" && !Array.isArray(item),
+  );
+}
+
+function asBusinessLogicAnomalies(value: unknown): BusinessLogicAnomalyLike[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (item): item is BusinessLogicAnomalyLike =>
+      Boolean(item) && typeof item === "object" && !Array.isArray(item),
+  );
+}
+
+function normalizeReachability(value: unknown): ReachabilityStatus | null {
+  if (typeof value !== "string") return null;
+  const norm = value.trim().toLowerCase();
+  if (norm === "reachable" || norm === "imported_only" || norm === "unreachable") {
+    return norm;
+  }
+  return null;
+}
+
+function readSummaryCount(
+  key: keyof ReconSummaryLike,
+  ...sources: Array<Record<string, unknown> | ReconSummaryLike | null | undefined>
+): number | null {
+  for (const src of sources) {
+    if (!src || typeof src !== "object") continue;
+    const raw = (src as Record<string, unknown>)[key];
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return Math.floor(raw);
+    }
+  }
+  return null;
+}
+
+const REACHABILITY_RANK: Record<ReachabilityStatus, number> = {
+  reachable: 0,
+  imported_only: 1,
+  unreachable: 2,
+};
+
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  info: 4,
+};
+
+const SEVERITY_DOT_CLASS: Record<string, string> = {
+  critical: "bg-severity-critical",
+  high: "bg-severity-high",
+  medium: "bg-severity-medium",
+  low: "bg-severity-low",
+  info: "bg-severity-info",
+};
+
+const SEVERITY_TEXT_CLASS: Record<string, string> = {
+  critical: "text-severity-critical",
+  high: "text-severity-high",
+  medium: "text-severity-medium",
+  low: "text-severity-low",
+  info: "text-severity-info",
+};
 
 function looksLikeSourceFilePath(value: string): boolean {
   const trimmed = value.trim();
@@ -85,6 +198,8 @@ function dirOfPath(rawPath: string): string {
 
 const DEFAULT_RULE_ROWS = 10;
 const DEFAULT_BAR_ROWS = 6;
+const DEFAULT_SCA_ROWS = 6;
+const DEFAULT_BIZLOGIC_ROWS = 6;
 
 export interface StageBaselineViewProps {
   task: AgentTask;
@@ -106,6 +221,9 @@ export function StageBaselineView({
   const [expandRules, setExpandRules] = useState(false);
   const [expandOps, setExpandOps] = useState(false);
   const [expandDirs, setExpandDirs] = useState(false);
+  const [expandScaList, setExpandScaList] = useState(true);
+  const [showAllSca, setShowAllSca] = useState(false);
+  const [expandBizLogic, setExpandBizLogic] = useState(false);
 
   const scanBreakdown = useMemo(
     () => asScanBreakdown(task.repo_stats?.scan_breakdown),
@@ -366,6 +484,80 @@ export function StageBaselineView({
     const fws = Array.isArray(reconModel?.frameworks) ? reconModel.frameworks : [];
     return [...langs, ...fws].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
   }, [reconModel?.languages, reconModel?.frameworks]);
+
+  // 5. Reachable SCA (defensively reads repo_stats.dependency_cves or recon_model.dependency_cves)
+  const dependencyCves = useMemo<DependencyCveLike[]>(() => {
+    const topLevel = asDependencyCves(task.repo_stats?.dependency_cves);
+    const nested = asDependencyCves(reconModel?.dependency_cves);
+    const source = topLevel.length > 0 ? topLevel : nested;
+    return [...source].sort((a, b) => {
+      const ra = normalizeReachability(a.reachability);
+      const rb = normalizeReachability(b.reachability);
+      const rDiff = (ra ? REACHABILITY_RANK[ra] : 3) - (rb ? REACHABILITY_RANK[rb] : 3);
+      if (rDiff !== 0) return rDiff;
+      const sa = SEVERITY_RANK[(a.severity || "info").toLowerCase()] ?? 4;
+      const sb = SEVERITY_RANK[(b.severity || "info").toLowerCase()] ?? 4;
+      if (sa !== sb) return sa - sb;
+      return (a.id || "").localeCompare(b.id || "");
+    });
+  }, [task.repo_stats, reconModel?.dependency_cves]);
+
+  const scaSummary = useMemo(() => {
+    const topSummary = asObjectRecord(task.repo_stats?.summary);
+    const reconSummary = reconModel?.summary;
+    let arrReachable = 0;
+    let arrImported = 0;
+    let arrUnreachable = 0;
+    for (const cve of dependencyCves) {
+      const status = normalizeReachability(cve.reachability);
+      if (status === "reachable") arrReachable += 1;
+      else if (status === "imported_only") arrImported += 1;
+      else if (status === "unreachable") arrUnreachable += 1;
+    }
+    const reachable =
+      readSummaryCount("reachable_cves_count", reconSummary, topSummary, task.repo_stats) ??
+      arrReachable;
+    const importedOnly =
+      readSummaryCount("imported_only_cves_count", reconSummary, topSummary, task.repo_stats) ??
+      arrImported;
+    const unreachable =
+      readSummaryCount("unreachable_cves_count", reconSummary, topSummary, task.repo_stats) ??
+      arrUnreachable;
+    const total = Math.max(dependencyCves.length, reachable + importedOnly + unreachable);
+    return { reachable, importedOnly, unreachable, total };
+  }, [dependencyCves, reconModel?.summary, task.repo_stats]);
+
+  // 6. Business Logic / IDOR Anomalies
+  const businessLogicAnomalies = useMemo<BusinessLogicAnomalyLike[]>(() => {
+    const topLevel = asBusinessLogicAnomalies(task.repo_stats?.business_logic_anomalies);
+    const nested = asBusinessLogicAnomalies(reconModel?.business_logic_anomalies);
+    const source = topLevel.length > 0 ? topLevel : nested;
+    return [...source].sort((a, b) => {
+      const sa = SEVERITY_RANK[(a.severity || "medium").toLowerCase()] ?? 4;
+      const sb = SEVERITY_RANK[(b.severity || "medium").toLowerCase()] ?? 4;
+      if (sa !== sb) return sa - sb;
+      return (a.file_path || "").localeCompare(b.file_path || "") || (a.line ?? 0) - (b.line ?? 0);
+    });
+  }, [task.repo_stats, reconModel?.business_logic_anomalies]);
+
+  const businessLogicTotal = useMemo(() => {
+    const topSummary = asObjectRecord(task.repo_stats?.summary);
+    const fromSummary = readSummaryCount(
+      "business_logic_anomalies_count",
+      reconModel?.summary,
+      topSummary,
+      task.repo_stats,
+    );
+    return Math.max(businessLogicAnomalies.length, fromSummary ?? 0);
+  }, [businessLogicAnomalies.length, reconModel?.summary, task.repo_stats]);
+
+  const visibleCves = showAllSca ? dependencyCves : dependencyCves.slice(0, DEFAULT_SCA_ROWS);
+  const hiddenCvesCount = Math.max(0, dependencyCves.length - visibleCves.length);
+
+  const visibleAnomalies = expandBizLogic
+    ? businessLogicAnomalies
+    : businessLogicAnomalies.slice(0, DEFAULT_BIZLOGIC_ROWS);
+  const hiddenAnomaliesCount = Math.max(0, businessLogicAnomalies.length - visibleAnomalies.length);
 
   const visibleRules = expandRules ? signalRules : signalRules.slice(0, DEFAULT_RULE_ROWS);
   const hiddenRulesCount = Math.max(0, signalRules.length - visibleRules.length);
@@ -746,6 +938,398 @@ export function StageBaselineView({
           )}
         </section>
       </div>
+
+      {/* Reachable SCA Summary & Expandable CVE List */}
+      {scaSummary.total > 0 && (
+        <section
+          aria-label={translate("agent:stageBaselineScaTitle", {
+            defaultValue: "可达依赖漏洞 (Reachable SCA)",
+          })}
+          className="space-y-3 border-t border-border/50 pt-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                {translate("agent:stageBaselineScaTitle", {
+                  defaultValue: "可达依赖漏洞 (Reachable SCA)",
+                })}
+              </h3>
+              <span
+                data-sca-summary=""
+                className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs tabular-nums"
+              >
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5",
+                    scaSummary.reachable > 0
+                      ? "font-semibold text-severity-critical"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      scaSummary.reachable > 0 ? "bg-severity-critical" : "bg-muted-foreground/40",
+                    )}
+                  />
+                  {translate("agent:stageBaselineScaReachable", { defaultValue: "可达" })}{" "}
+                  {scaSummary.reachable}
+                </span>
+                <span aria-hidden="true" className="text-border-strong">
+                  ·
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5",
+                    scaSummary.importedOnly > 0
+                      ? "font-medium text-warning"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      scaSummary.importedOnly > 0 ? "bg-warning" : "bg-muted-foreground/40",
+                    )}
+                  />
+                  {translate("agent:stageBaselineScaImportedOnly", { defaultValue: "仅导入" })}{" "}
+                  {scaSummary.importedOnly}
+                </span>
+                <span aria-hidden="true" className="text-border-strong">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                  <span aria-hidden="true" className="size-1.5 rounded-full bg-muted-foreground/45" />
+                  {translate("agent:stageBaselineScaUnreachable", { defaultValue: "未调用" })}{" "}
+                  {scaSummary.unreachable}
+                </span>
+              </span>
+            </div>
+
+            {dependencyCves.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={expandScaList}
+                onClick={() => setExpandScaList((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <span>
+                  {expandScaList
+                    ? translate("agent:stageBaselineScaCollapseList", {
+                        defaultValue: "收起依赖 CVE 明细",
+                      })
+                    : translate("agent:stageBaselineScaExpandList", {
+                        count: dependencyCves.length,
+                        defaultValue: "展开依赖 CVE 明细 ({{count}})",
+                      })}
+                </span>
+                <ChevronDown
+                  className={cn("size-3.5 transition-transform", expandScaList && "rotate-180")}
+                />
+              </button>
+            )}
+          </div>
+
+          {expandScaList && dependencyCves.length > 0 && (
+            <>
+              <ul className="divide-y divide-border/40 border-y border-border/60 text-xs">
+                {visibleCves.map((cve, idx) => {
+                  const status = normalizeReachability(cve.reachability);
+                  const sev = (cve.severity || "medium").toLowerCase();
+                  const evidenceList = Array.isArray(cve.reachability_evidence)
+                    ? cve.reachability_evidence.filter(
+                        (item): item is string => typeof item === "string" && item.trim().length > 0,
+                      )
+                    : [];
+                  const statusMeta =
+                    status === "reachable"
+                      ? {
+                          label: translate("agent:stageBaselineScaReachable", {
+                            defaultValue: "可达",
+                          }),
+                          dot: "bg-severity-critical",
+                          text: "font-semibold text-severity-critical",
+                        }
+                      : status === "imported_only"
+                        ? {
+                            label: translate("agent:stageBaselineScaImportedOnly", {
+                              defaultValue: "仅导入",
+                            }),
+                            dot: "bg-warning",
+                            text: "font-medium text-warning",
+                          }
+                        : status === "unreachable"
+                          ? {
+                              label: translate("agent:stageBaselineScaUnreachable", {
+                                defaultValue: "未调用",
+                              }),
+                              dot: "bg-muted-foreground/45",
+                              text: "text-muted-foreground",
+                            }
+                          : {
+                              label: translate("agent:stageBaselineScaUnknown", {
+                                defaultValue: "未分类",
+                              }),
+                              dot: "bg-muted-foreground/35",
+                              text: "text-muted-foreground",
+                            };
+
+                  return (
+                    <li
+                      key={`${cve.id || "cve"}-${cve.package || idx}-${idx}`}
+                      data-reachability={status ?? "unknown"}
+                      className="space-y-1.5 py-2.5 transition-colors hover:bg-surface-hover/40"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                          <span
+                            className={cn(
+                              "inline-flex shrink-0 items-center gap-1.5 text-[11px]",
+                              statusMeta.text,
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn("size-1.5 rounded-full", statusMeta.dot)}
+                            />
+                            {statusMeta.label}
+                          </span>
+                          <span
+                            className={cn(
+                              "inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold uppercase",
+                              SEVERITY_TEXT_CLASS[sev] ?? SEVERITY_TEXT_CLASS.info,
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "size-1.5 rounded-full",
+                                SEVERITY_DOT_CLASS[sev] ?? SEVERITY_DOT_CLASS.info,
+                              )}
+                            />
+                            {sev}
+                          </span>
+                          <span className="font-mono font-semibold text-primary">
+                            {cve.id || "—"}
+                          </span>
+                          <span className="break-all font-mono text-foreground">
+                            {cve.package || "—"}
+                            {cve.installed_version ? `@${cve.installed_version}` : ""}
+                          </span>
+                          {cve.fixed_version && (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {translate("agent:reconFixedVersion", {
+                                version: cve.fixed_version,
+                                defaultValue: "修复版本 {{version}}",
+                              })}
+                            </span>
+                          )}
+                        </div>
+                        {cve.manifest_path && (
+                          <span className="break-all font-mono text-[11px] text-muted-foreground">
+                            {cve.manifest_path}
+                          </span>
+                        )}
+                      </div>
+
+                      {cve.reachability_reason && (
+                        <p className="pl-3 text-[11px] text-muted-foreground">
+                          {cve.reachability_reason}
+                        </p>
+                      )}
+
+                      {evidenceList.length > 0 && (
+                        <div className="ml-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-l-2 border-border/60 pl-2.5 font-mono text-[11px] text-foreground/85">
+                          <span className="font-sans text-muted-foreground">
+                            {translate("agent:stageBaselineScaEvidenceHeading", {
+                              defaultValue: "可达性证据",
+                            })}
+                            :
+                          </span>
+                          {evidenceList.map((ref, refIdx) => (
+                            <span key={`${ref}-${refIdx}`} className="break-all">
+                              {ref}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {(hiddenCvesCount > 0 || (showAllSca && dependencyCves.length > DEFAULT_SCA_ROWS)) && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllSca((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <span>
+                    {showAllSca
+                      ? translate("agent:stageCollapseList", { defaultValue: "收起" })
+                      : translate("agent:stageExpandRemaining", {
+                          count: hiddenCvesCount,
+                          defaultValue: "展开其余 {{count}} 项",
+                        })}
+                  </span>
+                  <ChevronDown
+                    className={cn("size-3.5 transition-transform", showAllSca && "rotate-180")}
+                  />
+                </button>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {/* Business Logic / IDOR Anomalies */}
+      {businessLogicAnomalies.length > 0 && (
+        <section
+          aria-label={translate("agent:stageBaselineBizLogicTitle", {
+            defaultValue: "业务逻辑与越权异常",
+          })}
+          className="space-y-3 border-t border-border/50 pt-5"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="text-sm font-semibold text-foreground">
+              {translate("agent:stageBaselineBizLogicTitle", {
+                defaultValue: "业务逻辑与越权异常",
+              })}
+            </h3>
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              {translate("agent:stageBaselineBizLogicCount", {
+                count: businessLogicTotal,
+                defaultValue: "{{count}} 项异常",
+              })}
+            </span>
+          </div>
+
+          <ul className="divide-y divide-border/40 border-y border-border/60 text-xs">
+            {visibleAnomalies.map((item, idx) => {
+              const sev = (item.severity || "medium").toLowerCase();
+              const kind = (item.kind || "").trim().toLowerCase();
+              const kindMeta =
+                kind === "sibling_missing_authz"
+                  ? {
+                      label: translate("agent:stageBaselineBizLogicKindSibling", {
+                        defaultValue: "同控制器缺失鉴权",
+                      }),
+                      tone: "text-severity-high",
+                    }
+                  : kind === "horizontal_idor_candidate"
+                    ? {
+                        label: translate("agent:stageBaselineBizLogicKindIdor", {
+                          defaultValue: "水平越权候选 (IDOR)",
+                        }),
+                        tone: "text-severity-critical",
+                      }
+                    : kind === "workflow_guard_missing"
+                      ? {
+                          label: translate("agent:stageBaselineBizLogicKindWorkflow", {
+                            defaultValue: "状态流转守卫缺失",
+                          }),
+                          tone: "text-warning",
+                        }
+                      : {
+                          label: item.kind || "anomaly",
+                          tone: "text-foreground",
+                        };
+
+              const peerPct =
+                typeof item.peer_protected_ratio === "number" &&
+                Number.isFinite(item.peer_protected_ratio)
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        item.peer_protected_ratio <= 1
+                          ? Math.round(item.peer_protected_ratio * 100)
+                          : Math.round(item.peer_protected_ratio),
+                      ),
+                    )
+                  : null;
+              const loc = item.file_path
+                ? typeof item.line === "number" && item.line > 0
+                  ? `${item.file_path}:${item.line}`
+                  : item.file_path
+                : "";
+
+              return (
+                <li
+                  key={item.anomaly_id || `${kind}-${item.file_path || idx}-${item.line || idx}`}
+                  data-anomaly-kind={kind || "unknown"}
+                  className="space-y-1 py-2.5 transition-colors hover:bg-surface-hover/40"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          SEVERITY_DOT_CLASS[sev] ?? SEVERITY_DOT_CLASS.medium,
+                        )}
+                      />
+                      <span className={cn("font-medium", kindMeta.tone)}>{kindMeta.label}</span>
+                      {(item.method || item.path) && (
+                        <span className="break-all font-mono font-semibold text-foreground">
+                          {[item.method?.toUpperCase(), item.path].filter(Boolean).join(" ")}
+                        </span>
+                      )}
+                      {peerPct !== null && (
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {translate("agent:stageBaselineBizLogicPeerRatio", {
+                            pct: peerPct,
+                            defaultValue: "同文件受保护 {{pct}}%",
+                          })}
+                        </span>
+                      )}
+                      {item.cwe_id && (
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {item.cwe_id}
+                        </span>
+                      )}
+                    </div>
+                    {loc && (
+                      <span className="break-all font-mono text-[11px] text-muted-foreground">
+                        {loc}
+                      </span>
+                    )}
+                  </div>
+
+                  {item.evidence && (
+                    <p className="pl-3.5 text-xs leading-relaxed text-muted-foreground">
+                      {item.evidence}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+
+          {(hiddenAnomaliesCount > 0 ||
+            (expandBizLogic && businessLogicAnomalies.length > DEFAULT_BIZLOGIC_ROWS)) && (
+            <button
+              type="button"
+              onClick={() => setExpandBizLogic((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <span>
+                {expandBizLogic
+                  ? translate("agent:stageCollapseList", { defaultValue: "收起" })
+                  : translate("agent:stageExpandRemaining", {
+                      count: hiddenAnomaliesCount,
+                      defaultValue: "展开其余 {{count}} 项",
+                    })}
+              </span>
+              <ChevronDown
+                className={cn("size-3.5 transition-transform", expandBizLogic && "rotate-180")}
+              />
+            </button>
+          )}
+        </section>
+      )}
     </div>
   );
 }
