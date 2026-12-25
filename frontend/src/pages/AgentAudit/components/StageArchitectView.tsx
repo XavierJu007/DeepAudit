@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowUpRight, ChevronDown, Info, ShieldCheck } from "lucide-react";
 import type { AgentTask, AuditBlackboardNote, AuditSlice } from "@/shared/api/agentTasks";
+import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { locationLabel, statusLabels } from "../workbench";
@@ -144,11 +145,107 @@ function controlStatusTone(status?: string): { dot: string; text: string } {
   return { dot: "bg-muted-foreground/60", text: "text-muted-foreground" };
 }
 
+function parseFileLineRef(raw: string): SourceLocationTarget | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+  if (match) {
+    const filePath = match[1].trim();
+    const lineStart = Number.parseInt(match[2], 10);
+    const lineEnd = match[3] ? Number.parseInt(match[3], 10) : lineStart;
+    if (filePath && Number.isFinite(lineStart) && lineStart > 0) {
+      return {
+        filePath,
+        lineStart,
+        lineEnd: Number.isFinite(lineEnd) && lineEnd >= lineStart ? lineEnd : lineStart,
+      };
+    }
+  }
+  if (trimmed.includes("/") && !/\s/.test(trimmed)) {
+    return { filePath: trimmed };
+  }
+  return null;
+}
+
+function SourceRefLink({
+  label,
+  target,
+  onOpenSource,
+  className,
+}: {
+  label: string;
+  target: SourceLocationTarget | null;
+  onOpenSource?: (loc: SourceLocationTarget) => void;
+  className?: string;
+}) {
+  const { t: translate } = useTranslation();
+  if (!label) return null;
+  if (!onOpenSource || !target) {
+    return (
+      <span className={cn("break-all font-mono text-[11px] text-muted-foreground", className)}>
+        {label}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenSource(target)}
+      title={translate("agent:sourceDrawerOpenFile", {
+        location: label,
+        defaultValue: "查看源码 {{location}}",
+      })}
+      className={cn(
+        "break-all text-left font-mono text-[11px] text-primary/90 underline-offset-2 transition-colors hover:text-primary hover:underline",
+        className,
+      )}
+    >
+      {label}
+    </button>
+  );
+}
+
+function EvidenceRefList({
+  refs,
+  onOpenSource,
+}: {
+  refs: string[];
+  onOpenSource?: (loc: SourceLocationTarget) => void;
+}) {
+  if (refs.length === 0) return null;
+  if (!onOpenSource) {
+    return (
+      <span className="break-all font-mono text-[11px] text-muted-foreground">
+        {refs.join(" · ")}
+      </span>
+    );
+  }
+  return (
+    <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-[11px]">
+      {refs.map((ref, idx) => (
+        <span key={`${ref}-${idx}`} className="inline-flex items-baseline gap-1.5">
+          {idx > 0 && (
+            <span aria-hidden="true" className="text-muted-foreground/60">
+              ·
+            </span>
+          )}
+          <SourceRefLink
+            label={ref}
+            target={parseFileLineRef(ref)}
+            onOpenSource={onOpenSource}
+          />
+        </span>
+      ))}
+    </span>
+  );
+}
+
 export interface StageArchitectViewProps {
   task: AgentTask;
   slices: AuditSlice[] | null;
   notes: AuditBlackboardNote[] | null;
   onSelectSlice?: (sliceId: string) => void;
+  onOpenSource?: (loc: SourceLocationTarget) => void;
 }
 
 export function StageArchitectView({
@@ -156,6 +253,7 @@ export function StageArchitectView({
   slices,
   notes,
   onSelectSlice,
+  onOpenSource,
 }: StageArchitectViewProps) {
   const { t: translate } = useTranslation();
   const [expandSlices, setExpandSlices] = useState(false);
@@ -690,9 +788,7 @@ export function StageArchitectView({
                         <div className="flex flex-wrap items-baseline justify-between gap-2">
                           <span className="font-semibold text-foreground">{item.role}</span>
                           {refs.length > 0 && (
-                            <span className="break-all font-mono text-[11px] text-muted-foreground">
-                              {refs.join(" · ")}
-                            </span>
+                            <EvidenceRefList refs={refs} onOpenSource={onOpenSource} />
                           )}
                         </div>
                         {item.summary && (
@@ -724,9 +820,19 @@ export function StageArchitectView({
                         <div className="flex flex-wrap items-baseline justify-between gap-2">
                           <span className="font-medium text-foreground">{tb.title}</span>
                           {loc && (
-                            <span className="break-all font-mono text-[11px] text-muted-foreground">
-                              {loc}
-                            </span>
+                            <SourceRefLink
+                              label={loc}
+                              target={
+                                tb.file_path
+                                  ? {
+                                      filePath: tb.file_path,
+                                      lineStart: tb.line ?? undefined,
+                                      lineEnd: tb.line ?? undefined,
+                                    }
+                                  : null
+                              }
+                              onOpenSource={onOpenSource}
+                            />
                           )}
                         </div>
                         {tb.detail && (
@@ -759,9 +865,7 @@ export function StageArchitectView({
                               <div className="flex flex-wrap items-baseline justify-between gap-2">
                                 <span className="font-medium text-foreground">{asset.label}</span>
                                 {refs.length > 0 && (
-                                  <span className="break-all font-mono text-[11px] text-muted-foreground">
-                                    {refs.join(" · ")}
-                                  </span>
+                                  <EvidenceRefList refs={refs} onOpenSource={onOpenSource} />
                                 )}
                               </div>
                               {asset.detail && <p className="text-muted-foreground">{asset.detail}</p>}
@@ -787,9 +891,7 @@ export function StageArchitectView({
                               <div className="flex flex-wrap items-baseline justify-between gap-2">
                                 <span className="font-medium text-foreground">{asset.label}</span>
                                 {refs.length > 0 && (
-                                  <span className="break-all font-mono text-[11px] text-muted-foreground">
-                                    {refs.join(" · ")}
-                                  </span>
+                                  <EvidenceRefList refs={refs} onOpenSource={onOpenSource} />
                                 )}
                               </div>
                               {asset.detail && (
@@ -844,9 +946,20 @@ export function StageArchitectView({
                           )}
                         </div>
                         {loc && (
-                          <span className="shrink-0 break-all font-mono text-[11px] text-muted-foreground">
-                            {loc}
-                          </span>
+                          <SourceRefLink
+                            label={loc}
+                            target={
+                              ctrl.file_path
+                                ? {
+                                    filePath: ctrl.file_path,
+                                    lineStart: ctrl.line ?? undefined,
+                                    lineEnd: ctrl.line ?? undefined,
+                                  }
+                                : null
+                            }
+                            onOpenSource={onOpenSource}
+                            className="shrink-0"
+                          />
                         )}
                       </li>
                     );

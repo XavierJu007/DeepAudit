@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { uiLocale } from "@/i18n";
 import { getAgentFindingReviews, localizeAgentFindings, updateAgentFinding, type AgentFinding, type EvidenceStep } from "@/shared/api/agentTasks";
+import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
 import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
@@ -44,22 +45,34 @@ const agentReviewStatuses = [
 
 const emptyFilters = { search: "", severity: "", vulnerabilityType: "", status: "" };
 
-function formatCounterEvidence(entry: Record<string, unknown> | string): { loc: string; text: string } {
-  if (typeof entry === "string") return { loc: "", text: entry };
+function formatCounterEvidence(entry: Record<string, unknown> | string): {
+  loc: string;
+  filePath: string;
+  lineStart?: number;
+  text: string;
+} {
+  if (typeof entry === "string") return { loc: "", filePath: "", text: entry };
   const file = typeof entry.file_path === "string" ? entry.file_path : typeof entry.file === "string" ? entry.file : "";
   const rawLine = entry.line ?? entry.line_start;
+  const parsedLine = typeof rawLine === "number" ? rawLine : typeof rawLine === "string" && /^\d+$/.test(rawLine) ? Number(rawLine) : undefined;
   const line = typeof rawLine === "number" || typeof rawLine === "string" ? String(rawLine) : "";
   const loc = file ? (line ? `${file}:${line}` : file) : "";
   const primary = [entry.check, entry.reason, entry.message, entry.detail, entry.summary]
     .find((val): val is string => typeof val === "string" && val.trim().length > 0);
-  if (primary) return { loc, text: primary };
+  if (primary) return { loc, filePath: file, lineStart: parsedLine, text: primary };
   const rest = Object.entries(entry)
     .filter(([key]) => !["file_path", "file", "line", "line_start"].includes(key))
     .map(([key, value]) => `${key}: ${typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "—")}`);
-  return { loc, text: rest.join(" · ") || JSON.stringify(entry) };
+  return { loc, filePath: file, lineStart: parsedLine, text: rest.join(" · ") || JSON.stringify(entry) };
 }
 
-function CounterEvidencePills({ items }: { items: Array<Record<string, unknown> | string> }) {
+function CounterEvidencePills({
+  items,
+  onOpenSource,
+}: {
+  items: Array<Record<string, unknown> | string>;
+  onOpenSource?: (loc: SourceLocationTarget) => void;
+}) {
   const { t: translate } = useTranslation();
   return <div className="space-y-1.5">
     <h4 className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
@@ -68,9 +81,25 @@ function CounterEvidencePills({ items }: { items: Array<Record<string, unknown> 
     </h4>
     <ul className="space-y-1.5 border-l-2 border-amber-500/60 pl-3">
       {items.map((item, i) => {
-        const { loc, text } = formatCounterEvidence(item);
+        const { loc, filePath, lineStart, text } = formatCounterEvidence(item);
         return <li key={i} className="text-xs text-amber-800 dark:text-amber-200">
-          {loc && <span className="mr-1.5 break-all font-mono text-[11px] text-foreground">{loc}</span>}
+          {loc && (
+            onOpenSource && filePath ? (
+              <button
+                type="button"
+                onClick={() => onOpenSource({ filePath, lineStart })}
+                title={translate("agent:sourceDrawerOpenFile", {
+                  location: loc,
+                  defaultValue: `查看源码 ${loc}`,
+                })}
+                className="mr-1.5 break-all font-mono text-[11px] text-primary underline-offset-2 hover:underline"
+              >
+                {loc}
+              </button>
+            ) : (
+              <span className="mr-1.5 break-all font-mono text-[11px] text-foreground">{loc}</span>
+            )
+          )}
           <span className="break-words">{text}</span>
         </li>;
       })}
@@ -108,29 +137,66 @@ function GroundingPill({ status }: { status?: string | null }) {
   return null;
 }
 
-export function EvidenceChainViewer({ steps }: { steps: EvidenceStep[] }) {
+export function EvidenceChainViewer({
+  steps,
+  onOpenSource,
+}: {
+  steps: EvidenceStep[];
+  onOpenSource?: (loc: SourceLocationTarget) => void;
+}) {
   const { t: translate } = useTranslation();
   return <section aria-label={translate("agent:crossFileEvidenceChain")} className="space-y-3">
     <h3 className="flex items-center gap-2 text-sm font-semibold"><GitPullRequest size={16} />{translate("agent:evidenceChain", { defaultValue: translate("agent:crossFileEvidenceChain") })}</h3>
     <ol className="ml-2 space-y-3 border-l border-border">
-      {orderedEvidence(steps).map((step, index) => <li key={`${step.step}-${index}`} className="relative pl-5">
-        <span aria-hidden="true" className="absolute -left-[5px] top-2 size-2 rounded-full bg-primary ring-4 ring-card" />
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <Tag>{roles[step.role] ?? step.role}</Tag>
-          <span className="break-all font-mono text-xs">{locationLabel(step.file_path, step.line_start, step.line_end)}</span>
-          {step.symbol && <code className="break-all text-xs text-muted-foreground">{step.symbol}</code>}
-        </div>
-        {step.explanation && <p className="mt-1.5 whitespace-pre-wrap text-sm">{step.explanation}</p>}
-        {step.code_snippet && <details className="mt-1">
-          <summary className="w-fit cursor-pointer rounded py-1 text-xs font-medium text-primary">{translate("agent:viewCode")}</summary>
-          <EvidenceCode code={step.code_snippet} start={step.line_start} />
-        </details>}
-      </li>)}
+      {orderedEvidence(steps).map((step, index) => {
+        const loc = locationLabel(step.file_path, step.line_start, step.line_end);
+        return <li key={`${step.step}-${index}`} className="relative pl-5">
+          <span aria-hidden="true" className="absolute -left-[5px] top-2 size-2 rounded-full bg-primary ring-4 ring-card" />
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <Tag>{roles[step.role] ?? step.role}</Tag>
+            {onOpenSource && step.file_path ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenSource({
+                    filePath: step.file_path,
+                    lineStart: step.line_start,
+                    lineEnd: step.line_end,
+                  })
+                }
+                title={translate("agent:sourceDrawerOpenFile", {
+                  location: loc,
+                  defaultValue: `查看源码 ${loc}`,
+                })}
+                className="break-all font-mono text-xs text-primary underline-offset-2 hover:underline"
+              >
+                {loc}
+              </button>
+            ) : (
+              <span className="break-all font-mono text-xs">{loc}</span>
+            )}
+            {step.symbol && <code className="break-all text-xs text-muted-foreground">{step.symbol}</code>}
+          </div>
+          {step.explanation && <p className="mt-1.5 whitespace-pre-wrap text-sm">{step.explanation}</p>}
+          {step.code_snippet && <details className="mt-1">
+            <summary className="w-fit cursor-pointer rounded py-1 text-xs font-medium text-primary">{translate("agent:viewCode")}</summary>
+            <EvidenceCode code={step.code_snippet} start={step.line_start} />
+          </details>}
+        </li>;
+      })}
     </ol>
   </section>;
 }
 
-export function CriticReviewCard({ finding, hideCounterEvidence = false }: { finding: AgentFinding; hideCounterEvidence?: boolean }) {
+export function CriticReviewCard({
+  finding,
+  hideCounterEvidence = false,
+  onOpenSource,
+}: {
+  finding: AgentFinding;
+  hideCounterEvidence?: boolean;
+  onOpenSource?: (loc: SourceLocationTarget) => void;
+}) {
   const { t: translate } = useTranslation();
   const verdict = finding.critic_verdict;
   return <section className="space-y-3 rounded-lg border border-border bg-surface-sunken p-4">
@@ -145,7 +211,7 @@ export function CriticReviewCard({ finding, hideCounterEvidence = false }: { fin
     </dl>
     {finding.attack_preconditions && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("agent:attackPrerequisites")}</h4><p className="mt-1 whitespace-pre-wrap text-sm">{finding.attack_preconditions}</p></div>}
     {finding.critic_reasoning && <div><h4 className="text-xs font-semibold text-muted-foreground">{translate("agent:verdictRationale")}</h4><p className="mt-1 whitespace-pre-wrap text-sm">{finding.critic_reasoning}</p></div>}
-    {!hideCounterEvidence && !!finding.counter_evidence?.length && <CounterEvidencePills items={finding.counter_evidence} />}
+    {!hideCounterEvidence && !!finding.counter_evidence?.length && <CounterEvidencePills items={finding.counter_evidence} onOpenSource={onOpenSource} />}
   </section>;
 }
 
@@ -197,15 +263,19 @@ function VerificationCard({
   finding,
   legacy,
   canTriage,
+  taskId,
   projectId,
   canVerify,
+  onOpenSource,
   refresh,
 }: {
   finding: AgentFinding;
   legacy: boolean;
   canTriage: boolean;
+  taskId?: string;
   projectId?: string;
   canVerify?: boolean;
+  onOpenSource?: (loc: SourceLocationTarget) => void;
   refresh: () => void;
 }) {
   const { t: translate } = useTranslation();
@@ -236,7 +306,13 @@ function VerificationCard({
       <h3 className="flex items-center gap-2 text-sm font-semibold"><FileCode2 size={16} />{translate("agent:verificationAndRemediation")}</h3>
       <Tag>{tierLabel(finding.verification_tier, legacy)}</Tag>
     </div>
-    <VerificationPacketCard finding={finding} />
+    <VerificationPacketCard
+      finding={finding}
+      taskId={taskId ?? finding.task_id}
+      legacy={legacy}
+      onOpenSource={onOpenSource}
+      onSlicesExpanded={refresh}
+    />
     <FixDiffBlock
       remediation={finding.fix_description || finding.suggestion}
       fixDiff={finding.fix_code}
@@ -271,7 +347,7 @@ function VerificationCard({
   </section>;
 }
 
-export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, projectId, canVerify, baselineCandidates }: {
+export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, projectId, canVerify, baselineCandidates, onOpenSource }: {
   findings: AgentFinding[];
   legacy: boolean;
   canTriage: boolean;
@@ -281,6 +357,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   projectId?: string;
   canVerify?: boolean;
   baselineCandidates?: BaselineTaskCandidate[];
+  onOpenSource?: (loc: { filePath: string; lineStart?: number; lineEnd?: number }) => void;
 }) {
   const { t: translate, i18n } = useTranslation();
   const activeLang: "zh" | "en" = i18n.resolvedLanguage === "en" ? "en" : "zh";
@@ -481,11 +558,17 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         const prominentCounterEvidence =
           !!item.counter_evidence?.length &&
           (item.critic_verdict === "rejected_fp" || item.critic_verdict === "downgraded" || item.status === "needs_review");
+        const findingLoc = locationLabel(item.file_path, item.line_start, item.line_end);
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
-          <button type="button" aria-expanded={open} aria-controls={`finding-${item.id}`} className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-surface-hover focus-visible:-outline-offset-2"
-            onClick={() => setOpenId(open ? null : item.id)}>
+          <div className="flex w-full items-start gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
             <div className="min-w-0 flex-1 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-expanded={open}
+                aria-controls={`finding-${item.id}`}
+                className="flex w-full flex-wrap items-center gap-2 text-left focus-visible:-outline-offset-2"
+                onClick={() => setOpenId(open ? null : item.id)}
+              >
                 <Severity value={item.severity} />
                 <strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong>
                 <GroundingPill status={item.grounding_status} />
@@ -495,15 +578,46 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                     {translate("audit:historicalFpBanner", { defaultValue: "Historical FP · Needs re-confirmation" })}
                   </span>
                 )}
-              </div>
+              </button>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 {item.cwe_id && <span>{item.cwe_id}</span>}
-                <span className="break-all font-mono">{locationLabel(item.file_path, item.line_start, item.line_end)}</span>
+                {findingLoc && (
+                  onOpenSource && item.file_path ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenSource({
+                          filePath: item.file_path!,
+                          lineStart: item.line_start ?? undefined,
+                          lineEnd: item.line_end ?? undefined,
+                        })
+                      }
+                      title={translate("agent:sourceDrawerOpenFile", {
+                        location: findingLoc,
+                        defaultValue: `查看源码 ${findingLoc}`,
+                      })}
+                      className="break-all font-mono text-primary underline-offset-2 hover:underline"
+                    >
+                      {findingLoc}
+                    </button>
+                  ) : (
+                    <span className="break-all font-mono">{findingLoc}</span>
+                  )
+                )}
                 <span>{tierLabel(item.verification_tier, legacy)}</span>
               </div>
             </div>
-            <ChevronDown className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground motion-safe:transition-transform", open && "rotate-180")} />
-          </button>
+            <button
+              type="button"
+              aria-label={open ? translate("agent:collapse") : translate("common:expand")}
+              aria-expanded={open}
+              aria-controls={`finding-${item.id}`}
+              onClick={() => setOpenId(open ? null : item.id)}
+              className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground"
+            >
+              <ChevronDown className={cn("size-4 motion-safe:transition-transform", open && "rotate-180")} />
+            </button>
+          </div>
           {open && <div id={`finding-${item.id}`} className="space-y-4 border-t border-border p-4 motion-safe:animate-in motion-safe:fade-in-0">
             {item.historical_review && (
               <HistoricalFpBanner
@@ -512,7 +626,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
               />
             )}
             {item.description && <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.description}</p>}
-            {prominentCounterEvidence && item.counter_evidence && <CounterEvidencePills items={item.counter_evidence} />}
+            {prominentCounterEvidence && item.counter_evidence && <CounterEvidencePills items={item.counter_evidence} onOpenSource={onOpenSource} />}
             {(item.code_context || item.code_snippet) && (
               <AnchoredCodeBlock
                 filePath={item.file_path}
@@ -525,9 +639,9 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                 defaultExpanded
               />
             )}
-            {!!item.evidence_chain?.length && <EvidenceChainViewer steps={item.evidence_chain} />}
-            {!legacy && <CriticReviewCard finding={item} hideCounterEvidence={prominentCounterEvidence} />}
-            <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} projectId={projectId} canVerify={canVerify} refresh={refresh} />
+            {!!item.evidence_chain?.length && <EvidenceChainViewer steps={item.evidence_chain} onOpenSource={onOpenSource} />}
+            {!legacy && <CriticReviewCard finding={item} hideCounterEvidence={prominentCounterEvidence} onOpenSource={onOpenSource} />}
+            <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} taskId={resolvedTaskId} projectId={projectId} canVerify={canVerify} onOpenSource={onOpenSource} refresh={refresh} />
           </div>}
         </article>;
       })}

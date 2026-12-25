@@ -2,10 +2,12 @@ import { useTranslation } from "react-i18next";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { isAxiosError } from "axios";
-import { AlertTriangle, ChevronDown, Fingerprint, Layers, ListFilter, ShieldCheck, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, Fingerprint, Layers, ListFilter, ShieldCheck, Sparkles, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cancelAgentTask, resumeAgentTask, type AgentFinding, type AgentTask } from "@/shared/api/agentTasks";
+import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
+import { cn } from "@/shared/utils/utils";
 import CreateAgentTaskDialog from "@/components/agent/CreateAgentTaskDialog";
 import { AgentErrorBoundary } from "./components/AgentErrorBoundary";
 import { SplashScreen } from "./components/SplashScreen";
@@ -22,6 +24,8 @@ import ReportExportDialog from "./components/LazyReportExportDialog";
 import { StagePipelineHeader, type StageKey } from "./components/StagePipelineHeader";
 import { StageBaselineView } from "./components/StageBaselineView";
 import { StageArchitectView } from "./components/StageArchitectView";
+import { SourceCodeDrawer, type SourceCodeCopilotContext } from "./components/SourceCodeDrawer";
+import { AuditCopilotDrawer, type CopilotContextTarget } from "./components/AuditCopilotDrawer";
 import {
   StageCriticView,
   StageHuntingView,
@@ -144,6 +148,9 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const [cancelling, setCancelling] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [showInterruptDetails, setShowInterruptDetails] = useState(false);
+  const [sourcePreview, setSourcePreview] = useState<SourceLocationTarget | null>(null);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [copilotContext, setCopilotContext] = useState<CopilotContextTarget | null>(null);
 
   const setViewMode = useCallback((next: "stages" | "debug") => {
     setViewModeState(next);
@@ -214,6 +221,22 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
     }
   }, [audit.v2, findingsById, refreshFindings, viewMode]);
 
+  const openSourcePreview = useCallback((loc: SourceLocationTarget) => {
+    setSourcePreview(loc);
+  }, []);
+
+  const handleAskCopilotFromSource = useCallback((ctx: SourceCodeCopilotContext) => {
+    setCopilotContext(ctx);
+    setSourcePreview(null);
+    setCopilotOpen(true);
+  }, []);
+
+  const handleSelectFindingFromDrawer = useCallback((id: string) => {
+    setSourcePreview(null);
+    setCopilotOpen(false);
+    selectFinding(id);
+  }, [selectFinding]);
+
   async function cancel() {
     if (!canCancel || !audit.v2 || cancelling) return;
     setCancelling(true);
@@ -281,6 +304,25 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
       return <>
         <Header task={task} isRunning={audit.running} canCancel={canCancel} isCancelling={cancelling} onCancel={cancel}
           canResume={canResume} isResuming={resuming} onResume={resume} onExport={() => setExportOpen(true)} onNewAudit={onNew} />
+        {audit.v2 && (
+          <div className="flex shrink-0 items-center justify-end gap-2 border-b border-border/50 bg-card/60 px-4 py-1.5 lg:px-5">
+            <button
+              type="button"
+              onClick={() => setCopilotOpen(prev => !prev)}
+              aria-expanded={copilotOpen}
+              aria-controls="audit-copilot-drawer"
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors",
+                copilotOpen
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border/70 bg-transparent text-muted-foreground hover:border-primary/60 hover:bg-surface-hover hover:text-foreground",
+              )}
+            >
+              <Sparkles className="size-3.5 text-primary" />
+              <span>{translate("agent:copilotToggleButton", { defaultValue: "Copilot" })}</span>
+            </button>
+          </div>
+        )}
         {displayErrorMessage && <div role="alert" className="shrink-0 border-b border-destructive/30 bg-destructive/5 px-4 py-1.5 text-xs text-destructive">
           <div className="flex flex-wrap items-center gap-2">
             <AlertTriangle className="size-3.5 shrink-0" />
@@ -370,6 +412,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
                     slices={audit.slices.data}
                     notes={audit.blackboard.data}
                     onSelectSlice={selectSlice}
+                    onOpenSource={openSourcePreview}
                   />
                 )}
                 {activeStage === "hunting" && (
@@ -449,7 +492,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
                 </div>
               </TraceSection>
               <TabsContent value="findings" className={content}>
-                <ResourceView resource={audit.findings} label={translate("agent:vulnerabilityFindings")}>{findings => <FindingsPanel key={focusId} findings={findings} legacy={!audit.v2} canTriage={canTriage} projectId={task.project_id} canVerify={canTriage || canScan} focusId={focusId} refresh={audit.findings.refresh} />}</ResourceView>
+                <ResourceView resource={audit.findings} label={translate("agent:vulnerabilityFindings")}>{findings => <FindingsPanel key={focusId} findings={findings} legacy={!audit.v2} canTriage={canTriage} projectId={task.project_id} canVerify={canTriage || canScan} focusId={focusId} refresh={audit.findings.refresh} onOpenSource={openSourcePreview} />}</ResourceView>
               </TabsContent>
               {audit.v2 && <>
                 <TabsContent value="surface" className={content}>
@@ -467,6 +510,28 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
           </div>
         )}
         {exportOpen && <ReportExportDialog open={exportOpen} onOpenChange={setExportOpen} task={task} findings={audit.findings.data ?? []} />}
+        {audit.v2 && (
+          <>
+            <AuditCopilotDrawer
+              taskId={taskId}
+              open={copilotOpen}
+              onClose={() => setCopilotOpen(false)}
+              context={copilotContext}
+              onClearContext={() => setCopilotContext(null)}
+              onOpenSource={openSourcePreview}
+              onSelectFinding={handleSelectFindingFromDrawer}
+              onFindingsPromoted={() => audit.findings.refresh()}
+              disableEscape={Boolean(sourcePreview)}
+            />
+            <SourceCodeDrawer
+              taskId={taskId}
+              target={sourcePreview}
+              onClose={() => setSourcePreview(null)}
+              onAskCopilot={handleAskCopilotFromSource}
+              onSelectFinding={handleSelectFindingFromDrawer}
+            />
+          </>
+        )}
       </>;
     }}</ResourceView>
   </div>;

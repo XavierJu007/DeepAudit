@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Copy, Info, Terminal } from "lucide-react";
+import { Check, Copy, Info, PackageCheck, Play, Radar, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import type { AgentFinding } from "@/shared/api/agentTasks";
+import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { cn, copyToClipboard } from "@/shared/utils/utils";
 import { EvidenceCode } from "./WorkbenchUI";
+import { PocReplayWorkshop } from "./PocReplayWorkshop";
+import { VariantSweepDialog } from "./VariantSweepDialog";
 
 export type VerificationFindingLike = Partial<
   Pick<
@@ -131,10 +134,27 @@ function formatImageDigestShort(rawDigest: string): string {
   return `@${digestPart.slice(0, 12)}`;
 }
 
-export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
+export interface VerificationPacketCardProps {
+  finding: AgentFinding;
+  taskId?: string;
+  legacy?: boolean;
+  onOpenSource?: (loc: SourceLocationTarget) => void;
+  onSlicesExpanded?: () => void;
+}
+
+export function VerificationPacketCard({
+  finding,
+  taskId,
+  legacy = false,
+  onOpenSource,
+  onSlicesExpanded,
+}: VerificationPacketCardProps) {
   const { t: translate } = useTranslation();
   const [activeTab, setActiveTab] = useState<"curl" | "http_raw">("curl");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [replayOpen, setReplayOpen] = useState(false);
+  const [replayAutoPack, setReplayAutoPack] = useState(false);
+  const [sweepOpen, setSweepOpen] = useState(false);
 
   const isStatic = isStaticVerificationTemplate(finding);
   const isSandbox = isSandboxExecutedFinding(finding);
@@ -153,6 +173,9 @@ export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
     sandboxOutput,
   } = extractVerificationTemplates(finding);
 
+  const effectiveTaskId = legacy ? undefined : (taskId ?? finding.task_id) || undefined;
+  const canRunInteractiveActions = Boolean(effectiveTaskId && finding.id);
+
   const hasContent = Boolean(
     curlCommand ||
       httpRaw ||
@@ -162,7 +185,7 @@ export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
       sandboxOutput ||
       artifact,
   );
-  if (!hasContent) return null;
+  if (!hasContent && !canRunInteractiveActions) return null;
 
   const hasBothHttpFormats = Boolean(curlCommand && httpRaw);
   const resolvedTab: "curl" | "http_raw" =
@@ -211,10 +234,21 @@ export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
 
   const formattedSteps = steps.map((step, idx) => `${idx + 1}. ${step}`).join("\n");
 
+  const hasHeaderStrip = Boolean(
+    isStatic ||
+      isSandbox ||
+      provenanceMeta.length > 0 ||
+      curlCommand ||
+      httpRaw ||
+      rawScript ||
+      steps.length > 0,
+  );
+
   return (
     <div className="space-y-3 border-y border-border/70 py-3">
       {/* Crisp hairline provenance header strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {hasHeaderStrip && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
           {isStatic ? (
             <span className="inline-flex items-center gap-1.5 border border-amber-500/40 bg-amber-500/5 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-200">
@@ -307,7 +341,8 @@ export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
             </Button>
           )}
         </div>
-      </div>
+        </div>
+      )}
 
       {/* Request template block with curl / Burp HTTP tab switcher */}
       {activeTemplateCode && (
@@ -419,6 +454,73 @@ export function VerificationPacketCard({ finding }: { finding: AgentFinding }) {
           <Info className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>{translate("agent:verificationStaticDualProofNote")}</span>
         </p>
+      )}
+
+      {/* Interactive Workbench v11B hairline action bar */}
+      {canRunInteractiveActions && effectiveTaskId && (
+        <div className={cn("flex flex-wrap items-center gap-1.5", hasContent && "border-t border-border/60 pt-2.5")}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 border-border/70 bg-transparent px-2 text-xs text-foreground hover:border-primary/60 hover:text-primary"
+            onClick={() => {
+              setReplayAutoPack(false);
+              setReplayOpen(true);
+            }}
+          >
+            <Play className="size-3" />
+            {translate("agent:verificationActionReplayWorkshop", { defaultValue: "重放验证工坊" })}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 border-border/70 bg-transparent px-2 text-xs text-foreground hover:border-primary/60 hover:text-primary"
+            onClick={() => setSweepOpen(true)}
+          >
+            <Radar className="size-3" />
+            {translate("agent:verificationActionVariantSweep", { defaultValue: "全仓变体狩猎" })}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 border-border/70 bg-transparent px-2 text-xs text-foreground hover:border-primary/60 hover:text-primary"
+            onClick={() => {
+              setReplayAutoPack(true);
+              setReplayOpen(true);
+            }}
+          >
+            <PackageCheck className="size-3" />
+            {translate("agent:verificationActionRegressionPack", { defaultValue: "生成回归补丁包" })}
+          </Button>
+        </div>
+      )}
+
+      {replayOpen && effectiveTaskId && (
+        <PocReplayWorkshop
+          open={replayOpen}
+          onOpenChange={(next) => {
+            setReplayOpen(next);
+            if (!next) setReplayAutoPack(false);
+          }}
+          taskId={effectiveTaskId}
+          finding={finding}
+          initialTab={isStatic && (curlCommand || httpRaw) ? "http_target" : "sandbox"}
+          autoGenerateRegressionPack={replayAutoPack}
+        />
+      )}
+
+      {sweepOpen && effectiveTaskId && (
+        <VariantSweepDialog
+          open={sweepOpen}
+          onOpenChange={setSweepOpen}
+          taskId={effectiveTaskId}
+          finding={finding}
+          onOpenSource={onOpenSource}
+          onSlicesExpanded={onSlicesExpanded}
+        />
       )}
     </div>
   );
