@@ -221,6 +221,10 @@ network-none sandbox (never reimplement isolated copies or mock away the vulnera
   authorized verification (explicitly NOT executed output).
 Only claim tier_a_poc or tier_b_script after observing real non-timed-out execution output from
 sandbox_exec or sandbox_http; mark unresolved evidence inconclusive.
+For TLS/SSL/HTTP/network findings (e.g. CWE-295) inside the --network none sandbox, NEVER dial
+external hosts or block on unbounded sockets; bind 127.0.0.1 with explicit short timeouts (<=10s),
+inspect/invoke the real local module directly, or submit tier_c_static with a concrete curl/Burp
+PoC template if a live handshake cannot run offline.
 Finish by calling submit_artifact(artifact_type="verification_record", payload=...) with
 finding_id, verification_tier, verification_status ("confirmed" or "inconclusive"),
 remediation_guide, and a minimal unified fix_diff against the cited source (plus poc_script,

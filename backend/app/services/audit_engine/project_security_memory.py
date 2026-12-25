@@ -135,6 +135,27 @@ class ProjectSecurityMemory:
                 ON project_security_memory(project_id, file_path)
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS slice_audit_memory (
+                project_id TEXT NOT NULL,
+                slice_key TEXT NOT NULL,
+                slice_fingerprint TEXT NOT NULL,
+                target_files_json TEXT NOT NULL,
+                findings_json TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                core_version TEXT NOT NULL DEFAULT 'v12',
+                verified_at REAL NOT NULL,
+                PRIMARY KEY (project_id, slice_key, slice_fingerprint)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sam_project_slice
+                ON slice_audit_memory(project_id, slice_key)
+            """
+        )
 
     def _db_size_bytes(self) -> int:
         total = 0
@@ -318,6 +339,135 @@ class ProjectSecurityMemory:
                     raise
         return len(rows_to_write)
 
+    def lookup_reusable_slice(
+        self,
+        project_id: str,
+        slice_key: str,
+        slice_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """Return verified cached slice findings if (project_id, slice_key, slice_fingerprint) matches."""
+        pid = str(project_id or "").strip()
+        skey = str(slice_key or "").strip()
+        fp = str(slice_fingerprint or "").strip()
+        if not pid or not skey or not fp:
+            return None
+
+        with self._lock:
+            if not self._db_path.is_file():
+                return None
+            try:
+                with closing(self._connect_ro()) as conn:
+                    row = conn.execute(
+                        """
+                        SELECT
+                            target_files_json,
+                            findings_json,
+                            summary,
+                            core_version,
+                            verified_at
+                        FROM slice_audit_memory
+                        WHERE project_id = ?
+                          AND slice_key = ?
+                          AND slice_fingerprint = ?
+                        LIMIT 1
+                        """,
+                        (pid, skey, fp),
+                    ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+
+        if not row:
+            return None
+        target_files_json, findings_json, summary, row_core_version, verified_at = row
+        try:
+            parsed_targets = json.loads(target_files_json)
+            parsed_findings = json.loads(findings_json)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed_targets, list) or not isinstance(parsed_findings, list):
+            return None
+        return {
+            "project_id": pid,
+            "slice_key": skey,
+            "slice_fingerprint": fp,
+            "target_files": [
+                _normalize_rel_path(item)
+                for item in parsed_targets
+                if isinstance(item, str) and _normalize_rel_path(item)
+            ],
+            "findings": [item for item in parsed_findings if isinstance(item, dict)],
+            "summary": str(summary or ""),
+            "core_version": str(row_core_version or "v12"),
+            "verified_at": float(verified_at or 0.0),
+        }
+
+    def record_verified_slice(
+        self,
+        project_id: str,
+        slice_key: str,
+        slice_fingerprint: str,
+        *,
+        target_files: list[str],
+        findings: list[dict[str, Any]],
+        summary: str = "",
+        core_version: str = "v12",
+    ) -> None:
+        """Persist verified slice findings keyed by (project_id, slice_key, slice_fingerprint)."""
+        pid = str(project_id or "").strip()
+        skey = str(slice_key or "").strip()
+        fp = str(slice_fingerprint or "").strip()
+        if not pid or not skey or not fp:
+            return
+        normalized_targets = [
+            norm for item in (target_files or ()) if (norm := _normalize_rel_path(item))
+        ]
+        target_files_json = _serialize_json_field(normalized_targets, default=[])
+        clean_findings = [item for item in (findings or ()) if isinstance(item, dict)]
+        findings_json = _serialize_json_field(clean_findings, default=[])
+        clean_summary = str(summary or "")
+        version = str(core_version or "v12").strip() or "v12"
+        now = time.time()
+
+        with self._lock:
+            with closing(self._connect_rw()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO slice_audit_memory (
+                            project_id,
+                            slice_key,
+                            slice_fingerprint,
+                            target_files_json,
+                            findings_json,
+                            summary,
+                            core_version,
+                            verified_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(project_id, slice_key, slice_fingerprint)
+                        DO UPDATE SET
+                            target_files_json = excluded.target_files_json,
+                            findings_json = excluded.findings_json,
+                            summary = excluded.summary,
+                            core_version = excluded.core_version,
+                            verified_at = excluded.verified_at
+                        """,
+                        (
+                            pid,
+                            skey,
+                            fp,
+                            target_files_json,
+                            findings_json,
+                            clean_summary,
+                            version,
+                            now,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+
     def get_project_memory_stats(self, project_id: str | None = None) -> dict[str, Any]:
         """Return memory statistics without creating the SQLite file on read."""
         pid = str(project_id).strip() if project_id is not None else None
@@ -326,6 +476,7 @@ class ProjectSecurityMemory:
                 "status": "READY",
                 "project_id": pid,
                 "entries": 0,
+                "slice_entries": 0,
                 "projects": 0,
                 "files": 0,
                 "size_bytes": 0,
@@ -335,8 +486,9 @@ class ProjectSecurityMemory:
 
         with self._lock:
             entries = 0
-            projects = 0
+            slice_entries = 0
             files = 0
+            project_ids: set[str] = set()
             latest_verified_at: float | None = None
             try:
                 with closing(self._connect_ro()) as conn:
@@ -345,7 +497,6 @@ class ProjectSecurityMemory:
                             """
                             SELECT
                                 COUNT(*),
-                                COUNT(DISTINCT project_id),
                                 COUNT(DISTINCT file_path),
                                 MAX(verified_at)
                             FROM project_security_memory
@@ -353,25 +504,77 @@ class ProjectSecurityMemory:
                             """,
                             (pid,),
                         ).fetchone()
+                        if row and int(row[0] or 0) > 0:
+                            entries = int(row[0] or 0)
+                            files = int(row[1] or 0)
+                            project_ids.add(pid)
+                            if row[2] is not None:
+                                latest_verified_at = float(row[2])
                     else:
                         row = conn.execute(
                             """
                             SELECT
                                 COUNT(*),
-                                COUNT(DISTINCT project_id),
                                 COUNT(DISTINCT file_path),
                                 MAX(verified_at)
                             FROM project_security_memory
                             """
                         ).fetchone()
-                    if row:
-                        entries = int(row[0] or 0)
-                        projects = int(row[1] or 0)
-                        files = int(row[2] or 0)
-                        latest_verified_at = float(row[3]) if row[3] is not None else None
+                        if row:
+                            entries = int(row[0] or 0)
+                            files = int(row[1] or 0)
+                            if row[2] is not None:
+                                latest_verified_at = float(row[2])
+                        for (proj_row,) in conn.execute(
+                            "SELECT DISTINCT project_id FROM project_security_memory"
+                        ).fetchall():
+                            if proj_row:
+                                project_ids.add(str(proj_row))
+
+                    try:
+                        if pid is not None:
+                            srow = conn.execute(
+                                """
+                                SELECT COUNT(*), MAX(verified_at)
+                                FROM slice_audit_memory
+                                WHERE project_id = ?
+                                """,
+                                (pid,),
+                            ).fetchone()
+                            if srow and int(srow[0] or 0) > 0:
+                                slice_entries = int(srow[0] or 0)
+                                project_ids.add(pid)
+                                if srow[1] is not None:
+                                    ts = float(srow[1])
+                                    latest_verified_at = (
+                                        ts
+                                        if latest_verified_at is None
+                                        else max(latest_verified_at, ts)
+                                    )
+                        else:
+                            srow = conn.execute(
+                                "SELECT COUNT(*), MAX(verified_at) FROM slice_audit_memory"
+                            ).fetchone()
+                            if srow:
+                                slice_entries = int(srow[0] or 0)
+                                if srow[1] is not None:
+                                    ts = float(srow[1])
+                                    latest_verified_at = (
+                                        ts
+                                        if latest_verified_at is None
+                                        else max(latest_verified_at, ts)
+                                    )
+                            for (proj_row,) in conn.execute(
+                                "SELECT DISTINCT project_id FROM slice_audit_memory"
+                            ).fetchall():
+                                if proj_row:
+                                    project_ids.add(str(proj_row))
+                    except sqlite3.OperationalError:
+                        slice_entries = 0
             except sqlite3.OperationalError:
                 entries = 0
-                projects = 0
+                slice_entries = 0
+                project_ids = set()
                 files = 0
                 latest_verified_at = None
 
@@ -379,15 +582,20 @@ class ProjectSecurityMemory:
                 "status": "READY",
                 "project_id": pid,
                 "entries": entries,
-                "projects": projects,
+                "slice_entries": slice_entries,
+                "projects": len(project_ids),
                 "files": files,
                 "size_bytes": self._db_size_bytes(),
                 "latest_verified_at": latest_verified_at,
                 "db_path": str(self._db_path),
             }
 
+    def get_stats(self, project_id: str | None = None) -> dict[str, Any]:
+        """Alias for get_project_memory_stats including function and slice memory counts."""
+        return self.get_project_memory_stats(project_id)
+
     def purge_project_memory(self, project_id: str | None = None) -> int:
-        """Delete matching project memory entries (or all entries) and return deleted count."""
+        """Delete matching project memory & slice memory entries and return deleted count."""
         pid = str(project_id).strip() if project_id is not None else None
         with self._lock:
             if not self._db_path.is_file():
@@ -397,12 +605,19 @@ class ProjectSecurityMemory:
                 try:
                     if pid is None:
                         cursor = conn.execute("DELETE FROM project_security_memory")
+                        slice_cursor = conn.execute("DELETE FROM slice_audit_memory")
                     else:
                         cursor = conn.execute(
                             "DELETE FROM project_security_memory WHERE project_id = ?",
                             (pid,),
                         )
-                    deleted = max(0, int(cursor.rowcount or 0))
+                        slice_cursor = conn.execute(
+                            "DELETE FROM slice_audit_memory WHERE project_id = ?",
+                            (pid,),
+                        )
+                    deleted = max(0, int(cursor.rowcount or 0)) + max(
+                        0, int(slice_cursor.rowcount or 0)
+                    )
                     conn.execute("COMMIT")
                 except BaseException:
                     conn.execute("ROLLBACK")
@@ -412,6 +627,10 @@ class ProjectSecurityMemory:
                     conn.execute("VACUUM")
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return deleted
+
+    def purge_project(self, project_id: str | None = None) -> int:
+        """Alias for purge_project_memory removing both summary and slice memory rows."""
+        return self.purge_project_memory(project_id)
 
 
 __all__ = [

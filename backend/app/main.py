@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +23,7 @@ from app.services.audit_engine.persistence import (
     worker_identity,
     worker_presence,
 )
+from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
 from app.services.scanner import record_scan_failure, task_control
 from app.services.schedule_service import tick_due_schedules
 
@@ -229,6 +232,73 @@ async def _auto_resume_recovered_tasks(
     return resumed
 
 
+async def _list_running_agent_task_ids(db) -> set[str]:
+    rows = await db.scalars(select(AgentTask.id).where(AgentTask.status == "running"))
+    return {str(tid) for tid in rows if tid}
+
+
+async def _run_sandbox_gc_sweep(
+    session_factory=AsyncSessionLocal,
+    *,
+    max_age_seconds: float = 7200.0,
+    remove_stopped: bool = True,
+    active_task_ids: Collection[str] | None = None,
+) -> dict[str, Any]:
+    if active_task_ids is None:
+        async with session_factory() as db:
+            live_ids: Collection[str] = await _list_running_agent_task_ids(db)
+    else:
+        live_ids = set(active_task_ids)
+    try:
+        result = await cleanup_managed_sandboxes(
+            max_age_seconds=max_age_seconds,
+            active_task_ids=live_ids,
+            remove_stopped=remove_stopped,
+        )
+    except Exception as exc:
+        logger.warning("Sandbox GC sweep skipped (Docker unavailable): %s", exc)
+        return {
+            "containers_removed": 0,
+            "volumes_removed": 0,
+            "temp_dirs_removed": 0,
+            "errors": [str(exc)],
+        }
+    if result.get("errors"):
+        logger.warning("Sandbox GC sweep reported warnings: %s", result["errors"])
+    if (
+        result.get("containers_removed")
+        or result.get("volumes_removed")
+        or result.get("temp_dirs_removed")
+    ):
+        logger.info(
+            "Sandbox GC sweep removed containers=%d volumes=%d temp_dirs=%d",
+            result.get("containers_removed", 0),
+            result.get("volumes_removed", 0),
+            result.get("temp_dirs_removed", 0),
+        )
+    return result
+
+
+async def _sandbox_reaper_loop(
+    interval_seconds: float = 600.0,
+    *,
+    max_age_seconds: float = 7200.0,
+    session_factory=AsyncSessionLocal,
+) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await _run_sandbox_gc_sweep(
+                session_factory=session_factory,
+                max_age_seconds=max_age_seconds,
+                remove_stopped=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Periodic sandbox reaper sweep failed", exc_info=True)
+
+
 async def _scheduler_loop(interval_seconds: float = 60.0) -> None:
     while True:
         try:
@@ -250,10 +320,24 @@ async def lifespan(app: FastAPI):
 
     # 先完成凭据升级，再开始接受请求。
     scheduler_task: asyncio.Task[None] | None = None
+    reaper_task: asyncio.Task[None] | None = None
     resume_task: asyncio.Task[list[str]] | None = None
     async with AsyncSessionLocal() as db, worker_presence(db) as first_worker:
         await init_db(db)
         recovered_ids = await recover_interrupted_v2_tasks(db, first_worker=first_worker)
+        if (
+            os.getenv("SHADOWLENS_DISABLE_SANDBOX_REAPER") != "1"
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            running_ids = await _list_running_agent_task_ids(db)
+            await _run_sandbox_gc_sweep(
+                max_age_seconds=300.0,
+                active_task_ids=running_ids,
+                remove_stopped=True,
+            )
+            reaper_task = asyncio.create_task(
+                _sandbox_reaper_loop(interval_seconds=600.0, max_age_seconds=7200.0)
+            )
         await _log_startup_services()
         if (
             os.getenv("SHADOWLENS_DISABLE_SCHEDULER") != "1"
@@ -270,7 +354,7 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
-            pending_tasks = [t for t in (scheduler_task, resume_task) if t is not None]
+            pending_tasks = [t for t in (scheduler_task, reaper_task, resume_task) if t is not None]
             for task in pending_tasks:
                 task.cancel()
             if pending_tasks:

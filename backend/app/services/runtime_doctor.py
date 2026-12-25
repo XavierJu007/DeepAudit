@@ -13,6 +13,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.services.audit_engine.sandbox.client import create_docker_client
+from app.services.audit_engine.sandbox.manager import get_managed_sandbox_counts
 from app.services.audit_engine.sandbox.models import SandboxProfile
 from app.utils.redaction import redact_log_value, redact_secrets
 from docker.errors import DockerException, ImageNotFound
@@ -96,6 +97,8 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
         "architecture": None,
         "mem_total_bytes": None,
         "cpus": None,
+        "managed_containers": 0,
+        "managed_volumes": 0,
         "error": None,
     }
     recommendations: list[str] = []
@@ -177,6 +180,10 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
                         f"Run: {entry['build_command']}"
                     )
             profiles.append(entry)
+
+        counts = get_managed_sandbox_counts(client=client)
+        docker_info["managed_containers"] = int(counts.get("managed_containers", 0))
+        docker_info["managed_volumes"] = int(counts.get("managed_volumes", 0))
 
         return docker_info, profiles, recommendations
     except Exception as exc:
@@ -335,6 +342,8 @@ def collect_runtime_health() -> dict[str, Any]:
         "checked_at": datetime.now(UTC).isoformat(),
         "overall_status": overall_status,
         "docker": docker_info,
+        "managed_containers": int(docker_info.get("managed_containers", 0)),
+        "managed_volumes": int(docker_info.get("managed_volumes", 0)),
         "sandbox_profiles": profiles,
         "cli_tools": cli_tools,
         "extension_pack": extension_pack,

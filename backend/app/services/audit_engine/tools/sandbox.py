@@ -130,6 +130,7 @@ class SandboxExecTool(AuditTool[SandboxExecArgs]):
     )
     args_model = SandboxExecArgs
     read_only = False
+    requires_write_barrier = False
     timeout_seconds = 130.0
 
     async def _run_exec(
@@ -198,7 +199,8 @@ class SandboxExecTool(AuditTool[SandboxExecArgs]):
         else:
             cmd = list(args.command or [])
 
-        res = await sandbox.exec(cmd, workdir=workdir, timeout=args.timeout, env=env)
+        exec_timeout = min(args.timeout, max(5.0, self.timeout_seconds - 12.0))
+        res = await sandbox.exec(cmd, workdir=workdir, timeout=exec_timeout, env=env)
         record = {
             "exit_code": res.exit_code,
             "stdout": res.stdout,
@@ -249,6 +251,7 @@ class SandboxHttpTool(AuditTool[SandboxHttpArgs]):
     )
     args_model = SandboxHttpArgs
     read_only = False
+    requires_write_barrier = False
     timeout_seconds = 65.0
 
     async def _run_http(
@@ -262,6 +265,7 @@ class SandboxHttpTool(AuditTool[SandboxHttpArgs]):
                     "unavailable", "No sandbox is configured for this task."
                 ),
             )
+        http_timeout = min(args.timeout, max(3.0, self.timeout_seconds - 10.0))
         payload = json.dumps(
             {
                 "method": args.method,
@@ -269,14 +273,14 @@ class SandboxHttpTool(AuditTool[SandboxHttpArgs]):
                 "port": args.port,
                 "headers": args.headers or {},
                 "body": args.body,
-                "timeout": args.timeout,
+                "timeout": http_timeout,
             },
             ensure_ascii=False,
         )
         res = await sandbox.exec(
             ["python3", "-c", _HTTP_PROBE_SCRIPT, payload],
             workdir="/work",
-            timeout=args.timeout + 5.0,
+            timeout=min(http_timeout + 2.0, max(3.0, self.timeout_seconds - 8.0)),
         )
         parsed = None
         if res.stdout.strip():

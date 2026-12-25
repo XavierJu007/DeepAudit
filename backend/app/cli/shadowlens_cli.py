@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -16,6 +17,7 @@ import httpx
 
 from app.mcp.protocol import sanitize_mcp_payload, sanitize_mcp_text
 from app.mcp.stdio_server import DEFAULT_API_URL, run_stdio_server
+from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
 from app.services.runtime_doctor import collect_runtime_health
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -523,6 +525,33 @@ def _run_doctor(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
+    if getattr(args, "cleanup_sandboxes", False):
+        if args.local:
+            cleanup = asyncio.run(cleanup_managed_sandboxes())
+        else:
+            base_url = _resolve_base_url(args.base_url)
+            token = _resolve_token(args.token)
+            api = _api_v1_prefix(base_url)
+            with _make_client(transport=transport) as client:
+                cleanup = _request_json(client, "POST", f"{api}/system/sandboxes/cleanup", token)
+        sanitized_cleanup = sanitize_mcp_payload(cleanup)
+        if args.json:
+            print(json.dumps(sanitized_cleanup, ensure_ascii=False, indent=2))
+        else:
+            mode_label = "local" if args.local else "remote"
+            data = sanitized_cleanup if isinstance(sanitized_cleanup, dict) else {}
+            print(
+                f"ShadowLens Doctor ({mode_label}) sandbox cleanup: "
+                f"containers_removed={data.get('containers_removed', 0)}, "
+                f"volumes_removed={data.get('volumes_removed', 0)}, "
+                f"temp_dirs_removed={data.get('temp_dirs_removed', 0)}"
+            )
+            errors = data.get("errors")
+            if isinstance(errors, list):
+                for err in errors[:10]:
+                    print(f"- error: {err}")
+        return 0
+
     if args.local:
         health = collect_runtime_health()
     else:
@@ -657,6 +686,11 @@ def _build_parser() -> _CliParser:
         "--local",
         action="store_true",
         help="Collect runtime health locally via collect_runtime_health() without calling the API.",
+    )
+    p_doctor.add_argument(
+        "--cleanup-sandboxes",
+        action="store_true",
+        help="Clean up orphaned managed sandbox containers, volumes, and temp dirs.",
     )
     p_doctor.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
     p_doctor.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")

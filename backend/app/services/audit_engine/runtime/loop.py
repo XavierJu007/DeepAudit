@@ -18,6 +18,7 @@ from .gateway import BudgetExhaustedError, LLMGateway, ModelRole, is_recoverable
 from .tool_protocol import BaseAuditTool, ToolExecutionResult
 
 RunStatus = Literal["completed", "failed", "cancelled", "budget_exhausted", "max_iterations"]
+_EPHEMERAL_SANDBOX_TOOLS = frozenset({"sandbox_exec", "sandbox_http"})
 
 
 class AgentConfig(BaseModel):
@@ -84,6 +85,31 @@ class _RunState(BaseModel):
     seen_read_calls: list[str] = Field(default_factory=list)
     redundant_read_turns: int = 0
     redundant_hint_sent: bool = False
+    sandbox_timeouts: int = 0
+
+
+def _is_ephemeral_sandbox_timeout(result: ToolExecutionResult) -> tuple[bool, dict | None]:
+    parsed: dict | None = None
+    try:
+        loaded = json.loads(result.content)
+        if isinstance(loaded, dict):
+            parsed = loaded
+    except (TypeError, ValueError):
+        parsed = None
+    if result.outcome_unknown:
+        return True, parsed
+    if parsed is not None:
+        if parsed.get("timed_out") is True or parsed.get("error") == "timeout":
+            return True, parsed
+        if result.is_error:
+            msg = f"{parsed.get('error', '')} {parsed.get('message', '')}".lower()
+            if "timeout" in msg or "timed out" in msg or "time limit" in msg:
+                return True, parsed
+    elif result.is_error:
+        lowered = result.content.lower()
+        if "timeout" in lowered or "timed out" in lowered or "time limit" in lowered:
+            return True, None
+    return False, parsed
 
 
 def _extract_cross_file_paths(content: str) -> set[str]:
@@ -250,17 +276,48 @@ class AgentRunner:
         state.last_signature = ""
         state.redundant_read_turns = 0
         state.redundant_hint_sent = False
-        if skip_interrupted_write and state.in_flight_write and state.pending:
+        if state.in_flight_write and state.pending:
             call = state.pending[0]
+            call_name = call["function"]["name"]
             if call["id"] == state.in_flight_write:
-                await self.context.append_tool_result(
-                    call["function"]["name"],
-                    call["id"],
-                    "Interrupted write with unknown outcome. Do not replay this call. Check the blackboard before continuing.",
-                    preserve=True,
-                )
-                state.pending.pop(0)
-                state.in_flight_write = None
+                if call_name in _EPHEMERAL_SANDBOX_TOOLS:
+                    state.sandbox_timeouts += 1
+                    recovery = json.dumps(
+                        {
+                            "error": "timeout",
+                            "timed_out": True,
+                            "recovered_from_checkpoint": True,
+                            "message": (
+                                f"Previous ephemeral {call_name} call timed out or was interrupted "
+                                "inside the --network none sandbox and has been cleared."
+                            ),
+                            "hint": (
+                                "Do not retry blocking network/TLS/service commands inside "
+                                "--network none. Use short explicit timeouts (<=10s) on 127.0.0.1, "
+                                "inspect/invoke the real local module directly, or submit "
+                                "verification_tier='tier_c_static' with a concrete static "
+                                "curl/Burp PoC template (no poc_output)."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                    await self.context.append_tool_result(
+                        call_name,
+                        call["id"],
+                        recovery,
+                        preserve=True,
+                    )
+                    state.pending.pop(0)
+                    state.in_flight_write = None
+                elif skip_interrupted_write:
+                    await self.context.append_tool_result(
+                        call_name,
+                        call["id"],
+                        "Interrupted write with unknown outcome. Do not replay this call. Check the blackboard before continuing.",
+                        preserve=True,
+                    )
+                    state.pending.pop(0)
+                    state.in_flight_write = None
         # Retired tool declarations may finish calls already journaled by an older worker.
         # Only those call IDs can use them. New model turns see the current schemas.
         self._pending_tools = {
@@ -410,6 +467,17 @@ class AgentRunner:
             "sandbox_exec",
             "sandbox_http",
         } and (tool is None or tool.read_only)
+
+    def _requires_write_barrier(self, call: dict) -> bool:
+        name = call["function"]["name"]
+        if name in _EPHEMERAL_SANDBOX_TOOLS:
+            return False
+        if name == "blackboard_ops" and self._read_only(call):
+            return False
+        tool = self._tools.get(name) or self._pending_tools.get((call["id"], name))
+        if tool is not None:
+            return tool.uses_write_barrier
+        return not self._read_only(call)
 
     def _canonical_call_key(self, call: dict) -> str:
         fn = call["function"]
@@ -665,7 +733,7 @@ class AgentRunner:
                 )
             if cancel.is_set():
                 return
-            if not reads:
+            if not reads and self._requires_write_barrier(group[0]):
                 # Persist intent before a side effect. An ambiguous interrupted write must not be retried.
                 state.in_flight_write = group[0]["id"]
                 await self._save()
@@ -683,6 +751,50 @@ class AgentRunner:
         name = call["function"]["name"]
         if state.in_flight_write and result.outcome_unknown:
             raise RuntimeError(f"Unconfirmed outcome for {name} ({call['id']}): {result.content}")
+        if name in _EPHEMERAL_SANDBOX_TOOLS:
+            is_timeout, parsed_sandbox = _is_ephemeral_sandbox_timeout(result)
+            if is_timeout:
+                state.sandbox_timeouts += 1
+                base_msg = (
+                    str(parsed_sandbox.get("message") or "").strip()
+                    if isinstance(parsed_sandbox, dict)
+                    else ""
+                ) or f"{name} timed out inside the network-isolated (--network none) sandbox."
+                if state.sandbox_timeouts >= 2:
+                    hint = (
+                        "[SYSTEM HINT] Consecutive sandbox timeouts detected inside the "
+                        "--network none sandbox. Stop retrying blocking network/TLS/service "
+                        "commands and submit verification_tier='tier_c_static' via submit_artifact "
+                        "with a concrete static curl/Burp PoC template (using placeholders, no poc_output)."
+                    )
+                else:
+                    hint = (
+                        "The sandbox runs with --network none. Avoid dialing external hosts or "
+                        "blocking sockets; use short explicit timeouts (<=10s) on 127.0.0.1, "
+                        "inspect/invoke the real local module directly, or submit tier_c_static "
+                        "with a concrete static curl/Burp PoC template."
+                    )
+                recovery_payload: dict[str, Any] = {
+                    "error": "timeout",
+                    "timed_out": True,
+                    "message": base_msg,
+                    "consecutive_timeouts": state.sandbox_timeouts,
+                    "hint": hint,
+                }
+                if isinstance(parsed_sandbox, dict):
+                    for extra_key in ("exit_code", "stdout", "stderr", "duration_ms"):
+                        if extra_key in parsed_sandbox and parsed_sandbox[extra_key] not in (
+                            None,
+                            "",
+                        ):
+                            recovery_payload[extra_key] = parsed_sandbox[extra_key]
+                result = ToolExecutionResult(
+                    content=json.dumps(recovery_payload, ensure_ascii=False),
+                    is_error=True,
+                    outcome_unknown=False,
+                )
+            else:
+                state.sandbox_timeouts = 0
         artifact = result.artifact if not result.is_error else None
         note = result.note if not result.is_error else None
         content = result.content

@@ -790,19 +790,27 @@ def _execute_in_temp_workspace(
             )
         finally:
             if container is not None:
-                try:
-                    container.remove(force=True)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to remove patch verification container %s: %s",
-                        container_name,
-                        redact_secrets(str(exc)),
-                    )
+                _remove_verification_container(container, container_name, "patch verification")
             if client is not None:
                 try:
                     client.close()
                 except Exception:
                     pass
+
+
+def _remove_verification_container(container: Any, container_name: str, kind: str) -> None:
+    try:
+        try:
+            container.remove(force=True, v=True)
+        except TypeError:
+            container.remove(force=True)
+    except Exception as exc:
+        logger.warning(
+            "Failed to remove %s container %s: %s",
+            kind,
+            container_name,
+            redact_secrets(str(exc)),
+        )
 
 
 def _safe_container_logs(container: Any, *, stdout: bool) -> bytes:
@@ -1139,14 +1147,7 @@ def _run_isolated_container(
         return "ok", exit_code, duration_ms, "", stdout_excerpt, stderr_excerpt
     finally:
         if container is not None:
-            try:
-                container.remove(force=True)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to remove dual-proof container %s: %s",
-                    container_name,
-                    redact_secrets(str(exc)),
-                )
+            _remove_verification_container(container, container_name, "dual-proof")
         if client is not None:
             try:
                 client.close()

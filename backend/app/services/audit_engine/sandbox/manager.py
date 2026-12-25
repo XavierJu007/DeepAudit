@@ -1,8 +1,11 @@
 import asyncio
 import hashlib
 import io
+import logging
 import math
 import os
+import re
+import shutil
 import signal
 import socket
 import ssl
@@ -10,11 +13,12 @@ import struct
 import tarfile
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Collection, Iterator
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, Self, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
 
 from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
@@ -29,9 +33,19 @@ from ._workspace import project_archive
 from .client import create_docker_client
 from .models import ExecResult, SandboxSpec
 
+logger = logging.getLogger(__name__)
+
 _SUPERVISOR_SCRIPT = Path(_exec_supervisor.__file__).read_text(encoding="utf-8")
 _WORK_FILES_SCRIPT = Path(_work_files.__file__).read_text(encoding="utf-8")
 _CONNECT_TIMEOUT_FLOOR = 5.0
+_MANAGED_LABELS: tuple[tuple[str, str], ...] = (
+    ("deepaudit.managed", "true"),
+    ("shadowlens.managed", "true"),
+)
+_TASK_ID_LABELS: tuple[str, ...] = ("deepaudit.task_id", "shadowlens.task_id")
+_TEMP_CLEANUP_ROOT = Path("/tmp")
+_TEMP_DIR_PREFIXES: tuple[str, ...] = ("deepaudit-", "shadowlens-patch-")
+_ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
 
 
 @runtime_checkable
@@ -215,6 +229,7 @@ class PersistentSandbox:
         self._client = client
         self._owns_client = client is None
         self._container: Container | None = None
+        self._ephemeral_volume_name: str | None = None
         self._image: str = self.spec.image
         self._image_digest: str | None = None
         self._lifecycle = asyncio.Lock()
@@ -241,64 +256,99 @@ class PersistentSandbox:
 
     def _create(self, root: Path) -> None:
         spec = self.spec
-        client = self._client = self._client or create_docker_client()
         if bool(spec.workspace_volume) != bool(spec.workspace_volume_root):
             raise ValueError("Configure both workspace_volume and workspace_volume_root")
-        mount = Mount(
-            "/workspace",
-            spec.workspace_volume or "",
-            no_copy=True,
-            read_only=bool(spec.workspace_volume),
-        )
-        if spec.workspace_volume:
-            subpath = root.relative_to(spec.workspace_volume_root.resolve(strict=True)).as_posix()
-            if subpath == ".":
-                raise ValueError("A shared workspace volume requires a project subdirectory")
-            client.volumes.get(spec.workspace_volume)
-            mount["VolumeOptions"]["Subpath"] = subpath
-
+        client = self._client = self._client or create_docker_client()
         # A cancelled run can still be tearing down its container when a peer resumes.
         key = spec.labels.get("deepaudit.run_id") or spec.task_id
         task_key = hashlib.sha256(key.encode()).hexdigest()[:32]
-        container = self._container = client.containers.create(
-            spec.image,
-            ["sleep", "infinity"],
-            name=f"deepaudit-task-{task_key}",
-            detach=True,
-            init=True,
-            network_mode=spec.network_mode,
-            user="1000:1000",
-            cap_drop=["ALL"],
-            security_opt=["no-new-privileges:true"],
-            mem_limit=spec.memory_limit,
-            nano_cpus=int(spec.cpu_limit * 1_000_000_000),
-            pids_limit=spec.pids_limit,
-            read_only=spec.read_only_root,
-            labels={**spec.labels, "deepaudit.managed": "true", "deepaudit.task_id": spec.task_id},
-            mounts=[mount],
-            working_dir="/workspace",
-            tmpfs={
-                "/work": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000",
-                "/tmp": "rw,nosuid,nodev,mode=1777",
-                "/home/sandbox": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000",
-            },
-        )
-        if spec.workspace_volume:
-            # Older daemons can silently discard unknown mount options.
-            actual = container.attrs["HostConfig"]["Mounts"][0]
-            if actual.get("VolumeOptions", {}).get("Subpath") != subpath or not actual["ReadOnly"]:
-                raise RuntimeError("Docker did not accept the read-only project subdirectory mount")
-        container.start()
-        self._image = spec.image
-        self._image_digest = _resolve_image_digest(container)
-        if not spec.workspace_volume:
-            with project_archive(root, spec.exclude_patterns) as archive:
-                if not container.put_archive("/workspace", archive):
-                    raise RuntimeError("Docker failed to upload the project archive")
-            # The mount point itself can retain its original mode after tar extraction.
-            status, error = container.exec_run(["chmod", "0555", "/workspace"], user="0:0")
-            if status != 0:
-                raise RuntimeError(f"Could not seal /workspace: {error!r}")
+        try:
+            if spec.workspace_volume:
+                subpath = root.relative_to(
+                    spec.workspace_volume_root.resolve(strict=True)
+                ).as_posix()
+                if subpath == ".":
+                    raise ValueError("A shared workspace volume requires a project subdirectory")
+                client.volumes.get(spec.workspace_volume)
+                mount = Mount(
+                    "/workspace",
+                    spec.workspace_volume,
+                    no_copy=True,
+                    read_only=True,
+                )
+                mount["VolumeOptions"]["Subpath"] = subpath
+            else:
+                volume_name = f"deepaudit-ws-{task_key}-{uuid.uuid4().hex[:8]}"
+                client.volumes.create(
+                    name=volume_name,
+                    labels={
+                        "deepaudit.managed": "true",
+                        "deepaudit.ephemeral": "true",
+                        "deepaudit.task_id": spec.task_id,
+                    },
+                )
+                self._ephemeral_volume_name = volume_name
+                mount = Mount(
+                    "/workspace",
+                    volume_name,
+                    no_copy=True,
+                    read_only=False,
+                )
+
+            container = self._container = client.containers.create(
+                spec.image,
+                ["sleep", "infinity"],
+                name=f"deepaudit-task-{task_key}",
+                detach=True,
+                init=True,
+                network_mode=spec.network_mode,
+                user="1000:1000",
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                mem_limit=spec.memory_limit,
+                nano_cpus=int(spec.cpu_limit * 1_000_000_000),
+                pids_limit=spec.pids_limit,
+                read_only=spec.read_only_root,
+                labels={
+                    **spec.labels,
+                    "deepaudit.managed": "true",
+                    "deepaudit.task_id": spec.task_id,
+                },
+                mounts=[mount],
+                working_dir="/workspace",
+                tmpfs={
+                    "/work": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=256m",
+                    "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+                    "/home/sandbox": "rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=64m",
+                },
+            )
+            if spec.workspace_volume:
+                # Older daemons can silently discard unknown mount options.
+                actual = container.attrs["HostConfig"]["Mounts"][0]
+                if (
+                    actual.get("VolumeOptions", {}).get("Subpath") != subpath
+                    or not actual["ReadOnly"]
+                ):
+                    raise RuntimeError(
+                        "Docker did not accept the read-only project subdirectory mount"
+                    )
+            container.start()
+            self._image = spec.image
+            self._image_digest = _resolve_image_digest(container)
+            if not spec.workspace_volume:
+                with project_archive(root, spec.exclude_patterns) as archive:
+                    if not container.put_archive("/workspace", archive):
+                        raise RuntimeError("Docker failed to upload the project archive")
+                # The mount point itself can retain its original mode after tar extraction.
+                status, error = container.exec_run(["chmod", "0555", "/workspace"], user="0:0")
+                if status != 0:
+                    raise RuntimeError(f"Could not seal /workspace: {error!r}")
+        except BaseException:
+            try:
+                self._close()
+            except Exception:
+                logger.warning("Failed to roll back partial sandbox resources", exc_info=True)
+            raise
 
     async def start(self, project_root: Path) -> None:
         root = Path(project_root).resolve(strict=True)
@@ -465,12 +515,20 @@ class PersistentSandbox:
         return await asyncio.to_thread(self._work_io, await self._running(), rel_path, None)
 
     def _close(self) -> None:
-        if self._container is not None:
-            _remove(self._container)
-            self._container = None
-        if self._owns_client and self._client is not None:
-            self._client.close()
-            self._client = None
+        container = self._container
+        volume_name = self._ephemeral_volume_name
+        self._container = None
+        self._ephemeral_volume_name = None
+        try:
+            if container is not None:
+                _remove(container)
+            if volume_name is not None and self._client is not None:
+                with suppress(NotFound):
+                    self._client.volumes.get(volume_name).remove(force=True)
+        finally:
+            if self._owns_client and self._client is not None:
+                self._client.close()
+                self._client = None
 
     async def close(self) -> None:
         async with self._lifecycle:
@@ -479,6 +537,297 @@ class PersistentSandbox:
                 await asyncio.shield(job)
             finally:
                 await job
+
+
+def _parse_docker_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = _ISO_FRAC_RE.sub(r"\1", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _is_managed_labels(labels: Any) -> bool:
+    if not isinstance(labels, dict):
+        return False
+    return any(labels.get(key) == val for key, val in _MANAGED_LABELS)
+
+
+def _extract_task_id(labels: Any) -> str:
+    if not isinstance(labels, dict):
+        return ""
+    for key in _TASK_ID_LABELS:
+        val = labels.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _container_labels(container: Any) -> dict[str, Any]:
+    labels = getattr(container, "labels", None)
+    if isinstance(labels, dict):
+        return labels
+    attrs = getattr(container, "attrs", None)
+    if isinstance(attrs, dict):
+        cfg = attrs.get("Config")
+        if isinstance(cfg, dict) and isinstance(cfg.get("Labels"), dict):
+            return cfg["Labels"]
+    return {}
+
+
+def _volume_labels(volume: Any) -> dict[str, Any]:
+    attrs = getattr(volume, "attrs", None)
+    if isinstance(attrs, dict) and isinstance(attrs.get("Labels"), dict):
+        return attrs["Labels"]
+    labels = getattr(volume, "labels", None)
+    if isinstance(labels, dict):
+        return labels
+    return {}
+
+
+def _container_status(container: Any) -> str:
+    raw = getattr(container, "status", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    attrs = getattr(container, "attrs", None)
+    if isinstance(attrs, dict):
+        state = attrs.get("State")
+        if isinstance(state, dict):
+            st = state.get("Status")
+            if isinstance(st, str) and st.strip():
+                return st.strip().lower()
+            if state.get("Running") is True:
+                return "running"
+            if state.get("Running") is False:
+                return "exited"
+    return ""
+
+
+def _container_mount_names(container: Any) -> set[str]:
+    names: set[str] = set()
+    attrs = getattr(container, "attrs", None)
+    if not isinstance(attrs, dict):
+        return names
+    mounts = attrs.get("Mounts")
+    if isinstance(mounts, list):
+        for mount in mounts:
+            if isinstance(mount, dict) and mount.get("Name"):
+                names.add(str(mount["Name"]))
+    return names
+
+
+def _list_managed_containers(engine: docker.DockerClient) -> list[Any]:
+    seen: dict[Any, Any] = {}
+    for label_key, label_val in _MANAGED_LABELS:
+        for container in engine.containers.list(
+            all=True, filters={"label": f"{label_key}={label_val}"}
+        ):
+            if not _is_managed_labels(_container_labels(container)):
+                continue
+            cid = getattr(container, "id", None) or id(container)
+            seen.setdefault(cid, container)
+    return list(seen.values())
+
+
+def _list_managed_volumes(engine: docker.DockerClient) -> list[Any]:
+    seen: dict[str, Any] = {}
+    for label_key, label_val in _MANAGED_LABELS:
+        for volume in engine.volumes.list(filters={"label": f"{label_key}={label_val}"}):
+            if not _is_managed_labels(_volume_labels(volume)):
+                continue
+            name = str(getattr(volume, "name", "") or "")
+            if name:
+                seen.setdefault(name, volume)
+    return list(seen.values())
+
+
+def get_managed_sandbox_counts(
+    *,
+    client: docker.DockerClient | None = None,
+) -> dict[str, int]:
+    """Return counts of ShadowLens/DeepAudit managed containers and volumes (zeros if unreachable)."""
+    engine = client
+    owns_client = client is None
+    try:
+        if engine is None:
+            engine = create_docker_client(timeout=5)
+        containers = _list_managed_containers(engine)
+        volumes = _list_managed_volumes(engine)
+        return {
+            "managed_containers": len(containers),
+            "managed_volumes": len(volumes),
+        }
+    except Exception:
+        return {"managed_containers": 0, "managed_volumes": 0}
+    finally:
+        if owns_client and engine is not None:
+            with suppress(Exception):
+                engine.close()
+
+
+def _cleanup_stale_temp_dirs(max_age_seconds: float, now_ts: float) -> tuple[int, list[str]]:
+    removed = 0
+    errors: list[str] = []
+    root = _TEMP_CLEANUP_ROOT
+    if not root.is_dir():
+        return 0, []
+    try:
+        entries = list(root.iterdir())
+    except OSError as exc:
+        return 0, [f"temp dir scan failed: {exc}"]
+    for entry in entries:
+        if not entry.name.startswith(_TEMP_DIR_PREFIXES):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            mtime = entry.stat().st_mtime
+            if now_ts - mtime >= max_age_seconds:
+                shutil.rmtree(entry)
+                removed += 1
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            errors.append(f"temp dir {entry.name}: {exc}")
+    return removed, errors
+
+
+async def cleanup_managed_sandboxes(
+    max_age_seconds: float = 7200.0,
+    *,
+    client: docker.DockerClient | None = None,
+    active_task_ids: Collection[str] = (),
+    remove_stopped: bool = True,
+    cleanup_temp_dirs: bool = True,
+) -> dict[str, Any]:
+    """Clean up orphaned managed containers, volumes, and temp dirs using strict label isolation."""
+    if not math.isfinite(max_age_seconds) or max_age_seconds < 0:
+        raise ValueError("Expected a nonnegative maximum age")
+
+    active_ids = {str(tid).strip() for tid in active_task_ids if str(tid or "").strip()}
+
+    def cleanup() -> dict[str, Any]:
+        containers_removed = 0
+        volumes_removed = 0
+        temp_dirs_removed = 0
+        errors: list[str] = []
+        now = datetime.now(UTC)
+
+        engine = client
+        owns_client = client is None
+        try:
+            if engine is None:
+                engine = create_docker_client(timeout=10)
+        except Exception as exc:
+            errors.append(f"Docker unavailable: {exc}")
+            engine = None
+
+        if engine is not None:
+            try:
+                kept_containers: list[Any] = []
+                try:
+                    managed_containers = _list_managed_containers(engine)
+                except Exception as exc:
+                    managed_containers = []
+                    errors.append(f"list managed containers: {exc}")
+
+                for container in managed_containers:
+                    labels = _container_labels(container)
+                    if not _is_managed_labels(labels):
+                        continue
+                    task_id = _extract_task_id(labels)
+                    if task_id and task_id in active_ids:
+                        kept_containers.append(container)
+                        continue
+                    status = _container_status(container)
+                    attrs = getattr(container, "attrs", None)
+                    created = _parse_docker_timestamp(
+                        attrs.get("Created") if isinstance(attrs, dict) else None
+                    )
+                    is_old = (
+                        created is not None and (now - created).total_seconds() >= max_age_seconds
+                    )
+                    should_remove = (remove_stopped and status in {"exited", "dead"}) or is_old
+                    if not should_remove:
+                        kept_containers.append(container)
+                        continue
+                    try:
+                        _remove(container)
+                        containers_removed += 1
+                    except Exception as exc:
+                        kept_containers.append(container)
+                        cname = getattr(container, "name", None) or getattr(
+                            container, "id", "unknown"
+                        )
+                        errors.append(f"container {cname}: {exc}")
+
+                in_use_volumes: set[str] = set()
+                for kept in kept_containers:
+                    in_use_volumes.update(_container_mount_names(kept))
+                try:
+                    for running in engine.containers.list(filters={"status": "running"}):
+                        in_use_volumes.update(_container_mount_names(running))
+                except Exception as exc:
+                    errors.append(f"list running containers: {exc}")
+
+                try:
+                    managed_volumes = _list_managed_volumes(engine)
+                except Exception as exc:
+                    managed_volumes = []
+                    errors.append(f"list managed volumes: {exc}")
+
+                for volume in managed_volumes:
+                    labels = _volume_labels(volume)
+                    if not _is_managed_labels(labels):
+                        continue
+                    vol_name = str(getattr(volume, "name", "") or "")
+                    if not vol_name or vol_name in in_use_volumes:
+                        continue
+                    task_id = _extract_task_id(labels)
+                    if task_id and task_id in active_ids:
+                        continue
+                    is_ephemeral = labels.get("deepaudit.ephemeral") == "true"
+                    attrs = getattr(volume, "attrs", None)
+                    created = _parse_docker_timestamp(
+                        attrs.get("CreatedAt") if isinstance(attrs, dict) else None
+                    )
+                    is_old = (
+                        created is not None and (now - created).total_seconds() >= max_age_seconds
+                    )
+                    if not (is_ephemeral or is_old):
+                        continue
+                    try:
+                        volume.remove(force=True)
+                        volumes_removed += 1
+                    except NotFound:
+                        continue
+                    except Exception as exc:
+                        errors.append(f"volume {vol_name}: {exc}")
+            finally:
+                if owns_client:
+                    with suppress(Exception):
+                        engine.close()
+
+        if cleanup_temp_dirs:
+            temp_dirs_removed, temp_errors = _cleanup_stale_temp_dirs(
+                max_age_seconds, now.timestamp()
+            )
+            errors.extend(temp_errors)
+
+        return {
+            "containers_removed": containers_removed,
+            "volumes_removed": volumes_removed,
+            "temp_dirs_removed": temp_dirs_removed,
+            "errors": errors,
+        }
+
+    return await asyncio.to_thread(cleanup)
 
 
 async def cleanup_orphaned_containers(
@@ -501,8 +850,8 @@ async def cleanup_orphaned_containers(
             ):
                 if container.labels.get("deepaudit.task_id") in active_task_ids:
                     continue
-                created = datetime.fromisoformat(container.attrs["Created"])
-                if (now - created).total_seconds() >= max_age_seconds:
+                created = _parse_docker_timestamp(container.attrs.get("Created"))
+                if created is not None and (now - created).total_seconds() >= max_age_seconds:
                     _remove(container)
                     removed += 1
             return removed

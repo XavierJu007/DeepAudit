@@ -25,8 +25,10 @@ class ToolExecutionResult(BaseModel):
 
     @classmethod
     def failure(cls, code: str, message: str, **details) -> "ToolExecutionResult":
-        return cls(content=json.dumps({"error": code, "message": message, **details}, ensure_ascii=False),
-                   is_error=True)
+        return cls(
+            content=json.dumps({"error": code, "message": message, **details}, ensure_ascii=False),
+            is_error=True,
+        )
 
 
 def _clean_schema(schema: dict) -> None:
@@ -40,7 +42,11 @@ def _clean_schema(schema: dict) -> None:
             for child in schema["anyOf"]
             if not (isinstance(child, dict) and child.get("type") == "null" and len(child) == 1)
         ]
-        if len(non_null) == 1 and len(non_null) < len(schema["anyOf"]) and isinstance(non_null[0], dict):
+        if (
+            len(non_null) == 1
+            and len(non_null) < len(schema["anyOf"])
+            and isinstance(non_null[0], dict)
+        ):
             target = dict(non_null[0])
             schema.pop("anyOf")
             if schema.get("default") is None:
@@ -62,24 +68,42 @@ def _clean_schema(schema: dict) -> None:
         schema.pop("$defs", None)
 
 
-class ToolSpec(Generic[Args]):
+class ToolSpec(Generic[Args]):  # noqa: UP046
     name: str
     description: str
     args_model: type[Args]
     read_only: bool = True
+    requires_write_barrier: bool | None = None
     timeout_seconds: float = 60.0
 
+    @property
+    def uses_write_barrier(self) -> bool:
+        if self.requires_write_barrier is None:
+            return not self.read_only
+        return bool(self.requires_write_barrier)
+
     def set_timeout(self, seconds: float) -> None:
-        # A specialized tool may have a tighter ceiling than the task default.
+        # Specialized tools with a higher declared timeout need at least that floor,
+        # while specialized tools with a tighter ceiling than the default stay clamped.
         ceiling = type(self).timeout_seconds
-        self.timeout_seconds = seconds if ceiling == ToolSpec.timeout_seconds else min(seconds, ceiling)
+        if ceiling > ToolSpec.timeout_seconds:
+            self.timeout_seconds = max(seconds, ceiling)
+        elif ceiling == ToolSpec.timeout_seconds:
+            self.timeout_seconds = seconds
+        else:
+            self.timeout_seconds = min(seconds, ceiling)
 
     def to_openai_schema(self) -> dict:
         parameters = self.args_model.model_json_schema()
         _clean_schema(parameters)
-        return {"type": "function", "function": {
-            "name": self.name, "description": self.description, "parameters": parameters,
-        }}
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": parameters,
+            },
+        }
 
 
 class BaseAuditTool(ToolSpec[Args], ABC):
@@ -108,8 +132,10 @@ class BaseAuditTool(ToolSpec[Args], ABC):
             if repaired_args is not None:
                 args = repaired_args
             else:
-                issues = [{"field": ".".join(map(str, issue["loc"])), "message": issue["msg"]}
-                          for issue in exc.errors(include_url=False, include_input=False)]
+                issues = [
+                    {"field": ".".join(map(str, issue["loc"])), "message": issue["msg"]}
+                    for issue in exc.errors(include_url=False, include_input=False)
+                ]
                 return ToolExecutionResult.failure(
                     "invalid_arguments",
                     "Correct the arguments according to issues and do not repeat the same invalid call.",

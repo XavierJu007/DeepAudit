@@ -84,6 +84,7 @@ from ..poc_template_synthesizer import (
 )
 from ..project_security_memory import ProjectSecurityMemory
 from ..recon_model import build_recon_model, format_recon_prompt_context
+from ..review_batcher import group_findings_for_critic
 from ..runtime import (
     AgentConfig,
     AgentRunner,
@@ -428,6 +429,52 @@ def _merge_counter_evidence(
     return merged
 
 
+_SLICE_MEMORY_REVIEW_FIELDS = frozenset(
+    {
+        "critic_verdict",
+        "critic_confidence",
+        "critic_reasoning",
+        "counter_evidence",
+        "verification_tier",
+        "verification_status",
+        "poc_script",
+        "poc_output",
+        "reproduction_steps",
+        "expected_observation",
+        "verification_artifact",
+        "fingerprint",
+    }
+)
+
+
+def _strip_review_fields_for_slice_memory(finding: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {k: deepcopy(v) for k, v in finding.items() if k not in _SLICE_MEMORY_REVIEW_FIELDS}
+    cleaned["hard_gate_passed"] = bool(finding.get("hard_gate_passed", True))
+    return cleaned
+
+
+def _is_recoverable_ephemeral_sandbox_checkpoint(checkpoint: dict | None) -> bool:
+    if not isinstance(checkpoint, dict):
+        return False
+    state = checkpoint.get("state")
+    if not isinstance(state, dict):
+        return False
+    error_text = str(state.get("error") or "")
+    if (
+        "Unconfirmed outcome for sandbox_exec" in error_text
+        or "Unconfirmed outcome for sandbox_http" in error_text
+    ):
+        return True
+    in_flight = state.get("in_flight_write")
+    pending = state.get("pending") or []
+    if in_flight and pending and isinstance(pending[0], dict):
+        call = pending[0]
+        fn = call.get("function") or {}
+        if call.get("id") == in_flight and fn.get("name") in {"sandbox_exec", "sandbox_http"}:
+            return True
+    return False
+
+
 class AuditOrchestrator:
     def __init__(
         self,
@@ -509,6 +556,12 @@ class AuditOrchestrator:
         self.in_scope_files: set[str] | None = None
         self.recon_model: dict | None = None
         self.sandbox = None
+        self._owns_sandbox: bool = False
+        self._owned_sandbox = None
+        self._sandbox_languages: list[str] = []
+        self._baseline_had_sandbox: bool = False
+        self._sandbox_lock = asyncio.Lock()
+        self._resources: AsyncExitStack | None = None
         self.custom_rules = None
         self.taint_backend = None
         self.taint_ready = False
@@ -532,6 +585,7 @@ class AuditOrchestrator:
         self._dual_critic_decisions: list[dict] = []
         self._dual_critic_arbitrations: int = 0
         self._scope_file_hashes: dict[str, str] = {}
+        self._auth_config_fp: str | None = None
         self._streaming_critic_locks: dict[str, asyncio.Lock] = {}
         self._streaming_active = False
         self._used_streaming = False
@@ -1092,7 +1146,83 @@ class AuditOrchestrator:
             if self._last_checkpoint_board is not None:
                 self._last_checkpoint_board["slices"][item.slice_id] = value
 
+    def _sync_intelligence_sandbox(self, sandbox: Any) -> None:
+        intelligence = getattr(self, "intelligence", None)
+        if intelligence is None:
+            return
+        if hasattr(intelligence, "search") and intelligence.search is not None:
+            intelligence.search.sandbox = sandbox
+        if hasattr(intelligence, "lsp") and intelligence.lsp is not None:
+            intelligence.lsp.sandbox = sandbox
+
+    async def _release_owned_sandbox(self) -> None:
+        async with self._sandbox_lock:
+            if not self._owns_sandbox or self.sandbox is None:
+                return
+            sandbox = self.sandbox
+            self.sandbox = None
+            self.custom_rules = None
+            self._sync_intelligence_sandbox(None)
+            try:
+                await sandbox.close()
+            except Exception as exc:
+                await self._warn(f"Failed to close owned sandbox: {exc}")
+
+    async def _ensure_verification_sandbox(self):
+        if self.sandbox is not None:
+            return self.sandbox
+        if not self.config.use_sandbox or self.config.verification_level != "sandbox":
+            return None
+        async with self._sandbox_lock:
+            if self.sandbox is not None:
+                return self.sandbox
+            sandbox = self._owned_sandbox
+            if sandbox is None:
+                languages = list(self._sandbox_languages)
+                if not languages and isinstance(self.repo_stats.get("languages"), dict):
+                    langs_map = self.repo_stats["languages"]
+                    languages = sorted(langs_map, key=lambda lang: (-langs_map[lang], lang))
+                try:
+                    selection = await asyncio.to_thread(
+                        SandboxImageRouter().route, languages, self.config.engine_mode
+                    )
+                    sandbox = PersistentSandbox(
+                        SandboxSpec(
+                            task_id=self.config.task_id,
+                            profile=selection.profile,
+                            image=selection.image,
+                            labels={"deepaudit.run_id": self.config.run_id}
+                            if self.config.run_id
+                            else {},
+                            exclude_patterns=self.config.exclude_patterns,
+                        )
+                    )
+                    if self._resources is not None:
+                        self._resources.push_async_callback(sandbox.close)
+                    self._owned_sandbox = sandbox
+                except (DockerException, OSError, RuntimeError) as exc:
+                    await self._warn(
+                        f"Verification sandbox unavailable; continuing with static verification. {exc}"
+                    )
+                    return None
+            try:
+                await sandbox.start(self.root)
+            except (DockerException, OSError, RuntimeError) as exc:
+                try:
+                    await sandbox.close()
+                except Exception:
+                    pass
+                await self._warn(
+                    f"Verification sandbox failed to start; continuing with static verification. {exc}"
+                )
+                return None
+            self.sandbox = sandbox
+            self._owns_sandbox = True
+            self._sync_intelligence_sandbox(sandbox)
+            return sandbox
+
     async def _baseline(self, stack: AsyncExitStack, scratch: Path):
+        self._resources = stack
         database = scratch / "index.sqlite"
         repo = await prepare_in_thread(
             _build_index,
@@ -1106,7 +1236,12 @@ class AuditOrchestrator:
         if self._effective_target_files is not None or self.config.exclude_patterns:
             self.in_scope_files = self.index.file_paths()
         languages = sorted(repo.languages, key=lambda lang: (-repo.languages[lang], lang))
-        if self.config.use_sandbox:
+        self._sandbox_languages = list(languages)
+        if self.sandbox is not None:
+            # Caller/test injected an external sandbox; do not overwrite or close it.
+            self._owns_sandbox = False
+            self._baseline_had_sandbox = True
+        elif self.config.use_sandbox:
             try:
                 selection = await asyncio.to_thread(
                     SandboxImageRouter().route, languages, self.config.engine_mode
@@ -1151,61 +1286,68 @@ class AuditOrchestrator:
                 stack.push_async_callback(sandbox.close)
                 await sandbox.start(self.root)
                 self.sandbox = sandbox
+                self._owned_sandbox = sandbox
+                self._owns_sandbox = True
+                self._baseline_had_sandbox = True
             except (DockerException, OSError, RuntimeError) as exc:
                 if self.config.require_engine and self.degraded:
                     raise
                 await self._warn(f"Sandbox unavailable. Continuing with the source index. {exc}")
+        try:
+            if self.sandbox is not None:
+                self.custom_rules = CustomRuleRunner(self.sandbox)
+            if self.baseline_completed:
+                # Deep analysis databases are sandbox-local, even when the baseline signals are durable.
+                if self.sandbox is not None and not self._taint_engine_skipped():
+                    await self._prepare_taint(languages)
+            elif self.sandbox is None:
+                if (
+                    not self._is_engine_skipped("baseline", "sast", "baseline_sast")
+                    and is_host_sast_fallback_enabled()
+                ):
+                    fallback = await run_host_static_fallback(
+                        self.root,
+                        languages=languages,
+                        exclude_patterns=self.config.exclude_patterns,
+                        external_rules=self.external_pack.external_rules(),
+                    )
+                    self.repo_stats["baseline_scan_source"] = fallback.source
+                    self.repo_stats["baseline_sast"] = {
+                        "source": fallback.source,
+                        "tools_executed": fallback.tools_executed,
+                        "tools_skipped": fallback.tools_skipped,
+                        "errors": fallback.errors,
+                        "duration_ms": fallback.duration_ms,
+                    }
+                    for signal in fallback.signals:
+                        if self.in_scope_files is None or signal.file_path in self.in_scope_files:
+                            await self.board.add_signal(signal)
+                    await self._warn(
+                        "Docker sandbox unavailable; ran opt-in read-only host static SAST fallback "
+                        "(dynamic sandbox verification remains disabled)."
+                    )
+                    for warning in fallback.errors:
+                        await self._warn(warning)
+                else:
+                    self.repo_stats["baseline_sast"] = {
+                        "tools_executed": [],
+                        "skipped_reason": "No task sandbox",
+                    }
+            elif self._is_engine_skipped("baseline", "sast", "baseline_sast"):
+                self.repo_stats["baseline_sast"] = {
+                    "tools_executed": [],
+                    "skipped_reason": "Skipped by steering control",
+                }
+            else:
+                await self._baseline_scans(languages)
+        finally:
+            if self._owns_sandbox and not self.taint_ready:
+                await self._release_owned_sandbox()
         lsp = LSPBridge(self.sandbox, primary_languages=languages if self.sandbox else [])
         stack.push_async_callback(lsp.close)
         self.intelligence = CodeIntelligenceService(
             self.index, self.sandbox, lsp=lsp, exclude_patterns=self.config.exclude_patterns
         )
-        if self.sandbox is not None:
-            self.custom_rules = CustomRuleRunner(self.sandbox)
-        if self.baseline_completed:
-            # Deep analysis databases are sandbox-local, even when the baseline signals are durable.
-            if self.sandbox is not None and not self._taint_engine_skipped():
-                await self._prepare_taint(languages)
-        elif self.sandbox is None:
-            if (
-                not self._is_engine_skipped("baseline", "sast", "baseline_sast")
-                and is_host_sast_fallback_enabled()
-            ):
-                fallback = await run_host_static_fallback(
-                    self.root,
-                    languages=languages,
-                    exclude_patterns=self.config.exclude_patterns,
-                    external_rules=self.external_pack.external_rules(),
-                )
-                self.repo_stats["baseline_scan_source"] = fallback.source
-                self.repo_stats["baseline_sast"] = {
-                    "source": fallback.source,
-                    "tools_executed": fallback.tools_executed,
-                    "tools_skipped": fallback.tools_skipped,
-                    "errors": fallback.errors,
-                    "duration_ms": fallback.duration_ms,
-                }
-                for signal in fallback.signals:
-                    if self.in_scope_files is None or signal.file_path in self.in_scope_files:
-                        await self.board.add_signal(signal)
-                await self._warn(
-                    "Docker sandbox unavailable; ran opt-in read-only host static SAST fallback "
-                    "(dynamic sandbox verification remains disabled)."
-                )
-                for warning in fallback.errors:
-                    await self._warn(warning)
-            else:
-                self.repo_stats["baseline_sast"] = {
-                    "tools_executed": [],
-                    "skipped_reason": "No task sandbox",
-                }
-        elif self._is_engine_skipped("baseline", "sast", "baseline_sast"):
-            self.repo_stats["baseline_sast"] = {
-                "tools_executed": [],
-                "skipped_reason": "Skipped by steering control",
-            }
-        else:
-            await self._baseline_scans(languages)
         self.coverage_ledger = await asyncio.to_thread(
             build_coverage_ledger,
             self.root,
@@ -1287,6 +1429,7 @@ class AuditOrchestrator:
             return
         self.repo_stats["memory_cache_hits"] = 0
         self.repo_stats["memory_reused_files"] = 0
+        self.repo_stats["slices_skipped_memory"] = 0
         if getattr(self.config, "force_full_reaudit", False):
             return
         scope_files: Iterable[str] = (
@@ -1484,9 +1627,206 @@ class AuditOrchestrator:
         except Exception as exc:
             await self._warn(f"Project security memory persistence unavailable: {exc}")
 
+    async def _ensure_slice_memory_context(self) -> tuple[Any | None, str | None]:
+        if not getattr(self.config, "enable_project_security_memory", True):
+            return None, None
+        if not getattr(self.config, "project_id", None):
+            return None, None
+        try:
+            from .. import slice_memory
+        except Exception as exc:
+            await self._warn(f"Slice memory unavailable: {exc}")
+            return None, None
+        if not self._scope_file_hashes and getattr(self, "index", None) is not None:
+            scope_files: Iterable[str] = (
+                self.in_scope_files if self.in_scope_files is not None else self.index.file_paths()
+            )
+            try:
+                self._scope_file_hashes = await asyncio.to_thread(
+                    _compute_file_hashes, self.root, scope_files
+                )
+            except Exception as exc:
+                await self._warn(f"Slice memory file hashing unavailable: {exc}")
+                return None, None
+        if self._auth_config_fp is None:
+            try:
+                self._auth_config_fp = await asyncio.to_thread(
+                    slice_memory.compute_auth_route_config_fingerprint,
+                    self.root,
+                    self.recon_model,
+                    self._scope_file_hashes,
+                    rule_version="v12",
+                    audit_profile=self.config.audit_profile,
+                )
+            except Exception as exc:
+                await self._warn(f"Slice memory fingerprint unavailable: {exc}")
+                return None, None
+        return slice_memory, self._auth_config_fp
+
+    async def _compute_slice_memory_fingerprint(
+        self, slice_: AuditSlice
+    ) -> tuple[Any | None, str | None]:
+        if not slice_.target_files:
+            return None, None
+        slice_memory, auth_config_fp = await self._ensure_slice_memory_context()
+        if slice_memory is None or not auth_config_fp:
+            return None, None
+        norm_targets: list[str] = []
+        for raw_rel in slice_.target_files:
+            norm = str(raw_rel or "").replace("\\", "/").strip()
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if norm:
+                norm_targets.append(norm)
+        if not norm_targets:
+            return None, None
+        missing = [rel for rel in norm_targets if rel not in self._scope_file_hashes]
+        if missing:
+            try:
+                self._scope_file_hashes.update(
+                    await asyncio.to_thread(_compute_file_hashes, self.root, missing)
+                )
+            except Exception as exc:
+                await self._warn(f"Slice memory target hashing unavailable: {exc}")
+                return None, None
+        if any(rel not in self._scope_file_hashes for rel in norm_targets):
+            return None, None
+        try:
+            slice_fp = await asyncio.to_thread(
+                slice_memory.compute_slice_fingerprint,
+                norm_targets,
+                self._scope_file_hashes,
+                self.compositional_summaries,
+                auth_config_fp,
+                rule_version="v12",
+            )
+        except Exception as exc:
+            await self._warn(f"Slice memory fingerprint computation failed: {exc}")
+            return None, None
+        return slice_memory, slice_fp
+
+    async def _try_reuse_slice_from_memory(self, slice_: AuditSlice) -> bool:
+        project_id = getattr(self.config, "project_id", None)
+        if (
+            not getattr(self.config, "enable_project_security_memory", True)
+            or not project_id
+            or getattr(self.config, "force_full_reaudit", False)
+            or slice_.slice_id in self.slice_checkpoints
+            or not slice_.target_files
+        ):
+            return False
+        slice_memory, slice_fp = await self._compute_slice_memory_fingerprint(slice_)
+        if slice_memory is None or not slice_fp:
+            return False
+        try:
+            cached = await asyncio.to_thread(
+                ProjectSecurityMemory().lookup_reusable_slice,
+                str(project_id),
+                slice_.slice_id,
+                slice_fp,
+            )
+        except Exception as exc:
+            await self._warn(f"Slice memory lookup unavailable: {exc}")
+            return False
+        if not isinstance(cached, dict):
+            return False
+        raw_findings = cached.get("findings") or []
+        if not isinstance(raw_findings, list):
+            return False
+        valid_findings = slice_memory.validate_cached_slice_findings(raw_findings)
+        if raw_findings and len(valid_findings) != len(raw_findings):
+            await self._warn(
+                f"Slice memory entry for {slice_.slice_id} failed finding validation; re-auditing."
+            )
+            return False
+        restored: list[CandidateFinding] = []
+        for raw in valid_findings:
+            cleaned = _strip_review_fields_for_slice_memory(raw)
+            cleaned["slice_id"] = slice_.slice_id
+            cleaned.setdefault("author_agent_id", "project-security-memory")
+            try:
+                restored.append(CandidateFinding.model_validate(cleaned))
+            except Exception as exc:
+                await self._warn(
+                    f"Slice memory finding for {slice_.slice_id} could not be validated ({exc}); re-auditing."
+                )
+                return False
+        restored_count = 0
+        for cand in restored:
+            try:
+                await self.board.add_finding(cand)
+                restored_count += 1
+            except ValueError:
+                continue
+        reuse_summary = (
+            str(cached.get("summary") or "").strip()
+            or f"Reused verified slice findings from project security memory ({restored_count} findings)."
+        )
+        slice_.status = "completed"
+        slice_.assigned_agent_id = "project-security-memory"
+        slice_.findings_count = restored_count
+        slice_.duration_ms = 0
+        await self.board.add_slice(slice_)
+        await self._event(
+            "slice_update",
+            slice_.title,
+            **slice_.model_dump(),
+            memory_reused=True,
+            summary=reuse_summary,
+        )
+        self.repo_stats["slices_skipped_memory"] = (
+            int(self.repo_stats.get("slices_skipped_memory") or 0) + 1
+        )
+        if self.coverage_ledger is not None:
+            for rel_path in slice_.target_files:
+                self.coverage_ledger.mark_analyzed(rel_path)
+        return True
+
+    async def _record_slice_to_memory(self, slice_: AuditSlice) -> None:
+        project_id = getattr(self.config, "project_id", None)
+        if (
+            slice_.status != "completed"
+            or self.cancel.is_set()
+            or self.budget_limited
+            or not getattr(self.config, "enable_project_security_memory", True)
+            or not project_id
+            or not slice_.target_files
+        ):
+            return
+        agent_node = self.nodes.get(slice_.assigned_agent_id) if slice_.assigned_agent_id else None
+        if agent_node is not None and agent_node.status != "completed":
+            return
+        slice_memory, slice_fp = await self._compute_slice_memory_fingerprint(slice_)
+        if slice_memory is None or not slice_fp:
+            return
+        try:
+            snapshot = await self.board.to_snapshot()
+            slice_findings = [
+                _strip_review_fields_for_slice_memory(raw)
+                for raw in (snapshot.get("findings") or {}).values()
+                if isinstance(raw, dict)
+                and raw.get("slice_id") == slice_.slice_id
+                and bool(raw.get("hard_gate_passed"))
+            ]
+            validated_findings = slice_memory.validate_cached_slice_findings(slice_findings)
+            summary = (agent_node.result_summary if agent_node is not None else "") or ""
+            await asyncio.to_thread(
+                ProjectSecurityMemory().record_verified_slice,
+                str(project_id),
+                slice_.slice_id,
+                slice_fp,
+                target_files=list(slice_.target_files),
+                findings=validated_findings,
+                summary=summary,
+                core_version="v12",
+            )
+        except Exception as exc:
+            await self._warn(f"Slice memory persistence unavailable: {exc}")
+
     async def _seed_offline_signals(self, builtin_sinks: Sequence[dict]) -> int:
         if (
             self.sandbox is not None
+            or getattr(self, "_baseline_had_sandbox", False)
             or self.baseline_completed
             or not self.config.use_offline_vuln_db
         ):
@@ -1891,14 +2231,19 @@ class AuditOrchestrator:
         previous = self.nodes.get(agent_id)
         if previous and previous.parent_agent_id in self.nodes:
             parent = previous.parent_agent_id
+        ephemeral_sandbox_resume = _is_recoverable_ephemeral_sandbox_checkpoint(resume_checkpoint)
         if resume_checkpoint and self.config.automatic_resume:
             prior_status = resume_checkpoint.get("status")
             if prior_status == "budget_exhausted":
                 self.budget_limited = True
                 return
-            if prior_status in {"failed", "max_iterations"} and (
-                resume_checkpoint.get("auto_retry_count")
-                or not resume_checkpoint["state"].get("retryable", True)
+            if (
+                not ephemeral_sandbox_resume
+                and prior_status in {"failed", "max_iterations"}
+                and (
+                    resume_checkpoint.get("auto_retry_count")
+                    or not resume_checkpoint["state"].get("retryable", True)
+                )
             ):
                 self.partial = True
                 prior_state = resume_checkpoint.get("state") or {}
@@ -1965,7 +2310,7 @@ class AuditOrchestrator:
             ctx, slice_, list(finding_ids), self.config.verification_level == "sandbox", context
         )
         attempt = 0
-        if resume_checkpoint and self.config.automatic_resume:
+        if resume_checkpoint and self.config.automatic_resume and not ephemeral_sandbox_resume:
             attempt = int(resume_checkpoint.get("auto_retry_count", 0))
             if resume_checkpoint.get("status") in {"failed", "max_iterations"}:
                 attempt = 1
@@ -3252,6 +3597,96 @@ class AuditOrchestrator:
                 updated = await self._arbitrate_finding(updated, support_reason)
         return updated
 
+    async def _review_critic_batch(
+        self,
+        batch: list[dict],
+        *,
+        candidate_tests: dict[str, list[str]],
+    ) -> list[dict]:
+        if len(batch) == 1 or any(self._should_use_dual_critic(f) for f in batch):
+            results: list[dict] = []
+            for finding in batch:
+                updated = await self._review_one(
+                    finding, verify=False, candidate_tests=candidate_tests
+                )
+                if updated is not None:
+                    results.append(updated)
+            return results
+
+        ids = [finding["finding_id"] for finding in batch]
+        checkpoint = self.finding_checkpoints.get(("critic", ids[0]))
+        if checkpoint:
+            submitted = {a.get("finding_id") for a in checkpoint["state"]["submitted_artifacts"]}
+            if set(checkpoint["finding_ids"]) - submitted != set(ids):
+                checkpoint = None
+        files = {
+            step["file_path"]
+            for finding in batch
+            for step in (finding.get("evidence_chain") or ())
+            if step.get("file_path")
+        } | {finding["file_path"] for finding in batch if finding.get("file_path")}
+        digest = await self.board.render_prompt_digest(relevant_files=files)
+        task: dict[str, Any] = {
+            "finding_ids": ids,
+            "blackboard_digest": digest,
+            "findings": await self._packet(batch),
+        }
+        if self.shared_context_prefix:
+            task["shared_context_prefix"] = self.shared_context_prefix
+        if self.config.output_language:
+            task["output_language"] = self.config.output_language
+        if template_meta := self._prompt_template_meta():
+            task["prompt_template"] = template_meta
+        if self.steering_directives:
+            task["steering_directives"] = list(self.steering_directives)
+
+        live_board = await self.board.to_snapshot()
+        live_by_file = defaultdict(list)
+        for candidate in sorted(
+            (f for f in live_board["findings"].values() if f["hard_gate_passed"]),
+            key=lambda f: f["finding_id"],
+        ):
+            live_by_file[candidate["file_path"]].append(candidate)
+        task["related_candidates"] = await self._packet(
+            [
+                {
+                    "finding_id": f["finding_id"],
+                    "file_path": f["file_path"],
+                    "line_start": f.get("line_start"),
+                    "line_end": f.get("line_end"),
+                    "symbol_name": f["symbol_name"],
+                    "cwe_id": f.get("cwe_id"),
+                    "vulnerability_type": f.get("vulnerability_type"),
+                    "title": f.get("title"),
+                    "critic_verdict": f.get("critic_verdict"),
+                }
+                for path in sorted(files)
+                for f in live_by_file[path]
+                if f["finding_id"] not in ids
+            ]
+        )
+        resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
+        await self._agent(
+            ModelRole.CRITIC,
+            "Review " + ", ".join(ids),
+            self._localize_prompt(resolved.content),
+            task,
+            finding_ids=ids,
+            iterations=max(30, 15 * len(ids)),
+            resume_checkpoint=checkpoint,
+            is_external_prompt=resolved.is_external,
+        )
+        post_snapshot = await self.board.to_snapshot()
+        reviewed: list[dict] = []
+        for fid in ids:
+            updated = post_snapshot["findings"].get(fid)
+            if updated is not None:
+                should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
+                if should_arb:
+                    updated = await self._arbitrate_finding(updated, support_reason)
+                reviewed.append(updated)
+        return reviewed
+
     async def _hunters(self, *, streaming: bool | None = None):
         snapshot = await self.board.to_snapshot()
         is_quick = self.config.audit_profile == "quick"
@@ -3334,6 +3769,7 @@ class AuditOrchestrator:
                     ):
                         continue
                     async with self.slots:
+                        await self._ensure_verification_sandbox()
                         try:
                             await self._review_one(
                                 item, verify=True, candidate_tests=candidate_tests
@@ -3345,6 +3781,8 @@ class AuditOrchestrator:
 
         async def hunt(item):
             parent, slice_ = item
+            if await self._try_reuse_slice_from_memory(slice_):
+                return
             task, hunter_iters, ext_iters = await self._build_hunter_task(snapshot, slice_)
             base_prompt = (
                 QUICK_REVIEW_SYSTEM_PROMPT if is_quick else HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
@@ -3365,6 +3803,7 @@ class AuditOrchestrator:
             if slice_.status == "completed" and self.coverage_ledger is not None:
                 for rel_path in slice_.target_files:
                     self.coverage_ledger.mark_analyzed(rel_path)
+            await self._record_slice_to_memory(slice_)
 
         async def hunt_group(assignments):
             completed = 0
@@ -3422,6 +3861,8 @@ class AuditOrchestrator:
             if critic_tasks or verifier_tasks:
                 await asyncio.gather(*critic_tasks, *verifier_tasks, return_exceptions=True)
             self._streaming_active = False
+            if streaming and self._owns_sandbox and not self.taint_ready:
+                await self._release_owned_sandbox()
 
     async def _review(self, *, verify: bool):
         if verify and not self.config.enable_verifier:
@@ -3452,7 +3893,12 @@ class AuditOrchestrator:
             }
 
         async def review(batch):
-            await self._review_one(batch[0], verify=verify, candidate_tests=candidate_tests)
+            if verify:
+                await self._review_one(batch[0], verify=True, candidate_tests=candidate_tests)
+            elif len(batch) == 1:
+                await self._review_one(batch[0], verify=False, candidate_tests=candidate_tests)
+            else:
+                await self._review_critic_batch(batch, candidate_tests=candidate_tests)
 
         async def review_and_save(batch):
             try:
@@ -3463,25 +3909,45 @@ class AuditOrchestrator:
                 )
 
         if verify:
-            await self._pool(
-                (findings[i : i + size] for i in range(0, len(findings), size)), review_and_save
-            )
+            if not findings:
+                if self._owns_sandbox:
+                    await self._release_owned_sandbox()
+                return
+            await self._ensure_verification_sandbox()
+            try:
+                await self._pool(
+                    (findings[i : i + size] for i in range(0, len(findings), size)),
+                    review_and_save,
+                )
+            finally:
+                if self._owns_sandbox:
+                    await self._release_owned_sandbox()
         else:
-            # Serialize same-file Critic reviews so concurrent Critics never mutually reject duplicates,
-            # while keeping distinct files fully parallel across max_concurrency workers.
-            pending_by_file = defaultdict(list)
-            for finding in findings:
-                pending_by_file[finding["file_path"]].append(finding)
+            # Batch same-file Medium/Low/Info findings while isolating High/Critical for
+            # Dual-Critic consensus, and serialize same-file batches to prevent mutual FP rejection.
+            batches = group_findings_for_critic(
+                findings,
+                dual_critic_high_severity=bool(
+                    getattr(self.config, "dual_critic_high_severity", False)
+                ),
+                max_batch_size=4,
+            )
+            batches_by_file: dict[str, list[list[dict]]] = defaultdict(list)
+            for batch in batches:
+                if not batch:
+                    continue
+                file_key = str(batch[0].get("file_path") or "")
+                batches_by_file[file_key].append(batch)
 
-            async def review_file_group(file_findings):
-                for i in range(0, len(file_findings), size):
+            async def review_file_batches(file_batches: list[list[dict]]):
+                for batch in file_batches:
                     if self.cancel.is_set() or self.budget_limited:
                         return
-                    await review_and_save(file_findings[i : i + size])
+                    await review_and_save(batch)
 
             await self._pool(
-                (pending_by_file[path] for path in sorted(pending_by_file)),
-                review_file_group,
+                (batches_by_file[path] for path in sorted(batches_by_file)),
+                review_file_batches,
             )
 
     def _is_engine_skipped(self, *names: str) -> bool:
@@ -3869,7 +4335,10 @@ class AuditOrchestrator:
         )
 
     async def _run_auto_dual_proof(self) -> None:
-        if not self.config.auto_dual_proof or self.sandbox is None or not hasattr(self, "board"):
+        sandbox_available = self.sandbox is not None or bool(
+            getattr(self, "_baseline_had_sandbox", False)
+        )
+        if not self.config.auto_dual_proof or not sandbox_available or not hasattr(self, "board"):
             return
         snapshot = await self.board.to_snapshot()
         raw_findings = snapshot.get("findings") or {}

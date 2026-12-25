@@ -2,7 +2,9 @@ from .manager import (
     LocalProcessSandbox,
     PersistentSandbox,
     SandboxProtocol,
+    cleanup_managed_sandboxes,
     cleanup_orphaned_containers,
+    get_managed_sandbox_counts,
 )
 from .models import ExecResult, SandboxProfile, SandboxSpec
 from .router import SandboxImageRouter, SandboxImageSelection
@@ -16,5 +18,7 @@ __all__ = [
     "SandboxProfile",
     "SandboxProtocol",
     "SandboxSpec",
+    "cleanup_managed_sandboxes",
     "cleanup_orphaned_containers",
+    "get_managed_sandbox_counts",
 ]

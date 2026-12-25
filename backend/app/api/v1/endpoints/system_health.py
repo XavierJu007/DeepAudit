@@ -7,13 +7,17 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.db.session import get_db
+from app.models.agent_task import AgentTask
 from app.models.user import User
+from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
 from app.services.audit_log_service import record_audit_event
 from app.services.runtime_doctor import (
+    _sanitize_text,
     collect_runtime_health,
     export_diagnostic_bundle,
     purge_analysis_cache,
@@ -66,6 +70,50 @@ async def delete_analysis_cache(
         status="success",
         ip_address=request.client.host if request.client else None,
         summary=f"Cleared analysis cache ({scope})",
+        details=result,
+        commit=True,
+    )
+    return result
+
+
+@router.post("/sandboxes/cleanup")
+async def cleanup_sandboxes(
+    request: Request,
+    max_age_seconds: float = Query(7200.0, ge=0.0, le=86400.0 * 30),
+    remove_stopped: bool = Query(True),
+    cleanup_temp_dirs: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_admin),
+) -> Any:
+    """Clean up orphaned managed sandbox containers, volumes, and temp dirs (admin only)."""
+    running_rows = await db.scalars(select(AgentTask.id).where(AgentTask.status == "running"))
+    active_task_ids = {str(tid) for tid in running_rows if tid}
+    raw_result = await cleanup_managed_sandboxes(
+        max_age_seconds=max_age_seconds,
+        active_task_ids=active_task_ids,
+        remove_stopped=remove_stopped,
+        cleanup_temp_dirs=cleanup_temp_dirs,
+    )
+    result = {
+        "containers_removed": int(raw_result.get("containers_removed", 0)),
+        "volumes_removed": int(raw_result.get("volumes_removed", 0)),
+        "temp_dirs_removed": int(raw_result.get("temp_dirs_removed", 0)),
+        "errors": [_sanitize_text(str(err)) for err in (raw_result.get("errors") or ())],
+    }
+    await record_audit_event(
+        db,
+        action="sandbox.cleanup",
+        resource_type="sandbox",
+        resource_id="managed",
+        actor=current_user,
+        status="success",
+        ip_address=request.client.host if request.client else None,
+        summary=(
+            f"Cleaned managed sandboxes "
+            f"(containers={result['containers_removed']}, "
+            f"volumes={result['volumes_removed']}, "
+            f"temp_dirs={result['temp_dirs_removed']})"
+        ),
         details=result,
         commit=True,
     )
