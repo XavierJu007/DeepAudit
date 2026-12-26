@@ -278,6 +278,10 @@ class LLMService:
             max_tokens = user_llm_config.get("llmMaxTokens") or int(
                 getattr(settings, "LLM_MAX_TOKENS", 4096)
             )
+            saved_context_window = user_llm_config.get("llmContextWindow")
+            context_window = (
+                None if saved_context_window in (None, "") else int(saved_context_window)
+            )
 
             self._config = LLMConfig(
                 provider=provider,
@@ -288,6 +292,7 @@ class LLMService:
                 temperature=temperature,
                 top_p=top_p,
                 max_tokens=max_tokens,
+                context_window=context_window,
                 reasoning_effort=(
                     user_llm_config.get("llmReasoningEffort")
                     or os.getenv("LLM_REASONING_EFFORT", settings.LLM_REASONING_EFFORT)

@@ -1111,5 +1111,10 @@ export default {
   "benchmarkV14PerStackTitle": "分技术栈明细",
   "benchmarkV14ColStack": "技术栈",
   "benchmarkV14MissedTitle": "漏报项 ({{count}})",
-  "benchmarkV14FalsePosTitle": "负对照误报项 ({{count}})"
+  "benchmarkV14FalsePosTitle": "负对照误报项 ({{count}})",
+  "stageBaselineCodeStatsTitle": "代码量",
+  "stageBaselineCodeStatsTotal": "{{total}} 行",
+  "stageBaselineCodeStatsFrontend": "前端 {{value}}",
+  "stageBaselineCodeStatsBackend": "后端 {{value}}",
+  "stageBaselineCodeStatsFiles": "{{value}} 文件"
 };

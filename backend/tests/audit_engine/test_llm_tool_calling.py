@@ -79,14 +79,14 @@ def test_dataclasses_round_trip_and_legacy_defaults():
 
 @pytest.mark.parametrize("provider", list(LLMProvider))
 def test_output_token_limit_floors_and_explicit_overrides(provider):
-    floor = {LLMProvider.OLLAMA: 4096, LLMProvider.DEEPSEEK: 8192}.get(provider, 16384)
+    floor = {LLMProvider.OLLAMA: 8192, LLMProvider.DEEPSEEK: 16384}.get(provider, 32768)
     assert config(provider).output_token_limit() == floor
     cfg = config(provider, reasoning_effort="high")
     assert cfg.output_token_limit(effort="none") == floor
-    assert cfg.output_token_limit() == 32768
+    assert cfg.output_token_limit() == 65536
     assert cfg.output_token_limit(200) == 200
-    assert config(provider, max_tokens=6000).output_token_limit(effort="low") == 32768
-    assert config(provider, max_tokens=65536).output_token_limit() == 65536
+    assert config(provider, max_tokens=6000).output_token_limit(effort="low") == 65536
+    assert config(provider, max_tokens=131072).output_token_limit() == 131072
 
 
 def test_openrouter_settings_and_endpoint(monkeypatch):
@@ -121,7 +121,7 @@ def test_openrouter_settings_and_endpoint(monkeypatch):
         {"llmConfig": {**user, "openrouterApiKey": "user-key", "llmReasoningEffort": "none"}}
     )
     assert (local.config.api_key, local.config.reasoning_effort) == ("user-key", "none")
-    assert local.config.output_token_limit() == 16384 < cfg.output_token_limit()
+    assert local.config.output_token_limit() == 32768 < cfg.output_token_limit()
     assert cfg.output_token_limit(200) == 200
 
 

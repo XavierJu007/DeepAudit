@@ -59,6 +59,7 @@ class LLMConfig:
     presence_penalty: float = 0
     custom_headers: dict[str, str] = field(default_factory=dict)
     reasoning_effort: str | None = None
+    context_window: int | None = None
     llm_first_token_timeout: float | None = None
     llm_stream_timeout: float | None = None
 
@@ -66,12 +67,12 @@ class LLMConfig:
         if requested is not None:
             return requested
         if (effort or self.reasoning_effort) not in (None, "none"):
-            return max(self.max_tokens, 32768)
+            return max(self.max_tokens, 65536)
         if self.provider == LLMProvider.OLLAMA:
-            return max(self.max_tokens, 4096)
-        if self.provider == LLMProvider.DEEPSEEK:
             return max(self.max_tokens, 8192)
-        return max(self.max_tokens, 16384)
+        if self.provider == LLMProvider.DEEPSEEK:
+            return max(self.max_tokens, 16384)
+        return max(self.max_tokens, 32768)
 
     def __post_init__(self):
         self.base_url = trusted_model_endpoint(self.base_url)

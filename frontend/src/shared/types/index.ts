@@ -1,4 +1,5 @@
 import type { HistoricalReview } from "@/shared/api/researchWorkbench";
+import type { ProjectCodeStats } from "@/shared/api/projects";
 import type { AUDIT_ISSUE_STATUSES } from "@/shared/constants";
 
 // 通用选项接口
@@ -76,6 +77,7 @@ export interface Project {
   owner?: (MemberCandidate & { role?: Profile['role'] | null }) | null;
   current_user_role?: ProjectRole | null;
   capabilities?: ProjectCapabilities | null;
+  code_stats?: ProjectCodeStats | null;
 }
 
 export interface ProjectMember {

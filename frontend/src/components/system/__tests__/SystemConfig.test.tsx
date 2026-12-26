@@ -208,3 +208,64 @@ it("uses the Ollama URL for testing and persists it alongside other edits", asyn
     otherConfig: expect.objectContaining({ maxAnalyzeFiles: 12 }),
   });
 });
+
+it("renders a single visible max output token control with presets, live effective limit, context window, and fetched model metadata", async () => {
+  vi.spyOn(api, "fetchLLMModels").mockResolvedValue({
+    success: true,
+    source: "remote",
+    message: "ok",
+    models: ["gpt-6.2-astra", "plain-model"],
+    model_metadata: {
+      "gpt-6.2-astra": {
+        context_window: 1048576,
+        max_output_tokens: 262144,
+        reasoning: true,
+        reasoning_levels: ["none", "low", "high", "xhigh"],
+      },
+    },
+  });
+  const user = await openSettings();
+
+  // Exactly one llmMaxTokens input directly visible in the main LLM section.
+  const maxTokensInputs = document.querySelectorAll("#llmMaxTokens");
+  expect(maxTokensInputs).toHaveLength(1);
+  const maxTokensInput = screen.getByLabelText("Max output tokens per turn (incl. reasoning)");
+  expect(maxTokensInput).toBeVisible();
+  expect(screen.getByText(/Effective limit: 32,768 tokens/)).toBeVisible();
+
+  // Switching reasoning effort to high raises effective floor to 65,536.
+  await choose("Reasoning effort", /^High$/);
+  expect(screen.getByText(/Effective limit: 65,536 tokens/)).toBeVisible();
+
+  // Clicking 128k preset updates value and effective limit readout.
+  await user.click(screen.getByRole("button", { name: "128k" }));
+  expect(maxTokensInput).toHaveValue(131072);
+  expect(screen.getByText(/Effective limit: 131,072 tokens/)).toBeVisible();
+
+  // Context window validation + persistence.
+  const ctxInput = screen.getByLabelText("Context window limit (optional)");
+  expect(ctxInput).toHaveValue(null);
+  fireEvent.change(ctxInput, { target: { value: "0" } });
+  expect(ctxInput).toHaveAttribute("aria-invalid", "true");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(api.updateUserConfig).not.toHaveBeenCalled();
+
+  fireEvent.change(ctxInput, { target: { value: "262144" } });
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(api.updateUserConfig).toHaveBeenLastCalledWith({
+    llmConfig: expect.objectContaining({
+      llmMaxTokens: 131072,
+      llmReasoningEffort: "high",
+      llmContextWindow: 262144,
+    }),
+  });
+
+  // Fetching models displays real metadata readout beneath the model input.
+  await user.click(screen.getByRole("button", { name: "Fetch models" }));
+  await user.click(await screen.findByRole("button", { name: "gpt-6.2-astra" }));
+  expect(screen.getByTestId("model-metadata-readout")).toHaveTextContent(
+    "Context 1,048,576 · Max output 262,144 · Reasoning (none/low/high/xhigh)",
+  );
+  await user.click(screen.getByRole("button", { name: "plain-model" }));
+  expect(screen.queryByTestId("model-metadata-readout")).toBeNull();
+});

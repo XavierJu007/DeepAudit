@@ -41,6 +41,7 @@ _FULLSTACK_KIND_TO_SLICE_TYPE = {
 _UTILITY_DEMO_DIRS = frozenset(
     {"demo", "demos", "example", "examples", "sample", "samples", "util", "utils"}
 )
+_TEMPLATE_SUFFIXES = frozenset({".jinja", ".jinja2", ".j2"})
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^a-zA-Z0-9]+")
 _FAMILIES = {
     "sql": "sql",
@@ -371,8 +372,39 @@ class RiskWeightedSlicer:
             if recon_model is not None
             else set()
         )
+        template_signal_files = {
+            path
+            for path in by_file
+            if PurePosixPath(path).suffix.lower() in _TEMPLATE_SUFFIXES
+            and not _is_skippable(path)
+            and (path in required or not TEST_PATH.search(path))
+        }
+        valid_recon_files = non_test_sources | template_signal_files | required
+        if recon_model is not None:
+            root_resolved = index.repo_root.resolve()
+            for item in recon_model.get("offline_hits") or ():
+                raw_path = item.get("file_path")
+                if not raw_path:
+                    continue
+                try:
+                    norm = workspace_path(str(raw_path))
+                except ValueError:
+                    continue
+                if (
+                    norm in valid_recon_files
+                    or PurePosixPath(norm).suffix.lower() not in _TEMPLATE_SUFFIXES
+                    or _is_skippable(norm)
+                    or (norm not in required and TEST_PATH.search(norm))
+                ):
+                    continue
+                try:
+                    resolved = (index.repo_root / norm).resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.is_relative_to(root_resolved) and resolved.is_file():
+                    valid_recon_files.add(norm)
         recon_p0, recon_p1, recon_hints = _recon_priorities(
-            recon_model, non_test_sources | required if recon_model is not None else indexed
+            recon_model, valid_recon_files if recon_model is not None else indexed
         )
         p0_boost_files = recon_p0 | truth_files
         for path, hints in recon_hints.items():
@@ -688,7 +720,9 @@ class RiskWeightedSlicer:
                 quick_slices.append(item)
 
             by_rank: dict[str, list[str]] = defaultdict(list)
-            for path in sorted((non_test_sources | required).difference(owners)):
+            for path in sorted(
+                (non_test_sources | template_signal_files | required).difference(owners)
+            ):
                 sig_ranks = [priority[s] for s in by_file[path]]
                 if path in p0_boost_files or "P0" in sig_ranks:
                     rank = "P0"
@@ -866,7 +900,17 @@ class RiskWeightedSlicer:
             )
             utility_kept = 0
             for item in result:
-                if recon_model is not None and item.priority == "P2":
+                if (
+                    recon_model is not None
+                    and item.priority == "P2"
+                    and not (
+                        item.signal_ids
+                        and any(
+                            PurePosixPath(p).suffix.lower() in _TEMPLATE_SUFFIXES
+                            for p in item.target_files
+                        )
+                    )
+                ):
                     item.status = "skipped_scope"
                 elif has_attack_surface and _is_pure_utility(item):
                     if utility_kept >= MAX_UTILITY_DEMO_SLICES_STANDARD:

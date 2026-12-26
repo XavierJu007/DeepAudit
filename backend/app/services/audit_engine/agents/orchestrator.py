@@ -1841,6 +1841,14 @@ class AuditOrchestrator:
             target_files=self._effective_target_files,
         )
         self.repo_stats.update(asdict(repo))
+        try:
+            from app.services.code_stats import compute_code_stats
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"app.services.code_stats", "app.services", "app"}:
+                raise
+            compute_code_stats = None
+        if compute_code_stats is not None:
+            self.repo_stats["code_stats"] = await asyncio.to_thread(compute_code_stats, self.root)
         self.index = stack.enter_context(CodeIndex(self.root, database))
         if self._effective_target_files is not None or self.config.exclude_patterns:
             self.in_scope_files = self.index.file_paths()
@@ -3936,7 +3944,7 @@ class AuditOrchestrator:
             recon_model=self.recon_model,
             framework_truth=getattr(self, "framework_truth", None),
             route_matrix=_extract_recon_routes(self.recon_model),
-            repo_root=self.root,
+            repo_root=getattr(self, "root", None),
         )
         matched_cpg_flows = self._match_hybrid_joern_flows_for_slice(slice_)
         if matched_cpg_flows:

@@ -22,12 +22,17 @@ from app.services.audit_engine.live_authz_prober import (
     probe_live_authz_matrix,
 )
 from app.services.audit_engine.sandbox.live_stack_deployer import (
+    MANAGED_GO_DEPS_VOLUME,
     MANAGED_M2_CACHE_VOLUME,
+    MANAGED_NODE_DEPS_VOLUME,
+    MANAGED_PY_DEPS_VOLUME,
     ManagedLiveStack,
     StackBlueprint,
+    StackDependencyError,
     detect_stack_blueprint,
     provision_multirole_sessions,
 )
+from docker.errors import NotFound
 
 
 def _fake_jwt(tag: str) -> str:
@@ -1055,3 +1060,429 @@ def test_provision_multirole_sessions_refuses_db_seed_on_external_staging_and_no
     assert jar.available_roles() == []
     assert any("External staging" in n for n in jar.notes)
     assert set(jar.skipped_roles) == {"admin", "user_a", "user_b"}
+
+
+# ---------------------------------------------------------------------------
+# 5. v14.1 Python Entrypoint Detection & Isolated Dependency Builder Stages
+# ---------------------------------------------------------------------------
+
+
+def test_python_entrypoint_detection_root_package_factory_and_launchers(tmp_path: Path):
+    # 1. Root Flask server.py with non-default attr name.
+    r1 = tmp_path / "flask_root"
+    r1.mkdir()
+    (r1 / "requirements.txt").write_text("flask>=3.0\n", encoding="utf-8")
+    (r1 / "server.py").write_text(
+        "from flask import Flask\napplication = Flask(__name__)\n",
+        encoding="utf-8",
+    )
+    bp1 = detect_stack_blueprint(r1)
+    assert bp1 is not None and bp1.framework == "flask"
+    assert bp1.run_cmd[:6] == ["python3", "-m", "flask", "--app", "server:application", "run"]
+
+    # 2. 1-level package Flask app (e.g. mypkg/flask_app.py) ignoring tests/app.py & setup.py.
+    r2 = tmp_path / "flask_pkg"
+    (r2 / "mypkg").mkdir(parents=True)
+    (r2 / "tests").mkdir(parents=True)
+    (r2 / "requirements.txt").write_text("flask~=2.3\n", encoding="utf-8")
+    (r2 / "setup.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8"
+    )
+    (r2 / "tests" / "app.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8"
+    )
+    (r2 / "mypkg" / "flask_app.py").write_text(
+        'from flask import Flask\napp = Flask(__name__, static_url_path="")\n',
+        encoding="utf-8",
+    )
+    bp2 = detect_stack_blueprint(r2)
+    assert bp2 is not None and bp2.framework == "flask"
+    assert bp2.run_cmd[:6] == ["python3", "-m", "flask", "--app", "mypkg.flask_app", "run"]
+
+    # 3. Root named launcher calling uvicorn.run("svc.api:app", ...).
+    r3 = tmp_path / "uvicorn_launcher"
+    r3.mkdir()
+    (r3 / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (r3 / "run_api.py").write_text(
+        'import uvicorn\nif __name__ == "__main__":\n    uvicorn.run("svc.api:app", port=8000)\n',
+        encoding="utf-8",
+    )
+    bp3 = detect_stack_blueprint(r3)
+    assert bp3 is not None and bp3.framework == "fastapi"
+    assert bp3.run_cmd[:4] == ["python3", "-m", "uvicorn", "svc.api:app"]
+    assert "--factory" not in bp3.run_cmd
+
+    # 4. FastAPI create_app() factory without module-level app -> --factory.
+    r4 = tmp_path / "fastapi_factory"
+    (r4 / "api").mkdir(parents=True)
+    (r4 / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (r4 / "api" / "factory.py").write_text(
+        "from fastapi import FastAPI\n\ndef create_app():\n    app = FastAPI()\n    return app\n",
+        encoding="utf-8",
+    )
+    bp4 = detect_stack_blueprint(r4)
+    assert bp4 is not None and bp4.framework == "fastapi"
+    assert bp4.run_cmd[:5] == ["python3", "-m", "uvicorn", "api.factory:create_app", "--factory"]
+
+    # 5. Root wsgi.py with Flask app.run() launcher.
+    r5 = tmp_path / "flask_run"
+    r5.mkdir()
+    (r5 / "requirements.txt").write_text("flask\n", encoding="utf-8")
+    (r5 / "wsgi.py").write_text(
+        'from mylib import app\nif __name__ == "__main__":\n    app.run(host="0.0.0.0")\n',
+        encoding="utf-8",
+    )
+    bp5 = detect_stack_blueprint(r5)
+    assert bp5 is not None and bp5.framework == "flask"
+    assert bp5.run_cmd[:6] == ["python3", "-m", "flask", "--app", "wsgi", "run"]
+
+    # 6. Fallback to app.main:app when no entrypoint pattern matches.
+    r6 = tmp_path / "fallback"
+    r6.mkdir()
+    (r6 / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    bp6 = detect_stack_blueprint(r6)
+    assert bp6 is not None and bp6.run_cmd[:4] == ["python3", "-m", "uvicorn", "app.main:app"]
+
+
+def _make_builder_mock_docker(*, probe_outputs: dict[str, tuple[int, str]] | None = None):
+    client = MagicMock()
+    created_containers: list[tuple[dict[str, Any], MagicMock]] = []
+    created_volumes: list[tuple[dict[str, Any], MagicMock]] = []
+    mock_net = MagicMock()
+    mock_net.name = "shadowlens-net-builder"
+    client.networks.create.return_value = mock_net
+    client.images.get.side_effect = lambda name: SimpleNamespace(id=f"img-{name}")
+    client.volumes.get.side_effect = NotFound("missing")
+
+    def _create_vol(*, name: str, labels: dict[str, str]):
+        vol = MagicMock()
+        vol.name = name
+        vol.attrs = {"Name": name, "Labels": dict(labels)}
+        created_volumes.append(({"name": name, "labels": dict(labels)}, vol))
+        return vol
+
+    client.volumes.create.side_effect = _create_vol
+
+    def _create_ctr(**kwargs):
+        role = (kwargs.get("labels") or {}).get("shadowlens.role", "")
+        c = MagicMock()
+        c.name = kwargs["name"]
+        c.attrs = {
+            "Config": {"Labels": kwargs.get("labels") or {}},
+            "NetworkSettings": {"Networks": {}},
+        }
+        c.put_archive.return_value = True
+        rc, out = (probe_outputs or {}).get(role, (0, "[]"))
+        c.wait.return_value = {"StatusCode": rc}
+        c.logs.return_value = out.encode("utf-8")
+        created_containers.append((kwargs, c))
+        return c
+
+    client.containers.create.side_effect = _create_ctr
+    return client, created_containers, created_volumes, mock_net
+
+
+async def test_python_deps_builder_hardening_mount_and_volume_cleanup(tmp_path: Path):
+    repo = tmp_path / "py-flask"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("Flask~=3.0\n", encoding="utf-8")
+    (repo / "app.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8"
+    )
+    bp = detect_stack_blueprint(repo)
+    assert bp is not None and bp.framework == "flask"
+
+    # Offline mode rejects missing dependency crisply without launching builder.
+    off_client, off_ctrs, off_vols, _ = _make_builder_mock_docker(
+        probe_outputs={"py-probe": (0, '["flask"]')}
+    )
+    off_stack = ManagedLiveStack(
+        bp, repo, task_id="task-py-off", stack_id="pyoff", client=off_client
+    )
+    off_stack._create_internal_network(off_client)
+    with pytest.raises(StackDependencyError) as exc_info:
+        off_stack._start_python_app(off_client)
+    assert exc_info.value.reason == "dependency_cache_disabled"
+    assert all(kw["labels"]["shadowlens.role"] != "py-deps-build" for kw, _ in off_ctrs)
+    assert off_vols == []
+
+    # Builder enabled: installs into task-scoped volume, mounts /deps:ro, cleans up on close().
+    client, ctrs, vols, _ = _make_builder_mock_docker(probe_outputs={"py-probe": (0, '["flask"]')})
+    stack = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-py-build",
+        stack_id="pybld",
+        client=client,
+        allow_dependency_cache=True,
+    )
+    stack._create_internal_network(client)
+    stack._start_python_app(client)
+
+    expected_vol = f"{MANAGED_PY_DEPS_VOLUME}-{hashlib.sha256(b'task-py-build').hexdigest()[:16]}"
+    vol_map = {kw["name"]: (kw, v) for kw, v in vols}
+    assert expected_vol in vol_map
+    assert vol_map[expected_vol][0]["labels"]["shadowlens.managed"] == "true"
+    assert vol_map[expected_vol][0]["labels"]["shadowlens.task_id"] == "task-py-build"
+    assert vol_map[expected_vol][0]["labels"]["deepaudit.ephemeral"] == "true"
+
+    builder_kw, builder_c = next(
+        (kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "py-deps-build"
+    )
+    assert builder_kw["cap_drop"] == ["ALL"]
+    assert builder_kw["security_opt"] == ["no-new-privileges:true"]
+    assert builder_kw["read_only"] is True
+    assert builder_kw["network_mode"] == "bridge"
+    assert builder_kw["nano_cpus"] == 2_000_000_000
+    assert "--target /deps/pkg -r /src/requirements.txt" in builder_kw["command"][-1]
+    builder_c.remove.assert_called_once_with(force=True, v=True)
+
+    app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
+    assert "network_mode" not in app_kw  # attached strictly to internal network
+    assert "/deps/pkg" in app_kw["environment"]["PYTHONPATH"]
+    deps_mounts = [m for m in app_kw["mounts"] if m["Target"] == "/deps"]
+    assert len(deps_mounts) == 1
+    assert deps_mounts[0]["Source"] == expected_vol
+    assert deps_mounts[0]["ReadOnly"] is True
+
+    # close() deletes the task-scoped py-deps volume cleanly.
+    await stack.close()
+    vol_map[expected_vol][1].remove.assert_called_once_with(force=True)
+
+    # Probe returns [] (packages already in image) -> NO builder spawned, NO deps volume created.
+    noop_client, noop_ctrs, noop_vols, _ = _make_builder_mock_docker(
+        probe_outputs={"py-probe": (0, "[]")}
+    )
+    noop_stack = ManagedLiveStack(
+        bp, repo, task_id="task-py-noop", stack_id="pynoop", client=noop_client
+    )
+    noop_stack._create_internal_network(noop_client)
+    noop_stack._start_python_app(noop_client)
+    assert all(kw["labels"]["shadowlens.role"] != "py-deps-build" for kw, _ in noop_ctrs)
+    assert all(not kw["name"].startswith(MANAGED_PY_DEPS_VOLUME) for kw, _ in noop_vols)
+
+
+async def test_go_deps_builder_cgo_check_hardening_and_volume_cleanup(tmp_path: Path):
+    # 1. go-sqlite3 requiring CGO when image lacks gcc -> crisp missing_cgo_compiler diagnostic.
+    cgo_repo = tmp_path / "go-cgo"
+    cgo_repo.mkdir()
+    (cgo_repo / "go.mod").write_text(
+        "module example.com/cgo\n\ngo 1.21\n\nrequire github.com/mattn/go-sqlite3 v1.14.9\n",
+        encoding="utf-8",
+    )
+    (cgo_repo / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    cgo_bp = detect_stack_blueprint(cgo_repo)
+    assert cgo_bp is not None
+
+    cgo_client, cgo_ctrs, cgo_vols, _ = _make_builder_mock_docker(
+        probe_outputs={"go-cgo-probe": (1, "")}
+    )
+    cgo_stack = ManagedLiveStack(
+        cgo_bp,
+        cgo_repo,
+        task_id="task-go-cgo",
+        stack_id="gocgo",
+        client=cgo_client,
+        allow_dependency_cache=True,
+    )
+    cgo_stack._create_internal_network(cgo_client)
+    with pytest.raises(StackDependencyError) as exc_info:
+        cgo_stack._start_go_app(cgo_client)
+    assert exc_info.value.reason == "missing_cgo_compiler"
+    assert all(kw["labels"]["shadowlens.role"] != "go-build" for kw, _ in cgo_ctrs)
+    assert cgo_vols == []
+
+    # 2. Pure-Go external require -> builder compiles into /out/bin/server, runtime zero-egress.
+    repo = tmp_path / "go-ext"
+    repo.mkdir()
+    (repo / "go.mod").write_text(
+        "module example.com/ginapp\n\ngo 1.21\n\nrequire github.com/gin-gonic/gin v1.10.0\n",
+        encoding="utf-8",
+    )
+    (repo / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    bp = detect_stack_blueprint(repo)
+    assert bp is not None
+
+    client, ctrs, vols, _ = _make_builder_mock_docker()
+    stack = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-go-build",
+        stack_id="gobld",
+        client=client,
+        allow_dependency_cache=True,
+    )
+    stack._create_internal_network(client)
+    stack._start_go_app(client)
+
+    expected_vol = f"{MANAGED_GO_DEPS_VOLUME}-{hashlib.sha256(b'task-go-build').hexdigest()[:16]}"
+    vol_map = {kw["name"]: (kw, v) for kw, v in vols}
+    assert expected_vol in vol_map
+    assert vol_map[expected_vol][0]["labels"]["shadowlens.managed"] == "true"
+    assert vol_map[expected_vol][0]["labels"]["shadowlens.task_id"] == "task-go-build"
+    assert vol_map[expected_vol][0]["labels"]["deepaudit.ephemeral"] == "true"
+
+    builder_kw, builder_c = next(
+        (kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "go-build"
+    )
+    assert builder_kw["cap_drop"] == ["ALL"]
+    assert builder_kw["security_opt"] == ["no-new-privileges:true"]
+    assert builder_kw["read_only"] is True
+    assert builder_kw["network_mode"] == "bridge"
+    assert builder_kw["environment"]["GOMODCACHE"] == "/gomodcache/cache"
+    assert builder_kw["environment"]["CGO_ENABLED"] == "0"
+    builder_c.remove.assert_called_once_with(force=True, v=True)
+
+    app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
+    assert "network_mode" not in app_kw
+    assert app_kw["environment"]["GOPROXY"] == "off"
+    assert "/opt/sl-bin/bin/server" in app_kw["command"][-1]
+    bin_mounts = [m for m in app_kw["mounts"] if m["Target"] == "/opt/sl-bin"]
+    assert len(bin_mounts) == 1 and bin_mounts[0]["ReadOnly"] is True
+
+    await stack.close()
+    vol_map[expected_vol][1].remove.assert_called_once_with(force=True)
+
+    # 3. Cross-task volume name isolation.
+    other = ManagedLiveStack(bp, repo, task_id="task-go-other", client=client)
+    assert other._managed_go_deps_volume_name() != expected_vol
+
+
+async def test_node_missing_npm_diagnostic_and_npm_builder_cleanup(tmp_path: Path):
+    repo = tmp_path / "node-app"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        json.dumps({"name": "demo", "main": "server.js", "dependencies": {"express": "^4.19.0"}}),
+        encoding="utf-8",
+    )
+    (repo / "server.js").write_text("console.log('hi');\n", encoding="utf-8")
+    bp = detect_stack_blueprint(repo)
+    assert bp is not None and bp.language == "node"
+
+    # Case 1: NO locally cached image includes npm -> crisp structured diagnostic.
+    no_npm_client, no_npm_ctrs, no_npm_vols, _ = _make_builder_mock_docker(
+        probe_outputs={f"npm-probe-{i}": (1, "") for i in range(4)}
+    )
+    s1 = ManagedLiveStack(
+        bp, repo, task_id="task-node-nonpm", stack_id="nnonpm", client=no_npm_client
+    )
+    s1._create_internal_network(no_npm_client)
+    with pytest.raises(StackDependencyError) as exc_info:
+        s1._start_node_app(no_npm_client)
+    assert exc_info.value.reason == "missing_npm_in_sandbox_image"
+    assert exc_info.value.to_dict()["details"]["checked_images"]
+    assert no_npm_vols == []
+    assert all(kw["labels"]["shadowlens.role"] != "node-deps-build" for kw, _ in no_npm_ctrs)
+
+    # Case 2: A local image DOES have npm -> builder installs into volume, mounts NODE_PATH, cleans up.
+    npm_client, npm_ctrs, npm_vols, _ = _make_builder_mock_docker(
+        probe_outputs={"npm-probe-0": (1, ""), "npm-probe-1": (1, ""), "npm-probe-2": (0, "")}
+    )
+    s2 = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-node-npm",
+        stack_id="nnpm",
+        client=npm_client,
+        allow_dependency_cache=True,
+    )
+    s2._create_internal_network(npm_client)
+    s2._start_node_app(npm_client)
+
+    expected_vol = f"{MANAGED_NODE_DEPS_VOLUME}-{hashlib.sha256(b'task-node-npm').hexdigest()[:16]}"
+    vol_map = {kw["name"]: (kw, v) for kw, v in npm_vols}
+    assert expected_vol in vol_map
+    assert vol_map[expected_vol][0]["labels"]["shadowlens.managed"] == "true"
+    assert vol_map[expected_vol][0]["labels"]["shadowlens.task_id"] == "task-node-npm"
+
+    b_kw, b_c = next(
+        (kw, c) for kw, c in npm_ctrs if kw["labels"]["shadowlens.role"] == "node-deps-build"
+    )
+    assert b_kw["image"] == "deepaudit/sandbox-deep:latest"
+    assert b_kw["cap_drop"] == ["ALL"]
+    assert "--ignore-scripts" in b_kw["command"][-1]
+    assert b_kw["network_mode"] == "bridge"
+    b_c.remove.assert_called_once_with(force=True, v=True)
+
+    app_kw = next(kw for kw, _ in npm_ctrs if kw["labels"]["shadowlens.role"] == "app")
+    assert app_kw["environment"]["NODE_PATH"] == "/deps/node_modules"
+    deps_mounts = [m for m in app_kw["mounts"] if m["Target"] == "/deps"]
+    assert len(deps_mounts) == 1 and deps_mounts[0]["ReadOnly"] is True
+
+    await s2.close()
+    vol_map[expected_vol][1].remove.assert_called_once_with(force=True)
+
+
+async def test_maven_builder_inits_writable_subdirs_and_preserves_error_diagnostics(tmp_path: Path):
+    repo = tmp_path / "maven-app"
+    repo.mkdir()
+    (repo / "pom.xml").write_text(
+        "<project><artifactId>demo</artifactId></project>", encoding="utf-8"
+    )
+    bp = StackBlueprint(
+        language="java",
+        framework="java_maven",
+        app_port=8080,
+        health_paths=["/health"],
+        build_cmd=["mvn", "-B", "-q", "-DskipTests", "package"],
+        run_cmd=["java", "-jar", "/workspace/app.jar", "--server.port=8080"],
+    )
+
+    # 1. Success path: initializes /out/dist and /m2/repo owned by 65534:65534 and runs /workspace/dist/app.jar.
+    client, ctrs, vols, _ = _make_builder_mock_docker()
+    stack = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-mvn-perms",
+        stack_id="mvnperms",
+        client=client,
+        allow_dependency_cache=True,
+    )
+    stack._create_internal_network(client)
+    stack._start_java_app(client)
+
+    b_kw, b_c = next((kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "maven-build")
+    assert "-Dmaven.repo.local=/m2/repo" in b_kw["command"][-1]
+    assert "/out/dist/app.jar" in b_kw["command"][-1]
+    put_dests = [call.args[0] for call in b_c.put_archive.call_args_list]
+    assert "/src" in put_dests and "/out" in put_dests and "/m2" in put_dests
+    for call in b_c.put_archive.call_args_list:
+        if call.args[0] in {"/out", "/m2"}:
+            import io
+            import tarfile
+
+            with tarfile.open(fileobj=io.BytesIO(call.args[1]), mode="r:") as tf:
+                members = tf.getmembers()
+                assert len(members) == 1
+                assert members[0].isdir()
+                assert members[0].uid == 65534 and members[0].gid == 65534
+                assert members[0].name == ("dist" if call.args[0] == "/out" else "repo")
+
+    app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
+    assert "/workspace/dist/app.jar" in app_kw["command"]
+
+    expected_m2 = f"{MANAGED_M2_CACHE_VOLUME}-{hashlib.sha256(b'task-mvn-perms').hexdigest()[:16]}"
+    vol_map = {kw["name"]: v for kw, v in vols}
+    await stack.close()
+    vol_map[expected_m2].remove.assert_not_called()
+
+    # 2. Failure path: prioritizes [ERROR] / Caused by lines before trailing stack frames.
+    fail_logs = "\n".join(
+        [
+            "[ERROR] Could not create local repository at /m2",
+            "Caused by: java.nio.file.AccessDeniedException: /m2/org",
+            *[f"    at org.apache.maven.Frame{i}(Frame{i}.java:{i})" for i in range(40)],
+        ]
+    )
+    f_client, _, _, _ = _make_builder_mock_docker(probe_outputs={"maven-build": (2, fail_logs)})
+    f_stack = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-mvn-fail",
+        stack_id="mvnfail",
+        client=f_client,
+        allow_dependency_cache=True,
+    )
+    f_stack._create_internal_network(f_client)
+    with pytest.raises(RuntimeError, match=r"AccessDeniedException: /m2/org"):
+        f_stack._start_java_app(f_client)

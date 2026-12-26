@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -34,6 +34,105 @@ class ModelDiscoveryResult:
     source: Literal["remote", "catalog"]
     message: str
     endpoint: str | None = None
+    model_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _string_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+            if len(items) >= 16:
+                break
+    return items or None
+
+
+def _extract_model_metadata(item: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+    context_window = next(
+        (
+            val
+            for val in (
+                _positive_int(item.get("context_window")),
+                _positive_int(item.get("context_length")),
+                _positive_int(item.get("max_input_tokens")),
+                _positive_int(item.get("inputTokenLimit")),
+                _positive_int(top_provider.get("context_length")),
+            )
+            if val is not None
+        ),
+        None,
+    )
+    if context_window is not None:
+        meta["context_window"] = context_window
+
+    max_output_tokens = next(
+        (
+            val
+            for val in (
+                _positive_int(item.get("max_output_tokens")),
+                _positive_int(item.get("max_completion_tokens")),
+                _positive_int(item.get("outputTokenLimit")),
+                _positive_int(top_provider.get("max_completion_tokens")),
+            )
+            if val is not None
+        ),
+        None,
+    )
+    if max_output_tokens is not None:
+        meta["max_output_tokens"] = max_output_tokens
+
+    raw_reasoning = item.get("reasoning")
+    reasoning_dict = raw_reasoning if isinstance(raw_reasoning, dict) else {}
+    reasoning_levels = next(
+        (
+            vals
+            for vals in (
+                _string_list(item.get("reasoning_levels")),
+                _string_list(item.get("reasoning_efforts")),
+                _string_list(item.get("supported_reasoning_levels")),
+                _string_list(reasoning_dict.get("levels")),
+                _string_list(reasoning_dict.get("efforts")),
+            )
+            if vals is not None
+        ),
+        None,
+    )
+    if reasoning_levels is not None:
+        meta["reasoning_levels"] = reasoning_levels
+
+    reasoning_flag: bool | None = None
+    if isinstance(raw_reasoning, bool):
+        reasoning_flag = raw_reasoning
+    elif isinstance(item.get("supports_reasoning"), bool):
+        reasoning_flag = item["supports_reasoning"]
+    elif isinstance(reasoning_dict.get("supported"), bool):
+        reasoning_flag = reasoning_dict["supported"]
+    elif isinstance(item.get("supported_parameters"), list) and any(
+        p in ("reasoning", "include_reasoning")
+        for p in item["supported_parameters"]
+        if isinstance(p, str)
+    ):
+        reasoning_flag = True
+    elif reasoning_levels is not None:
+        reasoning_flag = True
+    if reasoning_flag is not None:
+        meta["reasoning"] = reasoning_flag
+    return meta
 
 
 def _merge_headers(auth_headers: dict[str, str], custom_headers: dict[str, str]) -> dict[str, str]:
@@ -43,7 +142,9 @@ def _merge_headers(auth_headers: dict[str, str], custom_headers: dict[str, str])
     return headers
 
 
-def _extract_models(payload: Any, *, gemini_filter: bool = False) -> list[str]:
+def _extract_models_and_metadata(
+    payload: Any, *, gemini_filter: bool = False
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Parse OpenAI, Anthropic, Gemini, Ollama, and list-style model payloads."""
     raw_items: list[Any]
     is_gemini_shape = False
@@ -61,6 +162,7 @@ def _extract_models(payload: Any, *, gemini_filter: bool = False) -> list[str]:
         raw_items = []
 
     models: list[str] = []
+    model_metadata: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
     for item in raw_items:
         candidate = ""
@@ -87,9 +189,17 @@ def _extract_models(payload: Any, *, gemini_filter: bool = False) -> list[str]:
         if validated not in seen:
             seen.add(validated)
             models.append(validated)
+            if isinstance(item, dict):
+                meta = _extract_model_metadata(item)
+                if meta:
+                    model_metadata[validated] = meta
             if len(models) >= MAX_MODELS_RETURNED:
                 break
-    return models
+    return models, model_metadata
+
+
+def _extract_models(payload: Any, *, gemini_filter: bool = False) -> list[str]:
+    return _extract_models_and_metadata(payload, gemini_filter=gemini_filter)[0]
 
 
 async def _read_limited_json(response: httpx.Response) -> tuple[Any, str | None]:
@@ -298,9 +408,11 @@ async def fetch_provider_models(config: LLMConfig) -> ModelDiscoveryResult:
                     endpoint=probe_url,
                 )
 
-            models = _extract_models(payload, gemini_filter=gemini_filter)
+            models, model_metadata = _extract_models_and_metadata(
+                payload, gemini_filter=gemini_filter
+            )
             if not models and gemini_filter:
-                models = _extract_models(payload, gemini_filter=False)
+                models, model_metadata = _extract_models_and_metadata(payload, gemini_filter=False)
             if models:
                 return ModelDiscoveryResult(
                     success=True,
@@ -308,6 +420,7 @@ async def fetch_provider_models(config: LLMConfig) -> ModelDiscoveryResult:
                     source="remote",
                     message=f"已拉取 {len(models)} 个模型",
                     endpoint=probe_url,
+                    model_metadata=model_metadata,
                 )
             last_error = "上游接口未返回可用模型列表"
             if has_more:

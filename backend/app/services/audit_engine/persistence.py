@@ -1304,6 +1304,7 @@ async def sync_pipeline_state(
         if interruption_reasons:
             summary_payload["interruption_reasons"] = _clean_pg_value(interruption_reasons)
         for mirror_key in (
+            "code_stats",
             "framework_truth",
             "second_order_bridges",
             "business_logic_hypotheses",

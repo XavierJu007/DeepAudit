@@ -55,6 +55,11 @@ from app.services.audit_engine.route_matrix import (
 )
 from app.services.audit_engine.workspace_loader import cleanup_workspace, load_project_workspace
 from app.services.audit_log_service import record_audit_event
+from app.services.code_stats import (
+    _invalidate_cached_code_stats,
+    compute_code_stats_from_zip,
+    get_cached_project_code_stats,
+)
 from app.services.git_ssh_service import GitSSHOperations
 from app.services.sbom_service import (
     build_empty_cyclonedx_sbom,
@@ -144,6 +149,7 @@ class ProjectResponse(BaseModel):
     owner: OwnerSchema | None = None
     current_user_role: str | None = None
     capabilities: dict[str, bool] | None = None
+    code_stats: dict[str, Any] | None = None
 
     class Config:
         from_attributes = True
@@ -153,6 +159,7 @@ def _serialize_project(project: Project, effective_role: str | None) -> ProjectR
     response = ProjectResponse.model_validate(project)
     response.current_user_role = effective_role
     response.capabilities = compute_project_capabilities(effective_role)
+    response.code_stats = get_cached_project_code_stats(project.id)
     return response
 
 
@@ -488,6 +495,7 @@ async def permanently_delete_project(
 
     # 如果是ZIP类型项目，删除关联的ZIP文件和元数据
     if project.source_type == "zip":
+        _invalidate_cached_code_stats(id)
         try:
             await delete_project_zip(id)
             print(f"[Project] 已删除项目 {id} 的ZIP文件")
@@ -742,6 +750,59 @@ async def get_project_route_matrix(
         return {"project_id": id, "source_type": project.source_type, **matrix}
 
     return {"project_id": id, "source_type": project.source_type, **empty_route_matrix()}
+
+
+def _extract_task_code_stats(attack_surface_summary: Any, repo_stats: Any) -> dict[str, Any] | None:
+    for container in (attack_surface_summary, repo_stats):
+        if not isinstance(container, dict):
+            continue
+        cs = container.get("code_stats")
+        if isinstance(cs, dict) and cs and cs.get("available") is not False:
+            return {"available": True, **cs}
+    return None
+
+
+@router.get("/{id}/code-stats")
+async def get_project_code_stats(
+    id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Return deterministic code volume (LOC) statistics for a project."""
+    project, _ = await require_project_permission(
+        db, id, current_user, ProjectPermission.VIEW, detail="无权查看此项目"
+    )
+
+    if project.source_type == "zip":
+        try:
+            async with open_project_zip(project.id, project.owner_id) as archive:
+                return await asyncio.to_thread(
+                    compute_code_stats_from_zip,
+                    archive,
+                    cache_key=project.id,
+                )
+        except FileNotFoundError:
+            return {"available": False, "reason": "zip_missing"}
+        except (ValueError, zipfile.BadZipFile) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"ZIP 文件无效或包含不安全内容: {redact_secrets(str(exc))[:160]}",
+            ) from None
+        except Exception as exc:
+            print(f"Error computing code stats from zip: {redact_secrets(str(exc))}")
+            raise HTTPException(status_code=500, detail="无法统计项目代码量") from None
+
+    rows = await db.execute(
+        select(AgentTask.attack_surface_summary, AgentTask.repo_stats)
+        .where(AgentTask.project_id == project.id)
+        .order_by(AgentTask.created_at.desc(), AgentTask.id.desc())
+        .limit(20)
+    )
+    for attack_surface_summary, repo_stats in rows:
+        stats = _extract_task_code_stats(attack_surface_summary, repo_stats)
+        if stats is not None:
+            return stats
+    return {"available": False, "reason": "not_analyzed"}
 
 
 def _sbom_json_response(bom: dict[str, Any], project_name: str) -> JSONResponse:
@@ -1019,6 +1080,7 @@ async def upload_project_zip(
 
         # 保存到持久化存储
         meta = await save_project_zip(id, temp_file_path, file.filename, owner_id=project.owner_id)
+        _invalidate_cached_code_stats(id)
 
         return {
             "message": "ZIP文件上传成功",
@@ -1046,6 +1108,7 @@ async def delete_project_zip_file(
     )
 
     deleted = await delete_project_zip(id)
+    _invalidate_cached_code_stats(id)
 
     if deleted:
         return {"message": "ZIP文件已删除"}

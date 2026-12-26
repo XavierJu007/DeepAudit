@@ -180,8 +180,22 @@ _GO_USE_CALL_RE = re.compile(r"\b\w+\.Use\s*\(")
 _GO_TEMPLATE_IMPORT_RE = re.compile(r'"(html/template|text/template)"')
 _GO_SERVER_BLOCK_RE = re.compile(r"&?http\.Server\s*\{([^}]*)\}", re.DOTALL)
 _GO_TLS_CALL_RE = re.compile(r"\bListenAndServe(TLS)?\s*\(")
+_GO_ECHO_CORS_DEFAULT_RE = re.compile(r"\bmiddleware\.CORS\s*\(\s*\)")
+_GO_ECHO_CORS_CFG_RE = re.compile(r"\bmiddleware\.CORSWithConfig\s*\(([\s\S]*)\)")
+_GO_GIN_CORS_DEFAULT_RE = re.compile(r"\bcors\.Default\s*\(\s*\)")
+_GO_GIN_CORS_NEW_RE = re.compile(r"\bcors\.New\s*\(([\s\S]*)\)")
+_GO_ALLOW_ALL_ORIGINS_RE = re.compile(r"\bAllowAllOrigins\s*:\s*true\b")
+_GO_ALLOW_ORIGINS_FIELD_RE = re.compile(r"\bAllowOrigins\s*:\s*\[\]string\s*\{([^}]*)\}", re.DOTALL)
+_GO_ALLOW_ORIGIN_FUNC_RE = re.compile(r"\bAllowOriginFunc\s*:")
+_GO_ALLOW_CREDS_TRUE_RE = re.compile(r"\bAllowCredentials\s*:\s*true\b")
+_GO_WILDCARD_STR_RE = re.compile(r'["`]\*["`]')
 
 _JS_USE_CALL_RE = re.compile(r"\b(?:app|router)\s*\.\s*use\s*\(")
+_JS_CORS_CALL_RE = re.compile(r"\bcors\s*\(")
+_JS_WILDCARD_ORIGIN_RE = re.compile(
+    r"""\borigin\s*:\s*(?:['"`]\*['"`]|\[[^\]]*['"`]\*['"`][^\]]*\])"""
+)
+_JS_CORS_CREDS_TRUE_RE = re.compile(r"\bcredentials\s*:\s*true\b")
 _NEST_APP_GUARD_RE = re.compile(
     r"provide\s*:\s*APP_GUARD\s*,\s*(?:useClass|useExisting|useValue)\s*:\s*([A-Za-z_$][\w$]*)",
     re.DOTALL,
@@ -1334,12 +1348,64 @@ def _split_top_level_args(args_text: str) -> list[str]:
     return parts
 
 
+def _record_permissive_cors(
+    table: FrameworkTruthTable,
+    *,
+    framework: str,
+    rel_path: str,
+    line_no: int,
+    allow_credentials: bool,
+    detail: str,
+    note: str,
+) -> None:
+    table.config_facts.append(
+        _make_config_fact(
+            key=f"{framework}.cors.allow_origins",
+            raw_value="*",
+            file_path=rel_path,
+            line_start=line_no,
+            framework=framework,
+            force_secret=False,
+        )
+    )
+    if allow_credentials:
+        table.config_facts.append(
+            _make_config_fact(
+                key=f"{framework}.cors.allow_credentials",
+                raw_value=True,
+                file_path=rel_path,
+                line_start=line_no,
+                framework=framework,
+                force_secret=False,
+            )
+        )
+        flag_key = f"{framework}.cors.wildcard_credentials"
+    else:
+        flag_key = f"{framework}.cors.permissive_default"
+    _record_feature_flag(
+        table,
+        flag_key,
+        True,
+        file_path=rel_path,
+        line_start=line_no,
+        framework=framework,
+        kind="feature",
+        detail=detail,
+    )
+    table.notes.append(note)
+
+
 def _parse_go_file(
     text: str, rel_path: str, table: FrameworkTruthTable, frameworks: set[str]
 ) -> None:
     cleaned = _strip_c_comments(text)
     fw: str | None = None
-    if "github.com/gin-gonic/gin" in cleaned or "gin.Default(" in cleaned or "gin.New(" in cleaned:
+    if (
+        "github.com/gin-gonic/gin" in cleaned
+        or "github.com/gin-contrib/cors" in cleaned
+        or "gin.Default(" in cleaned
+        or "gin.New(" in cleaned
+    ):
         fw = "gin"
         frameworks.add("gin")
     elif "github.com/labstack/echo" in cleaned or "echo.New(" in cleaned:
@@ -1351,8 +1417,18 @@ def _parse_go_file(
 
     if fw is not None:
         for offset, raw_args in _iter_balanced_call_args(cleaned, _GO_USE_CALL_RE):
-            line_no = _line_of_offset(cleaned, offset)
+            search_pos = cleaned.find("(", offset)
+            if search_pos >= 0:
+                search_pos += 1
+            else:
+                search_pos = offset
             for mw in _split_top_level_args(raw_args):
+                mw_pos = cleaned.find(mw, search_pos)
+                if mw_pos >= 0:
+                    line_no = _line_of_offset(cleaned, mw_pos)
+                    search_pos = mw_pos + len(mw)
+                else:
+                    line_no = _line_of_offset(cleaned, offset)
                 table.filter_rules.append(
                     FilterRule(
                         pattern="/**",
@@ -1363,6 +1439,89 @@ def _parse_go_file(
                         framework=fw,
                     )
                 )
+                if fw == "echo":
+                    if _GO_ECHO_CORS_DEFAULT_RE.search(mw):
+                        _record_permissive_cors(
+                            table,
+                            framework="echo",
+                            rel_path=rel_path,
+                            line_no=line_no,
+                            allow_credentials=False,
+                            detail="middleware.CORS() uses default wildcard AllowOrigins=['*']",
+                            note=(
+                                "Permissive default Echo CORS (middleware.CORS()) allows "
+                                f"wildcard origin in {rel_path}:{line_no}"
+                            ),
+                        )
+                    elif cfg_m := _GO_ECHO_CORS_CFG_RE.search(mw):
+                        cfg_body = cfg_m.group(1)
+                        origins_m = _GO_ALLOW_ORIGINS_FIELD_RE.search(cfg_body)
+                        has_wildcard = (
+                            origins_m is not None
+                            and bool(_GO_WILDCARD_STR_RE.search(origins_m.group(1)))
+                        ) or (
+                            origins_m is None and _GO_ALLOW_ORIGIN_FUNC_RE.search(cfg_body) is None
+                        )
+                        if has_wildcard:
+                            creds = bool(_GO_ALLOW_CREDS_TRUE_RE.search(cfg_body))
+                            _record_permissive_cors(
+                                table,
+                                framework="echo",
+                                rel_path=rel_path,
+                                line_no=line_no,
+                                allow_credentials=creds,
+                                detail=(
+                                    "middleware.CORSWithConfig allows wildcard origin with "
+                                    "credentials"
+                                    if creds
+                                    else "middleware.CORSWithConfig allows wildcard origin"
+                                ),
+                                note=(
+                                    "Permissive Echo CORS allows wildcard origin"
+                                    + (" with credentials" if creds else "")
+                                    + f" in {rel_path}:{line_no}"
+                                ),
+                            )
+                elif fw == "gin":
+                    if _GO_GIN_CORS_DEFAULT_RE.search(mw):
+                        _record_permissive_cors(
+                            table,
+                            framework="gin",
+                            rel_path=rel_path,
+                            line_no=line_no,
+                            allow_credentials=False,
+                            detail="cors.Default() enables AllowAllOrigins=true",
+                            note=(
+                                "Permissive default Gin CORS (cors.Default()) allows all "
+                                f"origins in {rel_path}:{line_no}"
+                            ),
+                        )
+                    elif cfg_m := _GO_GIN_CORS_NEW_RE.search(mw):
+                        cfg_body = cfg_m.group(1)
+                        origins_m = _GO_ALLOW_ORIGINS_FIELD_RE.search(cfg_body)
+                        has_wildcard = bool(_GO_ALLOW_ALL_ORIGINS_RE.search(cfg_body)) or (
+                            origins_m is not None
+                            and bool(_GO_WILDCARD_STR_RE.search(origins_m.group(1)))
+                        )
+                        if has_wildcard:
+                            creds = bool(_GO_ALLOW_CREDS_TRUE_RE.search(cfg_body))
+                            _record_permissive_cors(
+                                table,
+                                framework="gin",
+                                rel_path=rel_path,
+                                line_no=line_no,
+                                allow_credentials=creds,
+                                detail=(
+                                    "cors.New allows wildcard origin with credentials"
+                                    if creds
+                                    else "cors.New allows wildcard origin"
+                                ),
+                                note=(
+                                    "Permissive Gin CORS allows wildcard origin"
+                                    + (" with credentials" if creds else "")
+                                    + f" in {rel_path}:{line_no}"
+                                ),
+                            )
 
     for match in _GO_TEMPLATE_IMPORT_RE.finditer(cleaned):
         pkg = match.group(1)
@@ -1434,7 +1593,7 @@ def _iter_balanced_call_args(text: str, call_re: re.Pattern[str]) -> Iterable[tu
         depth = 1
         i = start
         quote: str | None = None
-        limit = min(len(text), start + 400)
+        limit = min(len(text), start + 1200)
         while i < limit and depth > 0:
             ch = text[i]
             if quote:
@@ -1523,6 +1682,41 @@ def _parse_js_ts_file(
                         framework="express",
                         kind="defense",
                     )
+            if "cors" in lower_expr:
+                expr_pos = cleaned.find(expr, offset) if expr else offset
+                for cors_off, cors_args in _iter_balanced_call_args(expr, _JS_CORS_CALL_RE):
+                    cors_line = (
+                        _line_of_offset(cleaned, expr_pos + cors_off) if expr_pos >= 0 else line_no
+                    )
+                    has_wildcard = bool(_JS_WILDCARD_ORIGIN_RE.search(cors_args))
+                    creds = bool(_JS_CORS_CREDS_TRUE_RE.search(cors_args))
+                    if has_wildcard and creds:
+                        _record_permissive_cors(
+                            table,
+                            framework="express",
+                            rel_path=rel_path,
+                            line_no=cors_line,
+                            allow_credentials=True,
+                            detail=(
+                                "cors({ origin: '*', credentials: true }) allows "
+                                "credentialed cross-origin access"
+                            ),
+                            note=(
+                                "Permissive Express CORS with wildcard origin and "
+                                f"credentials in {rel_path}:{cors_line}"
+                            ),
+                        )
+                    elif has_wildcard:
+                        table.config_facts.append(
+                            _make_config_fact(
+                                key="express.cors.allow_origins",
+                                raw_value="*",
+                                file_path=rel_path,
+                                line_start=cors_line,
+                                framework="express",
+                                force_secret=False,
+                            )
+                        )
 
     if is_nest:
         frameworks.add("nestjs")

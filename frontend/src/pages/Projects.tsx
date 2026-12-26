@@ -917,6 +917,19 @@ export default function Projects() {
                   </div>
                 </div>
 
+                {project.code_stats?.available === true && (
+                  <p
+                    data-project-code-stats=""
+                    className="truncate font-mono text-xs tabular-nums text-muted-foreground"
+                  >
+                    {translate("projects:codeStatsCardSummary", {
+                      total: (project.code_stats.total_lines ?? 0).toLocaleString(),
+                      frontend: (project.code_stats.frontend_lines ?? 0).toLocaleString(),
+                      backend: (project.code_stats.backend_lines ?? 0).toLocaleString(),
+                    })}
+                  </p>
+                )}
+
                 {languages.length > 0 && (
                   <div className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px] font-mono font-semibold">
                     {languages.slice(0, 4).map((lang: string) => (

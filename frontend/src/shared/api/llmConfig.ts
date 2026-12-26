@@ -85,6 +85,7 @@ export interface LLMSettings {
   llmTemperature: number;
   llmTopP?: number | null;
   llmMaxTokens: number;
+  llmContextWindow?: number | null;
   llmReasoningEffort: ReasoningEffort;
   llmCustomHeaders: string;
   ollamaBaseUrl: string;
@@ -258,9 +259,17 @@ export interface FetchModelsRequest {
   customHeaders?: string;
 }
 
+export interface ModelMetadata {
+  context_window?: number;
+  max_output_tokens?: number;
+  reasoning?: boolean;
+  reasoning_levels?: string[];
+}
+
 export interface FetchModelsResponse {
   success: boolean;
   models: string[];
+  model_metadata?: Record<string, ModelMetadata>;
   source: "remote" | "catalog";
   message: string;
   endpoint?: string | null;

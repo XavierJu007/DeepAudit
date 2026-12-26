@@ -130,7 +130,7 @@ from app.services.task_steering_service import (
     enqueue_control_event,
     list_control_events,
 )
-from app.utils.redaction import redact_secrets
+from app.utils.redaction import redact_log_value, redact_secrets
 from app.utils.repo_utils import repository_token
 
 logger = logging.getLogger(__name__)
@@ -494,7 +494,18 @@ class AgentFindingResponse(BaseModel):
     historical_review: dict[str, Any] | None = None
     needs_reconfirmation: bool = False
     translations: dict[str, dict[str, Any]] | None = None
+    finding_metadata: dict[str, Any] | None = None
     created_at: datetime
+
+    @field_validator("finding_metadata", mode="after")
+    @classmethod
+    def _strip_finding_metadata_secrets(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(value, dict):
+            return None
+        copied = dict(value)
+        if isinstance(copied.get("blind_repro"), dict):
+            copied["blind_repro"] = redact_blind_repro_payload(copied["blind_repro"])
+        return redact_log_value(copied)
 
 
 class FindingLocalizeRequest(BaseModel):
@@ -1033,6 +1044,7 @@ def _serialize_finding(
         historical_review=(fp_annotation or {}).get("historical_review"),
         needs_reconfirmation=bool((fp_annotation or {}).get("needs_reconfirmation", False)),
         translations=translations,
+        finding_metadata=meta or None,
         created_at=finding.created_at or datetime.now(UTC),
     )
 

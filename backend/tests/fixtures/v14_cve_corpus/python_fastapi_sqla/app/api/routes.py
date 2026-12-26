@@ -37,12 +37,18 @@ def safe_import_config(raw: str, current_user=Depends(get_current_user)):
 
 
 @router.post("/wallet/withdraw")
-def withdraw_wallet(wallet_id: int, amount: float, session=None, current_user=Depends(get_current_user)):
+def withdraw_wallet(
+    wallet_id: int, amount: float, session=None, current_user=Depends(get_current_user)
+):
     wallet = session.query(Wallet).filter(Wallet.id == wallet_id).first()
     if wallet.balance >= amount:
         wallet.balance -= amount
         session.commit()
     return {"balance": wallet.balance}
+
+
+def charge(total: float):
+    return {"charged": total}
 
 
 @router.post("/orders/checkout")

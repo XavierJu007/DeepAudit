@@ -251,6 +251,7 @@ class LLMGateway:
         tool_choice: str | dict | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ):
         self._check_cancelled()
         if self.fatal_error is not None:
@@ -258,7 +259,11 @@ class LLMGateway:
         service = self.for_role(role)
         config = service.config
         prompt = TokenEstimator.estimate_messages_tokens(messages, config.model, tools)
-        requested_limit = config.output_token_limit(max_tokens)
+        requested_limit = (
+            config.output_token_limit(max_tokens)
+            if reasoning_effort is None
+            else config.output_token_limit(max_tokens, reasoning_effort)
+        )
         self._check_cancelled()
         call_id, limit = self.budget.reserve(agent_id, prompt, requested_limit)
         settled = False
@@ -269,7 +274,11 @@ class LLMGateway:
         try:
             self._check_cancelled()
             dispatched = True
-            extra = {"tool_choice": tool_choice} if tool_choice is not None else {}
+            extra = {}
+            if tool_choice is not None:
+                extra["tool_choice"] = tool_choice
+            if reasoning_effort is not None:
+                extra["reasoning_effort"] = reasoning_effort
             stream = service.chat_completion_stream(
                 messages, tools=tools or None, temperature=temperature, max_tokens=limit, **extra
             )

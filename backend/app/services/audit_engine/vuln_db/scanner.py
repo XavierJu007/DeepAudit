@@ -67,7 +67,93 @@ _EXT_TO_LANG: dict[str, str] = {
     ".hpp": "cpp",
     ".hh": "cpp",
     ".hxx": "cpp",
+    ".html": "html",
+    ".jinja": "jinja",
+    ".jinja2": "jinja",
+    ".j2": "jinja",
 }
+_TEMPLATE_LANGS: frozenset[str] = frozenset({"jinja", "html"})
+_HEADLESS_BROWSER_LANGS: frozenset[str] = frozenset({"python", "javascript", "typescript", "go"})
+_TEMPLATE_LINE_PATTERNS: tuple[tuple[dict[str, Any], re.Pattern[str]], ...] = (
+    (
+        {
+            "pattern_id": "template-xss-safe-filter",
+            "title": "Unescaped template output via |safe filter",
+            "title_zh": "模板使用 |safe 过滤器未转义输出 (XSS)",
+            "cwe_id": "CWE-79",
+            "severity": "high",
+            "category": "xss",
+            "remediation": (
+                "Remove |safe from dynamic template expressions or sanitize HTML strictly "
+                "with an allowlist sanitizer before rendering."
+            ),
+        },
+        re.compile(r"\{\{[^}]*\|\s*safe\b|\|\s*safe\s*\}\}"),
+    ),
+    (
+        {
+            "pattern_id": "template-xss-markup-call",
+            "title": "Unescaped template HTML via Markup/mark_safe",
+            "title_zh": "模板使用 Markup/mark_safe 绕过转义 (XSS)",
+            "cwe_id": "CWE-79",
+            "severity": "high",
+            "category": "xss",
+            "remediation": (
+                "Avoid marking untrusted data as safe HTML with Markup()/mark_safe(); rely on "
+                "template autoescaping or sanitize with an explicit allowlist."
+            ),
+        },
+        re.compile(r"\b(?:Markup|mark_safe)\s*\("),
+    ),
+)
+_TEMPLATE_UNQUOTED_ATTR_META: dict[str, Any] = {
+    "pattern_id": "template-xss-unquoted-macro-attr",
+    "title": "Unquoted HTML attribute interpolation in template or macro",
+    "title_zh": "模板/宏中 HTML 属性值未加引号插值 (XSS)",
+    "cwe_id": "CWE-79",
+    "severity": "medium",
+    "category": "xss",
+    "remediation": (
+        "Always wrap template or macro attribute interpolations in double quotes "
+        "and validate URL/event-handler attributes against a safe allowlist."
+    ),
+}
+_HTML_OPEN_TAG_RE = re.compile(r"<[A-Za-z][A-Za-z0-9:-]*\b[^>]*>")
+_UNQUOTED_JINJA_ATTR_RE = re.compile(r"\s[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*\{\{")
+_TEMPLATE_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->|\{#[\s\S]*?#\}")
+
+_HEADLESS_NAV_META: dict[str, Any] = {
+    "pattern_id": "headless-browser-unvalidated-url-scheme",
+    "title": "Headless browser navigation without HTTP(S) scheme allowlist",
+    "title_zh": "无头浏览器导航缺少 HTTP(S) 协议白名单校验（存在 file:// 本地文件读取风险）",
+    "cwe_id": "CWE-22",
+    "severity": "high",
+    "category": "path_traversal",
+    "remediation": (
+        "Parse the target URL and restrict its scheme strictly to {'http', 'https'} "
+        "(CWE-22/CWE-200) before headless browser navigation; block file://, data:, "
+        "and internal network addresses."
+    ),
+}
+_HEADLESS_NAV_RE = re.compile(
+    r"\b(?:\w*page\.(?:goto|Goto|Navigate)|driver\.get|fetch_page|fetchPage|FetchPage)\s*\("
+)
+_FUNC_DEF_PREFIX_RE = re.compile(r"\b(?:def|function)\s+$|\bfunc\s+(?:\([^)]*\)\s+)?$")
+_STATIC_HTTP_ARG_RE = re.compile(r"""^\s*['"`]https?://[^'"`{}$%]+['"`]\s*[,)]""")
+_SCHEME_ALLOWLIST_RE = re.compile(
+    r"""
+    (?:
+        \b(?:scheme|protocol)\b[\s\S]{0,50}['"]https?:?['"][\s\S]{0,30}['"]https?:?['"]
+      | \b(?:startswith|startsWith|HasPrefix)\s*\([^)]*['"]https?://['"][\s\S]{0,40}['"]https?://['"]
+      | \^https\?://
+      | \[\s*['"]https?:?['"]\s*,\s*['"]https?:?['"]\s*\]\s*\.\s*(?:includes|has|contains)
+      | \bcase\s+['"]http['"]\s*,\s*['"]https['"]\s*:
+      | \b(?:allowed_schemes|ALLOWED_SCHEMES|allow_schemes)\b
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_HEADLESS_GUARD_LOOKBACK_LINES = 25
 _MAX_CODE_FILE_BYTES = 512 * 1024
 _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 _MAX_SNIPPET_CHARS = 240
@@ -220,7 +306,16 @@ def _is_single_line_comment(lang: str, line: str) -> bool:
         return stripped.startswith("#")
     if lang == "php":
         return stripped.startswith(("//", "#", "/*", "*/", "* "))
+    if lang in _TEMPLATE_LANGS:
+        return stripped.startswith(("{#", "<!--"))
     return stripped.startswith(("//", "/*", "*/", "* "))
+
+
+def _blank_template_comments(text: str) -> str:
+    return _TEMPLATE_COMMENT_RE.sub(
+        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+        text,
+    )
 
 
 def _iter_source_files(
@@ -392,6 +487,49 @@ def scan_code_with_offline_db(
             continue
         text = raw_bytes.decode("utf-8", errors="ignore")
 
+        if lang in _TEMPLATE_LANGS:
+            blanked_text = _blank_template_comments(text)
+            for lineno, line in enumerate(blanked_text.splitlines(), start=1):
+                if not line.strip():
+                    continue
+                for meta, regex in _TEMPLATE_LINE_PATTERNS:
+                    dedup_key = (rel_posix, lineno, meta["cwe_id"])
+                    if dedup_key in seen_cwe:
+                        continue
+                    if regex.search(line):
+                        seen_cwe.add(dedup_key)
+                        hits.append(
+                            {
+                                **meta,
+                                "file_path": rel_posix,
+                                "line": lineno,
+                                "snippet": redact_secret_text(line.strip())[:_MAX_SNIPPET_CHARS],
+                                "engine": "regex",
+                            }
+                        )
+            text_lines = blanked_text.splitlines()
+            for tag_m in _HTML_OPEN_TAG_RE.finditer(blanked_text):
+                tag_text = tag_m.group(0)
+                for attr_m in _UNQUOTED_JINJA_ATTR_RE.finditer(tag_text):
+                    lineno = blanked_text.count("\n", 0, tag_m.start() + attr_m.start()) + 1
+                    dedup_key = (rel_posix, lineno, _TEMPLATE_UNQUOTED_ATTR_META["cwe_id"])
+                    if dedup_key in seen_cwe:
+                        continue
+                    seen_cwe.add(dedup_key)
+                    snippet_line = text_lines[lineno - 1] if 0 < lineno <= len(text_lines) else ""
+                    hits.append(
+                        {
+                            **_TEMPLATE_UNQUOTED_ATTR_META,
+                            "file_path": rel_posix,
+                            "line": lineno,
+                            "snippet": redact_secret_text(snippet_line.strip())[
+                                :_MAX_SNIPPET_CHARS
+                            ],
+                            "engine": "regex",
+                        }
+                    )
+            continue
+
         # 1. Tree-sitter structural AST rules take priority per (file_path, line, cwe_id).
         for ast_hit in scan_file_with_ast_rules(rel_posix, text, lang):
             dedup_key = (
@@ -407,34 +545,64 @@ def scan_code_with_offline_db(
             ]
             hits.append(ast_hit)
 
+        lines = text.splitlines()
         # 2. Pre-compiled YAML regex patterns fill coverage gaps across all sinks.
         patterns = compiled_by_lang.get(lang)
-        if not patterns:
-            continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if _is_single_line_comment(lang, line):
-                continue
-            for pattern, regexes in patterns:
-                dedup_key = (rel_posix, lineno, str(pattern.get("cwe_id") or pattern["id"]))
+        if patterns:
+            for lineno, line in enumerate(lines, start=1):
+                if _is_single_line_comment(lang, line):
+                    continue
+                for pattern, regexes in patterns:
+                    dedup_key = (rel_posix, lineno, str(pattern.get("cwe_id") or pattern["id"]))
+                    if dedup_key in seen_cwe:
+                        continue
+                    if any(regex.search(line) for regex in regexes):
+                        seen_cwe.add(dedup_key)
+                        hits.append(
+                            {
+                                "pattern_id": pattern["id"],
+                                "title": pattern["title"],
+                                "title_zh": pattern.get("title_zh", ""),
+                                "cwe_id": pattern["cwe_id"],
+                                "severity": pattern["severity"],
+                                "category": pattern.get("category", ""),
+                                "file_path": rel_posix,
+                                "line": lineno,
+                                "snippet": redact_secret_text(line.strip())[:_MAX_SNIPPET_CHARS],
+                                "remediation": pattern.get("remediation", ""),
+                                "engine": "regex",
+                            }
+                        )
+
+        # 3. Built-in headless browser navigation check for missing HTTP(S) scheme allowlists.
+        if lang in _HEADLESS_BROWSER_LANGS:
+            for lineno, line in enumerate(lines, start=1):
+                if _is_single_line_comment(lang, line):
+                    continue
+                dedup_key = (rel_posix, lineno, _HEADLESS_NAV_META["cwe_id"])
                 if dedup_key in seen_cwe:
                     continue
-                if any(regex.search(line) for regex in regexes):
+                for nav_m in _HEADLESS_NAV_RE.finditer(line):
+                    if _FUNC_DEF_PREFIX_RE.search(line[: nav_m.start()]):
+                        continue
+                    if _STATIC_HTTP_ARG_RE.match(line[nav_m.end() :]):
+                        continue
+                    guard_window = "\n".join(
+                        lines[max(0, lineno - 1 - _HEADLESS_GUARD_LOOKBACK_LINES) : lineno]
+                    )
+                    if _SCHEME_ALLOWLIST_RE.search(guard_window):
+                        continue
                     seen_cwe.add(dedup_key)
                     hits.append(
                         {
-                            "pattern_id": pattern["id"],
-                            "title": pattern["title"],
-                            "title_zh": pattern.get("title_zh", ""),
-                            "cwe_id": pattern["cwe_id"],
-                            "severity": pattern["severity"],
-                            "category": pattern.get("category", ""),
+                            **_HEADLESS_NAV_META,
                             "file_path": rel_posix,
                             "line": lineno,
                             "snippet": redact_secret_text(line.strip())[:_MAX_SNIPPET_CHARS],
-                            "remediation": pattern.get("remediation", ""),
                             "engine": "regex",
                         }
                     )
+                    break
 
     return hits
 

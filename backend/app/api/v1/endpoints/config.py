@@ -3,10 +3,10 @@
 """
 
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -61,6 +61,11 @@ from app.services.masking import (
 router = APIRouter()
 
 ReasoningEffort = Literal["", "none", "low", "medium", "high", "xhigh", "max"]
+OptionalContextWindow = Annotated[
+    int | None,
+    Field(ge=1),
+    BeforeValidator(lambda value: None if value == "" else value),
+]
 _VALID_REASONING_EFFORTS = frozenset({"", "none", "low", "medium", "high", "xhigh", "max"})
 ROLE_MODEL_KEYS: tuple[str, ...] = (
     "architect",
@@ -158,6 +163,7 @@ class LLMConfigSchema(BaseModel):
     llmTemperature: float | None = None
     llmTopP: OptionalTopP = None
     llmMaxTokens: int | None = None
+    llmContextWindow: OptionalContextWindow = None
     llmCustomHeaders: str | None = None
     llmReasoningEffort: ReasoningEffort | None = None
     roleRouting: RoleRoutingSchema | None = None
@@ -304,6 +310,7 @@ def get_default_config() -> dict:
             "llmTemperature": settings.LLM_TEMPERATURE,
             "llmTopP": settings.LLM_TOP_P,
             "llmMaxTokens": settings.LLM_MAX_TOKENS,
+            "llmContextWindow": None,
             "llmReasoningEffort": settings.LLM_REASONING_EFFORT or "",
             "roleRouting": RoleRoutingSchema().model_dump(),
             "roleModels": {},
@@ -365,6 +372,8 @@ def _merge_llm_defaults(defaults: dict, saved: dict) -> dict:
     merged = {**defaults, **saved}
     if saved.get("llmTopP") in (None, ""):
         merged["llmTopP"] = defaults["llmTopP"]
+    if saved.get("llmContextWindow") in (None, ""):
+        merged["llmContextWindow"] = defaults["llmContextWindow"]
     default_routing = defaults.get("roleRouting") or RoleRoutingSchema().model_dump()
     saved_routing = saved.get("roleRouting")
     if isinstance(saved_routing, dict):
@@ -517,6 +526,11 @@ async def update_my_config(
                 and config_in.llmConfig.llmTopP is None
             ):
                 existing_llm.pop("llmTopP", None)
+            if (
+                "llmContextWindow" in config_in.llmConfig.model_fields_set
+                and config_in.llmConfig.llmContextWindow is None
+            ):
+                existing_llm.pop("llmContextWindow", None)
             if (
                 "maxCostUsd" in config_in.llmConfig.model_fields_set
                 and config_in.llmConfig.maxCostUsd is None
@@ -693,6 +707,7 @@ class LLMModelsFetchRequest(BaseModel):
 class LLMModelsFetchResponse(BaseModel):
     success: bool
     models: list[str] = Field(default_factory=list)
+    model_metadata: dict[str, dict[str, Any]] = Field(default_factory=dict)
     source: Literal["remote", "catalog"] = "remote"
     message: str
     endpoint: str | None = None
@@ -754,6 +769,7 @@ async def fetch_llm_models_endpoint(
     return LLMModelsFetchResponse(
         success=discovery.success,
         models=discovery.models,
+        model_metadata=discovery.model_metadata,
         source=discovery.source,
         message=discovery.message,
         endpoint=discovery.endpoint,

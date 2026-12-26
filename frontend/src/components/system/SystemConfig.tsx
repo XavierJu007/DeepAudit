@@ -32,6 +32,7 @@ import {
   normalizeMaskingConfig,
   normalizeRoleRouting,
   type LLMSettings,
+  type ModelMetadata,
   type OtherSettings,
   type RoleKey,
   type RoleModelOverride,
@@ -41,10 +42,29 @@ import {
 const defaultLlm: LLMSettings = {
   llmProvider: "openai", llmApiKey: "", llmModel: "", llmBaseUrl: "", ollamaBaseUrl: "",
   llmReasoningEffort: "", llmCustomHeaders: "", llmTimeout: 150000, llmTemperature: 0.1,
-  llmTopP: null, llmMaxTokens: 4096, llmFirstTokenTimeout: 30, llmStreamTimeout: 60,
+  llmTopP: null, llmMaxTokens: 4096, llmContextWindow: null, llmFirstTokenTimeout: 30, llmStreamTimeout: 60,
   subAgentTimeout: 0, toolTimeout: 60, agentTimeout: 0,
   roleRouting: DEFAULT_ROLE_ROUTING, maxCostUsd: null, maxRetries: 1,
 };
+
+const MAX_TOKEN_PRESETS = [
+  { label: "16k", value: 16384 },
+  { label: "32k", value: 32768 },
+  { label: "64k", value: 65536 },
+  { label: "128k", value: 131072 },
+] as const;
+
+function computeEffectiveOutputLimit(
+  provider: string,
+  rawMaxTokens: number,
+  effort: LLMSettings["llmReasoningEffort"],
+): number {
+  const base = Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.trunc(rawMaxTokens) : 0;
+  if (effort && effort !== "none") return Math.max(base, 65536);
+  if (provider === "ollama") return Math.max(base, 8192);
+  if (provider === "deepseek") return Math.max(base, 16384);
+  return Math.max(base, 32768);
+}
 const defaultOther: OtherSettings = {
   githubToken: "", gitlabToken: "", giteaToken: "", bitbucketToken: "", gitblitToken: "", maxAnalyzeFiles: 0,
   llmConcurrency: 3, llmGapMs: 2000, outputLanguage: "zh-CN", maskingConfig: DEFAULT_MASKING_CONFIG,
@@ -148,7 +168,13 @@ export function SystemConfig() {
   const [llmTestResult, setLlmTestResult] = useState<{ success: boolean; message: string; debug?: Record<string, unknown> } | null>(null);
   const [showDebugInfo, setShowDebugInfo] = useState(true);
   const [fetchingModels, setFetchingModels] = useState(false);
-  const [fetchedModelsState, setFetchedModelsState] = useState<{ key: string; models: string[]; source: "remote" | "catalog"; message: string } | null>(null);
+  const [fetchedModelsState, setFetchedModelsState] = useState<{
+    key: string;
+    models: string[];
+    modelMetadata: Record<string, ModelMetadata>;
+    source: "remote" | "catalog";
+    message: string;
+  } | null>(null);
   const [fetchModelsError, setFetchModelsError] = useState<{ key: string; message: string } | null>(null);
   const [modelFilter, setModelFilter] = useState("");
   const [allowlistDialogOpen, setAllowlistDialogOpen] = useState(false);
@@ -324,14 +350,39 @@ export function SystemConfig() {
   const isConfigured = !!currentProvider && !requiresUrl && (!currentProvider.requiresApiKey || !!llm.llmApiKey.trim() || serverKey);
   const invalidHeaders = !headersValid(llm.llmCustomHeaders);
   const invalidTopP = llm.llmTopP != null && (llm.llmTopP < 0 || llm.llmTopP > 1);
+  const invalidMaxTokens = !Number.isInteger(llm.llmMaxTokens) || llm.llmMaxTokens < 1;
+  const invalidContextWindow = llm.llmContextWindow != null && (!Number.isInteger(llm.llmContextWindow) || llm.llmContextWindow < 1);
   const invalidMaxCostUsd = llm.maxCostUsd != null && (!Number.isFinite(llm.maxCostUsd) || llm.maxCostUsd < 0);
   const invalidMaxRetries = llm.maxRetries != null && (!Number.isInteger(llm.maxRetries) || llm.maxRetries < 0 || llm.maxRetries > 5);
+  const effectiveOutputLimit = computeEffectiveOutputLimit(llm.llmProvider, llm.llmMaxTokens, llm.llmReasoningEffort);
   const canTestLlm = isConfigured && !invalidHeaders && !invalidTopP;
   const canFetchModels = !!currentProvider && !requiresUrl && !invalidHeaders
     && (!currentProvider.requiresApiKey || !!llm.llmApiKey.trim() || serverKey);
   const fetchKey = `${llm.llmProvider}|${url}`;
   const activeFetched = fetchedModelsState?.key === fetchKey ? fetchedModelsState : null;
   const activeFetchError = fetchModelsError?.key === fetchKey ? fetchModelsError.message : null;
+  const selectedModelId = (config.llmModel || currentProvider?.defaultModel || "").trim();
+  const selectedModelMeta = selectedModelId ? activeFetched?.modelMetadata?.[selectedModelId] : undefined;
+  const selectedModelMetaParts: string[] = [];
+  if (selectedModelMeta?.context_window) {
+    selectedModelMetaParts.push(
+      translate("system:modelMetaContext", { value: selectedModelMeta.context_window.toLocaleString("en-US") }),
+    );
+  }
+  if (selectedModelMeta?.max_output_tokens) {
+    selectedModelMetaParts.push(
+      translate("system:modelMetaMaxOutput", { value: selectedModelMeta.max_output_tokens.toLocaleString("en-US") }),
+    );
+  }
+  if (selectedModelMeta?.reasoning === true) {
+    selectedModelMetaParts.push(
+      selectedModelMeta.reasoning_levels?.length
+        ? translate("system:modelMetaReasoningWithLevels", { levels: selectedModelMeta.reasoning_levels.join("/") })
+        : translate("system:modelMetaReasoning"),
+    );
+  } else if (selectedModelMeta?.reasoning === false) {
+    selectedModelMetaParts.push(translate("system:modelMetaNoReasoning"));
+  }
   const filteredFetchedModels = activeFetched
     ? (modelFilter.trim()
         ? activeFetched.models.filter(name => name.toLowerCase().includes(modelFilter.trim().toLowerCase()))
@@ -352,6 +403,7 @@ export function SystemConfig() {
   const needsQuickAllowlist = isAdmin && Boolean(url) && !isUrlAllowlisted && /^https?:\/\//i.test(url);
   const showAllowlistButton = isAdmin || totalAllowlistCount > 0 || metadata.allowCustomEndpoints === false;
   const editedTopP = llm.llmTopP !== saved.llm.llmTopP ? llm.llmTopP : undefined;
+  const editedContextWindow = llm.llmContextWindow !== saved.llm.llmContextWindow ? llm.llmContextWindow : undefined;
 
   const saveConfig = async () => {
     if (loading || configLoadError || saving) return;
@@ -361,6 +413,14 @@ export function SystemConfig() {
     }
     if (dirtyLlm && invalidTopP) {
       toast.error(translate("system:topPRangeError"));
+      return;
+    }
+    if (dirtyLlm && invalidMaxTokens) {
+      toast.error(translate("system:maxOutputTokensRangeError"));
+      return;
+    }
+    if (dirtyLlm && invalidContextWindow) {
+      toast.error(translate("system:contextWindowRangeError"));
       return;
     }
     if (dirtyLlm && invalidMaxCostUsd) {
@@ -374,7 +434,7 @@ export function SystemConfig() {
     setSaving(true);
     try {
       const data = await api.updateUserConfig({
-        ...(dirtyLlm && { llmConfig: { ...llm, llmTopP: editedTopP } }),
+        ...(dirtyLlm && { llmConfig: { ...llm, llmTopP: editedTopP, llmContextWindow: editedContextWindow } }),
         ...(dirtyOther && { otherConfig: other }),
       });
       displayConfig(data);
@@ -473,6 +533,7 @@ export function SystemConfig() {
         setFetchedModelsState({
           key: requestKey,
           models: result.models,
+          modelMetadata: result.model_metadata ?? {},
           source: result.source,
           message: result.message,
         });
@@ -706,6 +767,11 @@ export function SystemConfig() {
                     {translate(fetchingModels ? "system:fetchingModels" : "system:fetchModels")}
                   </Button>
                 </div>
+                {selectedModelMetaParts.length > 0 && (
+                  <p data-testid="model-metadata-readout" className="text-xs font-mono text-muted-foreground">
+                    {selectedModelMetaParts.join(" · ")}
+                  </p>
+                )}
               </div>
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -867,6 +933,74 @@ export function SystemConfig() {
                 </Select>
               </div>
               <div className="space-y-2">
+                <Label htmlFor="llmMaxTokens" className="text-xs font-bold text-muted-foreground uppercase">{translate("system:maxOutputTokens")}</Label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    id="llmMaxTokens"
+                    type="number"
+                    min={1}
+                    step={1024}
+                    value={config.llmMaxTokens}
+                    onChange={(e) => updateConfig("llmMaxTokens", e.target.value === "" ? 0 : Number(e.target.value))}
+                    aria-invalid={invalidMaxTokens}
+                    aria-describedby="llmMaxTokens-help"
+                    className="h-10 cyber-input font-mono text-sm flex-1 min-w-[7rem]"
+                  />
+                  <div className="flex items-center gap-1 shrink-0" role="group" aria-label={translate("system:maxOutputTokensPresets")}>
+                    {MAX_TOKEN_PRESETS.map(preset => {
+                      const active = config.llmMaxTokens === preset.value;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => updateConfig("llmMaxTokens", preset.value)}
+                          aria-pressed={active}
+                          className={`h-10 px-2.5 font-mono text-xs border rounded-sm transition-colors ${
+                            active
+                              ? "border-primary bg-primary/10 text-primary"
+                              : "border-border bg-transparent text-muted-foreground hover:border-border-strong hover:text-foreground"
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <p
+                  id="llmMaxTokens-help"
+                  className={invalidMaxTokens ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+                >
+                  {invalidMaxTokens
+                    ? translate("system:maxOutputTokensRangeError")
+                    : translate("system:effectiveOutputLimitHint", { limit: effectiveOutputLimit.toLocaleString("en-US") })}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label htmlFor="llmContextWindow" className="text-xs font-bold text-muted-foreground uppercase">{translate("system:contextWindowLimit")}</Label>
+                <Input
+                  id="llmContextWindow"
+                  type="number"
+                  min={1}
+                  step={1024}
+                  value={llm.llmContextWindow ?? ""}
+                  onChange={e => updateConfig("llmContextWindow", e.target.value === "" ? null : e.target.valueAsNumber)}
+                  placeholder={translate("system:contextWindowPlaceholder")}
+                  aria-invalid={invalidContextWindow}
+                  aria-describedby="llmContextWindow-help"
+                  className="h-10 cyber-input font-mono text-sm"
+                />
+                <p
+                  id="llmContextWindow-help"
+                  className={invalidContextWindow ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+                >
+                  {translate(invalidContextWindow ? "system:contextWindowRangeError" : "system:contextWindowLimitHelp")}
+                </p>
+              </div>
+              <div className="space-y-2">
                 <Label htmlFor="llm-headers" className="text-xs font-bold text-muted-foreground uppercase">{translate("system:customHeaders")}</Label>
                 <Textarea id="llm-headers" rows={1} className="min-h-10 cyber-input font-mono text-sm" value={llm.llmCustomHeaders}
                   aria-invalid={invalidHeaders} aria-describedby={invalidHeaders ? "llm-headers-error" : undefined}
@@ -1009,7 +1143,7 @@ export function SystemConfig() {
               <div className="mt-4 mb-2">
                 <span className="text-xs text-muted-foreground uppercase font-semibold">{translate("system:llmParameters")}</span>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="space-y-2">
                   <Label htmlFor="llmTimeout" className="text-xs text-muted-foreground uppercase">{translate("system:requestTimeoutMs")}</Label>
                   <Input id="llmTimeout"
@@ -1043,16 +1177,6 @@ export function SystemConfig() {
                   <p id="llmTopP-help" className={invalidTopP ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
                     {translate(invalidTopP ? "system:topPRangeError" : "system:topPDefault")}
                   </p>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="llmMaxTokens" className="text-xs text-muted-foreground uppercase">{translate("system:maxOutputTokens")}</Label>
-                  <Input id="llmMaxTokens"
-                    type="number"
-                    value={config.llmMaxTokens}
-                    onChange={(e) => updateConfig('llmMaxTokens', Number(e.target.value))}
-                    className="h-10 cyber-input"
-                  />
-                  <p className="text-xs text-muted-foreground">{translate("system:maximumOutputTokensPerRequest")}</p>
                 </div>
               </div>
 

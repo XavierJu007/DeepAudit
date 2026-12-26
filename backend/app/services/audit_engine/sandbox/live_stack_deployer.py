@@ -25,6 +25,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import concurrent.futures
@@ -37,6 +38,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import tarfile
 import time
 import urllib.parse
@@ -66,6 +68,64 @@ DEFAULT_MYSQL_IMAGE = "mysql:8.0"
 DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
 DEFAULT_REDIS_IMAGE = "redis:7-alpine"
 MANAGED_M2_CACHE_VOLUME = "shadowlens-m2-cache"
+MANAGED_PY_DEPS_VOLUME = "shadowlens-py-deps"
+MANAGED_GO_DEPS_VOLUME = "shadowlens-go-deps"
+MANAGED_NODE_DEPS_VOLUME = "shadowlens-node-deps"
+_NODE_NPM_CANDIDATE_IMAGES: tuple[str, ...] = (
+    "deepaudit/sandbox-base:latest",
+    "deepaudit/sandbox-deep:latest",
+    DEFAULT_BASE_SANDBOX_IMAGE,
+    DEFAULT_JVM_GO_SANDBOX_IMAGE,
+)
+_PY_SKIP_SCAN_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        "target",
+        "build",
+        "dist",
+        ".audit_artifacts",
+        "tests",
+        "test",
+        "docs",
+        "scripts",
+        "migrations",
+    }
+)
+_PY_SKIP_FILES: frozenset[str] = frozenset({"setup.py", "conftest.py", "manage.py"})
+_PY_DIST_TO_IMPORT: dict[str, str] = {
+    "beautifulsoup4": "bs4",
+    "pillow": "PIL",
+    "pyjwt": "jwt",
+    "python-dateutil": "dateutil",
+    "python-dotenv": "dotenv",
+    "python-multipart": "multipart",
+    "pyyaml": "yaml",
+    "scikit-learn": "sklearn",
+    "typing-extensions": "typing_extensions",
+}
+_PY_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PY_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_PY_TOPLEVEL_FW_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?(FastAPI|Starlette|Flask)\s*\(",
+    re.M,
+)
+_PY_CREATE_APP_RE = re.compile(r"^def\s+create_app\s*\(", re.M)
+_PY_TOPLEVEL_FACTORY_ASSIGN_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*create_app\s*\(",
+    re.M,
+)
+_PY_UVICORN_RUN_TARGET_RE = re.compile(
+    r"""\buvicorn\.run\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*)['"]"""
+)
+_PY_UVICORN_RUN_RE = re.compile(r"\buvicorn\.run\s*\(")
+_PY_APP_RUN_RE = re.compile(r"\b(?:app|application)\s*\.run\s*\(")
+_PY_FACTORY_RUN_RE = re.compile(r"\bcreate_app\s*\(\s*\)\s*\.run\s*\(")
+_PY_TOPLEVEL_APP_RE = re.compile(r"^(app|application)\s*(?::[^=\n]+)?=", re.M)
+_GO_IMPORT_C_RE = re.compile(r'(?m)^\s*import\s+"C"\s*$|import\s*\([^)]*"C"[^)]*\)', re.S)
 
 _MAX_MANIFEST_BYTES = 256 * 1024
 _MAX_SQL_INIT_BYTES = 32 * 1024 * 1024
@@ -246,6 +306,31 @@ except Exception as exc:
 
 print(json.dumps(out))
 """
+
+
+class StackDependencyError(RuntimeError):
+    """Structured error raised when an isolated stack dependency stage cannot complete."""
+
+    def __init__(
+        self,
+        reason: str,
+        message: str,
+        *,
+        language: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.reason = reason
+        self.language = language
+        self.details = dict(details or {})
+        super().__init__(f"{message} (reason={reason!r})")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reason": self.reason,
+            "language": self.language,
+            "message": str(self),
+            "details": dict(self.details),
+        }
 
 
 class StackBlueprint(BaseModel):
@@ -671,6 +756,69 @@ def _find_go_main_package(root: Path) -> str | None:
     return None
 
 
+def _parse_go_mod_requires_and_replaces(gomod_text: str) -> tuple[set[str], set[str]]:
+    """Return (required_modules, locally_replaced_modules) from a go.mod file."""
+    required: set[str] = set()
+    local_replaced: set[str] = set()
+    block: str | None = None
+    for raw_line in gomod_text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if block is not None:
+            if line == ")":
+                block = None
+                continue
+            target_block = block
+        else:
+            if line.startswith("require ("):
+                block = "require"
+                continue
+            if line.startswith("replace ("):
+                block = "replace"
+                continue
+            if line.startswith("require "):
+                line = line[len("require ") :].strip()
+                target_block = "require"
+            elif line.startswith("replace "):
+                line = line[len("replace ") :].strip()
+                target_block = "replace"
+            else:
+                continue
+        if target_block == "require":
+            parts = line.split()
+            if parts:
+                required.add(parts[0])
+        elif target_block == "replace" and "=>" in line:
+            lhs, rhs = line.split("=>", 1)
+            lhs_mod = lhs.strip().split()[0] if lhs.strip() else ""
+            rhs_target = rhs.strip().split()[0] if rhs.strip() else ""
+            if lhs_mod and rhs_target.startswith(("./", "../", "/")):
+                local_replaced.add(lhs_mod)
+    return required, local_replaced
+
+
+def _go_mod_has_external_requires(root: Path, gomod_text: str) -> bool:
+    if (root / "vendor" / "modules.txt").is_file() and not (
+        root / "vendor" / "modules.txt"
+    ).is_symlink():
+        return False
+    required, local_replaced = _parse_go_mod_requires_and_replaces(gomod_text)
+    return bool(required - local_replaced)
+
+
+def _go_mod_requires_cgo(root: Path, gomod_text: str) -> bool:
+    if "github.com/mattn/go-sqlite3" in gomod_text.lower():
+        return True
+    for go_file in sorted(root.rglob("*.go"))[:40]:
+        if any(part in _SKIP_SCAN_DIRS for part in go_file.relative_to(root).parts):
+            continue
+        text = _safe_read_text(go_file, max_bytes=32_768)
+        if _GO_IMPORT_C_RE.search(text):
+            return True
+    return False
+
+
 def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
     gomod = root / "go.mod"
     if gomod.is_symlink() or not gomod.is_file():
@@ -714,6 +862,8 @@ def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
         app_env["EXPORT_DIR"] = "/tmp/exports"
     if "ARTIFACT_DIR" in go_corpus:
         app_env["ARTIFACT_DIR"] = "/tmp/artifacts"
+    if "DB_PATH" in go_corpus:
+        app_env["DB_PATH"] = "/tmp/app.db"
     if "ENTERPRISE_API_TOKEN" in go_corpus:
         seed_hint = "Requires X-API-Token header matching per-run ENTERPRISE_API_TOKEN"
 
@@ -737,9 +887,88 @@ def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
     )
 
 
-def _find_python_entrypoint(root: Path) -> tuple[str | None, str | None]:
-    """Return (asgi_or_wsgi_entrypoint, detected_framework_hint)."""
-    candidates = [
+def _infer_python_framework(text: str) -> str | None:
+    low = text.lower()
+    if "fastapi" in low or "uvicorn" in low:
+        return "fastapi"
+    if "starlette" in low:
+        return "starlette"
+    if "flask" in low:
+        return "flask"
+    return None
+
+
+def _match_python_file_entrypoint(
+    text: str, module_name: str
+) -> tuple[int, str, str | None] | None:
+    """Score a Python source file for ASGI/WSGI entrypoint patterns (lower priority number wins)."""
+    if match := _PY_TOPLEVEL_FW_RE.search(text):
+        attr, fw_class = match.group(1), match.group(2).lower()
+        entry = f"{module_name}:{attr}"
+        if _SAFE_PY_ENTRYPOINT_RE.match(entry):
+            return 1, entry, fw_class
+
+    if match := _PY_TOPLEVEL_FACTORY_ASSIGN_RE.search(text):
+        attr = match.group(1)
+        entry = f"{module_name}:{attr}"
+        if _SAFE_PY_ENTRYPOINT_RE.match(entry):
+            return 1, entry, _infer_python_framework(text)
+
+    if _PY_CREATE_APP_RE.search(text):
+        entry = f"{module_name}:create_app"
+        if _SAFE_PY_ENTRYPOINT_RE.match(entry):
+            return 2, entry, _infer_python_framework(text)
+
+    if match := _PY_UVICORN_RUN_TARGET_RE.search(text):
+        target = match.group(1)
+        if _SAFE_PY_ENTRYPOINT_RE.match(target):
+            return 3, target, "fastapi"
+
+    if _PY_UVICORN_RUN_RE.search(text):
+        app_match = _PY_TOPLEVEL_APP_RE.search(text)
+        attr = app_match.group(1) if app_match else "app"
+        entry = f"{module_name}:{attr}"
+        if _SAFE_PY_ENTRYPOINT_RE.match(entry):
+            return 3, entry, "fastapi"
+
+    if _PY_APP_RUN_RE.search(text) or _PY_FACTORY_RUN_RE.search(text):
+        if _PY_FACTORY_RUN_RE.search(text) and not _PY_TOPLEVEL_APP_RE.search(text):
+            entry = f"{module_name}:create_app"
+        else:
+            app_match = _PY_TOPLEVEL_APP_RE.search(text)
+            attr = app_match.group(1) if app_match else "app"
+            entry = f"{module_name}:{attr}"
+        if _SAFE_PY_ENTRYPOINT_RE.match(entry):
+            return 3, entry, _infer_python_framework(text) or "flask"
+
+    if app_match := _PY_TOPLEVEL_APP_RE.search(text):
+        entry = f"{module_name}:{app_match.group(1)}"
+        if _SAFE_PY_ENTRYPOINT_RE.match(entry):
+            return 4, entry, _infer_python_framework(text)
+
+    return None
+
+
+def _iter_python_entrypoint_candidates(root: Path) -> list[tuple[Path, str]]:
+    """Yield preferred entrypoints first, then root-level and 1-level package .py files."""
+    seen: set[Path] = set()
+    candidates: list[tuple[Path, str]] = []
+
+    def _add(fpath: Path, module_name: str) -> None:
+        if len(candidates) >= 64:
+            return
+        if fpath.is_symlink() or not fpath.is_file():
+            return
+        try:
+            resolved = fpath.resolve(strict=True)
+        except OSError:
+            return
+        if not resolved.is_relative_to(root) or resolved in seen:
+            return
+        seen.add(resolved)
+        candidates.append((fpath, module_name))
+
+    preferred = [
         ("app/main.py", "app.main"),
         ("main.py", "main"),
         ("app/app.py", "app.app"),
@@ -749,23 +978,232 @@ def _find_python_entrypoint(root: Path) -> tuple[str | None, str | None]:
         ("asgi.py", "asgi"),
         ("wsgi.py", "wsgi"),
     ]
-    for rel_path, module_name in candidates:
-        fpath = root / rel_path
-        if fpath.is_symlink() or not fpath.is_file():
+    for rel_path, module_name in preferred:
+        _add(root / rel_path, module_name)
+
+    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_symlink() or not entry.is_file():
             continue
+        if entry.suffix != ".py":
+            continue
+        low = entry.name.lower()
+        if low in _PY_SKIP_FILES or low.startswith("test_") or low.endswith("_test.py"):
+            continue
+        stem = entry.stem
+        if not stem.isidentifier():
+            continue
+        _add(entry, stem)
+
+    for subdir in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if subdir.is_symlink() or not subdir.is_dir():
+            continue
+        if (
+            subdir.name in _PY_SKIP_SCAN_DIRS
+            or subdir.name.startswith(".")
+            or not subdir.name.isidentifier()
+        ):
+            continue
+        for entry in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.suffix != ".py":
+                continue
+            low = entry.name.lower()
+            if (
+                low in _PY_SKIP_FILES
+                or low == "__init__.py"
+                or low.startswith("test_")
+                or low.endswith("_test.py")
+            ):
+                continue
+            stem = entry.stem
+            if not stem.isidentifier():
+                continue
+            _add(entry, f"{subdir.name}.{stem}")
+
+    return candidates
+
+
+def _find_python_entrypoint(root: Path) -> tuple[str | None, str | None]:
+    """Return (asgi_or_wsgi_entrypoint, detected_framework_hint)."""
+    best: tuple[int, str, str | None] | None = None
+    for fpath, module_name in _iter_python_entrypoint_candidates(root):
         text = _safe_read_text(fpath, max_bytes=65_536)
         if not text:
             continue
-        if re.search(r"\bFastAPI\s*\(", text):
-            attr = "application" if re.search(r"^\s*application\s*=", text, re.M) else "app"
-            return f"{module_name}:{attr}", "fastapi"
-        if re.search(r"\bStarlette\s*\(", text):
-            return f"{module_name}:app", "starlette"
-        if re.search(r"\bFlask\s*\(", text):
-            return f"{module_name}:app", "flask"
-        if re.search(r"^\s*app\s*=", text, re.M):
-            return f"{module_name}:app", None
+        hit = _match_python_file_entrypoint(text, module_name)
+        if hit is None:
+            continue
+        if hit[0] == 1:
+            return hit[1], hit[2]
+        if best is None or hit[0] < best[0]:
+            best = hit
+    if best is not None:
+        return best[1], best[2]
     return None, None
+
+
+def _is_import_error_try(node: ast.Try) -> bool:
+    for handler in node.handlers:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name) and handler.type.id in {
+            "ImportError",
+            "ModuleNotFoundError",
+            "Exception",
+            "BaseException",
+        }:
+            return True
+        if isinstance(handler.type, ast.Tuple):
+            for elt in handler.type.elts:
+                if isinstance(elt, ast.Name) and elt.id in {
+                    "ImportError",
+                    "ModuleNotFoundError",
+                    "Exception",
+                    "BaseException",
+                }:
+                    return True
+    return False
+
+
+def _is_type_checking_if(node: ast.If) -> bool:
+    test = node.test
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _extract_unconditional_imports_from_stmts(
+    stmts: list[ast.stmt],
+    out: set[str],
+    *,
+    include_create_app: bool = False,
+) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                top = alias.name.split(".", 1)[0]
+                if top:
+                    out.add(top)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level == 0 and stmt.module:
+                top = stmt.module.split(".", 1)[0]
+                if top:
+                    out.add(top)
+        elif isinstance(stmt, ast.Try):
+            if _is_import_error_try(stmt):
+                continue
+            _extract_unconditional_imports_from_stmts(stmt.body, out)
+            _extract_unconditional_imports_from_stmts(stmt.orelse, out)
+            _extract_unconditional_imports_from_stmts(stmt.finalbody, out)
+        elif isinstance(stmt, ast.If):
+            if _is_type_checking_if(stmt):
+                continue
+            _extract_unconditional_imports_from_stmts(stmt.body, out)
+            _extract_unconditional_imports_from_stmts(stmt.orelse, out)
+        elif isinstance(stmt, ast.With) or isinstance(stmt, ast.AsyncWith):
+            _extract_unconditional_imports_from_stmts(stmt.body, out)
+        elif include_create_app and isinstance(stmt, ast.FunctionDef) and stmt.name == "create_app":
+            _extract_unconditional_imports_from_stmts(stmt.body, out)
+
+
+def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tuple[list[str], bool]:
+    """Collect unconditional third-party top-level imports across the app source tree.
+
+    Skips ``try ... except ImportError`` guards and ``if TYPE_CHECKING:`` blocks so
+    apps with compatibility shims stay on the fast zero-network path.
+    """
+    local_modules: set[str] = set()
+    for entry in root.iterdir():
+        if entry.is_symlink() or entry.name.startswith("."):
+            continue
+        if entry.is_file() and entry.suffix == ".py":
+            local_modules.add(entry.stem)
+        elif entry.is_dir() and entry.name not in _PY_SKIP_SCAN_DIRS and entry.name.isidentifier():
+            local_modules.add(entry.name)
+
+    raw_imports: set[str] = set()
+    parsed_any = False
+    scanned = 0
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _PY_SKIP_SCAN_DIRS and not d.startswith("."))
+        depth = len(Path(folder).relative_to(root).parts)
+        if depth > 3:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            if scanned >= 64:
+                break
+            if not fname.endswith(".py"):
+                continue
+            low = fname.lower()
+            if low in _PY_SKIP_FILES or low.startswith("test_") or low.endswith("_test.py"):
+                continue
+            fpath = Path(folder) / fname
+            text = _safe_read_text(fpath, max_bytes=65_536)
+            if not text:
+                continue
+            scanned += 1
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                continue
+            parsed_any = True
+            _extract_unconditional_imports_from_stmts(
+                tree.body, raw_imports, include_create_app=True
+            )
+        if scanned >= 64:
+            break
+
+    # Also ensure the CLI runner module itself (e.g. uvicorn / flask) is present.
+    if "-m" in run_cmd:
+        idx = run_cmd.index("-m")
+        if idx + 1 < len(run_cmd):
+            runner_mod = run_cmd[idx + 1].split(".", 1)[0]
+            if _PY_MODULE_NAME_RE.match(runner_mod):
+                raw_imports.add(runner_mod)
+
+    stdlib = sys.stdlib_module_names
+    filtered = sorted(
+        mod
+        for mod in raw_imports
+        if _PY_MODULE_NAME_RE.match(mod) and mod not in stdlib and mod not in local_modules
+    )
+    return filtered[:64], parsed_any
+
+
+def _parse_python_requirement_modules(req_path: Path) -> list[str]:
+    """Parse probable top-level import module names from requirements.txt for Linux Python."""
+    modules: list[str] = []
+    seen: set[str] = set()
+    for raw_line in _safe_read_text(req_path).splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or line.startswith(("-", "http://", "https://", "git+", "file:")):
+            continue
+        if ";" in line:
+            req_part, marker = line.split(";", 1)
+            marker_low = marker.lower()
+            if (
+                "win32" in marker_low
+                or "darwin" in marker_low
+                or "windows" in marker_low
+                or "cygwin" in marker_low
+            ) and "linux" not in marker_low:
+                continue
+            line = req_part.strip()
+        match = _PY_REQ_NAME_RE.match(line)
+        if not match:
+            continue
+        dist = match.group(1).lower()
+        mod = _PY_DIST_TO_IMPORT.get(dist, dist.replace("-", "_").replace(".", "_"))
+        if _PY_MODULE_NAME_RE.match(mod) and mod not in seen:
+            seen.add(mod)
+            modules.append(mod)
+        if len(modules) >= 64:
+            break
+    return modules
 
 
 def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
@@ -817,13 +1255,14 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
     needs_redis = any(tok in dep_text for tok in ("redis", "aioredis", "celery"))
 
     if framework == "flask":
-        module_only = entrypoint.split(":", 1)[0]
+        module_only, attr = entrypoint.split(":", 1)
+        flask_target = module_only if attr == "app" else entrypoint
         run_cmd = [
             "python3",
             "-m",
             "flask",
             "--app",
-            module_only,
+            flask_target,
             "run",
             "--host",
             "0.0.0.0",
@@ -844,11 +1283,17 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
             "-m",
             "uvicorn",
             entrypoint,
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(DEFAULT_APP_PORT),
         ]
+        if entrypoint.endswith(":create_app"):
+            run_cmd.append("--factory")
+        run_cmd.extend(
+            [
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(DEFAULT_APP_PORT),
+            ]
+        )
 
     app_env = {
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -1039,6 +1484,25 @@ def _make_tar_from_bytes(items: dict[str, bytes], *, mode: int = 0o444) -> bytes
     return buf.getvalue()
 
 
+def _make_writable_subdir_tar(
+    dirname: str,
+    *,
+    uid: int = 65534,
+    gid: int = 65534,
+    mode: int = 0o755,
+) -> bytes:
+    """Create a tar containing a single directory owned by ``uid:gid`` for named volume init."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        info = tarfile.TarInfo(name=dirname)
+        info.type = tarfile.DIRTYPE
+        info.uid = uid
+        info.gid = gid
+        info.mode = mode
+        tf.addfile(info)
+    return buf.getvalue()
+
+
 def _probe_error_dict(error: str, *, duration_ms: int = 0) -> dict[str, Any]:
     return {
         "status_code": 0,
@@ -1214,10 +1678,54 @@ class ManagedLiveStack:
         self._ephemeral_volumes.append(vol)
         return vol
 
+    def _task_scoped_volume_name(self, prefix: str) -> str:
+        digest = hashlib.sha256(self._task_id.encode("utf-8")).hexdigest()[:16]
+        return f"{prefix}-{digest}"
+
     def _managed_m2_cache_volume_name(self) -> str:
         # Isolate Maven dependency caches per task to prevent cross-project poisoning.
-        digest = hashlib.sha256(self._task_id.encode("utf-8")).hexdigest()[:16]
-        return f"{MANAGED_M2_CACHE_VOLUME}-{digest}"
+        return self._task_scoped_volume_name(MANAGED_M2_CACHE_VOLUME)
+
+    def _managed_py_deps_volume_name(self) -> str:
+        return self._task_scoped_volume_name(MANAGED_PY_DEPS_VOLUME)
+
+    def _managed_go_deps_volume_name(self) -> str:
+        return self._task_scoped_volume_name(MANAGED_GO_DEPS_VOLUME)
+
+    def _managed_node_deps_volume_name(self) -> str:
+        return self._task_scoped_volume_name(MANAGED_NODE_DEPS_VOLUME)
+
+    def _create_or_get_dep_volume(
+        self,
+        client: docker.DockerClient,
+        *,
+        prefix: str,
+        role: str,
+    ) -> Any:
+        vol_name = self._task_scoped_volume_name(prefix)
+        created = False
+        try:
+            vol = client.volumes.get(vol_name)
+        except NotFound:
+            vol = client.volumes.create(
+                name=vol_name,
+                labels=self._stack_labels(role, ephemeral=True),
+            )
+            created = True
+        if created:
+            if all(getattr(v, "name", None) != vol_name for v in self._ephemeral_volumes):
+                self._ephemeral_volumes.append(vol)
+            return vol
+        attrs = getattr(vol, "attrs", None)
+        labels = attrs.get("Labels") if isinstance(attrs, dict) else None
+        if (
+            isinstance(labels, dict)
+            and labels.get("shadowlens.managed") == "true"
+            and labels.get("shadowlens.task_id") == self._task_id
+            and all(getattr(v, "name", None) != vol_name for v in self._ephemeral_volumes)
+        ):
+            self._ephemeral_volumes.append(vol)
+        return vol
 
     def _ensure_managed_m2_cache_volume(self, client: docker.DockerClient) -> str:
         vol_name = self._managed_m2_cache_volume_name()
@@ -1247,6 +1755,7 @@ class ManagedLiveStack:
         alias: str | None,
         mem_limit: str | None = None,
         pids_limit: int | None = None,
+        nano_cpus: int | None = None,
         read_only: bool = True,
         tmpfs: dict[str, str] | None = None,
         environment: dict[str, str] | None = None,
@@ -1284,6 +1793,8 @@ class ManagedLiveStack:
             "user": user,
             "environment": environment or {},
         }
+        if nano_cpus is not None:
+            kwargs["nano_cpus"] = int(nano_cpus)
         if volumes:
             # Guardrail: only named Docker volumes via typed Mount(type="volume"), NEVER host binds.
             mounts: list[Mount] = []
@@ -1535,7 +2046,7 @@ class ManagedLiveStack:
         if self._allow_dependency_cache:
             m2_vol_name = self._ensure_managed_m2_cache_volume(client)
             volumes[m2_vol_name] = {"bind": "/m2", "mode": "rw"}
-            m2_local = "/m2"
+            m2_local = "/m2/repo"
             build_network_mode = "bridge"
             mvn_offline_flag = ""
 
@@ -1550,7 +2061,7 @@ class ManagedLiveStack:
             "! -name 'original-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' "
             "-type f -exec ls -S {} + | head -n 1); "
             'if [ -z "$JAR" ]; then echo "No built JAR found" >&2; exit 2; fi; '
-            'cp "$JAR" /out/app.jar && chmod 0444 /out/app.jar'
+            'cp "$JAR" /out/dist/app.jar && chmod 0444 /out/dist/app.jar'
         )
         builder = self._create_hardened_container(
             client,
@@ -1578,14 +2089,31 @@ class ManagedLiveStack:
         )
         try:
             self._upload_project_source(builder, "/src")
+            builder.put_archive("/out", _make_writable_subdir_tar("dist"))
+            if self._allow_dependency_cache:
+                builder.put_archive("/m2", _make_writable_subdir_tar("repo"))
             builder.start()
             wait_res = builder.wait(timeout=self._build_timeout)
             code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
             if code != 0:
                 logs = ""
                 with suppress(Exception):
-                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Maven build failed (exit={code}):\n{logs}")
+                    logs = builder.logs(tail=160).decode("utf-8", errors="replace")
+                lines = [ln for ln in logs.splitlines() if ln.strip()]
+                key_lines = [
+                    ln
+                    for ln in lines
+                    if "[ERROR]" in ln or "Caused by:" in ln or "Exception:" in ln
+                ][:25]
+                tail_lines = lines[-25:]
+                if key_lines:
+                    seen = set(key_lines)
+                    diag = "\n".join(
+                        key_lines + ["--- tail ---"] + [ln for ln in tail_lines if ln not in seen]
+                    )
+                else:
+                    diag = "\n".join(tail_lines)
+                raise RuntimeError(f"Maven build failed (exit={code}):\n{diag}")
         finally:
             with suppress(Exception):
                 builder.remove(force=True, v=True)
@@ -1613,13 +2141,16 @@ class ManagedLiveStack:
         db_name = (
             self._blueprint.db_name if _SAFE_DB_NAME_RE.match(self._blueprint.db_name) else "app"
         )
+        jar_path_in_container = (
+            "/workspace/app.jar" if prebuilt_tar is not None else "/workspace/dist/app.jar"
+        )
         java_args = [
             "java",
             "-Xmx640m",
             "-Djava.io.tmpdir=/tmp",
             *self._runtime_jvm_args,
             "-jar",
-            "/workspace/app.jar",
+            jar_path_in_container,
             f"--server.port={self._blueprint.app_port}",
         ]
         if self._blueprint.is_ruoyi:
@@ -1710,8 +2241,178 @@ class ManagedLiveStack:
         self._runtime_notes = " ".join(notes)
         return app
 
+    def _run_offline_probe_container(
+        self,
+        client: docker.DockerClient,
+        *,
+        role: str,
+        image: str,
+        command: list[str],
+        timeout: float = 15.0,
+    ) -> tuple[int, str]:
+        """Run a short-lived zero-network hardened probe command inside ``image``."""
+        probe = self._create_hardened_container(
+            client,
+            role=role,
+            image=image,
+            entrypoint=[],
+            command=command,
+            alias=None,
+            mem_limit="128m",
+            pids_limit=32,
+            nano_cpus=1_000_000_000,
+            read_only=True,
+            user="65534:65534",
+            tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777,size=32m"},
+            attach_internal_network=False,
+            network_mode="none",
+        )
+        try:
+            probe.start()
+            wait_res = probe.wait(timeout=timeout)
+            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+            logs = ""
+            with suppress(Exception):
+                logs = probe.logs(stdout=True, stderr=True, tail=20).decode(
+                    "utf-8", errors="replace"
+                )
+            return code, logs.strip()
+        finally:
+            with suppress(Exception):
+                probe.remove(force=True, v=True)
+            if probe in self._containers:
+                self._containers.remove(probe)
+
+    def _probe_python_missing_modules(
+        self,
+        client: docker.DockerClient,
+        image: str,
+        modules: list[str],
+    ) -> list[str]:
+        safe_mods = [m for m in modules if _PY_MODULE_NAME_RE.match(m)]
+        if not safe_mods:
+            return []
+        script = (
+            "import importlib.util, json, sys\n"
+            "missing = [m for m in sys.argv[1:] if importlib.util.find_spec(m) is None]\n"
+            "print(json.dumps(missing))\n"
+        )
+        code, output = self._run_offline_probe_container(
+            client,
+            role="py-probe",
+            image=image,
+            command=["python3", "-I", "-c", script, *safe_mods],
+            timeout=15.0,
+        )
+        if code == 0 and output:
+            last_line = output.splitlines()[-1].strip()
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(last_line)
+                if isinstance(parsed, list):
+                    return [str(m) for m in parsed if isinstance(m, str)]
+        return safe_mods
+
+    def _build_python_deps_into_volume(
+        self,
+        client: docker.DockerClient,
+        *,
+        image: str,
+        missing_modules: list[str],
+    ) -> Any:
+        if not self._allow_dependency_cache:
+            raise StackDependencyError(
+                "dependency_cache_disabled",
+                f"Python image {image} is missing required module(s) {missing_modules} and allow_dependency_cache=False",
+                language="python",
+                details={"image": image, "missing_modules": missing_modules},
+            )
+        src_vol = self._create_ephemeral_volume(client, "py-src")
+        deps_vol = self._create_or_get_dep_volume(
+            client,
+            prefix=MANAGED_PY_DEPS_VOLUME,
+            role="py-deps",
+        )
+        builder = self._create_hardened_container(
+            client,
+            role="py-deps-build",
+            image=image,
+            entrypoint=[],
+            command=[
+                "sh",
+                "-ec",
+                (
+                    "mkdir -p /tmp/pip-cache && "
+                    "python3 -m pip install --no-cache-dir --disable-pip-version-check "
+                    "--target /deps/pkg -r /src/requirements.txt && "
+                    "chmod -R a+rX /deps/pkg"
+                ),
+            ],
+            alias=None,
+            mem_limit="1536m",
+            pids_limit=256,
+            nano_cpus=2_000_000_000,
+            read_only=True,
+            user="65534:65534",
+            environment={
+                "HOME": "/tmp",
+                "TMPDIR": "/tmp",
+                "PIP_CACHE_DIR": "/tmp/pip-cache",
+            },
+            volumes={
+                src_vol.name: {"bind": "/src", "mode": "rw"},
+                deps_vol.name: {"bind": "/deps", "mode": "rw"},
+            },
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+            },
+            attach_internal_network=False,
+            network_mode="bridge",
+        )
+        try:
+            if not builder.put_archive("/deps", _make_writable_subdir_tar("pkg")):
+                raise StackDependencyError(
+                    "pip_builder_error",
+                    "Failed to initialize writable /deps/pkg directory in dependency volume",
+                    language="python",
+                    details={"missing_modules": missing_modules},
+                )
+            self._upload_project_source(builder, "/src")
+            builder.start()
+            wait_res = builder.wait(timeout=self._build_timeout)
+            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+            if code != 0:
+                logs = ""
+                with suppress(Exception):
+                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                raise StackDependencyError(
+                    "pip_install_failed",
+                    f"Python dependency install failed (exit={code}):\n{logs}",
+                    language="python",
+                    details={"exit_code": code, "missing_modules": missing_modules},
+                )
+            return deps_vol
+        except StackDependencyError:
+            raise
+        except Exception as exc:
+            raise StackDependencyError(
+                "pip_builder_error",
+                f"Python dependency builder failed: {exc}",
+                language="python",
+                details={"missing_modules": missing_modules},
+            ) from exc
+        finally:
+            with suppress(Exception):
+                builder.remove(force=True, v=True)
+            if builder in self._containers:
+                self._containers.remove(builder)
+            with suppress(Exception):
+                src_vol.remove(force=True)
+            if src_vol in self._ephemeral_volumes:
+                self._ephemeral_volumes.remove(src_vol)
+
     def _start_python_app(self, client: docker.DockerClient) -> Any:
-        app_vol = self._create_ephemeral_volume(client, "app")
+        image = self._blueprint.image or DEFAULT_BASE_SANDBOX_IMAGE
         run_cmd = list(self._blueprint.run_cmd)
         if not run_cmd:
             run_cmd = [
@@ -1724,17 +2425,48 @@ class ManagedLiveStack:
                 "--port",
                 str(self._blueprint.app_port),
             ]
+        deps_vol: Any = None
+        req_path = self._project_root / "requirements.txt"
+        if req_path.is_file() and not req_path.is_symlink():
+            probe_modules, parsed_any = _collect_unconditional_python_imports(
+                self._project_root, run_cmd
+            )
+            if not parsed_any:
+                fw = self._blueprint.framework.lower()
+                if fw in {"fastapi", "flask", "django", "starlette"} and fw not in probe_modules:
+                    probe_modules.append(fw)
+                for mod in _parse_python_requirement_modules(req_path):
+                    if mod not in probe_modules:
+                        probe_modules.append(mod)
+            missing = self._probe_python_missing_modules(client, image, probe_modules)
+            if missing:
+                deps_vol = self._build_python_deps_into_volume(
+                    client,
+                    image=image,
+                    missing_modules=missing,
+                )
+
+        app_vol = self._create_ephemeral_volume(client, "app")
         env = {
             "HOME": "/tmp",
             "TMPDIR": "/tmp",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": "/workspace",
             "BENCH_DB_PATH": "/tmp/bench.db",
             "BENCH_EXPORT_DIR": "/tmp/exports",
             **self._blueprint.app_env,
             **self._runtime_env_overrides,
             **self._extra_env,
         }
+        py_paths: list[str] = []
+        existing_pp = env.get("PYTHONPATH", "")
+        for part in existing_pp.split(":"):
+            if part and part not in py_paths:
+                py_paths.append(part)
+        if "/workspace" not in py_paths:
+            py_paths.insert(0, "/workspace")
+        if deps_vol is not None and "/deps/pkg" not in py_paths:
+            py_paths.append("/deps/pkg")
+        env["PYTHONPATH"] = ":".join(py_paths)
         if self._blueprint.needs_redis:
             env.setdefault("REDIS_HOST", "redis")
             env.setdefault("REDIS_PORT", "6379")
@@ -1745,10 +2477,16 @@ class ManagedLiveStack:
             env.setdefault("POSTGRES_HOST", "postgres")
             env.setdefault("POSTGRES_PORT", "5432")
 
+        volumes: dict[str, dict[str, str]] = {
+            app_vol.name: {"bind": "/workspace", "mode": "rw"},
+        }
+        if deps_vol is not None:
+            volumes[deps_vol.name] = {"bind": "/deps", "mode": "ro"}
+
         app = self._create_hardened_container(
             client,
             role="app",
-            image=self._blueprint.image or DEFAULT_BASE_SANDBOX_IMAGE,
+            image=image,
             command=["sh", "-ec", 'mkdir -p /tmp/exports && exec "$@"', "--", *run_cmd],
             alias="app",
             mem_limit=self._mem_limit,
@@ -1756,7 +2494,7 @@ class ManagedLiveStack:
             read_only=True,
             user="65534:65534",
             environment=env,
-            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            volumes=volumes,
             working_dir="/workspace",
             tmpfs={
                 "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
@@ -1766,17 +2504,167 @@ class ManagedLiveStack:
         self._upload_project_source(app, "/workspace")
         app.start()
         notes = [f"Isolated Python ({self._blueprint.framework}) service at {self.base_url}."]
+        if deps_vol is not None:
+            notes.append("Mounted task-scoped Python dependencies at /deps:ro.")
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
 
+    def _build_go_binary_into_volume(
+        self,
+        client: docker.DockerClient,
+        *,
+        build_image: str,
+        main_pkg: str,
+        requires_cgo: bool,
+    ) -> Any:
+        if requires_cgo:
+            rc, _ = self._run_offline_probe_container(
+                client,
+                role="go-cgo-probe",
+                image=build_image,
+                command=[
+                    "sh",
+                    "-c",
+                    "command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1",
+                ],
+                timeout=10.0,
+            )
+            if rc != 0:
+                raise StackDependencyError(
+                    "missing_cgo_compiler",
+                    f"Go project requires CGO (e.g. go-sqlite3), but image {build_image} lacks gcc/cc",
+                    language="go",
+                    details={"image": build_image, "requires_cgo": True},
+                )
+        if not self._allow_dependency_cache:
+            raise StackDependencyError(
+                "dependency_cache_disabled",
+                "Go project has external go.mod dependencies requiring download, but allow_dependency_cache=False",
+                language="go",
+                details={"image": build_image, "main_pkg": main_pkg, "requires_cgo": requires_cgo},
+            )
+        src_vol = self._create_ephemeral_volume(client, "go-src")
+        bin_vol = self._create_ephemeral_volume(client, "go-bin")
+        go_deps_vol = self._create_or_get_dep_volume(
+            client,
+            prefix=MANAGED_GO_DEPS_VOLUME,
+            role="go-deps",
+        )
+        build_script = (
+            "set -e; "
+            "mkdir -p /tmp/build /tmp/gocache /tmp/gopath /gomodcache/cache && "
+            "cp -r /src/. /tmp/build/ && "
+            "chmod -R u+w /tmp/build && "
+            "cd /tmp/build && "
+            'go build -o /out/bin/server "$1" && '
+            "chmod 0555 /out/bin/server"
+        )
+        builder = self._create_hardened_container(
+            client,
+            role="go-build",
+            image=build_image,
+            entrypoint=[],
+            command=["sh", "-ec", build_script, "--", main_pkg],
+            alias=None,
+            mem_limit="2g",
+            pids_limit=256,
+            nano_cpus=2_000_000_000,
+            read_only=True,
+            user="65534:65534",
+            environment={
+                "HOME": "/tmp",
+                "TMPDIR": "/tmp",
+                "GOCACHE": "/tmp/gocache",
+                "GOPATH": "/tmp/gopath",
+                "GOMODCACHE": "/gomodcache/cache",
+                "GOTOOLCHAIN": "local",
+                "CGO_ENABLED": "1" if requires_cgo else "0",
+            },
+            volumes={
+                src_vol.name: {"bind": "/src", "mode": "rw"},
+                bin_vol.name: {"bind": "/out", "mode": "rw"},
+                go_deps_vol.name: {"bind": "/gomodcache", "mode": "rw"},
+            },
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=1g",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+            },
+            attach_internal_network=False,
+            network_mode="bridge",
+        )
+        try:
+            if not builder.put_archive("/out", _make_writable_subdir_tar("bin")):
+                raise StackDependencyError(
+                    "go_builder_error",
+                    "Failed to initialize writable /out/bin directory in Go output volume",
+                    language="go",
+                    details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
+                )
+            if not builder.put_archive("/gomodcache", _make_writable_subdir_tar("cache")):
+                raise StackDependencyError(
+                    "go_builder_error",
+                    "Failed to initialize writable /gomodcache/cache directory in Go deps volume",
+                    language="go",
+                    details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
+                )
+            self._upload_project_source(builder, "/src")
+            builder.start()
+            wait_res = builder.wait(timeout=self._build_timeout)
+            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+            if code != 0:
+                logs = ""
+                with suppress(Exception):
+                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                raise StackDependencyError(
+                    "go_build_failed",
+                    f"Go builder failed (exit={code}):\n{logs}",
+                    language="go",
+                    details={"exit_code": code, "main_pkg": main_pkg, "requires_cgo": requires_cgo},
+                )
+            return bin_vol
+        except StackDependencyError:
+            raise
+        except Exception as exc:
+            raise StackDependencyError(
+                "go_builder_error",
+                f"Go dependency builder failed: {exc}",
+                language="go",
+                details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
+            ) from exc
+        finally:
+            with suppress(Exception):
+                builder.remove(force=True, v=True)
+            if builder in self._containers:
+                self._containers.remove(builder)
+            with suppress(Exception):
+                src_vol.remove(force=True)
+            if src_vol in self._ephemeral_volumes:
+                self._ephemeral_volumes.remove(src_vol)
+
     def _start_go_app(self, client: docker.DockerClient) -> Any:
-        app_vol = self._create_ephemeral_volume(client, "app")
         build_cmd = list(self._blueprint.build_cmd or ["go", "build", "-o", "/var/tmp/server", "."])
         main_pkg = build_cmd[-1]
         if not _SAFE_GO_PKG_RE.match(main_pkg):
             raise ValueError(f"Unsafe Go main package path: {main_pkg!r}")
 
+        gomod_path = self._project_root / "go.mod"
+        gomod_text = (
+            _safe_read_text(gomod_path)
+            if gomod_path.is_file() and not gomod_path.is_symlink()
+            else ""
+        )
+        bin_vol: Any = None
+        if gomod_text and _go_mod_has_external_requires(self._project_root, gomod_text):
+            requires_cgo = _go_mod_requires_cgo(self._project_root, gomod_text)
+            bin_vol = self._build_go_binary_into_volume(
+                client,
+                build_image=self._blueprint.build_image or DEFAULT_JVM_GO_SANDBOX_IMAGE,
+                main_pkg=main_pkg,
+                requires_cgo=requires_cgo,
+            )
+
+        app_vol = self._create_ephemeral_volume(client, "app")
         env = {
             "HOME": "/tmp",
             "TMPDIR": "/tmp",
@@ -1802,24 +2690,37 @@ class ManagedLiveStack:
             env["ENTERPRISE_API_TOKEN"] = api_token
             self._runtime_credentials["ENTERPRISE_API_TOKEN"] = api_token
 
-        script = (
-            "mkdir -p /tmp/gocache /tmp/gopath /tmp/gomodcache /tmp/exports /tmp/artifacts && "
-            "cd /workspace && "
-            'go build -o /var/tmp/server "$1" && '
-            "exec /var/tmp/server"
-        )
+        volumes: dict[str, dict[str, str]] = {
+            app_vol.name: {"bind": "/workspace", "mode": "rw"},
+        }
+        if bin_vol is not None:
+            volumes[bin_vol.name] = {"bind": "/opt/sl-bin", "mode": "ro"}
+            command: list[str] = [
+                "sh",
+                "-ec",
+                "mkdir -p /tmp/exports /tmp/artifacts && exec /opt/sl-bin/bin/server",
+            ]
+        else:
+            script = (
+                "mkdir -p /tmp/gocache /tmp/gopath /tmp/gomodcache /tmp/exports /tmp/artifacts && "
+                "cd /workspace && "
+                'go build -o /var/tmp/server "$1" && '
+                "exec /var/tmp/server"
+            )
+            command = ["sh", "-ec", script, "--", main_pkg]
+
         app = self._create_hardened_container(
             client,
             role="app",
             image=self._blueprint.image or DEFAULT_JVM_GO_SANDBOX_IMAGE,
-            command=["sh", "-ec", script, "--", main_pkg],
+            command=command,
             alias="app",
             mem_limit=self._mem_limit,
             pids_limit=self._pids_limit,
             read_only=True,
             user="65534:65534",
             environment=env,
-            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            volumes=volumes,
             working_dir="/workspace",
             tmpfs={
                 "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
@@ -1829,11 +2730,170 @@ class ManagedLiveStack:
         self._upload_project_source(app, "/workspace")
         app.start()
         notes = [f"Isolated Go ({self._blueprint.framework}) service at {self.base_url}."]
+        if bin_vol is not None:
+            notes.append("Built in isolated Go builder stage; zero-egress runtime.")
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
 
+    def _find_local_npm_image(self, client: docker.DockerClient) -> tuple[str | None, list[str]]:
+        candidates: list[str] = []
+        for img in (self._blueprint.image, *_NODE_NPM_CANDIDATE_IMAGES):
+            if img and img not in candidates:
+                candidates.append(img)
+        checked: list[str] = []
+        for idx, img in enumerate(candidates):
+            try:
+                client.images.get(img)
+            except DockerException:
+                continue
+            checked.append(img)
+            rc, _ = self._run_offline_probe_container(
+                client,
+                role=f"npm-probe-{idx}",
+                image=img,
+                command=["sh", "-c", "command -v npm >/dev/null 2>&1"],
+                timeout=10.0,
+            )
+            if rc == 0:
+                return img, checked
+        return None, checked
+
+    def _build_node_deps_into_volume(
+        self,
+        client: docker.DockerClient,
+        *,
+        npm_image: str,
+        has_lockfile: bool,
+    ) -> Any:
+        if not self._allow_dependency_cache:
+            raise StackDependencyError(
+                "dependency_cache_disabled",
+                "Node project requires npm install from package.json, but allow_dependency_cache=False",
+                language="node",
+                details={"npm_image": npm_image},
+            )
+        src_vol = self._create_ephemeral_volume(client, "node-src")
+        deps_vol = self._create_or_get_dep_volume(
+            client,
+            prefix=MANAGED_NODE_DEPS_VOLUME,
+            role="node-deps",
+        )
+        install_cmd = (
+            "npm ci --omit=dev --ignore-scripts --no-audit --no-fund"
+            if has_lockfile
+            else "npm install --omit=dev --ignore-scripts --no-audit --no-fund"
+        )
+        build_script = (
+            "set -e; "
+            "mkdir -p /tmp/node-build /tmp/npm-cache && "
+            "cp /src/package.json /tmp/node-build/ && "
+            "if [ -f /src/package-lock.json ]; then cp /src/package-lock.json /tmp/node-build/; fi && "
+            "cd /tmp/node-build && "
+            f"{install_cmd} && "
+            "cp -r /tmp/node-build/node_modules/. /deps/node_modules/ && "
+            "chmod -R a+rX /deps/node_modules"
+        )
+        builder = self._create_hardened_container(
+            client,
+            role="node-deps-build",
+            image=npm_image,
+            entrypoint=[],
+            command=["sh", "-ec", build_script],
+            alias=None,
+            mem_limit="1536m",
+            pids_limit=256,
+            nano_cpus=2_000_000_000,
+            read_only=True,
+            user="65534:65534",
+            environment={
+                "HOME": "/tmp",
+                "TMPDIR": "/tmp",
+                "npm_config_cache": "/tmp/npm-cache",
+            },
+            volumes={
+                src_vol.name: {"bind": "/src", "mode": "rw"},
+                deps_vol.name: {"bind": "/deps", "mode": "rw"},
+            },
+            tmpfs={
+                "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
+                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+            },
+            attach_internal_network=False,
+            network_mode="bridge",
+        )
+        try:
+            if not builder.put_archive("/deps", _make_writable_subdir_tar("node_modules")):
+                raise StackDependencyError(
+                    "npm_builder_error",
+                    "Failed to initialize writable /deps/node_modules directory in Node deps volume",
+                    language="node",
+                    details={"npm_image": npm_image},
+                )
+            self._upload_project_source(builder, "/src")
+            builder.start()
+            wait_res = builder.wait(timeout=self._build_timeout)
+            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+            if code != 0:
+                logs = ""
+                with suppress(Exception):
+                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                raise StackDependencyError(
+                    "npm_install_failed",
+                    f"Node dependency install failed (exit={code}):\n{logs}",
+                    language="node",
+                    details={"exit_code": code, "npm_image": npm_image},
+                )
+            return deps_vol
+        except StackDependencyError:
+            raise
+        except Exception as exc:
+            raise StackDependencyError(
+                "npm_builder_error",
+                f"Node dependency builder failed: {exc}",
+                language="node",
+                details={"npm_image": npm_image},
+            ) from exc
+        finally:
+            with suppress(Exception):
+                builder.remove(force=True, v=True)
+            if builder in self._containers:
+                self._containers.remove(builder)
+            with suppress(Exception):
+                src_vol.remove(force=True)
+            if src_vol in self._ephemeral_volumes:
+                self._ephemeral_volumes.remove(src_vol)
+
     def _start_node_app(self, client: docker.DockerClient) -> Any:
+        deps_vol: Any = None
+        pkg_path = self._project_root / "package.json"
+        node_modules_dir = self._project_root / "node_modules"
+        if pkg_path.is_file() and not pkg_path.is_symlink() and not node_modules_dir.is_dir():
+            raw_pkg = _safe_read_text(pkg_path)
+            pkg_data: Any = None
+            with suppress(ValueError):
+                pkg_data = json.loads(raw_pkg) if raw_pkg else None
+            deps_section = pkg_data.get("dependencies") if isinstance(pkg_data, dict) else None
+            if isinstance(deps_section, dict) and deps_section:
+                npm_image, checked = self._find_local_npm_image(client)
+                if npm_image is None:
+                    raise StackDependencyError(
+                        "missing_npm_in_sandbox_image",
+                        "Node project has package.json dependencies without node_modules, "
+                        "and no locally cached sandbox image provides npm",
+                        language="node",
+                        details={
+                            "checked_images": checked,
+                            "missing_dependencies": sorted(str(k) for k in deps_section)[:20],
+                        },
+                    )
+                lock_path = self._project_root / "package-lock.json"
+                deps_vol = self._build_node_deps_into_volume(
+                    client,
+                    npm_image=npm_image,
+                    has_lockfile=lock_path.is_file() and not lock_path.is_symlink(),
+                )
+
         app_vol = self._create_ephemeral_volume(client, "app")
         run_cmd = list(self._blueprint.run_cmd or ["node", "index.js"])
         env = {
@@ -1844,6 +2904,15 @@ class ManagedLiveStack:
             **self._runtime_env_overrides,
             **self._extra_env,
         }
+        volumes: dict[str, dict[str, str]] = {
+            app_vol.name: {"bind": "/workspace", "mode": "rw"},
+        }
+        if deps_vol is not None:
+            volumes[deps_vol.name] = {"bind": "/deps", "mode": "ro"}
+            existing_np = env.get("NODE_PATH", "")
+            env["NODE_PATH"] = (
+                f"/deps/node_modules:{existing_np}" if existing_np else "/deps/node_modules"
+            )
         app = self._create_hardened_container(
             client,
             role="app",
@@ -1855,7 +2924,7 @@ class ManagedLiveStack:
             read_only=True,
             user="65534:65534",
             environment=env,
-            volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
+            volumes=volumes,
             working_dir="/workspace",
             tmpfs={
                 "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
@@ -1865,6 +2934,8 @@ class ManagedLiveStack:
         self._upload_project_source(app, "/workspace")
         app.start()
         notes = [f"Isolated Node ({self._blueprint.framework}) service at {self.base_url}."]
+        if deps_vol is not None:
+            notes.append("Mounted task-scoped Node dependencies at /deps:ro via NODE_PATH.")
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
@@ -2623,9 +3694,13 @@ __all__ = [
     "DEFAULT_BASE_SANDBOX_IMAGE",
     "DEFAULT_JVM_GO_SANDBOX_IMAGE",
     "DEFAULT_MAVEN_BUILD_IMAGE",
+    "MANAGED_GO_DEPS_VOLUME",
     "MANAGED_M2_CACHE_VOLUME",
+    "MANAGED_NODE_DEPS_VOLUME",
+    "MANAGED_PY_DEPS_VOLUME",
     "ManagedLiveStack",
     "StackBlueprint",
+    "StackDependencyError",
     "detect_stack_blueprint",
     "provision_multirole_sessions",
 ]

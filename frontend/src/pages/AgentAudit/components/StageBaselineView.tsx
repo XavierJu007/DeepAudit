@@ -12,6 +12,7 @@ import type {
   LiveConfirmationGateSummary,
   SecondOrderBridgesSummary,
 } from "@/shared/api/agentTasks";
+import type { ProjectCodeStats } from "@/shared/api/projects";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle, isTaskRunning } from "../utils";
 
@@ -265,6 +266,24 @@ export function StageBaselineView({
       asReconModel(task.attack_surface_summary?.recon_model),
     [task.repo_stats, task.attack_surface_summary],
   );
+  const codeStats = useMemo<ProjectCodeStats | null>(() => {
+    const raw = asObjectRecord(task.attack_surface_summary?.code_stats);
+    if (!raw || raw.available !== true) return null;
+    return raw as unknown as ProjectCodeStats;
+  }, [task.attack_surface_summary]);
+  const topCodeLanguages = useMemo(() => {
+    if (!codeStats || !Array.isArray(codeStats.by_language)) return [];
+    return [...codeStats.by_language]
+      .filter(
+        (item) =>
+          item &&
+          typeof item.language === "string" &&
+          typeof item.lines === "number" &&
+          typeof item.percentage === "number",
+      )
+      .sort((a, b) => b.lines - a.lines)
+      .slice(0, 4);
+  }, [codeStats]);
 
   // Representative first signal ID per rule_id for click-through inspection
   const firstSignalIdByRule = useMemo(() => {
@@ -895,6 +914,60 @@ export function StageBaselineView({
           </p>
         </div>
       </dl>
+
+      {/* Code Volume hairline strip (omitted when unavailable/absent) */}
+      {codeStats && (
+        <section
+          data-code-stats-strip=""
+          aria-label={translate("agent:stageBaselineCodeStatsTitle")}
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/50 pb-3.5 text-xs"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono tabular-nums">
+            <span className="font-sans font-medium text-muted-foreground">
+              {translate("agent:stageBaselineCodeStatsTitle")}
+            </span>
+            <span className="font-semibold text-foreground">
+              {translate("agent:stageBaselineCodeStatsTotal", {
+                total: (codeStats.total_lines ?? 0).toLocaleString(),
+              })}
+            </span>
+            <span aria-hidden="true" className="text-border-strong">·</span>
+            <span className="inline-flex items-center gap-1.5 text-severity-low">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-severity-low" />
+              {translate("agent:stageBaselineCodeStatsFrontend", {
+                value: (codeStats.frontend_lines ?? 0).toLocaleString(),
+              })}
+            </span>
+            <span aria-hidden="true" className="text-border-strong">·</span>
+            <span className="inline-flex items-center gap-1.5 text-primary">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-primary" />
+              {translate("agent:stageBaselineCodeStatsBackend", {
+                value: (codeStats.backend_lines ?? 0).toLocaleString(),
+              })}
+            </span>
+            {typeof codeStats.total_files === "number" && (
+              <>
+                <span aria-hidden="true" className="text-border-strong">·</span>
+                <span className="text-muted-foreground">
+                  {translate("agent:stageBaselineCodeStatsFiles", {
+                    value: codeStats.total_files.toLocaleString(),
+                  })}
+                </span>
+              </>
+            )}
+          </div>
+          {topCodeLanguages.length > 0 && (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+              {topCodeLanguages.map((item) => (
+                <span key={item.language} className="whitespace-nowrap">
+                  <span className="text-foreground/90">{item.language}</span>{" "}
+                  {item.percentage.toFixed(1)}%
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Prompt Injection / Trojan Source Warning Strip (omitted when absent/empty) */}
       {poisoningAlerts.length > 0 && (

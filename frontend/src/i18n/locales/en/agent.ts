@@ -1111,5 +1111,10 @@ export default {
   "benchmarkV14PerStackTitle": "Per-stack breakdown",
   "benchmarkV14ColStack": "Stack",
   "benchmarkV14MissedTitle": "Missed TPs ({{count}})",
-  "benchmarkV14FalsePosTitle": "False positives ({{count}})"
+  "benchmarkV14FalsePosTitle": "False positives ({{count}})",
+  "stageBaselineCodeStatsTitle": "Code volume",
+  "stageBaselineCodeStatsTotal": "{{total}} lines",
+  "stageBaselineCodeStatsFrontend": "FE {{value}}",
+  "stageBaselineCodeStatsBackend": "BE {{value}}",
+  "stageBaselineCodeStatsFiles": "{{value}} files"
 };

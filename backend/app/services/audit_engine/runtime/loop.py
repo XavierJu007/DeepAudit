@@ -19,6 +19,27 @@ from .tool_protocol import BaseAuditTool, ToolExecutionResult
 
 RunStatus = Literal["completed", "failed", "cancelled", "budget_exhausted", "max_iterations"]
 _EPHEMERAL_SANDBOX_TOOLS = frozenset({"sandbox_exec", "sandbox_http"})
+_REASONING_TRUNCATION_NUDGE = (
+    "Reasoning hit the single-turn output limit. Do not deliberate further; "
+    "emit your final tool call immediately."
+)
+
+
+def _is_reasoning_only_truncation(chunk: dict) -> bool:
+    return (
+        chunk.get("finish_reason") == "length"
+        and not (chunk.get("content") or "").strip()
+        and not (chunk.get("tool_calls") or [])
+    )
+
+
+def _is_reasoning_exhaustion_error(message: str) -> bool:
+    low = (message or "").lower()
+    if not low:
+        return False
+    if any(marker in low for marker in ("spent on reasoning", "消耗在推理", "reasoning loop")):
+        return True
+    return "empty reply" in low and ("length" in low or "reasoning" in low)
 
 
 class AgentConfig(BaseModel):
@@ -576,55 +597,105 @@ class AgentRunner:
             await self.context.compact(model=model, tools=schemas)
             if cancel.is_set():
                 return "cancelled"
-            stream_kwargs = {}
-            if state.text_nudges > 0 and schemas:
-                stream_kwargs["tool_choice"] = "required"
-            stream = self.gateway.stream(
-                self.config.role,
-                self.config.agent_id,
-                self.context.messages,
-                tools=schemas,
-                temperature=self.config.temperature,
-                max_tokens=self.config.max_tokens,
-                **stream_kwargs,
-            )
-            async with aclosing(stream):
-                async for chunk in stream:
-                    kind = chunk["type"]
-                    if kind in ("reasoning", "token"):
-                        event_type = "reasoning_delta" if kind == "reasoning" else "thinking_delta"
-                        await self._emit(event_type, chunk["content"], content=chunk["content"])
-                    elif kind == "error":
-                        message = (
-                            chunk.get("user_message")
-                            or chunk.get("error")
-                            or "Model request failed"
-                        )
-                        if chunk.get("error_type") in {
-                            "authentication",
-                            "quota_exceeded",
-                            "configuration",
-                        } or not is_recoverable_error(chunk.get("error") or message):
-                            raise ValueError(message)
-                        raise RuntimeError(message)
-                    elif kind == "done":
-                        self._accept_turn(chunk)
-                        reasoning_text = (chunk.get("reasoning_content") or "").strip()
-                        output_text = (chunk.get("content") or "").strip()
-                        if reasoning_text:
-                            await self._emit(
-                                "thinking",
-                                _preview_tool_output(reasoning_text, 6000),
-                                channel="reasoning",
-                                content=_preview_tool_output(reasoning_text, 6000),
+            for attempt in range(2):
+                stream_kwargs: dict[str, Any] = {}
+                if state.text_nudges > 0 and schemas:
+                    stream_kwargs["tool_choice"] = "required"
+                if attempt == 1:
+                    stream_kwargs["reasoning_effort"] = "low"
+                retry_low_effort = False
+                stream = self.gateway.stream(
+                    self.config.role,
+                    self.config.agent_id,
+                    self.context.messages,
+                    tools=schemas,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                    **stream_kwargs,
+                )
+                async with aclosing(stream):
+                    async for chunk in stream:
+                        kind = chunk["type"]
+                        if kind in ("reasoning", "token"):
+                            event_type = (
+                                "reasoning_delta" if kind == "reasoning" else "thinking_delta"
                             )
-                        if output_text:
-                            await self._emit(
-                                "thinking",
-                                _preview_tool_output(output_text, 6000),
-                                channel="thinking",
-                                content=_preview_tool_output(output_text, 6000),
+                            await self._emit(event_type, chunk["content"], content=chunk["content"])
+                        elif kind == "error":
+                            message = (
+                                chunk.get("user_message")
+                                or chunk.get("error")
+                                or "Model request failed"
                             )
+                            raw_err = str(chunk.get("error") or "")
+                            if attempt == 0 and (
+                                _is_reasoning_exhaustion_error(raw_err)
+                                or _is_reasoning_exhaustion_error(message)
+                            ):
+                                self.gateway.budget.check()
+                                await self._emit(
+                                    "warning",
+                                    "Reasoning hit the single-turn output limit; retrying with low effort",
+                                )
+                                self.context.messages.append(
+                                    {
+                                        "role": "user",
+                                        "content": _REASONING_TRUNCATION_NUDGE,
+                                    }
+                                )
+                                retry_low_effort = True
+                                break
+                            if chunk.get("error_type") in {
+                                "authentication",
+                                "quota_exceeded",
+                                "configuration",
+                            } or not is_recoverable_error(raw_err or message):
+                                raise ValueError(message)
+                            raise RuntimeError(message)
+                        elif kind == "done":
+                            if attempt == 0 and _is_reasoning_only_truncation(chunk):
+                                self.gateway.budget.check()
+                                reasoning_text = (chunk.get("reasoning_content") or "").strip()
+                                if reasoning_text:
+                                    await self._emit(
+                                        "thinking",
+                                        _preview_tool_output(reasoning_text, 6000),
+                                        channel="reasoning",
+                                        content=_preview_tool_output(reasoning_text, 6000),
+                                    )
+                                await self._emit(
+                                    "warning",
+                                    "Reasoning hit the single-turn output limit; retrying with low effort",
+                                )
+                                self.context.messages.append(
+                                    {
+                                        "role": "user",
+                                        "content": _REASONING_TRUNCATION_NUDGE,
+                                    }
+                                )
+                                retry_low_effort = True
+                                break
+                            self._accept_turn(chunk)
+                            reasoning_text = (chunk.get("reasoning_content") or "").strip()
+                            output_text = (chunk.get("content") or "").strip()
+                            if reasoning_text:
+                                await self._emit(
+                                    "thinking",
+                                    _preview_tool_output(reasoning_text, 6000),
+                                    channel="reasoning",
+                                    content=_preview_tool_output(reasoning_text, 6000),
+                                )
+                            if output_text:
+                                await self._emit(
+                                    "thinking",
+                                    _preview_tool_output(output_text, 6000),
+                                    channel="thinking",
+                                    content=_preview_tool_output(output_text, 6000),
+                                )
+                if not retry_low_effort:
+                    break
+                if cancel.is_set():
+                    return "cancelled"
             await self._save()
 
     def _accept_turn(self, chunk: dict) -> None:
