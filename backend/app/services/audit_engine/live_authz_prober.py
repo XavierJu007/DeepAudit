@@ -67,7 +67,10 @@ _SENSITIVE_KV_TEXT_RE = re.compile(
     r"""(?i)((?:["']?(?:password|passwd|pwd|secret|token|access_token|refresh_token|"""
     r"""id_token|jwt|api_key|apikey|authorization|proxy-authorization|x-api-token|"""
     r"""cookie|set-cookie|jsessionid|session_id)["']?\s*[:=]\s*)(?:["']?))"""
-    r"""((?:(?:Bearer|Basic|Token|Digest)\s+)?(?:[^\s"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\]|[^"'\s,&;}\]]+)"""
+    r"""((?:(?:Bearer|Basic|Token|Digest)\s+)?(?:(?:[^\s"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\](?=$|["'\s,&;}\]])|(?:\[REDACTED(?:\s+len=\d+)?\]|[^"'\s,&;}\]])+))"""
+)
+_RECIPE_STRIPPED_HEADERS: frozenset[str] = frozenset(
+    {"cookie", "set-cookie", "authorization", "proxy-authorization", "host"}
 )
 _ALREADY_REDACTED_VALUE_RE = re.compile(
     r"^(?:"
@@ -468,12 +471,17 @@ class MultiRoleSessionJar:
             if not safe_ct:
                 safe_ct = None
 
+        recipe_headers: dict[str, str] = {}
         for hk, hv in safe_headers.items():
-            if _SENSITIVE_HEADER_RE.search(hk):
-                self.add_redaction_secret(hv)
-                match = _AUTH_SCHEME_RE.match(hv.strip())
-                if match:
-                    self.add_redaction_secret(match.group(2).strip())
+            hk_low = hk.lower()
+            if hk_low in _RECIPE_STRIPPED_HEADERS or _SENSITIVE_HEADER_RE.search(hk):
+                if hk_low != "host":
+                    self.add_redaction_secret(hv)
+                    match = _AUTH_SCHEME_RE.match(hv.strip())
+                    if match:
+                        self.add_redaction_secret(match.group(2).strip())
+                continue
+            recipe_headers[hk] = hv
         if body is not None:
             self._register_secrets_from_value(body)
 
@@ -481,7 +489,7 @@ class MultiRoleSessionJar:
             "method": norm_method,
             "path": norm_path,
             "body": json.loads(json.dumps(body)) if isinstance(body, (dict, list)) else body,
-            "headers": safe_headers,
+            "headers": recipe_headers,
             "content_type": safe_ct,
             "username": str(username) if username is not None else None,
         }
@@ -1471,6 +1479,35 @@ def _is_external_staging_stack(stack: Any) -> bool:
 
 def _run_coro_sync(awaitable: Any) -> Any:
     return _run_awaitable_sync(awaitable)
+
+
+class LoopBoundStackAdapter:
+    """Expose async ExternalStagingHttpTransport.probe_http synchronously to a worker thread."""
+
+    mode = "external_staging"
+    is_external_staging = True
+
+    def __init__(self, transport: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self._transport = transport
+        self._loop = loop
+
+    def _probe_http_sync(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        timeout: float = 8.0,
+    ) -> Any:
+        coro = self._transport.probe_http(
+            method=method,
+            path=path,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+        )
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=timeout + 5.0)
 
 
 def _stack_probe_sync(
@@ -3447,6 +3484,7 @@ def provision_multirole_sessions(
 
 __all__ = [
     "STANDARD_ROLES",
+    "LoopBoundStackAdapter",
     "MultiRoleSessionJar",
     "probe_live_authz_matrix",
     "provision_multirole_sessions",

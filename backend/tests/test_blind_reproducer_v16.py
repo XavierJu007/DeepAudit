@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -35,10 +36,13 @@ from app.services.audit_engine.blind_reproducer import (
     ExternalStagingHttpTransport,
     LiveVerificationConfig,
     RoleCredentialSpec,
+    _harvest_session_from_step,
     _redact_text_secrets,
+    apply_blind_repro_to_finding_row,
     deserialize_live_verification_from_storage,
     redact_blind_repro_payload,
     redact_secret_value,
+    redact_transcript_entry,
     run_blind_reproduction_for_finding,
     run_single_finding_blind_reproduction,
     sanitize_live_verification_for_response,
@@ -46,11 +50,13 @@ from app.services.audit_engine.blind_reproducer import (
     strip_live_verification_secrets,
 )
 from app.services.audit_engine.live_authz_prober import (
+    LoopBoundStackAdapter,
     MultiRoleSessionJar,
     _redact_text,
     _seed_generic_sql_accounts,
     provision_multirole_sessions,
 )
+from app.utils.redaction import redact_secrets
 
 
 def _fake_jwt(sub: str) -> str:
@@ -957,3 +963,554 @@ async def test_agent_tasks_blind_reproduce_preserves_and_overrides_role_credenti
             assert r4.status_code == 422
     finally:
         await engine.dispose()
+
+
+# ============ 6. v16 Audit Regression Tests ============
+
+
+@pytest.mark.asyncio
+async def test_loop_bound_stack_adapter_real_tcp_and_owning_loop(tmp_path: Path) -> None:
+    assert agent_tasks.LoopBoundStackAdapter is live_authz_prober.LoopBoundStackAdapter
+    alice_pw = "LoopAlicePass!42"
+    seen_auth_on_get: list[str] = []
+
+    class _LoopHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            try:
+                payload = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
+            if (
+                self.path == "/api/login"
+                and payload.get("username") == "alice"
+                and payload.get("password") == alice_pw
+            ):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "sid=loop_ck_99; Path=/")
+                self.end_headers()
+                self.wfile.write(json.dumps({"access_token": "loop_tok_88"}).encode())
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/profile":
+                auth = self.headers.get("Authorization", "")
+                seen_auth_on_get.append(auth)
+                if auth == "Bearer loop_tok_88":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"profile":"ALICE_LOOP_OK_321"}')
+                    return
+            self.send_response(401)
+            self.end_headers()
+
+    server, base_url = _start_server(_LoopHandler)
+    db_path = tmp_path / "v16_chain_loop.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    try:
+        # 1. Prove LoopBoundStackAdapter executes probe_http on the owning event loop.
+        owning_loop = asyncio.get_running_loop()
+        observed_loops: list[asyncio.AbstractEventLoop] = []
+
+        class _LoopSpyTransport:
+            async def probe_http(self, **kwargs: Any) -> dict[str, Any]:
+                observed_loops.append(asyncio.get_running_loop())
+                return {
+                    "status_code": 200,
+                    "headers": {},
+                    "set_cookies": ["sid=spy_ck_1; Path=/"],
+                    "body_preview": '{"access_token":"spy_tok_1"}',
+                    "error": None,
+                }
+
+        spy_adapter = LoopBoundStackAdapter(_LoopSpyTransport(), owning_loop)
+        assert spy_adapter.mode == "external_staging"
+        assert spy_adapter.is_external_staging is True
+        spy_jar = await asyncio.to_thread(
+            provision_multirole_sessions,
+            spy_adapter,
+            None,
+            {"routes": [{"method": "POST", "path": "/api/login"}]},
+            seed_accounts=False,
+            role_credentials={"user_a": RoleCredentialSpec(username="alice", password=alice_pw)},
+        )
+        assert observed_loops and all(lp is owning_loop for lp in observed_loops)
+        assert spy_jar.available_roles() == ["user_a"]
+
+        # 2. Real TCP loopback through async with ExternalStagingHttpTransport (no ReadError).
+        cfg = LiveVerificationConfig(
+            mode="external_staging",
+            staging_url=base_url,
+            allow_private_staging=True,
+            enable_enrichment_retry=False,
+            role_credentials={"user_a": RoleCredentialSpec(username="alice", password=alice_pw)},
+        )
+        llm = _ScriptedLLM(
+            [
+                {
+                    "tool_calls": [
+                        {
+                            "id": "lp1",
+                            "function": {
+                                "name": "blind_http_request",
+                                "arguments": json.dumps({"method": "GET", "path": "/api/profile"}),
+                            },
+                        }
+                    ]
+                },
+                {
+                    "tool_calls": [
+                        {
+                            "id": "lp2",
+                            "function": {
+                                "name": "submit_blind_verdict",
+                                "arguments": json.dumps(
+                                    {
+                                        "verdict": "live_reproduced",
+                                        "evidence_summary": "Returned ALICE_LOOP_OK_321",
+                                    }
+                                ),
+                            },
+                        }
+                    ]
+                },
+            ]
+        )
+        res = await run_single_finding_blind_reproduction(
+            {
+                "title": "Profile leak",
+                "vulnerability_type": "idor",
+                "severity": "high",
+                "summary": "Authenticated GET /api/profile returns ALICE_LOOP_OK_321",
+            },
+            config=cfg,
+            llm_service=llm,
+            task_id="t-loop",
+        )
+        assert res.verdict == "live_reproduced"
+        assert "Bearer loop_tok_88" in seen_auth_on_get
+        assert res.has_role_credentials is True
+        assert res.configured_roles == ["user_a"]
+
+        # 3. Real TCP loopback through agent_tasks verify-live chain endpoint.
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        user_id, project_id, task_id, finding_id = (
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+            str(uuid4()),
+        )
+        stored_live = serialize_live_verification_for_storage(cfg)
+        async with session_factory() as session:
+            session.add_all(
+                [
+                    User(
+                        id=user_id,
+                        email="loop@example.com",
+                        hashed_password="x",
+                        is_active=True,
+                        is_superuser=True,
+                    ),
+                    Project(
+                        id=project_id,
+                        name="loop-proj",
+                        owner_id=user_id,
+                        repository_type="other",
+                    ),
+                    AgentTask(
+                        id=task_id,
+                        project_id=project_id,
+                        name="loop-task",
+                        status=AgentTaskStatus.COMPLETED,
+                        created_by=user_id,
+                        agent_config={"live_verification": stored_live},
+                        attack_surface_summary={
+                            "composed_attack_chains": [
+                                {
+                                    "chain_id": "ch-1",
+                                    "title": "Authenticated profile read",
+                                    "steps": [
+                                        {
+                                            "step": 1,
+                                            "finding_id": finding_id,
+                                            "role": "user_a",
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    ),
+                    AgentFinding(
+                        id=finding_id,
+                        task_id=task_id,
+                        title="Profile leak",
+                        vulnerability_type="idor",
+                        severity="high",
+                        file_path="app.py",
+                        line_start=1,
+                        description="GET /api/profile returns ALICE_LOOP_OK_321",
+                        poc_code="GET /api/profile",
+                        has_poc=True,
+                        verification_tier=VerificationTier.TIER_C_STATIC,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        app = FastAPI()
+        app.include_router(agent_tasks.router, prefix="/api/v1/agent-tasks")
+
+        async def _override_db():
+            async with session_factory() as s:
+                yield s
+
+        async def _override_user():
+            return SimpleNamespace(
+                id=user_id, email="loop@example.com", is_superuser=True, role="admin"
+            )
+
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[deps.get_current_user] = _override_user
+        seen_auth_on_get.clear()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            resp = await client.post(f"/api/v1/agent-tasks/{task_id}/chains/ch-1/verify-live")
+        assert resp.status_code == 200, resp.text
+        assert "Bearer loop_tok_88" in seen_auth_on_get
+    finally:
+        await engine.dispose()
+        server.shutdown()
+        server.server_close()
+
+
+def test_redaction_boundary_leaks_and_auth_header_brackets() -> None:
+    exact_cases = [
+        ("Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("Authorization: Bearer [REDACTED]", "Authorization: [REDACTED]"),
+        ("Authorization: Bearer [REDACTED len=9]", "Authorization: [REDACTED]"),
+        ('["Authorization: Bearer [REDACTED]"]', '["Authorization: [REDACTED]"]'),
+        ("[Authorization: Bearer [REDACTED]]", "[Authorization: [REDACTED]]"),
+        ("Authorization: Bearer [REDACTED]realSecret999", "Authorization: [REDACTED]"),
+        ("Authorization: Bearer foo[REDACTED len=9]bar", "Authorization: [REDACTED]"),
+        ("token=[REDACTED]realSecret999", "token=[REDACTED]"),
+        ("password=abc...[REDACTED]myRealPass", "password=[REDACTED]"),
+        ("token=foo[REDACTED len=9]", "token=[REDACTED]"),
+        ("token=foo[REDACTED len=9]bar", "token=[REDACTED]"),
+        ("token=mySecretWith[REDACTED]Inside", "token=[REDACTED]"),
+        ('{"token":"[REDACTED]realSecret999"}', '{"token":[REDACTED]}'),
+        ("password=[REDACTED]myRealPass", "password=[REDACTED]"),
+    ]
+    leaked_markers = ("realSecret999", "myRealPass", "mySecretWith", "Inside")
+    extra = ("myRealPass", "realSecret999")
+
+    for raw, expected in exact_cases:
+        r1 = redact_secrets(raw)
+        assert r1 == expected, f"redact_secrets({raw!r}) = {r1!r}, expected {expected!r}"
+        assert redact_secrets(r1) == r1
+
+        b1 = _redact_text_secrets(raw)
+        assert b1 == expected, f"_redact_text_secrets({raw!r}) = {b1!r}, expected {expected!r}"
+        assert _redact_text_secrets(b1) == b1
+
+        be1 = _redact_text_secrets(raw, extra)
+        assert be1 == expected, f"_redact_text_secrets+extra({raw!r}) = {be1!r}"
+        assert _redact_text_secrets(be1, extra) == be1
+
+        p1 = _redact_text(raw)
+        assert p1 == expected, f"_redact_text({raw!r}) = {p1!r}, expected {expected!r}"
+        assert _redact_text(p1) == p1
+
+        pe1 = _redact_text(raw, extra)
+        assert pe1 == expected, f"_redact_text+extra({raw!r}) = {pe1!r}"
+        assert _redact_text(pe1, extra) == pe1
+
+        for marker in leaked_markers:
+            assert marker not in r1 and marker not in b1 and marker not in be1
+            assert marker not in p1 and marker not in pe1
+
+
+def test_redact_transcript_entry_redacts_list_and_json_array_bodies() -> None:
+    list_entry = {
+        "step": 1,
+        "request": {
+            "method": "POST",
+            "path": "/api/batch",
+            "headers": {},
+            "cookies": {},
+            "params": {},
+            "body": [
+                {"password": "superSecretListPassword123", "token": "tok_list_987654"},
+                [{"api_key": "nestedKeySecret456"}],
+                "password=inlineListSecret789",
+            ],
+        },
+        "status_code": 200,
+        "headers": {},
+        "set_cookies": [],
+        "body_preview": "ok",
+        "error": None,
+    }
+    red1 = redact_transcript_entry(list_entry, extra_secrets=("superSecretListPassword123",))
+    red2 = redact_transcript_entry(red1, extra_secrets=("superSecretListPassword123",))
+    assert red1 == red2
+    dumped = json.dumps(red1)
+    for secret in (
+        "superSecretListPassword123",
+        "tok_list_987654",
+        "nestedKeySecret456",
+        "inlineListSecret789",
+    ):
+        assert secret not in dumped
+
+    json_str_entry = {
+        **list_entry,
+        "request": {
+            **list_entry["request"],
+            "body": '[{"password":"superSecretListPassword123","token":"tok_list_987654"}]',
+        },
+    }
+    sred1 = redact_transcript_entry(json_str_entry)
+    sred2 = redact_transcript_entry(sred1)
+    assert sred1 == sred2
+    assert isinstance(sred1["request"]["body"], str)
+    assert "superSecretListPassword123" not in sred1["request"]["body"]
+    assert "tok_list_987654" not in sred1["request"]["body"]
+
+
+def test_harvest_session_from_step_never_fills_admin_for_non_admin() -> None:
+    def _resp(tok: str) -> dict[str, Any]:
+        return {
+            "status_code": 200,
+            "headers": {},
+            "set_cookies": [],
+            "body_preview": json.dumps({"access_token": tok}),
+            "error": None,
+        }
+
+    jar = MultiRoleSessionJar()
+    _harvest_session_from_step(
+        jar,
+        method="POST",
+        path="/api/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "alice", "password": "pw_alice_111"},
+        resp=_resp("tok_alice_111"),
+    )
+    _harvest_session_from_step(
+        jar,
+        method="POST",
+        path="/api/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "bob", "password": "pw_bob_222"},
+        resp=_resp("tok_bob_222"),
+    )
+    assert set(jar.available_roles()) == {"user_a", "user_b"}
+
+    # Third non-admin user must NEVER spill into "admin", while secrets are still tracked.
+    _harvest_session_from_step(
+        jar,
+        method="POST",
+        path="/api/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "charlie", "password": "pw_charlie_333"},
+        resp=_resp("tok_charlie_333"),
+    )
+    assert jar.get_session("admin") is None
+    assert "pw_charlie_333" in jar.secret_values()
+    assert "tok_charlie_333" in jar.secret_values()
+
+    # Explicit effective_role="admin" fills admin even without admin username hint.
+    _harvest_session_from_step(
+        jar,
+        method="POST",
+        path="/api/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "ops_lead", "password": "pw_ops_444"},
+        resp=_resp("tok_ops_444"),
+        effective_role="admin",
+    )
+    assert jar.get_session("admin") is not None
+    assert jar.get_session("admin")["username"] == "ops_lead"
+
+    # Explicit effective_role="user_b" on an empty jar places the session directly in user_b.
+    jar2 = MultiRoleSessionJar()
+    _harvest_session_from_step(
+        jar2,
+        method="POST",
+        path="/api/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "bob", "password": "pw_bob_555"},
+        resp=_resp("tok_bob_555"),
+        effective_role="user_b",
+    )
+    assert jar2.available_roles() == ["user_b"]
+    assert jar2.get_session("user_a") is None
+
+    # Admin username heuristic still fills admin without explicit effective_role.
+    _harvest_session_from_step(
+        jar2,
+        method="POST",
+        path="/api/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "root", "password": "pw_root_666"},
+        resp=_resp("tok_root_666"),
+    )
+    assert jar2.get_session("admin") is not None
+    assert jar2.get_session("admin")["username"] == "root"
+
+
+def test_record_login_recipe_strips_sensitive_headers() -> None:
+    jar = MultiRoleSessionJar()
+    jar.record_login_recipe(
+        "user_a",
+        method="POST",
+        path="/api/login",
+        headers={
+            "Cookie": "stale_sid=old_cookie_value",
+            "Set-Cookie": "stale_set=1",
+            "Authorization": "Bearer stale_jwt_123",
+            "Proxy-Authorization": "Basic stale_basic_456",
+            "Host": "staging.internal:8443",
+            "X-CSRF-Token": "stale_csrf_999",
+            "X-API-Key": "stale_key_888",
+            "X-Custom-Tenant": "acme",
+        },
+        body={"username": "alice", "password": "alice_login_pw"},
+        content_type="application/json",
+        username="alice",
+    )
+    stored = jar.get_login_recipes()["user_a"]
+    assert stored["headers"] == {"X-Custom-Tenant": "acme"}
+
+    tracked_secrets = jar.secret_values()
+    for secret in (
+        "stale_sid=old_cookie_value",
+        "stale_jwt_123",
+        "stale_basic_456",
+        "stale_csrf_999",
+        "stale_key_888",
+    ):
+        assert secret in tracked_secrets
+    assert "staging.internal:8443" not in tracked_secrets
+
+    sent_headers: list[dict[str, str]] = []
+
+    def _probe(_method, _path, headers=None, **_kw):
+        sent_headers.append(dict(headers or {}))
+        return {
+            "status_code": 200,
+            "headers": {},
+            "set_cookies": ["sid=fresh_ck_1; Path=/"],
+            "body_preview": '{"access_token":"fresh_tok_1"}',
+            "error": None,
+        }
+
+    replayed = jar.replay_login_recipes(SimpleNamespace(_probe_http_sync=_probe))
+    assert replayed.available_roles() == ["user_a"]
+    assert sent_headers == [{"X-Custom-Tenant": "acme", "Content-Type": "application/json"}]
+
+
+@pytest.mark.asyncio
+async def test_blind_repro_result_populates_has_role_credentials_and_configured_roles() -> None:
+    default_res = BlindReproResult(verdict="skipped")
+    assert default_res.has_role_credentials is False
+    assert default_res.configured_roles == []
+
+    class _MockTransport:
+        base_url = "http://127.0.0.1:9999"
+
+        async def probe_http(self, **_kw: Any) -> dict[str, Any]:
+            return {
+                "status_code": 403,
+                "headers": {},
+                "set_cookies": [],
+                "body_preview": '{"error":"forbidden"}',
+                "error": None,
+            }
+
+    cfg = LiveVerificationConfig(
+        mode="external_staging",
+        staging_url="http://127.0.0.1:9999",
+        allow_private_staging=True,
+        enable_enrichment_retry=False,
+        role_credentials={
+            "user_a": RoleCredentialSpec(username="alice", password="SecretUserAPw!1"),
+            "admin": RoleCredentialSpec(username="root", password="SecretAdminPw!2"),
+        },
+    )
+    llm = _ScriptedLLM(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "r1",
+                        "function": {
+                            "name": "blind_http_request",
+                            "arguments": json.dumps({"method": "GET", "path": "/api/admin"}),
+                        },
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {
+                        "id": "r2",
+                        "function": {
+                            "name": "submit_blind_verdict",
+                            "arguments": json.dumps(
+                                {
+                                    "verdict": "unreproducible_likely_fp",
+                                    "evidence_summary": "Returned HTTP 403 forbidden",
+                                }
+                            ),
+                        },
+                    }
+                ]
+            },
+        ]
+    )
+    result = await run_blind_reproduction_for_finding(
+        {"title": "Admin check", "vulnerability_type": "idor", "severity": "high"},
+        transport=_MockTransport(),
+        llm_service=llm,
+        config=cfg,
+    )
+    assert result.has_role_credentials is True
+    assert result.configured_roles == ["admin", "user_a"]
+    pub = result.to_public_dict()
+    assert pub["has_role_credentials"] is True
+    assert pub["configured_roles"] == ["admin", "user_a"]
+    dumped = json.dumps(pub)
+    assert "SecretUserAPw!1" not in dumped
+    assert "SecretAdminPw!2" not in dumped
+
+    row = SimpleNamespace(
+        verification_tier=VerificationTier.TIER_C_STATIC,
+        status="new",
+        is_verified=False,
+        poc_code=None,
+        has_poc=False,
+        poc_steps=None,
+        poc_output=None,
+        verified_at=None,
+        finding_metadata={},
+        verification_result={},
+    )
+    apply_blind_repro_to_finding_row(row, result)
+    assert row.finding_metadata["blind_repro"]["has_role_credentials"] is True
+    assert row.finding_metadata["blind_repro"]["configured_roles"] == ["admin", "user_a"]
+    assert row.verification_result["blind_repro"]["has_role_credentials"] is True
+    assert row.verification_result["blind_repro"]["configured_roles"] == ["admin", "user_a"]

@@ -77,7 +77,10 @@ from app.services.audit_engine.blind_reproducer import (
     sanitize_live_verification_for_response,
     serialize_live_verification_for_storage,
 )
-from app.services.audit_engine.live_authz_prober import provision_multirole_sessions
+from app.services.audit_engine.live_authz_prober import (
+    LoopBoundStackAdapter,
+    provision_multirole_sessions,
+)
 from app.services.audit_engine.patch_auto_verifier import verify_single_finding_patch
 from app.services.audit_engine.persistence import (
     _TERMINAL_EVENTS,
@@ -2349,9 +2352,10 @@ async def verify_composite_chain_live(
             ext_sessions: Any = None
             if effective_cfg.role_credentials:
                 try:
+                    adapter = LoopBoundStackAdapter(transport, asyncio.get_running_loop())
                     ext_sessions = await asyncio.to_thread(
                         provision_multirole_sessions,
-                        transport,
+                        adapter,
                         None,
                         None,
                         seed_accounts=False,

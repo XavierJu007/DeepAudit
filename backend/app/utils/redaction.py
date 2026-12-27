@@ -21,7 +21,7 @@ _COOKIE_ATTR_NAMES = frozenset(
 )
 _COOKIE_HEADER = re.compile(r"""(?im)(\b(set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)""")
 _AUTH_HEADER = re.compile(
-    r"""(?i)(\b(?:proxy-)?authorization[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]+[^\s,;"'\]}]+|[^\r\n]*)"""
+    r"""(?i)(\b(?:proxy-)?authorization[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]+(?:\[REDACTED(?:\s+len=\d+)?\]|[^\s,;"'\]}])+|\[REDACTED(?:\s+len=\d+)?\](?=$|["'\s,;&}\]])|[^\r\n]*)"""
 )
 _CREDENTIAL_ASSIGNMENT = re.compile(r"""(?ix)
     ((?<![a-z0-9])(?:authorization|(?:set-)?cookie|(?:[a-z0-9]+[-_]?)?api[-_ ]?key(?:\s+provided)?|
@@ -30,7 +30,7 @@ _CREDENTIAL_ASSIGNMENT = re.compile(r"""(?ix)
         password|passwd|(?:client[-_]?)?secret|key)
       \b["']? (?:[ \t]*:[ \t]*(?:str|string|bytes)[ \t]*(?==))? \s*[:=]\s*)
     (?:"(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | `(?:\\.|[^`\\])*` |
-       (?:(?:bearer|basic|token)\s+)? (?:\[REDACTED\]|[^\s,;&}"'\]]+))
+       (?:(?:bearer|basic|token)\s+)? (?:\[REDACTED(?:\s+len=\d+)?\]|[^\s,;&}"'\]])+)
 """)
 _CREDENTIAL_TOKEN = re.compile(
     r"\b(?:bearer|basic)\s+[\w.+/~=-]+|"

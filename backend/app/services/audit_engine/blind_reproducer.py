@@ -114,7 +114,7 @@ _SENSITIVE_KV_TEXT_RE = re.compile(
     r"""(?i)((?:["']?(?:password|passwd|pwd|secret|token|access_token|refresh_token|"""
     r"""id_token|jwt|api_key|apikey|authorization|proxy-authorization|x-api-token|"""
     r"""x-session-token|cookie|set-cookie|jsessionid|session_id)["']?\s*[:=]\s*)(?:["']?))"""
-    r"""((?:(?:Bearer|Basic|Token|Digest)\s+)?(?:[^\s"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\]|[^"'\s,&;}\]]+)"""
+    r"""((?:(?:Bearer|Basic|Token|Digest)\s+)?(?:(?:[^\s"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\](?=$|["'\s,&;}\]])|(?:\[REDACTED(?:\s+len=\d+)?\]|[^"'\s,&;}\]])+))"""
 )
 _ALREADY_REDACTED_VALUE_RE = re.compile(
     r"^(?:"
@@ -956,6 +956,16 @@ def _redact_mapping(mapping: dict[str, Any], extra_secrets: Sequence[str] = ()) 
     return out
 
 
+def _redact_json_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    if isinstance(value, dict):
+        return _redact_mapping(value, extra_secrets)
+    if isinstance(value, list):
+        return [_redact_json_value(item, extra_secrets) for item in value]
+    if isinstance(value, str):
+        return _redact_text_secrets(value, extra_secrets)
+    return value
+
+
 def redact_transcript_entry(
     entry: dict[str, Any],
     *,
@@ -974,16 +984,16 @@ def redact_transcript_entry(
         if isinstance(req.get("params"), dict):
             req["params"] = _redact_mapping(req["params"], extra_secrets)
         body = req.get("body")
-        if isinstance(body, dict):
-            req["body"] = _redact_mapping(body, extra_secrets)
+        if isinstance(body, (dict, list)):
+            req["body"] = _redact_json_value(body, extra_secrets)
         elif isinstance(body, str):
             stripped = body.strip()
-            if stripped.startswith("{"):
+            if stripped.startswith(("{", "[")):
                 try:
                     parsed = json.loads(stripped)
-                    if isinstance(parsed, dict):
+                    if isinstance(parsed, (dict, list)):
                         req["body"] = json.dumps(
-                            _redact_mapping(parsed, extra_secrets), ensure_ascii=False
+                            _redact_json_value(parsed, extra_secrets), ensure_ascii=False
                         )
                     else:
                         req["body"] = _redact_text_secrets(body, extra_secrets)
@@ -1705,6 +1715,8 @@ class BlindReproResult(BaseModel):
     duration_ms: int = 0
     previous_verification_tier: str | None = None
     resulting_verification_tier: str | None = None
+    has_role_credentials: bool = False
+    configured_roles: list[str] = Field(default_factory=list)
     enriched_poc_script: str | None = None
     enriched_reproduction_steps: list[str] | None = None
     enriched_expected_observation: str | None = None
@@ -2386,6 +2398,7 @@ def _harvest_session_from_step(
     req_body: Any,
     resp: Mapping[str, Any],
     finding_hint_text: str = "",
+    effective_role: str | None = None,
 ) -> list[str]:
     """Harvest authenticated cookies/tokens from successful login responses for cross-finding reuse."""
     if sessions is None or not callable(getattr(sessions, "set_session", None)):
@@ -2450,11 +2463,15 @@ def _harvest_session_from_step(
 
     local_ident = (submitted_user or "").split("@", 1)[0]
     is_admin_user = bool(submitted_user and _HARVEST_ADMIN_USER_RE.search(local_ident))
-    if is_admin_user and existing_sessions.get("admin") is None:
+    if effective_role == "admin" and existing_sessions.get("admin") is None:
+        target_role = "admin"
+    elif effective_role in {"user_a", "user_b"} and existing_sessions.get(effective_role) is None:
+        target_role = effective_role
+    elif is_admin_user and existing_sessions.get("admin") is None:
         target_role = "admin"
     else:
         target_role = next(
-            (slot for slot in ("user_a", "user_b", "admin") if existing_sessions.get(slot) is None),
+            (slot for slot in ("user_a", "user_b") if existing_sessions.get(slot) is None),
             "",
         )
     if not target_role:
@@ -2692,6 +2709,7 @@ async def _run_single_blind_attempt(
                 req_body=req_body,
                 resp=resp,
                 finding_hint_text=finding_hint_text,
+                effective_role=effective_role,
             )
             for sec in harvested_secrets:
                 if sec not in active_session_secrets:
@@ -2954,6 +2972,7 @@ async def run_blind_reproduction_for_finding(
     )
     duration_ms = int((time.monotonic() - started) * 1000)
 
+    configured_roles = sorted(config.role_credentials.keys()) if config.role_credentials else []
     error_text = safe_summary if verdict == "env_error" else None
     return BlindReproResult(
         verdict=verdict,  # type: ignore[arg-type]
@@ -2968,6 +2987,8 @@ async def run_blind_reproduction_for_finding(
         http_transcript=redacted_transcript,
         duration_ms=duration_ms,
         previous_verification_tier=prev_tier,
+        has_role_credentials=bool(configured_roles),
+        configured_roles=configured_roles,
         enriched_poc_script=safe_enriched_poc,
         enriched_reproduction_steps=safe_enriched_steps,
         enriched_expected_observation=safe_enriched_expected,
@@ -3764,11 +3785,15 @@ async def run_single_finding_blind_reproduction(
             active_sessions = sessions
             if active_sessions is None and config.role_credentials:
                 try:
-                    from .live_authz_prober import provision_multirole_sessions
+                    from .live_authz_prober import (
+                        LoopBoundStackAdapter,
+                        provision_multirole_sessions,
+                    )
 
+                    adapter = LoopBoundStackAdapter(transport, asyncio.get_running_loop())
                     active_sessions = await asyncio.to_thread(
                         provision_multirole_sessions,
-                        transport,
+                        adapter,
                         None,
                         None,
                         seed_accounts=False,
