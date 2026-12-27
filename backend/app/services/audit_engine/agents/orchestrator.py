@@ -2588,13 +2588,20 @@ class AuditOrchestrator:
             await self._warn(f"Slice memory persistence unavailable: {exc}")
 
     async def _seed_offline_signals(self, builtin_sinks: Sequence[dict]) -> int:
-        if (
-            self.sandbox is not None
-            or getattr(self, "_baseline_had_sandbox", False)
-            or self.baseline_completed
-            or not self.config.use_offline_vuln_db
-        ):
+        if self.baseline_completed or not self.config.use_offline_vuln_db:
             return 0
+        has_sandbox = self.sandbox is not None or bool(
+            getattr(self, "_baseline_had_sandbox", False)
+        )
+        # In sandboxed runs, avoid duplicating real SAST signals with generic builtin_sinks,
+        # but still surface offline rules covering patterns Semgrep misses (templates / file:// denylists).
+        sandbox_supplemental_rules = frozenset(
+            {
+                "template-xss-safe-filter",
+                "incomplete-file-uri-denylist",
+                "browser-file-uri-scheme",
+            }
+        )
         existing_signals = (await self.board.to_snapshot()).get("signals") or {}
         seen_locs = {
             (
@@ -2607,6 +2614,9 @@ class AuditOrchestrator:
         sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
         candidates: list[dict] = []
         for hit in (self.recon_model or {}).get("offline_hits") or ():
+            pattern_id = str(hit.get("pattern_id") or "offline_pattern")
+            if has_sandbox and pattern_id not in sandbox_supplemental_rules:
+                continue
             file_path = str(hit.get("file_path") or "").replace("\\", "/")
             if not file_path or TEST_PATH.search(file_path):
                 continue
@@ -2615,18 +2625,18 @@ class AuditOrchestrator:
             candidates.append(
                 {
                     "tool_name": "offline_vuln_db",
-                    "rule_id": str(hit.get("pattern_id") or "offline_pattern"),
+                    "rule_id": pattern_id,
                     "cwe_id": hit.get("cwe_id"),
                     "severity": str(hit.get("severity") or "medium").lower(),
                     "file_path": file_path,
                     "line": max(1, int(hit.get("line") or 1)),
-                    "message": str(
-                        hit.get("title") or hit.get("pattern_id") or "Offline vulnerability match"
-                    ),
+                    "message": str(hit.get("title") or pattern_id or "Offline vulnerability match"),
                     "snippet": str(hit.get("snippet") or "")[:240],
                 }
             )
-        for bs in builtin_sinks:
+        if has_sandbox and not candidates:
+            return 0
+        for bs in () if has_sandbox else builtin_sinks:
             file_path = str(bs.get("file_path") or "").replace("\\", "/")
             if not file_path or TEST_PATH.search(file_path):
                 continue
