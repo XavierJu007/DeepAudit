@@ -135,6 +135,9 @@ _PY_DIST_TO_IMPORT: dict[str, str] = {
     "scikit-learn": "sklearn",
     "typing-extensions": "typing_extensions",
 }
+_PY_MISSING_MOD_TO_PACKAGE: dict[str, str] = {
+    "distutils": "setuptools",
+}
 _PY_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PY_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _PY_TOPLEVEL_FW_RE = re.compile(
@@ -154,6 +157,28 @@ _PY_APP_RUN_RE = re.compile(r"\b(?:app|application)\s*\.run\s*\(")
 _PY_FACTORY_RUN_RE = re.compile(r"\bcreate_app\s*\(\s*\)\s*\.run\s*\(")
 _PY_TOPLEVEL_APP_RE = re.compile(r"^(app|application)\s*(?::[^=\n]+)?=", re.M)
 _GO_IMPORT_C_RE = re.compile(r'(?m)^\s*import\s+"C"\s*$|import\s*\([^)]*"C"[^)]*\)', re.S)
+_SAFE_VIPER_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,23}$")
+_GO_VIPER_ENV_PREFIX_RE = re.compile(r'\bviper\.SetEnvPrefix\s*\(\s*(?:"([^"]*)"|`([^`]*)`)\s*\)')
+_GO_VIPER_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "PORT",
+        re.compile(
+            r'\b(?:viper\.(?:BindPFlag|BindEnv|SetDefault|Get|GetInt|GetString)|(?:Persistent)?Flags\(\)\.[A-Za-z]+)\s*\([^)\n]*"port"'
+        ),
+    ),
+    (
+        "DATA",
+        re.compile(
+            r'\b(?:viper\.(?:BindPFlag|BindEnv|SetDefault|Get|GetString)|(?:Persistent)?Flags\(\)\.[A-Za-z]+)\s*\([^)\n]*"data"'
+        ),
+    ),
+    (
+        "MODE",
+        re.compile(
+            r'\b(?:viper\.(?:BindPFlag|BindEnv|SetDefault|Get|GetString)|(?:Persistent)?Flags\(\)\.[A-Za-z]+)\s*\([^)\n]*"mode"'
+        ),
+    ),
+)
 
 _MAX_MANIFEST_BYTES = 256 * 1024
 _MAX_SQL_INIT_BYTES = 32 * 1024 * 1024
@@ -847,6 +872,74 @@ def _go_mod_requires_cgo(root: Path, gomod_text: str) -> bool:
     return False
 
 
+def _extract_go_viper_env(root: Path, *, app_port: int) -> dict[str, str]:
+    """Generically detect Cobra/Viper ``SetEnvPrefix`` and wire referenced port/data/mode env vars."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        if len(candidates) >= 20 or path.is_symlink() or not path.is_file():
+            return
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            return
+        if not resolved.is_relative_to(root) or resolved in seen:
+            return
+        low = path.name.lower()
+        if not low.endswith(".go") or low.endswith("_test.go"):
+            return
+        seen.add(resolved)
+        candidates.append(path)
+
+    _add(root / "main.go")
+    cmd_dir = root / "cmd"
+    if cmd_dir.is_dir() and not cmd_dir.is_symlink():
+        for entry in sorted(cmd_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or entry.name in _SKIP_SCAN_DIRS:
+                continue
+            if entry.is_file():
+                _add(entry)
+            elif entry.is_dir():
+                for sub in sorted(entry.iterdir(), key=lambda p: p.name):
+                    if sub.is_file():
+                        _add(sub)
+
+    if not candidates:
+        return {}
+
+    chunks: list[str] = []
+    for path in candidates:
+        text = _safe_read_text(path, max_bytes=32_768)
+        if not text:
+            continue
+        code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("//")]
+        chunks.append("\n".join(code_lines))
+    corpus = "\n".join(chunks)
+    if not corpus:
+        return {}
+
+    prefix: str | None = None
+    for match in _GO_VIPER_ENV_PREFIX_RE.finditer(corpus):
+        raw_prefix = match.group(1) if match.group(1) is not None else match.group(2)
+        if raw_prefix and _SAFE_VIPER_PREFIX_RE.fullmatch(raw_prefix):
+            prefix = raw_prefix.upper()
+            break
+    if prefix is None:
+        return {}
+
+    defaults = {
+        "PORT": str(app_port),
+        "DATA": "/tmp/data",
+        "MODE": "demo",
+    }
+    env: dict[str, str] = {}
+    for suffix, pattern in _GO_VIPER_KEY_PATTERNS:
+        if pattern.search(corpus):
+            env[f"{prefix}_{suffix}"] = defaults[suffix]
+    return env
+
+
 def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
     gomod = root / "go.mod"
     if gomod.is_symlink() or not gomod.is_file():
@@ -878,7 +971,8 @@ def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
     needs_redis = any(tok in lower_mod for tok in ("go-redis", "gomodule/redigo"))
 
     # Inspect small Go source files for safe runtime env hints (e.g. API token header / export dir).
-    app_env: dict[str, str] = {"PORT": str(DEFAULT_APP_PORT)}
+    app_env: dict[str, str] = {"PORT": str(DEFAULT_APP_PORT), "DATA_DIR": "/tmp/data"}
+    app_env.update(_extract_go_viper_env(root, app_port=DEFAULT_APP_PORT))
     seed_hint: str | None = None
     go_corpus_chunks: list[str] = []
     for go_file in sorted(root.rglob("*.go"))[:30]:
@@ -1155,6 +1249,43 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
     raw_imports: set[str] = set()
     parsed_any = False
     scanned = 0
+    seen_files: set[Path] = set()
+
+    def _scan_py_file(fpath: Path) -> None:
+        nonlocal parsed_any, scanned
+        if fpath.is_symlink() or not fpath.is_file():
+            return
+        try:
+            resolved = fpath.resolve(strict=True)
+        except OSError:
+            return
+        if not resolved.is_relative_to(root) or resolved in seen_files:
+            return
+        text = _safe_read_text(fpath, max_bytes=65_536)
+        if not text:
+            return
+        seen_files.add(resolved)
+        scanned += 1
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return
+        parsed_any = True
+        _extract_unconditional_imports_from_stmts(tree.body, raw_imports, include_create_app=True)
+
+    # Prioritize top-level package __init__.py files so large repos cannot crowd them out.
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if scanned >= 50:
+            break
+        if (
+            entry.is_symlink()
+            or not entry.is_dir()
+            or entry.name in _PY_SKIP_SCAN_DIRS
+            or entry.name.startswith(".")
+        ):
+            continue
+        _scan_py_file(entry / "__init__.py")
+
     for folder, dirs, files in os.walk(root, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d not in _PY_SKIP_SCAN_DIRS and not d.startswith("."))
         depth = len(Path(folder).relative_to(root).parts)
@@ -1169,19 +1300,7 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
             low = fname.lower()
             if low in _PY_SKIP_FILES or low.startswith("test_") or low.endswith("_test.py"):
                 continue
-            fpath = Path(folder) / fname
-            text = _safe_read_text(fpath, max_bytes=65_536)
-            if not text:
-                continue
-            scanned += 1
-            try:
-                tree = ast.parse(text)
-            except SyntaxError:
-                continue
-            parsed_any = True
-            _extract_unconditional_imports_from_stmts(
-                tree.body, raw_imports, include_create_app=True
-            )
+            _scan_py_file(Path(folder) / fname)
         if scanned >= 64:
             break
 
@@ -1193,7 +1312,7 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
             if _PY_MODULE_NAME_RE.match(runner_mod):
                 raw_imports.add(runner_mod)
 
-    stdlib = sys.stdlib_module_names
+    stdlib = sys.stdlib_module_names - _PY_MISSING_MOD_TO_PACKAGE.keys()
     filtered = sorted(
         mod
         for mod in raw_imports
@@ -2263,9 +2382,7 @@ class ManagedLiveStack:
             mvn_cmd_parts.extend(["-s", "/tmp/settings.xml"])
         mvn_cmd_parts.extend(["-DskipTests", f"-Dmaven.repo.local={m2_local}", "package"])
 
-        base_build_script_head = (
-            f"set -e; mkdir -p /tmp/build /tmp/.m2 {m2_local}; {seed_m2_cmd}"
-        )
+        base_build_script_head = f"set -e; mkdir -p /tmp/build /tmp/.m2 {m2_local}; {seed_m2_cmd}"
         build_script_tail = (
             f"{settings_cmd}"
             "cp -r /src/. /tmp/build/ && "
@@ -2580,6 +2697,20 @@ class ManagedLiveStack:
             pip_extra_args.extend(["--find-links", "/pip-base"])
         if pip_index_url is not None:
             pip_extra_args.extend(["--index-url", pip_index_url])
+        extra_packages: list[str] = []
+        for mod in missing_modules:
+            pkg = _PY_MISSING_MOD_TO_PACKAGE.get(mod)
+            if pkg and pkg not in extra_packages:
+                extra_packages.append(pkg)
+        pip_extra_args.extend(extra_packages)
+        sitecustomize_cmd = ""
+        if "setuptools" in extra_packages:
+            # PYTHONPATH alone skips .pth hooks; activate /deps/pkg so setuptools' distutils shim loads.
+            sitecustomize_cmd = (
+                "if [ ! -e /deps/pkg/sitecustomize.py ]; then "
+                "printf '%s\\n' 'import site; site.addsitedir(\"/deps/pkg\")' "
+                "> /deps/pkg/sitecustomize.py; fi && "
+            )
 
         if pip_extra_args:
             command = [
@@ -2589,6 +2720,7 @@ class ManagedLiveStack:
                     "mkdir -p /tmp/pip-cache && "
                     "python3 -m pip install --no-cache-dir --disable-pip-version-check "
                     '--target /deps/pkg -r /src/requirements.txt "$@" && '
+                    f"{sitecustomize_cmd}"
                     "chmod -R a+rX /deps/pkg"
                 ),
                 "--",
@@ -2734,6 +2866,7 @@ class ManagedLiveStack:
             **self._runtime_env_overrides,
             **self._extra_env,
         }
+        env.setdefault("DATASTORE_PATH", "/tmp/datastore")
         py_paths: list[str] = []
         existing_pp = env.get("PYTHONPATH", "")
         for part in existing_pp.split(":"):
@@ -2764,7 +2897,13 @@ class ManagedLiveStack:
             client,
             role="app",
             image=image,
-            command=["sh", "-ec", 'mkdir -p /tmp/exports && exec "$@"', "--", *run_cmd],
+            command=[
+                "sh",
+                "-ec",
+                'mkdir -p /tmp/exports /tmp/datastore && exec "$@"',
+                "--",
+                *run_cmd,
+            ],
             alias="app",
             mem_limit=self._mem_limit,
             pids_limit=self._pids_limit,
@@ -3012,6 +3151,7 @@ class ManagedLiveStack:
             "GOSUMDB": "off",
             "GOTOOLCHAIN": "local",
             "PORT": str(self._blueprint.app_port),
+            "DATA_DIR": "/tmp/data",
             "EXPORT_DIR": "/tmp/exports",
             "ARTIFACT_DIR": "/tmp/artifacts",
             **self._blueprint.app_env,
@@ -3035,11 +3175,15 @@ class ManagedLiveStack:
             command: list[str] = [
                 "sh",
                 "-ec",
-                "mkdir -p /tmp/exports /tmp/artifacts && exec /opt/sl-bin/bin/server",
+                "mkdir -p /var/tmp/run /tmp/data /tmp/exports /tmp/artifacts && "
+                "cp /opt/sl-bin/bin/server /var/tmp/run/server && "
+                "chmod 0555 /var/tmp/run/server && "
+                "cd /var/tmp/run && "
+                "exec /var/tmp/run/server",
             ]
         else:
             script = (
-                "mkdir -p /tmp/gocache /tmp/gopath /tmp/gomodcache /tmp/exports /tmp/artifacts && "
+                "mkdir -p /tmp/gocache /tmp/gopath /tmp/gomodcache /tmp/data /tmp/exports /tmp/artifacts && "
                 "cd /workspace && "
                 'go build -o /var/tmp/server "$1" && '
                 "exec /var/tmp/server"
