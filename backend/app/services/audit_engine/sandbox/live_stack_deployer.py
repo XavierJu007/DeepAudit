@@ -46,12 +46,12 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Self
+from xml.sax.saxutils import escape as xml_escape
 
+import docker
 from docker.errors import DockerException, NotFound
 from docker.types import Mount, Ulimit
 from pydantic import BaseModel, Field
-
-import docker
 
 from ..live_authz_prober import MultiRoleSessionJar, _classify_response_guard
 from ._workspace import MAX_ARCHIVE_FILES, MAX_ARCHIVE_TOTAL_BYTES, project_archive
@@ -72,6 +72,28 @@ MANAGED_M2_CACHE_VOLUME = "shadowlens-m2-cache"
 MANAGED_PY_DEPS_VOLUME = "shadowlens-py-deps"
 MANAGED_GO_DEPS_VOLUME = "shadowlens-go-deps"
 MANAGED_NODE_DEPS_VOLUME = "shadowlens-node-deps"
+PREWARM_BASE_M2_VOLUME = "shadowlens-base-m2"
+PREWARM_BASE_PIP_VOLUME = "shadowlens-base-pip"
+PREWARM_BASE_GO_VOLUME = "shadowlens-base-go"
+PREWARM_BASE_NPM_VOLUME = "shadowlens-base-npm"
+_PREWARM_BASE_LABEL_KEY = "shadowlens.prewarm_base"
+_BUILD_RETRY_MAX_ATTEMPTS = 3
+_BUILD_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 5.0)
+_TRANSIENT_BUILD_ERROR_MARKERS: tuple[str, ...] = (
+    "temporary failure in name resolution",
+    "unknown host",
+    "could not transfer artifact",
+    "connection timed out",
+    "connection reset",
+    "eai_again",
+    "etimedout",
+    "tls handshake timeout",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "name or service not known",
+)
+_UNSAFE_MIRROR_CHAR_RE = re.compile(r"""[;|&$`<>(){}\[\]\\'"*?@#]""")
 _NODE_NPM_CANDIDATE_IMAGES: tuple[str, ...] = (
     DEFAULT_BUILDER_SANDBOX_IMAGE,
     "deepaudit/sandbox-base:latest",
@@ -1541,6 +1563,118 @@ def _validate_header_or_cookie_map(mapping: dict[str, Any] | None, *, label: str
     return out
 
 
+def _validate_mirror_url(raw: str, *, env_name: str) -> str:
+    """Validate an optional http(s) mirror/index/registry URL without shell or XML metacharacters."""
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)
+        or _UNSAFE_MIRROR_CHAR_RE.search(raw)
+    ):
+        raise ValueError(
+            f"Invalid {env_name}: must be a clean http(s) URL without spaces or control/shell characters"
+        )
+    parsed = urllib.parse.urlsplit(raw)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid {env_name}: malformed port in {raw!r}") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"Invalid {env_name}: must be an http:// or https:// URL without userinfo, query, or fragment"
+        )
+    return raw
+
+
+def _read_mirror_url_env(env_name: str) -> str | None:
+    raw = os.environ.get(env_name)
+    if raw is None or raw == "":
+        return None
+    return _validate_mirror_url(raw, env_name=env_name)
+
+
+def _validate_goproxy(raw: str) -> str:
+    """Validate comma-separated ``SHADOWLENS_GOPROXY`` entries (http(s) URL, ``direct``, or ``off``)."""
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)
+        or _UNSAFE_MIRROR_CHAR_RE.search(raw)
+    ):
+        raise ValueError(
+            "Invalid SHADOWLENS_GOPROXY: must be comma-separated http(s) URLs, 'direct', or 'off'"
+        )
+    parts = raw.split(",")
+    validated: list[str] = []
+    for part in parts:
+        if not part:
+            raise ValueError("Invalid SHADOWLENS_GOPROXY: empty entry in comma-separated list")
+        if part in {"direct", "off"}:
+            validated.append(part)
+        else:
+            validated.append(_validate_mirror_url(part, env_name="SHADOWLENS_GOPROXY"))
+    return ",".join(validated)
+
+
+def _read_goproxy_env(env_name: str = "SHADOWLENS_GOPROXY") -> str | None:
+    raw = os.environ.get(env_name)
+    if raw is None or raw == "":
+        return None
+    return _validate_goproxy(raw)
+
+
+def _build_maven_settings_xml(*, m2_local: str, mirror_url: str) -> str:
+    safe_mirror = _validate_mirror_url(mirror_url, env_name="SHADOWLENS_MAVEN_MIRROR_URL")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">\n'
+        f"  <localRepository>{xml_escape(m2_local)}</localRepository>\n"
+        "  <mirrors>\n"
+        "    <mirror>\n"
+        "      <id>shadowlens-mirror</id>\n"
+        "      <mirrorOf>external:*</mirrorOf>\n"
+        "      <name>Configured Maven Mirror</name>\n"
+        f"      <url>{xml_escape(safe_mirror)}</url>\n"
+        "    </mirror>\n"
+        "  </mirrors>\n"
+        "</settings>\n"
+    )
+
+
+def _find_prewarm_base_volume(client: docker.DockerClient, vol_name: str) -> str | None:
+    """Return ``vol_name`` only if it exists and carries exact label ``shadowlens.prewarm_base='true'``."""
+    try:
+        vol = client.volumes.get(vol_name)
+    except NotFound:
+        return None
+    except DockerException:
+        logger.warning("Failed to inspect prewarm base volume %r", vol_name, exc_info=True)
+        return None
+    attrs = getattr(vol, "attrs", None)
+    labels = attrs.get("Labels") if isinstance(attrs, dict) else None
+    if not isinstance(labels, dict) or labels.get(_PREWARM_BASE_LABEL_KEY) != "true":
+        logger.warning(
+            "Ignoring prewarm base volume %r without label %s='true'",
+            vol_name,
+            _PREWARM_BASE_LABEL_KEY,
+        )
+        return None
+    return vol_name
+
+
+def _is_transient_build_error(logs: str) -> bool:
+    """Return True when build output matches known transient network or DNS failures."""
+    low = (logs or "").lower()
+    return any(marker in low for marker in _TRANSIENT_BUILD_ERROR_MARKERS)
+
+
 class ManagedLiveStack:
     """Lifecycle manager for an isolated, hardened Docker live-target stack."""
 
@@ -1749,7 +1883,7 @@ class ManagedLiveStack:
         try:
             vol = client.volumes.get(vol_name)
         except NotFound:
-            client.volumes.create(
+            vol = client.volumes.create(
                 name=vol_name,
                 labels={
                     "shadowlens.managed": "true",
@@ -1759,8 +1893,10 @@ class ManagedLiveStack:
                     "shadowlens.role": "maven-cache",
                 },
             )
-            return vol_name
-        self._validate_managed_volume_ownership(vol, vol_name)
+        else:
+            self._validate_managed_volume_ownership(vol, vol_name)
+        if all(getattr(v, "name", None) != vol_name for v in self._ephemeral_volumes):
+            self._ephemeral_volumes.append(vol)
         return vol_name
 
     def _create_hardened_container(
@@ -2081,6 +2217,7 @@ class ManagedLiveStack:
 
     def _build_maven_jar_into_volume(self, client: docker.DockerClient, out_vol: Any) -> None:
         """Build a Spring Boot JAR in an ephemeral hardened Maven container."""
+        mirror_url = _read_mirror_url_env("SHADOWLENS_MAVEN_MIRROR_URL")
         src_vol = self._create_ephemeral_volume(client, "maven-src")
         volumes: dict[str, dict[str, str]] = {
             src_vol.name: {"bind": "/src", "mode": "rw"},
@@ -2096,75 +2233,118 @@ class ManagedLiveStack:
             build_network_mode = "bridge"
             mvn_offline_flag = ""
 
+        m2_base_vol = _find_prewarm_base_volume(client, PREWARM_BASE_M2_VOLUME)
+        seed_m2_cmd = ""
+        if m2_base_vol is not None:
+            volumes[m2_base_vol] = {"bind": "/m2-base", "mode": "ro"}
+            seed_m2_cmd = f"cp -rn /m2-base/. {m2_local}/ 2>/dev/null || true; "
+
+        mvn_env: dict[str, str] = {
+            "HOME": "/tmp",
+            "MAVEN_CONFIG": "/tmp/.m2",
+            "MAVEN_OPTS": "-Duser.home=/tmp -Djansi.tmpdir=/var/tmp -Xmx1024m",
+        }
+        settings_cmd = ""
+        mvn_cmd_parts = ["mvn", "-B", "-q"]
+        if mvn_offline_flag:
+            mvn_cmd_parts.append(mvn_offline_flag)
+        if mirror_url is not None:
+            settings_xml = _build_maven_settings_xml(m2_local=m2_local, mirror_url=mirror_url)
+            mvn_env["SHADOWLENS_MVN_SETTINGS_B64"] = base64.b64encode(
+                settings_xml.encode("utf-8")
+            ).decode("ascii")
+            settings_cmd = (
+                'printf "%s" "$SHADOWLENS_MVN_SETTINGS_B64" | base64 -d > /tmp/settings.xml; '
+            )
+            mvn_cmd_parts.extend(["-s", "/tmp/settings.xml"])
+        mvn_cmd_parts.extend(["-DskipTests", f"-Dmaven.repo.local={m2_local}", "package"])
+
         build_script = (
             "set -e; "
-            "mkdir -p /tmp/build /tmp/.m2 && "
+            f"mkdir -p /tmp/build /tmp/.m2 {m2_local}; "
+            f"{seed_m2_cmd}"
+            f"{settings_cmd}"
             "cp -r /src/. /tmp/build/ && "
             "chmod -R u+w /tmp/build && "
             "cd /tmp/build && "
-            f"mvn -B -q {mvn_offline_flag} -DskipTests -Dmaven.repo.local={m2_local} package && "
+            f"{' '.join(mvn_cmd_parts)} && "
             "JAR=$(find /tmp/build -path '*/target/*.jar' "
             "! -name 'original-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' "
             "-type f -exec ls -S {} + | head -n 1); "
             'if [ -z "$JAR" ]; then echo "No built JAR found" >&2; exit 2; fi; '
             'cp "$JAR" /out/dist/app.jar && chmod 0444 /out/dist/app.jar'
         )
-        builder = self._create_hardened_container(
-            client,
-            role="maven-build",
-            image=self._blueprint.build_image or DEFAULT_MAVEN_BUILD_IMAGE,
-            entrypoint=[],
-            command=["sh", "-ec", build_script],
-            alias=None,
-            mem_limit="2g",
-            pids_limit=256,
-            read_only=True,
-            user="65534:65534",
-            environment={
-                "HOME": "/tmp",
-                "MAVEN_CONFIG": "/tmp/.m2",
-                "MAVEN_OPTS": "-Duser.home=/tmp -Xmx1024m",
-            },
-            volumes=volumes,
-            tmpfs={
-                "/tmp": "rw,nosuid,nodev,mode=1777,size=1g",
-                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
-            },
-            attach_internal_network=False,
-            network_mode=build_network_mode,
-        )
         try:
-            self._upload_project_source(builder, "/src")
-            builder.put_archive("/out", _make_writable_subdir_tar("dist"))
-            if self._allow_dependency_cache:
-                builder.put_archive("/m2", _make_writable_subdir_tar("repo"))
-            builder.start()
-            wait_res = builder.wait(timeout=self._build_timeout)
-            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
-            if code != 0:
-                logs = ""
-                with suppress(Exception):
-                    logs = builder.logs(tail=160).decode("utf-8", errors="replace")
-                lines = [ln for ln in logs.splitlines() if ln.strip()]
-                key_lines = [
-                    ln
-                    for ln in lines
-                    if "[ERROR]" in ln or "Caused by:" in ln or "Exception:" in ln
-                ][:25]
-                tail_lines = lines[-25:]
-                if key_lines:
-                    seen = set(key_lines)
-                    diag = "\n".join(
-                        key_lines + ["--- tail ---"] + [ln for ln in tail_lines if ln not in seen]
-                    )
-                else:
-                    diag = "\n".join(tail_lines)
-                raise RuntimeError(f"Maven build failed (exit={code}):\n{diag}")
+            for attempt in range(1, _BUILD_RETRY_MAX_ATTEMPTS + 1):
+                builder = self._create_hardened_container(
+                    client,
+                    role="maven-build",
+                    image=self._blueprint.build_image or DEFAULT_MAVEN_BUILD_IMAGE,
+                    entrypoint=[],
+                    command=["sh", "-ec", build_script],
+                    alias=None,
+                    mem_limit="2g",
+                    pids_limit=256,
+                    read_only=True,
+                    user="65534:65534",
+                    environment=mvn_env,
+                    volumes=volumes,
+                    tmpfs={
+                        "/tmp": "rw,nosuid,nodev,mode=1777,size=1g",
+                        "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+                    },
+                    attach_internal_network=False,
+                    network_mode=build_network_mode,
+                )
+                try:
+                    if attempt == 1:
+                        self._upload_project_source(builder, "/src")
+                        builder.put_archive("/out", _make_writable_subdir_tar("dist"))
+                        if self._allow_dependency_cache:
+                            builder.put_archive("/m2", _make_writable_subdir_tar("repo"))
+                    builder.start()
+                    wait_res = builder.wait(timeout=self._build_timeout)
+                    code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+                    if code == 0:
+                        return
+                    logs = ""
+                    with suppress(Exception):
+                        logs = builder.logs(tail=160).decode("utf-8", errors="replace")
+                    if attempt < _BUILD_RETRY_MAX_ATTEMPTS and _is_transient_build_error(logs):
+                        delay = _BUILD_RETRY_BACKOFF_SECONDS[attempt - 1]
+                        logger.warning(
+                            "Maven build failed with transient network/DNS error "
+                            "(attempt %d/%d, exit=%d); retrying in %.1fs",
+                            attempt,
+                            _BUILD_RETRY_MAX_ATTEMPTS,
+                            code,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    lines = [ln for ln in logs.splitlines() if ln.strip()]
+                    key_lines = [
+                        ln
+                        for ln in lines
+                        if "[ERROR]" in ln or "Caused by:" in ln or "Exception:" in ln
+                    ][:25]
+                    tail_lines = lines[-25:]
+                    if key_lines:
+                        seen = set(key_lines)
+                        diag = "\n".join(
+                            key_lines
+                            + ["--- tail ---"]
+                            + [ln for ln in tail_lines if ln not in seen]
+                        )
+                    else:
+                        diag = "\n".join(tail_lines)
+                    raise RuntimeError(f"Maven build failed (exit={code}):\n{diag}")
+                finally:
+                    with suppress(Exception):
+                        builder.remove(force=True, v=True)
+                    if builder in self._containers:
+                        self._containers.remove(builder)
         finally:
-            with suppress(Exception):
-                builder.remove(force=True, v=True)
-            if builder in self._containers:
-                self._containers.remove(builder)
             with suppress(Exception):
                 src_vol.remove(force=True)
             if src_vol in self._ephemeral_volumes:
@@ -2372,18 +2552,40 @@ class ManagedLiveStack:
                 language="python",
                 details={"image": image, "missing_modules": missing_modules},
             )
+        pip_index_url = _read_mirror_url_env("SHADOWLENS_PIP_INDEX_URL")
         src_vol = self._create_ephemeral_volume(client, "py-src")
         deps_vol = self._create_or_get_dep_volume(
             client,
             prefix=MANAGED_PY_DEPS_VOLUME,
             role="py-deps",
         )
-        builder = self._create_hardened_container(
-            client,
-            role="py-deps-build",
-            image=image,
-            entrypoint=[],
-            command=[
+        volumes: dict[str, dict[str, str]] = {
+            src_vol.name: {"bind": "/src", "mode": "rw"},
+            deps_vol.name: {"bind": "/deps", "mode": "rw"},
+        }
+        pip_extra_args: list[str] = []
+        pip_base_vol = _find_prewarm_base_volume(client, PREWARM_BASE_PIP_VOLUME)
+        if pip_base_vol is not None:
+            volumes[pip_base_vol] = {"bind": "/pip-base", "mode": "ro"}
+            pip_extra_args.extend(["--find-links", "/pip-base"])
+        if pip_index_url is not None:
+            pip_extra_args.extend(["--index-url", pip_index_url])
+
+        if pip_extra_args:
+            command = [
+                "sh",
+                "-ec",
+                (
+                    "mkdir -p /tmp/pip-cache && "
+                    "python3 -m pip install --no-cache-dir --disable-pip-version-check "
+                    '--target /deps/pkg -r /src/requirements.txt "$@" && '
+                    "chmod -R a+rX /deps/pkg"
+                ),
+                "--",
+                *pip_extra_args,
+            ]
+        else:
+            command = [
                 "sh",
                 "-ec",
                 (
@@ -2392,52 +2594,75 @@ class ManagedLiveStack:
                     "--target /deps/pkg -r /src/requirements.txt && "
                     "chmod -R a+rX /deps/pkg"
                 ),
-            ],
-            alias=None,
-            mem_limit="1536m",
-            pids_limit=256,
-            nano_cpus=2_000_000_000,
-            read_only=True,
-            user="65534:65534",
-            environment={
-                "HOME": "/tmp",
-                "TMPDIR": "/tmp",
-                "PIP_CACHE_DIR": "/tmp/pip-cache",
-            },
-            volumes={
-                src_vol.name: {"bind": "/src", "mode": "rw"},
-                deps_vol.name: {"bind": "/deps", "mode": "rw"},
-            },
-            tmpfs={
-                "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
-                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
-            },
-            attach_internal_network=False,
-            network_mode="bridge",
-        )
+            ]
         try:
-            if not builder.put_archive("/deps", _make_writable_subdir_tar("pkg")):
-                raise StackDependencyError(
-                    "pip_builder_error",
-                    "Failed to initialize writable /deps/pkg directory in dependency volume",
-                    language="python",
-                    details={"missing_modules": missing_modules},
+            for attempt in range(1, _BUILD_RETRY_MAX_ATTEMPTS + 1):
+                builder = self._create_hardened_container(
+                    client,
+                    role="py-deps-build",
+                    image=image,
+                    entrypoint=[],
+                    command=command,
+                    alias=None,
+                    mem_limit="1536m",
+                    pids_limit=256,
+                    nano_cpus=2_000_000_000,
+                    read_only=True,
+                    user="65534:65534",
+                    environment={
+                        "HOME": "/tmp",
+                        "TMPDIR": "/tmp",
+                        "PIP_CACHE_DIR": "/tmp/pip-cache",
+                    },
+                    volumes=volumes,
+                    tmpfs={
+                        "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
+                        "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+                    },
+                    attach_internal_network=False,
+                    network_mode="bridge",
                 )
-            self._upload_project_source(builder, "/src")
-            builder.start()
-            wait_res = builder.wait(timeout=self._build_timeout)
-            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
-            if code != 0:
-                logs = ""
-                with suppress(Exception):
-                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
-                raise StackDependencyError(
-                    "pip_install_failed",
-                    f"Python dependency install failed (exit={code}):\n{logs}",
-                    language="python",
-                    details={"exit_code": code, "missing_modules": missing_modules},
-                )
-            return deps_vol
+                try:
+                    if attempt == 1:
+                        if not builder.put_archive("/deps", _make_writable_subdir_tar("pkg")):
+                            raise StackDependencyError(
+                                "pip_builder_error",
+                                "Failed to initialize writable /deps/pkg directory in dependency volume",
+                                language="python",
+                                details={"missing_modules": missing_modules},
+                            )
+                        self._upload_project_source(builder, "/src")
+                    builder.start()
+                    wait_res = builder.wait(timeout=self._build_timeout)
+                    code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+                    if code == 0:
+                        return deps_vol
+                    logs = ""
+                    with suppress(Exception):
+                        logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                    if attempt < _BUILD_RETRY_MAX_ATTEMPTS and _is_transient_build_error(logs):
+                        delay = _BUILD_RETRY_BACKOFF_SECONDS[attempt - 1]
+                        logger.warning(
+                            "Python dependency install failed with transient network/DNS error "
+                            "(attempt %d/%d, exit=%d); retrying in %.1fs",
+                            attempt,
+                            _BUILD_RETRY_MAX_ATTEMPTS,
+                            code,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise StackDependencyError(
+                        "pip_install_failed",
+                        f"Python dependency install failed (exit={code}):\n{logs}",
+                        language="python",
+                        details={"exit_code": code, "missing_modules": missing_modules},
+                    )
+                finally:
+                    with suppress(Exception):
+                        builder.remove(force=True, v=True)
+                    if builder in self._containers:
+                        self._containers.remove(builder)
         except StackDependencyError:
             raise
         except Exception as exc:
@@ -2448,10 +2673,6 @@ class ManagedLiveStack:
                 details={"missing_modules": missing_modules},
             ) from exc
         finally:
-            with suppress(Exception):
-                builder.remove(force=True, v=True)
-            if builder in self._containers:
-                self._containers.remove(builder)
             with suppress(Exception):
                 src_vol.remove(force=True)
             if src_vol in self._ephemeral_volumes:
@@ -2617,6 +2838,7 @@ class ManagedLiveStack:
                     "requires_cgo": requires_cgo,
                 },
             )
+        goproxy_override = _read_goproxy_env("SHADOWLENS_GOPROXY")
         src_vol = self._create_ephemeral_volume(client, "go-src")
         bin_vol = self._create_ephemeral_volume(client, "go-bin")
         go_deps_vol = self._create_or_get_dep_volume(
@@ -2624,6 +2846,28 @@ class ManagedLiveStack:
             prefix=MANAGED_GO_DEPS_VOLUME,
             role="go-deps",
         )
+        volumes: dict[str, dict[str, str]] = {
+            src_vol.name: {"bind": "/src", "mode": "rw"},
+            bin_vol.name: {"bind": "/out", "mode": "rw"},
+            go_deps_vol.name: {"bind": "/gomodcache", "mode": "rw"},
+        }
+        go_env: dict[str, str] = {
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "GOCACHE": "/tmp/gocache",
+            "GOPATH": "/tmp/gopath",
+            "GOMODCACHE": "/gomodcache/cache",
+            "GOTOOLCHAIN": "local",
+            "CGO_ENABLED": "1" if requires_cgo else "0",
+        }
+        go_base_vol = _find_prewarm_base_volume(client, PREWARM_BASE_GO_VOLUME)
+        if go_base_vol is not None:
+            volumes[go_base_vol] = {"bind": "/go-base", "mode": "ro"}
+            upstream = goproxy_override or "https://proxy.golang.org,direct"
+            go_env["GOPROXY"] = f"file:///go-base/cache/download,{upstream}"
+        elif goproxy_override is not None:
+            go_env["GOPROXY"] = goproxy_override
+
         build_script = (
             "set -e; "
             "mkdir -p /tmp/build /tmp/gocache /tmp/gopath /gomodcache/cache && "
@@ -2633,69 +2877,83 @@ class ManagedLiveStack:
             'go build -o /out/bin/server "$1" && '
             "chmod 0555 /out/bin/server"
         )
-        builder = self._create_hardened_container(
-            client,
-            role="go-build",
-            image=effective_build_image,
-            entrypoint=[],
-            command=["sh", "-ec", build_script, "--", main_pkg],
-            alias=None,
-            mem_limit="2g",
-            pids_limit=256,
-            nano_cpus=2_000_000_000,
-            read_only=True,
-            user="65534:65534",
-            environment={
-                "HOME": "/tmp",
-                "TMPDIR": "/tmp",
-                "GOCACHE": "/tmp/gocache",
-                "GOPATH": "/tmp/gopath",
-                "GOMODCACHE": "/gomodcache/cache",
-                "GOTOOLCHAIN": "local",
-                "CGO_ENABLED": "1" if requires_cgo else "0",
-            },
-            volumes={
-                src_vol.name: {"bind": "/src", "mode": "rw"},
-                bin_vol.name: {"bind": "/out", "mode": "rw"},
-                go_deps_vol.name: {"bind": "/gomodcache", "mode": "rw"},
-            },
-            tmpfs={
-                "/tmp": "rw,nosuid,nodev,mode=1777,size=1g",
-                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
-            },
-            attach_internal_network=False,
-            network_mode="bridge",
-        )
         try:
-            if not builder.put_archive("/out", _make_writable_subdir_tar("bin")):
-                raise StackDependencyError(
-                    "go_builder_error",
-                    "Failed to initialize writable /out/bin directory in Go output volume",
-                    language="go",
-                    details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
+            for attempt in range(1, _BUILD_RETRY_MAX_ATTEMPTS + 1):
+                builder = self._create_hardened_container(
+                    client,
+                    role="go-build",
+                    image=effective_build_image,
+                    entrypoint=[],
+                    command=["sh", "-ec", build_script, "--", main_pkg],
+                    alias=None,
+                    mem_limit="2g",
+                    pids_limit=256,
+                    nano_cpus=2_000_000_000,
+                    read_only=True,
+                    user="65534:65534",
+                    environment=go_env,
+                    volumes=volumes,
+                    tmpfs={
+                        "/tmp": "rw,nosuid,nodev,mode=1777,size=1g",
+                        "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+                    },
+                    attach_internal_network=False,
+                    network_mode="bridge",
                 )
-            if not builder.put_archive("/gomodcache", _make_writable_subdir_tar("cache")):
-                raise StackDependencyError(
-                    "go_builder_error",
-                    "Failed to initialize writable /gomodcache/cache directory in Go deps volume",
-                    language="go",
-                    details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
-                )
-            self._upload_project_source(builder, "/src")
-            builder.start()
-            wait_res = builder.wait(timeout=self._build_timeout)
-            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
-            if code != 0:
-                logs = ""
-                with suppress(Exception):
-                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
-                raise StackDependencyError(
-                    "go_build_failed",
-                    f"Go builder failed (exit={code}):\n{logs}",
-                    language="go",
-                    details={"exit_code": code, "main_pkg": main_pkg, "requires_cgo": requires_cgo},
-                )
-            return bin_vol
+                try:
+                    if attempt == 1:
+                        if not builder.put_archive("/out", _make_writable_subdir_tar("bin")):
+                            raise StackDependencyError(
+                                "go_builder_error",
+                                "Failed to initialize writable /out/bin directory in Go output volume",
+                                language="go",
+                                details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
+                            )
+                        if not builder.put_archive(
+                            "/gomodcache", _make_writable_subdir_tar("cache")
+                        ):
+                            raise StackDependencyError(
+                                "go_builder_error",
+                                "Failed to initialize writable /gomodcache/cache directory in Go deps volume",
+                                language="go",
+                                details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
+                            )
+                        self._upload_project_source(builder, "/src")
+                    builder.start()
+                    wait_res = builder.wait(timeout=self._build_timeout)
+                    code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+                    if code == 0:
+                        return bin_vol
+                    logs = ""
+                    with suppress(Exception):
+                        logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                    if attempt < _BUILD_RETRY_MAX_ATTEMPTS and _is_transient_build_error(logs):
+                        delay = _BUILD_RETRY_BACKOFF_SECONDS[attempt - 1]
+                        logger.warning(
+                            "Go build failed with transient network/DNS error "
+                            "(attempt %d/%d, exit=%d); retrying in %.1fs",
+                            attempt,
+                            _BUILD_RETRY_MAX_ATTEMPTS,
+                            code,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise StackDependencyError(
+                        "go_build_failed",
+                        f"Go builder failed (exit={code}):\n{logs}",
+                        language="go",
+                        details={
+                            "exit_code": code,
+                            "main_pkg": main_pkg,
+                            "requires_cgo": requires_cgo,
+                        },
+                    )
+                finally:
+                    with suppress(Exception):
+                        builder.remove(force=True, v=True)
+                    if builder in self._containers:
+                        self._containers.remove(builder)
         except StackDependencyError:
             raise
         except Exception as exc:
@@ -2706,10 +2964,6 @@ class ManagedLiveStack:
                 details={"main_pkg": main_pkg, "requires_cgo": requires_cgo},
             ) from exc
         finally:
-            with suppress(Exception):
-                builder.remove(force=True, v=True)
-            if builder in self._containers:
-                self._containers.remove(builder)
             with suppress(Exception):
                 src_vol.remove(force=True)
             if src_vol in self._ephemeral_volumes:
@@ -2846,20 +3100,41 @@ class ManagedLiveStack:
                 language="node",
                 details={"npm_image": npm_image},
             )
+        npm_registry = _read_mirror_url_env("SHADOWLENS_NPM_REGISTRY")
         src_vol = self._create_ephemeral_volume(client, "node-src")
         deps_vol = self._create_or_get_dep_volume(
             client,
             prefix=MANAGED_NODE_DEPS_VOLUME,
             role="node-deps",
         )
+        volumes: dict[str, dict[str, str]] = {
+            src_vol.name: {"bind": "/src", "mode": "rw"},
+            deps_vol.name: {"bind": "/deps", "mode": "rw"},
+        }
+        npm_env: dict[str, str] = {
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "npm_config_cache": "/tmp/npm-cache",
+        }
+        if npm_registry is not None:
+            npm_env["npm_config_registry"] = npm_registry
+
         install_cmd = (
             "npm ci --omit=dev --ignore-scripts --no-audit --no-fund"
             if has_lockfile
             else "npm install --omit=dev --ignore-scripts --no-audit --no-fund"
         )
+        seed_npm_cmd = ""
+        npm_base_vol = _find_prewarm_base_volume(client, PREWARM_BASE_NPM_VOLUME)
+        if npm_base_vol is not None:
+            volumes[npm_base_vol] = {"bind": "/npm-base", "mode": "ro"}
+            seed_npm_cmd = "cp -rn /npm-base/. /tmp/npm-cache/ 2>/dev/null || true; "
+            install_cmd = f"{install_cmd} --prefer-offline"
+
         build_script = (
             "set -e; "
-            "mkdir -p /tmp/node-build /tmp/npm-cache && "
+            "mkdir -p /tmp/node-build /tmp/npm-cache; "
+            f"{seed_npm_cmd}"
             "cp /src/package.json /tmp/node-build/ && "
             "if [ -f /src/package-lock.json ]; then cp /src/package-lock.json /tmp/node-build/; fi && "
             "cd /tmp/node-build && "
@@ -2867,57 +3142,72 @@ class ManagedLiveStack:
             "cp -r /tmp/node-build/node_modules/. /deps/node_modules/ && "
             "chmod -R a+rX /deps/node_modules"
         )
-        builder = self._create_hardened_container(
-            client,
-            role="node-deps-build",
-            image=npm_image,
-            entrypoint=[],
-            command=["sh", "-ec", build_script],
-            alias=None,
-            mem_limit="1536m",
-            pids_limit=256,
-            nano_cpus=2_000_000_000,
-            read_only=True,
-            user="65534:65534",
-            environment={
-                "HOME": "/tmp",
-                "TMPDIR": "/tmp",
-                "npm_config_cache": "/tmp/npm-cache",
-            },
-            volumes={
-                src_vol.name: {"bind": "/src", "mode": "rw"},
-                deps_vol.name: {"bind": "/deps", "mode": "rw"},
-            },
-            tmpfs={
-                "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
-                "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
-            },
-            attach_internal_network=False,
-            network_mode="bridge",
-        )
         try:
-            if not builder.put_archive("/deps", _make_writable_subdir_tar("node_modules")):
-                raise StackDependencyError(
-                    "npm_builder_error",
-                    "Failed to initialize writable /deps/node_modules directory in Node deps volume",
-                    language="node",
-                    details={"npm_image": npm_image},
+            for attempt in range(1, _BUILD_RETRY_MAX_ATTEMPTS + 1):
+                builder = self._create_hardened_container(
+                    client,
+                    role="node-deps-build",
+                    image=npm_image,
+                    entrypoint=[],
+                    command=["sh", "-ec", build_script],
+                    alias=None,
+                    mem_limit="1536m",
+                    pids_limit=256,
+                    nano_cpus=2_000_000_000,
+                    read_only=True,
+                    user="65534:65534",
+                    environment=npm_env,
+                    volumes=volumes,
+                    tmpfs={
+                        "/tmp": "rw,nosuid,nodev,mode=1777,size=512m",
+                        "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
+                    },
+                    attach_internal_network=False,
+                    network_mode="bridge",
                 )
-            self._upload_project_source(builder, "/src")
-            builder.start()
-            wait_res = builder.wait(timeout=self._build_timeout)
-            code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
-            if code != 0:
-                logs = ""
-                with suppress(Exception):
-                    logs = builder.logs(tail=60).decode("utf-8", errors="replace")
-                raise StackDependencyError(
-                    "npm_install_failed",
-                    f"Node dependency install failed (exit={code}):\n{logs}",
-                    language="node",
-                    details={"exit_code": code, "npm_image": npm_image},
-                )
-            return deps_vol
+                try:
+                    if attempt == 1:
+                        if not builder.put_archive(
+                            "/deps", _make_writable_subdir_tar("node_modules")
+                        ):
+                            raise StackDependencyError(
+                                "npm_builder_error",
+                                "Failed to initialize writable /deps/node_modules directory in Node deps volume",
+                                language="node",
+                                details={"npm_image": npm_image},
+                            )
+                        self._upload_project_source(builder, "/src")
+                    builder.start()
+                    wait_res = builder.wait(timeout=self._build_timeout)
+                    code = int(wait_res.get("StatusCode", 1)) if isinstance(wait_res, dict) else 1
+                    if code == 0:
+                        return deps_vol
+                    logs = ""
+                    with suppress(Exception):
+                        logs = builder.logs(tail=60).decode("utf-8", errors="replace")
+                    if attempt < _BUILD_RETRY_MAX_ATTEMPTS and _is_transient_build_error(logs):
+                        delay = _BUILD_RETRY_BACKOFF_SECONDS[attempt - 1]
+                        logger.warning(
+                            "Node dependency install failed with transient network/DNS error "
+                            "(attempt %d/%d, exit=%d); retrying in %.1fs",
+                            attempt,
+                            _BUILD_RETRY_MAX_ATTEMPTS,
+                            code,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise StackDependencyError(
+                        "npm_install_failed",
+                        f"Node dependency install failed (exit={code}):\n{logs}",
+                        language="node",
+                        details={"exit_code": code, "npm_image": npm_image},
+                    )
+                finally:
+                    with suppress(Exception):
+                        builder.remove(force=True, v=True)
+                    if builder in self._containers:
+                        self._containers.remove(builder)
         except StackDependencyError:
             raise
         except Exception as exc:
@@ -2928,10 +3218,6 @@ class ManagedLiveStack:
                 details={"npm_image": npm_image},
             ) from exc
         finally:
-            with suppress(Exception):
-                builder.remove(force=True, v=True)
-            if builder in self._containers:
-                self._containers.remove(builder)
             with suppress(Exception):
                 src_vol.remove(force=True)
             if src_vol in self._ephemeral_volumes:
@@ -3734,6 +4020,10 @@ __all__ = [
     "MANAGED_M2_CACHE_VOLUME",
     "MANAGED_NODE_DEPS_VOLUME",
     "MANAGED_PY_DEPS_VOLUME",
+    "PREWARM_BASE_GO_VOLUME",
+    "PREWARM_BASE_M2_VOLUME",
+    "PREWARM_BASE_NPM_VOLUME",
+    "PREWARM_BASE_PIP_VOLUME",
     "ManagedLiveStack",
     "StackBlueprint",
     "StackDependencyError",
