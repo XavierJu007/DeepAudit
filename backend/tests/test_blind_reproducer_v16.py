@@ -1514,3 +1514,28 @@ async def test_blind_repro_result_populates_has_role_credentials_and_configured_
     assert row.finding_metadata["blind_repro"]["configured_roles"] == ["admin", "user_a"]
     assert row.verification_result["blind_repro"]["has_role_credentials"] is True
     assert row.verification_result["blind_repro"]["configured_roles"] == ["admin", "user_a"]
+
+
+def test_harvest_session_occupied_explicit_role_does_not_spill_into_other_role() -> None:
+    jar = MultiRoleSessionJar()
+    jar.set_session("user_a", headers={"Authorization": "Bearer existing_a"}, username="alice")
+    new_secrets = _harvest_session_from_step(
+        jar,
+        method="POST",
+        path="/api/auth/login",
+        req_headers={"Content-Type": "application/json"},
+        req_body={"username": "charlie", "password": "CharliePassword!99"},
+        resp={
+            "status_code": 200,
+            "headers": {},
+            "set_cookies": ["sid=charlie_cookie_SECRET_42; Path=/; HttpOnly"],
+            "body_preview": json.dumps({"token": "charlie_tok_SECRET_42"}),
+        },
+        effective_role="user_a",
+    )
+    assert jar.get_session("user_a")["username"] == "alice"
+    assert jar.get_session("user_b") is None
+    assert jar.get_session("admin") is None
+    assert "charlie_tok_SECRET_42" in new_secrets
+    assert "charlie_cookie_SECRET_42" in new_secrets
+    assert "CharliePassword!99" in new_secrets

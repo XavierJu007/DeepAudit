@@ -2463,10 +2463,8 @@ def _harvest_session_from_step(
 
     local_ident = (submitted_user or "").split("@", 1)[0]
     is_admin_user = bool(submitted_user and _HARVEST_ADMIN_USER_RE.search(local_ident))
-    if effective_role == "admin" and existing_sessions.get("admin") is None:
-        target_role = "admin"
-    elif effective_role in {"user_a", "user_b"} and existing_sessions.get(effective_role) is None:
-        target_role = effective_role
+    if effective_role in {"admin", "user_a", "user_b"}:
+        target_role = effective_role if existing_sessions.get(effective_role) is None else ""
     elif is_admin_user and existing_sessions.get("admin") is None:
         target_role = "admin"
     else:
@@ -2599,7 +2597,7 @@ async def _run_single_blind_attempt(
     submitted_verdict: str | None = None
     evidence_summary = ""
     missing_info: list[str] = []
-    active_session_secrets: list[str] = list(session_secrets)
+    harvested_session_secrets: list[str] = []
 
     max_turns = max_steps + 2
     http_steps_used = 0
@@ -2712,8 +2710,8 @@ async def _run_single_blind_attempt(
                 effective_role=effective_role,
             )
             for sec in harvested_secrets:
-                if sec not in active_session_secrets:
-                    active_session_secrets.append(sec)
+                if sec not in harvested_session_secrets:
+                    harvested_session_secrets.append(sec)
 
         req_record: dict[str, Any] = {
             "method": method,
@@ -2738,12 +2736,16 @@ async def _run_single_blind_attempt(
         }
         raw_transcript.append(step_record)
 
+        # Recompute from the live session_secrets sequence because callers like
+        # _ChainStateTransport append newly captured response secrets in-place.
+        effective_secrets = list(dict.fromkeys([*session_secrets, *harvested_session_secrets]))
         obs_body = step_record["body_preview"]
         obs_headers = step_record["headers"]
         obs_set_cookies = step_record["set_cookies"]
-        if active_session_secrets:
-            obs_body = _scrub_extra_secrets(obs_body, active_session_secrets)
-            obs_headers = _redact_mapping(obs_headers, active_session_secrets)
+        if effective_secrets:
+            obs_body = _scrub_extra_secrets(obs_body, effective_secrets)
+            obs_headers = _redact_mapping(obs_headers, effective_secrets)
+        if obs_set_cookies:
             obs_set_cookies = [
                 _redact_cookie_string(str(c), is_set_cookie=True) for c in obs_set_cookies
             ]
@@ -2760,8 +2762,8 @@ async def _run_single_blind_attempt(
             "set_cookies": obs_set_cookies,
             "body_fenced": fenced_body,
             "duration_ms": step_record["duration_ms"],
-            "error": _scrub_extra_secrets(str(step_record["error"]), active_session_secrets)
-            if (active_session_secrets and step_record["error"])
+            "error": _scrub_extra_secrets(str(step_record["error"]), effective_secrets)
+            if (effective_secrets and step_record["error"])
             else step_record["error"],
             "remaining_steps": max(0, max_steps - http_steps_used),
         }
