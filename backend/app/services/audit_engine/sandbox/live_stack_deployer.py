@@ -3997,6 +3997,7 @@ def provision_multirole_sessions(
     *,
     seed_accounts: bool = True,
     project_root: Path | str | None = None,
+    role_credentials: Mapping[str, Any] | None = None,
 ) -> MultiRoleSessionJar:
     """Delegate lazily to the upgraded multi-stack session provisioner in ``live_authz_prober``."""
     from ..live_authz_prober import provision_multirole_sessions as _impl
@@ -4007,6 +4008,7 @@ def provision_multirole_sessions(
         route_matrix=route_matrix,
         seed_accounts=seed_accounts,
         project_root=project_root,
+        role_credentials=role_credentials,
     )
 
 

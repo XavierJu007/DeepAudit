@@ -1589,7 +1589,7 @@ async def test_maven_builder_inits_writable_subdirs_and_preserves_error_diagnost
     expected_m2 = f"{MANAGED_M2_CACHE_VOLUME}-{hashlib.sha256(b'task-mvn-perms').hexdigest()[:16]}"
     vol_map = {kw["name"]: v for kw, v in vols}
     await stack.close()
-    vol_map[expected_m2].remove.assert_not_called()
+    vol_map[expected_m2].remove.assert_called_once_with(force=True)
 
     # 2. Failure path: prioritizes [ERROR] / Caused by lines before trailing stack frames.
     fail_logs = "\n".join(
@@ -1784,7 +1784,7 @@ def test_l1_existing_dep_and_m2_volumes_reject_mismatched_ownership_labels(tmp_p
     good_vol = SimpleNamespace(name=expected_m2, attrs={"Labels": good_labels})
     client.volumes.get.return_value = good_vol
     assert stack._ensure_managed_m2_cache_volume(client) == expected_m2
-    assert stack._ephemeral_volumes == []
+    assert stack._ephemeral_volumes == [good_vol]
 
     good_dep = SimpleNamespace(
         name=stack._managed_py_deps_volume_name(), attrs={"Labels": good_labels}
@@ -1828,25 +1828,34 @@ def test_m13_deployer_provision_multirole_sessions_delegates_lazily_with_project
     sentinel = MultiRoleSessionJar()
 
     def _fake_impl(
-        stack, truth_table=None, route_matrix=None, *, seed_accounts=True, project_root=None
+        stack,
+        truth_table=None,
+        route_matrix=None,
+        *,
+        seed_accounts=True,
+        project_root=None,
+        role_credentials=None,
     ):
         captured["stack"] = stack
         captured["truth_table"] = truth_table
         captured["route_matrix"] = route_matrix
         captured["seed_accounts"] = seed_accounts
         captured["project_root"] = project_root
+        captured["role_credentials"] = role_credentials
         return sentinel
 
     monkeypatch.setattr(live_authz_prober, "provision_multirole_sessions", _fake_impl)
     fake_stack = object()
     fake_truth = {"frameworks": ["express"]}
     fake_routes = {"routes": [{"method": "POST", "path": "/api/users/login"}]}
+    fake_role_creds = {"admin": {"username": "admin", "headers": {"X-Test": "1"}}}
     out = provision_multirole_sessions(
         fake_stack,
         fake_truth,
         fake_routes,
         seed_accounts=False,
         project_root=tmp_path,
+        role_credentials=fake_role_creds,
     )
     assert out is sentinel
     assert captured == {
@@ -1855,4 +1864,5 @@ def test_m13_deployer_provision_multirole_sessions_delegates_lazily_with_project
         "route_matrix": fake_routes,
         "seed_accounts": False,
         "project_root": tmp_path,
+        "role_credentials": fake_role_creds,
     }

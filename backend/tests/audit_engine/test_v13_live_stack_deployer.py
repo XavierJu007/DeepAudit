@@ -460,15 +460,12 @@ async def test_managed_live_stack_enforces_hardening_alias_connect_and_maven_cac
         assert connected_aliases == [["probe"], ["redis"], ["mysql"], ["app"]]
         assert default_bridge.disconnect.call_count == 4
 
-    # 4. Teardown removed all runtime containers, ephemeral volumes, and the internal network
-    #    (while keeping the task-scoped m2 cache volume for intra-task reuse until GC).
+    # 4. Teardown removed all runtime containers, ephemeral volumes (including the
+    #    task-scoped m2 cache volume), and the internal network.
     for role in ("probe", "redis", "mysql", "app"):
         roles_seen[role][1].remove.assert_called_once_with(force=True, v=True)
-    for kw, vol in created_volumes:
-        if kw["name"] == expected_m2_vol:
-            vol.remove.assert_not_called()
-        else:
-            vol.remove.assert_called_once_with(force=True)
+    for _, vol in created_volumes:
+        vol.remove.assert_called_once_with(force=True)
     net.remove.assert_called_once_with()
 
 

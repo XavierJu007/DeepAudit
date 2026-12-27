@@ -817,6 +817,7 @@ async def test_m13_orchestrator_wires_live_authz_prober_fix_code_and_sessions(
 
     orch = _make_orchestrator(tmp_path)
     orch._baseline_had_sandbox = True
+    orch.config.live_verification = {"mode": "managed_stack"}
     orch.repo_stats["blind_live_reproduction"] = {"mode": "managed_stack", "attempted": 1}
     sentinel_sessions = object()
     orch._live_sessions = sentinel_sessions
@@ -865,7 +866,7 @@ async def test_m13_orchestrator_wires_live_authz_prober_fix_code_and_sessions(
     await orch._run_auto_patch_verification()
 
     assert seen["ids"] == ["f-fix-code"]
-    assert seen["max_auto"] == 5
+    assert seen["max_auto"] == 3
     assert seen["sessions"] is sentinel_sessions
 
 

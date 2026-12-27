@@ -377,10 +377,10 @@ async def test_orchestrator_phase45_managed_stack_multirole_probe_chains_and_aut
     await orch._run_auto_patch_verification()
     assert "patch_verification" not in orch.repo_stats
 
-    # With sandbox available, auto_verify_top_patches runs with max_auto=5.
+    # With sandbox available, auto_verify_top_patches runs with max_auto=3.
     orch._baseline_had_sandbox = True
     await orch._run_auto_patch_verification()
-    assert seen["patch_max_auto"] == 5
+    assert seen["patch_max_auto"] == 3
     assert seen["patch_ids"] == ["f-hc"]
     assert orch.repo_stats["patch_verification"]["f-hc"]["patch_status"] == PATCH_VERIFIED
 
