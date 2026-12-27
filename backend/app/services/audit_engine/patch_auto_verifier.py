@@ -845,8 +845,13 @@ def verify_single_finding_patch(
     docker_client_factory: Callable[[], Any] | None = None,
     sessions: Any = None,
     role: str | None = None,
+    known_live_confirmed: bool | None = None,
 ) -> PatchVerificationOutcome:
-    """Validate and apply ``fix_diff`` (or unified-diff ``fix_code``) in an isolated copy, run tests, and re-run PoC."""
+    """Validate and apply ``fix_diff`` (or unified-diff ``fix_code``) in an isolated copy, run tests, and re-run PoC.
+
+    If ``poc_runner`` raises an exception in either the ``before`` or ``after`` phase,
+    this function fails closed and returns ``PATCH_FAILED`` (never ``PATCH_VERIFIED``).
+    """
     started = time.monotonic()
     finding_id = str(finding.get("finding_id") or finding.get("id") or "unknown")
     session_secrets = _collect_session_secrets(sessions)
@@ -867,8 +872,10 @@ def verify_single_finding_patch(
         )
 
     clamped_timeout = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, int(timeout_seconds)))
-    known_live_confirmed = (
-        str(finding.get("verification_tier") or "").strip().lower() in _LIVE_CONFIRMED_TIERS
+    is_live_confirmed = (
+        bool(known_live_confirmed)
+        if known_live_confirmed is not None
+        else str(finding.get("verification_tier") or "").strip().lower() in _LIVE_CONFIRMED_TIERS
     )
     source_root = Path(repo_root)
     if not source_root.is_dir():
@@ -893,8 +900,8 @@ def verify_single_finding_patch(
             )
 
         # Optional baseline before-check if not already live-confirmed.
-        before_exploit_succeeded: bool | None = True if known_live_confirmed else None
-        if poc_runner is not None and not known_live_confirmed:
+        before_exploit_succeeded: bool | None = True if is_live_confirmed else None
+        if poc_runner is not None and not is_live_confirmed:
             before_copy = tmp_path / "before"
             _copy_repo_bounded(source_root, before_copy)
             try:
@@ -1077,9 +1084,14 @@ def auto_verify_top_patches(
     repo_root: Path,
     *,
     max_auto: int = 5,
+    poc_runner_factory: Callable[[Mapping[str, Any]], Callable[..., bool]] | None = None,
     **kwargs: Any,
 ) -> dict[str, PatchVerificationOutcome]:
-    """Verify patches for the top ``max_auto`` live-confirmed High/Critical findings with unified diffs."""
+    """Verify patches for the top ``max_auto`` live-confirmed High/Critical findings with unified diffs.
+
+    When ``poc_runner_factory`` is supplied (and no explicit ``poc_runner`` is passed in
+    ``kwargs``), a per-finding runner is constructed via ``poc_runner_factory(finding)``.
+    """
     if max_auto <= 0:
         return {}
 
@@ -1111,7 +1123,10 @@ def auto_verify_top_patches(
         fid = str(finding.get("finding_id") or finding.get("id") or "unknown")
         if fid in outcomes:
             continue
-        outcomes[fid] = verify_single_finding_patch(finding, repo_root, **kwargs)
+        call_kwargs = dict(kwargs)
+        if poc_runner_factory is not None and call_kwargs.get("poc_runner") is None:
+            call_kwargs["poc_runner"] = poc_runner_factory(finding)
+        outcomes[fid] = verify_single_finding_patch(finding, repo_root, **call_kwargs)
     return outcomes
 
 

@@ -19,12 +19,13 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any, Literal
 
+from docker.errors import DockerException
+
 from app.services.llm import LLMService
 from app.services.llm.prompt_cache import build_stable_shared_prefix
 from app.services.llm.types import FatalLLMError
 from app.utils.async_utils import prepare_in_thread
 from app.utils.redaction import redact_secrets
-from docker.errors import DockerException
 
 from ..attack_chain_composer import compose_attack_chains, is_chain_live_confirmed
 from ..blackboard import (
@@ -86,7 +87,11 @@ from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create_taint_backend
 from ..intelligence.hybrid_joern import run_hybrid_joern_enrichment
-from ..live_authz_prober import probe_live_authz_matrix, provision_multirole_sessions
+from ..live_authz_prober import (
+    MultiRoleSessionJar,
+    probe_live_authz_matrix,
+    provision_multirole_sessions,
+)
 from ..patch_auto_verifier import _resolve_unified_fix_diff, auto_verify_top_patches
 from ..pipeline import (
     AgentTreeNodeRecord,
@@ -169,6 +174,92 @@ _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
 _HIGH_SEVERITIES = frozenset({"critical", "high"})
+_LOGIN_ENDPOINT_RE = re.compile(
+    r"(?:/login|/signin|/sign-in|/auth/login|/auth/token)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_LOGIN_CRED_RE = re.compile(r"(?:password|passwd|token|cookie|session)", re.IGNORECASE)
+
+
+def _is_login_first_candidate(cand: Any) -> bool:
+    parts: list[str] = []
+    for attr in ("poc_script", "poc_code", "poc", "description", "summary", "reproduction_steps"):
+        val = getattr(cand, attr, None)
+        if not val:
+            continue
+        if isinstance(val, (list, tuple)):
+            parts.extend(str(item) for item in val if item)
+        else:
+            parts.append(str(val))
+    artifact = getattr(cand, "verification_artifact", None)
+    if artifact:
+        parts.append(json.dumps(artifact, ensure_ascii=False, default=str))
+    haystack = "\n".join(parts)
+    return bool(_LOGIN_ENDPOINT_RE.search(haystack) and _LOGIN_CRED_RE.search(haystack))
+
+
+class _LoopBoundStackAdapter:
+    """Expose async ExternalStagingHttpTransport.probe_http synchronously to a worker thread."""
+
+    mode = "external_staging"
+    is_external_staging = True
+
+    def __init__(self, transport: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self._transport = transport
+        self._loop = loop
+
+    def _probe_http_sync(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        timeout: float = 8.0,
+    ) -> Any:
+        coro = self._transport.probe_http(
+            method=method,
+            path=path,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+        )
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=timeout + 5.0)
+
+
+def _merge_missing_roles(target_jar: Any, source_jar: Any) -> None:
+    """Copy freshly authenticated roles from ``source_jar`` into ``target_jar`` without overwriting."""
+    if not (
+        callable(getattr(source_jar, "available_roles", None))
+        and callable(getattr(source_jar, "get_session", None))
+        and callable(getattr(target_jar, "available_roles", None))
+        and callable(getattr(target_jar, "set_session", None))
+    ):
+        return
+    existing_roles = set(target_jar.available_roles())
+    add_secret = getattr(target_jar, "add_redaction_secret", None)
+    if callable(add_secret) and callable(getattr(source_jar, "secret_values", None)):
+        for sec in source_jar.secret_values() or ():
+            add_secret(sec)
+    for role in source_jar.available_roles():
+        if role in existing_roles:
+            continue
+        sess = source_jar.get_session(role)
+        if not sess:
+            continue
+        headers = sess.get("headers") or {}
+        cookies = sess.get("cookies") or {}
+        if not headers and not cookies:
+            continue
+        target_jar.set_session(
+            role,
+            headers=headers,
+            cookies=cookies,
+            user_id=sess.get("user_id"),
+            username=sess.get("username"),
+        )
+
+
 _LOW_INFO_SEVERITIES = frozenset({"low", "info"})
 _VERIFIER_BASE_ITERATIONS = 14
 _VERIFIER_HIGH_MULTIHOP_ITERATIONS = 18
@@ -753,6 +844,9 @@ class AuditOrchestrator:
         self._server_only_storage_facts: list[dict[str, Any]] = []
         self._triage_memory_digest: str = ""
         self._raw_route_matrix: dict[str, Any] | None = None
+        self._live_cfg_last: Any = None
+        self._live_sessions: Any = None
+        self._repro_llm: Any = None
         self.root_node = AgentTreeNodeRecord(
             agent_id="orchestrator", role="orchestrator", name="Audit orchestrator"
         )
@@ -5357,7 +5451,9 @@ class AuditOrchestrator:
         eligible.sort(
             key=lambda c: (-_SEVERITY_RANK.get((c.severity or "").lower(), 0), c.finding_id)
         )
-        self._live_sessions: Any = None
+        eligible.sort(key=lambda c: 0 if _is_login_first_candidate(c) else 1)
+        self._live_cfg_last = live_cfg
+        self._live_sessions = None
         summary: dict[str, Any] = {
             "mode": live_cfg.mode,
             "attempted": 0,
@@ -5376,6 +5472,7 @@ class AuditOrchestrator:
         repro_llm = getattr(self.config, "reproducer_llm", None) or self.gateway.for_role(
             ModelRole.VERIFIER
         )
+        self._repro_llm = repro_llm
 
         async def _persist_candidate(cand: CandidateFinding) -> None:
             async with self.board._lock:
@@ -5529,21 +5626,28 @@ class AuditOrchestrator:
                     raw_route_matrix = await asyncio.to_thread(extract_route_matrix, self.root)
                     self._raw_route_matrix = raw_route_matrix
                 sessions: Any = None
+                prov_kwargs: dict[str, Any] = {}
+                role_creds = getattr(live_cfg, "role_credentials", None)
+                if role_creds is not None:
+                    prov_kwargs["role_credentials"] = role_creds
                 try:
                     sessions = await asyncio.to_thread(
                         provision_multirole_sessions,
                         stack,
                         framework_truth,
                         raw_route_matrix,
+                        **prov_kwargs,
                     )
-                    self._live_sessions = sessions
-                    if sessions is not None and hasattr(sessions, "to_public_dict"):
-                        summary["sessions"] = sessions.to_public_dict()
                 except Exception as exc:
                     await self._warn(
                         redact_secrets(f"Multi-role session provisioning skipped: {exc}")
                     )
-                    sessions = None
+                    sessions = MultiRoleSessionJar()
+                if sessions is None:
+                    sessions = MultiRoleSessionJar()
+                self._live_sessions = sessions
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
                 if raw_route_matrix:
                     try:
                         probe_report = await asyncio.to_thread(
@@ -5562,6 +5666,8 @@ class AuditOrchestrator:
                     runtime_notes=stack.runtime_notes,
                     sessions=sessions,
                 )
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
                 await _verify_composite_chains_live(transport, sessions=sessions)
             except Exception as exc:
                 await _record_env_error_for_all(f"ManagedLiveStack failed: {exc}")
@@ -5582,8 +5688,36 @@ class AuditOrchestrator:
                 await _record_env_error_for_all(f"Invalid external_staging target: {exc}")
                 return
             async with transport:
-                await _execute_against_transport(transport)
-                await _verify_composite_chains_live(transport)
+                raw_route_matrix = getattr(
+                    self, "_raw_route_matrix", None
+                ) or _extract_recon_routes(getattr(self, "recon_model", None))
+                self._raw_route_matrix = raw_route_matrix
+                sessions = MultiRoleSessionJar()
+                role_creds = getattr(live_cfg, "role_credentials", None)
+                if role_creds is not None:
+                    adapter = _LoopBoundStackAdapter(transport, asyncio.get_running_loop())
+                    try:
+                        provisioned = await asyncio.to_thread(
+                            provision_multirole_sessions,
+                            adapter,
+                            None,
+                            raw_route_matrix,
+                            seed_accounts=False,
+                            role_credentials=role_creds,
+                        )
+                        if provisioned is not None:
+                            sessions = provisioned
+                    except Exception as exc:
+                        await self._warn(
+                            redact_secrets(f"External staging session provisioning skipped: {exc}")
+                        )
+                self._live_sessions = sessions
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
+                await _execute_against_transport(transport, sessions=sessions)
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
+                await _verify_composite_chains_live(transport, sessions=sessions)
 
         self.repo_stats["blind_live_reproduction"] = summary
 
@@ -5695,6 +5829,16 @@ class AuditOrchestrator:
         )
         if not sandbox_available:
             return
+        live_cfg = getattr(self, "_live_cfg_last", None)
+        if live_cfg is None:
+            raw_live = getattr(self.config, "live_verification", None)
+            if raw_live:
+                try:
+                    live_cfg = deserialize_live_verification_from_storage(raw_live)
+                except Exception:
+                    live_cfg = None
+        if live_cfg is None or live_cfg.mode != "managed_stack":
+            return
         raw_findings = (await self.board.to_snapshot()).get("findings") or {}
         eligible_dicts = [
             raw
@@ -5707,10 +5851,129 @@ class AuditOrchestrator:
         ]
         if not eligible_dicts:
             return
-        patch_kwargs: dict[str, Any] = {"max_auto": 5}
-        live_sessions = getattr(self, "_live_sessions", None)
-        if live_sessions is not None:
-            patch_kwargs["sessions"] = live_sessions
+
+        framework_truth = getattr(self, "framework_truth", None)
+        raw_route_matrix = getattr(self, "_raw_route_matrix", None)
+        prior_sessions = getattr(self, "_live_sessions", None)
+        repro_llm = (
+            getattr(self, "_repro_llm", None)
+            or getattr(self.config, "reproducer_llm", None)
+            or (
+                self.gateway.for_role(ModelRole.VERIFIER)
+                if getattr(self, "gateway", None) is not None
+                else getattr(self, "_default_llm", None)
+            )
+        )
+        clamped_cfg = live_cfg.model_copy(
+            update={
+                "max_steps_per_finding": min(int(live_cfg.max_steps_per_finding), 6),
+                "enable_enrichment_retry": False,
+            }
+        )
+        role_creds = getattr(live_cfg, "role_credentials", None)
+
+        def _poc_runner_factory(finding_dict: Mapping[str, Any]) -> Callable[..., bool]:
+            raw_fid = str(finding_dict.get("finding_id") or finding_dict.get("id") or "unknown")
+            fid_slug = re.sub(r"[^a-z0-9-]+", "-", raw_fid.lower()).strip("-")[:24] or "finding"
+
+            def _poc_runner(patched_copy: Path, phase: str = "after", **_kw: Any) -> bool:
+                async def _run_on_patched_stack() -> bool:
+                    if framework_truth is not None:
+                        blueprint = detect_stack_blueprint(
+                            patched_copy, framework_truth=framework_truth
+                        )
+                    else:
+                        blueprint = detect_stack_blueprint(patched_copy)
+                    if blueprint is None:
+                        raise RuntimeError(
+                            f"Could not detect runnable stack blueprint for patched copy ({fid_slug})"
+                        )
+                    task_suffix = fid_slug if phase == "after" else f"{fid_slug}-{phase}"
+                    stack_kwargs: dict[str, Any] = {
+                        "task_id": f"{self.config.task_id}-pv-{task_suffix}",
+                        "allow_dependency_cache": live_cfg.allow_dependency_cache,
+                    }
+                    if framework_truth is not None:
+                        stack_kwargs["framework_truth"] = framework_truth
+                    stack = ManagedLiveStack(blueprint, patched_copy, **stack_kwargs)
+                    try:
+                        await stack.start()
+                        transport = ManagedStackHttpTransport(stack)
+                        prov_kwargs: dict[str, Any] = {"project_root": patched_copy}
+                        if role_creds is not None:
+                            prov_kwargs["role_credentials"] = role_creds
+                        fresh_sessions: Any = None
+                        try:
+                            fresh_sessions = await asyncio.to_thread(
+                                provision_multirole_sessions,
+                                stack,
+                                framework_truth,
+                                raw_route_matrix,
+                                **prov_kwargs,
+                            )
+                        except Exception as exc:
+                            fresh_sessions = MultiRoleSessionJar()
+                            fresh_sessions.notes.append(
+                                redact_secrets(f"Patched stack session provisioning skipped: {exc}")
+                            )
+                        if fresh_sessions is None:
+                            fresh_sessions = MultiRoleSessionJar()
+
+                        if prior_sessions is not None and callable(
+                            getattr(prior_sessions, "replay_login_recipes", None)
+                        ):
+                            try:
+                                replayed = await asyncio.to_thread(
+                                    prior_sessions.replay_login_recipes, stack
+                                )
+                            except Exception as exc:
+                                fresh_sessions.notes.append(
+                                    redact_secrets(f"Login recipe replay skipped: {exc}")
+                                )
+                                replayed = None
+                            if replayed is not None:
+                                _merge_missing_roles(fresh_sessions, replayed)
+
+                        res = await run_blind_reproduction_for_finding(
+                            finding_dict,
+                            transport=transport,
+                            llm_service=repro_llm,
+                            config=clamped_cfg,
+                            project_root=patched_copy,
+                            runtime_credentials=stack.runtime_credentials,
+                            runtime_notes=stack.runtime_notes,
+                            output_language=self.config.output_language,
+                            sessions=fresh_sessions,
+                        )
+                        verdict = getattr(res, "verdict", None)
+                        if verdict == "live_reproduced":
+                            return True
+                        if verdict == "unreproducible_likely_fp":
+                            return False
+                        detail = (
+                            getattr(res, "error", None)
+                            or getattr(res, "evidence_summary", None)
+                            or ""
+                        )[:160]
+                        raise RuntimeError(f"Patched blind repro inconclusive: {verdict}: {detail}")
+                    finally:
+                        cleanup = asyncio.create_task(stack.close())
+                        try:
+                            await asyncio.shield(cleanup)
+                        finally:
+                            await cleanup
+
+                return asyncio.run(_run_on_patched_stack())
+
+            return _poc_runner
+
+        patch_kwargs: dict[str, Any] = {
+            "max_auto": 3,
+            "poc_runner_factory": _poc_runner_factory,
+            "known_live_confirmed": True,
+        }
+        if prior_sessions is not None:
+            patch_kwargs["sessions"] = prior_sessions
         try:
             outcomes = await asyncio.to_thread(
                 auto_verify_top_patches,
