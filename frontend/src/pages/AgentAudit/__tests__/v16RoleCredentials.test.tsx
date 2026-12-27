@@ -249,6 +249,118 @@ describe("CreateAgentTaskDialog — v16 role_credentials", () => {
       },
     });
   });
+
+  it("clears role_credentials and error when switching liveMode or project", async () => {
+    setupCreateDialogMocks();
+    vi.spyOn(api, "getAllProjects").mockResolvedValue([
+      {
+        id: "proj-v16",
+        name: "AuthPortal",
+        source_type: "repository",
+        default_branch: "main",
+        owner_id: "user-1",
+        repository_url: "https://example.test/auth-portal.git",
+        programming_languages: "TypeScript",
+        is_active: true,
+        created_at: "",
+        updated_at: "",
+        current_user_role: "member",
+      },
+      {
+        id: "proj-v16-other",
+        name: "BillingAPI",
+        source_type: "repository",
+        default_branch: "develop",
+        owner_id: "user-1",
+        repository_url: "https://example.test/billing-api.git",
+        programming_languages: "Python",
+        is_active: true,
+        created_at: "",
+        updated_at: "",
+        current_user_role: "member",
+      },
+    ]);
+    vi.spyOn(api, "getProjectBranches").mockImplementation(async projectId =>
+      projectId === "proj-v16-other"
+        ? { branches: ["develop"], default_branch: "develop" }
+        : { branches: ["main"], default_branch: "main" },
+    );
+
+    const user = userEvent.setup();
+    const save = vi.fn().mockResolvedValue({ id: "task-v16-switched" });
+
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <CreateAgentTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          createStaticTask={save}
+          initialProjectId="proj-v16"
+        />
+      </MemoryRouter>,
+    );
+
+    await screen.findByText("main");
+    const liveSection = document.querySelector("[data-live-verification-section]") as HTMLDetailsElement;
+    await user.click(within(liveSection).getByText("Live blind verification"));
+    await user.click(within(liveSection).getByRole("combobox", { name: "Verification mode" }));
+    await user.click(await screen.findByRole("option", { name: "Managed Stack (Isolated Docker)" }));
+
+    let roleSection = liveSection.querySelector("[data-role-credentials-section]") as HTMLDetailsElement;
+    await user.click(within(roleSection).getByText("Test role credentials (optional)"));
+    await user.type(within(roleSection).getByLabelText("admin username"), "portal_admin");
+    await user.type(within(roleSection).getByLabelText("user_a username"), "alice");
+    await user.type(within(roleSection).getByLabelText("user_a password"), "Alice!Pass#1");
+
+    await user.click(screen.getByRole("button", { name: "Create and start audit" }));
+    expect(within(roleSection).getByRole("alert")).toBeVisible();
+
+    // Switching managed_stack -> external_staging clears typed credentials and error immediately
+    await user.click(within(liveSection).getByRole("combobox", { name: "Verification mode" }));
+    await user.click(await screen.findByRole("option", { name: "External Staging URL" }));
+    roleSection = liveSection.querySelector("[data-role-credentials-section]") as HTMLDetailsElement;
+    expect(within(roleSection).getByLabelText("admin username")).toHaveValue("");
+    expect(within(roleSection).getByLabelText("user_a username")).toHaveValue("");
+    expect(within(roleSection).getByLabelText("user_a password")).toHaveValue("");
+    expect(within(roleSection).queryByRole("alert")).toBeNull();
+
+    // Switching external_staging -> disabled -> managed_stack also clears credentials
+    await user.type(within(roleSection).getByLabelText("admin username"), "staging_admin");
+    await user.type(within(roleSection).getByLabelText("admin password"), "Staging!Pass#2");
+    await user.click(within(liveSection).getByRole("combobox", { name: "Verification mode" }));
+    await user.click(await screen.findByRole("option", { name: "Disabled" }));
+    await user.click(within(liveSection).getByRole("combobox", { name: "Verification mode" }));
+    await user.click(await screen.findByRole("option", { name: "Managed Stack (Isolated Docker)" }));
+    roleSection = liveSection.querySelector("[data-role-credentials-section]") as HTMLDetailsElement;
+    await user.click(within(roleSection).getByText("Test role credentials (optional)"));
+    expect(within(roleSection).getByLabelText("admin username")).toHaveValue("");
+    expect(within(roleSection).getByLabelText("admin password")).toHaveValue("");
+
+    // Switching project clears typed credentials and error immediately and never submits them
+    await user.type(within(roleSection).getByLabelText("admin username"), "proj1_admin");
+    await user.type(within(roleSection).getByLabelText("user_a username"), "proj1_alice");
+    await user.type(within(roleSection).getByLabelText("user_a password"), "Proj1!Secret#3");
+    await user.click(screen.getByRole("button", { name: "Create and start audit" }));
+    expect(within(roleSection).getByRole("alert")).toBeVisible();
+
+    await user.click(screen.getByRole("combobox", { name: "Project" }));
+    await user.click(await screen.findByRole("option", { name: "BillingAPI" }));
+    await screen.findByText("develop");
+    expect(within(roleSection).getByLabelText("admin username")).toHaveValue("");
+    expect(within(roleSection).getByLabelText("user_a username")).toHaveValue("");
+    expect(within(roleSection).getByLabelText("user_a password")).toHaveValue("");
+    expect(within(roleSection).queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Create and start audit" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].project_id).toBe("proj-v16-other");
+    expect(save.mock.calls[0][0].live_verification).toEqual({
+      mode: "managed_stack",
+      trigger_severities: ["critical", "high"],
+      allow_dependency_cache: false,
+    });
+    expect(save.mock.calls[0][0].live_verification).not.toHaveProperty("role_credentials");
+  });
 });
 
 describe("VerificationPacketCard — v16 role_credentials & configured_roles", () => {
