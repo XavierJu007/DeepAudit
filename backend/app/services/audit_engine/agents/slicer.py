@@ -331,6 +331,8 @@ class RiskWeightedSlicer:
         signal_groups = defaultdict(lambda: defaultdict(list))
         priority = {}
         severity = defaultdict(int)
+        truth_signal_p0_files: set[str] = set()
+        truth_signal_p1_files: set[str] = set()
         for signal in signals:
             path = signal.file_path
             if _is_skippable(path):
@@ -339,18 +341,30 @@ class RiskWeightedSlicer:
             signal_groups[_module(path), signal.cwe_id or signal.rule_id][path].append(
                 signal.signal_id
             )
+            sev_lower = signal.severity.lower()
             severity[path] = max(
                 severity[path],
-                {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(signal.severity.lower(), 0),
+                {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(sev_lower, 0),
             )
-            if signal.signal_id in p0_signals or signal.severity.lower() in {"critical", "high"}:
+            is_template_signal = PurePosixPath(path).suffix.lower() in _TEMPLATE_SUFFIXES
+            is_truth_cors = (
+                signal.rule_id.startswith("truth-") and (signal.cwe_id or "").upper() == "CWE-942"
+            )
+            if signal.signal_id in p0_signals or sev_lower in {"critical", "high"}:
                 priority[signal.signal_id] = "P0"
+                if is_truth_cors:
+                    truth_signal_p0_files.add(path)
+            elif (
+                sev_lower == "medium"
+                or path in interpolated_mappers
+                or is_template_signal
+                or is_truth_cors
+            ):
+                priority[signal.signal_id] = "P1"
+                if is_truth_cors:
+                    truth_signal_p1_files.add(path)
             else:
-                priority[signal.signal_id] = (
-                    "P1"
-                    if signal.severity.lower() == "medium" or path in interpolated_mappers
-                    else "P2"
-                )
+                priority[signal.signal_id] = "P2"
 
         entries = defaultdict(list)
         entry_groups = defaultdict(set)
@@ -406,7 +420,8 @@ class RiskWeightedSlicer:
         recon_p0, recon_p1, recon_hints = _recon_priorities(
             recon_model, valid_recon_files if recon_model is not None else indexed
         )
-        p0_boost_files = recon_p0 | truth_files
+        p0_boost_files = recon_p0 | truth_files | truth_signal_p0_files
+        p1_boost_files = recon_p1 | truth_signal_p1_files
         for path, hints in recon_hints.items():
             existing_hints = set(entries[path])
             for hint in hints:
@@ -423,7 +438,7 @@ class RiskWeightedSlicer:
                         slice_id=slice_id or _key(kind, title, *files),
                         slice_type=kind,
                         title=title,
-                        priority=_boost_rank(rank, files, p0_boost_files, recon_p1),
+                        priority=_boost_rank(rank, files, p0_boost_files, p1_boost_files),
                         target_files=files,
                         entry_points=sorted(set(hints)),
                     )
@@ -441,7 +456,7 @@ class RiskWeightedSlicer:
                     continue
                 source = index.repo_root / path
                 if (
-                    path in indexed
+                    (path in indexed or path in template_signal_files)
                     and not _is_skippable(path)
                     and (path in required or not TEST_PATH.search(path))
                     and source.is_file()
@@ -603,7 +618,7 @@ class RiskWeightedSlicer:
                     if raw_prio not in {"P0", "P1"}:
                         conf = str(seed.get("confidence") or "").strip().lower()
                         raw_prio = "P0" if conf == "high" else "P1"
-                    rank = _boost_rank(raw_prio, sorted_files, p0_boost_files, recon_p1)
+                    rank = _boost_rank(raw_prio, sorted_files, p0_boost_files, p1_boost_files)
                     raw_title = str(seed.get("title") or "").strip() or (
                         f"{slice_type.replace('_', ' ').title()}: {sorted_files[0]}"
                     )
@@ -713,6 +728,8 @@ class RiskWeightedSlicer:
                     continue
                 item.target_files = sorted(new)
                 item.signal_ids = sorted({s for p in new for s in by_file[p]})
+                if item.signal_ids:
+                    item.priority = min(item.priority, *(priority[s] for s in item.signal_ids))
                 item.entry_points = sorted(
                     {*item.entry_points, *(e for p in new for e in entries[p])}
                 )
@@ -726,7 +743,7 @@ class RiskWeightedSlicer:
                 sig_ranks = [priority[s] for s in by_file[path]]
                 if path in p0_boost_files or "P0" in sig_ranks:
                     rank = "P0"
-                elif path in recon_p1 or path in entries or "P1" in sig_ranks:
+                elif path in p1_boost_files or path in entries or "P1" in sig_ranks:
                     rank = "P1"
                 else:
                     rank = "P2"
@@ -872,7 +889,7 @@ class RiskWeightedSlicer:
                     owner.entry_points = sorted(set(owner.entry_points).union(item.entry_points))
                 continue
             item.target_files = sorted(new)
-            item.priority = _boost_rank(item.priority, new, p0_boost_files, recon_p1)
+            item.priority = _boost_rank(item.priority, new, p0_boost_files, p1_boost_files)
             item.signal_ids = sorted({s for p in new for s in by_file[p]})
             item.entry_points = sorted({*item.entry_points, *(e for p in new for e in entries[p])})
             owners.update(dict.fromkeys(new, item))

@@ -23,9 +23,12 @@ import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
+
+if TYPE_CHECKING:
+    from .blackboard.models import SastSignal
 
 ConflictCode = Literal[
     "credential_mismatch",
@@ -2447,6 +2450,58 @@ def format_truth_prompt_digest(
     return "\n".join(result_lines)
 
 
+def emit_truth_sast_signals(truth_table: FrameworkTruthTable | None) -> list[SastSignal]:
+    """Emit deterministic high-confidence SastSignals from framework truth facts.
+
+    Converts every enabled permissive default wildcard CORS feature flag
+    (``*.cors.permissive_default``) into a ``CWE-942`` high-severity signal.
+    Imports ``SastSignal`` lazily to preserve the zero-cycle import invariant.
+    """
+    if truth_table is None or not truth_table.feature_flags:
+        return []
+
+    from .blackboard.models import SastSignal
+
+    signals: list[SastSignal] = []
+    for flag_key, info in sorted(truth_table.feature_flags.items()):
+        if not flag_key.endswith(".cors.permissive_default"):
+            continue
+        if not isinstance(info, dict) or not info.get("enabled"):
+            continue
+        file_path = str(info.get("file_path") or "").replace("\\", "/").strip()
+        if not file_path:
+            continue
+        line_start = max(1, int(info.get("line_start") or 1))
+        framework = str(info.get("framework") or flag_key.split(".", 1)[0]).strip()
+        detail = str(info.get("detail") or "").strip()
+        rule_id = f"truth-{flag_key}"
+        digest = hashlib.sha256(
+            f"framework_truth:{rule_id}:{file_path}:{line_start}".encode()
+        ).hexdigest()[:16]
+        detail_suffix = f" ({detail})" if detail else ""
+        message = (
+            f"Permissive default wildcard CORS misconfiguration ({flag_key}) enables "
+            f"AllowOrigins=['*'] in {framework}{detail_suffix} (CWE-942). "
+            "Restrict allowed origins to an explicit allowlist."
+        )
+        signals.append(
+            SastSignal(
+                signal_id=f"truth-{digest}",
+                tool_name="framework_truth",
+                rule_id=rule_id,
+                cwe_id="CWE-942",
+                severity="high",
+                file_path=file_path,
+                line_start=line_start,
+                line_end=line_start,
+                message=message,
+                snippet=detail[:_MAX_SNIPPET_CHARS],
+                cluster_key=f"CWE-942:{file_path}",
+            )
+        )
+    return signals
+
+
 __all__ = [
     "ConfigFact",
     "FilterRule",
@@ -2454,6 +2509,7 @@ __all__ = [
     "SqlBindingSite",
     "TruthConflict",
     "check_finding_against_truth",
+    "emit_truth_sast_signals",
     "extract_framework_truth",
     "format_truth_prompt_digest",
 ]

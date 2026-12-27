@@ -154,6 +154,32 @@ _SCHEME_ALLOWLIST_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _HEADLESS_GUARD_LOOKBACK_LINES = 25
+_FILE_URI_DENYLIST_META: dict[str, Any] = {
+    "pattern_id": "incomplete-file-uri-denylist",
+    "title": "Incomplete file:// URL denylist instead of HTTP(S) scheme allowlist",
+    "title_zh": "不完整的 file:// URL 黑名单校验（应使用严格 HTTP/HTTPS 协议白名单）",
+    "cwe_id": "CWE-22",
+    "severity": "high",
+    "category": "path_traversal",
+    "remediation": (
+        "Replace literal file:// regex or prefix denylists with a strict parsed URL scheme "
+        "allowlist permitting only {'http', 'https'} after stripping whitespace and expanding "
+        "templates; denylists for ^file:// are bypassed by file:/, casing, whitespace, "
+        "template rendering, or wrapper schemes like source:file://."
+    ),
+}
+_FILE_URI_DENYLIST_RE = re.compile(
+    r"""
+    (?:
+        \b(?:re\.(?:search|match|fullmatch|compile)|RegExp|regexp\.(?:MustCompile|Compile|MatchString))
+            \s*\(\s*(?:[rRbBuU]{1,2})?['"`]\^(?:\\s[*+])?file://
+      | /\^(?:\\s[*+])?file:\\/\\//
+      | \.(?:startswith|startsWith|HasPrefix)\s*\([^)\n]{0,120}['"`]file://
+      | \bstrings\.HasPrefix\s*\([^;\n]{0,120}['"`]file://
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 _MAX_CODE_FILE_BYTES = 512 * 1024
 _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 _MAX_SNIPPET_CHARS = 240
@@ -574,13 +600,25 @@ def scan_code_with_offline_db(
                             }
                         )
 
-        # 3. Built-in headless browser navigation check for missing HTTP(S) scheme allowlists.
+        # 3. Built-in headless browser navigation and incomplete file:// denylist checks.
         if lang in _HEADLESS_BROWSER_LANGS:
             for lineno, line in enumerate(lines, start=1):
                 if _is_single_line_comment(lang, line):
                     continue
                 dedup_key = (rel_posix, lineno, _HEADLESS_NAV_META["cwe_id"])
                 if dedup_key in seen_cwe:
+                    continue
+                if _FILE_URI_DENYLIST_RE.search(line) and not _SCHEME_ALLOWLIST_RE.search(line):
+                    seen_cwe.add(dedup_key)
+                    hits.append(
+                        {
+                            **_FILE_URI_DENYLIST_META,
+                            "file_path": rel_posix,
+                            "line": lineno,
+                            "snippet": redact_secret_text(line.strip())[:_MAX_SNIPPET_CHARS],
+                            "engine": "regex",
+                        }
+                    )
                     continue
                 for nav_m in _HEADLESS_NAV_RE.finditer(line):
                     if _FUNC_DEF_PREFIX_RE.search(line[: nav_m.start()]):
