@@ -2517,12 +2517,14 @@ def _harvest_session_from_step(
 
 _PATCH_VERIFY_MODE_RULE = (
     "PATCH VERIFICATION MODE: The live target is a PATCHED build of a previously confirmed "
-    "vulnerability. If sending the exploit payload (including Stage-1 of a second-order chain "
-    "such as saving/uploading a malicious filename, SQL payload, or XSS payload) is now rejected "
-    "with HTTP 400/403/422 validation or sanitization errors, or sanitized/neutralized in output, "
-    "submit 'unreproducible_likely_fp' citing the exact HTTP response proving the patch blocked "
-    "it. Reserve 'report_incomplete' ONLY for missing authentication (HTTP 401) or missing "
-    "endpoint (HTTP 404) preventing you from reaching the target."
+    "vulnerability. Submit 'unreproducible_likely_fp' ONLY when sending the exploit payload "
+    "(including Stage-1 of a second-order chain such as saving/uploading a malicious filename, "
+    "SQL payload, or XSS payload) on the exact same endpoint, HTTP method, and role receives a "
+    "payload-specific validation or sanitization rejection (HTTP 400/403/422) or sanitized/"
+    "neutralized output, citing the exact HTTP response proving the patch blocked it. Do NOT "
+    "treat unrelated malformed JSON, CSRF errors, rate limiting (HTTP 429), missing "
+    "authentication (HTTP 401), or missing endpoint (HTTP 404) as proof of a patch — submit "
+    "'report_incomplete' instead when those prevent verifying the exploit payload."
 )
 
 

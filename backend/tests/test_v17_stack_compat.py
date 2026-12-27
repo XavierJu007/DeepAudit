@@ -306,9 +306,10 @@ def test_start_go_app_copies_binary_to_writable_run_dir_keeping_bin_ro(tmp_path:
         "mkdir -p /var/tmp/run /tmp/data /tmp/exports /tmp/artifacts && "
         "cp /opt/sl-bin/bin/server /var/tmp/run/server && "
         "chmod 0555 /var/tmp/run/server && "
-        "cd /var/tmp/run && "
         "exec /var/tmp/run/server",
     ]
+    assert "cd /var/tmp/run" not in app_kw["command"][2]
+    assert app_kw["working_dir"] == "/workspace"
     assert "exec" in app_kw["tmpfs"]["/var/tmp"]
     bin_mounts = [m for m in app_kw["mounts"] if m["Target"] == "/opt/sl-bin"]
     assert len(bin_mounts) == 1 and bin_mounts[0]["ReadOnly"] is True

@@ -3178,7 +3178,6 @@ class ManagedLiveStack:
                 "mkdir -p /var/tmp/run /tmp/data /tmp/exports /tmp/artifacts && "
                 "cp /opt/sl-bin/bin/server /var/tmp/run/server && "
                 "chmod 0555 /var/tmp/run/server && "
-                "cd /var/tmp/run && "
                 "exec /var/tmp/run/server",
             ]
         else:
