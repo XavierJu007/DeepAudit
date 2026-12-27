@@ -37,6 +37,8 @@ import {
   type BlindReproResult,
   type BlindReproduceRequest,
   type PatchVerificationOutcome,
+  type RoleCredentialsMap,
+  type RoleCredentialSlot,
 } from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { cn, copyToClipboard } from "@/shared/utils/utils";
@@ -311,6 +313,8 @@ export interface VerificationPacketCardProps {
   finding: AgentFinding;
   taskId?: string;
   legacy?: boolean;
+  configuredRoles?: Array<RoleCredentialSlot | string> | null;
+  hasRoleCredentials?: boolean;
   onOpenSource?: (loc: SourceLocationTarget) => void;
   onSlicesExpanded?: () => void;
   onFindingUpdated?: (updated: AgentFinding) => void;
@@ -320,6 +324,68 @@ interface CredEntry {
   id: string;
   key: string;
   value: string;
+}
+
+const ROLE_SLOTS: readonly RoleCredentialSlot[] = ["admin", "user_a", "user_b"];
+
+type RoleCredentialInputs = Record<RoleCredentialSlot, { username: string; password: string }>;
+
+function emptyRoleCredentialInputs(): RoleCredentialInputs {
+  return {
+    admin: { username: "", password: "" },
+    user_a: { username: "", password: "" },
+    user_b: { username: "", password: "" },
+  };
+}
+
+function buildRoleCredentialsPayload(
+  inputs: RoleCredentialInputs,
+): { payload?: RoleCredentialsMap; incompleteRole?: RoleCredentialSlot } {
+  const result: RoleCredentialsMap = {};
+  for (const role of ROLE_SLOTS) {
+    const username = inputs[role].username.trim();
+    const password = inputs[role].password;
+    if (!username && !password) continue;
+    if (!username || !password) return { incompleteRole: role };
+    result[role] = { username, password };
+  }
+  return Object.keys(result).length > 0 ? { payload: result } : {};
+}
+
+function normalizeConfiguredRoles(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function ConfiguredRolesLabel({
+  configuredRoles,
+  hasRoleCredentials,
+}: {
+  configuredRoles?: unknown;
+  hasRoleCredentials?: boolean;
+}) {
+  const { t: translate } = useTranslation();
+  const roles = normalizeConfiguredRoles(configuredRoles);
+  if (roles.length === 0 && !hasRoleCredentials) return null;
+  return (
+    <p
+      data-configured-roles=""
+      className="font-mono text-[11px] text-muted-foreground"
+    >
+      {roles.length > 0
+        ? translate("agent:liveVerifyRoleCredsConfigured", { roles: roles.join(", ") })
+        : translate("agent:liveVerifyRoleCredsConfiguredHidden")}
+    </p>
+  );
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -501,6 +567,11 @@ function BlindReproSummaryBlock({ result }: { result: BlindReproResult }) {
         </p>
       )}
 
+      <ConfiguredRolesLabel
+        configuredRoles={result.configured_roles}
+        hasRoleCredentials={result.has_role_credentials}
+      />
+
       {errorText && (
         <p role="alert" className="break-words [overflow-wrap:anywhere] font-mono text-[11px] text-severity-critical">
           {errorText}
@@ -628,12 +699,16 @@ function BlindReproduceDialog({
   onOpenChange,
   taskId,
   finding,
+  configuredRoles,
+  hasRoleCredentials,
   onCompleted,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   taskId: string;
   finding: AgentFinding;
+  configuredRoles?: Array<RoleCredentialSlot | string> | null;
+  hasRoleCredentials?: boolean;
   onCompleted: (updated: AgentFinding) => void;
 }) {
   const { t: translate } = useTranslation();
@@ -643,6 +718,7 @@ function BlindReproduceDialog({
   const [allowDepCache, setAllowDepCache] = useState(false);
   const [enableEnrichment, setEnableEnrichment] = useState(true);
   const [credRows, setCredRows] = useState<CredEntry[]>([]);
+  const [roleCreds, setRoleCreds] = useState<RoleCredentialInputs>(emptyRoleCredentialInputs);
   const [credSeq, setCredSeq] = useState(0);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
@@ -654,6 +730,7 @@ function BlindReproduceDialog({
   function handleOpenChange(next: boolean) {
     if (!next) {
       setCredRows([]);
+      setRoleCreds(emptyRoleCredentialInputs());
       setError("");
     }
     onOpenChange(next);
@@ -664,9 +741,18 @@ function BlindReproduceDialog({
     if (running) return;
     setError("");
 
+    const builtRoles = buildRoleCredentialsPayload(roleCreds);
+    if (builtRoles.incompleteRole) {
+      setError(
+        translate("agent:liveVerifyRoleCredsIncomplete", { role: builtRoles.incompleteRole }),
+      );
+      return;
+    }
+
     const payload: BlindReproduceRequest = {
       mode,
       enable_enrichment_retry: enableEnrichment,
+      ...(builtRoles.payload ? { role_credentials: builtRoles.payload } : {}),
     };
 
     if (mode === "external_staging") {
@@ -689,6 +775,7 @@ function BlindReproduceDialog({
       payload.allow_dependency_cache = allowDepCache;
     }
 
+    setRoleCreds(emptyRoleCredentialInputs());
     setRunning(true);
     try {
       const res = await blindReproduceAgentFinding(taskId, finding.id, payload);
@@ -909,6 +996,78 @@ function BlindReproduceDialog({
               </div>
             )}
 
+            <details
+              data-role-credentials-section=""
+              className="border-t border-border/50 pt-2.5"
+            >
+              <summary className="flex cursor-pointer items-center justify-between gap-2 font-mono text-xs text-muted-foreground hover:text-foreground">
+                <span>{translate("agent:liveVerifyRoleCredsTitle")}</span>
+                {(() => {
+                  const filledCount = ROLE_SLOTS.filter(
+                    (role) => roleCreds[role].username.trim() || roleCreds[role].password,
+                  ).length;
+                  return filledCount > 0 ? (
+                    <span className="font-normal tabular-nums text-muted-foreground">
+                      {translate("agent:liveVerifyRoleCredsCount", { count: filledCount })}
+                    </span>
+                  ) : null;
+                })()}
+              </summary>
+              <div className="mt-2.5 space-y-2">
+                <ConfiguredRolesLabel
+                  configuredRoles={configuredRoles}
+                  hasRoleCredentials={hasRoleCredentials}
+                />
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {translate("agent:liveVerifyRoleCredsHint")}
+                </p>
+                <div className="divide-y divide-border/50 border-y border-border/50">
+                  {ROLE_SLOTS.map((role) => (
+                    <div
+                      key={role}
+                      className="grid grid-cols-1 items-center gap-2 py-2 sm:grid-cols-[4.5rem_1fr_1fr]"
+                    >
+                      <span className="font-mono text-xs text-foreground">{role}</span>
+                      <Input
+                        type="text"
+                        value={roleCreds[role].username}
+                        disabled={running}
+                        autoComplete="off"
+                        aria-label={translate("agent:liveVerifyRoleCredsUsernameAria", { role })}
+                        placeholder={translate("agent:liveVerifyRoleCredsUsernamePlaceholder")}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setRoleCreds((prev) => ({
+                            ...prev,
+                            [role]: { ...prev[role], username: value },
+                          }));
+                          if (error) setError("");
+                        }}
+                        className="h-8 cyber-input font-mono text-xs"
+                      />
+                      <Input
+                        type="password"
+                        value={roleCreds[role].password}
+                        disabled={running}
+                        autoComplete="off"
+                        aria-label={translate("agent:liveVerifyRoleCredsPasswordAria", { role })}
+                        placeholder={translate("agent:liveVerifyRoleCredsPasswordPlaceholder")}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setRoleCreds((prev) => ({
+                            ...prev,
+                            [role]: { ...prev[role], password: value },
+                          }));
+                          if (error) setError("");
+                        }}
+                        className="h-8 cyber-input font-mono text-xs"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </details>
+
             <label className="flex cursor-pointer items-start gap-2.5 border-t border-border/50 pt-3 text-xs text-muted-foreground">
               <ChoiceIndicator
                 type="checkbox"
@@ -981,6 +1140,8 @@ export function VerificationPacketCard({
   finding,
   taskId,
   legacy = false,
+  configuredRoles,
+  hasRoleCredentials,
   onOpenSource,
   onSlicesExpanded,
   onFindingUpdated,
@@ -1016,6 +1177,15 @@ export function VerificationPacketCard({
   const isSandbox = isSandboxExecutedFinding(effectiveFinding);
   const artifact = effectiveFinding.verification_artifact ?? null;
   const blindRepro = effectiveFinding.blind_repro ?? null;
+  const effectiveConfiguredRoles = normalizeConfiguredRoles(
+    configuredRoles ?? blindRepro?.configured_roles,
+  );
+  const effectiveHasRoleCredentials = Boolean(
+    hasRoleCredentials ?? blindRepro?.has_role_credentials ?? effectiveConfiguredRoles.length > 0,
+  );
+  const showCardConfiguredRoles = Boolean(
+    !blindRepro && (effectiveConfiguredRoles.length > 0 || effectiveHasRoleCredentials),
+  );
   const provenance = artifact?.sandbox_provenance ?? null;
   const evidenceRefs = Array.isArray(artifact?.evidence_refs)
     ? artifact.evidence_refs.filter((ref): ref is string => typeof ref === "string" && ref.trim().length > 0)
@@ -1048,6 +1218,7 @@ export function VerificationPacketCard({
       artifact ||
       blindRepro ||
       patchOutcome ||
+      showCardConfiguredRoles ||
       (!legacy && confirmationState !== "rejected_fp") ||
       isLiveVerified ||
       isUnreproducible ||
@@ -1405,6 +1576,12 @@ export function VerificationPacketCard({
 
       {/* Live blind reproduction summary & collapsible sanitized HTTP transcript */}
       {blindRepro && <BlindReproSummaryBlock result={blindRepro} />}
+      {showCardConfiguredRoles && (
+        <ConfiguredRolesLabel
+          configuredRoles={effectiveConfiguredRoles}
+          hasRoleCredentials={effectiveHasRoleCredentials}
+        />
+      )}
 
       {/* v14 Automated Sandbox Patch Verification strip */}
       {patchOutcome && (() => {
@@ -1547,6 +1724,8 @@ export function VerificationPacketCard({
           onOpenChange={setBlindReproOpen}
           taskId={effectiveTaskId}
           finding={effectiveFinding}
+          configuredRoles={effectiveConfiguredRoles}
+          hasRoleCredentials={effectiveHasRoleCredentials}
           onCompleted={(updated) => {
             setLiveOverride(updated);
             onFindingUpdated?.(updated);

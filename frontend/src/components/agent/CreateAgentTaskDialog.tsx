@@ -29,6 +29,8 @@ import {
   type EngineMode,
   type LiveVerificationConfig,
   type LiveVerificationMode,
+  type RoleCredentialsMap,
+  type RoleCredentialSlot,
 } from "@/shared/api/agentTasks";
 import { isRepositoryProject } from "@/shared/utils/projectUtils";
 import { useAuth } from "@/shared/context/AuthContext";
@@ -42,6 +44,32 @@ interface CredentialRow {
   id: string;
   key: string;
   value: string;
+}
+
+const ROLE_SLOTS: readonly RoleCredentialSlot[] = ["admin", "user_a", "user_b"];
+
+type RoleCredentialInputs = Record<RoleCredentialSlot, { username: string; password: string }>;
+
+function emptyRoleCredentialInputs(): RoleCredentialInputs {
+  return {
+    admin: { username: "", password: "" },
+    user_a: { username: "", password: "" },
+    user_b: { username: "", password: "" },
+  };
+}
+
+function buildRoleCredentialsPayload(
+  inputs: RoleCredentialInputs,
+): { payload?: RoleCredentialsMap; incompleteRole?: RoleCredentialSlot } {
+  const result: RoleCredentialsMap = {};
+  for (const role of ROLE_SLOTS) {
+    const username = inputs[role].username.trim();
+    const password = inputs[role].password;
+    if (!username && !password) continue;
+    if (!username || !password) return { incompleteRole: role };
+    result[role] = { username, password };
+  }
+  return Object.keys(result).length > 0 ? { payload: result } : {};
 }
 
 function isValidHttpBaseUrl(raw: string): boolean {
@@ -110,6 +138,8 @@ function Configuration({
   const [liveTriggerScope, setLiveTriggerScope] = useState<"critical_high" | "all_active">("critical_high");
   const [allowDependencyCache, setAllowDependencyCache] = useState(false);
   const [credentialRows, setCredentialRows] = useState<CredentialRow[]>([]);
+  const [roleCreds, setRoleCreds] = useState<RoleCredentialInputs>(emptyRoleCredentialInputs);
+  const [roleCredsError, setRoleCredsError] = useState("");
   const credSeqRef = useRef(0);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
   const [promptTemplateId, setPromptTemplateId] = useState("");
@@ -176,6 +206,15 @@ function Configuration({
         liveTriggerScope === "all_active"
           ? ["critical", "high", "medium", "low"]
           : ["critical", "high"];
+      const builtRoles = buildRoleCredentialsPayload(roleCreds);
+      if (builtRoles.incompleteRole) {
+        const msg = translate("agent:liveVerifyRoleCredsIncomplete", {
+          role: builtRoles.incompleteRole,
+        });
+        setRoleCredsError(msg);
+        toast.error(msg);
+        return;
+      }
       if (liveMode === "external_staging") {
         const trimmedUrl = stagingUrl.trim();
         if (!isValidHttpBaseUrl(trimmedUrl)) {
@@ -195,16 +234,20 @@ function Configuration({
           allow_private_staging: allowPrivateStaging,
           trigger_severities: triggerSeverities,
           ...(Object.keys(cleanedCreds).length > 0 ? { staging_credentials: cleanedCreds } : {}),
+          ...(builtRoles.payload ? { role_credentials: builtRoles.payload } : {}),
         };
       } else {
         liveVerificationPayload = {
           mode: "managed_stack",
           trigger_severities: triggerSeverities,
           allow_dependency_cache: allowDependencyCache,
+          ...(builtRoles.payload ? { role_credentials: builtRoles.payload } : {}),
         };
       }
     }
     setStagingUrlError("");
+    setRoleCredsError("");
+    setRoleCreds(emptyRoleCredentialInputs());
     setSaving(true);
     try {
       if (!repo && canManageSource && replacement) {
@@ -598,40 +641,125 @@ function Configuration({
             )}
 
             {liveMode !== "disabled" && (
-              <div className="space-y-1.5 border-t border-border/50 pt-2.5">
-                <span className="block font-mono text-xs text-muted-foreground">
-                  {translate("agent:liveVerifyTriggerSeveritiesLabel")}
-                </span>
-                <div role="radiogroup" aria-label={translate("agent:liveVerifyTriggerSeveritiesLabel")} className="flex flex-wrap gap-4">
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                    <ChoiceIndicator
-                      type="radio"
-                      name="live-verify-trigger-scope"
-                      checked={liveTriggerScope === "critical_high"}
-                      disabled={saving}
-                      onChange={() => setLiveTriggerScope("critical_high")}
-                    />
-                    <span>{translate("agent:liveVerifyTriggerCriticalHigh")}</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                    <ChoiceIndicator
-                      type="radio"
-                      name="live-verify-trigger-scope"
-                      checked={liveTriggerScope === "all_active"}
-                      disabled={saving}
-                      onChange={() => setLiveTriggerScope("all_active")}
-                    />
-                    <span>{translate("agent:liveVerifyTriggerAllActive")}</span>
-                  </label>
+              <>
+                <details
+                  data-role-credentials-section=""
+                  className="border-t border-border/50 pt-2.5"
+                >
+                  <summary className="flex cursor-pointer items-center justify-between gap-2 font-mono text-xs text-muted-foreground hover:text-foreground">
+                    <span>{translate("agent:liveVerifyRoleCredsTitle")}</span>
+                    {(() => {
+                      const filledCount = ROLE_SLOTS.filter(
+                        role => roleCreds[role].username.trim() || roleCreds[role].password,
+                      ).length;
+                      return filledCount > 0 ? (
+                        <span className="font-normal tabular-nums text-muted-foreground">
+                          {translate("agent:liveVerifyRoleCredsCount", { count: filledCount })}
+                        </span>
+                      ) : null;
+                    })()}
+                  </summary>
+                  <div className="mt-2.5 space-y-2">
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {translate("agent:liveVerifyRoleCredsHint")}
+                    </p>
+                    <div className="divide-y divide-border/50 border-y border-border/50">
+                      {ROLE_SLOTS.map(role => (
+                        <div
+                          key={role}
+                          className="grid grid-cols-1 items-center gap-2 py-2 sm:grid-cols-[4.5rem_1fr_1fr]"
+                        >
+                          <span className="font-mono text-xs text-foreground">{role}</span>
+                          <Input
+                            type="text"
+                            value={roleCreds[role].username}
+                            disabled={saving}
+                            autoComplete="off"
+                            aria-label={translate("agent:liveVerifyRoleCredsUsernameAria", { role })}
+                            placeholder={translate("agent:liveVerifyRoleCredsUsernamePlaceholder")}
+                            onChange={e => {
+                              const value = e.target.value;
+                              setRoleCreds(prev => ({
+                                ...prev,
+                                [role]: { ...prev[role], username: value },
+                              }));
+                              if (roleCredsError) setRoleCredsError("");
+                            }}
+                            className="h-8 cyber-input font-mono text-xs"
+                          />
+                          <Input
+                            type="password"
+                            value={roleCreds[role].password}
+                            disabled={saving}
+                            autoComplete="off"
+                            aria-label={translate("agent:liveVerifyRoleCredsPasswordAria", { role })}
+                            placeholder={translate("agent:liveVerifyRoleCredsPasswordPlaceholder")}
+                            onChange={e => {
+                              const value = e.target.value;
+                              setRoleCreds(prev => ({
+                                ...prev,
+                                [role]: { ...prev[role], password: value },
+                              }));
+                              if (roleCredsError) setRoleCredsError("");
+                            }}
+                            className="h-8 cyber-input font-mono text-xs"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    {roleCredsError && (
+                      <p role="alert" className="text-xs text-severity-critical">
+                        {roleCredsError}
+                      </p>
+                    )}
+                  </div>
+                </details>
+
+                <div className="space-y-1.5 border-t border-border/50 pt-2.5">
+                  <span className="block font-mono text-xs text-muted-foreground">
+                    {translate("agent:liveVerifyTriggerSeveritiesLabel")}
+                  </span>
+                  <div role="radiogroup" aria-label={translate("agent:liveVerifyTriggerSeveritiesLabel")} className="flex flex-wrap gap-4">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                      <ChoiceIndicator
+                        type="radio"
+                        name="live-verify-trigger-scope"
+                        checked={liveTriggerScope === "critical_high"}
+                        disabled={saving}
+                        onChange={() => setLiveTriggerScope("critical_high")}
+                      />
+                      <span>{translate("agent:liveVerifyTriggerCriticalHigh")}</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                      <ChoiceIndicator
+                        type="radio"
+                        name="live-verify-trigger-scope"
+                        checked={liveTriggerScope === "all_active"}
+                        disabled={saving}
+                        onChange={() => setLiveTriggerScope("all_active")}
+                      />
+                      <span>{translate("agent:liveVerifyTriggerAllActive")}</span>
+                    </label>
+                  </div>
                 </div>
-              </div>
+              </>
             )}
           </div>
         </details>
       </div>
 
       <DialogFooter className="cyber-dialog-footer items-center bg-muted px-5 py-3">
-        <Button type="button" size="sm" variant="ghost" className="font-mono text-muted-foreground hover:text-foreground" onClick={close}>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="font-mono text-muted-foreground hover:text-foreground"
+          onClick={() => {
+            setRoleCreds(emptyRoleCredentialInputs());
+            setRoleCredsError("");
+            close();
+          }}
+        >
           {translate("common:close")}
         </Button>
         <Button type="submit" size="sm" className="cyber-btn-primary font-mono font-bold" disabled={saving || !project || !sourceReady}>
