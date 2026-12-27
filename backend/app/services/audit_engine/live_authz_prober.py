@@ -131,6 +131,7 @@ _STRONG_DENIAL_MSG_RE = re.compile(
 _AUTH_ERROR_CODES: frozenset[Any] = frozenset(
     {401, 403, "401", "403", "UNAUTHORIZED", "FORBIDDEN", "UNAUTHENTICATED"}
 )
+_NON_AUTH_ERROR_HTTP_STATUSES: frozenset[int] = frozenset({400, 405, 409, 422, 500, 502, 503})
 _BUSINESS_ERROR_CODES: frozenset[Any] = frozenset(
     {
         400,
@@ -158,7 +159,10 @@ _BUSINESS_ERROR_MSG_RE = re.compile(
     re.IGNORECASE,
 )
 _SELF_PROFILE_PATH_RE = re.compile(r"(?:^|/)(?:profile|me|self|my)(?:/|$)", re.IGNORECASE)
-_SELF_PROFILE_ADMIN_EXCLUDE_RE = re.compile(r"(?:admin|role|perm|config)", re.IGNORECASE)
+_SELF_PROFILE_ADMIN_EXCLUDE_RE = re.compile(
+    r"(?:admin|role|perm|config|manage|internal|super|settings|users|export|impersonate|audit)",
+    re.IGNORECASE,
+)
 _PRIVILEGED_PATH_RE = re.compile(
     r"(?:^|/)(?:admin|manage|system|internal|super|roles?|permissions?|audit[-_]?logs?|"
     r"settings?|config|druid|actuator|monitor)(?:/|$)",
@@ -856,19 +860,26 @@ def _is_business_error_or_validation_failure(resp: Mapping[str, Any]) -> bool:
         return False
     if parsed.get("success") is False or parsed.get("ok") is False:
         return True
-    code = None
-    for key in ("code", "status", "errcode", "error_code"):
-        if key in parsed and parsed[key] is not None:
-            code = parsed[key]
-            break
-    if code in _BUSINESS_ERROR_CODES:
-        return True
     msg_parts = [
         str(parsed[k])
         for k in ("msg", "message", "error", "detail")
         if isinstance(parsed.get(k), str) and parsed[k].strip()
     ]
     combined_msg = " ".join(msg_parts)
+    code = None
+    code_key = None
+    for key in ("code", "status", "errcode", "error_code"):
+        if key in parsed and parsed[key] is not None:
+            code = parsed[key]
+            code_key = key
+            break
+    has_envelope_field = bool(
+        combined_msg or any(parsed.get(k) is not None for k in ("code", "errcode", "error_code"))
+    )
+    if code in _BUSINESS_ERROR_CODES and (code_key != "status" or has_envelope_field):
+        return True
+    if not isinstance(code, bool) and code in {0, 200, "0", "200"}:
+        return False
     return bool(combined_msg and _BUSINESS_ERROR_MSG_RE.search(combined_msg))
 
 
@@ -917,14 +928,14 @@ def _is_intentionally_public_route(route: Mapping[str, Any], path: str) -> bool:
 
 
 def _is_privileged_route(route: Mapping[str, Any], path: str) -> bool:
-    if _SELF_PROFILE_PATH_RE.search(path) and not _SELF_PROFILE_ADMIN_EXCLUDE_RE.search(path):
-        return False
-    if _PRIVILEGED_PATH_RE.search(path):
-        return True
     if route.get("guard_status") == "explicit_authz":
         guards = " ".join(str(g) for g in (route.get("guards") or []))
         if _PRIVILEGED_GUARD_RE.search(guards):
             return True
+    if _SELF_PROFILE_PATH_RE.search(path) and not _SELF_PROFILE_ADMIN_EXCLUDE_RE.search(path):
+        return False
+    if _PRIVILEGED_PATH_RE.search(path):
+        return True
     return False
 
 
@@ -1287,6 +1298,17 @@ def probe_live_authz_matrix(
                 reason = (
                     "Dynamic resource route returned accessible responses to both user_a and "
                     "user_b without definitive ownership proof"
+                )
+                evidence = [steps[r] for r in roles_to_probe]
+            elif unauth_guarded and any(
+                not steps[r]["guarded"]
+                and int(raw_resps[r].get("status_code", 0) or 0) in _NON_AUTH_ERROR_HTTP_STATUSES
+                for r in low_priv_roles
+            ):
+                verdict = "inconclusive"
+                reason = (
+                    "Unauthenticated access was blocked, but authenticated probe returned a "
+                    "non-auth HTTP error before authorization could be verified"
                 )
                 evidence = [steps[r] for r in roles_to_probe]
             elif (

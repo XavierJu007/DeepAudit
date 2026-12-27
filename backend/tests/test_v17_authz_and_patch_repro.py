@@ -79,7 +79,8 @@ def _role_for_headers(headers: dict[str, str] | None, jar: MultiRoleSessionJar) 
         '{"code":409,"msg":"conflict"}',
         '{"success":false,"data":null}',
         '{"ok":false}',
-        '{"code":0,"msg":"参数错误"}',
+        '{"code":0,"success":false,"msg":"参数错误"}',
+        '{"code":false,"msg":"参数错误"}',
         '{"msg":"Invalid parameter value"}',
         '{"message":"Missing required field"}',
     ],
@@ -103,6 +104,10 @@ def test_business_error_responses_rejected_as_inaccessible(body: str) -> None:
         '{"ok":true}',
         '{"success":true,"data":{"id":42}}',
         '{"code":200,"data":[{"note":"not found in cache"}]}',
+        '{"code":200,"msg":"User not found"}',
+        '{"code":0,"msg":"参数错误"}',
+        '{"code":"200","msg":"not found"}',
+        '{"id":1,"status":500}',
     ],
 )
 def test_genuine_success_responses_remain_accessible(body: str) -> None:
@@ -228,11 +233,13 @@ def test_probe_matrix_ruoyi_code_500_validation_becomes_inconclusive() -> None:
         ("/system/user/profile/update", False),
         ("/system/user/profile/resetPwd", False),
         ("/system/user/profile/updateAvatar", False),
-        ("/api/me/settings", False),
         ("/api/self/account", False),
         ("/api/my/tokens", False),
         ("/system/user/add", True),
         ("/system/admin/profile", True),
+        ("/manage/my/users", True),
+        ("/system/profile/settings", True),
+        ("/api/me/settings", True),
         ("/system/role/profile", True),
         ("/system/perm/me", True),
         ("/system/permission/profile", True),
@@ -242,6 +249,94 @@ def test_probe_matrix_ruoyi_code_500_validation_becomes_inconclusive() -> None:
 def test_self_profile_route_privilege_classification(path: str, expected: bool) -> None:
     route = {"method": "POST", "path": path, "guard_status": "authenticated_only"}
     assert _is_privileged_route(route, path) is expected
+
+
+def test_explicit_admin_guard_overrides_self_profile_exemption() -> None:
+    admin_me = {
+        "method": "GET",
+        "path": "/me",
+        "guard_status": "explicit_authz",
+        "guards": ["@PreAuthorize(\"hasRole('ADMIN')\")"],
+    }
+    assert _is_privileged_route(admin_me, "/me") is True
+
+    jar = _make_jar()
+
+    def _transport(method, path, *, headers=None, cookies=None, json_body=None):
+        role = _role_for_headers(headers, jar)
+        if role == "unauth":
+            return {"status_code": 401, "headers": {}, "body_preview": ""}
+        return {
+            "status_code": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body_preview": '{"user":"admin","role":"ADMIN"}',
+        }
+
+    res = probe_live_authz_matrix([admin_me], _transport, jar)
+    assert res["summary"]["confirmed_vertical_privesc"] == 1
+    assert res["findings"][0]["path"] == "/me"
+
+
+@pytest.mark.parametrize("err_status", [400, 405, 409, 422, 500, 502, 503])
+def test_probe_matrix_non_auth_http_error_is_inconclusive(err_status: int) -> None:
+    jar = _make_jar()
+
+    def _transport(method, path, *, headers=None, cookies=None, json_body=None):
+        role = _role_for_headers(headers, jar)
+        if role == "unauth":
+            return {"status_code": 401, "headers": {}, "body_preview": ""}
+        return {"status_code": err_status, "headers": {}, "body_preview": "error"}
+
+    routes = [
+        {"method": "POST", "path": "/api/action", "guard_status": "authenticated_only"},
+        {"method": "GET", "path": "/api/orders/{id}", "guard_status": "authenticated_only"},
+    ]
+    res = probe_live_authz_matrix(routes, _transport, jar, allow_mutations=True)
+    by_path = {
+        rec["path"]: rec
+        for rec in (
+            res["findings"]
+            + res["guarded_routes"]
+            + res["skipped_routes"]
+            + res["inconclusive_routes"]
+        )
+    }
+    assert by_path["/api/action"]["verdict"] == "inconclusive"
+    assert by_path["/api/orders/{id}"]["verdict"] == "inconclusive"
+    assert res["summary"]["confirmed_guarded"] == 0
+
+
+def test_probe_matrix_guarded_http_500_denial_and_404_stay_guarded() -> None:
+    jar = _make_jar()
+
+    def _transport(method, path, *, headers=None, cookies=None, json_body=None):
+        role = _role_for_headers(headers, jar)
+        if role == "unauth":
+            return {"status_code": 401, "headers": {}, "body_preview": ""}
+        if path == "/api/denied500":
+            return {
+                "status_code": 500,
+                "headers": {"Content-Type": "application/json"},
+                "body_preview": '{"msg":"Access Denied"}',
+            }
+        return {"status_code": 404, "headers": {}, "body_preview": "not found"}
+
+    routes = [
+        {"method": "GET", "path": "/api/denied500", "guard_status": "authenticated_only"},
+        {"method": "GET", "path": "/api/missing_auth", "guard_status": "authenticated_only"},
+    ]
+    res = probe_live_authz_matrix(routes, _transport, jar)
+    by_path = {
+        rec["path"]: rec
+        for rec in (
+            res["findings"]
+            + res["guarded_routes"]
+            + res["skipped_routes"]
+            + res["inconclusive_routes"]
+        )
+    }
+    assert by_path["/api/denied500"]["verdict"] == "confirmed_guarded"
+    assert by_path["/api/missing_auth"]["verdict"] == "confirmed_guarded"
 
 
 def test_self_profile_routes_avoid_vertical_privesc_but_still_check_unauth_and_idor() -> None:
@@ -353,6 +448,14 @@ def test_patch_verify_mode_is_keyword_only_with_false_default() -> None:
         param = inspect.signature(fn).parameters["patch_verify_mode"]
         assert param.kind is inspect.Parameter.KEYWORD_ONLY
         assert param.default is False
+
+
+def test_patch_verify_mode_rule_requires_payload_specific_rejection() -> None:
+    assert "same endpoint, HTTP method, and role" in _PATCH_VERIFY_MODE_RULE
+    assert "payload-specific validation or sanitization rejection" in _PATCH_VERIFY_MODE_RULE
+    for excluded in ("malformed JSON", "CSRF", "429", "401", "404"):
+        assert excluded in _PATCH_VERIFY_MODE_RULE
+    assert "report_incomplete" in _PATCH_VERIFY_MODE_RULE
 
 
 @pytest.mark.asyncio
