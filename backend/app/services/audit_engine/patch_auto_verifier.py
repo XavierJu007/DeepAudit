@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,25 +136,35 @@ def _read_target_file_lines(copy_root: Path, rel_path: str) -> list[str]:
     return orig_lines
 
 
+def _normalize_space_change(line: str) -> str:
+    return re.sub(r"[ \t]+", " ", line.rstrip("\r"))
+
+
 def _anchor_hunk_lines(
     orig_lines: Sequence[str],
     old_lines: Sequence[str],
     *,
     search_floor: int,
     hint_old_start: int | None,
+    ignore_space_change: bool = False,
 ) -> int:
     if not old_lines:
         raise ValueError("Hunk has no context or removal lines to anchor")
     old_len = len(old_lines)
-    target_slice = list(old_lines)
-    max_start = len(orig_lines) - old_len
+    if ignore_space_change:
+        norm_orig = [_normalize_space_change(ln) for ln in orig_lines]
+        target_slice = [_normalize_space_change(ln) for ln in old_lines]
+    else:
+        norm_orig = list(orig_lines)
+        target_slice = list(old_lines)
+    max_start = len(norm_orig) - old_len
     if max_start < search_floor:
         raise ValueError("Hunk context does not match target file")
 
     matches = [
         pos
         for pos in range(search_floor, max_start + 1)
-        if list(orig_lines[pos : pos + old_len]) == target_slice
+        if norm_orig[pos : pos + old_len] == target_slice
     ]
     if not matches:
         raise ValueError("Hunk context does not match target file")
@@ -169,7 +180,12 @@ def _anchor_hunk_lines(
     return ranked[0]
 
 
-def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str) -> str:
+def _normalize_unified_diff_for_workspace(
+    copy_root: Path,
+    fix_diff: str,
+    *,
+    ignore_space_change: bool = False,
+) -> str:
     """Normalize LLM unified diffs against isolated workspace files while keeping all security checks.
 
     - Synthesizes ``diff --git a/<path> b/<path>`` when ``--- a/...`` + ``+++ b/...`` omit it.
@@ -352,6 +368,7 @@ def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str) -> str
                     old_lines,
                     search_floor=search_floor,
                     hint_old_start=hint_old_start,
+                    ignore_space_change=ignore_space_change,
                 )
                 old_start = match_idx + 1
                 new_start = (
@@ -579,6 +596,27 @@ def _copy_repo_bounded(
                 os.chmod(dst_path, 0o644 | exec_bits)
 
 
+def _all_removed_lines_match_uniquely(copy_root: Path, file_patches: Sequence[Any]) -> bool:
+    """Return True iff every hunk on an existing file has non-empty ``-`` lines matching uniquely by strip()."""
+    for fpatch in file_patches:
+        if fpatch.old_path is None:
+            continue
+        try:
+            orig_lines = _read_target_file_lines(copy_root, fpatch.old_path)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        counts = Counter(ln.strip() for ln in orig_lines if ln.strip())
+        for hunk in fpatch.hunks:
+            removed = [text for tag, text in hunk.lines if tag == "-"]
+            if not removed:
+                return False
+            for line in removed:
+                key = line.strip()
+                if not key or counts.get(key, 0) != 1:
+                    return False
+    return True
+
+
 def _validate_and_apply_git_patch(
     workspace_copy: Path,
     patch_file: Path,
@@ -589,8 +627,19 @@ def _validate_and_apply_git_patch(
 ) -> tuple[bool, str]:
     """Normalize and validate unified diff strictly against traversal/symlinks, then git apply --check + apply."""
     copy_root = workspace_copy.resolve(strict=True)
+    needs_space_fallback = False
+    normalize_err = ""
     try:
-        normalized = _normalize_unified_diff_for_workspace(copy_root, fix_diff)
+        try:
+            normalized = _normalize_unified_diff_for_workspace(copy_root, fix_diff)
+        except ValueError as exc:
+            if str(exc) != "Hunk context does not match target file":
+                raise
+            normalize_err = redact_secrets(str(exc))[:240]
+            normalized = _normalize_unified_diff_for_workspace(
+                copy_root, fix_diff, ignore_space_change=True
+            )
+            needs_space_fallback = True
         file_patches = _parse_unified_diff(normalized)
         for fpatch in file_patches:
             if fpatch.old_path is not None:
@@ -598,7 +647,7 @@ def _validate_and_apply_git_patch(
             if fpatch.new_path is not None:
                 _safe_resolve_under_root(copy_root, fpatch.new_path)
     except (UnicodeDecodeError, ValueError) as exc:
-        return False, redact_secrets(str(exc))[:240]
+        return False, normalize_err or redact_secrets(str(exc))[:240]
 
     if not normalized.endswith("\n"):
         normalized += "\n"
@@ -612,10 +661,7 @@ def _validate_and_apply_git_patch(
     }
     git_timeout = max(5, min(30, timeout_seconds))
 
-    for flags, phase_label in (
-        (["--check", "--unidiff-zero", "--whitespace=nowarn"], "git apply --check"),
-        (["--unidiff-zero", "--whitespace=nowarn"], "git apply"),
-    ):
+    def _run_git_apply(flags: list[str], phase_label: str) -> tuple[bool, str]:
         try:
             proc = subprocess.run(
                 ["git", "apply", *flags, str(patch_file)],
@@ -634,8 +680,43 @@ def _validate_and_apply_git_patch(
         if proc.returncode != 0:
             err_detail = _truncate_and_redact_log(proc.stderr or proc.stdout).strip()[:240]
             return False, f"{phase_label} failed: {err_detail or f'exit {proc.returncode}'}"
+        return True, ""
 
-    return True, f"Patch applied cleanly to {len(file_patches)} file(s)"
+    exact_err = normalize_err
+    if not needs_space_fallback:
+        ok, exact_err = _run_git_apply(
+            ["--check", "--unidiff-zero", "--whitespace=nowarn"], "git apply --check"
+        )
+        if ok:
+            apply_ok, apply_err = _run_git_apply(
+                ["--unidiff-zero", "--whitespace=nowarn"], "git apply"
+            )
+            if not apply_ok:
+                return False, apply_err
+            return True, f"Patch applied cleanly to {len(file_patches)} file(s)"
+
+    if not _all_removed_lines_match_uniquely(copy_root, file_patches):
+        return (
+            False,
+            exact_err
+            or "Whitespace fallback rejected: removed lines do not match uniquely in target file",
+        )
+
+    fb_check_ok, fb_check_err = _run_git_apply(
+        ["--check", "--unidiff-zero", "--ignore-space-change", "--whitespace=nowarn"],
+        "git apply --ignore-space-change --check",
+    )
+    if not fb_check_ok:
+        return False, exact_err or fb_check_err
+
+    fb_apply_ok, fb_apply_err = _run_git_apply(
+        ["--unidiff-zero", "--ignore-space-change", "--whitespace=nowarn"],
+        "git apply --ignore-space-change",
+    )
+    if not fb_apply_ok:
+        return False, fb_apply_err
+
+    return True, f"Patch applied cleanly (ignore-space-change) to {len(file_patches)} file(s)"
 
 
 def _has_matching_files(
