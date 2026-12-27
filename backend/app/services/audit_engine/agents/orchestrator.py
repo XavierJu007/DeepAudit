@@ -9,7 +9,7 @@ import re
 import statistics
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -22,6 +22,7 @@ from typing import Any, Literal
 from docker.errors import DockerException
 
 from app.services.llm import LLMService
+from app.services.llm.factory import LLMFactory
 from app.services.llm.prompt_cache import build_stable_shared_prefix
 from app.services.llm.types import FatalLLMError
 from app.utils.async_utils import prepare_in_thread
@@ -5896,6 +5897,7 @@ class AuditOrchestrator:
                     if framework_truth is not None:
                         stack_kwargs["framework_truth"] = framework_truth
                     stack = ManagedLiveStack(blueprint, patched_copy, **stack_kwargs)
+                    worker_adapters: dict[str, Any] = {}
                     try:
                         await stack.start()
                         transport = ManagedStackHttpTransport(stack)
@@ -5934,10 +5936,29 @@ class AuditOrchestrator:
                             if replayed is not None:
                                 _merge_missing_roles(fresh_sessions, replayed)
 
+                        worker_llm = repro_llm
+                        if isinstance(repro_llm, LLMService):
+                            repro_cfg = repro_llm.config
+
+                            def _worker_adapter_factory(cfg: Any) -> Any:
+                                key = LLMFactory._get_cache_key(cfg)
+                                adapter = worker_adapters.get(key)
+                                if adapter is None:
+                                    adapter = LLMFactory.create_adapter(cfg, use_cache=False)
+                                    worker_adapters[key] = adapter
+                                return adapter
+
+                            worker_llm = LLMService(
+                                user_config=getattr(repro_llm, "_user_config", None),
+                                masking_scope=getattr(repro_llm, "_masking_scope", None),
+                            )
+                            worker_llm._config = repro_cfg
+                            worker_llm.adapter_factory = _worker_adapter_factory
+
                         res = await run_blind_reproduction_for_finding(
                             finding_dict,
                             transport=transport,
-                            llm_service=repro_llm,
+                            llm_service=worker_llm,
                             config=clamped_cfg,
                             project_root=patched_copy,
                             runtime_credentials=stack.runtime_credentials,
@@ -5949,6 +5970,16 @@ class AuditOrchestrator:
                         if verdict == "live_reproduced":
                             return True
                         if verdict == "unreproducible_likely_fp":
+                            transcript = getattr(res, "http_transcript", None) or []
+                            statuses = [
+                                int(step.get("status_code") or 0)
+                                for step in transcript
+                                if isinstance(step, Mapping)
+                            ]
+                            if statuses and all(code >= 500 for code in statuses):
+                                raise RuntimeError(
+                                    "Patched blind repro inconclusive: all recorded HTTP responses returned 5xx"
+                                )
                             return False
                         detail = (
                             getattr(res, "error", None)
@@ -5957,7 +5988,18 @@ class AuditOrchestrator:
                         )[:160]
                         raise RuntimeError(f"Patched blind repro inconclusive: {verdict}: {detail}")
                     finally:
-                        cleanup = asyncio.create_task(stack.close())
+
+                        async def _cleanup() -> None:
+                            try:
+                                await stack.close()
+                            finally:
+                                for adapter in list(worker_adapters.values()):
+                                    close = getattr(adapter, "close", None)
+                                    if close is not None:
+                                        with suppress(Exception):
+                                            await close()
+
+                        cleanup = asyncio.create_task(_cleanup())
                         try:
                             await asyncio.shield(cleanup)
                         finally:

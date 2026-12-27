@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +28,10 @@ from app.services.audit_engine.patch_auto_verifier import (
 from app.services.audit_engine.pipeline import AuditPipelineConfig
 from app.services.audit_engine.runtime import TaskEventBus
 from app.services.audit_engine.sandbox.live_stack_deployer import StackBlueprint
+from app.services.llm import LLMService
+from app.services.llm import types as llm_types
+from app.services.llm.factory import LLMFactory
+from app.services.llm.types import LLMConfig, LLMProvider
 
 
 class _StubLLM:
@@ -667,3 +673,233 @@ async def test_orchestrator_auto_patch_replays_login_recipes_max_auto_3_and_clos
     assert seen["stack_starts"] == 4
     assert seen["stack_closes"] == 4
     assert orch2.repo_stats["patch_verification"]["f-fail-start"]["patch_status"] == PATCH_FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transcript", "expected_status", "expected_after_blocked"),
+    [
+        ([{"status_code": 500}], PATCH_FAILED, None),
+        ([{"status_code": 500}, {"status_code": 503}], PATCH_FAILED, None),
+        ([{"status_code": 200}, {"status_code": 500}], PATCH_VERIFIED, True),
+        ([{"status_code": 403}], PATCH_VERIFIED, True),
+        ([], PATCH_VERIFIED, True),
+        ([{"status_code": 0}, {"status_code": 500}], PATCH_VERIFIED, True),
+    ],
+)
+async def test_orchestrator_auto_patch_rejects_all_5xx_unreproducible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transcript: list[dict[str, Any]],
+    expected_status: str,
+    expected_after_blocked: bool | None,
+) -> None:
+    repo, diff = _write_patchable_repo(tmp_path)
+
+    class _FakeStack:
+        def __init__(self, blueprint, project_root, *, task_id, **_kw):
+            self.base_url = "http://patched:8000"
+            self.runtime_credentials = {}
+            self.runtime_notes = ""
+
+        async def start(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    async def _fake_repro(_finding, **_kwargs):
+        return SimpleNamespace(
+            verdict="unreproducible_likely_fp",
+            error=None,
+            evidence_summary="after patch",
+            http_transcript=transcript,
+        )
+
+    monkeypatch.setattr(
+        orch_mod,
+        "detect_stack_blueprint",
+        lambda _root, **_kw: StackBlueprint(language="python", framework="fastapi"),
+    )
+    monkeypatch.setattr(orch_mod, "ManagedLiveStack", _FakeStack)
+    monkeypatch.setattr(
+        orch_mod,
+        "provision_multirole_sessions",
+        lambda *_a, **_kw: MultiRoleSessionJar(),
+    )
+    monkeypatch.setattr(orch_mod, "run_blind_reproduction_for_finding", _fake_repro)
+
+    orch = _make_orch(tmp_path)
+    orch.root = repo
+    orch._live_cfg_last = LiveVerificationConfig(mode="managed_stack")
+    orch.repo_stats["blind_live_reproduction"] = {"mode": "managed_stack", "attempted": 1}
+    await orch.board.add_finding(CandidateFinding.model_validate(_make_finding_dict("f-5xx", diff)))
+
+    await orch._run_auto_patch_verification()
+
+    out = orch.repo_stats["patch_verification"]["f-5xx"]
+    assert out["patch_status"] == expected_status
+    assert out["after_exploit_blocked"] is expected_after_blocked
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_auto_patch_uses_fresh_uncached_worker_loop_llm_and_closes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hits: list[str] = []
+
+    class _OpenAIStubHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            hits.append(self.path)
+            payload = json.dumps(
+                {
+                    "id": "chatcmpl-worker-loop",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "worker-ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OpenAIStubHandler)
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}/v1"
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    monkeypatch.setattr(
+        llm_types,
+        "_runtime_allowed_endpoints_set",
+        llm_types._runtime_allowed_endpoints_set | {base_url},
+    )
+
+    cfg = LLMConfig(
+        provider=LLMProvider.OPENAI_COMPATIBLE,
+        api_key="sk-test-local-1234",
+        model="test-model",
+        base_url=base_url,
+        timeout=10,
+    )
+    LLMFactory.clear_cache()
+    main_adapter = LLMFactory.create_adapter(cfg, use_cache=True)
+    main_loop = asyncio.get_running_loop()
+    task_factory_calls = 0
+
+    def _task_cached_factory(_cfg: LLMConfig):
+        nonlocal task_factory_calls
+        task_factory_calls += 1
+        return main_adapter
+
+    main_llm = LLMService(user_config={"llmConfig": {}})
+    main_llm._config = cfg
+    main_llm.adapter_factory = _task_cached_factory
+
+    repo, diff = _write_patchable_repo(tmp_path)
+    seen: dict[str, Any] = {"created_adapters": []}
+    real_create_adapter = LLMFactory.create_adapter
+
+    def _tracking_create_adapter(config: LLMConfig, *, use_cache: bool = True):
+        adapter = real_create_adapter(config, use_cache=use_cache)
+        seen["created_adapters"].append((use_cache, adapter))
+        return adapter
+
+    monkeypatch.setattr(
+        LLMFactory,
+        "create_adapter",
+        classmethod(
+            lambda _cls, c, *, use_cache=True: _tracking_create_adapter(c, use_cache=use_cache)
+        ),
+    )
+
+    class _FakeStack:
+        def __init__(self, blueprint, project_root, *, task_id, **_kw):
+            self.base_url = "http://patched:8000"
+            self.runtime_credentials = {}
+            self.runtime_notes = ""
+
+        async def start(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    async def _real_llm_repro(_finding, *, llm_service, **_kwargs):
+        seen["worker_loop_is_distinct"] = asyncio.get_running_loop() is not main_loop
+        seen["llm_is_fresh"] = llm_service is not main_llm
+        resp = await llm_service.chat_completion(
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+        )
+        seen["llm_reply"] = resp["content"]
+        return BlindReproResult(
+            verdict="unreproducible_likely_fp",
+            mode="managed_stack",
+            evidence_summary="403 after patch",
+            http_transcript=[{"status_code": 403}],
+        )
+
+    monkeypatch.setattr(
+        orch_mod,
+        "detect_stack_blueprint",
+        lambda _root, **_kw: StackBlueprint(language="python", framework="fastapi"),
+    )
+    monkeypatch.setattr(orch_mod, "ManagedLiveStack", _FakeStack)
+    monkeypatch.setattr(
+        orch_mod,
+        "provision_multirole_sessions",
+        lambda *_a, **_kw: MultiRoleSessionJar(),
+    )
+    monkeypatch.setattr(orch_mod, "run_blind_reproduction_for_finding", _real_llm_repro)
+
+    try:
+        # Warm main_adapter on the main event loop first so it is loop-bound.
+        _ = main_adapter.client
+
+        orch = _make_orch(tmp_path, reproducer_llm=main_llm)
+        orch.root = repo
+        orch._repro_llm = main_llm
+        orch._live_cfg_last = LiveVerificationConfig(mode="managed_stack")
+        orch.repo_stats["blind_live_reproduction"] = {"mode": "managed_stack", "attempted": 1}
+        await orch.board.add_finding(
+            CandidateFinding.model_validate(_make_finding_dict("f-worker-llm", diff))
+        )
+
+        await orch._run_auto_patch_verification()
+
+        assert seen["worker_loop_is_distinct"] is True
+        assert seen["llm_is_fresh"] is True
+        assert seen["llm_reply"] == "worker-ok"
+        assert task_factory_calls == 0
+        assert hits == ["/v1/chat/completions"]
+        assert len(seen["created_adapters"]) == 1
+        used_cache, worker_adapter = seen["created_adapters"][0]
+        assert used_cache is False
+        assert worker_adapter is not main_adapter
+        assert worker_adapter._client is None
+        assert orch.repo_stats["patch_verification"]["f-worker-llm"]["patch_status"] == (
+            PATCH_VERIFIED
+        )
+    finally:
+        await main_adapter.close()
+        LLMFactory.clear_cache()
+        server.shutdown()
+        server.server_close()
