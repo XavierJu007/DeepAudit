@@ -44,10 +44,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, Protocol
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
 from app.core.encryption import decrypt_sensitive_data, encrypt_sensitive_data
 from app.models.agent_task import FindingStatus, VerificationTier
 from app.utils.redaction import redact_secrets
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .blackboard.models import CandidateFinding
 from .prompt_defense import generate_fence_nonce, wrap_untrusted_code
@@ -100,20 +101,41 @@ _IGNORED_UNTRUSTED_INFRA: frozenset[str] = frozenset(
     }
 )
 
+_ALLOWED_ROLE_CREDENTIAL_KEYS: frozenset[str] = frozenset({"admin", "user_a", "user_b"})
 _SENSITIVE_KEY_RE = re.compile(
     r"(?:^|[-_])(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|"
     r"x[-_]?api[-_]?token|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token|"
-    r"x[-_]?csrf[-_]?token|api[-_]?key|apikey|password|passwd|pwd|secret|"
+    r"x[-_]?csrf[-_]?token|x[-_]?session[-_]?token|api[-_]?key|apikey|password|passwd|pwd|secret|"
     r"access[-_]?token|refresh[-_]?token|auth[-_]?token|token|session[-_]?id|"
     r"jsessionid|private[-_]?key|credential)(?:$|[-_])",
     re.IGNORECASE,
 )
 _SENSITIVE_KV_TEXT_RE = re.compile(
     r"""(?i)((?:["']?(?:password|passwd|pwd|secret|token|access_token|refresh_token|"""
-    r"""api_key|apikey|authorization|x-api-token|cookie|set-cookie)["']?\s*[:=]\s*)"""
-    r"""(?:["']?))([^"'\s,&;}\]]+)"""
+    r"""id_token|jwt|api_key|apikey|authorization|proxy-authorization|x-api-token|"""
+    r"""x-session-token|cookie|set-cookie|jsessionid|session_id)["']?\s*[:=]\s*)(?:["']?))"""
+    r"""((?:(?:Bearer|Basic|Token|Digest)\s+)?(?:[^\s"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\]|[^"'\s,&;}\]]+)"""
+)
+_ALREADY_REDACTED_VALUE_RE = re.compile(
+    r"^(?:"
+    r"\[REDACTED(?:\s+len=\d+)?\]"
+    r"|[^\s]{0,3}\.\.\.\[REDACTED(?:\s+len=\d+)?\]"
+    r"|[A-Za-z0-9]{1,8}\s+(?:[^\s]{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\]"
+    r")$"
+)
+_REDACTED_LEN_NORM_RE = re.compile(
+    r"(?:(?P<scheme>(?i:Bearer|Basic|Token|Digest))\s+)?"
+    r"(?:[^\s\"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\]"
 )
 _AUTH_SCHEME_RE = re.compile(r"^(Bearer|Basic|Token|Digest)\s+(.+)$", re.IGNORECASE)
+_HARVEST_LOGIN_PATH_RE = re.compile(
+    r"(?:^|/)(?:auth|login|signin|sign-in|token|session)(?:/|$)",
+    re.IGNORECASE,
+)
+_HARVEST_ADMIN_USER_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:admin|superadmin|root)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
 
 _HOST_PATH_RE = re.compile(
     r"(?:(?:/Users|/home|/var/folders|/private/var|/private/tmp|"
@@ -472,6 +494,89 @@ def validate_staging_url(
     return normalized
 
 
+def _validate_kv_dict(
+    value: Any, *, field_name: str, reject_control_chars: bool = False
+) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} must be a key-value object")
+    if len(value) > _MAX_STAGING_CRED_KEYS:
+        raise ValueError(f"{field_name} supports at most {_MAX_STAGING_CRED_KEYS} keys")
+    cleaned: dict[str, str] = {}
+    for k, v in value.items():
+        ks = str(k or "").strip()
+        if not ks:
+            raise ValueError(f"{field_name} keys must be non-empty strings")
+        if len(ks) > _MAX_STAGING_CRED_VAL_CHARS:
+            raise ValueError(f"{field_name} key {ks!r} exceeds maximum length")
+        vs = "" if v is None else str(v)
+        if len(vs) > _MAX_STAGING_CRED_VAL_CHARS:
+            raise ValueError(f"{field_name} value for {ks!r} exceeds maximum length")
+        if reject_control_chars and any(ch in ks or ch in vs for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Control character forbidden in {field_name} key/value: {ks!r}")
+        cleaned[ks] = vs
+    return cleaned or None
+
+
+class RoleCredentialSpec(BaseModel):
+    """Optional per-role credentials (login credentials or pre-issued headers/cookies)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    username: str | None = None
+    email: str | None = None
+    password: str | None = None
+    headers: dict[str, str] | None = None
+    cookies: dict[str, str] | None = None
+
+    @field_validator("username", "email", mode="before")
+    @classmethod
+    def _clean_identifier(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        if len(text) > _MAX_STAGING_CRED_VAL_CHARS:
+            raise ValueError("role credential identifier exceeds maximum length")
+        if any(ch in text for ch in ("\r", "\n", "\x00")):
+            raise ValueError("Control character forbidden in role credential identifier")
+        return text
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _clean_password(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value)
+        if not text:
+            return None
+        if len(text) > _MAX_STAGING_CRED_VAL_CHARS:
+            raise ValueError("role credential password exceeds maximum length")
+        if any(ch in text for ch in ("\r", "\n", "\x00")):
+            raise ValueError("Control character forbidden in role credential password")
+        return text
+
+    @field_validator("headers", mode="before")
+    @classmethod
+    def _clean_headers(cls, value: Any) -> dict[str, str] | None:
+        return _validate_kv_dict(value, field_name="headers", reject_control_chars=True)
+
+    @field_validator("cookies", mode="before")
+    @classmethod
+    def _clean_cookies(cls, value: Any) -> dict[str, str] | None:
+        return _validate_kv_dict(value, field_name="cookies", reject_control_chars=True)
+
+    @model_validator(mode="after")
+    def _require_secret_source(self) -> RoleCredentialSpec:
+        if not (self.password or self.headers or self.cookies):
+            raise ValueError(
+                "RoleCredentialSpec requires at least one of password, headers, or cookies"
+            )
+        return self
+
+
 class LiveVerificationConfig(BaseModel):
     """Configuration schema for Phase 4.5 and on-demand blind live reproduction."""
 
@@ -480,6 +585,7 @@ class LiveVerificationConfig(BaseModel):
     mode: Literal["disabled", "managed_stack", "external_staging"] = "disabled"
     staging_url: str | None = None
     staging_credentials: dict[str, str] | None = None
+    role_credentials: dict[str, RoleCredentialSpec] | None = None
     allow_private_staging: bool = False
     trigger_severities: list[Literal["critical", "high", "medium", "low"]] = Field(
         default_factory=lambda: ["critical", "high"]
@@ -491,21 +597,25 @@ class LiveVerificationConfig(BaseModel):
     @field_validator("staging_credentials", mode="before")
     @classmethod
     def _clean_credentials(cls, value: Any) -> dict[str, str] | None:
+        return _validate_kv_dict(value, field_name="staging_credentials")
+
+    @field_validator("role_credentials", mode="before")
+    @classmethod
+    def _clean_role_credentials(cls, value: Any) -> dict[str, Any] | None:
         if value is None:
             return None
         if not isinstance(value, dict):
-            raise ValueError("staging_credentials must be a key-value object")
-        if len(value) > _MAX_STAGING_CRED_KEYS:
-            raise ValueError(f"staging_credentials supports at most {_MAX_STAGING_CRED_KEYS} keys")
-        cleaned: dict[str, str] = {}
+            raise ValueError("role_credentials must be a role-keyed object")
+        cleaned: dict[str, Any] = {}
         for k, v in value.items():
-            ks = str(k or "").strip()
-            if not ks:
-                raise ValueError("staging_credentials keys must be non-empty strings")
-            vs = "" if v is None else str(v)
-            if len(vs) > _MAX_STAGING_CRED_VAL_CHARS:
-                raise ValueError(f"staging_credentials value for {ks!r} exceeds maximum length")
-            cleaned[ks] = vs
+            role_key = str(k or "").strip().lower()
+            if role_key not in _ALLOWED_ROLE_CREDENTIAL_KEYS:
+                raise ValueError(
+                    f"Unsupported role key {k!r}; allowed keys are {sorted(_ALLOWED_ROLE_CREDENTIAL_KEYS)}"
+                )
+            if v is None:
+                raise ValueError(f"role_credentials[{role_key!r}] must not be null")
+            cleaned[role_key] = v
         return cleaned or None
 
     @field_validator("trigger_severities", mode="after")
@@ -537,10 +647,24 @@ def serialize_live_verification_for_storage(
     if cfg is None:
         return None
     existing_encrypted: str | None = None
+    existing_role_encrypted: str | None = None
+    existing_configured_roles: list[str] = []
     if isinstance(cfg, dict):
         raw_enc = cfg.get("staging_credentials_encrypted")
         if isinstance(raw_enc, str) and raw_enc.strip():
             existing_encrypted = raw_enc.strip()
+        raw_role_enc = cfg.get("role_credentials_encrypted")
+        if isinstance(raw_role_enc, str) and raw_role_enc.strip():
+            existing_role_encrypted = raw_role_enc.strip()
+        raw_roles = cfg.get("configured_roles")
+        if isinstance(raw_roles, list):
+            existing_configured_roles = sorted(
+                {
+                    str(r).strip().lower()
+                    for r in raw_roles
+                    if str(r).strip().lower() in _ALLOWED_ROLE_CREDENTIAL_KEYS
+                }
+            )
         model = LiveVerificationConfig.model_validate(cfg)
     else:
         model = cfg
@@ -563,6 +687,24 @@ def serialize_live_verification_for_storage(
         stored["has_staging_credentials"] = True
     else:
         stored["has_staging_credentials"] = False
+
+    if model.role_credentials:
+        role_payload = {
+            role: spec.model_dump(exclude_none=True)
+            for role, spec in sorted(model.role_credentials.items())
+        }
+        stored["role_credentials_encrypted"] = encrypt_sensitive_data(
+            json.dumps(role_payload, ensure_ascii=False, sort_keys=True)
+        )
+        stored["has_role_credentials"] = True
+        stored["configured_roles"] = sorted(role_payload.keys())
+    elif existing_role_encrypted:
+        stored["role_credentials_encrypted"] = existing_role_encrypted
+        stored["has_role_credentials"] = True
+        stored["configured_roles"] = existing_configured_roles
+    else:
+        stored["has_role_credentials"] = False
+        stored["configured_roles"] = []
     return stored
 
 
@@ -580,6 +722,9 @@ def deserialize_live_verification_from_storage(
     data = dict(raw)
     encrypted = data.pop("staging_credentials_encrypted", None)
     data.pop("has_staging_credentials", None)
+    role_encrypted = data.pop("role_credentials_encrypted", None)
+    data.pop("has_role_credentials", None)
+    data.pop("configured_roles", None)
 
     if not data.get("staging_credentials") and isinstance(encrypted, str) and encrypted.strip():
         decrypted_text = decrypt_sensitive_data(encrypted.strip())
@@ -591,6 +736,20 @@ def deserialize_live_verification_from_storage(
             raise ValueError("Decrypted staging credentials payload is invalid")
         data["staging_credentials"] = {str(k): str(v) for k, v in parsed_creds.items()}
 
+    if (
+        not data.get("role_credentials")
+        and isinstance(role_encrypted, str)
+        and role_encrypted.strip()
+    ):
+        decrypted_roles_text = decrypt_sensitive_data(role_encrypted.strip())
+        try:
+            parsed_role_creds = json.loads(decrypted_roles_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Failed to decrypt stored role credentials") from exc
+        if not isinstance(parsed_role_creds, dict):
+            raise ValueError("Decrypted role credentials payload is invalid")
+        data["role_credentials"] = parsed_role_creds
+
     return LiveVerificationConfig.model_validate(data)
 
 
@@ -601,6 +760,7 @@ def sanitize_live_verification_for_response(
     if raw is None:
         return None
     if isinstance(raw, LiveVerificationConfig):
+        configured_roles = sorted(raw.role_credentials.keys()) if raw.role_credentials else []
         return {
             "mode": raw.mode,
             "staging_url": raw.staging_url,
@@ -610,6 +770,8 @@ def sanitize_live_verification_for_response(
             "max_steps_per_finding": int(raw.max_steps_per_finding),
             "enable_enrichment_retry": bool(raw.enable_enrichment_retry),
             "has_staging_credentials": bool(raw.staging_credentials),
+            "has_role_credentials": bool(configured_roles),
+            "configured_roles": configured_roles,
         }
     if not isinstance(raw, dict):
         return None
@@ -617,6 +779,31 @@ def sanitize_live_verification_for_response(
         raw.get("staging_credentials")
         or raw.get("staging_credentials_encrypted")
         or raw.get("has_staging_credentials")
+    )
+    raw_role_creds = raw.get("role_credentials")
+    if isinstance(raw_role_creds, dict) and raw_role_creds:
+        configured_roles = sorted(
+            {
+                str(k).strip().lower()
+                for k in raw_role_creds
+                if str(k).strip().lower() in _ALLOWED_ROLE_CREDENTIAL_KEYS
+            }
+        )
+    elif isinstance(raw.get("configured_roles"), list):
+        configured_roles = sorted(
+            {
+                str(r).strip().lower()
+                for r in raw["configured_roles"]
+                if str(r).strip().lower() in _ALLOWED_ROLE_CREDENTIAL_KEYS
+            }
+        )
+    else:
+        configured_roles = []
+    has_role_creds = bool(
+        configured_roles
+        or raw_role_creds
+        or raw.get("role_credentials_encrypted")
+        or raw.get("has_role_credentials")
     )
     return {
         "mode": raw.get("mode", "disabled"),
@@ -627,11 +814,13 @@ def sanitize_live_verification_for_response(
         "max_steps_per_finding": int(raw.get("max_steps_per_finding", 6)),
         "enable_enrichment_retry": bool(raw.get("enable_enrichment_retry", True)),
         "has_staging_credentials": has_creds,
+        "has_role_credentials": has_role_creds,
+        "configured_roles": configured_roles,
     }
 
 
 def strip_live_verification_secrets(agent_config: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a copy of agent_config with all staging credentials and ciphertext stripped."""
+    """Return a copy of agent_config with all staging/role credentials and ciphertext stripped."""
     if not isinstance(agent_config, dict):
         return None
 
@@ -639,7 +828,12 @@ def strip_live_verification_secrets(agent_config: dict[str, Any] | None) -> dict
         if isinstance(obj, dict):
             out: dict[str, Any] = {}
             for k, v in obj.items():
-                if k in {"staging_credentials", "staging_credentials_encrypted"}:
+                if k in {
+                    "staging_credentials",
+                    "staging_credentials_encrypted",
+                    "role_credentials",
+                    "role_credentials_encrypted",
+                }:
                     continue
                 if k == "live_verification" and isinstance(v, (dict, LiveVerificationConfig)):
                     out[k] = sanitize_live_verification_for_response(v)
@@ -661,7 +855,10 @@ def redact_secret_value(value: str) -> str:
     raw = str(value or "")
     if not raw:
         return ""
-    scheme_match = _AUTH_SCHEME_RE.match(raw.strip())
+    stripped = raw.strip()
+    if _ALREADY_REDACTED_VALUE_RE.match(stripped):
+        return raw
+    scheme_match = _AUTH_SCHEME_RE.match(stripped)
     if scheme_match:
         scheme, token = scheme_match.group(1), scheme_match.group(2).strip()
         if len(token) <= 8:
@@ -710,7 +907,17 @@ def _redact_text_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
         return text
     out = _scrub_extra_secrets(text, extra_secrets)
     out = _SENSITIVE_KV_TEXT_RE.sub(
-        lambda m: f"{m.group(1)}{redact_secret_value(m.group(2))}",
+        lambda m: (
+            m.group(0)
+            if _ALREADY_REDACTED_VALUE_RE.match(m.group(2))
+            else f"{m.group(1)}{redact_secret_value(m.group(2))}"
+        ),
+        out,
+    )
+    # app.utils.redaction.redact_secrets only recognizes bare `[REDACTED]`; normalize
+    # `[REDACTED len=N]` placeholders first so it never splits off a dangling ` len=N]`.
+    out = _REDACTED_LEN_NORM_RE.sub(
+        lambda m: f"{m.group('scheme')} [REDACTED]" if m.group("scheme") else "[REDACTED]",
         out,
     )
     return redact_secrets(out)
@@ -821,6 +1028,8 @@ def redact_blind_repro_payload(
             out[field] = _redact_text_secrets(out[field], extra_secrets)
     out.pop("staging_credentials", None)
     out.pop("staging_credentials_encrypted", None)
+    out.pop("role_credentials", None)
+    out.pop("role_credentials_encrypted", None)
     return out
 
 
@@ -2091,6 +2300,206 @@ def _extract_action_from_llm_turn(turn: dict[str, Any]) -> tuple[str, dict[str, 
     return None
 
 
+def _collect_role_credential_secrets(role_credentials: Any) -> list[str]:
+    if not isinstance(role_credentials, Mapping):
+        return []
+    found: list[str] = []
+    for spec in role_credentials.values():
+        data = (
+            spec.model_dump(exclude_none=True)
+            if hasattr(spec, "model_dump")
+            else (dict(spec) if isinstance(spec, Mapping) else {})
+        )
+        pw = data.get("password")
+        if isinstance(pw, str) and pw:
+            found.append(pw)
+        cookies = data.get("cookies")
+        if isinstance(cookies, Mapping):
+            for cv in cookies.values():
+                if cv:
+                    found.append(str(cv))
+        headers = data.get("headers")
+        if isinstance(headers, Mapping):
+            for hk, hv in headers.items():
+                if hv and _SENSITIVE_KEY_RE.search(str(hk)):
+                    text = str(hv)
+                    found.append(text)
+                    m = _AUTH_SCHEME_RE.match(text.strip())
+                    if m and len(m.group(2).strip()) >= 4:
+                        found.append(m.group(2).strip())
+    return list(dict.fromkeys(found))
+
+
+def _parse_login_request_identity(req_body: Any) -> tuple[str | None, str | None]:
+    """Extract ``(username_or_email, password)`` from a JSON/dict/form login request body."""
+    data: dict[str, Any] | None = None
+    if isinstance(req_body, Mapping):
+        data = dict(req_body)
+    elif isinstance(req_body, str):
+        stripped = req_body.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                data = None
+        elif "=" in stripped:
+            parsed_qs = urllib.parse.parse_qs(stripped, keep_blank_values=False)
+            data = {k: vals[0] for k, vals in parsed_qs.items() if vals}
+    if not data:
+        return None, None
+    nested = data.get("user") if isinstance(data.get("user"), Mapping) else None
+    boxes = [data, *([nested] if nested is not None else [])]
+    ident: str | None = None
+    password: str | None = None
+    for box in boxes:
+        if ident is None:
+            for key in (
+                "username",
+                "user_name",
+                "userName",
+                "email",
+                "mail",
+                "login",
+                "login_name",
+            ):
+                val = box.get(key)
+                if isinstance(val, str) and val.strip():
+                    ident = val.strip()
+                    break
+        if password is None:
+            for key in ("password", "passwd", "pwd"):
+                val = box.get(key)
+                if isinstance(val, str) and val:
+                    password = val
+                    break
+    return ident, password
+
+
+def _harvest_session_from_step(
+    sessions: Any,
+    *,
+    method: str,
+    path: str,
+    req_headers: dict[str, str] | None,
+    req_body: Any,
+    resp: Mapping[str, Any],
+    finding_hint_text: str = "",
+) -> list[str]:
+    """Harvest authenticated cookies/tokens from successful login responses for cross-finding reuse."""
+    if sessions is None or not callable(getattr(sessions, "set_session", None)):
+        return []
+    if method not in {"POST", "PUT"}:
+        return []
+    status_code = int(resp.get("status_code") or 0)
+    if status_code not in {200, 201, 302} or resp.get("error"):
+        return []
+    url_path = urllib.parse.urlsplit(str(path or "")).path
+    if not _HARVEST_LOGIN_PATH_RE.search(url_path):
+        return []
+
+    from .live_authz_prober import _extract_login_credentials
+
+    sess_headers, sess_cookies, uid = _extract_login_credentials(resp)
+    if not sess_headers and not sess_cookies:
+        return []
+
+    # Preserve custom X-Session-Token when the finding PoC/brief references it and a token was returned.
+    if (
+        "x-session-token" in finding_hint_text.lower()
+        and "X-Session-Token" not in sess_headers
+        and "Authorization" in sess_headers
+    ):
+        auth_match = _AUTH_SCHEME_RE.match(sess_headers["Authorization"])
+        if auth_match:
+            sess_headers["X-Session-Token"] = auth_match.group(2).strip()
+
+    submitted_user, submitted_pw = _parse_login_request_identity(req_body)
+
+    # Register every raw token, cookie value, and password immediately for scrubbing.
+    new_secrets: list[str] = []
+    if submitted_pw:
+        new_secrets.append(submitted_pw)
+    for cv in sess_cookies.values():
+        if cv:
+            new_secrets.append(str(cv))
+    for hv in sess_headers.values():
+        if hv:
+            hv_s = str(hv)
+            new_secrets.append(hv_s)
+            m = _AUTH_SCHEME_RE.match(hv_s.strip())
+            if m and len(m.group(2).strip()) >= 4:
+                new_secrets.append(m.group(2).strip())
+    add_secret = getattr(sessions, "add_redaction_secret", None)
+    if callable(add_secret):
+        for sec in new_secrets:
+            add_secret(sec)
+
+    # Choose target role slot without clobbering an occupied slot with a duplicate username.
+    get_sess = getattr(sessions, "get_session", None)
+    existing_sessions: dict[str, dict[str, Any] | None] = {}
+    for slot in ("admin", "user_a", "user_b"):
+        existing_sessions[slot] = get_sess(slot) if callable(get_sess) else None
+
+    if submitted_user:
+        submitted_low = submitted_user.lower()
+        for existing in existing_sessions.values():
+            if existing and str(existing.get("username") or "").strip().lower() == submitted_low:
+                return list(dict.fromkeys(new_secrets))
+
+    local_ident = (submitted_user or "").split("@", 1)[0]
+    is_admin_user = bool(submitted_user and _HARVEST_ADMIN_USER_RE.search(local_ident))
+    if is_admin_user and existing_sessions.get("admin") is None:
+        target_role = "admin"
+    else:
+        target_role = next(
+            (slot for slot in ("user_a", "user_b", "admin") if existing_sessions.get(slot) is None),
+            "",
+        )
+    if not target_role:
+        return list(dict.fromkeys(new_secrets))
+
+    sessions.set_session(
+        target_role,
+        headers=sess_headers or None,
+        cookies=sess_cookies or None,
+        user_id=uid,
+        username=submitted_user,
+    )
+
+    record_recipe = getattr(sessions, "record_login_recipe", None)
+    if callable(record_recipe):
+        ct = next(
+            (str(v) for k, v in (req_headers or {}).items() if str(k).lower() == "content-type"),
+            None,
+        )
+        if not ct:
+            if isinstance(req_body, (dict, list)):
+                ct = "application/json"
+            elif isinstance(req_body, str):
+                s = req_body.strip()
+                if s.startswith(("{", "[")):
+                    ct = "application/json"
+                elif "=" in s:
+                    ct = "application/x-www-form-urlencoded"
+        try:
+            recipe_path = url_path if url_path.startswith("/") else f"/{url_path}"
+            record_recipe(
+                target_role,
+                method=method,
+                path=recipe_path,
+                body=req_body,
+                headers=req_headers,
+                content_type=ct,
+                username=submitted_user,
+            )
+        except ValueError:
+            pass
+
+    return list(dict.fromkeys(new_secrets))
+
+
 async def _run_single_blind_attempt(
     *,
     blind_brief: dict[str, Any],
@@ -2104,6 +2513,7 @@ async def _run_single_blind_attempt(
     sessions: Any = None,
     session_secrets: Sequence[str] = (),
     suggested_role: str | None = None,
+    finding_hint_text: str = "",
 ) -> tuple[str, str, list[str], str | None, list[dict[str, Any]]]:
     """Execute one zero-source blind reproduction attempt (strictly 2 actions: http + verdict)."""
     session_nonce = generate_fence_nonce()
@@ -2172,6 +2582,7 @@ async def _run_single_blind_attempt(
     submitted_verdict: str | None = None
     evidence_summary = ""
     missing_info: list[str] = []
+    active_session_secrets: list[str] = list(session_secrets)
 
     max_turns = max_steps + 2
     http_steps_used = 0
@@ -2273,6 +2684,18 @@ async def _run_single_blind_attempt(
                 cookies=dispatch_cookies,
                 timeout=10.0,
             )
+            harvested_secrets = _harvest_session_from_step(
+                sessions,
+                method=method,
+                path=path,
+                req_headers=req_headers,
+                req_body=req_body,
+                resp=resp,
+                finding_hint_text=finding_hint_text,
+            )
+            for sec in harvested_secrets:
+                if sec not in active_session_secrets:
+                    active_session_secrets.append(sec)
 
         req_record: dict[str, Any] = {
             "method": method,
@@ -2300,9 +2723,9 @@ async def _run_single_blind_attempt(
         obs_body = step_record["body_preview"]
         obs_headers = step_record["headers"]
         obs_set_cookies = step_record["set_cookies"]
-        if session_secrets:
-            obs_body = _scrub_extra_secrets(obs_body, session_secrets)
-            obs_headers = _redact_mapping(obs_headers, session_secrets)
+        if active_session_secrets:
+            obs_body = _scrub_extra_secrets(obs_body, active_session_secrets)
+            obs_headers = _redact_mapping(obs_headers, active_session_secrets)
             obs_set_cookies = [
                 _redact_cookie_string(str(c), is_set_cookie=True) for c in obs_set_cookies
             ]
@@ -2319,8 +2742,8 @@ async def _run_single_blind_attempt(
             "set_cookies": obs_set_cookies,
             "body_fenced": fenced_body,
             "duration_ms": step_record["duration_ms"],
-            "error": _scrub_extra_secrets(str(step_record["error"]), session_secrets)
-            if (session_secrets and step_record["error"])
+            "error": _scrub_extra_secrets(str(step_record["error"]), active_session_secrets)
+            if (active_session_secrets and step_record["error"])
             else step_record["error"],
             "remaining_steps": max(0, max_steps - http_steps_used),
         }
@@ -2394,13 +2817,17 @@ async def run_blind_reproduction_for_finding(
     if runtime_credentials:
         creds_in_use.update(runtime_credentials)
     session_secrets = _collect_session_secrets(sessions)
+    role_cred_secrets = _collect_role_credential_secrets(config.role_credentials)
     extra_secrets = list(
-        dict.fromkeys([*(str(v) for v in creds_in_use.values() if v), *session_secrets])
+        dict.fromkeys(
+            [*(str(v) for v in creds_in_use.values() if v), *session_secrets, *role_cred_secrets]
+        )
     )
     suggested_role = _infer_suggested_role(finding, _resolve_session_roles(sessions))
 
     # Attempt #1 — strictly zero-source.
     brief_1 = build_blind_finding_brief(finding)
+    hint_1 = f"{brief_1.get('poc_script') or ''}\n{brief_1.get('summary') or ''}"
     canary_1 = f"sl_canary_{secrets.token_hex(6)}"
     (
         verdict,
@@ -2420,7 +2847,11 @@ async def run_blind_reproduction_for_finding(
         sessions=sessions,
         session_secrets=session_secrets,
         suggested_role=suggested_role,
+        finding_hint_text=hint_1,
     )
+    # Refresh secrets in case Attempt #1 harvested a new session token/cookie/password.
+    session_secrets = _collect_session_secrets(sessions)
+    extra_secrets = list(dict.fromkeys([*extra_secrets, *session_secrets]))
 
     attempts = 1
     enrichment_used = False
@@ -2471,6 +2902,7 @@ async def run_blind_reproduction_for_finding(
                 "evidence_chain": _extract_attr(finding, "evidence_chain", default=[]),
             }
             brief_2 = build_blind_finding_brief(enriched_view)
+            hint_2 = f"{brief_2.get('poc_script') or ''}\n{brief_2.get('summary') or ''}"
             canary_2 = f"sl_canary_{secrets.token_hex(6)}"
             attempts = 2
             (
@@ -2491,8 +2923,11 @@ async def run_blind_reproduction_for_finding(
                 sessions=sessions,
                 session_secrets=session_secrets,
                 suggested_role=suggested_role,
+                finding_hint_text=hint_2,
             )
             raw_transcript = raw_transcript_2
+            session_secrets = _collect_session_secrets(sessions)
+            extra_secrets = list(dict.fromkeys([*extra_secrets, *session_secrets]))
 
     redacted_transcript = [
         redact_transcript_entry(step, extra_secrets=extra_secrets) for step in raw_transcript
@@ -3326,6 +3761,25 @@ async def run_single_finding_blind_reproduction(
                 resulting_verification_tier=prev_tier,
             )
         async with transport:
+            active_sessions = sessions
+            if active_sessions is None and config.role_credentials:
+                try:
+                    from .live_authz_prober import provision_multirole_sessions
+
+                    active_sessions = await asyncio.to_thread(
+                        provision_multirole_sessions,
+                        transport,
+                        None,
+                        None,
+                        seed_accounts=False,
+                        role_credentials=config.role_credentials,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Role credential session provisioning skipped for external_staging: %s",
+                        redact_secrets(str(exc)),
+                    )
+                    active_sessions = None
             return await run_blind_reproduction_for_finding(
                 finding,
                 transport=transport,
@@ -3333,7 +3787,7 @@ async def run_single_finding_blind_reproduction(
                 config=config,
                 project_root=project_root,
                 output_language=output_language,
-                sessions=sessions,
+                sessions=active_sessions,
             )
 
     # managed_stack mode
@@ -3383,6 +3837,7 @@ async def run_single_finding_blind_reproduction(
                     None,
                     route_matrix,
                     project_root=Path(project_root),
+                    role_credentials=config.role_credentials,
                 )
             except Exception as exc:
                 logger.warning(
@@ -3423,6 +3878,7 @@ __all__ = [
     "ExternalStagingHttpTransport",
     "LiveVerificationConfig",
     "ManagedStackHttpTransport",
+    "RoleCredentialSpec",
     "apply_blind_repro_to_candidate",
     "apply_blind_repro_to_finding_row",
     "build_blind_finding_brief",

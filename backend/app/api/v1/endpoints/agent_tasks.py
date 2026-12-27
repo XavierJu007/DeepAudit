@@ -67,6 +67,7 @@ from app.services.audit_engine.blind_reproducer import (
     ExternalStagingHttpTransport,
     LiveVerificationConfig,
     ManagedStackHttpTransport,
+    RoleCredentialSpec,
     apply_blind_repro_to_finding_row,
     deserialize_live_verification_from_storage,
     is_private_staging_env_allowed,
@@ -76,6 +77,7 @@ from app.services.audit_engine.blind_reproducer import (
     sanitize_live_verification_for_response,
     serialize_live_verification_for_storage,
 )
+from app.services.audit_engine.live_authz_prober import provision_multirole_sessions
 from app.services.audit_engine.patch_auto_verifier import verify_single_finding_patch
 from app.services.audit_engine.persistence import (
     _TERMINAL_EVENTS,
@@ -110,7 +112,6 @@ from app.services.audit_engine.project_security_memory import (
 from app.services.audit_engine.route_matrix import extract_route_matrix
 from app.services.audit_engine.rule_distiller import distill_finding_to_private_pack
 from app.services.audit_engine.sandbox import ManagedLiveStack, detect_stack_blueprint
-from app.services.audit_engine.sandbox.live_stack_deployer import provision_multirole_sessions
 from app.services.audit_engine.workspace_loader import (
     cleanup_workspace,
     load_project_workspace,
@@ -552,6 +553,7 @@ class BlindReproduceRequest(BaseModel):
     mode: Literal["managed_stack", "external_staging"] | None = None
     staging_url: str | None = None
     staging_credentials: dict[str, str] | None = None
+    role_credentials: dict[str, RoleCredentialSpec] | None = None
     allow_private_staging: bool | None = None
     allow_dependency_cache: bool | None = None
     max_steps_per_finding: int | None = Field(default=None, ge=2, le=16)
@@ -2016,14 +2018,14 @@ async def blind_reproduce_agent_finding(
     if body is not None:
         _require_private_staging_allowed(body.allow_private_staging, current_user)
         overrides = body.model_dump(exclude_none=True)
-        # Never forward stored staging credentials to a different override staging_url.
-        if (
-            "staging_url" in overrides
-            and "staging_credentials" not in overrides
-            and (overrides["staging_url"] or "").strip().rstrip("/")
-            != (base_cfg.staging_url or "").strip().rstrip("/")
-        ):
+        # Never forward stored staging/role credentials to a different override staging_url.
+        staging_url_changed = "staging_url" in overrides and (
+            overrides["staging_url"] or ""
+        ).strip().rstrip("/") != (base_cfg.staging_url or "").strip().rstrip("/")
+        if staging_url_changed and "staging_credentials" not in overrides:
             merged_data["staging_credentials"] = None
+        if staging_url_changed and "role_credentials" not in overrides:
+            merged_data["role_credentials"] = None
         merged_data.update(overrides)
 
     try:
@@ -2305,6 +2307,7 @@ async def verify_composite_chain_live(
             base_cfg.staging_url or ""
         ).strip().rstrip("/"):
             merged_data["staging_credentials"] = None
+            merged_data["role_credentials"] = None
         merged_data.update(overrides)
 
     try:
@@ -2343,10 +2346,30 @@ async def verify_composite_chain_live(
                 status_code=400, detail=redact_secrets(f"无效的外部验证目标: {exc}")
             ) from exc
         async with transport:
+            ext_sessions: Any = None
+            if effective_cfg.role_credentials:
+                try:
+                    ext_sessions = await asyncio.to_thread(
+                        provision_multirole_sessions,
+                        transport,
+                        None,
+                        None,
+                        seed_accounts=False,
+                        role_credentials=effective_cfg.role_credentials,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Role credential provisioning unavailable for chain %s on task %s: %s",
+                        chain_id,
+                        task_id,
+                        redact_secrets(str(exc)),
+                    )
+                    ext_sessions = None
             updated_chain = await run_composite_chain_live_verification(
                 chain,
                 findings_by_id,
                 transport,
+                sessions=ext_sessions,
                 max_steps=max_steps,
             )
     else:
@@ -2390,6 +2413,8 @@ async def verify_composite_chain_live(
                     stack,
                     framework_truth,
                     route_matrix,
+                    project_root=project_root,
+                    role_credentials=effective_cfg.role_credentials,
                 )
             except Exception as exc:
                 logger.warning(
