@@ -2599,7 +2599,7 @@ class AuditOrchestrator:
             {
                 "template-xss-safe-filter",
                 "incomplete-file-uri-denylist",
-                "browser-file-uri-scheme",
+                "headless-browser-unvalidated-url-scheme",
             }
         )
         existing_signals = (await self.board.to_snapshot()).get("signals") or {}
@@ -2697,10 +2697,18 @@ class AuditOrchestrator:
             tools_used.add(item["tool_name"])
             added += 1
         if added > 0 and self.repo_stats.get("baseline_scan_source") != "host_static_fallback":
-            self.repo_stats["baseline_sast"] = {
-                "tools_executed": sorted(tools_used),
-                "skipped_reason": "No task sandbox (offline fallback signals seeded)",
-            }
+            if has_sandbox:
+                baseline_stats = dict(self.repo_stats.get("baseline_sast") or {})
+                tools_executed = list(baseline_stats.get("tools_executed") or ())
+                if "offline_vuln_db" not in tools_executed:
+                    tools_executed.append("offline_vuln_db")
+                baseline_stats["tools_executed"] = tools_executed
+                self.repo_stats["baseline_sast"] = baseline_stats
+            else:
+                self.repo_stats["baseline_sast"] = {
+                    "tools_executed": sorted(tools_used),
+                    "skipped_reason": "No task sandbox (offline fallback signals seeded)",
+                }
         return added
 
     async def _refresh_call_chains_and_summaries(self, *, allow_llm_summaries: bool = True) -> None:
@@ -6021,9 +6029,11 @@ class AuditOrchestrator:
                                 for step in transcript
                                 if isinstance(step, Mapping)
                             ]
-                            if statuses and all(code >= 500 for code in statuses):
+                            if statuses and all(
+                                code in {401, 404, 429} or code >= 500 for code in statuses
+                            ):
                                 raise RuntimeError(
-                                    "Patched blind repro inconclusive: all recorded HTTP responses returned 5xx"
+                                    "Patched blind repro inconclusive: all recorded HTTP responses returned 401/404/429/5xx"
                                 )
                             return False
                         detail = (

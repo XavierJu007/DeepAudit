@@ -597,7 +597,7 @@ def _copy_repo_bounded(
 
 
 def _all_removed_lines_match_uniquely(copy_root: Path, file_patches: Sequence[Any]) -> bool:
-    """Return True iff every hunk on an existing file has non-empty ``-`` lines matching uniquely by strip()."""
+    """Return True iff every hunk on an existing file has non-empty ``-`` lines matching uniquely after space-change normalization."""
     for fpatch in file_patches:
         if fpatch.old_path is None:
             continue
@@ -605,13 +605,13 @@ def _all_removed_lines_match_uniquely(copy_root: Path, file_patches: Sequence[An
             orig_lines = _read_target_file_lines(copy_root, fpatch.old_path)
         except (OSError, UnicodeDecodeError, ValueError):
             return False
-        counts = Counter(ln.strip() for ln in orig_lines if ln.strip())
+        counts = Counter(key for ln in orig_lines if (key := _normalize_space_change(ln).strip()))
         for hunk in fpatch.hunks:
             removed = [text for tag, text in hunk.lines if tag == "-"]
             if not removed:
                 return False
             for line in removed:
-                key = line.strip()
+                key = _normalize_space_change(line).strip()
                 if not key or counts.get(key, 0) != 1:
                     return False
     return True

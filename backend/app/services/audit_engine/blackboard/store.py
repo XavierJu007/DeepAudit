@@ -121,6 +121,28 @@ _VULN_ALIASES = {
     "wildcard_cors": "cors_misconfiguration",
 }
 _PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)|（[^）]*）")
+_GENERIC_BARE_KINDS = frozenset(
+    {
+        "injection",
+        "bypass",
+        "disclosure",
+        "overflow",
+        "misconfiguration",
+        "error",
+        "exposure",
+        "leak",
+        "traversal",
+        "vulnerability",
+    }
+)
+_VERIFICATION_ARTIFACT_ATTRS = (
+    "poc_script",
+    "poc_output",
+    "reproduction_steps",
+    "expected_observation",
+    "verification_artifact",
+    "blind_repro",
+)
 _VERIFICATION_TIER_RANK = {
     "unverified": 0,
     "unreproducible": 1,
@@ -160,11 +182,17 @@ def _normalized_kind(finding: CandidateFinding) -> str:
     raw = _PAREN_QUALIFIER_RE.sub(" ", finding.vulnerability_type or "")
     kind = re.sub(r"[\W_]+", "_", raw.casefold()).strip("_")
     kind = _VULN_ALIASES.get(kind, kind)
-    if kind in {"", "other", "unknown"}:
+    if kind in {"", "other", "unknown"} or kind in _GENERIC_BARE_KINDS:
         cwe = canonical_cwe(finding.cwe_id, finding.title)
         if cwe:
             kind = cwe.casefold()
     return kind
+
+
+def _is_empty_artifact_value(val: Any) -> bool:
+    if isinstance(val, str):
+        return not val.strip()
+    return not val
 
 
 def _preserve_verified_state(target: CandidateFinding, existing: CandidateFinding) -> None:
@@ -174,22 +202,23 @@ def _preserve_verified_state(target: CandidateFinding, existing: CandidateFindin
     if existing_rank > target_rank:
         target.verification_tier = existing.verification_tier
         target.verification_status = existing.verification_status
-        for attr in (
-            "poc_script",
-            "poc_output",
-            "reproduction_steps",
-            "expected_observation",
-            "verification_artifact",
-            "blind_repro",
-        ):
+        for attr in _VERIFICATION_ARTIFACT_ATTRS:
             val = getattr(existing, attr)
             if val is not None and (attr != "reproduction_steps" or bool(val)):
                 setattr(target, attr, val)
-    elif (
-        existing.verification_status in _PRESERVED_VERIFICATION_STATUSES
-        and target.verification_status not in _PRESERVED_VERIFICATION_STATUSES
-    ):
-        target.verification_status = existing.verification_status
+    else:
+        if (
+            existing.verification_status in _PRESERVED_VERIFICATION_STATUSES
+            and target.verification_status not in _PRESERVED_VERIFICATION_STATUSES
+        ):
+            target.verification_status = existing.verification_status
+        if existing_rank == target_rank:
+            for attr in _VERIFICATION_ARTIFACT_ATTRS:
+                val = getattr(existing, attr)
+                if not _is_empty_artifact_value(val) and _is_empty_artifact_value(
+                    getattr(target, attr)
+                ):
+                    setattr(target, attr, val)
 
 
 def _snapshot_priority(finding: CandidateFinding) -> tuple:

@@ -24,7 +24,11 @@ from app.services.audit_engine.blackboard import (
 )
 from app.services.audit_engine.blackboard.store import _normalized_kind
 from app.services.audit_engine.blind_reproducer import BlindReproResult
-from app.services.audit_engine.patch_auto_verifier import _validate_and_apply_git_patch
+from app.services.audit_engine.patch_auto_verifier import (
+    PATCH_FAILED,
+    PATCH_VERIFIED,
+    _validate_and_apply_git_patch,
+)
 from app.services.audit_engine.pipeline import AgentTreeNodeRecord, AuditPipelineConfig
 from app.services.audit_engine.runtime import TaskEventBus, TokenBudget
 from app.services.audit_engine.sandbox.live_stack_deployer import StackBlueprint
@@ -945,3 +949,357 @@ def test_patch_apply_unique_whitespace_fallback_rejects_ambiguous_or_unsafe(
         tmp_home=tmp_path,
     )
     assert ok_trav is False
+
+
+# ---------------------------------------------------------------------------
+# 6. GPT-6.1 v17 audit regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_seed_offline_signals_uses_real_browser_rule_and_preserves_sandbox_baseline_stats(
+    tmp_path: Path,
+) -> None:
+    orch = _make_baseline_orch(tmp_path)
+    orch.config = AuditPipelineConfig(
+        project_root=orch.root,
+        task_id="t-v17-sandbox-seed",
+        use_sandbox=True,
+        use_offline_vuln_db=True,
+    )
+    orch._baseline_had_sandbox = True
+    orch.repo_stats["baseline_sast"] = {
+        "tools_executed": ["semgrep"],
+        "tools_skipped": ["codeql"],
+        "errors": [],
+        "duration_ms": 432,
+    }
+    orch.recon_model = {
+        "offline_hits": [
+            {
+                "pattern_id": "headless-browser-unvalidated-url-scheme",
+                "file_path": "app/browser.py",
+                "line": 15,
+                "cwe_id": "CWE-22",
+                "severity": "high",
+                "title": "Headless browser navigation without HTTP(S) scheme allowlist",
+                "snippet": "page.goto(url)",
+            },
+            {
+                "pattern_id": "browser-file-uri-scheme",
+                "file_path": "app/legacy.py",
+                "line": 10,
+                "cwe_id": "CWE-22",
+                "severity": "high",
+                "title": "Obsolete non-existent rule ID",
+                "snippet": "page.goto(url)",
+            },
+        ]
+    }
+
+    added = await orch._seed_offline_signals(builtin_sinks=[])
+    assert added == 1
+    signals = (await orch.board.to_snapshot())["signals"]
+    assert [s["rule_id"] for s in signals.values()] == ["headless-browser-unvalidated-url-scheme"]
+    assert orch.repo_stats["baseline_sast"] == {
+        "tools_executed": ["semgrep", "offline_vuln_db"],
+        "tools_skipped": ["codeql"],
+        "errors": [],
+        "duration_ms": 432,
+    }
+    assert "skipped_reason" not in orch.repo_stats["baseline_sast"]
+
+    # Adding another supplemental hit must not duplicate "offline_vuln_db" in tools_executed.
+    orch.recon_model["offline_hits"].append(
+        {
+            "pattern_id": "template-xss-safe-filter",
+            "file_path": "templates/index.html",
+            "line": 8,
+            "cwe_id": "CWE-79",
+            "severity": "high",
+            "title": "Unsafe template filter",
+            "snippet": "{{ body | safe }}",
+        }
+    )
+    assert await orch._seed_offline_signals(builtin_sinks=[]) == 1
+    assert orch.repo_stats["baseline_sast"]["tools_executed"] == ["semgrep", "offline_vuln_db"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "expected_status", "expected_after_blocked"),
+    [
+        ([401], PATCH_FAILED, None),
+        ([404], PATCH_FAILED, None),
+        ([429], PATCH_FAILED, None),
+        ([401, 500], PATCH_FAILED, None),
+        ([404, 429, 503], PATCH_FAILED, None),
+        ([200, 401], PATCH_VERIFIED, True),
+        ([403], PATCH_VERIFIED, True),
+    ],
+)
+async def test_auto_patch_verification_rejects_401_404_429_5xx_unreproducible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    expected_status: str,
+    expected_after_blocked: bool | None,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    diff = "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-VALUE = 1\n+VALUE = 2\n"
+
+    class _FakeStack:
+        def __init__(self, blueprint, project_root, *, task_id, **_kw):
+            self.base_url = "http://app:8000"
+            self.runtime_credentials = {}
+            self.runtime_notes = ""
+
+        async def start(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    async def _fake_repro(_finding_dict, **_kwargs):
+        return BlindReproResult(
+            verdict="unreproducible_likely_fp",
+            mode="managed_stack",
+            evidence_summary="Observed status after patch",
+            http_transcript=[{"status_code": code} for code in statuses],
+        )
+
+    monkeypatch.setattr(
+        orch_mod,
+        "detect_stack_blueprint",
+        lambda _root, **_kw: StackBlueprint(language="python", framework="fastapi"),
+    )
+    monkeypatch.setattr(orch_mod, "ManagedLiveStack", _FakeStack)
+    monkeypatch.setattr(orch_mod, "provision_multirole_sessions", lambda *_a, **_kw: None)
+    monkeypatch.setattr(orch_mod, "run_blind_reproduction_for_finding", _fake_repro)
+
+    orch = AuditOrchestrator.__new__(AuditOrchestrator)
+    orch.config = AuditPipelineConfig(project_root=repo, task_id="t-v17-status-guard")
+    orch.root = repo
+    orch.cancel = asyncio.Event()
+    orch.status = "completed"
+    orch.phase = "verification"
+    orch.repo_stats = {"blind_live_reproduction": {"mode": "managed_stack", "live_reproduced": 1}}
+    orch.warnings = []
+    orch.bus = TaskEventBus("t-v17-status-guard")
+    orch.board = AuditBlackboard("t-v17-status-guard", tmp_path)
+    orch.sandbox = None
+    orch._baseline_had_sandbox = True
+    orch.framework_truth = SimpleNamespace(frameworks=["fastapi"])
+    orch._raw_route_matrix = {"routes": []}
+    orch._live_cfg_last = SimpleNamespace(
+        mode="managed_stack",
+        max_steps_per_finding=6,
+        enable_enrichment_retry=True,
+        allow_dependency_cache=False,
+        role_credentials=None,
+        model_copy=lambda *, update: SimpleNamespace(
+            mode="managed_stack",
+            max_steps_per_finding=update["max_steps_per_finding"],
+            enable_enrichment_retry=update["enable_enrichment_retry"],
+            allow_dependency_cache=False,
+            role_credentials=None,
+        ),
+    )
+    orch._live_sessions = None
+    orch._repro_llm = object()
+    await orch.board.add_finding(
+        CandidateFinding(
+            finding_id="f-guard-1",
+            author_agent_id="h1",
+            title="Live confirmed bug",
+            vulnerability_type="broken_access_control",
+            severity="high",
+            critic_verdict="accepted",
+            verification_tier="tier_a_live_verified",
+            file_path="app.py",
+            fix_diff=diff,
+        )
+    )
+
+    await orch._run_auto_patch_verification()
+    out = orch.repo_stats["patch_verification"]["f-guard-1"]
+    assert out["patch_status"] == expected_status
+    assert out["after_exploit_blocked"] is expected_after_blocked
+
+
+def test_patch_apply_rejects_internal_whitespace_collision(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_internal_ws"
+    ws.mkdir()
+    orig = "def a():\n    foo = 1\ndef b():\n    foo  =  1\n    return foo\n"
+    (ws / "app.py").write_text(orig, encoding="utf-8")
+    # Context line uses drifted spacing so _validate_and_apply_git_patch enters ignore_space_change.
+    diff = (
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -3,3 +3,3 @@\n"
+        " def b():\n"
+        "-    foo = 1\n"
+        "+    foo = 2\n"
+        "     return  foo\n"
+    )
+    ok, _msg = _validate_and_apply_git_patch(
+        ws,
+        tmp_path / "internal_ws.patch",
+        diff,
+        timeout_seconds=10,
+        tmp_home=tmp_path,
+    )
+    assert ok is False
+    assert (ws / "app.py").read_text(encoding="utf-8") == orig
+
+
+@pytest.mark.asyncio
+async def test_normalized_kind_separates_generic_bare_paren_types_by_cwe(tmp_path: Path) -> None:
+    sqli = _cand(
+        "f-inj-sql",
+        vulnerability_type="Injection (SQL)",
+        cwe_id="CWE-89",
+        file_path="app.py",
+        line_start=20,
+        symbol_name="run_query",
+        title="SQL injection",
+    )
+    cmdi = _cand(
+        "f-inj-cmd",
+        vulnerability_type="Injection (Command)",
+        cwe_id="CWE-78",
+        file_path="app.py",
+        line_start=20,
+        symbol_name="run_query",
+        title="Command injection",
+    )
+    sqli_dup = _cand(
+        "f-inj-sql-dup",
+        vulnerability_type="Injection (SQL, second-order)",
+        cwe_id="CWE-89",
+        file_path="app.py",
+        line_start=20,
+        symbol_name="run_query",
+        title="Second-order SQL injection",
+    )
+    assert _normalized_kind(sqli) == "cwe-89"
+    assert _normalized_kind(cmdi) == "cwe-78"
+    assert (
+        _normalized_kind(
+            _cand(
+                "f-bypass-auth",
+                vulnerability_type="Bypass (Auth)",
+                cwe_id="CWE-862",
+            )
+        )
+        == "cwe-862"
+    )
+    assert (
+        _normalized_kind(
+            _cand(
+                "f-sql-paren",
+                vulnerability_type="SQL Injection (second-order)",
+                cwe_id="CWE-89",
+            )
+        )
+        == "sql_injection"
+    )
+    assert (
+        _normalized_kind(
+            _cand(
+                "f-xss-paren",
+                vulnerability_type="XSS (Stored)",
+                cwe_id="CWE-79",
+            )
+        )
+        == "xss"
+    )
+
+    board = AuditBlackboard("t-v17-generic-cwe", tmp_path)
+    saved_sql = await board.add_finding(sqli)
+    saved_cmd = await board.add_finding(cmdi)
+    saved_sql_dup = await board.add_finding(sqli_dup)
+    assert saved_sql.finding_id == "f-inj-sql"
+    assert saved_cmd.finding_id == "f-inj-cmd"
+    assert saved_sql_dup.finding_id == "f-inj-sql"
+    assert set((await board.to_snapshot())["findings"].keys()) == {"f-inj-sql", "f-inj-cmd"}
+
+
+@pytest.mark.asyncio
+async def test_add_finding_equal_tier_preserves_missing_verification_artifacts(
+    tmp_path: Path,
+) -> None:
+    board = AuditBlackboard("t-v17-eq-tier", tmp_path)
+    existing = _cand(
+        "f-eq-1",
+        vulnerability_type="XSS (Stored)",
+        cwe_id="CWE-79",
+        file_path="view.html",
+        line_start=46,
+        verification_tier="tier_a_live_verified",
+        verification_status="live_confirmed",
+        poc_script="GET /view?id=1",
+        blind_repro={"verdict": "live_reproduced"},
+        verification_artifact={"kind": "live_http"},
+    ).model_copy(
+        update={
+            "poc_output": "HTTP 200 <script>alert(1)</script>",
+            "reproduction_steps": ["Send GET /view?id=1"],
+            "expected_observation": "Payload reflected unescaped",
+        }
+    )
+    await board.add_finding(existing)
+
+    # Replacement omits / blanks all artifact fields and uses a non-preserved status.
+    replacement = _cand(
+        "f-eq-1-dup",
+        vulnerability_type="Stored Cross-Site Scripting (XSS)",
+        cwe_id="CWE-79",
+        file_path="view.html",
+        line_start=46,
+        verification_tier="tier_a_live_verified",
+        verification_status="pending",
+        poc_script="   ",
+        blind_repro={},
+        verification_artifact=None,
+        evidence_chain=[
+            _ev("controller.java", 10, step=1, role="source", snippet="body = req.body"),
+            _ev("view.html", 46, step=2, role="sink", snippet="[(${body})]"),
+        ],
+    )
+    merged = await board.add_finding(replacement)
+    assert merged.finding_id == "f-eq-1"
+    assert merged.verification_status == "live_confirmed"
+    assert merged.poc_script == "GET /view?id=1"
+    assert merged.poc_output == "HTTP 200 <script>alert(1)</script>"
+    assert merged.reproduction_steps == ["Send GET /view?id=1"]
+    assert merged.expected_observation == "Payload reflected unescaped"
+    assert merged.verification_artifact == {"kind": "live_http"}
+    assert merged.blind_repro == {"verdict": "live_reproduced"}
+
+    # Equal tier + preserved status still keeps existing non-empty fields missing in replacement,
+    # while letting explicit non-empty replacement values win.
+    replacement_2 = _cand(
+        "f-eq-1-dup-2",
+        vulnerability_type="Stored Cross-Site Scripting (XSS)",
+        cwe_id="CWE-79",
+        file_path="view.html",
+        line_start=46,
+        verification_tier="tier_a_live_verified",
+        verification_status="live_confirmed",
+        poc_script="GET /view?id=2",
+        evidence_chain=[
+            _ev("filter.java", 5, step=1, role="source", snippet="raw = filter(req)"),
+            _ev("controller.java", 10, step=2, role="propagator", snippet="body = raw"),
+            _ev("view.html", 46, step=3, role="sink", snippet="[(${body})]"),
+        ],
+    )
+    merged_2 = await board.add_finding(replacement_2)
+    assert merged_2.poc_script == "GET /view?id=2"
+    assert merged_2.poc_output == "HTTP 200 <script>alert(1)</script>"
+    assert merged_2.reproduction_steps == ["Send GET /view?id=1"]
+    assert merged_2.expected_observation == "Payload reflected unescaped"
+    assert merged_2.verification_artifact == {"kind": "live_http"}
+    assert merged_2.blind_repro == {"verdict": "live_reproduced"}
