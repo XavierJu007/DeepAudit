@@ -32,16 +32,30 @@ export type BlindReproVerdict =
   | "env_error"
   | "skipped";
 
+export interface RoleCredentialSpec {
+  username?: string;
+  email?: string;
+  password?: string;
+  headers?: Record<string, string>;
+  cookies?: Record<string, string>;
+}
+
+export type RoleCredentialSlot = "admin" | "user_a" | "user_b";
+export type RoleCredentialsMap = Partial<Record<RoleCredentialSlot, RoleCredentialSpec>>;
+
 export interface LiveVerificationConfig {
   mode: LiveVerificationMode;
   staging_url?: string | null;
   staging_credentials?: Record<string, string> | null;
+  role_credentials?: RoleCredentialsMap | null;
   allow_private_staging?: boolean;
   trigger_severities?: LiveVerificationSeverity[];
   allow_dependency_cache?: boolean;
   max_steps_per_finding?: number;
   enable_enrichment_retry?: boolean;
   has_staging_credentials?: boolean;
+  has_role_credentials?: boolean;
+  configured_roles?: Array<RoleCredentialSlot | string>;
 }
 
 export interface BlindReproHttpRequest {
@@ -85,6 +99,8 @@ export interface BlindReproResult {
   duration_ms?: number;
   previous_verification_tier?: string | null;
   resulting_verification_tier?: string | null;
+  has_role_credentials?: boolean;
+  configured_roles?: Array<RoleCredentialSlot | string>;
   executed_at?: string;
   [key: string]: unknown;
 }
@@ -810,6 +826,7 @@ export interface BlindReproduceRequest {
   mode?: "managed_stack" | "external_staging";
   staging_url?: string;
   staging_credentials?: Record<string, string>;
+  role_credentials?: RoleCredentialsMap | null;
   allow_private_staging?: boolean;
   allow_dependency_cache?: boolean;
   max_steps_per_finding?: number;
