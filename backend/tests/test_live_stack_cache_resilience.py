@@ -116,6 +116,10 @@ def test_find_prewarm_base_volume_enforces_exact_label():
         name=PREWARM_BASE_M2_VOLUME,
         attrs={"Labels": {"shadowlens.managed": "true"}},
     )
+    both_labels = SimpleNamespace(
+        name=PREWARM_BASE_M2_VOLUME,
+        attrs={"Labels": {"shadowlens.prewarm_base": "true", "shadowlens.managed": "true"}},
+    )
     valid = SimpleNamespace(
         name=PREWARM_BASE_M2_VOLUME,
         attrs={"Labels": {"shadowlens.prewarm_base": "true"}},
@@ -124,7 +128,7 @@ def test_find_prewarm_base_volume_enforces_exact_label():
     client.volumes.get.side_effect = NotFound("missing")
     assert _find_prewarm_base_volume(client, PREWARM_BASE_M2_VOLUME) is None
 
-    for bad in (unlabeled, wrong_val, managed_only):
+    for bad in (unlabeled, wrong_val, managed_only, both_labels):
         client.volumes.get.side_effect = None
         client.volumes.get.return_value = bad
         assert _find_prewarm_base_volume(client, PREWARM_BASE_M2_VOLUME) is None
@@ -360,6 +364,9 @@ def test_transient_retry_behavior_succeeds_stops_at_three_and_skips_compile_erro
     s_ok._build_maven_jar_into_volume(client_ok, out_ok)
     assert len(c_ok) == 2
     assert sleeps == [2.0]
+    cleanup_snippet = "find /m2/repo -name '*.lastUpdated' -delete 2>/dev/null || true;"
+    assert cleanup_snippet not in c_ok[0][0]["command"][-1]
+    assert cleanup_snippet in c_ok[1][0]["command"][-1]
 
     # 2. Maven stops after 3 attempts on persistent transient error.
     sleeps.clear()
@@ -382,6 +389,9 @@ def test_transient_retry_behavior_succeeds_stops_at_three_and_skips_compile_erro
         s_max._build_maven_jar_into_volume(client_max, out_max)
     assert len(c_max) == 3
     assert sleeps == [2.0, 5.0]
+    assert cleanup_snippet not in c_max[0][0]["command"][-1]
+    assert cleanup_snippet in c_max[1][0]["command"][-1]
+    assert cleanup_snippet in c_max[2][0]["command"][-1]
 
     # 3. Compile error does NOT retry.
     sleeps.clear()

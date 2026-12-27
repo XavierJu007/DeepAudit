@@ -1659,9 +1659,13 @@ def _find_prewarm_base_volume(client: docker.DockerClient, vol_name: str) -> str
         return None
     attrs = getattr(vol, "attrs", None)
     labels = attrs.get("Labels") if isinstance(attrs, dict) else None
-    if not isinstance(labels, dict) or labels.get(_PREWARM_BASE_LABEL_KEY) != "true":
+    if (
+        not isinstance(labels, dict)
+        or labels.get(_PREWARM_BASE_LABEL_KEY) != "true"
+        or labels.get("shadowlens.managed") == "true"
+    ):
         logger.warning(
-            "Ignoring prewarm base volume %r without label %s='true'",
+            "Ignoring prewarm base volume %r: requires %s='true' and must not have shadowlens.managed='true'",
             vol_name,
             _PREWARM_BASE_LABEL_KEY,
         )
@@ -2259,10 +2263,10 @@ class ManagedLiveStack:
             mvn_cmd_parts.extend(["-s", "/tmp/settings.xml"])
         mvn_cmd_parts.extend(["-DskipTests", f"-Dmaven.repo.local={m2_local}", "package"])
 
-        build_script = (
-            "set -e; "
-            f"mkdir -p /tmp/build /tmp/.m2 {m2_local}; "
-            f"{seed_m2_cmd}"
+        base_build_script_head = (
+            f"set -e; mkdir -p /tmp/build /tmp/.m2 {m2_local}; {seed_m2_cmd}"
+        )
+        build_script_tail = (
             f"{settings_cmd}"
             "cp -r /src/. /tmp/build/ && "
             "chmod -R u+w /tmp/build && "
@@ -2276,6 +2280,12 @@ class ManagedLiveStack:
         )
         try:
             for attempt in range(1, _BUILD_RETRY_MAX_ATTEMPTS + 1):
+                retry_cleanup_cmd = (
+                    f"find {m2_local} -name '*.lastUpdated' -delete 2>/dev/null || true; "
+                    if attempt > 1 and self._allow_dependency_cache
+                    else ""
+                )
+                build_script = f"{base_build_script_head}{retry_cleanup_cmd}{build_script_tail}"
                 builder = self._create_hardened_container(
                     client,
                     role="maven-build",
