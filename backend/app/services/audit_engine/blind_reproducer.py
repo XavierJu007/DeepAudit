@@ -2515,6 +2515,17 @@ def _harvest_session_from_step(
     return list(dict.fromkeys(new_secrets))
 
 
+_PATCH_VERIFY_MODE_RULE = (
+    "PATCH VERIFICATION MODE: The live target is a PATCHED build of a previously confirmed "
+    "vulnerability. If sending the exploit payload (including Stage-1 of a second-order chain "
+    "such as saving/uploading a malicious filename, SQL payload, or XSS payload) is now rejected "
+    "with HTTP 400/403/422 validation or sanitization errors, or sanitized/neutralized in output, "
+    "submit 'unreproducible_likely_fp' citing the exact HTTP response proving the patch blocked "
+    "it. Reserve 'report_incomplete' ONLY for missing authentication (HTTP 401) or missing "
+    "endpoint (HTTP 404) preventing you from reaching the target."
+)
+
+
 async def _run_single_blind_attempt(
     *,
     blind_brief: dict[str, Any],
@@ -2529,6 +2540,7 @@ async def _run_single_blind_attempt(
     session_secrets: Sequence[str] = (),
     suggested_role: str | None = None,
     finding_hint_text: str = "",
+    patch_verify_mode: bool = False,
 ) -> tuple[str, str, list[str], str | None, list[dict[str, Any]]]:
     """Execute one zero-source blind reproduction attempt (strictly 2 actions: http + verdict)."""
     session_nonce = generate_fence_nonce()
@@ -2560,6 +2572,8 @@ async def _run_single_blind_attempt(
         '{"action":"http","method":"GET","path":"/...",...} or '
         '{"action":"verdict","verdict":"...","evidence_summary":"...","missing_info":[]}.'
     )
+    if patch_verify_mode:
+        system_prompt = f"{system_prompt}\n{_PATCH_VERIFY_MODE_RULE}"
 
     user_parts = [
         f"Target Base URL: {transport.base_url}",
@@ -2823,6 +2837,7 @@ async def run_blind_reproduction_for_finding(
     runtime_notes: str | None = None,
     output_language: str | None = None,
     sessions: Any = None,
+    patch_verify_mode: bool = False,
 ) -> BlindReproResult:
     """Run zero-source blind reproduction for one finding with optional 1-shot enrichment retry."""
     started = time.monotonic()
@@ -2868,6 +2883,7 @@ async def run_blind_reproduction_for_finding(
         session_secrets=session_secrets,
         suggested_role=suggested_role,
         finding_hint_text=hint_1,
+        patch_verify_mode=patch_verify_mode,
     )
     # Refresh secrets in case Attempt #1 harvested a new session token/cookie/password.
     session_secrets = _collect_session_secrets(sessions)
@@ -2944,6 +2960,7 @@ async def run_blind_reproduction_for_finding(
                 session_secrets=session_secrets,
                 suggested_role=suggested_role,
                 finding_hint_text=hint_2,
+                patch_verify_mode=patch_verify_mode,
             )
             raw_transcript = raw_transcript_2
             session_secrets = _collect_session_secrets(sessions)
