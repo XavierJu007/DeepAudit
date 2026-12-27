@@ -77,10 +77,23 @@ def _normalized_file(path: str | None) -> str:
 _CWE_RE = re.compile(r"\bCWE-(\d+)\b", re.IGNORECASE)
 _VULN_ALIASES = {
     "sqli": "sql_injection",
+    "second_order_sqli": "sql_injection",
+    "second_order_sql_injection": "sql_injection",
+    "2nd_order_sqli": "sql_injection",
+    "2nd_order_sql_injection": "sql_injection",
     "cross_site_scripting": "xss",
+    "stored_xss": "xss",
+    "dom_xss": "xss",
+    "dom_based_xss": "xss",
+    "dom_cross_site_scripting": "xss",
+    "reflected_xss": "xss",
+    "reflected_cross_site_scripting": "xss",
+    "stored_cross_site_scripting": "xss",
+    "xss_stored": "xss",
     "directory_traversal": "path_traversal",
     "server_side_request_forgery": "ssrf",
     "insecure_direct_object_reference": "idor",
+    "idor_insecure_direct_object_reference": "idor",
     "missing_authorization": "cwe_862",
     "broken_access_control": "cwe_862",
     "authz_bypass": "cwe_862",
@@ -99,7 +112,25 @@ _VULN_ALIASES = {
     "insufficient_entropy": "weak_entropy",
     "default_credentials": "hardcoded_credentials",
     "hardcoded_credentials": "hardcoded_credentials",
+    "improper_cert_validation": "tls_verification",
+    "ssl_verification_disabled": "tls_verification",
+    "tls_verification_disabled": "tls_verification",
+    "insecure_tls": "tls_verification",
+    "permissive_cors": "cors_misconfiguration",
+    "cors_misconfiguration": "cors_misconfiguration",
+    "wildcard_cors": "cors_misconfiguration",
 }
+_PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)|（[^）]*）")
+_VERIFICATION_TIER_RANK = {
+    "unverified": 0,
+    "unreproducible": 1,
+    "tier_c_static": 2,
+    "tier_b_script": 3,
+    "legacy_verified": 4,
+    "tier_a_poc": 5,
+    "tier_a_live_verified": 6,
+}
+_PRESERVED_VERIFICATION_STATUSES = frozenset({"live_confirmed", "confirmed"})
 
 
 def canonical_cwe(cwe_id: str | None, title: str | None = None) -> str | None:
@@ -126,13 +157,48 @@ def _canonical_symbol(symbol: str | None) -> str:
 
 
 def _normalized_kind(finding: CandidateFinding) -> str:
-    kind = re.sub(r"[\W_]+", "_", finding.vulnerability_type.casefold()).strip("_")
+    raw = _PAREN_QUALIFIER_RE.sub(" ", finding.vulnerability_type or "")
+    kind = re.sub(r"[\W_]+", "_", raw.casefold()).strip("_")
     kind = _VULN_ALIASES.get(kind, kind)
     if kind in {"", "other", "unknown"}:
         cwe = canonical_cwe(finding.cwe_id, finding.title)
         if cwe:
             kind = cwe.casefold()
     return kind
+
+
+def _preserve_verified_state(target: CandidateFinding, existing: CandidateFinding) -> None:
+    """Prevent a colliding replacement chain from downgrading an already verified tier/status."""
+    existing_rank = _VERIFICATION_TIER_RANK.get(existing.verification_tier, 0)
+    target_rank = _VERIFICATION_TIER_RANK.get(target.verification_tier, 0)
+    if existing_rank > target_rank:
+        target.verification_tier = existing.verification_tier
+        target.verification_status = existing.verification_status
+        for attr in (
+            "poc_script",
+            "poc_output",
+            "reproduction_steps",
+            "expected_observation",
+            "verification_artifact",
+            "blind_repro",
+        ):
+            val = getattr(existing, attr)
+            if val is not None and (attr != "reproduction_steps" or bool(val)):
+                setattr(target, attr, val)
+    elif (
+        existing.verification_status in _PRESERVED_VERIFICATION_STATUSES
+        and target.verification_status not in _PRESERVED_VERIFICATION_STATUSES
+    ):
+        target.verification_status = existing.verification_status
+
+
+def _snapshot_priority(finding: CandidateFinding) -> tuple:
+    return (
+        _VERIFICATION_TIER_RANK.get(finding.verification_tier, 0),
+        finding.verification_status in _PRESERVED_VERIFICATION_STATUSES,
+        finding.critic_verdict != "rejected_fp",
+        _evidence_rank(finding),
+    )
 
 
 def _terminal_sink(finding: CandidateFinding) -> tuple[str, int]:
@@ -238,7 +304,10 @@ class AuditBlackboard:
             ):
                 # A chain and its gate/critic results travel together. Concatenating
                 # independent paths could manufacture a data-flow edge.
+                prior = existing
                 existing = finding.model_copy(deep=True)
+                if prior is not None and not updating_verdict:
+                    _preserve_verified_state(existing, prior)
                 existing.finding_id, existing.fingerprint = stable_id, fingerprint
                 findings[stable_id] = existing
                 self._fingerprints[fingerprint] = stable_id
@@ -310,13 +379,15 @@ class AuditBlackboard:
             state = _Snapshot.model_validate(snapshot).model_copy(deep=True)
         board = cls(state.task_id, task_dir)
         for key, finding in state.findings.items():
+            if key != finding.finding_id:
+                raise ValueError("Snapshot contains inconsistent finding IDs")
             fingerprint = _fingerprint(finding)
-            if key != finding.finding_id or fingerprint in board._fingerprints:
-                raise ValueError(
-                    "Snapshot contains inconsistent finding IDs or duplicate root causes"
-                )
             finding.fingerprint = fingerprint
-            board._fingerprints[fingerprint] = key
+            prior_key = board._fingerprints.get(fingerprint)
+            if prior_key is None or _snapshot_priority(finding) > _snapshot_priority(
+                state.findings[prior_key]
+            ):
+                board._fingerprints[fingerprint] = key
         board._state = state
         return board
 

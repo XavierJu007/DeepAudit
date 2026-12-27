@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import posixpath
@@ -2105,6 +2106,17 @@ class AuditOrchestrator:
         self._sync_phase0_ux_stats()
         self.framework_truth = await asyncio.to_thread(extract_framework_truth, self.root)
         self.repo_stats["framework_truth"] = self.framework_truth.to_public_dict()
+        try:
+            from ..framework_truth import emit_truth_sast_signals
+        except ImportError:
+            emit_truth_sast_signals = None  # type: ignore[assignment]
+        if callable(emit_truth_sast_signals):
+            for sig in emit_truth_sast_signals(self.framework_truth):
+                if self.in_scope_files is not None and sig.file_path not in self.in_scope_files:
+                    continue
+                await self.board.add_signal(sig)
+                if str(sig.severity or "").strip().lower() in _HIGH_SEVERITIES:
+                    self.p0_signals.add(sig.signal_id)
         self.hard_gate = HardGateValidator(self.root, framework_truth=self.framework_truth)
         await self._run_wave14b_analyzers(raw_route_matrix)
         await self._hydrate_project_security_memory()
@@ -4330,12 +4342,27 @@ class AuditOrchestrator:
         )
 
         if p_verdict is None and s_verdict is None:
-            if not self.budget_limited and not self.cancel.is_set():
-                self.partial = True
-                await self._warn(
-                    f"Dual-Critic {fid}: both critics failed without verdict ({p_status}/{s_status})"
-                )
-            return None
+            init_statuses = f"{p_status}/{s_status}"
+            if self.budget_limited or self.cancel.is_set():
+                return None
+            retry_node = _alloc_node("critic-retry", f"Review {fid} (Retry)")
+            retry_board = await AuditBlackboard.from_snapshot(live_board, self.task_dir)
+            retry_board.artifacts = self.board.artifacts
+            r_art, r_finding, r_status = await _run_side(
+                retry_node, primary_prompt, primary_gateway, retry_board
+            )
+            if r_art is not None and r_finding is not None and r_finding.critic_verdict is not None:
+                p_art, p_finding, p_status = r_art, r_finding, r_status
+                p_verdict = r_finding.critic_verdict
+                p_sev = str(r_finding.severity or orig_sev).strip().lower()
+            else:
+                if not self.budget_limited and not self.cancel.is_set():
+                    self.partial = True
+                    await self._warn(
+                        f"Dual-Critic {fid}: both critics and retry failed without verdict "
+                        f"({init_statuses}/{r_status})"
+                    )
+                return None
 
         stored = await self.board.get_finding(fid)
         if stored is None:
@@ -5955,16 +5982,24 @@ class AuditOrchestrator:
                             worker_llm._config = repro_cfg
                             worker_llm.adapter_factory = _worker_adapter_factory
 
+                        repro_kwargs: dict[str, Any] = {
+                            "transport": transport,
+                            "llm_service": worker_llm,
+                            "config": clamped_cfg,
+                            "project_root": patched_copy,
+                            "runtime_credentials": stack.runtime_credentials,
+                            "runtime_notes": stack.runtime_notes,
+                            "output_language": self.config.output_language,
+                            "sessions": fresh_sessions,
+                        }
+                        if (
+                            "patch_verify_mode"
+                            in inspect.signature(run_blind_reproduction_for_finding).parameters
+                        ):
+                            repro_kwargs["patch_verify_mode"] = True
                         res = await run_blind_reproduction_for_finding(
                             finding_dict,
-                            transport=transport,
-                            llm_service=worker_llm,
-                            config=clamped_cfg,
-                            project_root=patched_copy,
-                            runtime_credentials=stack.runtime_credentials,
-                            runtime_notes=stack.runtime_notes,
-                            output_language=self.config.output_language,
-                            sessions=fresh_sessions,
+                            **repro_kwargs,
                         )
                         verdict = getattr(res, "verdict", None)
                         if verdict == "live_reproduced":
