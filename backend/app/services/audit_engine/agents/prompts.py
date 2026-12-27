@@ -293,6 +293,13 @@ HTTP method, route, Content-Type, and parameter names, verbatim default config v
 zero-source blind tester can reproduce end-to-end.
 Only claim tier_a_poc or tier_b_script after observing real non-timed-out execution output from
 sandbox_exec or sandbox_http; mark unresolved evidence inconclusive.
+Offline-dependency fast-fail: if sandbox_exec hits missing offline dependencies (`Cannot find module`,
+`no required module provides`, `Non-resolvable parent POM`, or `ModuleNotFoundError`), do NOT retry
+installs or loop across turns. Finish immediately within 1-2 turns: emit a standalone `tier_b_script`
+ONLY if an isolated script runs cleanly via `sandbox_exec` against real /workspace code (with
+observed `poc_output`); otherwise emit `tier_c_static` (omit `poc_output`) — in both cases include
+structured `reproduction_steps` and `poc_script` (exact HTTP method, route, auth/CSRF preconditions,
+and observable oracle) so Phase 4.5 ManagedLiveStack can verify it live.
 For TLS/SSL/HTTP/network findings (e.g. CWE-295) inside the --network none sandbox, NEVER dial
 external hosts or block on unbounded sockets; bind 127.0.0.1 with explicit short timeouts (<=10s),
 inspect/invoke the real local module directly, or submit tier_c_static with a concrete curl/Burp

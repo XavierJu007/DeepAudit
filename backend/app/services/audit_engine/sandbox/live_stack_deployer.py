@@ -63,6 +63,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_APP_PORT = 8080
 DEFAULT_BASE_SANDBOX_IMAGE = "deepaudit/sandbox:latest"
 DEFAULT_JVM_GO_SANDBOX_IMAGE = "deepaudit/sandbox-jvm-go:latest"
+DEFAULT_BUILDER_SANDBOX_IMAGE = "shadowlens/sandbox-builder:latest"
 DEFAULT_MAVEN_BUILD_IMAGE = "maven:3.9-eclipse-temurin-17"
 DEFAULT_MYSQL_IMAGE = "mysql:8.0"
 DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
@@ -72,9 +73,14 @@ MANAGED_PY_DEPS_VOLUME = "shadowlens-py-deps"
 MANAGED_GO_DEPS_VOLUME = "shadowlens-go-deps"
 MANAGED_NODE_DEPS_VOLUME = "shadowlens-node-deps"
 _NODE_NPM_CANDIDATE_IMAGES: tuple[str, ...] = (
+    DEFAULT_BUILDER_SANDBOX_IMAGE,
     "deepaudit/sandbox-base:latest",
     "deepaudit/sandbox-deep:latest",
     DEFAULT_BASE_SANDBOX_IMAGE,
+    DEFAULT_JVM_GO_SANDBOX_IMAGE,
+)
+_GO_CGO_CANDIDATE_IMAGES: tuple[str, ...] = (
+    DEFAULT_BUILDER_SANDBOX_IMAGE,
     DEFAULT_JVM_GO_SANDBOX_IMAGE,
 )
 _PY_SKIP_SCAN_DIRS: frozenset[str] = frozenset(
@@ -1441,11 +1447,17 @@ def _validate_and_lock_probe_url(
     base_parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
     expected_scheme = base_parsed.scheme
     expected_host = base_parsed.hostname
-    expected_port = base_parsed.port or (443 if expected_scheme == "https" else 80)
+    try:
+        expected_port = base_parsed.port or (443 if expected_scheme == "https" else 80)
+    except ValueError:
+        return None, f"Invalid probe base URL port: {base_url}"
 
     if _URI_SCHEME_RE.match(cleaned) or "://" in cleaned:
         parsed = urllib.parse.urlsplit(cleaned)
-        actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            return None, f"Malformed probe URL port: {cleaned}"
         if (
             parsed.scheme != expected_scheme
             or parsed.hostname != expected_host
@@ -1461,7 +1473,10 @@ def _validate_and_lock_probe_url(
         normalized = base_url.rstrip("/") + cleaned
 
     final_parsed = urllib.parse.urlsplit(normalized)
-    final_port = final_parsed.port or (443 if final_parsed.scheme == "https" else 80)
+    try:
+        final_port = final_parsed.port or (443 if final_parsed.scheme == "https" else 80)
+    except ValueError:
+        return None, f"Malformed probe URL port after normalization: {cleaned}"
     if (
         final_parsed.scheme != expected_scheme
         or final_parsed.hostname != expected_host
@@ -1695,6 +1710,19 @@ class ManagedLiveStack:
     def _managed_node_deps_volume_name(self) -> str:
         return self._task_scoped_volume_name(MANAGED_NODE_DEPS_VOLUME)
 
+    def _validate_managed_volume_ownership(self, vol: Any, vol_name: str) -> None:
+        attrs = getattr(vol, "attrs", None)
+        labels = attrs.get("Labels") if isinstance(attrs, dict) else None
+        if (
+            not isinstance(labels, dict)
+            or labels.get("shadowlens.managed") != "true"
+            or labels.get("shadowlens.task_id") != self._task_id
+        ):
+            raise RuntimeError(
+                f"Refusing to mount existing volume {vol_name!r} with mismatched ownership labels "
+                f"(expected shadowlens.managed='true' and shadowlens.task_id={self._task_id!r})"
+            )
+
     def _create_or_get_dep_volume(
         self,
         client: docker.DockerClient,
@@ -1703,7 +1731,6 @@ class ManagedLiveStack:
         role: str,
     ) -> Any:
         vol_name = self._task_scoped_volume_name(prefix)
-        created = False
         try:
             vol = client.volumes.get(vol_name)
         except NotFound:
@@ -1711,27 +1738,16 @@ class ManagedLiveStack:
                 name=vol_name,
                 labels=self._stack_labels(role, ephemeral=True),
             )
-            created = True
-        if created:
-            if all(getattr(v, "name", None) != vol_name for v in self._ephemeral_volumes):
-                self._ephemeral_volumes.append(vol)
-            return vol
-        attrs = getattr(vol, "attrs", None)
-        labels = attrs.get("Labels") if isinstance(attrs, dict) else None
-        if (
-            isinstance(labels, dict)
-            and labels.get("shadowlens.managed") == "true"
-            and labels.get("shadowlens.task_id") == self._task_id
-            and all(getattr(v, "name", None) != vol_name for v in self._ephemeral_volumes)
-        ):
+        else:
+            self._validate_managed_volume_ownership(vol, vol_name)
+        if all(getattr(v, "name", None) != vol_name for v in self._ephemeral_volumes):
             self._ephemeral_volumes.append(vol)
         return vol
 
     def _ensure_managed_m2_cache_volume(self, client: docker.DockerClient) -> str:
         vol_name = self._managed_m2_cache_volume_name()
         try:
-            client.volumes.get(vol_name)
-            return vol_name
+            vol = client.volumes.get(vol_name)
         except NotFound:
             client.volumes.create(
                 name=vol_name,
@@ -1744,6 +1760,8 @@ class ManagedLiveStack:
                 },
             )
             return vol_name
+        self._validate_managed_volume_ownership(vol, vol_name)
+        return vol_name
 
     def _create_hardened_container(
         self,
@@ -1819,26 +1837,54 @@ class ManagedLiveStack:
         if not attach_internal_network and network_mode:
             kwargs["network_mode"] = network_mode
 
+        if attach_internal_network and self._network is None:
+            raise RuntimeError("Internal stack network has not been created")
+
         # CRITICAL docker-py quirk: NEVER pass network + networking_config together to
         # containers.create() because docker-py silently drops DNS aliases.
         container = client.containers.create(**kwargs)
         self._containers.append(container)
 
         if attach_internal_network:
-            if self._network is None:
-                raise RuntimeError("Internal stack network has not been created")
-            with suppress(Exception):
+            try:
                 container.reload()
-            attrs = getattr(container, "attrs", None) or {}
-            existing_nets = list(
-                ((attrs.get("NetworkSettings") or {}).get("Networks") or {}).keys()
-            )
-            for net_name in existing_nets:
-                if net_name != self._network.name:
-                    with suppress(Exception):
+                attrs = getattr(container, "attrs", None) or {}
+                existing_nets = list(
+                    ((attrs.get("NetworkSettings") or {}).get("Networks") or {}).keys()
+                )
+                for net_name in existing_nets:
+                    if net_name != self._network.name:
                         client.networks.get(net_name).disconnect(container, force=True)
-            aliases = [alias] if alias else None
-            self._network.connect(container, aliases=aliases)
+                aliases = [alias] if alias else None
+                self._network.connect(container, aliases=aliases)
+                container.reload()
+                post_attrs = getattr(container, "attrs", None) or {}
+                post_networks = (post_attrs.get("NetworkSettings") or {}).get("Networks")
+                if (
+                    isinstance(post_networks, dict)
+                    and post_networks
+                    and set(post_networks.keys()) != {self._network.name}
+                ):
+                    raise RuntimeError(
+                        f"Container {getattr(container, 'name', role)!r} remained attached to "
+                        f"unexpected networks {sorted(post_networks.keys())!r} "
+                        f"(expected only [{self._network.name!r}])"
+                    )
+            except BaseException:
+                if container in self._containers:
+                    self._containers.remove(container)
+                try:
+                    container.remove(force=True, v=True)
+                except NotFound:
+                    pass
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to remove container %r after internal-network failure (stack=%s): %s",
+                        getattr(container, "name", role),
+                        self._stack_id,
+                        cleanup_exc,
+                    )
+                raise
 
         return container
 
@@ -2510,6 +2556,37 @@ class ManagedLiveStack:
         self._runtime_notes = " ".join(notes)
         return app
 
+    def _find_local_go_cgo_image(
+        self,
+        client: docker.DockerClient,
+        preferred_build_image: str,
+    ) -> tuple[str | None, list[str]]:
+        candidates: list[str] = []
+        for img in (*_GO_CGO_CANDIDATE_IMAGES, preferred_build_image):
+            if img and img not in candidates:
+                candidates.append(img)
+        checked: list[str] = []
+        for idx, img in enumerate(candidates):
+            try:
+                client.images.get(img)
+            except DockerException:
+                continue
+            checked.append(img)
+            rc, _ = self._run_offline_probe_container(
+                client,
+                role=f"go-cgo-probe-{idx}",
+                image=img,
+                command=[
+                    "sh",
+                    "-c",
+                    "command -v go >/dev/null 2>&1 && (command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1)",
+                ],
+                timeout=10.0,
+            )
+            if rc == 0:
+                return img, checked
+        return None, checked
+
     def _build_go_binary_into_volume(
         self,
         client: docker.DockerClient,
@@ -2518,31 +2595,27 @@ class ManagedLiveStack:
         main_pkg: str,
         requires_cgo: bool,
     ) -> Any:
+        effective_build_image = build_image
         if requires_cgo:
-            rc, _ = self._run_offline_probe_container(
-                client,
-                role="go-cgo-probe",
-                image=build_image,
-                command=[
-                    "sh",
-                    "-c",
-                    "command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1",
-                ],
-                timeout=10.0,
-            )
-            if rc != 0:
+            cgo_image, checked = self._find_local_go_cgo_image(client, build_image)
+            if cgo_image is None:
                 raise StackDependencyError(
                     "missing_cgo_compiler",
-                    f"Go project requires CGO (e.g. go-sqlite3), but image {build_image} lacks gcc/cc",
+                    f"Go project requires CGO (e.g. go-sqlite3), but no locally cached builder image provides go + gcc/cc (checked: {checked})",
                     language="go",
-                    details={"image": build_image, "requires_cgo": True},
+                    details={"image": build_image, "checked_images": checked, "requires_cgo": True},
                 )
+            effective_build_image = cgo_image
         if not self._allow_dependency_cache:
             raise StackDependencyError(
                 "dependency_cache_disabled",
                 "Go project has external go.mod dependencies requiring download, but allow_dependency_cache=False",
                 language="go",
-                details={"image": build_image, "main_pkg": main_pkg, "requires_cgo": requires_cgo},
+                details={
+                    "image": effective_build_image,
+                    "main_pkg": main_pkg,
+                    "requires_cgo": requires_cgo,
+                },
             )
         src_vol = self._create_ephemeral_volume(client, "go-src")
         bin_vol = self._create_ephemeral_volume(client, "go-bin")
@@ -2563,7 +2636,7 @@ class ManagedLiveStack:
         builder = self._create_hardened_container(
             client,
             role="go-build",
-            image=build_image,
+            image=effective_build_image,
             entrypoint=[],
             command=["sh", "-ec", build_script, "--", main_pkg],
             alias=None,
@@ -2738,7 +2811,7 @@ class ManagedLiveStack:
 
     def _find_local_npm_image(self, client: docker.DockerClient) -> tuple[str | None, list[str]]:
         candidates: list[str] = []
-        for img in (self._blueprint.image, *_NODE_NPM_CANDIDATE_IMAGES):
+        for img in (*_NODE_NPM_CANDIDATE_IMAGES, self._blueprint.image):
             if img and img not in candidates:
                 candidates.append(img)
         checked: list[str] = []
@@ -3146,18 +3219,51 @@ class ManagedLiveStack:
 
         try:
             for container in containers:
-                with suppress(NotFound, DockerException, Exception):
+                try:
                     container.remove(force=True, v=True)
+                except NotFound:
+                    continue
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to remove live stack container %r (stack=%s): %s",
+                        getattr(container, "name", None) or getattr(container, "id", "unknown"),
+                        self._stack_id,
+                        exc,
+                    )
             for volume in volumes:
-                with suppress(NotFound, DockerException, Exception):
+                try:
                     volume.remove(force=True)
+                except NotFound:
+                    continue
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to remove live stack volume %r (stack=%s): %s",
+                        getattr(volume, "name", "unknown"),
+                        self._stack_id,
+                        exc,
+                    )
             if network is not None:
-                with suppress(NotFound, DockerException, Exception):
+                try:
                     network.remove()
+                except NotFound:
+                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to remove live stack network %r (stack=%s): %s",
+                        getattr(network, "name", None) or getattr(network, "id", "unknown"),
+                        self._stack_id,
+                        exc,
+                    )
         finally:
             if self._owns_client and self._client is not None:
-                with suppress(Exception):
+                try:
                     self._client.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to close Docker client (stack=%s): %s",
+                        self._stack_id,
+                        exc,
+                    )
                 self._client = None
 
     async def close(self) -> None:
@@ -3604,94 +3710,24 @@ def provision_multirole_sessions(
     route_matrix: Any = None,
     *,
     seed_accounts: bool = True,
+    project_root: Path | str | None = None,
 ) -> MultiRoleSessionJar:
-    """Bootstrap ephemeral ``admin``, ``user_a``, and ``user_b`` sessions for an isolated stack.
+    """Delegate lazily to the upgraded multi-stack session provisioner in ``live_authz_prober``."""
+    from ..live_authz_prober import provision_multirole_sessions as _impl
 
-    Uses per-run ``secrets.token_urlsafe(12)`` (16-char) credentials that fit
-    within typical 20-char app password limits (e.g. RuoYi ``UserConstants``),
-    are registered for redaction, and are NEVER printed or returned in public
-    dicts. Refuses DB seeding against ``external_staging`` targets.
-    """
-    jar = MultiRoleSessionJar()
-    run_tag = secrets.token_hex(3)
-    creds: dict[str, tuple[str, str]] = {}
-    for role in ("admin", "user_a", "user_b"):
-        uname = f"sl_{role}_{run_tag}"
-        pw = secrets.token_urlsafe(12)
-        creds[role] = (uname, pw)
-        jar.add_redaction_secret(pw)
-
-    blueprint = getattr(stack, "blueprint", None)
-    is_ruoyi = bool(getattr(blueprint, "is_ruoyi", False))
-    db_name = str(getattr(blueprint, "db_name", "app") or "app")
-    if truth_table is not None:
-        frameworks, _, _ = _truth_table_views(truth_table)
-        if "shiro" in frameworks and getattr(blueprint, "language", "") == "java":
-            is_ruoyi = is_ruoyi or "ruoyi" in str(getattr(blueprint, "framework", "")).lower()
-
-    seeded_user_ids: dict[str, str | int] = {}
-    if getattr(stack, "mode", None) == "external_staging":
-        jar.notes.append("External staging target: disposable DB seeding disabled")
-    elif seed_accounts:
-        db_kind, db_container = _find_managed_db_container(stack)
-        db_password = str(getattr(stack, "_db_password", "") or "")
-        if db_kind == "mysql" and db_container is not None and db_password:
-            mysql_ids, mysql_notes = _seed_ruoyi_mysql_accounts(
-                db_container, db_name, db_password, creds
-            )
-            seeded_user_ids.update(mysql_ids)
-            jar.notes.extend(mysql_notes)
-        elif db_kind == "postgres":
-            jar.notes.append(
-                "No supported disposable PostgreSQL auth schema configured; attempting HTTP bootstrap"
-            )
-
-    login_paths = _extract_auth_paths(
-        route_matrix,
-        defaults=_DEFAULT_LOGIN_PATHS,
-        tokens=("login", "signin", "sign-in", "token"),
+    return _impl(
+        stack,
+        truth_table=truth_table,
+        route_matrix=route_matrix,
+        seed_accounts=seed_accounts,
+        project_root=project_root,
     )
-    register_paths = _extract_auth_paths(
-        route_matrix,
-        defaults=_DEFAULT_REGISTER_PATHS,
-        tokens=("register", "signup", "sign-up"),
-    )
-
-    for role in ("admin", "user_a", "user_b"):
-        username, password = creds[role]
-        uid: str | int | None = seeded_user_ids.get(role)
-
-        if role not in seeded_user_ids and role != "admin":
-            reg_ok, reg_uid = _attempt_http_register(stack, register_paths, username, password)
-            if reg_ok and uid is None:
-                uid = reg_uid
-
-        headers, cookies, login_uid = _attempt_http_login(
-            stack, login_paths, username, password, is_ruoyi=is_ruoyi
-        )
-        if headers or cookies:
-            jar.set_session(
-                role,
-                headers=headers,
-                cookies=cookies,
-                user_id=login_uid if login_uid is not None else uid,
-                username=username,
-            )
-        else:
-            reason = (
-                "DB-seeded account login failed or unsupported login protocol"
-                if role in seeded_user_ids
-                else "No supported DB auth schema or HTTP /register + /login bootstrap succeeded"
-            )
-            jar.skipped_roles[role] = reason
-            jar.notes.append(f"Skipped role '{role}': {reason}")
-
-    return jar
 
 
 __all__ = [
     "DEFAULT_APP_PORT",
     "DEFAULT_BASE_SANDBOX_IMAGE",
+    "DEFAULT_BUILDER_SANDBOX_IMAGE",
     "DEFAULT_JVM_GO_SANDBOX_IMAGE",
     "DEFAULT_MAVEN_BUILD_IMAGE",
     "MANAGED_GO_DEPS_VOLUME",

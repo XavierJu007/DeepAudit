@@ -5,13 +5,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<EOF
-Usage: ${0##*/} [base|jvm-go|native|deep|all|legacy] [options]
+Usage: ${0##*/} [base|jvm-go|native|deep|builder|all|legacy] [options]
 
   base          Build deepaudit/sandbox-base:latest (default).
   jvm-go        Build the Java and Go tools.
   native        Build the C/C++ and Rust tools.
   deep          Build Joern for Layer B analysis.
-  all           Build base and all three extensions.
+  builder       Build shadowlens/sandbox-builder:latest (build-stage ONLY: adds
+                npm and gcc/libc6-dev on top of jvm-go; NEVER used for
+                --internal runtime containers).
+  all           Build base and all three runtime extensions.
   legacy        Build the original Dockerfile as deepaudit/sandbox:latest.
 
   --tag-legacy  Also tag base as deepaudit/sandbox:latest (base or all).
@@ -45,7 +48,7 @@ node_base=
 alpine_base=
 while (( $# )); do
     case "$1" in
-        base|jvm-go|native|deep|all|legacy)
+        base|jvm-go|native|deep|builder|all|legacy)
             [[ -z $profile ]] || fail "Choose one profile."
             profile=$1 ;;
         --tag-legacy) tag_legacy=true ;;
@@ -106,6 +109,7 @@ build_profile() {
     local name=$1 image="deepaudit/sandbox-$1:latest" dockerfile="Dockerfile.$1" target
     local check='python3 --version; node --version'
     local args=(--load --platform "$platforms")
+    local run_args=(--rm --network none)
     case "$name" in
         base)
             if [[ $tag_legacy == true ]]; then
@@ -135,10 +139,15 @@ build_profile() {
                 check+='; codeql version --format=terse'
             fi
             ;;
+        builder)
+            image=shadowlens/sandbox-builder:latest
+            run_args+=(--user 65534:65534 -e HOME=/tmp)
+            check='python3 --version; python3 -m pip --version; node --version; npm --version; go version; gcc --version | head -n 1; cc --version | head -n 1'
+            ;;
     esac
     DOCKER_BUILDKIT=1 docker build "${args[@]}" -f "$SCRIPT_DIR/$dockerfile" -t "$image" "$SCRIPT_DIR"
     for target in "${targets[@]}"; do
-        docker run --rm --network none --platform "$target" "$image" sh -ec "$check"
+        docker run "${run_args[@]}" --platform "$target" "$image" sh -ec "$check"
     done
 }
 
@@ -149,6 +158,17 @@ case "$profile" in
         done
         ;;
     base|legacy) build_profile "$profile" ;;
+    builder)
+        for target in "${targets[@]}"; do
+            if ! docker image inspect --platform "$target" deepaudit/sandbox-jvm-go:latest >/dev/null 2>&1; then
+                if ! docker image inspect --platform "$target" deepaudit/sandbox-base:latest >/dev/null 2>&1; then
+                    build_profile base
+                fi
+                build_profile jvm-go
+                break
+            fi
+        done
+        build_profile builder ;;
     *)
         for target in "${targets[@]}"; do
             if ! docker image inspect --platform "$target" deepaudit/sandbox-base:latest >/dev/null 2>&1; then

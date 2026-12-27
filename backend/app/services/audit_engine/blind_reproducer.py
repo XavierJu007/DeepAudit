@@ -376,13 +376,13 @@ def _check_ip_allowed(
         )
 
 
-def validate_staging_url(
+def _resolve_and_validate_staging_url(
     url: str,
     *,
     allow_private_staging: bool = False,
     resolver: Callable[..., list[Any]] | None = None,
-) -> str:
-    """Strictly validate an external staging base URL against SSRF and metadata pivoting."""
+) -> tuple[str, list[ipaddress.IPv4Address | ipaddress.IPv6Address]]:
+    """Validate staging URL against SSRF and return ``(normalized_url, resolved_ips)``."""
     if not isinstance(url, str):
         raise ValueError("staging_url must be a string")
     cleaned = url.strip()
@@ -421,8 +421,10 @@ def validate_staging_url(
     except ValueError:
         literal_ip = None
 
+    resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     if literal_ip is not None:
         _check_ip_allowed(literal_ip, allow_private=effective_allow_private)
+        resolved_ips.append(literal_ip)
     else:
         if (host == "localhost" or host.endswith(".localhost")) and not effective_allow_private:
             raise ValueError(
@@ -435,7 +437,6 @@ def validate_staging_url(
             infos = resolve_fn(host, lookup_port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ValueError(f"Failed to resolve staging_url host {host!r}: {exc}") from exc
-        resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
         for entry in infos or []:
             sockaddr = entry[4] if len(entry) >= 5 else None
             if not sockaddr:
@@ -453,7 +454,22 @@ def validate_staging_url(
     netloc_host = f"[{host}]" if ":" in host else host
     netloc = f"{netloc_host}:{port}" if port is not None else netloc_host
     norm_path = parsed.path.rstrip("/")
-    return f"{scheme}://{netloc}{norm_path}"
+    return f"{scheme}://{netloc}{norm_path}", resolved_ips
+
+
+def validate_staging_url(
+    url: str,
+    *,
+    allow_private_staging: bool = False,
+    resolver: Callable[..., list[Any]] | None = None,
+) -> str:
+    """Strictly validate an external staging base URL against SSRF and metadata pivoting."""
+    normalized, _ = _resolve_and_validate_staging_url(
+        url,
+        allow_private_staging=allow_private_staging,
+        resolver=resolver,
+    )
+    return normalized
 
 
 class LiveVerificationConfig(BaseModel):
@@ -1145,9 +1161,9 @@ class ExternalStagingHttpTransport:
         if not math.isfinite(timeout) or timeout <= 0:
             return _http_error_result("Probe timeout must be a positive finite number")
 
-        # Re-validate staging_url before dispatching to mitigate DNS rebinding.
+        # Resolve once per request and pin the validated IP to eliminate DNS rebinding TOCTOU.
         try:
-            validate_staging_url(
+            validated_base, resolved_ips = _resolve_and_validate_staging_url(
                 self._base_url,
                 allow_private_staging=self._allow_private,
                 resolver=self._resolver,
@@ -1155,9 +1171,34 @@ class ExternalStagingHttpTransport:
         except ValueError as exc:
             return _http_error_result(f"Staging URL policy blocked request: {exc}")
 
-        locked_url, err = _lock_same_origin_url(self._base_url, path)
+        locked_url, err = _lock_same_origin_url(validated_base, path)
         if err is not None or locked_url is None:
             return _http_error_result(err or "Off-origin URL blocked")
+
+        parsed_locked = urllib.parse.urlsplit(locked_url)
+        orig_host = (parsed_locked.hostname or "").strip().lower().rstrip(".")
+        try:
+            literal_ip = ipaddress.ip_address(orig_host)
+        except ValueError:
+            literal_ip = None
+
+        connect_url = locked_url
+        sni_hostname: str | None = None
+        pinned_host_header: str | None = None
+        if literal_ip is None:
+            pinned_ip = resolved_ips[0]
+            pinned_ip_host = (
+                f"[{pinned_ip}]" if isinstance(pinned_ip, ipaddress.IPv6Address) else str(pinned_ip)
+            )
+            pinned_netloc = (
+                f"{pinned_ip_host}:{parsed_locked.port}"
+                if parsed_locked.port is not None
+                else pinned_ip_host
+            )
+            connect_url = urllib.parse.urlunsplit(parsed_locked._replace(netloc=pinned_netloc))
+            pinned_host_header = parsed_locked.netloc
+            if parsed_locked.scheme.lower() == "https":
+                sni_hostname = orig_host.encode("idna").decode("ascii")
 
         safe_headers: dict[str, str] = {}
         for k, v in (headers or {}).items():
@@ -1165,6 +1206,8 @@ class ExternalStagingHttpTransport:
             if any(ch in ks or ch in vs for ch in ("\r", "\n", "\x00")):
                 return _http_error_result(f"Invalid control character in header {ks!r}")
             safe_headers[ks] = vs
+        if pinned_host_header and not any(k.lower() == "host" for k in safe_headers):
+            safe_headers["Host"] = pinned_host_header
 
         safe_cookies: dict[str, str] = {}
         for k, v in (cookies or {}).items():
@@ -1188,6 +1231,8 @@ class ExternalStagingHttpTransport:
             "params": params or None,
             "timeout": min(max(float(timeout), 0.5), 30.0),
         }
+        if sni_hostname is not None:
+            req_kwargs["extensions"] = {"sni_hostname": sni_hostname}
         if body is not None:
             if isinstance(body, (dict, list)):
                 req_kwargs["json"] = body
@@ -1202,7 +1247,7 @@ class ExternalStagingHttpTransport:
         )
         started = time.monotonic()
         try:
-            async with client.stream(norm_method, locked_url, **req_kwargs) as resp:
+            async with client.stream(norm_method, connect_url, **req_kwargs) as resp:
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in resp.aiter_bytes():
@@ -1873,23 +1918,29 @@ _CHAIN_PATH_KEY_RE = re.compile(
 )
 _ROLE_HINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "admin",
-        re.compile(r"\b(?:admin|administrator|superuser|privileged|role=admin)\b", re.IGNORECASE),
+        "unauth",
+        re.compile(
+            r"\b(?:unauth(?:enticated)?|anonymous|no auth(?:entication)?|"
+            r"without auth(?:entication)?|missing auth(?:entication)?|public endpoint)\b",
+            re.IGNORECASE,
+        ),
     ),
-    ("user_b", re.compile(r"\b(?:user_b|second user|other user|victim)\b", re.IGNORECASE)),
+    (
+        "user_b",
+        re.compile(r"\b(?:user_b|second user|other user|another user|victim)\b", re.IGNORECASE),
+    ),
     (
         "user_a",
         re.compile(
-            r"\b(?:authenticated|logged[- ]in|user_a|idor|cross[- ]account|ownership|session cookie)\b",
+            r"\b(?:authenticated|logged[- ]in|user_a|regular user|normal user|low[- ]priv(?:ilege)?|"
+            r"non[- ]admin|member|vertical|privilege escalation|privesc|idor|bola|"
+            r"cross[- ]account|ownership|session cookie)\b",
             re.IGNORECASE,
         ),
     ),
     (
-        "unauth",
-        re.compile(
-            r"\b(?:unauth(?:enticated|orized)?|anonymous|no auth|without auth|public endpoint)\b",
-            re.IGNORECASE,
-        ),
+        "admin",
+        re.compile(r"\b(?:admin|administrator|superuser|privileged|role=admin)\b", re.IGNORECASE),
     ),
 )
 
@@ -1928,8 +1979,10 @@ def _infer_suggested_role(finding: Any, available_roles: Sequence[str]) -> str |
         return None
     available_set = set(available_roles)
     explicit = _extract_attr(finding, "role", "required_role", "auth_role")
-    if isinstance(explicit, str) and explicit.strip() in available_set:
-        return explicit.strip()
+    if isinstance(explicit, str) and explicit.strip():
+        exp = explicit.strip()
+        if exp == "unauth" or exp in available_set:
+            return exp
     precond = _extract_attr(finding, "attack_preconditions")
     precond_text = (
         " ".join(str(x) for x in precond) if isinstance(precond, list) else str(precond or "")
@@ -1943,8 +1996,15 @@ def _infer_suggested_role(finding: Any, available_roles: Sequence[str]) -> str |
         )
     )
     for role_name, pattern in _ROLE_HINT_PATTERNS:
-        if role_name in available_set and pattern.search(haystack):
-            return role_name
+        if pattern.search(haystack):
+            if role_name == "unauth":
+                return "unauth"
+            if role_name in available_set:
+                return role_name
+            if role_name == "user_a":
+                for fallback in ("user_b", "member", "admin"):
+                    if fallback in available_set:
+                        return fallback
     return None
 
 
@@ -2083,11 +2143,17 @@ async def _run_single_blind_attempt(
     ]
     if available_roles:
         role_note = (
-            f"Pre-authenticated session roles available (pass via `role` field on `blind_http_request`; "
-            f"omitting `role` sends an unauthenticated request): {json.dumps(sorted(role_choices))}."
+            f"Pre-authenticated session roles available (pass via `role` field on `blind_http_request`): "
+            f"{json.dumps(sorted(role_choices))}."
         )
-        if suggested_role:
-            role_note += f" Suggested starting role from report context: {suggested_role!r}."
+        if suggested_role and suggested_role != "unauth":
+            role_note += (
+                f" Suggested role from report context: {suggested_role!r} "
+                "(automatically attached if `role` is omitted and no explicit auth header/cookie is set; "
+                'pass `role: "unauth"` to send an unauthenticated request).'
+            )
+        else:
+            role_note += " Omitting `role` sends an unauthenticated request."
         user_parts.append(role_note)
     if runtime_notes:
         user_parts.append(f"Target Runtime Notes: {runtime_notes}")
@@ -2178,12 +2244,25 @@ async def _run_single_blind_attempt(
         requested_role = (
             str(raw_role).strip() if isinstance(raw_role, str) and raw_role.strip() else None
         )
+        has_explicit_auth = bool(req_cookies) or any(
+            str(k).lower() in {"authorization", "cookie", "x-auth-token", "x-access-token"}
+            for k in (req_headers or {})
+        )
+        effective_role = requested_role
+        if (
+            effective_role is None
+            and not has_explicit_auth
+            and suggested_role
+            and suggested_role != "unauth"
+            and suggested_role in available_roles
+        ):
+            effective_role = suggested_role
 
-        if requested_role and sessions is not None and requested_role not in role_choices:
-            resp = _http_error_result(f"Unknown session role requested: {requested_role!r}")
+        if effective_role and sessions is not None and effective_role not in role_choices:
+            resp = _http_error_result(f"Unknown session role requested: {effective_role!r}")
         else:
             dispatch_headers, dispatch_cookies = _apply_session_to_request(
-                sessions, requested_role, req_headers, req_cookies
+                sessions, effective_role, req_headers, req_cookies
             )
             resp = await transport.probe_http(
                 method=method,
@@ -2203,8 +2282,8 @@ async def _run_single_blind_attempt(
             "body": req_body,
             "cookies": dict(req_cookies or {}),
         }
-        if requested_role:
-            req_record["role"] = requested_role
+        if effective_role:
+            req_record["role"] = effective_role
 
         step_record = {
             "step": http_steps_used,
@@ -3207,6 +3286,7 @@ async def run_single_finding_blind_reproduction(
     project_root: Path | None = None,
     output_language: str | None = None,
     resolver: Callable[..., list[Any]] | None = None,
+    sessions: Any = None,
 ) -> BlindReproResult:
     """High-level entry point managing stack/transport lifecycle for one finding."""
     prev_tier = str(
@@ -3253,6 +3333,7 @@ async def run_single_finding_blind_reproduction(
                 config=config,
                 project_root=project_root,
                 output_language=output_language,
+                sessions=sessions,
             )
 
     # managed_stack mode
@@ -3284,6 +3365,31 @@ async def run_single_finding_blind_reproduction(
     try:
         await stack.start()
         transport_managed = ManagedStackHttpTransport(stack)
+        active_sessions = sessions
+        if active_sessions is None:
+            try:
+                from .live_authz_prober import provision_multirole_sessions
+
+                route_matrix: Any = None
+                try:
+                    from .route_matrix import extract_route_matrix
+
+                    route_matrix = await asyncio.to_thread(extract_route_matrix, Path(project_root))
+                except Exception:
+                    route_matrix = None
+                active_sessions = await asyncio.to_thread(
+                    provision_multirole_sessions,
+                    stack,
+                    None,
+                    route_matrix,
+                    project_root=Path(project_root),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Multi-role session provisioning skipped during blind repro: %s",
+                    redact_secrets(str(exc)),
+                )
+                active_sessions = None
         return await run_blind_reproduction_for_finding(
             finding,
             transport=transport_managed,
@@ -3293,6 +3399,7 @@ async def run_single_finding_blind_reproduction(
             runtime_credentials=stack.runtime_credentials,
             runtime_notes=stack.runtime_notes,
             output_language=output_language,
+            sessions=active_sessions,
         )
     except Exception as exc:
         return BlindReproResult(

@@ -777,6 +777,20 @@ prompts:
                 )
             ]
         if sentinel_hunter in system:
+            sid = task["slice"]["slice_id"]
+            if sid != "slice-entry-1":
+                if turn == 0:
+                    return [("read_code", {"file_path": "app.py", "mode": "lines"})]
+                return [
+                    (
+                        "complete_slice",
+                        {
+                            "slice_id": sid,
+                            "summary": "Checked business logic slice.",
+                            "triaged_signals": [],
+                        },
+                    )
+                ]
             if turn == 0:
                 return [("read_code", {"file_path": DB, "mode": "lines"})]
             # Cancel mid-hunter after turn 0 has been checkpointed!

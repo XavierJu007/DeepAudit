@@ -17,15 +17,21 @@ Security invariants:
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import base64
 import concurrent.futures
+import hashlib
 import inspect
 import json
+import os
 import re
+import secrets
 import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from app.utils.redaction import redact_secrets
@@ -819,6 +825,7 @@ def probe_live_authz_matrix(
     route_list = _extract_routes(route_matrix)
     deduped_routes: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
+    routes_truncated = 0
     for route in route_list:
         raw_method = str(route.get("method") or "GET").strip().upper()
         if raw_method not in _ALLOWED_METHODS:
@@ -830,9 +837,10 @@ def probe_live_authz_matrix(
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        deduped_routes.append(route)
         if len(deduped_routes) >= limit:
-            break
+            routes_truncated += 1
+            continue
+        deduped_routes.append(route)
 
     present_roles = jar.available_roles()
     auth_roles = [r for r in present_roles if r != "unauth"]
@@ -972,6 +980,19 @@ def probe_live_authz_matrix(
                     target_is_user_a_id=target_is_user_a_id,
                 )
 
+            body_b = (
+                str(raw_resps["user_b"].get("body_preview") or "") if "user_b" in raw_resps else ""
+            )
+            user_b_self_scoped = bool(
+                is_dynamic
+                and "user_b" in raw_resps
+                and _is_accessible(raw_resps["user_b"])
+                and user_b_id is not None
+                and str(user_b_id) != str(user_a_id)
+                and _body_contains_identifier(body_b, user_b_id)
+                and not _body_contains_identifier(body_b, user_a_id)
+                and not _body_contains_identifier(body_b, user_a_username)
+            )
             if is_privileged and breached_low_role is not None:
                 verdict = "confirmed_vertical_privesc"
                 reason = (
@@ -1016,6 +1037,28 @@ def probe_live_authz_matrix(
                 reason = "Dynamic resource route allowed user_a and denied user_b"
                 evidence = [steps["unauth"], steps["user_b"]]
                 counter_evidence = [steps["user_a"]]
+            elif unauth_guarded and is_privileged and not low_priv_roles:
+                verdict = "inconclusive"
+                reason = (
+                    "Privileged route blocked unauthenticated access, but no low-privilege "
+                    "session role was available to test vertical authorization"
+                )
+                evidence = [steps[r] for r in roles_to_probe]
+            elif (
+                unauth_guarded
+                and is_dynamic
+                and "user_a" in raw_resps
+                and "user_b" in raw_resps
+                and _is_accessible(raw_resps["user_a"])
+                and _is_accessible(raw_resps["user_b"])
+                and not user_b_self_scoped
+            ):
+                verdict = "inconclusive"
+                reason = (
+                    "Dynamic resource route returned accessible responses to both user_a and "
+                    "user_b without definitive ownership proof"
+                )
+                evidence = [steps[r] for r in roles_to_probe]
             elif unauth_guarded:
                 verdict = "confirmed_guarded"
                 reason = f"Unauthenticated access blocked ({steps['unauth']['guard_reason']})"
@@ -1087,14 +1130,1620 @@ def probe_live_authz_matrix(
             "total_routes_input": len(route_list),
             "routes_evaluated": len(all_records),
             "routes_probed": routes_probed,
+            "routes_truncated": routes_truncated,
             **counts,
             "findings_count": len(findings),
         },
     }
 
 
+# ---------------------------------------------------------------------------
+# Multi-role session provisioning (isolated ManagedLiveStack only)
+# ---------------------------------------------------------------------------
+
+_SAFE_EPHEMERAL_USER_RE = re.compile(r"^[a-z0-9_]{3,32}$")
+_SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SAFE_HEX_RE = re.compile(r"^[0-9a-f]+$")
+_AUTH_API_PREFIXES: tuple[str, ...] = ("/api/auth", "/api/users", "/api")
+_DEFAULT_LOGIN_PATHS: tuple[str, ...] = (
+    "/api/auth/login",
+    "/api/users/login",
+    "/auth/login",
+    "/login",
+    "/api/login",
+    "/users/login",
+    "/auth/token",
+    "/api/auth/token",
+)
+_DEFAULT_REGISTER_PATHS: tuple[str, ...] = (
+    "/api/auth/register",
+    "/api/users/register",
+    "/api/users",
+    "/auth/register",
+    "/register",
+    "/api/register",
+    "/signup",
+    "/api/auth/signup",
+    "/api/signup",
+)
+_LOGIN_ROUTE_TOKENS: tuple[str, ...] = ("login", "signin", "sign-in", "authenticate", "token")
+_REGISTER_ROUTE_TOKENS: tuple[str, ...] = ("register", "signup", "sign-up")
+_SEED_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "target",
+        "vendor",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "build",
+        "dist",
+        ".audit_artifacts",
+        ".next",
+        "coverage",
+        "test",
+        "tests",
+        "__tests__",
+    }
+)
+_SEED_SQL_NAMES: frozenset[str] = frozenset(
+    {"data.sql", "seed.sql", "seeds.sql", "init.sql", "demo.sql", "import.sql", "fixtures.sql"}
+)
+_SEED_CODE_NAMES: frozenset[str] = frozenset(
+    {
+        "seed.js",
+        "seed.ts",
+        "seed.mjs",
+        "seed.cjs",
+        "seeds.js",
+        "seed.py",
+        "seeds.py",
+        "fixtures.py",
+        "fixtures.js",
+    }
+)
+_SEED_SQL_RE = re.compile(
+    r"^(?:data|seed|seeds|init|demo|import|fixtures?)(?:[-_][a-z0-9]+)?\.sql$", re.IGNORECASE
+)
+_SEED_CODE_RE = re.compile(
+    r"^(?:seed|seeds|fixtures?|demo)(?:[-_][a-z0-9]+)?\.(?:js|ts|mjs|cjs|py)$", re.IGNORECASE
+)
+_SEED_MAX_DEPTH = 6
+_SEED_MAX_FILES = 24
+_SEED_MAX_BYTES = 256 * 1024
+_SEED_USER_TABLE_RE = re.compile(
+    r"(?:^|_)(?:users?|accounts?|members?|auth_users?|sys_users?|app_users?|logins?)$",
+    re.IGNORECASE,
+)
+_HASH_PREFIXES: tuple[str, ...] = (
+    "$2a$",
+    "$2b$",
+    "$2y$",
+    "$2x$",
+    "$argon2",
+    "$pbkdf2",
+    "$scrypt",
+    "$5$",
+    "$6$",
+    "pbkdf2:",
+    "pbkdf2_",
+    "scrypt:",
+    "argon2:",
+    "sha256$",
+    "sha512$",
+    "sha1$",
+    "md5$",
+    "{bcrypt}",
+    "{pbkdf2}",
+    "{scrypt}",
+    "{argon2}",
+    "{sha256}",
+    "{md5}",
+)
+_HEX_DIGEST_RE = re.compile(
+    r"^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{128}$"
+)
+_SQL_INSERT_RE = re.compile(
+    r"\bINSERT\s+(?:OR\s+\w+\s+|IGNORE\s+)?INTO\s+([A-Za-z0-9_.\"`\[\]]+)\s*\(([^)]+)\)\s*VALUES\s*",
+    re.IGNORECASE,
+)
+_ADMIN_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:admin|administrator|superadmin|superuser|owner|root|staff|manager)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_USER_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:user|member|customer|client|viewer|editor|standard|common|normal|regular|guest)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_JS_VAR_DECL_RE = re.compile(
+    r"""(?:^|(?<=[;\n]))\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^;\r\n]{1,512})"""
+)
+_JS_QUOTED_LITERAL_RE = re.compile(r"""^(['"])((?:\\.|(?!\1)[^\\\r\n]){0,128})\1$""")
+_JS_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_JS_OBJ_RE = re.compile(r"\{([^{}]{10,1200})\}")
+_JS_KV_STR_RE = re.compile(
+    r"""(?:^|[,;\s])['"]?(username|user_name|userName|login|login_name|email|mail|"""
+    r"""password|passwd|pwd|role|roles|role_name|roleName|role_key|user_role|userRole|"""
+    r"""authority|type)['"]?\s*:\s*(['"])([^'"\\\r\n]{1,128})\2"""
+)
+_JS_KV_HASH_CALL_PREFIX_RE = re.compile(
+    r"""(?:^|[,;\s])['"]?(?:password|passwd|pwd)['"]?\s*:\s*(?:await\s+)?"""
+    r"""(?:[A-Za-z_$][A-Za-z0-9_$]*\.)*(?:hash|hashSync|hashPassword|hash_password|"""
+    r"""scryptSync|encryptPassword|createPasswordHash)\s*\("""
+)
+_JS_KV_PW_EXPR_RE = re.compile(
+    r"""(?:^|[,;\s])['"]?(?:password|passwd|pwd)['"]?\s*:\s*([^,}\r\n]{1,256})"""
+)
+_JS_KV_VAR_RE = re.compile(
+    r"""(?:^|[,;\s])['"]?(username|user_name|userName|login|email|password|passwd|pwd|role)['"]?"""
+    r"""\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)(?=\s*[,}\r\n])"""
+)
+_JS_KV_BOOL_ADMIN_RE = re.compile(
+    r"""(?:^|[,;\s])['"]?(?:isAdmin|is_admin|isSuperuser|is_superuser|admin)['"]?\s*:\s*(true|false|1|0)\b""",
+    re.IGNORECASE,
+)
+_PY_HASH_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "hash",
+        "hash_password",
+        "hashpw",
+        "generate_password_hash",
+        "make_password",
+        "encrypt_password",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _SeedAccount:
+    username: str | None
+    email: str | None
+    password: str
+    role_hint: Literal["admin", "user"]
+    role_from_field: bool
+    source_file: str
+
+
+def _is_external_staging_stack(stack: Any) -> bool:
+    if str(getattr(stack, "mode", None) or "").strip().lower() == "external_staging":
+        return True
+    return _is_external_staging_transport(stack)
+
+
+def _run_coro_sync(awaitable: Any) -> Any:
+    return _run_awaitable_sync(awaitable)
+
+
+def _stack_probe_sync(
+    stack: Any,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: Any = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    try:
+        if hasattr(stack, "_probe_http_sync") and callable(stack._probe_http_sync):
+            return _normalize_response(
+                stack._probe_http_sync(method, path, headers=headers, body=body, timeout=timeout),
+                0,
+            )
+        if hasattr(stack, "probe_http") and callable(stack.probe_http):
+            res = stack.probe_http(
+                method=method,
+                path=path,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+            )
+            if inspect.isawaitable(res):
+                res = _run_coro_sync(res)
+            return (
+                _normalize_response(res, 0)
+                if isinstance(res, Mapping) or hasattr(res, "status_code")
+                else {
+                    "status_code": 0,
+                    "headers": {},
+                    "set_cookies": [],
+                    "body_preview": "",
+                    "error": "Invalid probe result",
+                }
+            )
+        if hasattr(stack, "request") and callable(stack.request):
+            res = stack.request(method, path, headers=headers, json_body=body)
+            if inspect.isawaitable(res):
+                res = _run_coro_sync(res)
+            return _normalize_response(res, 0)
+        return {
+            "status_code": 0,
+            "headers": {},
+            "set_cookies": [],
+            "body_preview": "",
+            "error": "Stack provides no HTTP probe method",
+        }
+    except Exception as exc:
+        return {
+            "status_code": 0,
+            "headers": {},
+            "set_cookies": [],
+            "body_preview": "",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _extract_auth_paths(
+    route_matrix: Any,
+    *,
+    defaults: tuple[str, ...],
+    tokens: tuple[str, ...],
+    extra_paired_register_from_logins: Sequence[str] = (),
+    expand_unprefixed: bool = True,
+    max_paths: int = 16,
+) -> list[str]:
+    found: list[str] = []
+    expanded: list[str] = []
+    routes = _extract_routes(route_matrix)
+    login_prefixes = {
+        lp.rsplit("/", 1)[0].lower()
+        for lp in extra_paired_register_from_logins
+        if "/" in lp and lp.rsplit("/", 1)[0]
+    }
+    paired_candidates: list[str] = []
+
+    for route in routes:
+        method = str(route.get("method") or "").strip().upper()
+        path = str(route.get("path") or "").strip()
+        if method not in {"POST", "ANY"} or not path.startswith("/"):
+            continue
+        if _is_dynamic_path(path) or any(ch in path for ch in ("{", "<", ":")):
+            continue
+        norm = path.rstrip("/") or "/"
+        if norm == "/":
+            continue
+        low = norm.lower()
+        last_seg = low.rsplit("/", 1)[-1]
+        if last_seg in tokens or any(low == f"/{t}" or low.endswith(f"/{t}") for t in tokens):
+            if norm not in found:
+                found.append(norm)
+            if expand_unprefixed and norm.count("/") == 1:
+                for prefix in _AUTH_API_PREFIXES:
+                    prefixed = f"{prefix}{norm}"
+                    if prefixed not in found and prefixed not in expanded:
+                        expanded.append(prefixed)
+        elif login_prefixes and last_seg == "users" and low in login_prefixes:
+            if norm not in paired_candidates:
+                paired_candidates.append(norm)
+
+    for p in expanded:
+        if p not in found:
+            found.append(p)
+    for p in paired_candidates:
+        if p not in found:
+            found.append(p)
+    for dflt in defaults:
+        if dflt not in found:
+            found.append(dflt)
+    return found[: max(1, max_paths)]
+
+
+def _looks_like_password_hash(value: str) -> bool:
+    s = value.strip()
+    if not s:
+        return True
+    low = s.lower()
+    if any(low.startswith(prefix) for prefix in _HASH_PREFIXES):
+        return True
+    return bool(_HEX_DIGEST_RE.match(s))
+
+
+def _clean_plaintext_password(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.lower().startswith("{noop}"):
+        s = s[6:]
+    if len(s) < 3 or len(s) > 128:
+        return None
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
+        return None
+    if _looks_like_password_hash(s):
+        return None
+    return s
+
+
+def _classify_role_hint(
+    *,
+    role_val: str | None = None,
+    admin_flag: bool | None = None,
+    username: str | None = None,
+    email: str | None = None,
+) -> tuple[Literal["admin", "user"], bool]:
+    if admin_flag is True:
+        return "admin", True
+    if isinstance(role_val, str) and role_val.strip():
+        rv = role_val.strip()
+        if _ADMIN_HINT_RE.search(rv):
+            return "admin", True
+        if _USER_HINT_RE.search(rv):
+            return "user", True
+    if admin_flag is False:
+        return "user", True
+    for hint_text in (username, email):
+        if isinstance(hint_text, str) and _ADMIN_HINT_RE.search(hint_text):
+            return "admin", False
+    return "user", False
+
+
+def _strip_sql_comments(sql: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_single:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+        elif ch == "-" and nxt == "-":
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _split_sql_values_tuples(text: str, start_idx: int) -> list[list[str | None]]:
+    """Parse one or more SQL ``(...), (...);`` value tuples starting at ``start_idx``."""
+    tuples: list[list[str | None]] = []
+    i = start_idx
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] != "(":
+            break
+        i += 1
+        vals: list[str | None] = []
+        buf: list[str] = []
+        depth = 0
+        in_quote = False
+        was_quoted = False
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                if ch == "'" and nxt == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_quote = False
+                else:
+                    buf.append(ch)
+                i += 1
+                continue
+            if ch == "'":
+                in_quote = True
+                was_quoted = True
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")":
+                if depth == 0:
+                    tok = "".join(buf).strip()
+                    vals.append(
+                        tok
+                        if was_quoted
+                        else (tok if tok.lower() in {"true", "false", "0", "1"} else None)
+                    )
+                    i += 1
+                    break
+                depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "," and depth == 0:
+                tok = "".join(buf).strip()
+                vals.append(
+                    tok
+                    if was_quoted
+                    else (tok if tok.lower() in {"true", "false", "0", "1"} else None)
+                )
+                buf = []
+                was_quoted = False
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        if vals:
+            tuples.append(vals)
+        while i < n and text[i].isspace():
+            i += 1
+        if i < n and text[i] == ",":
+            i += 1
+            continue
+        break
+    return tuples
+
+
+def _parse_sql_seed_accounts(content: str, rel_path: str) -> list[_SeedAccount]:
+    accounts: list[_SeedAccount] = []
+    cleaned = _strip_sql_comments(content)
+    for match in _SQL_INSERT_RE.finditer(cleaned):
+        raw_table = match.group(1).strip().strip('"`[]')
+        table = raw_table.rsplit(".", 1)[-1].strip('"`[]')
+        if not _SEED_USER_TABLE_RE.search(table):
+            continue
+        cols = [c.strip().strip('"`[]').lower() for c in match.group(2).split(",")]
+        for row in _split_sql_values_tuples(cleaned, match.end()):
+            if len(row) != len(cols):
+                continue
+            row_map = dict(zip(cols, row, strict=True))
+            username = next(
+                (
+                    row_map[k]
+                    for k in ("username", "user_name", "login", "login_name", "uname")
+                    if row_map.get(k)
+                ),
+                None,
+            )
+            email = next(
+                (row_map[k] for k in ("email", "e_mail", "mail") if row_map.get(k)),
+                None,
+            )
+            if not username and not email:
+                continue
+            raw_pw = next(
+                (
+                    row_map[k]
+                    for k in ("password", "passwd", "pwd", "pass", "password_hash")
+                    if row_map.get(k)
+                ),
+                None,
+            )
+            password = _clean_plaintext_password(raw_pw)
+            if not password:
+                continue
+            role_val = next(
+                (
+                    row_map[k]
+                    for k in (
+                        "role",
+                        "roles",
+                        "role_name",
+                        "role_key",
+                        "user_role",
+                        "authority",
+                        "authorities",
+                        "type",
+                        "user_type",
+                        "scope",
+                    )
+                    if row_map.get(k)
+                ),
+                None,
+            )
+            admin_flag: bool | None = None
+            for flag_col in ("is_admin", "is_superuser", "admin"):
+                fv = row_map.get(flag_col)
+                if fv is not None:
+                    fl = fv.strip().lower()
+                    if fl in {"true", "1"}:
+                        admin_flag = True
+                        break
+                    if fl in {"false", "0"}:
+                        admin_flag = False
+            role_hint, role_from_field = _classify_role_hint(
+                role_val=role_val,
+                admin_flag=admin_flag,
+                username=username,
+                email=email,
+            )
+            accounts.append(
+                _SeedAccount(
+                    username=username,
+                    email=email,
+                    password=password,
+                    role_hint=role_hint,
+                    role_from_field=role_from_field,
+                    source_file=rel_path,
+                )
+            )
+    return accounts
+
+
+def _strip_js_line_comment(expr: str) -> str:
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(expr):
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in {"'", '"'}:
+            in_quote = ch
+        elif ch == "/" and idx + 1 < len(expr) and expr[idx + 1] == "/":
+            return expr[:idx]
+    return expr
+
+
+def _strip_balanced_outer_parens(expr: str) -> str:
+    cur = expr.strip()
+    while len(cur) >= 2 and cur[0] == "(" and cur[-1] == ")":
+        depth = 0
+        in_quote: str | None = None
+        escaped = False
+        wraps_whole = True
+        for idx, ch in enumerate(cur):
+            if in_quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in {"'", '"'}:
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(cur) - 1:
+                    wraps_whole = False
+                    break
+        if wraps_whole and depth == 0:
+            cur = cur[1:-1].strip()
+        else:
+            break
+    return cur
+
+
+def _split_js_fallback_branches(expr: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    idx = 0
+    n = len(expr)
+    while idx < n:
+        ch = expr[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if ch in {"'", '"'}:
+            in_quote = ch
+            idx += 1
+            continue
+        if ch == "(":
+            depth += 1
+            idx += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            idx += 1
+            continue
+        if depth == 0 and idx + 1 < n and expr[idx : idx + 2] in {"||", "??"}:
+            parts.append(expr[start:idx].strip())
+            idx += 2
+            start = idx
+            continue
+        idx += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _unescape_js_literal(raw: str, quote: str) -> str:
+    return raw.replace(f"\\{quote}", quote).replace("\\\\", "\\")
+
+
+def _resolve_js_literal_expr(expr: str, str_consts: Mapping[str, str]) -> str | None:
+    cleaned = _strip_balanced_outer_parens(_strip_js_line_comment(expr))
+    if not cleaned:
+        return None
+    branches = _split_js_fallback_branches(cleaned)
+    if len(branches) > 1:
+        for branch in branches:
+            resolved = _resolve_js_literal_expr(branch, str_consts)
+            if resolved:
+                return resolved
+        return None
+    lit = _JS_QUOTED_LITERAL_RE.match(cleaned)
+    if lit:
+        val = _unescape_js_literal(lit.group(2), lit.group(1))
+        return val if val else None
+    if _JS_IDENT_RE.match(cleaned) and cleaned in str_consts:
+        return str_consts[cleaned]
+    return None
+
+
+def _extract_first_js_call_arg(text: str, start_idx: int) -> str:
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for idx in range(start_idx, len(text)):
+        ch = text[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in {"'", '"'}:
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return text[start_idx:idx].strip()
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return text[start_idx:idx].strip()
+    return text[start_idx:].strip()
+
+
+def _parse_js_seed_accounts(content: str, rel_path: str) -> list[_SeedAccount]:
+    accounts: list[_SeedAccount] = []
+    str_consts: dict[str, str] = {}
+    for m in _JS_VAR_DECL_RE.finditer(content):
+        resolved = _resolve_js_literal_expr(m.group(2), str_consts)
+        if resolved is not None:
+            str_consts[m.group(1)] = resolved
+
+    for obj_match in _JS_OBJ_RE.finditer(content):
+        body = obj_match.group(1)
+        fields: dict[str, str] = {}
+        for km in _JS_KV_STR_RE.finditer(body):
+            fields[km.group(1).lower()] = km.group(3)
+        for vm in _JS_KV_VAR_RE.finditer(body):
+            k = vm.group(1).lower()
+            if k not in fields and vm.group(2) in str_consts:
+                fields[k] = str_consts[vm.group(2)]
+        raw_pw = fields.get("password") or fields.get("passwd") or fields.get("pwd")
+        if not raw_pw:
+            hm = _JS_KV_HASH_CALL_PREFIX_RE.search(body)
+            if hm:
+                raw_pw = _resolve_js_literal_expr(
+                    _extract_first_js_call_arg(body, hm.end()), str_consts
+                )
+        if not raw_pw:
+            em = _JS_KV_PW_EXPR_RE.search(body)
+            if em:
+                raw_pw = _resolve_js_literal_expr(em.group(1), str_consts)
+        password = _clean_plaintext_password(raw_pw)
+        if not password:
+            continue
+        username = next(
+            (fields[k] for k in ("username", "user_name", "login", "login_name") if fields.get(k)),
+            None,
+        )
+        email = fields.get("email") or fields.get("mail")
+        if not username and not email:
+            continue
+        role_val = next(
+            (
+                fields[k]
+                for k in (
+                    "role",
+                    "roles",
+                    "role_name",
+                    "rolename",
+                    "role_key",
+                    "user_role",
+                    "userrole",
+                    "authority",
+                    "type",
+                )
+                if fields.get(k)
+            ),
+            None,
+        )
+        admin_flag: bool | None = None
+        bm = _JS_KV_BOOL_ADMIN_RE.search(body)
+        if bm:
+            admin_flag = bm.group(1).lower() in {"true", "1"}
+        role_hint, role_from_field = _classify_role_hint(
+            role_val=role_val,
+            admin_flag=admin_flag,
+            username=username,
+            email=email,
+        )
+        accounts.append(
+            _SeedAccount(
+                username=username,
+                email=email,
+                password=password,
+                role_hint=role_hint,
+                role_from_field=role_from_field,
+                source_file=rel_path,
+            )
+        )
+    return accounts
+
+
+def _resolve_py_str(
+    node: ast.AST, str_vars: Mapping[str, str], *, allow_hash_call: bool = False
+) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (bytes, bytearray))
+        and allow_hash_call
+    ):
+        return node.value.decode("utf-8", errors="ignore")
+    if isinstance(node, ast.Name) and node.id in str_vars:
+        return str_vars[node.id]
+    if allow_hash_call and isinstance(node, ast.Call):
+        fn_name = ""
+        if isinstance(node.func, ast.Name):
+            fn_name = node.func.id.lower()
+        elif isinstance(node.func, ast.Attribute):
+            fn_name = node.func.attr.lower()
+        if fn_name in _PY_HASH_CALL_NAMES and node.args:
+            return _resolve_py_str(node.args[0], str_vars, allow_hash_call=True)
+    return None
+
+
+def _account_from_py_pairs(
+    pairs: Mapping[str, ast.AST],
+    str_vars: Mapping[str, str],
+    rel_path: str,
+) -> _SeedAccount | None:
+    lowered = {k.lower(): v for k, v in pairs.items()}
+    username = next(
+        (
+            _resolve_py_str(lowered[k], str_vars)
+            for k in ("username", "user_name", "login", "login_name")
+            if k in lowered
+        ),
+        None,
+    )
+    email = next(
+        (_resolve_py_str(lowered[k], str_vars) for k in ("email", "mail") if k in lowered),
+        None,
+    )
+    if not username and not email:
+        return None
+    raw_pw = next(
+        (
+            _resolve_py_str(lowered[k], str_vars, allow_hash_call=True)
+            for k in ("password", "passwd", "pwd", "password_hash")
+            if k in lowered
+        ),
+        None,
+    )
+    password = _clean_plaintext_password(raw_pw)
+    if not password:
+        return None
+    role_val = next(
+        (
+            _resolve_py_str(lowered[k], str_vars)
+            for k in ("role", "roles", "role_name", "role_key", "user_role", "authority", "type")
+            if k in lowered
+        ),
+        None,
+    )
+    admin_flag: bool | None = None
+    for flag_key in ("is_admin", "is_superuser", "admin"):
+        node = lowered.get(flag_key)
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            admin_flag = node.value
+            break
+    role_hint, role_from_field = _classify_role_hint(
+        role_val=role_val,
+        admin_flag=admin_flag,
+        username=username,
+        email=email,
+    )
+    return _SeedAccount(
+        username=username,
+        email=email,
+        password=password,
+        role_hint=role_hint,
+        role_from_field=role_from_field,
+        source_file=rel_path,
+    )
+
+
+def _parse_py_seed_accounts(content: str, rel_path: str) -> list[_SeedAccount]:
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return []
+    str_vars: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    str_vars[target.id] = node.value.value
+
+    accounts: list[_SeedAccount] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            pairs: dict[str, ast.AST] = {}
+            for k, v in zip(node.keys, node.values, strict=False):
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    pairs[k.value] = v
+            acc = _account_from_py_pairs(pairs, str_vars, rel_path)
+            if acc is not None:
+                accounts.append(acc)
+        elif isinstance(node, ast.Call) and node.keywords:
+            kw_pairs = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            acc = _account_from_py_pairs(kw_pairs, str_vars, rel_path)
+            if acc is not None:
+                accounts.append(acc)
+    return accounts
+
+
+def _is_candidate_seed_file(filename: str) -> bool:
+    low = filename.lower()
+    if low == "__init__.py":
+        return False
+    if low in _SEED_SQL_NAMES or low in _SEED_CODE_NAMES:
+        return True
+    return bool(_SEED_SQL_RE.match(low) or _SEED_CODE_RE.match(low))
+
+
+def _discover_seed_accounts(project_root: Path | None) -> tuple[list[_SeedAccount], list[str]]:
+    """Bounded read-only workspace seed inspection for isolated ManagedLiveStack only."""
+    if project_root is None:
+        return [], []
+    try:
+        root = Path(project_root).resolve(strict=True)
+    except OSError:
+        return [], []
+    if not root.is_dir():
+        return [], []
+
+    candidate_files: list[tuple[str, Path]] = []
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SEED_SKIP_DIRS and not d.startswith("."))
+        rel_dir = Path(folder).relative_to(root)
+        if len(rel_dir.parts) > _SEED_MAX_DEPTH:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            if not _is_candidate_seed_file(fname):
+                continue
+            fpath = Path(folder) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                resolved = fpath.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                continue
+            rel = resolved.relative_to(root).as_posix()
+            candidate_files.append((rel, resolved))
+            if len(candidate_files) >= _SEED_MAX_FILES:
+                break
+        if len(candidate_files) >= _SEED_MAX_FILES:
+            break
+
+    accounts: list[_SeedAccount] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    scanned_files: list[str] = []
+
+    for rel, path in candidate_files:
+        try:
+            with path.open("rb") as fh:
+                raw = fh.read(_SEED_MAX_BYTES)
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        low = path.name.lower()
+        parsed: list[_SeedAccount]
+        if low.endswith(".sql"):
+            parsed = _parse_sql_seed_accounts(text, rel)
+        elif low.endswith(".py"):
+            parsed = _parse_py_seed_accounts(text, rel)
+        else:
+            parsed = _parse_js_seed_accounts(text, rel)
+        if parsed:
+            scanned_files.append(rel)
+        for acc in parsed:
+            dedupe_key = ((acc.username or "").lower(), (acc.email or "").lower(), acc.role_hint)
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+            accounts.append(acc)
+
+    # Prefer explicit role-field matches ahead of username/email heuristics.
+    accounts.sort(key=lambda a: (0 if a.role_from_field else 1, a.source_file))
+    return accounts, scanned_files
+
+
+def _find_managed_db_container(stack: Any) -> tuple[str | None, Any | None]:
+    if _is_external_staging_stack(stack):
+        return None, None
+    containers = getattr(stack, "_containers", None) or []
+    for container in containers:
+        attrs = getattr(container, "attrs", None) or {}
+        labels = ((attrs.get("Config") or {}).get("Labels")) or attrs.get("Labels") or {}
+        if labels.get("shadowlens.managed") != "true":
+            continue
+        role = str(labels.get("shadowlens.role") or "").lower()
+        if role in {"mysql", "postgres"}:
+            return role, container
+    return None, None
+
+
+def _exec_mysql_sql_b64(
+    container: Any, db_name: str, db_password: str, sql: str
+) -> tuple[int, str, str]:
+    safe_db = db_name if _SAFE_DB_NAME_RE.match(db_name) else "app"
+    sql_b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
+    res = container.exec_run(
+        [
+            "sh",
+            "-ec",
+            'printf %s "$SL_SQL_B64" | base64 -d | mysql -N -B --protocol=TCP -h 127.0.0.1 -uroot "$SL_DB_NAME"',
+        ],
+        environment={
+            "MYSQL_PWD": db_password,
+            "SL_SQL_B64": sql_b64,
+            "SL_DB_NAME": safe_db,
+        },
+        demux=True,
+    )
+    raw = res.output if isinstance(res.output, tuple) else (res.output, b"")
+    stdout = (raw[0] or b"").decode("utf-8", errors="replace").strip()
+    stderr = (raw[1] or b"").decode("utf-8", errors="replace").strip()
+    return int(res.exit_code), stdout, stderr
+
+
+def _seed_ruoyi_mysql_accounts(
+    container: Any,
+    db_name: str,
+    db_password: str,
+    creds: Mapping[str, tuple[str, str]],
+) -> tuple[dict[str, str], list[str]]:
+    """Seed ephemeral RuoYi ``sys_user`` + ``sys_user_role`` accounts inside a disposable MySQL container."""
+    notes: list[str] = []
+    rc, tables_out, _ = _exec_mysql_sql_b64(container, db_name, db_password, "SHOW TABLES;")
+    if rc != 0:
+        notes.append("Disposable MySQL table inspection failed; skipping DB seeding")
+        return {}, notes
+    tables = {line.strip().lower() for line in tables_out.splitlines() if line.strip()}
+    if not {"sys_user", "sys_user_role"}.issubset(tables):
+        notes.append("No supported RuoYi auth schema (sys_user/sys_user_role) in disposable MySQL")
+        return {}, notes
+
+    admin_role_id = "1"
+    common_role_id = "2"
+    if "sys_role" in tables:
+        rc_r, roles_out, _ = _exec_mysql_sql_b64(
+            container, db_name, db_password, "SELECT role_id, role_key FROM sys_role;"
+        )
+        if rc_r == 0:
+            for line in roles_out.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[0].strip().isdigit():
+                    rid, rkey = parts[0].strip(), parts[1].strip().lower()
+                    if rkey == "admin":
+                        admin_role_id = rid
+                    elif rkey in {"common", "user", "member"}:
+                        common_role_id = rid
+
+    lowpriv_role_id = common_role_id
+    if {"sys_role_menu", "sys_menu"}.issubset(tables) and admin_role_id.isdigit():
+        rc_cnt, cnt_out, _ = _exec_mysql_sql_b64(
+            container,
+            db_name,
+            db_password,
+            f"SELECT COUNT(*) FROM sys_role_menu WHERE role_id = {admin_role_id};",
+        )
+        if rc_cnt == 0 and cnt_out and cnt_out.splitlines()[-1].strip() == "0":
+            rc_adm_m, _, _ = _exec_mysql_sql_b64(
+                container,
+                db_name,
+                db_password,
+                f"INSERT IGNORE INTO sys_role_menu (role_id, menu_id) "
+                f"SELECT {admin_role_id}, menu_id FROM sys_menu;",
+            )
+            if rc_adm_m == 0:
+                notes.append(
+                    f"Populated empty sys_role_menu for disposable admin role_id={admin_role_id}"
+                )
+    if {"sys_role", "sys_role_menu"}.issubset(tables):
+        lp_key = f"sl_lp_{secrets.token_hex(3)}"
+        rc_lp, out_lp, _ = _exec_mysql_sql_b64(
+            container,
+            db_name,
+            db_password,
+            "INSERT INTO sys_role "
+            "(role_name, role_key, role_sort, data_scope, status, del_flag, create_by, create_time) "
+            f"VALUES ('{lp_key}', '{lp_key}', 99, '5', '0', '0', 'shadowlens', NOW()); "
+            "SELECT LAST_INSERT_ID();",
+        )
+        if rc_lp == 0 and out_lp:
+            lp_rid = out_lp.splitlines()[-1].strip()
+            if lp_rid.isdigit():
+                lowpriv_role_id = lp_rid
+                notes.append(
+                    "Created minimal low-privilege disposable role (0 menus) for non-admin accounts"
+                )
+
+    seeded_ids: dict[str, str] = {}
+    for role, (username, password) in creds.items():
+        if not _SAFE_EPHEMERAL_USER_RE.match(username):
+            continue
+        salt = secrets.token_hex(3)
+        pw_hash = hashlib.md5(f"{username}{password}{salt}".encode()).hexdigest()
+        if not _SAFE_HEX_RE.match(salt) or not _SAFE_HEX_RE.match(pw_hash):
+            continue
+        role_id = admin_role_id if role == "admin" else lowpriv_role_id
+        sql = (
+            "INSERT INTO sys_user "
+            "(login_name, user_name, user_type, password, salt, status, del_flag, create_by, create_time) "
+            f"VALUES ('{username}', '{username}', '00', '{pw_hash}', '{salt}', '0', '0', 'shadowlens', NOW()); "
+            "SELECT LAST_INSERT_ID();"
+        )
+        rc_u, out_u, _ = _exec_mysql_sql_b64(container, db_name, db_password, sql)
+        if rc_u != 0 or not out_u:
+            notes.append(f"Failed to seed ephemeral {role} account in disposable MySQL")
+            continue
+        uid = out_u.splitlines()[-1].strip()
+        if not uid.isdigit():
+            notes.append(f"Unexpected user_id after seeding {role} in disposable MySQL")
+            continue
+        rc_m, _, _ = _exec_mysql_sql_b64(
+            container,
+            db_name,
+            db_password,
+            f"INSERT INTO sys_user_role (user_id, role_id) VALUES ({uid}, {role_id});",
+        )
+        if rc_m == 0:
+            seeded_ids[role] = uid
+        else:
+            notes.append(f"Failed to assign role_id={role_id} to ephemeral {role} account")
+    if seeded_ids:
+        notes.append(f"Seeded ephemeral accounts in disposable MySQL: {sorted(seeded_ids)}")
+    return seeded_ids, notes
+
+
+def _parse_set_cookies(set_cookies: Sequence[str]) -> dict[str, str]:
+    jar: dict[str, str] = {}
+    for raw in set_cookies:
+        raw_text = str(raw or "")
+        if not raw_text:
+            continue
+        if re.search(r";\s*max-age\s*=\s*0(?:\s*;|$)", raw_text, re.IGNORECASE):
+            continue
+        first = raw_text.split(";", 1)[0].strip()
+        if "=" not in first:
+            continue
+        name, val = first.split("=", 1)
+        clean_name = name.strip()
+        clean_val = val.strip()
+        if (
+            clean_name
+            and clean_val
+            and clean_val.lower() not in {"deleted", "null", "none", '""'}
+            and clean_name.lower() not in _COOKIE_ATTR_NAMES
+        ):
+            jar[clean_name] = clean_val
+    return jar
+
+
+def _extract_login_credentials(
+    resp: Mapping[str, Any],
+) -> tuple[dict[str, str], dict[str, str], str | int | None]:
+    status = int(resp.get("status_code", 0) or 0)
+    if resp.get("error") or status == 0 or status >= 400:
+        return {}, {}, None
+    guarded, _ = _classify_response_guard(resp)
+    if guarded:
+        return {}, {}, None
+
+    raw_set_cookies = list(resp.get("set_cookies") or [])
+    if not raw_set_cookies:
+        sc_hdr = _header_lower(resp.get("headers") or {}, "set-cookie")
+        if sc_hdr:
+            raw_set_cookies = [sc_hdr]
+    cookies = _parse_set_cookies(raw_set_cookies)
+    headers: dict[str, str] = {}
+    user_id: str | int | None = None
+
+    if status in {301, 302, 303, 307, 308}:
+        location = _header_lower(resp.get("headers") or {}, "location")
+        if location and re.search(r"(?:error|fail|/login|/signin)", location, re.IGNORECASE):
+            return {}, {}, None
+        return ({}, cookies, None) if cookies else ({}, {}, None)
+
+    body = str(resp.get("body_preview") or "").strip()
+    if body.startswith("{"):
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            code = parsed.get("code")
+            if code is not None and code not in {0, 200, 201, "0", "200", "201"}:
+                return {}, {}, None
+            if parsed.get("success") is False or parsed.get("ok") is False:
+                return {}, {}, None
+            containers: list[dict[str, Any]] = [parsed]
+            for nested_key in ("user", "data"):
+                nested_val = parsed.get(nested_key)
+                if isinstance(nested_val, dict):
+                    containers.append(nested_val)
+                    if nested_key == "data" and isinstance(nested_val.get("user"), dict):
+                        containers.append(nested_val["user"])
+            for box in containers:
+                for tkey in (
+                    "token",
+                    "access_token",
+                    "accessToken",
+                    "jwt",
+                    "auth_token",
+                    "authToken",
+                    "id_token",
+                ):
+                    val = box.get(tkey)
+                    if (
+                        isinstance(val, str)
+                        and len(val.strip()) >= 8
+                        and not any(ch.isspace() or ch == "\x00" for ch in val.strip())
+                    ):
+                        headers["Authorization"] = f"Bearer {val.strip()}"
+                        break
+                if headers:
+                    break
+            for box in containers:
+                for ikey in ("user_id", "userId", "id"):
+                    val = box.get(ikey)
+                    if (
+                        isinstance(val, (str, int))
+                        and not isinstance(val, bool)
+                        and str(val).strip()
+                    ):
+                        user_id = val
+                        break
+                if user_id is not None:
+                    break
+    return headers, cookies, user_id
+
+
+def _build_login_payload_candidates(
+    path: str,
+    *,
+    username: str | None,
+    email: str | None,
+    password: str,
+    is_ruoyi: bool,
+) -> list[tuple[dict[str, str] | None, Any]]:
+    candidates: list[tuple[dict[str, str] | None, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(hdrs: dict[str, str] | None, payload: Any) -> None:
+        ct = (hdrs or {}).get("Content-Type", "application/json")
+        key_body = payload if isinstance(payload, str) else json.dumps(payload, sort_keys=True)
+        dedupe = (ct, key_body)
+        if dedupe not in seen:
+            seen.add(dedupe)
+            candidates.append((hdrs, payload))
+
+    form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+    path_low = path.lower()
+    primary_id = username or email or ""
+    if is_ruoyi or path_low.endswith("/token"):
+        form_fields = {"username": primary_id, "password": password}
+        if is_ruoyi:
+            form_fields["rememberMe"] = "false"
+        _add(form_hdr, urllib.parse.urlencode(form_fields))
+
+    if email:
+        _add(None, {"email": email, "password": password})
+    if username:
+        _add(None, {"username": username, "password": password})
+    if email:
+        _add(None, {"user": {"email": email, "password": password}})
+    if username:
+        _add(None, {"user": {"username": username, "password": password}})
+    if path_low.endswith("/login") and not is_ruoyi:
+        _add(form_hdr, urllib.parse.urlencode({"username": primary_id, "password": password}))
+        if email and email != primary_id:
+            _add(form_hdr, urllib.parse.urlencode({"username": email, "password": password}))
+    return candidates
+
+
+def _attempt_http_login(
+    stack: Any,
+    login_paths: Sequence[str],
+    *,
+    username: str | None,
+    email: str | None,
+    password: str,
+    is_ruoyi: bool,
+    discovered_paths: frozenset[str] = frozenset(),
+) -> tuple[dict[str, str], dict[str, str], str | int | None]:
+    for path in login_paths:
+        attempts = _build_login_payload_candidates(
+            path,
+            username=username,
+            email=email,
+            password=password,
+            is_ruoyi=is_ruoyi,
+        )
+        is_discovered = path in discovered_paths
+        for req_headers, req_body in attempts:
+            resp = _stack_probe_sync(
+                stack,
+                "POST",
+                path,
+                headers=req_headers,
+                body=req_body,
+                timeout=8.0,
+            )
+            status = int(resp.get("status_code", 0) or 0)
+            if status == 405 or (status == 404 and not is_discovered):
+                break
+            headers, cookies, uid = _extract_login_credentials(resp)
+            if headers or cookies:
+                return headers, cookies, uid
+    return {}, {}, None
+
+
+def _attempt_http_register(
+    stack: Any,
+    register_paths: Sequence[str],
+    username: str,
+    password: str,
+) -> tuple[bool, str | int | None, dict[str, str], dict[str, str]]:
+    email = f"{username}@shadowlens.invalid"
+    payloads: tuple[Any, ...] = (
+        {"username": username, "email": email, "password": password},
+        {"user": {"email": email, "password": password, "username": username}},
+    )
+    for path in register_paths:
+        for payload in payloads:
+            resp = _stack_probe_sync(
+                stack,
+                "POST",
+                path,
+                body=payload,
+                timeout=8.0,
+            )
+            status = int(resp.get("status_code", 0) or 0)
+            if status in {404, 405}:
+                break
+            if resp.get("error") or not (200 <= status < 300):
+                continue
+            guarded, _ = _classify_response_guard(resp)
+            if guarded:
+                continue
+            headers, cookies, login_uid = _extract_login_credentials(resp)
+            uid: str | int | None = login_uid
+            body = str(resp.get("body_preview") or "").strip()
+            if body.startswith("{"):
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    code = parsed.get("code")
+                    if code is not None and code not in {0, 200, 201, "0", "200", "201"}:
+                        continue
+                    if parsed.get("success") is False or parsed.get("ok") is False:
+                        continue
+                    if uid is None:
+                        boxes: list[dict[str, Any]] = [parsed]
+                        for nk in ("user", "data"):
+                            nv = parsed.get(nk)
+                            if isinstance(nv, dict):
+                                boxes.append(nv)
+                                if nk == "data" and isinstance(nv.get("user"), dict):
+                                    boxes.append(nv["user"])
+                        for box in boxes:
+                            for ikey in ("user_id", "userId", "id"):
+                                val = box.get(ikey)
+                                if (
+                                    isinstance(val, (str, int))
+                                    and not isinstance(val, bool)
+                                    and str(val).strip()
+                                ):
+                                    uid = val
+                                    break
+                            if uid is not None:
+                                break
+            return True, uid, headers, cookies
+    return False, None, {}, {}
+
+
+def _extract_truth_frameworks(truth_table: Any) -> set[str]:
+    if truth_table is None:
+        return set()
+    raw = (
+        truth_table.get("frameworks")
+        if isinstance(truth_table, Mapping)
+        else getattr(truth_table, "frameworks", None)
+    )
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return {str(f).strip().lower() for f in raw if str(f).strip()}
+    return set()
+
+
+def provision_multirole_sessions(
+    stack: Any,
+    truth_table: Any = None,
+    route_matrix: Any = None,
+    *,
+    seed_accounts: bool = True,
+    project_root: Path | str | None = None,
+) -> MultiRoleSessionJar:
+    """Bootstrap ``admin``, ``user_a``, and ``user_b`` sessions for an isolated stack.
+
+    Supports:
+    - Disposable MySQL auth seeding (for isolated ManagedLiveStack only).
+    - Bounded read-only workspace seed/fixture inspection (``data.sql``,
+      ``seed.sql``, ``init.sql``, ``seed.js``, ``seed.py``, etc.) to detect
+      demo/dev accounts and authenticate via real HTTP login requests (never
+      executed when ``mode == 'external_staging'``).
+    - Generic HTTP registration + login route discovery from ``route_matrix``
+      across flat JSON, nested ``{"user": {...}}`` JSON, and form-urlencoded.
+
+    All discovered/generated passwords, cookies, and tokens are registered for
+    redaction and are never exposed in ``to_public_dict()`` or notes.
+    """
+    jar = MultiRoleSessionJar()
+    run_tag = secrets.token_hex(3)
+    creds: dict[str, tuple[str, str]] = {}
+    for role in ("admin", "user_a", "user_b"):
+        uname = f"sl_{role}_{run_tag}"
+        pw = secrets.token_urlsafe(12)
+        creds[role] = (uname, pw)
+        jar.add_redaction_secret(pw)
+
+    blueprint = getattr(stack, "blueprint", None)
+    is_ruoyi = bool(getattr(blueprint, "is_ruoyi", False))
+    db_name = str(getattr(blueprint, "db_name", "app") or "app")
+    if truth_table is not None:
+        frameworks = _extract_truth_frameworks(truth_table)
+        if "shiro" in frameworks and getattr(blueprint, "language", "") == "java":
+            is_ruoyi = is_ruoyi or "ruoyi" in str(getattr(blueprint, "framework", "")).lower()
+
+    is_external = _is_external_staging_stack(stack)
+    seeded_user_ids: dict[str, str | int] = {}
+    seed_accounts_found: list[_SeedAccount] = []
+    if is_external:
+        jar.notes.append(
+            "External staging target: disposable DB seeding and workspace seed inspection disabled"
+        )
+    else:
+        if seed_accounts:
+            db_kind, db_container = _find_managed_db_container(stack)
+            db_password = str(getattr(stack, "_db_password", "") or "")
+            if db_kind == "mysql" and db_container is not None and db_password:
+                mysql_ids, mysql_notes = _seed_ruoyi_mysql_accounts(
+                    db_container, db_name, db_password, creds
+                )
+                seeded_user_ids.update(mysql_ids)
+                jar.notes.extend(mysql_notes)
+            elif db_kind == "postgres":
+                jar.notes.append(
+                    "No supported disposable PostgreSQL auth schema configured; attempting HTTP/seed bootstrap"
+                )
+        raw_root = (
+            project_root
+            if project_root is not None
+            else (getattr(stack, "_project_root", None) or getattr(stack, "project_root", None))
+        )
+        if raw_root is not None:
+            seed_accounts_found, scanned_files = _discover_seed_accounts(Path(raw_root))
+            for acc in seed_accounts_found:
+                jar.add_redaction_secret(acc.password)
+            if scanned_files:
+                jar.notes.append(
+                    f"Detected {len(seed_accounts_found)} candidate seed account(s) from "
+                    f"{len(scanned_files)} read-only fixture file(s)"
+                )
+
+    login_paths = _extract_auth_paths(
+        route_matrix,
+        defaults=_DEFAULT_LOGIN_PATHS,
+        tokens=_LOGIN_ROUTE_TOKENS,
+    )
+    discovered_login_paths = frozenset(
+        _extract_auth_paths(
+            route_matrix,
+            defaults=(),
+            tokens=_LOGIN_ROUTE_TOKENS,
+            expand_unprefixed=False,
+        )
+    )
+    register_paths = _extract_auth_paths(
+        route_matrix,
+        defaults=_DEFAULT_REGISTER_PATHS,
+        tokens=_REGISTER_ROUTE_TOKENS,
+        extra_paired_register_from_logins=login_paths,
+        max_paths=16,
+    )
+
+    admin_candidates = [a for a in seed_accounts_found if a.role_hint == "admin"][:3]
+    user_candidates = [a for a in seed_accounts_found if a.role_hint == "user"][:6]
+    used_seed_keys: set[tuple[str, str]] = set()
+
+    def _try_seed_login_for_role(role: str, candidates: Sequence[_SeedAccount]) -> bool:
+        for acc in candidates:
+            key = ((acc.username or "").lower(), (acc.email or "").lower())
+            if key in used_seed_keys:
+                continue
+            headers, cookies, login_uid = _attempt_http_login(
+                stack,
+                login_paths,
+                username=acc.username,
+                email=acc.email,
+                password=acc.password,
+                is_ruoyi=is_ruoyi,
+                discovered_paths=discovered_login_paths,
+            )
+            if headers or cookies:
+                used_seed_keys.add(key)
+                jar.set_session(
+                    role,
+                    headers=headers,
+                    cookies=cookies,
+                    user_id=login_uid,
+                    username=acc.username or acc.email,
+                )
+                jar.notes.append(
+                    f"Authenticated role '{role}' via workspace seed fixture ({acc.source_file})"
+                )
+                return True
+        return False
+
+    for role in ("admin", "user_a", "user_b"):
+        username, password = creds[role]
+        uid: str | int | None = seeded_user_ids.get(role)
+
+        # 1. If DB-seeded inside disposable MySQL, log in directly with ephemeral creds.
+        if role in seeded_user_ids:
+            headers, cookies, login_uid = _attempt_http_login(
+                stack,
+                login_paths,
+                username=username,
+                email=None,
+                password=password,
+                is_ruoyi=is_ruoyi,
+                discovered_paths=discovered_login_paths,
+            )
+            if headers or cookies:
+                jar.set_session(
+                    role,
+                    headers=headers,
+                    cookies=cookies,
+                    user_id=login_uid if login_uid is not None else uid,
+                    username=username,
+                )
+                continue
+
+        # 2. Try read-only workspace seed accounts (isolated ManagedLiveStack only).
+        if not is_external:
+            pool = admin_candidates if role == "admin" else user_candidates
+            if pool and _try_seed_login_for_role(role, pool):
+                continue
+
+        # 3. For non-admin roles on isolated stacks, try HTTP registration + login.
+        if not is_external and seed_accounts and role not in seeded_user_ids and role != "admin":
+            reg_ok, reg_uid, reg_headers, reg_cookies = _attempt_http_register(
+                stack, register_paths, username, password
+            )
+            if reg_ok:
+                if uid is None:
+                    uid = reg_uid
+                if reg_headers or reg_cookies:
+                    jar.set_session(
+                        role,
+                        headers=reg_headers,
+                        cookies=reg_cookies,
+                        user_id=uid,
+                        username=username,
+                    )
+                    jar.notes.append(f"Provisioned role '{role}' via HTTP registration")
+                    continue
+                headers, cookies, login_uid = _attempt_http_login(
+                    stack,
+                    login_paths,
+                    username=username,
+                    email=f"{username}@shadowlens.invalid",
+                    password=password,
+                    is_ruoyi=is_ruoyi,
+                    discovered_paths=discovered_login_paths,
+                )
+                if headers or cookies:
+                    jar.set_session(
+                        role,
+                        headers=headers,
+                        cookies=cookies,
+                        user_id=login_uid if login_uid is not None else uid,
+                        username=username,
+                    )
+                    jar.notes.append(f"Provisioned role '{role}' via HTTP register + login")
+                    continue
+
+        reason = (
+            "DB-seeded account login failed or unsupported login protocol"
+            if role in seeded_user_ids
+            else (
+                "External staging target: DB seeding and workspace seed inspection disabled"
+                if is_external
+                else "No supported DB auth schema, workspace seed login, or HTTP /register + /login succeeded"
+            )
+        )
+        jar.skipped_roles[role] = reason
+        jar.notes.append(f"Skipped role '{role}': {reason}")
+
+    return jar
+
+
 __all__ = [
     "STANDARD_ROLES",
     "MultiRoleSessionJar",
     "probe_live_authz_matrix",
+    "provision_multirole_sessions",
 ]

@@ -894,3 +894,87 @@ async def test_live_docker_cleanup_managed_sandboxes_preserves_unlabeled_and_act
                 live_docker_client.volumes.get(vname).remove(force=True)
             except NotFound:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave 2 GC Fail-Safe & Independent Teardown Unit Tests (M1, M2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fail_target", ["managed", "running"])
+async def test_m1_cleanup_skips_volume_and_network_deletion_when_container_listing_fails(
+    fail_target: str,
+):
+    client = MagicMock()
+    orphan_vol = MagicMock()
+    orphan_vol.name = "deepaudit-ws-orphan"
+    orphan_vol.attrs = {
+        "Name": "deepaudit-ws-orphan",
+        "CreatedAt": (datetime.now(UTC) - timedelta(hours=5)).isoformat(),
+        "Labels": {"deepaudit.managed": "true", "deepaudit.ephemeral": "true"},
+    }
+    orphan_net = MagicMock(spec=["id", "name", "attrs", "reload", "remove"])
+    orphan_net.id = "net-1"
+    orphan_net.name = "shadowlens-net-orphan"
+    orphan_net.attrs = {
+        "Id": "net-1",
+        "Name": "shadowlens-net-orphan",
+        "Created": (datetime.now(UTC) - timedelta(hours=5)).isoformat(),
+        "Labels": {"shadowlens.managed": "true"},
+        "Containers": {},
+    }
+
+    def fake_containers_list(*, all=False, filters=None):
+        filters = filters or {}
+        if fail_target == "managed" and filters.get("label"):
+            raise DockerException("managed list failed")
+        if fail_target == "running" and filters.get("status") == "running":
+            raise DockerException("running list failed")
+        return []
+
+    client.containers.list.side_effect = fake_containers_list
+    client.volumes.list.return_value = [orphan_vol]
+    client.networks.list.return_value = [orphan_net]
+
+    res = await cleanup_managed_sandboxes(
+        max_age_seconds=60.0,
+        client=client,
+        remove_stopped=True,
+        cleanup_temp_dirs=False,
+    )
+    assert res["volumes_removed"] == 0
+    assert res["networks_removed"] == 0
+    assert any(
+        ("managed list failed" if fail_target == "managed" else "running list failed") in err
+        for err in res["errors"]
+    )
+    orphan_vol.remove.assert_not_called()
+    orphan_net.remove.assert_not_called()
+    client.volumes.list.assert_not_called()
+    client.networks.list.assert_not_called()
+
+
+def test_m2_manager_close_removes_volume_even_when_container_remove_fails(caplog):
+    import logging
+
+    client = MagicMock()
+    container = MagicMock()
+    container.name = "deepaudit-task-stuck"
+    container.remove.side_effect = DockerException("container removal failed")
+    vol = MagicMock()
+    client.volumes.get.return_value = vol
+
+    sandbox = PersistentSandbox(SandboxSpec(task_id="t-m2-close"), client=client)
+    sandbox._owns_client = True
+    sandbox._container = container
+    sandbox._ephemeral_volume_name = "deepaudit-ws-m2"
+
+    with caplog.at_level(logging.WARNING):
+        sandbox._close()
+
+    container.remove.assert_called_once_with(force=True, v=True)
+    client.volumes.get.assert_called_once_with("deepaudit-ws-m2")
+    vol.remove.assert_called_once_with(force=True)
+    client.close.assert_called_once_with()
+    assert sandbox._client is None
+    assert "container removal failed" in caplog.text

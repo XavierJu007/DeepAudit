@@ -374,7 +374,19 @@ async def golden_script(system, task, turn, messages):
     ]
 
 
+def _disable_business_logic_seeds(monkeypatch):
+    """Isolate pre-v14 single-slice scripted tests from business_logic auto-injection."""
+    monkeypatch.setattr(
+        "app.services.audit_engine.recon_model.analyze_business_logic_anomalies",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        orchestrator, "analyze_business_logic_anomalies", lambda *_args, **_kwargs: []
+    )
+
+
 async def test_golden_pipeline_and_eval_adapter(resources, monkeypatch):
+    _disable_business_logic_seeds(monkeypatch)
     states, events = [], []
 
     async def sync(state):
@@ -806,6 +818,7 @@ async def test_custom_taint_and_bounded_variant_expansion(tmp_path, resources, m
 async def test_cancellation_after_slice_write_preserves_completion(resources, monkeypatch):
     from app.services.audit_engine.tools.submissions import SubmitArtifactTool
 
+    _disable_business_logic_seeds(monkeypatch)
     cancel = asyncio.Event()
     complete = SubmitArtifactTool._complete
 
@@ -914,7 +927,10 @@ async def test_resume_reopens_outstanding_slices_up_to_explicit_cap(cap):
     assert result.coverage.slices_skipped_budget == len(items) - result.coverage.slices_completed
 
 
-async def test_resume_interrupted_hunt_keeps_completed_slices_reviews_and_score(tmp_path, resources):
+async def test_resume_interrupted_hunt_keeps_completed_slices_reviews_and_score(
+    tmp_path, resources, monkeypatch
+):
+    _disable_business_logic_seeds(monkeypatch)
     shutil.copytree(FIXTURE, tmp_path, dirs_exist_ok=True)
     (tmp_path / "followup.py").write_text("def review(value):\n    return value\n")
     records = []
@@ -975,7 +991,8 @@ async def test_resume_interrupted_hunt_keeps_completed_slices_reviews_and_score(
     assert len(resources) == 3 and all(not box.commands for box in resources[1:])
 
 
-async def test_resumed_successors_supersede_only_fully_covered_attempts(resources):
+async def test_resumed_successors_supersede_only_fully_covered_attempts(resources, monkeypatch):
+    _disable_business_logic_seeds(monkeypatch)
     nodes = {}
     for aid, role, status, slice_id, ids in [
         ("old-hunt", "hunter", "budget_exhausted", "reports", []),

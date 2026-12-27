@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import shutil
 import uuid
 import zipfile
 from datetime import UTC, datetime
@@ -15,6 +14,7 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
 )
@@ -565,7 +565,7 @@ async def get_project_files(
         except FileNotFoundError:
             return []
         except Exception as e:
-            print(f"Error reading zip file: {e}")
+            print(f"Error reading zip file: {redact_secrets(str(e))}")
             raise HTTPException(status_code=500, detail="无法读取项目文件") from None
 
     elif project.source_type == "repository":
@@ -655,8 +655,8 @@ async def get_project_files(
         except HTTPException:
             raise
         except Exception as e:
-            print(f"Error fetching repo files: {e}")
-            raise HTTPException(status_code=500, detail=f"无法获取仓库文件: {str(e)}") from e
+            print(f"Error fetching repo files: {redact_secrets(str(e))}")
+            raise HTTPException(status_code=500, detail="无法获取仓库文件") from None
 
     return files
 
@@ -1042,6 +1042,7 @@ async def upload_project_zip(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
+    request: Request = None,
 ) -> Any:
     """
     上传或更新项目ZIP文件
@@ -1062,16 +1063,35 @@ async def upload_project_zip(
         raise HTTPException(status_code=400, detail="仅ZIP类型项目可以上传ZIP文件")
 
     # 验证文件类型
-    if not file.filename.lower().endswith(".zip"):
+    filename = file.filename or ""
+    if not filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="请上传ZIP格式文件")
 
-    # 保存到临时文件
+    if request is not None:
+        raw_content_length = request.headers.get("content-length")
+        if raw_content_length:
+            try:
+                if int(raw_content_length) > MAX_ARCHIVE_BYTES:
+                    raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
+            except ValueError:
+                pass
+
+    # 保存到临时文件（流式分块限制大小，超限立即中断并删除）
     temp_file_id = str(uuid.uuid4())
     temp_file_path = f"/tmp/{temp_file_id}.zip"
+    upload_chunk_bytes = 1024 * 1024
 
     try:
+        total_bytes = 0
         with open(temp_file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = await file.read(upload_chunk_bytes)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_ARCHIVE_BYTES:
+                    raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
+                buffer.write(chunk)
 
         # 检查文件大小
         file_size = os.path.getsize(temp_file_path)
@@ -1079,7 +1099,7 @@ async def upload_project_zip(
             raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
 
         # 保存到持久化存储
-        meta = await save_project_zip(id, temp_file_path, file.filename, owner_id=project.owner_id)
+        meta = await save_project_zip(id, temp_file_path, filename, owner_id=project.owner_id)
         _invalidate_cached_code_stats(id)
 
         return {
@@ -1191,11 +1211,11 @@ async def get_project_branches(
         return {"branches": branches, "default_branch": default_branch}
 
     except Exception as e:
-        error_msg = str(e)
+        error_msg = redact_secrets(str(e))
         print(f"[Branch] 获取分支列表失败: {error_msg}")
         # 返回默认分支作为后备
         return {
             "branches": [project.default_branch or "main"],
             "default_branch": project.default_branch or "main",
-            "error": str(e),
+            "error": "获取分支列表失败，已回退到默认分支",
         }

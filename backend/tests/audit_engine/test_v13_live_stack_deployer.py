@@ -275,9 +275,15 @@ def _make_mock_docker_for_stack():
     net.id = "net-internal-1"
     net.name = "shadowlens-net-unit"
     net.attrs = {"Name": net.name, "Internal": True, "Labels": {}}
+    net.connect.side_effect = lambda c, aliases=None: c.attrs["NetworkSettings"][
+        "Networks"
+    ].__setitem__(net.name, {"NetworkID": net.id, "Aliases": aliases or []})
     client.networks.create.return_value = net
 
     default_bridge = MagicMock()
+    default_bridge.disconnect.side_effect = lambda c, force=False: c.attrs["NetworkSettings"][
+        "Networks"
+    ].pop("bridge", None)
     client.networks.get.return_value = default_bridge
 
     def fake_vol_create(**kwargs):

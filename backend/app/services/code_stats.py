@@ -378,6 +378,9 @@ def _classify_role(
 
 def _aggregate_records(
     records: list[tuple[PurePosixPath, str, str, int, int]],
+    *,
+    truncated: bool = False,
+    skipped_files: int = 0,
 ) -> dict[str, Any]:
     prefix_depth = _strip_single_wrapper_dir(records)
     basenames = {rec[0].name.lower() for rec in records}
@@ -443,6 +446,8 @@ def _aggregate_records(
 
     return {
         "available": True,
+        "truncated": bool(truncated),
+        "skipped_files": int(skipped_files),
         "total_lines": total_lines,
         "non_empty_lines": non_empty_lines,
         "total_files": total_files,
@@ -468,12 +473,12 @@ def compute_code_stats(
         raise ValueError(f"Code stats root is not a directory: {root_path}")
 
     records: list[tuple[PurePosixPath, str, str, int, int]] = []
+    truncated = False
+    skipped_files = 0
     for current_dir, dirnames, filenames in os.walk(root_path, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d.lower() not in _SKIP_DIRS)
         cur_path = Path(current_dir)
         for filename in sorted(filenames):
-            if len(records) >= max_files:
-                break
             file_path = cur_path / filename
             if file_path.is_symlink():
                 continue
@@ -481,14 +486,24 @@ def compute_code_stats(
             posix_rel = PurePosixPath(*rel.parts)
             if _should_skip_parts(posix_rel.parts):
                 continue
+            if len(records) >= max_files:
+                truncated = True
+                skipped_files += 1
+                continue
             try:
                 st = file_path.stat(follow_symlinks=False)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > max_file_bytes:
+                    truncated = True
+                    skipped_files += 1
                     continue
                 raw = file_path.read_bytes()
             except OSError:
                 continue
             if len(raw) > max_file_bytes:
+                truncated = True
+                skipped_files += 1
                 continue
             counts = _count_lines(raw)
             if counts is None:
@@ -497,10 +512,8 @@ def compute_code_stats(
             suffix = Path(name_lower).suffix
             language = _detect_language(name_lower, suffix)
             records.append((posix_rel, suffix, language, counts[0], counts[1]))
-        if len(records) >= max_files:
-            break
 
-    return _aggregate_records(records)
+    return _aggregate_records(records, truncated=truncated, skipped_files=skipped_files)
 
 
 def _stat_zip_source(zip_path: Path | BinaryIO) -> tuple[int, int] | None:
@@ -513,12 +526,6 @@ def _stat_zip_source(zip_path: Path | BinaryIO) -> tuple[int, int] | None:
             return st.st_size, st.st_mtime_ns
         except (OSError, ValueError):
             pass
-    if hasattr(zip_path, "seek") and hasattr(zip_path, "tell"):
-        pos = zip_path.tell()
-        zip_path.seek(0, os.SEEK_END)
-        size = zip_path.tell()
-        zip_path.seek(pos)
-        return size, 0
     return None
 
 
@@ -599,7 +606,7 @@ def compute_code_stats_from_zip(
             posix_path = _validate_zip_entry(entry)
             if posix_path is None:
                 continue
-            canonical = str(posix_path).casefold()
+            canonical = str(posix_path)
             if canonical in seen_paths:
                 continue
             seen_paths.add(canonical)
@@ -607,12 +614,18 @@ def compute_code_stats_from_zip(
 
         safe_entries.sort(key=lambda item: str(item[0]))
         total_bytes_read = 0
+        truncated = False
+        skipped_files = 0
         for posix_path, entry in safe_entries:
-            if len(records) >= max_files:
-                break
             if _should_skip_parts(posix_path.parts):
                 continue
+            if len(records) >= max_files:
+                truncated = True
+                skipped_files += 1
+                continue
             if entry.file_size > max_file_bytes:
+                truncated = True
+                skipped_files += 1
                 continue
             if (
                 entry.file_size > _RATIO_CHECK_MIN_BYTES
@@ -638,7 +651,7 @@ def compute_code_stats_from_zip(
             language = _detect_language(name_lower, suffix)
             records.append((posix_path, suffix, language, counts[0], counts[1]))
 
-    stats = _aggregate_records(records)
+    stats = _aggregate_records(records, truncated=truncated, skipped_files=skipped_files)
     if full_cache_key is not None:
         _cache_put(full_cache_key, stats)
     return stats

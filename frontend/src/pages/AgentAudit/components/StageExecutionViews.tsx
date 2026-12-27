@@ -134,6 +134,361 @@ function formatDurationMs(ms: number | null | undefined): string {
   return `${min}m ${sec % 60}s`;
 }
 
+function formatCompactTokens(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "0";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
+  return Math.round(value).toLocaleString();
+}
+
+const SAFE_ROLE_LABEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+
+function sanitizeRoleLabels(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const label = item.trim();
+    if (!SAFE_ROLE_LABEL_RE.test(label) || seen.has(label)) continue;
+    seen.add(label);
+    out.push(label);
+  }
+  return out;
+}
+
+function readNonNegativeCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
+}
+
+function summarizeStackError(raw: string): { headline: string; detail: string | null } {
+  const cleaned = raw.trim();
+  if (!cleaned) return { headline: "", detail: null };
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstLine = lines[0] ?? cleaned;
+  const reasonMatch = cleaned.match(/reason=['"]([a-z0-9_.:-]+)['"]/i);
+  const causedBy = lines.find((line) => /^Caused by:/i.test(line));
+  let headline = firstLine.replace(/:\s*$/, "");
+  if (causedBy && !headline.includes(causedBy)) {
+    const shortCause = causedBy.replace(/^Caused by:\s*/i, "").trim();
+    if (shortCause) headline = `${headline} · ${shortCause}`;
+  } else if (reasonMatch && !headline.includes(reasonMatch[1])) {
+    headline = `${headline} (${reasonMatch[1]})`;
+  }
+  if (headline.length > 180) {
+    headline = `${headline.slice(0, 177)}…`;
+  }
+  const hasMore = lines.length > 1 || cleaned.length > 180;
+  return {
+    headline,
+    detail: hasMore ? cleaned.slice(0, 800) : null,
+  };
+}
+
+interface LiveAuthzAnomalyRow {
+  method: string;
+  route: string;
+  verdict: string;
+  reason: string;
+  loc: string;
+}
+
+interface LiveAuthzPanelData {
+  hasProbe: boolean;
+  routesProbed: number;
+  guardedCount: number;
+  anomaliesCount: number;
+  inconclusiveCount: number;
+  mutationsAllowed: boolean;
+  provisionedRoles: string[];
+  skippedRoles: string[];
+  anomalies: LiveAuthzAnomalyRow[];
+  stack: {
+    mode: string;
+    booted: boolean;
+    errorHeadline: string;
+    errorDetail: string | null;
+    attempted: number;
+    liveReproduced: number;
+    unreproducible: number;
+    envError: number;
+  } | null;
+}
+
+function extractLiveAuthzPanelData(task: AgentTask): LiveAuthzPanelData | null {
+  const repoStats = asObject(task.repo_stats);
+  const attackSummary = asObject(task.attack_surface_summary);
+  const probe =
+    asObject(repoStats?.live_authz_probe) ?? asObject(attackSummary?.live_authz_probe);
+  const blindRepro = asObject(repoStats?.blind_live_reproduction);
+
+  if (!probe && !blindRepro) return null;
+
+  const summary = asObject(probe?.summary);
+  const rawFindings = Array.isArray(probe?.findings) ? probe.findings : [];
+  const rawGuarded = Array.isArray(probe?.guarded_routes) ? probe.guarded_routes : [];
+  const rawInconclusive = Array.isArray(probe?.inconclusive_routes)
+    ? probe.inconclusive_routes
+    : [];
+
+  const probeSessions = asObject(probe?.sessions);
+  const blindSessions = asObject(blindRepro?.sessions);
+  const sessionsObj = probeSessions ?? blindSessions;
+  const provisionedRoles = sanitizeRoleLabels(sessionsObj?.roles);
+  const skippedRolesObj = asObject(sessionsObj?.skipped_roles);
+  const skippedRoles = skippedRolesObj
+    ? sanitizeRoleLabels(Object.keys(skippedRolesObj))
+    : [];
+
+  const anomalies: LiveAuthzAnomalyRow[] = [];
+  for (const item of rawFindings) {
+    const rec = asObject(item);
+    if (!rec) continue;
+    const method = typeof rec.method === "string" ? rec.method.trim().toUpperCase() : "";
+    const route =
+      typeof rec.probed_path === "string" && rec.probed_path.trim()
+        ? rec.probed_path.trim()
+        : typeof rec.path === "string"
+          ? rec.path.trim()
+          : "";
+    const verdict = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
+    const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
+    const filePath = typeof rec.file_path === "string" ? rec.file_path.trim() : "";
+    const lineNum =
+      readNonNegativeCount(rec.line_start) ?? readNonNegativeCount(rec.line);
+    const loc = filePath ? (lineNum && lineNum > 0 ? `${filePath}:${lineNum}` : filePath) : "";
+    anomalies.push({ method, route, verdict, reason, loc });
+  }
+
+  let stack: LiveAuthzPanelData["stack"] = null;
+  if (blindRepro) {
+    const mode = typeof blindRepro.mode === "string" ? blindRepro.mode.trim() : "";
+    const rawError = typeof blindRepro.error === "string" ? blindRepro.error.trim() : "";
+    if (mode && (mode !== "disabled" || rawError.length > 0)) {
+      const errSummary = rawError ? summarizeStackError(rawError) : { headline: "", detail: null };
+      stack = {
+        mode,
+        booted: rawError.length === 0,
+        errorHeadline: errSummary.headline,
+        errorDetail: errSummary.detail,
+        attempted: readNonNegativeCount(blindRepro.attempted) ?? 0,
+        liveReproduced: readNonNegativeCount(blindRepro.live_reproduced) ?? 0,
+        unreproducible: readNonNegativeCount(blindRepro.unreproducible_likely_fp) ?? 0,
+        envError: readNonNegativeCount(blindRepro.env_error) ?? 0,
+      };
+    }
+  }
+
+  if (!probe && !stack && provisionedRoles.length === 0 && skippedRoles.length === 0) {
+    return null;
+  }
+
+  return {
+    hasProbe: Boolean(probe),
+    routesProbed:
+      readNonNegativeCount(summary?.routes_probed) ??
+      readNonNegativeCount(probe?.routes_probed) ??
+      0,
+    guardedCount:
+      readNonNegativeCount(summary?.confirmed_guarded) ?? rawGuarded.length,
+    anomaliesCount:
+      readNonNegativeCount(summary?.findings_count) ?? anomalies.length,
+    inconclusiveCount:
+      readNonNegativeCount(summary?.inconclusive) ?? rawInconclusive.length,
+    mutationsAllowed: Boolean(probe?.mutations_allowed),
+    provisionedRoles,
+    skippedRoles,
+    anomalies,
+    stack,
+  };
+}
+
+interface PatchSummaryBreakdown {
+  attempted: number;
+  verified: number;
+  failed: number;
+  skipped: number;
+  stillVulnerable: number;
+  applyError: number;
+  testsFailed: number;
+  patchFailed: number;
+}
+
+function extractPatchVerificationSummary(
+  task: AgentTask,
+  findings: AgentFinding[] | null,
+): PatchSummaryBreakdown | null {
+  const byFinding = new Map<string, string>();
+  const rawMap = asObject(asObject(task.repo_stats)?.patch_verification);
+  if (rawMap) {
+    for (const [key, val] of Object.entries(rawMap)) {
+      const rec = asObject(val);
+      if (!rec) continue;
+      const status = typeof rec.patch_status === "string" ? rec.patch_status.trim() : "";
+      if (!status) continue;
+      const fid =
+        typeof rec.finding_id === "string" && rec.finding_id.trim()
+          ? rec.finding_id.trim()
+          : key;
+      byFinding.set(fid, status);
+    }
+  }
+
+  if (findings) {
+    for (const f of findings) {
+      if (byFinding.has(f.id)) continue;
+      const pv = asObject(asObject(f.finding_metadata)?.patch_verification);
+      if (!pv) continue;
+      const status = typeof pv.patch_status === "string" ? pv.patch_status.trim() : "";
+      if (status) byFinding.set(f.id, status);
+    }
+  }
+
+  if (byFinding.size === 0) return null;
+
+  let verified = 0;
+  let skipped = 0;
+  let stillVulnerable = 0;
+  let applyError = 0;
+  let testsFailed = 0;
+  let patchFailed = 0;
+
+  for (const status of byFinding.values()) {
+    switch (status) {
+      case "patch_verified":
+        verified += 1;
+        break;
+      case "skipped":
+        skipped += 1;
+        break;
+      case "still_vulnerable":
+        stillVulnerable += 1;
+        break;
+      case "patch_apply_error":
+        applyError += 1;
+        break;
+      case "tests_failed":
+        testsFailed += 1;
+        break;
+      default:
+        patchFailed += 1;
+        break;
+    }
+  }
+
+  return {
+    attempted: byFinding.size,
+    verified,
+    failed: stillVulnerable + applyError + testsFailed + patchFailed,
+    skipped,
+    stillVulnerable,
+    applyError,
+    testsFailed,
+    patchFailed,
+  };
+}
+
+const CORE_ROLE_ORDER = ["architect", "hunter", "critic", "arbiter", "verifier"] as const;
+
+interface RoleEfficiencyRow {
+  role: string;
+  count: number;
+  tokens: number;
+  sharePct: number;
+  durationMs: number | null;
+  barClass: string;
+  dotClass: string;
+}
+
+function roleVisualClasses(role: string): { barClass: string; dotClass: string } {
+  switch (role) {
+    case "architect":
+      return { barClass: "bg-muted-foreground/55", dotClass: "bg-muted-foreground/70" };
+    case "hunter":
+      return { barClass: "bg-primary", dotClass: "bg-primary" };
+    case "critic":
+    case "arbiter":
+      return { barClass: "bg-success/80", dotClass: "bg-success" };
+    case "verifier":
+      return { barClass: "bg-warning", dotClass: "bg-warning" };
+    default:
+      return { barClass: "bg-muted-foreground/45", dotClass: "bg-muted-foreground/60" };
+  }
+}
+
+function computeRoleEfficiency(nodes: AgentTreeNode[] | null | undefined): {
+  rows: RoleEfficiencyRow[];
+  totalAgents: number;
+  totalTokens: number;
+} | null {
+  if (!nodes || nodes.length === 0) return null;
+  const flat = flattenTree(nodes);
+  const buckets = new Map<
+    string,
+    { count: number; tokens: number; durationMs: number; hasDuration: boolean }
+  >();
+
+  for (const node of flat) {
+    const rawRole = (node.role || node.agent_type || "").trim().toLowerCase();
+    if (!rawRole || rawRole === "orchestrator" || node.agent_id === "orchestrator") {
+      continue;
+    }
+    const role = rawRole === "sub_agent" ? "hunter" : rawRole;
+    const prev = buckets.get(role) ?? {
+      count: 0,
+      tokens: 0,
+      durationMs: 0,
+      hasDuration: false,
+    };
+    prev.count += 1;
+    if (typeof node.tokens_used === "number" && Number.isFinite(node.tokens_used) && node.tokens_used > 0) {
+      prev.tokens += node.tokens_used;
+    }
+    if (typeof node.duration_ms === "number" && Number.isFinite(node.duration_ms) && node.duration_ms >= 0) {
+      prev.durationMs += node.duration_ms;
+      prev.hasDuration = true;
+    }
+    buckets.set(role, prev);
+  }
+
+  if (buckets.size === 0) return null;
+
+  let totalTokens = 0;
+  let totalAgents = 0;
+  for (const b of buckets.values()) {
+    totalTokens += b.tokens;
+    totalAgents += b.count;
+  }
+
+  const orderedRoles: string[] = [
+    ...CORE_ROLE_ORDER.filter((r) => buckets.has(r)),
+    ...[...buckets.keys()]
+      .filter((r) => !(CORE_ROLE_ORDER as readonly string[]).includes(r))
+      .sort(),
+  ];
+
+  const rows: RoleEfficiencyRow[] = orderedRoles.map((role) => {
+    const b = buckets.get(role)!;
+    const sharePct = totalTokens > 0 ? (b.tokens / totalTokens) * 100 : 0;
+    const visuals = roleVisualClasses(role);
+    return {
+      role,
+      count: b.count,
+      tokens: b.tokens,
+      sharePct,
+      durationMs: b.hasDuration ? b.durationMs : null,
+      ...visuals,
+    };
+  });
+
+  return { rows, totalAgents, totalTokens };
+}
+
 function formatCounterEvidenceItem(
   entry: Record<string, unknown> | string,
 ): { loc: string; text: string } {
@@ -1204,6 +1559,9 @@ export function StageVerificationView({
   const { t: translate, i18n } = useTranslation();
   const activeLang: "zh" | "en" = i18n.resolvedLanguage === "en" ? "en" : "zh";
   const [filter, setFilter] = useState<VerifyFilter>("all");
+  const [expandAuthzAnomalies, setExpandAuthzAnomalies] = useState(false);
+
+  const liveAuthzData = useMemo(() => extractLiveAuthzPanelData(task), [task]);
 
   const activeFindings = useMemo(
     () =>
@@ -1457,6 +1815,246 @@ export function StageVerificationView({
         )}
       </section>
 
+      {/* v15 Live Multi-Role Authz Probe & Provisioned Roles Strip */}
+      {liveAuthzData && (
+        <section
+          data-live-authz-panel=""
+          aria-label={translate("agent:v15LiveAuthzPanelTitle")}
+          className="space-y-3 border-b border-border/60 pb-5"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="text-sm font-semibold text-foreground">
+              {translate("agent:v15LiveAuthzPanelTitle")}
+            </h3>
+            {liveAuthzData.hasProbe && (
+              <span className="font-mono text-[11px] text-muted-foreground">
+                {liveAuthzData.mutationsAllowed
+                  ? translate("agent:v14AuthzMutationsAllowed")
+                  : translate("agent:v14AuthzReadOnly")}
+              </span>
+            )}
+          </div>
+
+          {liveAuthzData.hasProbe && (
+            <dl className="grid grid-cols-2 border-y border-border/60 py-3 sm:grid-cols-4 sm:divide-x sm:divide-border/50">
+              <div data-authz-metric="routes_probed" className="py-1 sm:py-0 sm:pr-4">
+                <dt className="text-[11px] text-muted-foreground">
+                  {translate("agent:v15LiveAuthzRoutesProbed")}
+                </dt>
+                <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+                  {liveAuthzData.routesProbed}
+                </dd>
+              </div>
+              <div data-authz-metric="guarded_routes" className="py-1 sm:px-4 sm:py-0">
+                <dt className="text-[11px] text-muted-foreground">
+                  {translate("agent:v15LiveAuthzGuardedRoutes")}
+                </dt>
+                <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-success">
+                  {liveAuthzData.guardedCount}
+                </dd>
+              </div>
+              <div data-authz-metric="anomalies" className="py-1 sm:px-4 sm:py-0">
+                <dt className="text-[11px] text-muted-foreground">
+                  {translate("agent:v15LiveAuthzAnomalies")}
+                </dt>
+                <dd
+                  className={cn(
+                    "mt-1 font-mono text-lg font-semibold tabular-nums",
+                    liveAuthzData.anomaliesCount > 0
+                      ? "text-severity-critical"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {liveAuthzData.anomaliesCount}
+                </dd>
+              </div>
+              <div data-authz-metric="inconclusive" className="py-1 sm:py-0 sm:pl-4">
+                <dt className="text-[11px] text-muted-foreground">
+                  {translate("agent:v15LiveAuthzInconclusive")}
+                </dt>
+                <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-muted-foreground">
+                  {liveAuthzData.inconclusiveCount}
+                </dd>
+              </div>
+            </dl>
+          )}
+
+          {/* Provisioned role labels only — never cookies, tokens, or passwords */}
+          {(liveAuthzData.provisionedRoles.length > 0 ||
+            liveAuthzData.skippedRoles.length > 0) && (
+            <div
+              data-live-authz-roles=""
+              className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs"
+            >
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                <span className="text-[11px] text-muted-foreground">
+                  {translate("agent:v15LiveAuthzProvisionedRoles")}
+                </span>
+                {liveAuthzData.provisionedRoles.length > 0 ? (
+                  <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] font-medium text-success">
+                    {liveAuthzData.provisionedRoles.map((role) => (
+                      <span key={role} className="inline-flex items-center gap-1">
+                        <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
+                        {role}
+                      </span>
+                    ))}
+                  </span>
+                ) : (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {translate("agent:v15LiveAuthzNoRolesProvisioned")}
+                  </span>
+                )}
+              </div>
+
+              {liveAuthzData.skippedRoles.length > 0 && (
+                <>
+                  <span aria-hidden="true" className="text-border-strong">·</span>
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                    <span className="text-[11px] text-muted-foreground">
+                      {translate("agent:v15LiveAuthzSkippedRoles")}
+                    </span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {liveAuthzData.skippedRoles.join(" · ")}
+                    </span>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* ManagedLiveStack status / degradation line */}
+          {liveAuthzData.stack && (
+            <div
+              data-live-stack-status={liveAuthzData.stack.booted ? "booted" : "degraded"}
+              className={cn(
+                "space-y-1.5 border-l-2 pl-3 text-xs",
+                liveAuthzData.stack.booted ? "border-success/60" : "border-warning/75",
+              )}
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      liveAuthzData.stack.booted ? "bg-success" : "bg-warning",
+                    )}
+                  />
+                  <span className="font-mono text-[11px] font-semibold text-foreground">
+                    {liveAuthzData.stack.mode === "external_staging"
+                      ? translate("agent:v15LiveStackExternalLabel")
+                      : translate("agent:v15LiveStackLabel")}
+                  </span>
+                  <span
+                    className={cn(
+                      "text-[11px] font-medium",
+                      liveAuthzData.stack.booted ? "text-success" : "text-warning",
+                    )}
+                  >
+                    {liveAuthzData.stack.booted
+                      ? translate("agent:v15LiveStackBooted")
+                      : translate("agent:v15LiveStackDegraded")}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {translate("agent:v15LiveStackStats", {
+                    attempted: liveAuthzData.stack.attempted,
+                    reproduced: liveAuthzData.stack.liveReproduced,
+                    unrepro: liveAuthzData.stack.unreproducible,
+                    envError: liveAuthzData.stack.envError,
+                  })}
+                </span>
+              </div>
+
+              {liveAuthzData.stack.errorHeadline && (
+                <div className="space-y-1">
+                  <p className="break-words font-mono text-[11px] text-muted-foreground">
+                    {liveAuthzData.stack.errorHeadline}
+                  </p>
+                  {liveAuthzData.stack.errorDetail && (
+                    <details className="text-[11px]">
+                      <summary className="w-fit cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                        {translate("agent:v15LiveStackDetailsToggle")}
+                      </summary>
+                      <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all border border-border/50 bg-surface-sunken/70 p-2 font-mono text-[11px] text-muted-foreground">
+                        {liveAuthzData.stack.errorDetail}
+                      </pre>
+                    </details>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Optional expandable anomaly route list (route & verdict only — zero raw HTTP headers/cookies/bodies) */}
+          {liveAuthzData.anomalies.length > 0 && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                aria-expanded={expandAuthzAnomalies}
+                onClick={() => setExpandAuthzAnomalies((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <span>
+                  {expandAuthzAnomalies
+                    ? translate("agent:v15LiveAuthzCollapseAnomalies")
+                    : translate("agent:v15LiveAuthzExpandAnomalies", {
+                        value: liveAuthzData.anomalies.length,
+                      })}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "size-3.5 transition-transform",
+                    expandAuthzAnomalies && "rotate-180",
+                  )}
+                />
+              </button>
+
+              {expandAuthzAnomalies && (
+                <ul className="divide-y divide-border/40 border-y border-border/50 text-xs">
+                  {liveAuthzData.anomalies.map((row, idx) => {
+                    const verdictText =
+                      row.verdict === "confirmed_vertical_privesc"
+                        ? translate("agent:v14AuthzVerticalPrivesc")
+                        : row.verdict === "confirmed_horizontal_idor"
+                          ? translate("agent:v14AuthzHorizontalIdor")
+                          : row.verdict === "confirmed_unauth_exposure"
+                            ? translate("agent:v14AuthzUnauthExposure")
+                            : row.verdict;
+                    return (
+                      <li key={`${row.verdict}-${row.method}-${row.route}-${idx}`} className="space-y-0.5 py-2">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-severity-critical">
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 rounded-full bg-severity-critical"
+                              />
+                              {verdictText}
+                            </span>
+                            <span className="break-all font-mono font-semibold text-foreground">
+                              {[row.method, row.route].filter(Boolean).join(" ")}
+                            </span>
+                          </div>
+                          {row.loc && (
+                            <span className="break-all font-mono text-[11px] text-muted-foreground">
+                              {row.loc}
+                            </span>
+                          )}
+                        </div>
+                        {row.reason && (
+                          <p className="pl-3 text-[11px] text-muted-foreground">{row.reason}</p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Compact Finding Verification List */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60">
@@ -1623,6 +2221,7 @@ export function StageVerificationView({
 export interface StageReportingViewProps {
   task: AgentTask;
   findings: AgentFinding[] | null;
+  treeNodes?: AgentTreeNode[] | null;
   legacy: boolean;
   canTriage: boolean;
   focusId: string | null;
@@ -1636,6 +2235,7 @@ export interface StageReportingViewProps {
 export function StageReportingView({
   task,
   findings,
+  treeNodes,
   legacy,
   canTriage,
   focusId,
@@ -1646,6 +2246,34 @@ export function StageReportingView({
   onSelectFinding,
 }: StageReportingViewProps) {
   const { t: translate } = useTranslation();
+
+  const patchSummary = useMemo(
+    () => extractPatchVerificationSummary(task, findings),
+    [task, findings],
+  );
+  const roleEfficiency = useMemo(
+    () => computeRoleEfficiency(treeNodes),
+    [treeNodes],
+  );
+
+  const roleLabel = (role: string): string => {
+    switch (role) {
+      case "architect":
+        return translate("agent:telemetryRoleArchitect");
+      case "hunter":
+        return translate("agent:telemetryRoleHunter");
+      case "critic":
+        return translate("agent:telemetryRoleCritic");
+      case "arbiter":
+        return translate("agent:telemetryRoleArbiter");
+      case "verifier":
+        return translate("agent:telemetryRoleVerifier");
+      case "orchestrator":
+        return translate("agent:telemetryRoleOrchestrator");
+      default:
+        return role;
+    }
+  };
 
   const composedChains = useMemo(
     () => asComposedAttackChains(task.repo_stats?.composed_attack_chains),
@@ -1857,6 +2485,176 @@ export function StageReportingView({
           </dl>
         </div>
       </section>
+
+      {/* v15 Patch Auto-Verification Summary Strip */}
+      {patchSummary && (
+        <section
+          data-patch-verify-summary=""
+          aria-label={translate("agent:v15PatchSummaryTitle")}
+          className="space-y-3 border-b border-border/60 pb-5"
+        >
+          <h3 className="text-sm font-semibold text-foreground">
+            {translate("agent:v15PatchSummaryTitle")}
+          </h3>
+          <dl className="grid grid-cols-2 border-y border-border/60 py-3 sm:grid-cols-4 sm:divide-x sm:divide-border/50">
+            <div data-patch-metric="attempted" className="py-1 sm:py-0 sm:pr-4">
+              <dt className="text-[11px] text-muted-foreground">
+                {translate("agent:v15PatchAttempted")}
+              </dt>
+              <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+                {patchSummary.attempted}
+              </dd>
+            </div>
+            <div data-patch-metric="patch_verified" className="py-1 sm:px-4 sm:py-0">
+              <dt className="text-[11px] text-muted-foreground">
+                {translate("agent:v15PatchVerified")}
+              </dt>
+              <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-success">
+                {patchSummary.verified}
+              </dd>
+            </div>
+            <div data-patch-metric="failed" className="py-1 sm:px-4 sm:py-0">
+              <dt className="text-[11px] text-muted-foreground">
+                {translate("agent:v15PatchFailed")}
+              </dt>
+              <dd
+                className={cn(
+                  "mt-1 font-mono text-lg font-semibold tabular-nums",
+                  patchSummary.failed > 0 ? "text-severity-critical" : "text-muted-foreground",
+                )}
+              >
+                {patchSummary.failed}
+              </dd>
+            </div>
+            <div data-patch-metric="skipped" className="py-1 sm:py-0 sm:pl-4">
+              <dt className="text-[11px] text-muted-foreground">
+                {translate("agent:v15PatchSkipped")}
+              </dt>
+              <dd className="mt-1 font-mono text-lg font-semibold tabular-nums text-muted-foreground">
+                {patchSummary.skipped}
+              </dd>
+            </div>
+          </dl>
+
+          <div aria-hidden="true" className="flex h-1 w-full overflow-hidden bg-border/40">
+            {patchSummary.verified > 0 && (
+              <div
+                className="bg-success"
+                style={{ width: `${(patchSummary.verified / Math.max(1, patchSummary.attempted)) * 100}%` }}
+              />
+            )}
+            {patchSummary.failed > 0 && (
+              <div
+                className="bg-severity-critical"
+                style={{ width: `${(patchSummary.failed / Math.max(1, patchSummary.attempted)) * 100}%` }}
+              />
+            )}
+            {patchSummary.skipped > 0 && (
+              <div
+                className="bg-muted-foreground/45"
+                style={{ width: `${(patchSummary.skipped / Math.max(1, patchSummary.attempted)) * 100}%` }}
+              />
+            )}
+          </div>
+
+          {patchSummary.failed > 0 && (
+            <p className="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {[
+                patchSummary.stillVulnerable > 0 &&
+                  `${translate("agent:patchStatusStillVulnerable")} ${patchSummary.stillVulnerable}`,
+                patchSummary.applyError > 0 &&
+                  `${translate("agent:patchStatusApplyError")} ${patchSummary.applyError}`,
+                patchSummary.testsFailed > 0 &&
+                  `${translate("agent:patchStatusTestsFailed")} ${patchSummary.testsFailed}`,
+                patchSummary.patchFailed > 0 &&
+                  `${translate("agent:patchStatusFailed")} ${patchSummary.patchFailed}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          )}
+        </section>
+      )}
+
+      {/* v15 Per-Role Efficiency Telemetry Strip */}
+      {roleEfficiency && (
+        <section
+          data-role-efficiency-strip=""
+          aria-label={translate("agent:v15RoleEfficiencyTitle")}
+          className="space-y-3 border-b border-border/60 pb-5"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="text-sm font-semibold text-foreground">
+              {translate("agent:v15RoleEfficiencyTitle")}
+            </h3>
+            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {translate("agent:v15RoleEfficiencyMeta", {
+                agents: roleEfficiency.totalAgents,
+                tokens: formatCompactTokens(roleEfficiency.totalTokens),
+              })}
+            </span>
+          </div>
+
+          {roleEfficiency.totalTokens > 0 && (
+            <div aria-hidden="true" className="flex h-1.5 w-full overflow-hidden bg-border/40">
+              {roleEfficiency.rows
+                .filter((row) => row.tokens > 0)
+                .map((row) => (
+                  <div
+                    key={row.role}
+                    className={row.barClass}
+                    style={{ width: `${row.sharePct}%` }}
+                  />
+                ))}
+            </div>
+          )}
+
+          <div
+            className={cn(
+              "grid grid-cols-2 gap-x-4 gap-y-3 lg:gap-x-0 lg:gap-y-0 lg:divide-x lg:divide-border/50",
+              roleEfficiency.rows.length >= 5 ? "sm:grid-cols-3 lg:grid-cols-5" : "sm:grid-cols-4",
+            )}
+          >
+            {roleEfficiency.rows.map((row, idx) => (
+              <div
+                key={row.role}
+                data-role-metric={row.role}
+                className={cn(
+                  "min-w-0 space-y-1.5",
+                  idx === 0 ? "lg:pr-4" : idx === roleEfficiency.rows.length - 1 ? "lg:pl-4" : "lg:px-4",
+                )}
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
+                    <span
+                      aria-hidden="true"
+                      className={cn("size-1.5 shrink-0 rounded-full", row.dotClass)}
+                    />
+                    <span className="truncate">{roleLabel(row.role)}</span>
+                  </span>
+                  <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-foreground">
+                    {row.sharePct.toFixed(1)}%
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+                  <span className="truncate">
+                    {translate("agent:v15RoleEfficiencyAgentCount", { value: row.count })}
+                    {" · "}
+                    {formatCompactTokens(row.tokens)}
+                  </span>
+                  <span className="shrink-0">{formatDurationMs(row.durationMs)}</span>
+                </div>
+                <div aria-hidden="true" className="h-0.5 w-full overflow-hidden bg-border/35">
+                  <div
+                    className={cn("h-full", row.barClass)}
+                    style={{ width: `${Math.max(0, Math.min(100, row.sharePct))}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Composed Attack Chains */}
       {mergedChains.length > 0 && (

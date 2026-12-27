@@ -3062,6 +3062,70 @@ def _is_constant_only_direct_write(
     return False
 
 
+def _bfs_supergraph_routes(
+    start_ids: list[str],
+    default_short: str,
+    route_idx: _RouteIndex,
+    symbols: dict[str, Any],
+    in_edges: dict[str, Any],
+    file_texts: dict[str, str] | None = None,
+    spans_by_file: dict[str, list[_SymbolSpan]] | None = None,
+) -> list[str]:
+    texts = file_texts or {}
+    spans_map = spans_by_file or {}
+    found_routes: set[str] = set()
+    visited: dict[str, int] = {}
+    queue: deque[tuple[str, int]] = deque((sid, 0) for sid in start_ids)
+    for sid in start_ids:
+        visited[sid] = 0
+
+    while queue:
+        cur_id, depth = queue.popleft()
+        node = symbols.get(cur_id)
+        cur_short = default_short
+        if node is not None:
+            n_file = _normalize_rel_path(getattr(node, "file_path", ""))
+            n_name = str(getattr(node, "name", "") or "")
+            n_qname = str(getattr(node, "qualified_name", "") or "")
+            n_line = int(getattr(node, "line_start", 0) or 0)
+            cur_short = _short_symbol(n_qname or n_name) or default_short
+            matched = _match_routes_direct(n_file, n_qname or n_name, n_line, route_idx)
+            if not matched and n_name and n_name != n_qname:
+                matched = _match_routes_direct(n_file, n_name, n_line, route_idx)
+            if matched:
+                found_routes.update(matched)
+            elif getattr(node, "is_entrypoint", False):
+                if not _INTERNAL_WRITER_RE.search(n_file) and not _INTERNAL_WRITER_RE.search(
+                    n_qname or n_name
+                ):
+                    found_routes.add(f"ENTRYPOINT {n_qname or n_name}")
+
+        if depth >= _MAX_CALL_HOPS:
+            continue
+        for edge in in_edges.get(cur_id, ()):
+            src_id = getattr(edge, "src_id", None)
+            if not isinstance(src_id, str) or src_id not in symbols:
+                continue
+            src_node = symbols[src_id]
+            src_file = _normalize_rel_path(getattr(src_node, "file_path", ""))
+            if src_file in texts and _is_constant_only_caller_edge(
+                src_file,
+                texts[src_file],
+                spans_map.get(src_file, []),
+                int(getattr(src_node, "line_start", 0) or 0),
+                int(getattr(src_node, "line_end", 0) or 0),
+                str(getattr(src_node, "name", "") or getattr(src_node, "qualified_name", "") or ""),
+                cur_short,
+            ):
+                continue
+            next_depth = depth + 1
+            if src_id not in visited or next_depth < visited[src_id]:
+                visited[src_id] = next_depth
+                queue.append((src_id, next_depth))
+
+    return sorted(found_routes)
+
+
 def _trace_supergraph_routes(
     file_path: str,
     symbol: str,
@@ -3103,60 +3167,59 @@ def _trace_supergraph_routes(
 
     if not start_ids:
         return []
+    return _bfs_supergraph_routes(
+        start_ids, short, route_idx, symbols, in_edges, file_texts, spans_by_file
+    )
 
-    texts = file_texts or {}
-    spans_map = spans_by_file or {}
-    found_routes: set[str] = set()
-    visited: dict[str, int] = {}
-    queue: deque[tuple[str, int]] = deque((sid, 0) for sid in start_ids)
-    for sid in start_ids:
-        visited[sid] = 0
 
-    while queue:
-        cur_id, depth = queue.popleft()
-        node = symbols.get(cur_id)
-        cur_short = short
-        if node is not None:
-            n_file = _normalize_rel_path(getattr(node, "file_path", ""))
-            n_name = str(getattr(node, "name", "") or "")
-            n_qname = str(getattr(node, "qualified_name", "") or "")
-            n_line = int(getattr(node, "line_start", 0) or 0)
-            cur_short = _short_symbol(n_qname or n_name) or short
-            matched = _match_routes_direct(n_file, n_qname or n_name, n_line, route_idx)
-            if not matched and n_name and n_name != n_qname:
-                matched = _match_routes_direct(n_file, n_name, n_line, route_idx)
-            if matched:
-                found_routes.update(matched)
-            elif getattr(node, "is_entrypoint", False):
-                if not _INTERNAL_WRITER_RE.search(n_file) and not _INTERNAL_WRITER_RE.search(
-                    n_qname or n_name
-                ):
-                    found_routes.add(f"ENTRYPOINT {n_qname or n_name}")
+def _trace_supergraph_mapper_routes(
+    ns_short: str,
+    stmt_id: str,
+    route_idx: _RouteIndex,
+    call_supergraph: Any,
+    file_texts: dict[str, str] | None = None,
+    spans_by_file: dict[str, list[_SymbolSpan]] | None = None,
+) -> tuple[bool, list[str]]:
+    """Trace MyBatis mapper statement callers in ``call_supergraph``.
 
-        if depth >= _MAX_CALL_HOPS:
+    Returns ``(resolved, routes)``. ``resolved`` is False when no mapper symbol
+    matches or matched symbols have no incoming edges, allowing fallback to
+    lightweight caller matching.
+    """
+    if call_supergraph is None:
+        return False, []
+    symbols = getattr(call_supergraph, "symbols", None)
+    in_edges = getattr(call_supergraph, "in_edges", None)
+    if not isinstance(symbols, dict) or not isinstance(in_edges, dict):
+        return False, []
+
+    full_short = f"{ns_short}.{stmt_id}"
+    start_ids: list[str] = []
+    for sid, node in symbols.items():
+        if node is None:
             continue
-        for edge in in_edges.get(cur_id, ()):
-            src_id = getattr(edge, "src_id", None)
-            if not isinstance(src_id, str) or src_id not in symbols:
-                continue
-            src_node = symbols[src_id]
-            src_file = _normalize_rel_path(getattr(src_node, "file_path", ""))
-            if src_file in texts and _is_constant_only_caller_edge(
-                src_file,
-                texts[src_file],
-                spans_map.get(src_file, []),
-                int(getattr(src_node, "line_start", 0) or 0),
-                int(getattr(src_node, "line_end", 0) or 0),
-                str(getattr(src_node, "name", "") or getattr(src_node, "qualified_name", "") or ""),
-                cur_short,
-            ):
-                continue
-            next_depth = depth + 1
-            if src_id not in visited or next_depth < visited[src_id]:
-                visited[src_id] = next_depth
-                queue.append((src_id, next_depth))
+        node_file = _normalize_rel_path(getattr(node, "file_path", ""))
+        node_name = str(getattr(node, "name", "") or "")
+        node_qname = str(getattr(node, "qualified_name", "") or "")
+        if (
+            node_qname == full_short
+            or node_qname.endswith(f".{full_short}")
+            or node_name == full_short
+            or (node_name == stmt_id and Path(node_file).stem == ns_short)
+        ):
+            start_ids.append(sid)
 
-    return sorted(found_routes)
+    if not start_ids:
+        return False, []
+
+    sg_routes = _bfs_supergraph_routes(
+        start_ids, stmt_id, route_idx, symbols, in_edges, file_texts, spans_by_file
+    )
+    if sg_routes:
+        return True, sg_routes
+    if any(in_edges.get(sid) for sid in start_ids):
+        return True, []
+    return False, []
 
 
 def _build_lightweight_callers(
@@ -3213,9 +3276,9 @@ def _classify_writes(
         rel: text for rel, text in files if Path(rel).suffix.lower() not in {".xml", ".prisma"}
     }
     spans_by_file = {rel: _extract_symbol_spans(rel, text) for rel, text in file_texts.items()}
-    lightweight_callers: dict[str, list[tuple[str, str, int, bool]]] = {}
-    if call_supergraph is None:
-        lightweight_callers = _build_lightweight_callers(files, spans_by_file)
+    lightweight_callers: dict[str, list[tuple[str, str, int, bool]]] | None = (
+        _build_lightweight_callers(files, spans_by_file) if call_supergraph is None else None
+    )
 
     # First classify non-XML writes so XML mapper statements can inherit caller reachability.
     results: list[StorageWriteSite] = []
@@ -3308,17 +3371,24 @@ def _classify_writes(
         if rw.mapper_key is not None:
             ns_short, stmt_id = rw.mapper_key
             if rw.mapper_key not in xml_mapper_routes:
-                # Reuse classified non-XML writes that already hit the same table via mapper calls,
-                # or check lightweight callers / supergraph for `stmt_id`.
                 ext = False
                 routes: set[str] = set()
-                # Check if any Java write site on this table came from a matching mapper call
-                for existing in results:
-                    if existing.storage_kind == "sql" and existing.target_name == rw.target_name:
-                        if existing.external_writable:
-                            ext = True
-                            routes.update(existing.writer_routes)
-                if not ext and call_supergraph is None:
+                sg_resolved = False
+                if call_supergraph is not None:
+                    sg_resolved, sg_routes = _trace_supergraph_mapper_routes(
+                        ns_short,
+                        stmt_id,
+                        route_idx,
+                        call_supergraph,
+                        file_texts=file_texts,
+                        spans_by_file=spans_by_file,
+                    )
+                    if sg_resolved:
+                        ext = bool(sg_routes)
+                        routes.update(sg_routes)
+                if not sg_resolved:
+                    if lightweight_callers is None:
+                        lightweight_callers = _build_lightweight_callers(files, spans_by_file)
                     for c_file, c_sym, c_line, c_annot in lightweight_callers.get(stmt_id, ()):
                         matched = _match_routes_direct(c_file, c_sym, c_line, route_idx)
                         if matched:
@@ -3328,12 +3398,13 @@ def _classify_writes(
                             ext = True
                 xml_mapper_routes[rw.mapper_key] = (ext, sorted(routes))
             ext, routes_list = xml_mapper_routes[rw.mapper_key]
-            # Avoid duplicating the XML statement as a second writer when Java callers already exist
-            # on the exact same table with the same reachability classification.
-            already_covered = any(
+            # Avoid duplicating the XML statement when a non-XML Java write on the same table
+            # is already attributed to the exact same route set.
+            already_covered = bool(routes_list) and any(
                 w.storage_kind == "sql"
                 and w.target_name == rw.target_name
                 and w.external_writable == ext
+                and set(w.writer_routes) == set(routes_list)
                 and not w.file_path.endswith(".xml")
                 for w in results
             )

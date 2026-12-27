@@ -628,13 +628,27 @@ class PersistentSandbox:
         self._ephemeral_volume_name = None
         try:
             if container is not None:
-                _remove(container)
+                try:
+                    _remove(container)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to remove sandbox container %r: %s",
+                        getattr(container, "name", None) or getattr(container, "id", "unknown"),
+                        exc,
+                    )
             if volume_name is not None and self._client is not None:
-                with suppress(NotFound):
+                try:
                     self._client.volumes.get(volume_name).remove(force=True)
+                except NotFound:
+                    pass
+                except Exception as exc:
+                    logger.warning("Failed to remove sandbox volume %r: %s", volume_name, exc)
         finally:
             if self._owns_client and self._client is not None:
-                self._client.close()
+                try:
+                    self._client.close()
+                except Exception as exc:
+                    logger.warning("Failed to close sandbox Docker client: %s", exc)
                 self._client = None
 
     async def close(self) -> None:
@@ -887,10 +901,12 @@ async def cleanup_managed_sandboxes(
         if engine is not None:
             try:
                 kept_containers: list[Any] = []
+                containers_listed_ok = True
                 try:
                     managed_containers = _list_managed_containers(engine)
                 except Exception as exc:
                     managed_containers = []
+                    containers_listed_ok = False
                     errors.append(f"list managed containers: {exc}")
 
                 for container in managed_containers:
@@ -931,6 +947,7 @@ async def cleanup_managed_sandboxes(
                     nids, nnames = _container_network_refs(kept)
                     in_use_network_ids.update(nids)
                     in_use_network_names.update(nnames)
+                running_listed_ok = True
                 try:
                     for running in engine.containers.list(filters={"status": "running"}):
                         in_use_volumes.update(_container_mount_names(running))
@@ -938,88 +955,95 @@ async def cleanup_managed_sandboxes(
                         in_use_network_ids.update(nids)
                         in_use_network_names.update(nnames)
                 except Exception as exc:
+                    running_listed_ok = False
                     errors.append(f"list running containers: {exc}")
 
-                try:
-                    managed_volumes = _list_managed_volumes(engine)
-                except Exception as exc:
+                if not (containers_listed_ok and running_listed_ok):
                     managed_volumes = []
-                    errors.append(f"list managed volumes: {exc}")
-
-                for volume in managed_volumes:
-                    labels = _volume_labels(volume)
-                    if not _is_managed_labels(labels):
-                        continue
-                    vol_name = str(getattr(volume, "name", "") or "")
-                    if not vol_name or vol_name in in_use_volumes:
-                        continue
-                    task_id = _extract_task_id(labels)
-                    if task_id and task_id in active_ids:
-                        continue
-                    is_ephemeral = labels.get("deepaudit.ephemeral") == "true"
-                    attrs = getattr(volume, "attrs", None)
-                    created = _parse_docker_timestamp(
-                        attrs.get("CreatedAt") if isinstance(attrs, dict) else None
-                    )
-                    is_old = (
-                        created is not None and (now - created).total_seconds() >= max_age_seconds
-                    )
-                    if not (is_ephemeral or is_old):
-                        continue
-                    try:
-                        volume.remove(force=True)
-                        volumes_removed += 1
-                    except NotFound:
-                        continue
-                    except Exception as exc:
-                        errors.append(f"volume {vol_name}: {exc}")
-
-                try:
-                    managed_networks = _list_managed_networks(engine)
-                except Exception as exc:
                     managed_networks = []
-                    errors.append(f"list managed networks: {exc}")
-
-                for network in managed_networks:
-                    net_name = str(getattr(network, "name", "") or "")
-                    if net_name in _BUILTIN_NETWORK_NAMES:
-                        continue
+                else:
                     try:
-                        network.reload()
-                    except NotFound:
-                        continue
-                    except Exception:
-                        pass
-                    labels = _network_labels(network)
-                    if not _is_managed_labels(labels):
-                        continue
-                    net_id = str(getattr(network, "id", "") or "")
-                    if (net_id and net_id in in_use_network_ids) or (
-                        net_name and net_name in in_use_network_names
-                    ):
-                        continue
-                    task_id = _extract_task_id(labels)
-                    if task_id and task_id in active_ids:
-                        continue
-                    attrs = getattr(network, "attrs", None)
-                    attached = attrs.get("Containers") if isinstance(attrs, dict) else None
-                    if isinstance(attached, dict) and attached:
-                        continue
-                    created = _parse_docker_timestamp(
-                        attrs.get("Created") if isinstance(attrs, dict) else None
-                    )
-                    is_old = (
-                        created is not None and (now - created).total_seconds() >= max_age_seconds
-                    )
-                    if not (remove_stopped or is_old):
-                        continue
-                    try:
-                        network.remove()
-                        networks_removed += 1
-                    except NotFound:
-                        continue
+                        managed_volumes = _list_managed_volumes(engine)
                     except Exception as exc:
-                        errors.append(f"network {net_name or net_id or 'unknown'}: {exc}")
+                        managed_volumes = []
+                        errors.append(f"list managed volumes: {exc}")
+
+                    for volume in managed_volumes:
+                        labels = _volume_labels(volume)
+                        if not _is_managed_labels(labels):
+                            continue
+                        vol_name = str(getattr(volume, "name", "") or "")
+                        if not vol_name or vol_name in in_use_volumes:
+                            continue
+                        task_id = _extract_task_id(labels)
+                        if task_id and task_id in active_ids:
+                            continue
+                        is_ephemeral = labels.get("deepaudit.ephemeral") == "true"
+                        attrs = getattr(volume, "attrs", None)
+                        created = _parse_docker_timestamp(
+                            attrs.get("CreatedAt") if isinstance(attrs, dict) else None
+                        )
+                        is_old = (
+                            created is not None
+                            and (now - created).total_seconds() >= max_age_seconds
+                        )
+                        if not (is_ephemeral or is_old):
+                            continue
+                        try:
+                            volume.remove(force=True)
+                            volumes_removed += 1
+                        except NotFound:
+                            continue
+                        except Exception as exc:
+                            errors.append(f"volume {vol_name}: {exc}")
+
+                    try:
+                        managed_networks = _list_managed_networks(engine)
+                    except Exception as exc:
+                        managed_networks = []
+                        errors.append(f"list managed networks: {exc}")
+
+                    for network in managed_networks:
+                        net_name = str(getattr(network, "name", "") or "")
+                        if net_name in _BUILTIN_NETWORK_NAMES:
+                            continue
+                        try:
+                            network.reload()
+                        except NotFound:
+                            continue
+                        except Exception:
+                            pass
+                        labels = _network_labels(network)
+                        if not _is_managed_labels(labels):
+                            continue
+                        net_id = str(getattr(network, "id", "") or "")
+                        if (net_id and net_id in in_use_network_ids) or (
+                            net_name and net_name in in_use_network_names
+                        ):
+                            continue
+                        task_id = _extract_task_id(labels)
+                        if task_id and task_id in active_ids:
+                            continue
+                        attrs = getattr(network, "attrs", None)
+                        attached = attrs.get("Containers") if isinstance(attrs, dict) else None
+                        if isinstance(attached, dict) and attached:
+                            continue
+                        created = _parse_docker_timestamp(
+                            attrs.get("Created") if isinstance(attrs, dict) else None
+                        )
+                        is_old = (
+                            created is not None
+                            and (now - created).total_seconds() >= max_age_seconds
+                        )
+                        if not (remove_stopped or is_old):
+                            continue
+                        try:
+                            network.remove()
+                            networks_removed += 1
+                        except NotFound:
+                            continue
+                        except Exception as exc:
+                            errors.append(f"network {net_name or net_id or 'unknown'}: {exc}")
             finally:
                 if owns_client:
                     with suppress(Exception):

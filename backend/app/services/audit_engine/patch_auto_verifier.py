@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,11 @@ from typing import Any
 
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.patch_verification_service import (
+    _BENIGN_DIFF_METADATA,
+    _FORBIDDEN_PATCH_HEADERS,
+    _HUNK_HEADER_RE,
     BUILTIN_TEST_PRESETS,
+    MAX_PATCH_BYTES,
     MAX_TIMEOUT_SECONDS,
     MIN_TIMEOUT_SECONDS,
     _chmod_workspace_copy,
@@ -31,6 +37,7 @@ from app.services.patch_verification_service import (
     _run_isolated_container,
     _safe_resolve_under_root,
     _truncate_and_redact_log,
+    _validate_patch_rel_path,
     validate_command_argv,
 )
 from app.utils.redaction import redact_secrets
@@ -61,6 +68,426 @@ _COPY_EXCLUDED_DIRS = frozenset(
 )
 _DEFAULT_MAX_COPY_FILES = 10_000
 _DEFAULT_MAX_COPY_BYTES = 256 * 1024 * 1024  # 256 MiB
+_DIFF_FENCE_RE = re.compile(
+    r"^\s*```(?:diff|patch)?\s*\r?\n(.*?)\r?\n```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_AUTH_SCHEME_RE = re.compile(r"^(Bearer|Basic|Token|Digest)\s+(.+)$", re.IGNORECASE)
+_UNAUTH_ROLE_RE = re.compile(
+    r"\b(?:unauth(?:enticated)?|anonymous|without auth(?:entication)?|no auth(?:entication)?)\b",
+    re.IGNORECASE,
+)
+_ROLE_PICK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "user_b",
+        re.compile(r"\b(?:user_b|second user|other user|another user|victim)\b", re.IGNORECASE),
+    ),
+    (
+        "user_a",
+        re.compile(
+            r"\b(?:authenticated|logged[- ]in|user_a|regular user|member|idor|bola|privilege escalation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "admin",
+        re.compile(r"\b(?:admin|administrator|superuser|privileged|role=admin)\b", re.IGNORECASE),
+    ),
+)
+
+
+def _strip_single_diff_fence(text: str) -> str:
+    match = _DIFF_FENCE_RE.match(text)
+    if match:
+        return match.group(1)
+    return text
+
+
+_BARE_HUNK_HEADER_RE = re.compile(r"^@@(?:\s+@@(?:\s.*)?)?\s*$")
+
+
+def _is_hunk_header_line(line: str) -> bool:
+    return line.startswith("@@ ") or line.strip() == "@@"
+
+
+def _looks_like_unified_diff(text: str) -> bool:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    has_old = any(ln.startswith("--- ") for ln in lines)
+    has_new = any(ln.startswith("+++ ") for ln in lines)
+    has_hunk = any(_is_hunk_header_line(ln) for ln in lines)
+    return (has_old and has_new and has_hunk) or any(ln.startswith("diff --git ") for ln in lines)
+
+
+def _read_target_file_lines(copy_root: Path, rel_path: str) -> list[str]:
+    target = _safe_resolve_under_root(copy_root, rel_path)
+    if not target.exists() or not target.is_file():
+        raise ValueError("Target file does not exist")
+    raw_bytes = target.read_bytes()
+    if b"\x00" in raw_bytes:
+        raise ValueError("Binary target files cannot be patched")
+    original_text = raw_bytes.decode("utf-8")
+    normalized = original_text.replace("\r\n", "\n").replace("\r", "\n")
+    orig_lines = normalized.split("\n")
+    if normalized.endswith("\n"):
+        orig_lines.pop()
+    elif normalized == "":
+        return []
+    return orig_lines
+
+
+def _anchor_hunk_lines(
+    orig_lines: Sequence[str],
+    old_lines: Sequence[str],
+    *,
+    search_floor: int,
+    hint_old_start: int | None,
+) -> int:
+    if not old_lines:
+        raise ValueError("Hunk has no context or removal lines to anchor")
+    old_len = len(old_lines)
+    target_slice = list(old_lines)
+    max_start = len(orig_lines) - old_len
+    if max_start < search_floor:
+        raise ValueError("Hunk context does not match target file")
+
+    matches = [
+        pos
+        for pos in range(search_floor, max_start + 1)
+        if list(orig_lines[pos : pos + old_len]) == target_slice
+    ]
+    if not matches:
+        raise ValueError("Hunk context does not match target file")
+    if len(matches) == 1:
+        return matches[0]
+    if hint_old_start is None:
+        raise ValueError("Bare hunk context matches multiple locations ambiguously")
+
+    hint_idx = max(0, hint_old_start - 1)
+    ranked = sorted(matches, key=lambda pos: (abs(pos - hint_idx), pos))
+    if abs(ranked[0] - hint_idx) == abs(ranked[1] - hint_idx):
+        raise ValueError("Hunk context matches multiple locations ambiguously")
+    return ranked[0]
+
+
+def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str) -> str:
+    """Normalize LLM unified diffs against isolated workspace files while keeping all security checks.
+
+    - Synthesizes ``diff --git a/<path> b/<path>`` when ``--- a/...`` + ``+++ b/...`` omit it.
+    - Accepts bare ``@@`` hunk headers and inaccurate ``@@ -old,len +new,len @@`` ranges/counts,
+      re-anchoring exact context (`` ``) + removal (``-``) lines against the target file copy.
+    - Fails closed (raises ``ValueError``) on traversal, symlinks, forbidden headers/modes,
+      binary files, empty old lines on existing files, or unmatched/ambiguous context.
+    """
+    if not isinstance(fix_diff, str) or not fix_diff.strip():
+        raise ValueError("Patch is empty")
+    if len(fix_diff.encode("utf-8")) > MAX_PATCH_BYTES:
+        raise ValueError("Patch exceeds maximum allowed size")
+
+    raw_lines = fix_diff.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    out_lines: list[str] = []
+    seen_targets: set[str] = set()
+    idx = 0
+    total = len(raw_lines)
+
+    while idx < total:
+        line = raw_lines[idx]
+        if not line:
+            idx += 1
+            continue
+
+        if any(line.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+            raise ValueError("Binary diffs, renames, and copies are not supported")
+
+        has_git_header = False
+        git_header_line: str | None = None
+        meta_lines: list[str] = []
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) != 4:
+                raise ValueError("Malformed diff --git header")
+            _validate_patch_rel_path(parts[2], strip_prefix="a/")
+            _validate_patch_rel_path(parts[3], strip_prefix="b/")
+            has_git_header = True
+            git_header_line = line
+            idx += 1
+            while idx < total and not raw_lines[idx].startswith("--- "):
+                meta = raw_lines[idx]
+                if any(meta.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+                    raise ValueError("Binary diffs, renames, and copies are not supported")
+                if "120000" in meta and "mode" in meta:
+                    raise ValueError("Symlink mode changes are forbidden in patches")
+                if not any(meta.startswith(prefix) for prefix in _BENIGN_DIFF_METADATA):
+                    raise ValueError("Unexpected diff metadata header")
+                meta_lines.append(meta)
+                idx += 1
+            if idx >= total:
+                raise ValueError("Incomplete diff header: missing file markers")
+            line = raw_lines[idx]
+
+        if not line.startswith("--- "):
+            raise ValueError("Malformed unified diff header")
+        old_line = line
+        old_path = _validate_patch_rel_path(old_line[4:], strip_prefix="a/")
+        idx += 1
+        if idx >= total or not raw_lines[idx].startswith("+++ "):
+            raise ValueError("Malformed unified diff header: missing +++ line")
+        new_line = raw_lines[idx]
+        new_path = _validate_patch_rel_path(new_line[4:], strip_prefix="b/")
+        idx += 1
+
+        if old_path is None and new_path is None:
+            raise ValueError("Patch entry cannot have /dev/null as both source and target")
+        if old_path is not None and new_path is not None and old_path != new_path:
+            raise ValueError("File renames are not supported in patches")
+
+        target = new_path if new_path is not None else old_path
+        assert target is not None
+        if target in seen_targets:
+            raise ValueError("Duplicate target file entry in patch")
+        seen_targets.add(target)
+
+        if old_path is not None:
+            _safe_resolve_under_root(copy_root, old_path)
+            orig_lines: list[str] | None = _read_target_file_lines(copy_root, old_path)
+        else:
+            orig_lines = None
+        if new_path is not None:
+            _safe_resolve_under_root(copy_root, new_path)
+
+        if has_git_header:
+            assert git_header_line is not None
+            out_lines.append(git_header_line)
+            out_lines.extend(meta_lines)
+        else:
+            header_path = new_path if new_path is not None else old_path
+            assert header_path is not None
+            out_lines.append(f"diff --git a/{header_path} b/{header_path}")
+        out_lines.append(old_line)
+        out_lines.append(new_line)
+
+        hunk_count = 0
+        search_floor = 0
+        cumulative_delta = 0
+
+        while idx < total and _is_hunk_header_line(raw_lines[idx]):
+            header_raw = raw_lines[idx]
+            match = _HUNK_HEADER_RE.match(header_raw)
+            hint_old_start: int | None = None
+            section_suffix = ""
+            if match:
+                hint_old_start = int(match.group(1))
+                tail_pos = header_raw.find("@@", 2)
+                if tail_pos != -1:
+                    section_suffix = header_raw[tail_pos + 2 :]
+            elif _BARE_HUNK_HEADER_RE.match(header_raw):
+                stripped_tail = header_raw[2:].strip()
+                if stripped_tail.startswith("@@"):
+                    section_suffix = stripped_tail[2:]
+            else:
+                raise ValueError("Malformed unified diff hunk header")
+            idx += 1
+
+            body_lines: list[str] = []
+            while idx < total:
+                cur = raw_lines[idx]
+                if _is_hunk_header_line(cur):
+                    break
+                if cur.startswith("diff --git "):
+                    break
+                if (
+                    cur.startswith("--- ")
+                    and idx + 1 < total
+                    and raw_lines[idx + 1].startswith("+++ ")
+                ):
+                    break
+                if any(cur.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+                    raise ValueError("Binary diffs, renames, and copies are not supported")
+                if (
+                    cur == ""
+                    or cur[0] in {" ", "+", "-"}
+                    or cur.startswith("\\ No newline at end of file")
+                ):
+                    body_lines.append(cur)
+                    idx += 1
+                    continue
+                raise ValueError("Malformed unified diff hunk body")
+
+            while body_lines and body_lines[-1] == "":
+                body_lines.pop()
+
+            normalized_body: list[str] = []
+            old_lines: list[str] = []
+            old_line_count = 0
+            new_line_count = 0
+            for bline in body_lines:
+                if bline.startswith("\\ No newline at end of file"):
+                    normalized_body.append(bline)
+                    continue
+                if bline == "":
+                    normalized_body.append(" ")
+                    old_lines.append("")
+                    old_line_count += 1
+                    new_line_count += 1
+                    continue
+                tag = bline[0]
+                text = bline[1:]
+                normalized_body.append(bline)
+                if tag in {" ", "-"}:
+                    old_lines.append(text)
+                    old_line_count += 1
+                if tag in {" ", "+"}:
+                    new_line_count += 1
+
+            if orig_lines is None:
+                if old_line_count != 0:
+                    raise ValueError("New-file patch cannot contain context or removal lines")
+                new_start = 1 if new_line_count > 0 else 0
+                out_lines.append(f"@@ -0,0 +{new_start},{new_line_count} @@{section_suffix}")
+            else:
+                match_idx = _anchor_hunk_lines(
+                    orig_lines,
+                    old_lines,
+                    search_floor=search_floor,
+                    hint_old_start=hint_old_start,
+                )
+                old_start = match_idx + 1
+                new_start = (
+                    (match_idx + cumulative_delta)
+                    if new_line_count == 0
+                    else (old_start + cumulative_delta)
+                )
+                cumulative_delta += new_line_count - old_line_count
+                search_floor = match_idx + old_line_count
+                out_lines.append(
+                    f"@@ -{old_start},{old_line_count} +{new_start},{new_line_count} @@{section_suffix}"
+                )
+
+            out_lines.extend(normalized_body)
+            hunk_count += 1
+
+        if hunk_count == 0:
+            raise ValueError("File patch contains no hunks")
+
+    if not out_lines:
+        raise ValueError("No valid unified diff hunks found")
+    return "\n".join(out_lines) + "\n"
+
+
+def _resolve_unified_fix_diff(finding: Mapping[str, Any]) -> str | None:
+    """Return unified diff from ``fix_diff``, or unified-diff-formatted ``fix_code`` when ``fix_diff`` is empty/non-diff."""
+    raw_diff = finding.get("fix_diff")
+    diff_candidate: str | None = None
+    if isinstance(raw_diff, str) and raw_diff.strip():
+        diff_candidate = _strip_single_diff_fence(raw_diff)
+        if _looks_like_unified_diff(diff_candidate):
+            return diff_candidate
+    raw_code = finding.get("fix_code")
+    if isinstance(raw_code, str) and raw_code.strip():
+        code_candidate = _strip_single_diff_fence(raw_code)
+        if _looks_like_unified_diff(code_candidate):
+            return code_candidate
+    return diff_candidate
+
+
+def _collect_session_secrets(sessions: Any) -> list[str]:
+    if sessions is None:
+        return []
+    fn = getattr(sessions, "secret_values", None)
+    if not callable(fn):
+        return []
+    secrets_out: list[str] = []
+    for raw in fn() or []:
+        text = str(raw or "")
+        if len(text) < 4:
+            continue
+        secrets_out.append(text)
+        m = _AUTH_SCHEME_RE.match(text.strip())
+        if m and len(m.group(2).strip()) >= 4:
+            secrets_out.append(m.group(2).strip())
+    return sorted(set(secrets_out), key=len, reverse=True)
+
+
+def _scrub_text_with_sessions(text: str, session_secrets: Sequence[str]) -> str:
+    out = str(text or "")
+    for secret in session_secrets:
+        if len(secret) < 4:
+            continue
+        if secret in out:
+            out = out.replace(secret, "[REDACTED]")
+        encoded = urllib.parse.quote(secret, safe="")
+        if len(encoded) >= 6 and encoded != secret and encoded in out:
+            out = out.replace(encoded, "[REDACTED]")
+    return redact_secrets(out)
+
+
+def _resolve_patch_session_auth(
+    finding: Mapping[str, Any],
+    sessions: Any,
+    *,
+    role: str | None = None,
+) -> tuple[str | None, dict[str, str], dict[str, str]]:
+    if sessions is None:
+        return None, {}, {}
+    roles_fn = getattr(sessions, "available_roles", None)
+    available = [
+        str(r).strip() for r in (roles_fn() if callable(roles_fn) else ()) if str(r).strip()
+    ]
+    if not available:
+        return None, {}, {}
+    available_set = set(available)
+
+    selected: str | None = None
+    if role is not None and str(role).strip():
+        req_role = str(role).strip()
+        if req_role == "unauth":
+            return "unauth", {}, {}
+        if req_role in available_set:
+            selected = req_role
+    if selected is None:
+        explicit = finding.get("role") or finding.get("required_role") or finding.get("auth_role")
+        if isinstance(explicit, str) and explicit.strip():
+            exp = explicit.strip()
+            if exp == "unauth":
+                return "unauth", {}, {}
+            if exp in available_set:
+                selected = exp
+    if selected is None:
+        precond = finding.get("attack_preconditions")
+        precond_text = (
+            " ".join(str(x) for x in precond) if isinstance(precond, list) else str(precond or "")
+        )
+        haystack = " ".join(
+            str(x or "") for x in (finding.get("title"), finding.get("summary"), precond_text)
+        )
+        if _UNAUTH_ROLE_RE.search(haystack):
+            return "unauth", {}, {}
+        for cand_role, pat in _ROLE_PICK_PATTERNS:
+            if pat.search(haystack):
+                if cand_role in available_set:
+                    selected = cand_role
+                    break
+                if cand_role == "user_a":
+                    for fb in ("user_b", "member", "admin"):
+                        if fb in available_set:
+                            selected = fb
+                            break
+                    if selected is not None:
+                        break
+    if selected is None:
+        selected = next(
+            (r for r in ("user_a", "user_b", "admin") if r in available_set), available[0]
+        )
+
+    if selected == "unauth":
+        return "unauth", {}, {}
+    as_headers = getattr(sessions, "as_headers", None)
+    as_cookies = getattr(sessions, "as_cookies", None)
+    headers = dict(as_headers(selected) or {}) if callable(as_headers) else {}
+    cookies = dict(as_cookies(selected) or {}) if callable(as_cookies) else {}
+    return selected, headers, cookies
 
 
 @dataclass
@@ -160,19 +587,19 @@ def _validate_and_apply_git_patch(
     timeout_seconds: int,
     tmp_home: Path,
 ) -> tuple[bool, str]:
-    """Validate unified diff strictly against traversal/symlinks, then git apply --check + apply."""
+    """Normalize and validate unified diff strictly against traversal/symlinks, then git apply --check + apply."""
     copy_root = workspace_copy.resolve(strict=True)
     try:
-        file_patches = _parse_unified_diff(fix_diff)
+        normalized = _normalize_unified_diff_for_workspace(copy_root, fix_diff)
+        file_patches = _parse_unified_diff(normalized)
         for fpatch in file_patches:
             if fpatch.old_path is not None:
                 _safe_resolve_under_root(copy_root, fpatch.old_path)
             if fpatch.new_path is not None:
                 _safe_resolve_under_root(copy_root, fpatch.new_path)
-    except ValueError as exc:
+    except (UnicodeDecodeError, ValueError) as exc:
         return False, redact_secrets(str(exc))[:240]
 
-    normalized = fix_diff.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.endswith("\n"):
         normalized += "\n"
     patch_file.write_text(normalized, encoding="utf-8")
@@ -186,8 +613,8 @@ def _validate_and_apply_git_patch(
     git_timeout = max(5, min(30, timeout_seconds))
 
     for flags, phase_label in (
-        (["--check", "--whitespace=nowarn"], "git apply --check"),
-        (["--whitespace=nowarn"], "git apply"),
+        (["--check", "--unidiff-zero", "--whitespace=nowarn"], "git apply --check"),
+        (["--unidiff-zero", "--whitespace=nowarn"], "git apply"),
     ):
         try:
             proc = subprocess.run(
@@ -325,19 +752,39 @@ def _has_node_tests(workspace_dir: Path) -> bool:
     )
 
 
-def _invoke_poc_runner(poc_runner: Callable[..., Any], workspace_dir: Path, phase: str) -> bool:
+def _invoke_poc_runner(
+    poc_runner: Callable[..., Any],
+    workspace_dir: Path,
+    phase: str,
+    *,
+    sessions: Any = None,
+    auth_role: str | None = None,
+    auth_headers: Mapping[str, str] | None = None,
+    auth_cookies: Mapping[str, str] | None = None,
+) -> bool:
     sig = inspect.signature(poc_runner)
     params = sig.parameters
-    if "phase" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return bool(poc_runner(workspace_dir, phase=phase))
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if sessions is not None:
+        if "sessions" in params:
+            kwargs["sessions"] = sessions
+        if "headers" in params:
+            kwargs["headers"] = dict(auth_headers or {})
+        if "cookies" in params:
+            kwargs["cookies"] = dict(auth_cookies or {})
+        if "role" in params and auth_role is not None:
+            kwargs["role"] = auth_role
+    if "phase" in params or has_var_kw:
+        return bool(poc_runner(workspace_dir, phase=phase, **kwargs))
     positional = [
         p
         for p in params.values()
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     if len(positional) >= 2:
-        return bool(poc_runner(workspace_dir, phase))
-    return bool(poc_runner(workspace_dir))
+        return bool(poc_runner(workspace_dir, phase, **kwargs))
+    return bool(poc_runner(workspace_dir, **kwargs))
 
 
 def _run_tests(
@@ -396,17 +843,27 @@ def verify_single_finding_patch(
     timeout_seconds: int = 120,
     sandbox_runner: Callable[..., Any] | None = None,
     docker_client_factory: Callable[[], Any] | None = None,
+    sessions: Any = None,
+    role: str | None = None,
 ) -> PatchVerificationOutcome:
-    """Validate and apply ``finding['fix_diff']`` in an isolated copy, run tests, and re-run PoC."""
+    """Validate and apply ``fix_diff`` (or unified-diff ``fix_code``) in an isolated copy, run tests, and re-run PoC."""
     started = time.monotonic()
     finding_id = str(finding.get("finding_id") or finding.get("id") or "unknown")
-    fix_diff = finding.get("fix_diff")
-    if not isinstance(fix_diff, str) or not fix_diff.strip():
+    session_secrets = _collect_session_secrets(sessions)
+    auth_role, auth_headers, auth_cookies = _resolve_patch_session_auth(
+        finding, sessions, role=role
+    )
+
+    def _safe(text: str, limit: int = 320) -> str:
+        return _scrub_text_with_sessions(text, session_secrets)[:limit]
+
+    fix_diff = _resolve_unified_fix_diff(finding)
+    if not fix_diff:
         return PatchVerificationOutcome(
             finding_id=finding_id,
             patch_status=PATCH_SKIPPED,
             duration_ms=int((time.monotonic() - started) * 1000),
-            summary_excerpt="No fix_diff available for automated patch verification",
+            summary_excerpt="No unified diff available in fix_diff or fix_code for automated patch verification",
         )
 
     clamped_timeout = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, int(timeout_seconds)))
@@ -441,14 +898,22 @@ def verify_single_finding_patch(
             before_copy = tmp_path / "before"
             _copy_repo_bounded(source_root, before_copy)
             try:
-                before_exploit_succeeded = _invoke_poc_runner(poc_runner, before_copy, "before")
+                before_exploit_succeeded = _invoke_poc_runner(
+                    poc_runner,
+                    before_copy,
+                    "before",
+                    sessions=sessions,
+                    auth_role=auth_role,
+                    auth_headers=auth_headers,
+                    auth_cookies=auth_cookies,
+                )
             except Exception as exc:
                 return PatchVerificationOutcome(
                     finding_id=finding_id,
                     patch_status=PATCH_FAILED,
                     before_exploit_succeeded=False,
                     duration_ms=int((time.monotonic() - started) * 1000),
-                    summary_excerpt=f"Baseline PoC execution failed: {redact_secrets(str(exc))[:240]}",
+                    summary_excerpt=_safe(f"Baseline PoC execution failed: {exc}", 240),
                 )
             if not before_exploit_succeeded:
                 return PatchVerificationOutcome(
@@ -474,7 +939,7 @@ def verify_single_finding_patch(
                 patch_status=PATCH_APPLY_ERROR,
                 before_exploit_succeeded=before_exploit_succeeded,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary_excerpt=apply_msg,
+                summary_excerpt=_safe(apply_msg, 240),
             )
 
         # 2. Detect language and execute tests inside hardened sandbox.
@@ -488,7 +953,7 @@ def verify_single_finding_patch(
                 patch_status=PATCH_FAILED,
                 before_exploit_succeeded=before_exploit_succeeded,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary_excerpt=f"Invalid test command: {redact_secrets(str(exc))[:240]}",
+                summary_excerpt=_safe(f"Invalid test command: {exc}", 240),
             )
 
         summary_notes = [apply_msg]
@@ -509,7 +974,7 @@ def verify_single_finding_patch(
                     before_exploit_succeeded=before_exploit_succeeded,
                     tests_passed=None,
                     duration_ms=int((time.monotonic() - started) * 1000),
-                    summary_excerpt=redact_secrets(t_msg or "Test sandbox unavailable")[:300],
+                    summary_excerpt=_safe(t_msg or "Test sandbox unavailable", 300),
                     language=language,
                 )
             if language == "python" and command_argv[0] == "pytest" and t_exit == 5:
@@ -529,7 +994,7 @@ def verify_single_finding_patch(
                     before_exploit_succeeded=before_exploit_succeeded,
                     tests_passed=False,
                     duration_ms=int((time.monotonic() - started) * 1000),
-                    summary_excerpt=redact_secrets(detail)[:320],
+                    summary_excerpt=_safe(detail, 320),
                     language=language,
                 )
         else:
@@ -545,12 +1010,20 @@ def verify_single_finding_patch(
                 after_exploit_blocked=None,
                 tests_passed=tests_passed,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary_excerpt=redact_secrets("; ".join(summary_notes))[:320],
+                summary_excerpt=_safe("; ".join(summary_notes), 320),
                 language=language,
             )
 
         try:
-            after_exploit_succeeded = _invoke_poc_runner(poc_runner, patched_copy, "after")
+            after_exploit_succeeded = _invoke_poc_runner(
+                poc_runner,
+                patched_copy,
+                "after",
+                sessions=sessions,
+                auth_role=auth_role,
+                auth_headers=auth_headers,
+                auth_cookies=auth_cookies,
+            )
         except Exception as exc:
             return PatchVerificationOutcome(
                 finding_id=finding_id,
@@ -559,7 +1032,7 @@ def verify_single_finding_patch(
                 after_exploit_blocked=None,
                 tests_passed=tests_passed,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary_excerpt=f"Patched PoC execution failed: {redact_secrets(str(exc))[:240]}",
+                summary_excerpt=_safe(f"Patched PoC execution failed: {exc}", 240),
                 language=language,
             )
 
@@ -573,7 +1046,7 @@ def verify_single_finding_patch(
                 after_exploit_blocked=False,
                 tests_passed=tests_passed,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary_excerpt=redact_secrets("; ".join(summary_notes))[:320],
+                summary_excerpt=_safe("; ".join(summary_notes), 320),
                 language=language,
             )
 
@@ -594,7 +1067,7 @@ def verify_single_finding_patch(
             after_exploit_blocked=after_exploit_blocked,
             tests_passed=tests_passed,
             duration_ms=int((time.monotonic() - started) * 1000),
-            summary_excerpt=redact_secrets("; ".join(summary_notes))[:320],
+            summary_excerpt=_safe("; ".join(summary_notes), 320),
             language=language,
         )
 
@@ -606,7 +1079,7 @@ def auto_verify_top_patches(
     max_auto: int = 5,
     **kwargs: Any,
 ) -> dict[str, PatchVerificationOutcome]:
-    """Verify patches for the top ``max_auto`` live-confirmed High/Critical findings with fix_diff."""
+    """Verify patches for the top ``max_auto`` live-confirmed High/Critical findings with unified diffs."""
     if max_auto <= 0:
         return {}
 
@@ -615,13 +1088,11 @@ def auto_verify_top_patches(
         tier = str(finding.get("verification_tier") or "").strip().lower()
         sev = str(finding.get("severity") or "").strip().lower()
         critic_verdict = str(finding.get("critic_verdict") or "").strip().lower()
-        fix_diff = finding.get("fix_diff")
         if (
             tier in _LIVE_CONFIRMED_TIERS
             and sev in _TARGET_SEVERITIES
             and critic_verdict != "rejected_fp"
-            and isinstance(fix_diff, str)
-            and fix_diff.strip()
+            and _resolve_unified_fix_diff(finding) is not None
         ):
             eligible.append(finding)
 

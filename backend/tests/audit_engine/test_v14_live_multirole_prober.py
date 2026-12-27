@@ -22,6 +22,9 @@ from app.services.audit_engine.live_authz_prober import (
     probe_live_authz_matrix,
 )
 from app.services.audit_engine.sandbox.live_stack_deployer import (
+    DEFAULT_BASE_SANDBOX_IMAGE,
+    DEFAULT_BUILDER_SANDBOX_IMAGE,
+    DEFAULT_JVM_GO_SANDBOX_IMAGE,
     MANAGED_GO_DEPS_VOLUME,
     MANAGED_M2_CACHE_VOLUME,
     MANAGED_NODE_DEPS_VOLUME,
@@ -1275,7 +1278,7 @@ async def test_go_deps_builder_cgo_check_hardening_and_volume_cleanup(tmp_path: 
     assert cgo_bp is not None
 
     cgo_client, cgo_ctrs, cgo_vols, _ = _make_builder_mock_docker(
-        probe_outputs={"go-cgo-probe": (1, "")}
+        probe_outputs={"go-cgo-probe-0": (1, ""), "go-cgo-probe-1": (1, "")}
     )
     cgo_stack = ManagedLiveStack(
         cgo_bp,
@@ -1289,6 +1292,10 @@ async def test_go_deps_builder_cgo_check_hardening_and_volume_cleanup(tmp_path: 
     with pytest.raises(StackDependencyError) as exc_info:
         cgo_stack._start_go_app(cgo_client)
     assert exc_info.value.reason == "missing_cgo_compiler"
+    assert exc_info.value.to_dict()["details"]["checked_images"] == [
+        DEFAULT_BUILDER_SANDBOX_IMAGE,
+        DEFAULT_JVM_GO_SANDBOX_IMAGE,
+    ]
     assert all(kw["labels"]["shadowlens.role"] != "go-build" for kw, _ in cgo_ctrs)
     assert cgo_vols == []
 
@@ -1361,7 +1368,7 @@ async def test_node_missing_npm_diagnostic_and_npm_builder_cleanup(tmp_path: Pat
 
     # Case 1: NO locally cached image includes npm -> crisp structured diagnostic.
     no_npm_client, no_npm_ctrs, no_npm_vols, _ = _make_builder_mock_docker(
-        probe_outputs={f"npm-probe-{i}": (1, "") for i in range(4)}
+        probe_outputs={f"npm-probe-{i}": (1, "") for i in range(5)}
     )
     s1 = ManagedLiveStack(
         bp, repo, task_id="task-node-nonpm", stack_id="nnonpm", client=no_npm_client
@@ -1411,6 +1418,124 @@ async def test_node_missing_npm_diagnostic_and_npm_builder_cleanup(tmp_path: Pat
 
     await s2.close()
     vol_map[expected_vol][1].remove.assert_called_once_with(force=True)
+
+
+async def test_node_builder_prefers_sandbox_builder_image_and_keeps_minimal_runtime(
+    tmp_path: Path,
+):
+    repo = tmp_path / "node-builder-pref"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        json.dumps({"name": "demo", "main": "server.js", "dependencies": {"express": "^4.19.0"}}),
+        encoding="utf-8",
+    )
+    (repo / "server.js").write_text("console.log('hi');\n", encoding="utf-8")
+    bp = detect_stack_blueprint(repo)
+    assert bp is not None and bp.image == DEFAULT_BASE_SANDBOX_IMAGE
+
+    client, ctrs, vols, _ = _make_builder_mock_docker(probe_outputs={"npm-probe-0": (0, "")})
+    stack = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-node-builder-pref",
+        stack_id="nbldpref",
+        client=client,
+        allow_dependency_cache=True,
+    )
+    stack._create_internal_network(client)
+    stack._start_node_app(client)
+
+    # Builder image must be probed FIRST and used strictly for build stage.
+    probe_kw, _ = next(
+        (kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "npm-probe-0"
+    )
+    assert probe_kw["image"] == DEFAULT_BUILDER_SANDBOX_IMAGE
+    b_kw, b_c = next(
+        (kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "node-deps-build"
+    )
+    assert b_kw["image"] == DEFAULT_BUILDER_SANDBOX_IMAGE
+    assert b_kw["cap_drop"] == ["ALL"]
+    assert b_kw["security_opt"] == ["no-new-privileges:true"]
+    assert b_kw["read_only"] is True
+    assert b_kw["user"] == "65534:65534"
+    assert b_kw["network_mode"] == "bridge"
+    b_c.remove.assert_called_once_with(force=True, v=True)
+
+    # Runtime container MUST remain on minimal base image with zero bridge network_mode.
+    app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
+    assert app_kw["image"] == DEFAULT_BASE_SANDBOX_IMAGE
+    assert app_kw["image"] != DEFAULT_BUILDER_SANDBOX_IMAGE
+    assert "network_mode" not in app_kw
+    assert app_kw["cap_drop"] == ["ALL"]
+    assert app_kw["security_opt"] == ["no-new-privileges:true"]
+    assert app_kw["read_only"] is True
+    assert app_kw["user"] == "65534:65534"
+
+    expected_vol = (
+        f"{MANAGED_NODE_DEPS_VOLUME}-{hashlib.sha256(b'task-node-builder-pref').hexdigest()[:16]}"
+    )
+    vol_map = {kw["name"]: v for kw, v in vols}
+    await stack.close()
+    vol_map[expected_vol].remove.assert_called_once_with(force=True)
+
+
+async def test_go_cgo_builder_prefers_sandbox_builder_image_and_keeps_minimal_runtime(
+    tmp_path: Path,
+):
+    repo = tmp_path / "go-cgo-builder-pref"
+    repo.mkdir()
+    (repo / "go.mod").write_text(
+        "module example.com/cgoapp\n\ngo 1.21\n\nrequire github.com/mattn/go-sqlite3 v1.14.9\n",
+        encoding="utf-8",
+    )
+    (repo / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    bp = detect_stack_blueprint(repo)
+    assert bp is not None and bp.image == DEFAULT_JVM_GO_SANDBOX_IMAGE
+
+    client, ctrs, vols, _ = _make_builder_mock_docker(probe_outputs={"go-cgo-probe-0": (0, "")})
+    stack = ManagedLiveStack(
+        bp,
+        repo,
+        task_id="task-go-cgo-builder-pref",
+        stack_id="gcgopref",
+        client=client,
+        allow_dependency_cache=True,
+    )
+    stack._create_internal_network(client)
+    stack._start_go_app(client)
+
+    probe_kw, _ = next(
+        (kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "go-cgo-probe-0"
+    )
+    assert probe_kw["image"] == DEFAULT_BUILDER_SANDBOX_IMAGE
+    assert "command -v go" in probe_kw["command"][-1]
+    assert "command -v gcc" in probe_kw["command"][-1]
+    b_kw, b_c = next((kw, c) for kw, c in ctrs if kw["labels"]["shadowlens.role"] == "go-build")
+    assert b_kw["image"] == DEFAULT_BUILDER_SANDBOX_IMAGE
+    assert b_kw["environment"]["CGO_ENABLED"] == "1"
+    assert b_kw["cap_drop"] == ["ALL"]
+    assert b_kw["security_opt"] == ["no-new-privileges:true"]
+    assert b_kw["read_only"] is True
+    assert b_kw["user"] == "65534:65534"
+    assert b_kw["network_mode"] == "bridge"
+    b_c.remove.assert_called_once_with(force=True, v=True)
+
+    app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
+    assert app_kw["image"] == DEFAULT_JVM_GO_SANDBOX_IMAGE
+    assert app_kw["image"] != DEFAULT_BUILDER_SANDBOX_IMAGE
+    assert "network_mode" not in app_kw
+    assert app_kw["environment"]["GOPROXY"] == "off"
+    assert app_kw["cap_drop"] == ["ALL"]
+    assert app_kw["security_opt"] == ["no-new-privileges:true"]
+    assert app_kw["read_only"] is True
+    assert app_kw["user"] == "65534:65534"
+
+    expected_vol = (
+        f"{MANAGED_GO_DEPS_VOLUME}-{hashlib.sha256(b'task-go-cgo-builder-pref').hexdigest()[:16]}"
+    )
+    vol_map = {kw["name"]: v for kw, v in vols}
+    await stack.close()
+    vol_map[expected_vol].remove.assert_called_once_with(force=True)
 
 
 async def test_maven_builder_inits_writable_subdirs_and_preserves_error_diagnostics(tmp_path: Path):
@@ -1486,3 +1611,248 @@ async def test_maven_builder_inits_writable_subdirs_and_preserves_error_diagnost
     f_stack._create_internal_network(f_client)
     with pytest.raises(RuntimeError, match=r"AccessDeniedException: /m2/org"):
         f_stack._start_java_app(f_client)
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 2 Security & Hygiene Regressions (H1, M2, L1, L2, M13)
+# ---------------------------------------------------------------------------
+
+
+def test_h1_create_hardened_container_fails_closed_on_reload_disconnect_or_leftover_bridge(
+    tmp_path: Path,
+):
+    from docker.errors import DockerException
+
+    bp = StackBlueprint(language="python", framework="fastapi")
+
+    def _base_client(*, reload_seq: list[Any], disconnect_exc: Exception | None = None):
+        client = MagicMock()
+        net = MagicMock()
+        net.name = "shadowlens-net-h1"
+        client.networks.create.return_value = net
+        bridge_net = MagicMock()
+        if disconnect_exc is not None:
+            bridge_net.disconnect.side_effect = disconnect_exc
+        client.networks.get.return_value = bridge_net
+
+        ctr = MagicMock()
+        ctr.name = "shadowlens-h1-app"
+        ctr.attrs = {"NetworkSettings": {"Networks": {"bridge": {"NetworkID": "b1"}}}}
+        step = {"idx": 0}
+
+        def _reload():
+            idx = step["idx"]
+            step["idx"] += 1
+            item = reload_seq[idx]
+            if isinstance(item, Exception):
+                raise item
+            ctr.attrs = {"NetworkSettings": {"Networks": item}}
+
+        ctr.reload.side_effect = _reload
+        client.containers.create.return_value = ctr
+        return client, net, bridge_net, ctr
+
+    # 1. Pre-connect reload() failure removes container and raises.
+    c1, _, _, ctr1 = _base_client(reload_seq=[DockerException("reload boom")])
+    s1 = ManagedLiveStack(bp, tmp_path, task_id="t-h1-1", stack_id="h1-1", client=c1)
+    s1._create_internal_network(c1)
+    with pytest.raises(DockerException, match="reload boom"):
+        s1._create_hardened_container(c1, role="app", image="img", command=["true"], alias="app")
+    ctr1.remove.assert_called_once_with(force=True, v=True)
+    assert s1._containers == []
+
+    # 2. disconnect() failure removes container and raises (never connects while bridged).
+    c2, net2, bridge2, ctr2 = _base_client(
+        reload_seq=[{"bridge": {"NetworkID": "b1"}}],
+        disconnect_exc=DockerException("disconnect denied"),
+    )
+    s2 = ManagedLiveStack(bp, tmp_path, task_id="t-h1-2", stack_id="h1-2", client=c2)
+    s2._create_internal_network(c2)
+    with pytest.raises(DockerException, match="disconnect denied"):
+        s2._create_hardened_container(c2, role="app", image="img", command=["true"], alias="app")
+    bridge2.disconnect.assert_called_once_with(ctr2, force=True)
+    net2.connect.assert_not_called()
+    ctr2.remove.assert_called_once_with(force=True, v=True)
+    assert s2._containers == []
+
+    # 3. Post-connect reload shows bridge still attached alongside internal network -> fail closed.
+    c3, _, _, ctr3 = _base_client(
+        reload_seq=[
+            {"bridge": {"NetworkID": "b1"}},
+            {"bridge": {"NetworkID": "b1"}, "shadowlens-net-h1": {"NetworkID": "i1"}},
+        ]
+    )
+    s3 = ManagedLiveStack(bp, tmp_path, task_id="t-h1-3", stack_id="h1-3", client=c3)
+    s3._create_internal_network(c3)
+    with pytest.raises(RuntimeError, match="unexpected networks"):
+        s3._create_hardened_container(c3, role="app", image="img", command=["true"], alias="app")
+    ctr3.remove.assert_called_once_with(force=True, v=True)
+    assert s3._containers == []
+
+    # 4. Real Docker happy path: post-connect Networks contains ONLY {self._network.name}.
+    c4, _, _, ctr4 = _base_client(
+        reload_seq=[
+            {"bridge": {"NetworkID": "b1"}},
+            {"shadowlens-net-h1": {"NetworkID": "i1"}},
+        ]
+    )
+    s4 = ManagedLiveStack(bp, tmp_path, task_id="t-h1-4", stack_id="h1-4", client=c4)
+    s4._create_internal_network(c4)
+    created = s4._create_hardened_container(
+        c4, role="app", image="img", command=["true"], alias="app"
+    )
+    assert created is ctr4
+    ctr4.remove.assert_not_called()
+    assert s4._containers == [ctr4]
+
+    # 5. Mock compatibility: empty Networks: {} passes cleanly.
+    c5, _, _, ctr5 = _base_client(reload_seq=[{}, {}])
+    s5 = ManagedLiveStack(bp, tmp_path, task_id="t-h1-5", stack_id="h1-5", client=c5)
+    s5._create_internal_network(c5)
+    assert (
+        s5._create_hardened_container(c5, role="app", image="img", command=["true"], alias="app")
+        is ctr5
+    )
+
+
+def test_m2_close_sync_logs_warnings_and_stays_non_throwing(tmp_path: Path, caplog):
+    import logging
+
+    from docker.errors import DockerException
+
+    bp = StackBlueprint(language="python", framework="fastapi")
+    client = MagicMock()
+    stack = ManagedLiveStack(bp, tmp_path, task_id="t-m2", stack_id="m2-log", client=client)
+
+    bad_c = MagicMock()
+    bad_c.name = "ctr-boom"
+    bad_c.remove.side_effect = DockerException("container busy")
+    gone_c = MagicMock()
+    gone_c.name = "ctr-gone"
+    gone_c.remove.side_effect = NotFound("already removed")
+    bad_v = MagicMock()
+    bad_v.name = "vol-boom"
+    bad_v.remove.side_effect = DockerException("volume in use")
+    bad_n = MagicMock()
+    bad_n.name = "net-boom"
+    bad_n.remove.side_effect = DockerException("network active")
+
+    stack._containers = [gone_c, bad_c]
+    stack._ephemeral_volumes = [bad_v]
+    stack._network = bad_n
+
+    with caplog.at_level(logging.WARNING):
+        stack._close_sync()
+
+    bad_c.remove.assert_called_once_with(force=True, v=True)
+    gone_c.remove.assert_called_once_with(force=True, v=True)
+    bad_v.remove.assert_called_once_with(force=True)
+    bad_n.remove.assert_called_once_with()
+    assert "container busy" in caplog.text
+    assert "volume in use" in caplog.text
+    assert "network active" in caplog.text
+    assert "already removed" not in caplog.text
+
+
+def test_l1_existing_dep_and_m2_volumes_reject_mismatched_ownership_labels(tmp_path: Path):
+    bp = StackBlueprint(language="java", framework="java_maven")
+    client = MagicMock()
+    stack = ManagedLiveStack(bp, tmp_path, task_id="task-owner-a", stack_id="own-a", client=client)
+
+    for bad_labels in (
+        {},
+        {"shadowlens.managed": "false", "shadowlens.task_id": "task-owner-a"},
+        {"shadowlens.managed": "true", "shadowlens.task_id": "task-owner-b"},
+        {"shadowlens.managed": "true"},
+    ):
+        bad_vol = SimpleNamespace(name="existing-vol", attrs={"Labels": bad_labels})
+        client.volumes.get.return_value = bad_vol
+        with pytest.raises(RuntimeError, match="mismatched ownership labels"):
+            stack._create_or_get_dep_volume(
+                client, prefix=MANAGED_PY_DEPS_VOLUME, role="py-deps-cache"
+            )
+        with pytest.raises(RuntimeError, match="mismatched ownership labels"):
+            stack._ensure_managed_m2_cache_volume(client)
+
+    # Matching labels are accepted; deterministic task-scoped naming preserved.
+    good_labels = {"shadowlens.managed": "true", "shadowlens.task_id": "task-owner-a"}
+    expected_m2 = stack._managed_m2_cache_volume_name()
+    assert (
+        expected_m2
+        == f"{MANAGED_M2_CACHE_VOLUME}-{hashlib.sha256(b'task-owner-a').hexdigest()[:16]}"
+    )
+    good_vol = SimpleNamespace(name=expected_m2, attrs={"Labels": good_labels})
+    client.volumes.get.return_value = good_vol
+    assert stack._ensure_managed_m2_cache_volume(client) == expected_m2
+    assert stack._ephemeral_volumes == []
+
+    good_dep = SimpleNamespace(
+        name=stack._managed_py_deps_volume_name(), attrs={"Labels": good_labels}
+    )
+    client.volumes.get.return_value = good_dep
+    assert (
+        stack._create_or_get_dep_volume(client, prefix=MANAGED_PY_DEPS_VOLUME, role="py-deps-cache")
+        is good_dep
+    )
+    assert good_dep in stack._ephemeral_volumes
+
+
+@pytest.mark.parametrize("bad_url", ["http://app:notaport/health", "http://app:99999/health"])
+async def test_l2_validate_and_probe_url_returns_structured_error_for_invalid_port(
+    tmp_path: Path, bad_url: str
+):
+    from app.services.audit_engine.sandbox.live_stack_deployer import _validate_and_lock_probe_url
+
+    locked, err = _validate_and_lock_probe_url("http://app:8080", bad_url)
+    assert locked is None and err is not None and "port" in err.lower()
+
+    stack = ManagedLiveStack(
+        StackBlueprint(language="python", framework="fastapi"),
+        tmp_path,
+        task_id="t-l2",
+        client=MagicMock(),
+    )
+    stack._probe_container = MagicMock()
+    res = await stack.probe_http("GET", bad_url)
+    assert res["status_code"] == 0
+    assert res["error"] and "port" in res["error"].lower()
+    stack._probe_container.exec_run.assert_not_called()
+
+
+def test_m13_deployer_provision_multirole_sessions_delegates_lazily_with_project_root(
+    tmp_path: Path, monkeypatch
+):
+    from app.services.audit_engine import live_authz_prober
+
+    captured: dict[str, Any] = {}
+    sentinel = MultiRoleSessionJar()
+
+    def _fake_impl(
+        stack, truth_table=None, route_matrix=None, *, seed_accounts=True, project_root=None
+    ):
+        captured["stack"] = stack
+        captured["truth_table"] = truth_table
+        captured["route_matrix"] = route_matrix
+        captured["seed_accounts"] = seed_accounts
+        captured["project_root"] = project_root
+        return sentinel
+
+    monkeypatch.setattr(live_authz_prober, "provision_multirole_sessions", _fake_impl)
+    fake_stack = object()
+    fake_truth = {"frameworks": ["express"]}
+    fake_routes = {"routes": [{"method": "POST", "path": "/api/users/login"}]}
+    out = provision_multirole_sessions(
+        fake_stack,
+        fake_truth,
+        fake_routes,
+        seed_accounts=False,
+        project_root=tmp_path,
+    )
+    assert out is sentinel
+    assert captured == {
+        "stack": fake_stack,
+        "truth_table": fake_truth,
+        "route_matrix": fake_routes,
+        "seed_accounts": False,
+        "project_root": tmp_path,
+    }

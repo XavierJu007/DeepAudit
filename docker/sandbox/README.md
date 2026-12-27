@@ -25,6 +25,7 @@ docker tag ghcr.io/lintsinghua/deepaudit-sandbox:deep-latest deepaudit/sandbox-d
 | `jvm-go` | `deepaudit/sandbox-jvm-go:latest` | Everything in `base` + OpenJDK 17, Go, `gosec`, `gopls`, Eclipse `jdtls` |
 | `native` | `deepaudit/sandbox-native:latest` | Everything in `base` + `clangd`, `cppcheck`, `flawfinder`, `rust-analyzer` |
 | `deep` | `deepaudit/sandbox-deep:latest` | Everything in `base` + Zulu JDK 21, Joern (optional `--with-codeql`) |
+| `builder` *(build-stage ONLY)* | `shadowlens/sandbox-builder:latest` | Everything in `jvm-go` + `npm`, `gcc`, `libc6-dev` (adds to `node`, `go`, `python3` + `pip`). **Never** used for `--internal` runtime containers. |
 
 ## 2. Offline Verification (`--network none`)
 
@@ -102,7 +103,14 @@ bash docker/sandbox/build.sh base \
 bash docker/sandbox/build.sh jvm-go
 bash docker/sandbox/build.sh native
 bash docker/sandbox/build.sh deep
+
+# Build the dedicated build-stage-only builder image (based on jvm-go; auto-builds
+# base/jvm-go if missing locally). Used ONLY for ephemeral npm / Go CGO build
+# containers in ManagedLiveStack, never for --internal runtime containers.
+bash docker/sandbox/build.sh builder
 ```
+
+> **Build-stage vs Runtime Separation (`shadowlens/sandbox-builder:latest`)**: `ManagedLiveStack` probes `shadowlens/sandbox-builder:latest` first only for ephemeral dependency/compilation stages (`npm install`/`npm ci` and Go `CGO_ENABLED=1` builds, executed as `65534:65534` with `cap_drop=["ALL"]`, `no-new-privileges:true`, and `read_only=True`). Runtime `--internal` app containers stay strictly on minimal `deepaudit/sandbox-base:latest` / `deepaudit/sandbox-jvm-go:latest` with zero `npm` or `gcc` exposure.
 
 ## 4. Non-Root & Isolation Guarantees
 

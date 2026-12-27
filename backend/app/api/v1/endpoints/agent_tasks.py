@@ -69,6 +69,7 @@ from app.services.audit_engine.blind_reproducer import (
     ManagedStackHttpTransport,
     apply_blind_repro_to_finding_row,
     deserialize_live_verification_from_storage,
+    is_private_staging_env_allowed,
     redact_blind_repro_payload,
     run_composite_chain_live_verification,
     run_single_finding_blind_reproduction,
@@ -867,6 +868,21 @@ async def _get_authorized_task(
     return task, project
 
 
+def _require_private_staging_allowed(
+    allow_private_staging: bool | None,
+    current_user: User,
+) -> None:
+    if (
+        allow_private_staging is True
+        and not is_system_admin(current_user)
+        and not is_private_staging_env_allowed()
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="仅系统管理员或启用 SHADOWLENS_ALLOW_PRIVATE_STAGING=1 的服务实例允许访问内网或本地 staging 目标",
+        )
+
+
 def _task_tree_hash(task: AgentTask) -> str | None:
     plan = task.audit_plan if isinstance(task.audit_plan, dict) else {}
     value = plan.get("source_fingerprint") or task.commit_sha
@@ -1169,6 +1185,9 @@ async def create_agent_task(
 
     agent_config: dict[str, Any] | None = None
     if request.live_verification is not None:
+        _require_private_staging_allowed(
+            request.live_verification.allow_private_staging, current_user
+        )
         stored_live = serialize_live_verification_for_storage(request.live_verification)
         if stored_live is not None:
             agent_config = {"live_verification": stored_live}
@@ -1792,11 +1811,15 @@ async def localize_agent_findings(
             rows, llm_service, target_locale=target_locale, force=body.force
         )
     except Exception as exc:
-        logger.warning("Failed to localize findings for task %s: %s", task_id, exc)
+        logger.warning(
+            "Failed to localize findings for task %s: %s",
+            task_id,
+            redact_secrets(str(exc)),
+        )
         raise HTTPException(
             status_code=400,
-            detail=f"漏洞本地化翻译失败: {exc}",
-        ) from exc
+            detail="漏洞本地化翻译失败，请检查模型配置或稍后重试",
+        ) from None
 
     if translated_count > 0:
         await db.commit()
@@ -1991,6 +2014,7 @@ async def blind_reproduce_agent_finding(
 
     merged_data = base_cfg.model_dump()
     if body is not None:
+        _require_private_staging_allowed(body.allow_private_staging, current_user)
         overrides = body.model_dump(exclude_none=True)
         # Never forward stored staging credentials to a different override staging_url.
         if (
@@ -2006,6 +2030,9 @@ async def blind_reproduce_agent_finding(
         effective_cfg = LiveVerificationConfig.model_validate(merged_data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"实境验证参数校验失败: {exc}") from exc
+
+    if effective_cfg.mode == "external_staging":
+        _require_private_staging_allowed(effective_cfg.allow_private_staging, current_user)
 
     if effective_cfg.mode == "disabled":
         raise HTTPException(
@@ -2076,7 +2103,7 @@ async def blind_reproduce_agent_finding(
                     logger.warning(
                         "Workspace unavailable for managed_stack blind-reproduce on task %s: %s",
                         task_id,
-                        exc,
+                        redact_secrets(str(exc)),
                     )
                 project_root = None
 
@@ -2271,6 +2298,7 @@ async def verify_composite_chain_live(
     merged_data = base_cfg.model_dump()
     max_steps = 5
     if body is not None:
+        _require_private_staging_allowed(body.allow_private_staging, current_user)
         max_steps = body.max_steps
         overrides = body.model_dump(exclude_none=True, exclude={"max_steps"})
         if "staging_url" in overrides and (overrides["staging_url"] or "").strip().rstrip("/") != (
@@ -2283,6 +2311,8 @@ async def verify_composite_chain_live(
         effective_cfg = LiveVerificationConfig.model_validate(merged_data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"实境验证参数校验失败: {exc}") from exc
+    if effective_cfg.mode == "external_staging":
+        _require_private_staging_allowed(effective_cfg.allow_private_staging, current_user)
     if effective_cfg.mode == "disabled":
         raise HTTPException(
             status_code=400,
@@ -2900,6 +2930,12 @@ async def get_agent_checkpoint(
         state_data = json.loads(row.state_data) if row.state_data else {}
     except Exception:
         state_data = {"raw": row.state_data}
+    safe_state = redact_log_value(
+        state_data if isinstance(state_data, dict) else {"value": state_data}
+    )
+    safe_metadata = (
+        redact_log_value(row.checkpoint_metadata) if row.checkpoint_metadata is not None else None
+    )
     return CheckpointDetailResponse(
         id=row.id,
         task_id=row.task_id,
@@ -2915,8 +2951,8 @@ async def get_agent_checkpoint(
         checkpoint_type=row.checkpoint_type or "auto",
         checkpoint_name=row.checkpoint_name,
         created_at=row.created_at,
-        state_data=state_data if isinstance(state_data, dict) else {"value": state_data},
-        metadata=row.checkpoint_metadata,
+        state_data=safe_state,
+        metadata=safe_metadata,
     )
 
 

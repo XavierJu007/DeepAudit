@@ -16,6 +16,10 @@ _PRIVATE_KEY = re.compile(
     re.S,
 )
 _URL_CREDENTIAL = re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^/\s@?#]+@", re.I)
+_COOKIE_ATTR_NAMES = frozenset(
+    {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "partitioned"}
+)
+_COOKIE_HEADER = re.compile(r"""(?im)(\b(set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)""")
 _AUTH_HEADER = re.compile(
     r"""(?i)(\b(?:proxy-)?authorization[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]+[^\s,;"'\]}]+|[^\r\n]*)"""
 )
@@ -43,6 +47,30 @@ _CREDENTIAL_TOKEN = re.compile(
 )
 
 
+def _redact_cookie_header_match(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    is_set_cookie = bool(match.group(2))
+    cleaned: list[str] = []
+    for idx, raw_part in enumerate(match.group(3).split(";")):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            if is_set_cookie and idx > 0 and part.lower() in _COOKIE_ATTR_NAMES:
+                cleaned.append(part)
+            else:
+                cleaned.append(_REDACTED)
+            continue
+        name, _ = part.split("=", 1)
+        if is_set_cookie and idx > 0 and name.strip().lower() in _COOKIE_ATTR_NAMES:
+            cleaned.append(part)
+        elif part == _REDACTED:
+            cleaned.append(part)
+        else:
+            cleaned.append(f"{name.strip()}={_REDACTED}")
+    return f"{prefix}{'; '.join(cleaned)}"
+
+
 def redact_secrets(text: str, *secrets: str | None) -> str:
     for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
         text = text.replace(secret, _REDACTED)
@@ -50,6 +78,7 @@ def redact_secrets(text: str, *secrets: str | None) -> str:
     text = _URL_CREDENTIAL.sub(r"\1[REDACTED]@", text)
     text = _AUTH_HEADER.sub(r"\1[REDACTED]", text)
     text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[REDACTED]", text)
+    text = _COOKIE_HEADER.sub(_redact_cookie_header_match, text)
     return _CREDENTIAL_TOKEN.sub(_REDACTED, text)
 
 
@@ -62,9 +91,10 @@ def redact_log_value(value: Any) -> Any:
         name = value.get("name")
         sensitive_header = isinstance(name, str) and _CREDENTIAL_KEY.search(name)
         return {
-            redact_secrets(key): (
+            (redact_secrets(key) if isinstance(key, str) else key): (
                 _REDACTED
-                if _CREDENTIAL_KEY.search(key) or (key == "value" and sensitive_header)
+                if (isinstance(key, str) and _CREDENTIAL_KEY.search(key))
+                or (key == "value" and sensitive_header)
                 else redact_log_value(item)
             )
             for key, item in value.items()

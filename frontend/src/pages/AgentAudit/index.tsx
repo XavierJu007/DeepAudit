@@ -443,6 +443,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
                   <StageReportingView
                     task={task}
                     findings={audit.findings.data}
+                    treeNodes={audit.treeNodes}
                     legacy={!audit.v2}
                     canTriage={canTriage}
                     focusId={focusId}

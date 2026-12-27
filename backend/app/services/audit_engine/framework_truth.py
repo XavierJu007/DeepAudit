@@ -1963,9 +1963,39 @@ def _scope_of_cred_key(key: str) -> tuple[str, str | None]:
     return key, None
 
 
-def _is_scope_relevant(scope: str, file_path: str, finding_file: str, claim_lower: str) -> bool:
-    if finding_file and (finding_file == file_path or finding_file.endswith(Path(file_path).name)):
-        return True
+def _norm_repo_rel_path(raw: str) -> str:
+    norm = raw.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _unique_config_basenames(table: FrameworkTruthTable) -> frozenset[str]:
+    files_by_name: dict[str, set[str]] = {}
+    for fact in table.config_facts:
+        norm = _norm_repo_rel_path(fact.file_path)
+        if not norm:
+            continue
+        files_by_name.setdefault(Path(norm).name, set()).add(norm)
+    return frozenset(name for name, paths in files_by_name.items() if len(paths) == 1)
+
+
+def _is_scope_relevant(
+    scope: str,
+    file_path: str,
+    finding_file: str,
+    claim_lower: str,
+    unique_basenames: frozenset[str] = frozenset(),
+) -> bool:
+    norm_finding = _norm_repo_rel_path(finding_file)
+    norm_file = _norm_repo_rel_path(file_path)
+    if norm_finding and norm_file:
+        basename = Path(norm_file).name
+        if norm_finding == norm_file or (
+            basename in unique_basenames
+            and (norm_finding == basename or norm_finding.endswith(f"/{basename}"))
+        ):
+            return True
     tokens = [tok for tok in re.split(r"[._-]+", scope.lower()) if len(tok) >= 4]
     generic = {"spring", "datasource", "server", "config", "default", "auth", "user", "login"}
     specific = [t for t in tokens if t not in generic]
@@ -2011,20 +2041,23 @@ def _check_credential_conflicts(
         if not _PLACEHOLDER_CRED_RE.match(m.group(1))
     ]
 
+    unique_basenames = _unique_config_basenames(table)
     for (file_path, scope), group in pairs.items():
         pwd_fact = group.get("pass")
         user_fact = group.get("user")
         if pwd_fact is None or not pwd_fact.is_secret:
             continue
         scope_label = scope or pwd_fact.key
-        relevant = _is_scope_relevant(scope_label, file_path, finding_file, claim_lower)
+        relevant = _is_scope_relevant(
+            scope_label, file_path, finding_file, claim_lower, unique_basenames
+        )
 
         for u, p in candidate_pairs:
             user_matches = user_fact.matches_value(u) if user_fact is not None else False
             pwd_matches = pwd_fact.matches_value(p) or (
                 p.endswith(".") and pwd_fact.matches_value(p[:-1])
             )
-            if user_matches and not pwd_matches:
+            if relevant and user_matches and not pwd_matches:
                 user_hint = (
                     f"{user_fact.key}={user_fact.value_masked}, "
                     if user_fact is not None and not user_fact.is_secret

@@ -86,8 +86,8 @@ from ..intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create_taint_backend
 from ..intelligence.hybrid_joern import run_hybrid_joern_enrichment
-from ..live_authz_prober import probe_live_authz_matrix
-from ..patch_auto_verifier import auto_verify_top_patches
+from ..live_authz_prober import probe_live_authz_matrix, provision_multirole_sessions
+from ..patch_auto_verifier import _resolve_unified_fix_diff, auto_verify_top_patches
 from ..pipeline import (
     AgentTreeNodeRecord,
     AuditCoverage,
@@ -130,7 +130,6 @@ from ..sandbox import (
     SandboxSpec,
     detect_stack_blueprint,
 )
-from ..sandbox.live_stack_deployer import provision_multirole_sessions
 from ..sast import BaselineSastRunner, CustomRuleRunner
 from ..sast.local_fallback import is_host_sast_fallback_enabled, run_host_static_fallback
 from ..second_order_bridge import build_second_order_bridges
@@ -170,6 +169,16 @@ _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
 _HIGH_SEVERITIES = frozenset({"critical", "high"})
+_LOW_INFO_SEVERITIES = frozenset({"low", "info"})
+_VERIFIER_BASE_ITERATIONS = 14
+_VERIFIER_HIGH_MULTIHOP_ITERATIONS = 18
+_VERIFIER_EXTENSION_ITERATIONS = 4
+_STANDARD_EXTERNAL_HUNTER_ROLES = (
+    "entrypoint_module",
+    "sast_cluster",
+    "sink_family",
+    "variant_expansion",
+)
 _TRUTH_ANOMALY_AUTH_FRAMEWORKS = frozenset(
     {"shiro", "spring_security", "fastapi", "flask", "django"}
 )
@@ -206,6 +215,15 @@ _TERMINAL_VERIFICATION_STATUSES = frozenset(
 def _is_verification_complete(finding: dict[str, Any]) -> bool:
     status = str(finding.get("verification_status") or "").strip().lower()
     return status in _TERMINAL_VERIFICATION_STATUSES
+
+
+def _should_fast_path_low_info_verifier(finding: Mapping[str, Any]) -> bool:
+    """Return True when a Critic-confirmed low/info finding can skip dynamic Verifier loops."""
+    return (
+        str(finding.get("severity") or "").strip().lower() in _LOW_INFO_SEVERITIES
+        and finding.get("critic_verdict") in {"accepted", "downgraded"}
+        and not _is_verification_complete(dict(finding))
+    )
 
 
 def _extract_truth_anomalies(truth_table: FrameworkTruthTable | None) -> list[str]:
@@ -4002,8 +4020,48 @@ class AuditOrchestrator:
 
     def _should_use_dual_critic(self, finding: dict) -> bool:
         return bool(getattr(self.config, "dual_critic_high_severity", False)) and (
-            str(finding.get("severity") or "").strip().lower() in {"critical", "high"}
+            str(finding.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
         )
+
+    def _verifier_iteration_budget(self, finding: Mapping[str, Any]) -> tuple[int, int]:
+        severity = str(finding.get("severity") or "").strip().lower()
+        chain = finding.get("evidence_chain") or ()
+        files = {
+            str(step.get("file_path") or "")
+            for step in chain
+            if isinstance(step, Mapping) and step.get("file_path")
+        }
+        is_multihop = len(chain) >= 3 or len(files) >= 2
+        iterations = (
+            _VERIFIER_HIGH_MULTIHOP_ITERATIONS
+            if (severity in _HIGH_SEVERITIES and is_multihop)
+            else _VERIFIER_BASE_ITERATIONS
+        )
+        return iterations, _VERIFIER_EXTENSION_ITERATIONS
+
+    def _resolve_hunter_prompt(self, slice_type: str, base_prompt: str):
+        resolved = self.external_pack.resolve_prompt(f"hunter.{slice_type}", base_prompt)
+        if not resolved.is_external and slice_type not in _STANDARD_EXTERNAL_HUNTER_ROLES:
+            # Inherit a configured standard hunter override when a Wave 14A/14B role key is
+            # omitted from the pack so prompt application and checkpoint redaction stay consistent.
+            for fallback_type in _STANDARD_EXTERNAL_HUNTER_ROLES:
+                fallback = self.external_pack.resolve_prompt(f"hunter.{fallback_type}", base_prompt)
+                if fallback.is_external:
+                    return fallback
+        return resolved
+
+    async def _apply_low_info_static_fast_path(self, finding_id: str) -> dict | None:
+        async with self.board._lock:
+            cand = self.board._state.findings.get(finding_id)
+            if cand is None:
+                return None
+            if not _should_fast_path_low_info_verifier(cand.model_dump()):
+                return cand.model_dump()
+            cand.verification_tier = "tier_c_static"
+            cand.verification_status = "confirmed"
+            cand.poc_output = None
+            self.finding_checkpoints.pop(("verifier", finding_id), None)
+            return cand.model_dump()
 
     async def _run_dual_critic(
         self,
@@ -4357,6 +4415,8 @@ class AuditOrchestrator:
     ) -> dict | None:
         ids = [finding["finding_id"]]
         role = "verifier" if verify else "critic"
+        if verify and _should_fast_path_low_info_verifier(finding):
+            return await self._apply_low_info_static_fast_path(ids[0])
         checkpoint = self.finding_checkpoints.get((role, ids[0]))
         if checkpoint:
             submitted = {a.get("finding_id") for a in checkpoint["state"]["submitted_artifacts"]}
@@ -4391,6 +4451,7 @@ class AuditOrchestrator:
             auth_bootstrap = await self._detect_auth_bootstrap(finding)
             if auth_bootstrap is not None:
                 task["auth_bootstrap"] = auth_bootstrap
+            verifier_iters, verifier_ext_iters = self._verifier_iteration_budget(finding)
             resolved = self.external_pack.resolve_prompt("verifier", VERIFIER_SYSTEM_PROMPT)
             await self._agent(
                 ModelRole.VERIFIER,
@@ -4398,7 +4459,8 @@ class AuditOrchestrator:
                 self._localize_prompt(resolved.content, include_template=False),
                 task,
                 finding_ids=ids,
-                iterations=40,
+                iterations=verifier_iters,
+                max_extension_iterations=verifier_ext_iters,
                 resume_checkpoint=checkpoint,
                 is_external_prompt=resolved.is_external,
             )
@@ -4633,11 +4695,15 @@ class AuditOrchestrator:
                         and not _is_verification_complete(updated)
                         and fid not in queued_verifier
                     ):
-                        f_path = updated.get("file_path") or ""
-                        if f_path not in candidate_tests:
-                            candidate_tests[f_path] = _candidate_test_files(f_path, tests_cache)
-                        queued_verifier.add(fid)
-                        await verifier_queue.put(updated)
+                        if _should_fast_path_low_info_verifier(updated):
+                            await self._apply_low_info_static_fast_path(fid)
+                            await self._save_orchestrator_checkpoint("review", "verify_finding")
+                        else:
+                            f_path = updated.get("file_path") or ""
+                            if f_path not in candidate_tests:
+                                candidate_tests[f_path] = _candidate_test_files(f_path, tests_cache)
+                            queued_verifier.add(fid)
+                            await verifier_queue.put(updated)
                 finally:
                     critic_queue.task_done()
 
@@ -4672,7 +4738,7 @@ class AuditOrchestrator:
             base_prompt = (
                 QUICK_REVIEW_SYSTEM_PROMPT if is_quick else HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
             )
-            resolved = self.external_pack.resolve_prompt(f"hunter.{slice_.slice_type}", base_prompt)
+            resolved = self._resolve_hunter_prompt(slice_.slice_type, base_prompt)
             slice_targets = set(slice_.target_files)
             hop_count = max(
                 (c.hop_count for c in self.call_chains if slice_targets.intersection(c.files)),
@@ -4771,12 +4837,22 @@ class AuditOrchestrator:
         )
         size = 1
         if verify:
-            findings = [
+            pending = [
                 f
                 for f in findings
                 if f["critic_verdict"] in {"accepted", "downgraded"}
                 and not _is_verification_complete(f)
             ]
+            fast_pathed = False
+            findings = []
+            for f in pending:
+                if _should_fast_path_low_info_verifier(f):
+                    if await self._apply_low_info_static_fast_path(f["finding_id"]) is not None:
+                        fast_pathed = True
+                else:
+                    findings.append(f)
+            if fast_pathed:
+                await self._save_orchestrator_checkpoint("review", "verify_finding")
         else:
             findings = [f for f in findings if f["critic_verdict"] is None]
         candidate_tests = {}
@@ -5281,6 +5357,7 @@ class AuditOrchestrator:
         eligible.sort(
             key=lambda c: (-_SEVERITY_RANK.get((c.severity or "").lower(), 0), c.finding_id)
         )
+        self._live_sessions: Any = None
         summary: dict[str, Any] = {
             "mode": live_cfg.mode,
             "attempted": 0,
@@ -5459,6 +5536,7 @@ class AuditOrchestrator:
                         framework_truth,
                         raw_route_matrix,
                     )
+                    self._live_sessions = sessions
                     if sessions is not None and hasattr(sessions, "to_public_dict"):
                         summary["sessions"] = sessions.to_public_dict()
                 except Exception as exc:
@@ -5625,17 +5703,20 @@ class AuditOrchestrator:
             and raw.get("critic_verdict") != "rejected_fp"
             and str(raw.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
             and str(raw.get("verification_tier") or "").strip().lower() in _LIVE_CONFIRMED_TIERS
-            and isinstance(raw.get("fix_diff"), str)
-            and raw["fix_diff"].strip()
+            and _resolve_unified_fix_diff(raw) is not None
         ]
         if not eligible_dicts:
             return
+        patch_kwargs: dict[str, Any] = {"max_auto": 5}
+        live_sessions = getattr(self, "_live_sessions", None)
+        if live_sessions is not None:
+            patch_kwargs["sessions"] = live_sessions
         try:
             outcomes = await asyncio.to_thread(
                 auto_verify_top_patches,
                 eligible_dicts,
                 self.root,
-                max_auto=5,
+                **patch_kwargs,
             )
         except Exception as exc:
             await self._warn(redact_secrets(f"Auto patch verification skipped: {exc}"))

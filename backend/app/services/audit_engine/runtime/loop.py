@@ -736,7 +736,7 @@ class AgentRunner:
             if (
                 self.config.require_terminal_tool
                 and state.text_nudges < self.config.stall_limit
-                and state.iterations < self.config.max_iterations
+                and state.iterations < (self.config.max_iterations + state.extensions_used)
             ):
                 state.text_nudges += 1
                 state.final_text = text
@@ -903,7 +903,7 @@ class AgentRunner:
             known = set(state.seen_cross_file_hops)
             new_paths = sorted(found - known)
             if new_paths:
-                state.seen_cross_file_hops = sorted(known | set(new_paths))[:64]
+                state.seen_cross_file_hops = sorted(known | set(new_paths))[:512]
                 cap_bonus = min(6, self.config.max_extension_iterations)
                 effective_cap = self.config.max_iterations + state.extensions_used
                 if state.iterations >= effective_cap - 2 and state.extensions_used < cap_bonus:

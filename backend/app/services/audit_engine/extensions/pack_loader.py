@@ -36,6 +36,9 @@ ALLOWED_PROMPT_ROLES: frozenset[str] = frozenset(
         "hunter.entrypoint_module",
         "hunter.sink_family",
         "hunter.variant_expansion",
+        "hunter.call_chain",
+        "hunter.second_order",
+        "hunter.business_logic",
         "critic",
         "verifier",
     }

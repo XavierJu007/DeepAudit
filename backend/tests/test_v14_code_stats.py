@@ -175,6 +175,8 @@ class TestComputeCodeStats:
         _assert_invariants(limited)
         assert limited["total_files"] == 2
         assert limited["total_lines"] == 4
+        assert limited["truncated"] is True
+        assert limited["skipped_files"] == 2
 
     def test_template_and_js_fallback_rules(self, tmp_path: Path):
         # Pure HTML/JS without server markers: templates/ -> frontend, JS -> backend.
@@ -224,11 +226,12 @@ class TestComputeCodeStatsFromZip:
             from_stream = compute_code_stats_from_zip(fh)
         assert from_stream == expected
 
+        # Non-fileno streams (e.g. BytesIO) must not be cached under colliding (size, 0) keys.
         from_bytesio = compute_code_stats_from_zip(
             io.BytesIO(zip_path.read_bytes()), cache_key="mem-proj"
         )
         assert from_bytesio == expected
-        assert get_cached_project_code_stats("mem-proj") == expected
+        assert get_cached_project_code_stats("mem-proj") is None
 
     def test_skips_symlinks_and_macosx_entries(self, tmp_path: Path):
         zip_path = tmp_path / "links.zip"
