@@ -172,6 +172,8 @@ function Configuration({
     let active = true;
     if (project && prevProjectIdRef.current !== undefined && project.id !== prevProjectIdRef.current) {
       setFiles("");
+      setRoleCreds(emptyRoleCredentialInputs());
+      setRoleCredsError("");
     }
     if (project) prevProjectIdRef.current = project.id;
     setArchive(null);
@@ -469,7 +471,12 @@ function Configuration({
               <Select
                 value={liveMode}
                 onValueChange={val => {
-                  setLiveMode(val as LiveVerificationMode);
+                  const nextMode = val as LiveVerificationMode;
+                  if (nextMode !== liveMode) {
+                    setLiveMode(nextMode);
+                    setRoleCreds(emptyRoleCredentialInputs());
+                    setRoleCredsError("");
+                  }
                   setStagingUrlError("");
                 }}
                 disabled={saving}
