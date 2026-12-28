@@ -781,6 +781,23 @@ def _header_lower(headers: Mapping[str, Any], name: str) -> str:
     return ""
 
 
+def _is_html_response(resp: Mapping[str, Any]) -> bool:
+    """Return True for HTML responses (ignoring leading HTML comments)."""
+    headers = resp.get("headers") or {}
+    stripped = str(resp.get("body_preview") or "").strip()
+    if stripped.startswith(("{", "[")):
+        return False
+    if "text/html" in _header_lower(headers, "content-type").lower():
+        return True
+    cur = stripped
+    while cur.startswith("<!--"):
+        end = cur.find("-->", 4)
+        if end == -1:
+            break
+        cur = cur[end + 3 :].lstrip()
+    return cur.lower().startswith(("<!doctype html", "<html"))
+
+
 def _classify_response_guard(resp: Mapping[str, Any]) -> tuple[bool, str | None]:
     """Return ``(is_guarded, reason)`` covering 401/403, login redirects, HTML login/403, and JSON auth errors."""
     if resp.get("error") or int(resp.get("status_code", 0) or 0) == 0:
@@ -1099,6 +1116,39 @@ def probe_live_authz_matrix(
     skipped_routes: list[dict[str, Any]] = []
     inconclusive_routes: list[dict[str, Any]] = []
     routes_probed = 0
+    spa_fallback_body: str | None = None
+    spa_probe_done = False
+
+    def _matches_spa_fallback(resp: Mapping[str, Any]) -> bool:
+        nonlocal spa_fallback_body, spa_probe_done
+        status = int(resp.get("status_code", 0) or 0)
+        if not (200 <= status < 300) or not _is_html_response(resp):
+            return False
+        if not spa_probe_done:
+            if not _is_accessible(resp):
+                return False
+            spa_probe_done = True
+            canary_path = f"/__shadowlens_nonexistent_{secrets.token_hex(3)}"
+            canary_resp = _invoke_transport(
+                transport,
+                "GET",
+                canary_path,
+                headers={},
+                cookies={},
+                json_body=None,
+            )
+            canary_status = int(canary_resp.get("status_code", 0) or 0)
+            if (
+                not canary_resp.get("error")
+                and 200 <= canary_status < 300
+                and _is_html_response(canary_resp)
+            ):
+                canon = _canonical_body(str(canary_resp.get("body_preview") or ""))
+                if canon:
+                    spa_fallback_body = canon
+        if spa_fallback_body is None:
+            return False
+        return _canonical_body(str(resp.get("body_preview") or "")) == spa_fallback_body
 
     for route in deduped_routes:
         raw_method = str(route.get("method") or "GET").strip().upper()
@@ -1193,6 +1243,10 @@ def probe_live_authz_matrix(
                 verdict = "inconclusive"
                 reason = "Root path responded 2xx without an auth expectation"
                 evidence = [steps["unauth"]]
+            elif _matches_spa_fallback(unauth_resp):
+                verdict = "inconclusive"
+                reason = "Response matched SPA HTML fallback returned for nonexistent path"
+                evidence = [steps["unauth"]]
             else:
                 verdict = "confirmed_unauth_exposure"
                 reason = f"Unauthenticated {probe_method} {probed_path} returned HTTP {unauth_status} without auth guard"
@@ -1201,16 +1255,30 @@ def probe_live_authz_matrix(
                     counter_evidence = [steps[admin_role]]
         else:
             # Unauth did not get 2xx data; check vertical privesc, horizontal IDOR, and guarded proof.
-            admin_resp = raw_resps.get(admin_role) if admin_role else None
-            admin_accessible = admin_resp is not None and _is_accessible(admin_resp)
+            role_spa_fallback = {
+                r: _is_accessible(raw_resps[r]) and _matches_spa_fallback(raw_resps[r])
+                for r in auth_roles
+            }
+            role_accessible = {
+                r: _is_accessible(raw_resps[r]) and not role_spa_fallback[r]
+                for r in auth_roles
+            }
+
+            admin_accessible = admin_role is not None and role_accessible.get(admin_role, False)
             breached_low_role = next(
-                (r for r in low_priv_roles if _is_accessible(raw_resps[r])),
+                (r for r in low_priv_roles if role_accessible.get(r, False)),
                 None,
             )
 
             idor_hit = False
             idor_reason: str | None = None
-            if is_dynamic and "user_a" in raw_resps and "user_b" in raw_resps:
+            if (
+                is_dynamic
+                and "user_a" in raw_resps
+                and "user_b" in raw_resps
+                and role_accessible.get("user_a", False)
+                and role_accessible.get("user_b", False)
+            ):
                 idor_hit, idor_reason = _detect_horizontal_idor(
                     path=path,
                     user_a_resp=raw_resps["user_a"],
@@ -1227,7 +1295,7 @@ def probe_live_authz_matrix(
             user_b_self_scoped = bool(
                 is_dynamic
                 and "user_b" in raw_resps
-                and _is_accessible(raw_resps["user_b"])
+                and role_accessible.get("user_b", False)
                 and user_b_id is not None
                 and str(user_b_id) != str(user_a_id)
                 and _body_contains_identifier(body_b, user_b_id)
@@ -1268,7 +1336,7 @@ def probe_live_authz_matrix(
                 and is_dynamic
                 and "user_a" in raw_resps
                 and "user_b" in raw_resps
-                and _is_accessible(raw_resps["user_a"])
+                and role_accessible.get("user_a", False)
                 and (
                     steps["user_b"]["guarded"]
                     or int(raw_resps["user_b"].get("status_code", 0) or 0) == 404
@@ -1290,8 +1358,8 @@ def probe_live_authz_matrix(
                 and is_dynamic
                 and "user_a" in raw_resps
                 and "user_b" in raw_resps
-                and _is_accessible(raw_resps["user_a"])
-                and _is_accessible(raw_resps["user_b"])
+                and role_accessible.get("user_a", False)
+                and role_accessible.get("user_b", False)
                 and not user_b_self_scoped
             ):
                 verdict = "inconclusive"
@@ -1299,6 +1367,10 @@ def probe_live_authz_matrix(
                     "Dynamic resource route returned accessible responses to both user_a and "
                     "user_b without definitive ownership proof"
                 )
+                evidence = [steps[r] for r in roles_to_probe]
+            elif unauth_guarded and any(role_spa_fallback.get(r, False) for r in low_priv_roles):
+                verdict = "inconclusive"
+                reason = "Response matched SPA HTML fallback returned for nonexistent path"
                 evidence = [steps[r] for r in roles_to_probe]
             elif unauth_guarded and any(
                 not steps[r]["guarded"]
@@ -1333,7 +1405,7 @@ def probe_live_authz_matrix(
                 elif breached_low_role:
                     counter_evidence = [steps[breached_low_role]]
             elif unauth_status == 404 and (
-                admin_accessible or any(_is_accessible(raw_resps[r]) for r in low_priv_roles)
+                admin_accessible or any(role_accessible.get(r, False) for r in low_priv_roles)
             ):
                 verdict = "confirmed_guarded"
                 reason = "Route returned 404 to unauthenticated caller while accessible to authenticated role"
@@ -1341,10 +1413,14 @@ def probe_live_authz_matrix(
                 allowed_role = (
                     admin_role
                     if admin_accessible
-                    else next(r for r in low_priv_roles if _is_accessible(raw_resps[r]))
+                    else next(r for r in low_priv_roles if role_accessible.get(r, False))
                 )
                 if allowed_role:
                     counter_evidence = [steps[allowed_role]]
+            elif any(role_spa_fallback.get(r, False) for r in auth_roles):
+                verdict = "inconclusive"
+                reason = "Response matched SPA HTML fallback returned for nonexistent path"
+                evidence = [steps[r] for r in roles_to_probe]
             else:
                 verdict = "inconclusive"
                 reason = f"Non-definitive status codes (unauth={unauth_status})"

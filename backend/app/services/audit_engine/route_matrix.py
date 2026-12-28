@@ -226,6 +226,9 @@ class _RawRoute:
     is_dynamic: bool = False
     router_var: str = ""
     raw_subpath: str = ""
+    go_pkg_dir: str = ""
+    go_enclosing_fn: str = ""
+    go_param_index: int = -1
 
 
 @dataclass
@@ -243,6 +246,24 @@ class _PyIncludeEdge:
     target_var: str
     prefix: str
     guards: list[str]
+
+
+@dataclass
+class _GoGroupInfo:
+    prefix: str
+    guards: list[str] = field(default_factory=list)
+    origin_param_index: int = -1
+
+
+@dataclass
+class _GoGroupMountEdge:
+    pkg_dir: str
+    callee_name: str
+    arg_index: int
+    prefix: str = ""
+    guards: list[str] = field(default_factory=list)
+    source_fn_name: str = ""
+    source_param_index: int = -1
 
 
 def empty_route_matrix() -> dict[str, Any]:
@@ -1638,7 +1659,13 @@ def _go_extract_guards(node: Any) -> tuple[list[str], list[str]]:
     if node is None:
         return guards, pub
     if node.type == "func_literal":
-        return guards, pub
+        for sub in _walk_ts(node):
+            if sub.type == "call_expression":
+                fn = sub.child_by_field_name("function")
+                ftxt = _node_text(fn).strip() if fn is not None else ""
+                if ftxt and _classify_guard_symbol(ftxt):
+                    guards.append(ftxt)
+        return _dedupe(guards), pub
     if node.type == "call_expression":
         fn = node.child_by_field_name("function")
         ftxt = _node_text(fn).strip() if fn is not None else ""
@@ -1652,28 +1679,71 @@ def _go_extract_guards(node: Any) -> tuple[list[str], list[str]]:
                 ag, ap = _go_extract_guards(a)
                 guards.extend(ag)
                 pub.extend(ap)
-        return guards, pub
+        return _dedupe(guards), pub
     txt = _node_text(node).strip()
     if _is_public_symbol(txt):
         pub.append(txt)
     elif _classify_guard_symbol(txt):
         guards.append(txt)
-    return guards, pub
+    return _dedupe(guards), pub
 
 
-def _extract_go_routes(rel_path: str, text: str) -> list[_RawRoute]:
+def _go_fn_params(fn_node: Any) -> list[str]:
+    params_n = fn_node.child_by_field_name("parameters")
+    if params_n is None:
+        return []
+    names: list[str] = []
+    for param in params_n.named_children:
+        if param.type != "parameter_declaration":
+            continue
+        pnames = param.children_by_field_name("name")
+        if pnames:
+            for pn in pnames:
+                names.append(_node_text(pn).strip())
+        else:
+            names.append("")
+    return names
+
+
+def _go_route_framework(sel: str, owner: str, *, is_echo_file: bool, is_gin_file: bool) -> str:
+    if sel.isupper():
+        if is_echo_file and not is_gin_file:
+            return "echo"
+        if is_gin_file:
+            return "gin"
+        if "echo" in owner.lower():
+            return "echo"
+        return "gin"
+    return "echo" if is_echo_file or "echo" in owner.lower() else "chi"
+
+
+def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[_GoGroupMountEdge]]:
     parser = _get_ts_parser("go")
     if parser is None:
-        return []
+        return [], []
     tree = parser.parse(text.encode("utf-8", errors="replace"))
     root = tree.root_node
     comments = _ts_collect_comments(root)
+    pkg_dir = PurePosixPath(rel_path).parent.as_posix()
     routes: list[_RawRoute] = []
+    mount_edges: list[_GoGroupMountEdge] = []
+    non_mount_methods = _GO_ROUTE_METHODS | {"Group", "Use", "Handle", "HandleFunc", "With"}
 
-    # Map local handler functions to their body guards/validation.
+    # Detect Echo vs Gin markers via AST (ignoring comments/string literals) and collect handler info.
+    is_echo_file = False
+    is_gin_file = False
     fn_info: dict[str, tuple[list[str], bool]] = {}
     for node in _walk_ts(root):
-        if node.type in {"function_declaration", "method_declaration"}:
+        if node.type == "import_spec":
+            spec_txt = _node_text(node)
+            if "labstack/echo" in spec_txt:
+                is_echo_file = True
+            elif "gin-gonic/gin" in spec_txt:
+                is_gin_file = True
+        elif node.type == "pointer_type":
+            if re.fullmatch(r"\*\s*echo\.(?:Echo|Group)", _node_text(node).strip()):
+                is_echo_file = True
+        elif node.type in {"function_declaration", "method_declaration"}:
             name_n = node.child_by_field_name("name")
             body_n = node.child_by_field_name("body")
             if name_n is not None and body_n is not None:
@@ -1687,187 +1757,306 @@ def _extract_go_routes(rel_path: str, text: str) -> list[_RawRoute]:
                             gs.append(fn_txt)
                 fn_info[_node_text(name_n)] = (gs, val)
 
-    groups: dict[str, tuple[str, list[str]]] = {}  # var -> (prefix, guards)
-    use_hooks: list[tuple[str, int, list[str]]] = []  # (var, line, guards)
+    for fn_node in root.named_children:
+        if fn_node.type not in {"function_declaration", "method_declaration"}:
+            continue
+        name_n = fn_node.child_by_field_name("name")
+        body_n = fn_node.child_by_field_name("body")
+        if body_n is None:
+            continue
+        enclosing_fn = _node_text(name_n).strip() if name_n is not None else ""
+        params = _go_fn_params(fn_node)
+        param_index_by_name = {p: idx for idx, p in enumerate(params) if p}
 
-    for node in _walk_ts(root):
-        if node.type == "short_var_declaration":
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if left is None or right is None:
+        groups: dict[str, _GoGroupInfo] = {}
+        use_hooks: list[tuple[str, int, list[str]]] = []
+
+        def _visible_group_state(
+            var_name: str,
+            at_line: int,
+            *,
+            _groups: dict[str, _GoGroupInfo] = groups,
+            _use_hooks: list[tuple[str, int, list[str]]] = use_hooks,
+            _params: dict[str, int] = param_index_by_name,
+        ) -> tuple[str, list[str], int]:
+            hook_guards = [
+                g
+                for h_owner, h_line, h_gs in _use_hooks
+                if h_owner == var_name and h_line <= at_line
+                for g in h_gs
+            ]
+            if var_name in _groups:
+                info = _groups[var_name]
+                return info.prefix, _dedupe(info.guards + hook_guards), info.origin_param_index
+            if var_name in _params:
+                return "", _dedupe(hook_guards), _params[var_name]
+            return "", _dedupe(hook_guards), -1
+
+        for node in _walk_ts(body_n):
+            line = _node_line(node)
+            if node.type == "short_var_declaration":
+                left = node.child_by_field_name("left")
+                right = node.child_by_field_name("right")
+                if left is None or right is None:
+                    continue
+                call = next((c for c in right.named_children if c.type == "call_expression"), None)
+                if call is None:
+                    continue
+                fn = call.child_by_field_name("function")
+                if fn is None or fn.type != "selector_expression":
+                    continue
+                if _node_text(fn.child_by_field_name("field")) != "Group":
+                    continue
+                parent_var = _node_text(fn.child_by_field_name("operand")).strip()
+                args_n = call.child_by_field_name("arguments")
+                args = list(args_n.named_children) if args_n is not None else []
+                sub_prefix = _go_unquote(args[0]) or "" if args else ""
+                parent_prefix, parent_guards, parent_param_idx = _visible_group_state(
+                    parent_var, line
+                )
+                g_guards = list(parent_guards)
+                for a in args[1:]:
+                    ag, _ = _go_extract_guards(a)
+                    g_guards.extend(ag)
+                joined = _join_paths(parent_prefix, sub_prefix)
+                lhs_var = _node_text(left.named_children[0]).strip() if left.named_children else ""
+                if lhs_var:
+                    groups[lhs_var] = _GoGroupInfo(
+                        prefix="" if joined == "/" else joined,
+                        guards=_dedupe(g_guards),
+                        origin_param_index=parent_param_idx,
+                    )
                 continue
-            call = next((c for c in right.named_children if c.type == "call_expression"), None)
-            if call is None:
+
+            if node.type != "call_expression":
                 continue
-            fn = call.child_by_field_name("function")
-            if fn is None or fn.type != "selector_expression":
-                continue
-            sel = _node_text(fn.child_by_field_name("field"))
-            if sel != "Group":
-                continue
-            parent_var = _node_text(fn.child_by_field_name("operand")).strip()
-            args_n = call.child_by_field_name("arguments")
-            args = list(args_n.named_children) if args_n is not None else []
-            sub_prefix = _go_unquote(args[0]) or "" if args else ""
-            parent_prefix, parent_guards = groups.get(parent_var, ("", []))
-            g_guards = list(parent_guards)
-            for a in args[1:]:
-                ag, _ = _go_extract_guards(a)
-                g_guards.extend(ag)
-            lhs_var = _node_text(left.named_children[0]).strip() if left.named_children else ""
-            if lhs_var:
-                groups[lhs_var] = (_join_paths(parent_prefix, sub_prefix), g_guards)
-        elif node.type == "call_expression":
             fn = node.child_by_field_name("function")
-            if fn is None or fn.type != "selector_expression":
+            if fn is None:
                 continue
-            sel = _node_text(fn.child_by_field_name("field"))
-            if sel != "Use":
-                continue
-            owner = _node_text(fn.child_by_field_name("operand")).strip()
             args_n = node.child_by_field_name("arguments")
             args = list(args_n.named_children) if args_n is not None else []
-            gs: list[str] = []
-            for a in args:
-                ag, _ = _go_extract_guards(a)
-                gs.extend(ag)
-            if gs:
-                use_hooks.append((owner, _node_line(node), gs))
+            if not args:
+                continue
 
-    for node in _walk_ts(root):
-        if node.type != "call_expression":
-            continue
-        fn = node.child_by_field_name("function")
-        if fn is None or fn.type != "selector_expression":
-            continue
-        owner_n = fn.child_by_field_name("operand")
-        sel_n = fn.child_by_field_name("field")
-        if owner_n is None or sel_n is None:
-            continue
-        owner = _node_text(owner_n).strip()
-        sel = _node_text(sel_n).strip()
-        args_n = node.child_by_field_name("arguments")
-        args = list(args_n.named_children) if args_n is not None else []
-        if not args:
-            continue
+            if fn.type == "identifier":
+                callee_name = _node_text(fn).strip()
+                for idx, arg in enumerate(args):
+                    if arg.type != "identifier":
+                        continue
+                    arg_name = _node_text(arg).strip()
+                    if arg_name not in groups and arg_name not in param_index_by_name:
+                        continue
+                    g_prefix, g_guards, origin_idx = _visible_group_state(arg_name, line)
+                    mount_edges.append(
+                        _GoGroupMountEdge(
+                            pkg_dir=pkg_dir,
+                            callee_name=callee_name,
+                            arg_index=idx,
+                            prefix=g_prefix,
+                            guards=g_guards,
+                            source_fn_name=enclosing_fn if origin_idx >= 0 else "",
+                            source_param_index=origin_idx,
+                        )
+                    )
+                continue
 
-        line = _node_line(node)
-        inline_guards: list[str] = []
-        # Chi r.With(authMw).Get("/x", handler)
-        if owner_n.type == "call_expression":
-            inner_fn = owner_n.child_by_field_name("function")
-            if inner_fn is not None and inner_fn.type == "selector_expression":
-                if _node_text(inner_fn.child_by_field_name("field")) == "With":
-                    w_args_n = owner_n.child_by_field_name("arguments")
-                    if w_args_n is not None:
-                        for wa in w_args_n.named_children:
-                            wg, _ = _go_extract_guards(wa)
-                            inline_guards.extend(wg)
-                    owner = _node_text(inner_fn.child_by_field_name("operand")).strip()
+            if fn.type != "selector_expression":
+                continue
+            owner_n = fn.child_by_field_name("operand")
+            sel_n = fn.child_by_field_name("field")
+            if owner_n is None or sel_n is None:
+                continue
+            owner = _node_text(owner_n).strip()
+            sel = _node_text(sel_n).strip()
 
-        if sel in _GO_ROUTE_METHODS:
-            raw_p = _go_unquote(args[0])
-            is_dyn = raw_p is None
-            prefix, g_guards = groups.get(owner, ("", []))
-            full_p = "<dynamic>" if is_dyn else _join_paths(prefix, raw_p or "/")
-            method = "ANY" if sel == "Any" else sel.upper()
-            fw = "gin" if sel.isupper() else ("echo" if "echo" in owner.lower() else "chi")
-            guards = list(inline_guards)
-            pub: list[str] = []
-            has_val = False
-            handler_name = "<handler>"
-            for a in args[1:]:
-                if a.type == "func_literal":
-                    btxt = _node_text(a)
-                    has_val = has_val or bool(_GO_VALIDATION_RE.search(btxt))
-                    for sub in _walk_ts(a):
-                        if sub.type == "call_expression":
-                            cf = _node_text(sub.child_by_field_name("function")).strip()
-                            if _classify_guard_symbol(cf):
-                                guards.append(cf)
+            if sel == "Use":
+                gs: list[str] = []
+                for a in args:
+                    ag, _ = _go_extract_guards(a)
+                    gs.extend(ag)
+                if gs:
+                    use_hooks.append((owner, line, _dedupe(gs)))
+                continue
+
+            inline_guards: list[str] = []
+            # Chi r.With(authMw).Get("/x", handler)
+            if owner_n.type == "call_expression":
+                inner_fn = owner_n.child_by_field_name("function")
+                if inner_fn is not None and inner_fn.type == "selector_expression":
+                    if _node_text(inner_fn.child_by_field_name("field")) == "With":
+                        w_args_n = owner_n.child_by_field_name("arguments")
+                        if w_args_n is not None:
+                            for wa in w_args_n.named_children:
+                                wg, _ = _go_extract_guards(wa)
+                                inline_guards.extend(wg)
+                        owner = _node_text(inner_fn.child_by_field_name("operand")).strip()
+
+            if sel in _GO_ROUTE_METHODS:
+                raw_p = _go_unquote(args[0])
+                is_dyn = raw_p is None
+                prefix, inherited, origin_idx = _visible_group_state(owner, line)
+                full_p = "<dynamic>" if is_dyn else _join_paths(prefix, raw_p or "/")
+                method = "ANY" if sel == "Any" else sel.upper()
+                fw = _go_route_framework(
+                    sel, owner, is_echo_file=is_echo_file, is_gin_file=is_gin_file
+                )
+                guards = list(inline_guards)
+                pub: list[str] = []
+                has_val = False
+                handler_name = "<handler>"
+                for a in args[1:]:
+                    if a.type == "func_literal":
+                        btxt = _node_text(a)
+                        has_val = has_val or bool(_GO_VALIDATION_RE.search(btxt))
+                        for sub in _walk_ts(a):
+                            if sub.type == "call_expression":
+                                cf = _node_text(sub.child_by_field_name("function")).strip()
+                                if _classify_guard_symbol(cf):
+                                    guards.append(cf)
+                    else:
+                        ag, ap = _go_extract_guards(a)
+                        guards.extend(ag)
+                        pub.extend(ap)
+                        h_key = _node_text(a).strip().split(".")[-1]
+                        if h_key in fn_info:
+                            fg, fval = fn_info[h_key]
+                            guards.extend(fg)
+                            has_val = has_val or fval
+                            handler_name = _node_text(a).strip()
+                        elif handler_name == "<handler>":
+                            handler_name = _node_text(a).strip()
+                if _ts_has_public_comment(comments, line, line):
+                    pub.append("comment:public")
+                routes.append(
+                    _RawRoute(
+                        method=method,
+                        path=full_p,
+                        file_path=rel_path,
+                        line=line,
+                        handler=handler_name,
+                        framework=fw,
+                        direct_guards=guards,
+                        inherited_guards=inherited,
+                        public_markers=pub,
+                        has_input_validation=has_val,
+                        is_dynamic=is_dyn,
+                        go_pkg_dir=pkg_dir if origin_idx >= 0 else "",
+                        go_enclosing_fn=enclosing_fn if origin_idx >= 0 else "",
+                        go_param_index=origin_idx,
+                    )
+                )
+            elif sel in {"Handle", "HandleFunc"} and len(args) >= 2:
+                raw_p = _go_unquote(args[0])
+                is_dyn = raw_p is None
+                method = "ANY"
+                path_part = "<dynamic>" if is_dyn else raw_p
+                if not is_dyn and " " in raw_p:
+                    first, rest = raw_p.split(" ", 1)
+                    if first.upper() in _HTTP_METHODS:
+                        method = first.upper()
+                        path_part = rest.strip()
+                if not is_dyn:
+                    path_part = _join_paths("", path_part)
+                guards = list(inline_guards)
+                pub = []
+                has_val = False
+                h_node = args[1]
+                handler_name = _node_text(h_node).strip()
+                if h_node.type == "func_literal":
+                    btxt = _node_text(h_node)
+                    has_val = bool(_GO_VALIDATION_RE.search(btxt))
+                    handler_name = "<handler>"
                 else:
-                    ag, ap = _go_extract_guards(a)
+                    ag, ap = _go_extract_guards(h_node)
                     guards.extend(ag)
                     pub.extend(ap)
-                    h_key = _node_text(a).strip().split(".")[-1]
+                    h_key = handler_name.split(".")[-1]
                     if h_key in fn_info:
                         fg, fval = fn_info[h_key]
                         guards.extend(fg)
-                        has_val = has_val or fval
-                        handler_name = _node_text(a).strip()
-                    elif handler_name == "<handler>":
-                        handler_name = _node_text(a).strip()
-            inherited = list(g_guards) + [
-                g
-                for h_owner, h_line, h_gs in use_hooks
-                if h_owner == owner and h_line <= line
-                for g in h_gs
-            ]
-            if _ts_has_public_comment(comments, line, line):
-                pub.append("comment:public")
-            routes.append(
-                _RawRoute(
-                    method=method,
-                    path=full_p,
-                    file_path=rel_path,
-                    line=line,
-                    handler=handler_name,
-                    framework=fw,
-                    direct_guards=guards,
-                    inherited_guards=inherited,
-                    public_markers=pub,
-                    has_input_validation=has_val,
-                    is_dynamic=is_dyn,
+                        has_val = fval
+                if _ts_has_public_comment(comments, line, line):
+                    pub.append("comment:public")
+                routes.append(
+                    _RawRoute(
+                        method=method,
+                        path=path_part,
+                        file_path=rel_path,
+                        line=line,
+                        handler=handler_name[:80],
+                        framework="net/http",
+                        direct_guards=guards,
+                        public_markers=pub,
+                        has_input_validation=has_val,
+                        is_dynamic=is_dyn,
+                    )
                 )
-            )
-        elif sel in {"Handle", "HandleFunc"} and len(args) >= 2:
-            raw_p = _go_unquote(args[0])
-            is_dyn = raw_p is None
-            method = "ANY"
-            path_part = "<dynamic>" if is_dyn else raw_p
-            if not is_dyn and " " in raw_p:
-                first, rest = raw_p.split(" ", 1)
-                if first.upper() in _HTTP_METHODS:
-                    method = first.upper()
-                    path_part = rest.strip()
-            if not is_dyn:
-                path_part = _join_paths("", path_part)
-            guards = list(inline_guards)
-            pub = []
-            has_val = False
-            h_node = args[1]
-            handler_name = _node_text(h_node).strip()
-            if h_node.type == "func_literal":
-                btxt = _node_text(h_node)
-                has_val = bool(_GO_VALIDATION_RE.search(btxt))
-                handler_name = "<handler>"
-            else:
-                ag, ap = _go_extract_guards(h_node)
-                guards.extend(ag)
-                pub.extend(ap)
-                h_key = handler_name.split(".")[-1]
-                if h_key in fn_info:
-                    fg, fval = fn_info[h_key]
-                    guards.extend(fg)
-                    has_val = fval
-            if _ts_has_public_comment(comments, line, line):
-                pub.append("comment:public")
-            routes.append(
-                _RawRoute(
-                    method=method,
-                    path=path_part,
-                    file_path=rel_path,
-                    line=line,
-                    handler=handler_name[:80],
-                    framework="net/http",
-                    direct_guards=guards,
-                    public_markers=pub,
-                    has_input_validation=has_val,
-                    is_dynamic=is_dyn,
-                )
-            )
+            elif sel not in non_mount_methods:
+                for idx, arg in enumerate(args):
+                    if arg.type != "identifier":
+                        continue
+                    arg_name = _node_text(arg).strip()
+                    if arg_name not in groups and arg_name not in param_index_by_name:
+                        continue
+                    g_prefix, g_guards, origin_idx = _visible_group_state(arg_name, line)
+                    mount_edges.append(
+                        _GoGroupMountEdge(
+                            pkg_dir=pkg_dir,
+                            callee_name=sel,
+                            arg_index=idx,
+                            prefix=g_prefix,
+                            guards=g_guards,
+                            source_fn_name=enclosing_fn if origin_idx >= 0 else "",
+                            source_param_index=origin_idx,
+                        )
+                    )
 
-    return routes
+    return routes, mount_edges
+
+
+def _apply_go_group_mounts(
+    routes: list[_RawRoute],
+    edges: list[_GoGroupMountEdge],
+) -> None:
+    if not edges:
+        return
+    edge_by_target: dict[tuple[str, str, int], _GoGroupMountEdge] = {}
+    for edge in edges:
+        edge_by_target.setdefault((edge.pkg_dir, edge.callee_name, edge.arg_index), edge)
+
+    def _resolve_chain(pkg_dir: str, fn_name: str, param_index: int) -> tuple[str, list[str]]:
+        prefix_parts: list[str] = []
+        guards: list[str] = []
+        cur = (pkg_dir, fn_name, param_index)
+        seen: set[tuple[str, str, int]] = set()
+        for _ in range(3):
+            if cur in seen:
+                break
+            seen.add(cur)
+            edge = edge_by_target.get(cur)
+            if edge is None:
+                break
+            if edge.prefix:
+                prefix_parts.append(edge.prefix)
+            if edge.guards:
+                guards.extend(edge.guards)
+            if not edge.source_fn_name or edge.source_param_index < 0:
+                break
+            cur = (edge.pkg_dir, edge.source_fn_name, edge.source_param_index)
+        prefix_parts.reverse()
+        full_prefix = ""
+        for part in prefix_parts:
+            full_prefix = _join_paths(full_prefix, part)
+        return ("" if full_prefix == "/" else full_prefix), _dedupe(guards)
+
+    for r in routes:
+        if not r.go_enclosing_fn or r.go_param_index < 0:
+            continue
+        inc_prefix, inc_guards = _resolve_chain(r.go_pkg_dir, r.go_enclosing_fn, r.go_param_index)
+        if inc_prefix and not r.is_dynamic:
+            r.path = _join_paths(inc_prefix, r.path)
+        if inc_guards:
+            r.inherited_guards = _dedupe(inc_guards + r.inherited_guards)
 
 
 # ---------------------------------------------------------------------------
@@ -2062,6 +2251,7 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
     raw_routes: list[_RawRoute] = []
     py_routers: dict[tuple[str, str], _PyRouterDef] = {}
     py_edges: list[_PyIncludeEdge] = []
+    go_edges: list[_GoGroupMountEdge] = []
 
     for rel, full in files:
         try:
@@ -2081,11 +2271,14 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
         elif suffix in {".js", ".jsx", ".mjs", ".cjs"}:
             raw_routes.extend(_extract_js_ts_routes(rel, text, "javascript"))
         elif suffix == ".go":
-            raw_routes.extend(_extract_go_routes(rel, text))
+            g_routes, g_edges = _extract_go_routes(rel, text)
+            raw_routes.extend(g_routes)
+            go_edges.extend(g_edges)
         elif suffix == ".java":
             raw_routes.extend(_extract_java_routes(rel, text))
 
     _apply_py_include_edges(raw_routes, py_routers, py_edges)
+    _apply_go_group_mounts(raw_routes, go_edges)
     routes = _finalize_routes(raw_routes)
     frameworks = sorted({str(r["framework"]) for r in routes})
     summary = {
