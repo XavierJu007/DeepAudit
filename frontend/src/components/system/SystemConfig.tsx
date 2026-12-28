@@ -52,6 +52,7 @@ const MAX_TOKEN_PRESETS = [
   { label: "32k", value: 32768 },
   { label: "64k", value: 65536 },
   { label: "128k", value: 131072 },
+  { label: "256k", value: 262144 },
 ] as const;
 
 function computeEffectiveOutputLimit(
@@ -63,6 +64,7 @@ function computeEffectiveOutputLimit(
   if (effort && effort !== "none") return Math.max(base, 65536);
   if (provider === "ollama") return Math.max(base, 8192);
   if (provider === "deepseek") return Math.max(base, 16384);
+  if (provider === "openai_compatible") return Math.max(base, 65536);
   return Math.max(base, 32768);
 }
 const defaultOther: OtherSettings = {

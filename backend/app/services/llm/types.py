@@ -72,6 +72,8 @@ class LLMConfig:
             return max(self.max_tokens, 8192)
         if self.provider == LLMProvider.DEEPSEEK:
             return max(self.max_tokens, 16384)
+        if self.provider == LLMProvider.OPENAI_COMPATIBLE:
+            return max(self.max_tokens, 65536)
         return max(self.max_tokens, 32768)
 
     def __post_init__(self):

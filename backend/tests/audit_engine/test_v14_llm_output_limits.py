@@ -36,6 +36,7 @@ def test_v14_output_token_limit_floors(provider: LLMProvider):
     expected_floor = {
         LLMProvider.OLLAMA: 8192,
         LLMProvider.DEEPSEEK: 16384,
+        LLMProvider.OPENAI_COMPATIBLE: 65536,
     }.get(provider, 32768)
     assert _cfg(provider, max_tokens=4096).output_token_limit() == expected_floor
     assert (
@@ -53,6 +54,16 @@ def test_v14_output_token_limit_floors(provider: LLMProvider):
         _cfg(provider, max_tokens=4096, reasoning_effort="high").output_token_limit(requested=512)
         == 512
     )
+    if provider == LLMProvider.OPENAI_COMPATIBLE:
+        assert (
+            _cfg(LLMProvider.OPENAI_COMPATIBLE, max_tokens=262144).output_token_limit() == 262144
+        )
+        assert (
+            _cfg(
+                LLMProvider.OPENAI_COMPATIBLE, max_tokens=262144, reasoning_effort="high"
+            ).output_token_limit()
+            == 262144
+        )
 
 
 async def test_gateway_forwards_reasoning_effort_and_preserves_legacy_fakes():
