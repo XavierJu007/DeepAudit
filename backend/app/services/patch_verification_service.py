@@ -12,21 +12,22 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import docker.errors
 import requests.exceptions
+from docker.types import Ulimit
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.patch_verification import PatchVerificationRun, ProjectTestProfile
 from app.models.user import User
 from app.services.audit_engine.sandbox.analysis_cache import compute_source_tree_hash
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.audit_log_service import record_audit_event
 from app.utils.redaction import redact_secrets
-from docker.types import Ulimit
-from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
@@ -1038,6 +1039,52 @@ def _resolve_dual_proof_test_spec(
     return image, argv, subdir, timeout
 
 
+def _validate_extra_ro_volumes(
+    extra_ro_volumes: Mapping[str, str] | None,
+    existing_volumes: Mapping[str, dict[str, str]],
+) -> dict[str, dict[str, str]]:
+    """Validate optional read-only extra volume mounts without colliding with sandbox mounts."""
+    if not extra_ro_volumes:
+        return {}
+    reserved_targets = ("/workspace", "/tmp", "/shadowlens_poc")
+    seen_targets = {spec["bind"] for spec in existing_volumes.values()}
+    validated: dict[str, dict[str, str]] = {}
+    for source_spec, bind_target in extra_ro_volumes.items():
+        if (
+            not isinstance(source_spec, str)
+            or not source_spec
+            or _has_control_chars(source_spec)
+            or ":" in source_spec
+        ):
+            raise ValueError("Invalid read-only volume source")
+        if source_spec in existing_volumes or source_spec in validated:
+            raise ValueError(f"Duplicate volume source: {source_spec}")
+        if (
+            not isinstance(bind_target, str)
+            or not bind_target
+            or _has_control_chars(bind_target)
+            or ":" in bind_target
+            or not bind_target.startswith("/")
+        ):
+            raise ValueError("Read-only volume bind target must be a safe absolute path")
+        posix = PurePosixPath(bind_target)
+        if not posix.is_absolute() or ".." in posix.parts:
+            raise ValueError("Read-only volume bind target must not traverse directories")
+        norm_target = posix.as_posix()
+        if norm_target == "/":
+            raise ValueError("Read-only volume bind target must not be '/'")
+        if any(
+            norm_target == reserved or norm_target.startswith(f"{reserved}/")
+            for reserved in reserved_targets
+        ):
+            raise ValueError(f"Read-only volume bind target collides with reserved path: {norm_target}")
+        if norm_target in seen_targets:
+            raise ValueError(f"Duplicate volume bind target: {norm_target}")
+        seen_targets.add(norm_target)
+        validated[source_spec] = {"bind": norm_target, "mode": "ro"}
+    return validated
+
+
 def _run_isolated_container(
     *,
     image: str,
@@ -1049,6 +1096,8 @@ def _run_isolated_container(
     purpose: str,
     project_id: str | None = None,
     poc_dir: Path | None = None,
+    extra_ro_volumes: Mapping[str, str] | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str, int | None, int, str, str, str]:
     """Execute command_argv in a strictly isolated container with networking unconditionally off."""
     started = time.monotonic()
@@ -1083,6 +1132,24 @@ def _run_isolated_container(
     volumes: dict[str, dict[str, str]] = {str(copy_root): {"bind": "/workspace", "mode": "rw"}}
     if poc_dir is not None:
         volumes[str(poc_dir.resolve(strict=True))] = {"bind": "/shadowlens_poc", "mode": "ro"}
+    volumes.update(_validate_extra_ro_volumes(extra_ro_volumes, volumes))
+
+    environment: dict[str, str] = {
+        "HOME": "/tmp",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "XDG_CACHE_HOME": "/tmp",
+        "GOPATH": "/tmp/gopath",
+        "GOMODCACHE": "/tmp/gomodcache",
+        "GOCACHE": "/tmp/gocache",
+        "GOTOOLCHAIN": "local",
+    }
+    if extra_env:
+        for key, val in extra_env.items():
+            if not isinstance(key, str) or not key or _has_control_chars(key):
+                continue
+            if not isinstance(val, str) or _has_control_chars(val):
+                continue
+            environment[key] = val
 
     labels = {"shadowlens.managed": "true", "shadowlens.purpose": purpose}
     if project_id:
@@ -1110,12 +1177,8 @@ def _run_isolated_container(
         "ulimits": _verification_ulimits(),
         "working_dir": container_workdir,
         "volumes": volumes,
-        "tmpfs": {"/tmp": "size=128m,rw,nosuid,nodev,mode=1777"},
-        "environment": {
-            "HOME": "/tmp",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "XDG_CACHE_HOME": "/tmp",
-        },
+        "tmpfs": {"/tmp": "size=512m,rw,nosuid,nodev,mode=1777"},
+        "environment": environment,
         "labels": labels,
     }
 

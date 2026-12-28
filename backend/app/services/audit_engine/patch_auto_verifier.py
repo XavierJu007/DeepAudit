@@ -24,6 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import docker.errors
+import requests.exceptions
+
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.patch_verification_service import (
     _BENIGN_DIFF_METADATA,
@@ -95,6 +98,70 @@ _ROLE_PICK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:admin|administrator|superuser|privileged|role=admin)\b", re.IGNORECASE),
     ),
 )
+
+
+_PREWARM_BASE_GO_VOLUME = "shadowlens-base-go"
+_PREWARM_BASE_LABEL_KEY = "shadowlens.prewarm_base"
+_GO_BASE_MOUNT_PATH = "/go-base"
+_GO_OFFLINE_FAILURE_EXCLUDE_MARKERS = (
+    "--- fail:",
+    "fail\t",
+    "syntax error",
+    "undefined:",
+    "cannot use",
+    "build failed",
+    "[build failed]",
+    "compilation failed",
+    "type mismatch",
+)
+_GO_OFFLINE_UNAVAILABLE_MARKERS = (
+    "dial tcp",
+    "lookup proxy.golang.org",
+    "no such host",
+    "network is unreachable",
+    "disabled by goproxy=off",
+    "module lookup disabled",
+)
+
+
+def _find_go_prewarm_base_volume(docker_client_factory: Callable[[], Any]) -> str | None:
+    """Return ``shadowlens-base-go`` only if it exists with ``shadowlens.prewarm_base='true'``."""
+    client: Any = None
+    try:
+        client = docker_client_factory()
+        vol = client.volumes.get(_PREWARM_BASE_GO_VOLUME)
+    except (
+        AttributeError,
+        TypeError,
+        KeyError,
+        docker.errors.DockerException,
+        requests.exceptions.RequestException,
+        OSError,
+    ):
+        return None
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    attrs = getattr(vol, "attrs", None)
+    labels = attrs.get("Labels") if isinstance(attrs, dict) else None
+    if (
+        not isinstance(labels, dict)
+        or labels.get(_PREWARM_BASE_LABEL_KEY) != "true"
+        or labels.get("shadowlens.managed") == "true"
+    ):
+        return None
+    return _PREWARM_BASE_GO_VOLUME
+
+
+def _is_go_offline_module_unavailable(stdout: str, stderr: str) -> bool:
+    """Return True only when Go output shows offline module fetch failure with no code/test failure."""
+    combined = f"{stdout}\n{stderr}".lower()
+    if any(marker in combined for marker in _GO_OFFLINE_FAILURE_EXCLUDE_MARKERS):
+        return False
+    return any(marker in combined for marker in _GO_OFFLINE_UNAVAILABLE_MARKERS)
 
 
 def _strip_single_diff_fence(text: str) -> str:
@@ -281,6 +348,10 @@ def _normalize_unified_diff_for_workspace(
             header_path = new_path if new_path is not None else old_path
             assert header_path is not None
             out_lines.append(f"diff --git a/{header_path} b/{header_path}")
+        if old_path is None and not any(m.startswith("new file mode ") for m in meta_lines):
+            out_lines.append("new file mode 100644")
+        if new_path is None and not any(m.startswith("deleted file mode ") for m in meta_lines):
+            out_lines.append("deleted file mode 100644")
         out_lines.append(old_line)
         out_lines.append(new_line)
 
@@ -876,6 +947,7 @@ def _run_tests(
     timeout_seconds: int,
     sandbox_runner: Callable[..., Any] | None,
     docker_client_factory: Callable[[], Any] | None,
+    language: str | None = None,
 ) -> tuple[str, int | None, str, str, str]:
     """Run validated tests via injected sandbox_runner or hardened Docker container."""
     if sandbox_runner is not None:
@@ -902,6 +974,23 @@ def _run_tests(
             return "unavailable", None, "sandbox_runner returned unsupported result shape", "", ""
         return "ok", exit_code, "", stdout, stderr
 
+    client_factory = docker_client_factory or create_docker_client
+    extra_ro_volumes: dict[str, str] | None = None
+    extra_env: dict[str, str] | None = None
+    if language == "go":
+        go_base_vol = _find_go_prewarm_base_volume(client_factory)
+        if go_base_vol is not None:
+            extra_ro_volumes = {go_base_vol: _GO_BASE_MOUNT_PATH}
+            extra_env = {
+                "GOPROXY": f"file://{_GO_BASE_MOUNT_PATH}/cache/download,off",
+                "GOSUMDB": "off",
+            }
+        else:
+            extra_env = {
+                "GOPROXY": "off",
+                "GOSUMDB": "off",
+            }
+
     _chmod_workspace_copy(workspace_copy)
     status, exit_code, _dur_ms, msg, stdout, stderr = _run_isolated_container(
         image=docker_image,
@@ -909,8 +998,10 @@ def _run_tests(
         workspace_copy=workspace_copy,
         working_subdir=".",
         timeout_seconds=timeout_seconds,
-        docker_client_factory=docker_client_factory or create_docker_client,
+        docker_client_factory=client_factory,
         purpose="v14-auto-patch-verify",
+        extra_ro_volumes=extra_ro_volumes,
+        extra_env=extra_env,
     )
     return status, exit_code, msg, stdout, stderr
 
@@ -1054,6 +1145,7 @@ def verify_single_finding_patch(
                 timeout_seconds=clamped_timeout,
                 sandbox_runner=sandbox_runner,
                 docker_client_factory=docker_client_factory,
+                language=language,
             )
             if t_status != "ok":
                 return PatchVerificationOutcome(
@@ -1071,6 +1163,15 @@ def verify_single_finding_patch(
             elif t_exit == 0:
                 tests_passed = True
                 summary_notes.append(f"Tests passed ({' '.join(command_argv)})")
+            elif (
+                language == "go"
+                and test_command is None
+                and _is_go_offline_module_unavailable(t_stdout, t_stderr)
+            ):
+                tests_passed = None
+                summary_notes.append(
+                    "Go unit tests skipped (external modules unavailable in offline test container)"
+                )
             else:
                 excerpt = _truncate_and_redact_log(t_stderr or t_stdout).strip()[:220]
                 detail = f"Tests failed with exit {t_exit}"
