@@ -966,6 +966,22 @@ class AuditOrchestrator:
                     node.checkpoint_state, node.status
                 )
 
+    def _has_unrecovered_partial_work(self, board_snap: dict) -> bool:
+        slices = list(board_snap.get("slices", {}).values())
+        self._mark_superseded(slices)
+        if any(s.get("status") not in {"completed", "skipped_scope"} for s in slices):
+            return True
+        if any(
+            node.role != "orchestrator" and node.status in _FAILED_ATTEMPTS
+            for node in self.nodes.values()
+        ):
+            return True
+        if self.config.audit_profile != "quick" and any(
+            f.get("critic_verdict") is None for f in board_snap.get("findings", {}).values()
+        ):
+            return True
+        return False
+
     def _sync_phase0_ux_stats(self) -> None:
         if not isinstance(self.recon_model, dict):
             return
@@ -4359,6 +4375,7 @@ class AuditOrchestrator:
             else None
         )
 
+        retry_succeeded = False
         if p_verdict is None and s_verdict is None:
             init_statuses = f"{p_status}/{s_status}"
             if self.budget_limited or self.cancel.is_set():
@@ -4373,6 +4390,7 @@ class AuditOrchestrator:
                 p_art, p_finding, p_status = r_art, r_finding, r_status
                 p_verdict = r_finding.critic_verdict
                 p_sev = str(r_finding.severity or orig_sev).strip().lower()
+                retry_succeeded = True
             else:
                 if not self.budget_limited and not self.cancel.is_set():
                     self.partial = True
@@ -4420,6 +4438,19 @@ class AuditOrchestrator:
                 else fallback_note
             )
             updated = (await self.board.add_finding(stored)).model_dump()
+            # Concurrent Dual-Critic siblings share no temporal order in self.nodes, so mark
+            # covered failed sibling(s) superseded here once the surviving/retry verdict lands.
+            covered_nodes = (
+                (primary_node, secondary_node)
+                if retry_succeeded
+                else (secondary_node if s_verdict is None else primary_node,)
+            )
+            for failed_node in covered_nodes:
+                if failed_node.status in _FAILED_ATTEMPTS:
+                    failed_node.status = "superseded"
+                    failed_node.checkpoint_state = _compact_agent_checkpoint(
+                        failed_node.checkpoint_state, "superseded"
+                    )
             post_snapshot = await self.board.to_snapshot()
             should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
             escalated = False
@@ -5168,6 +5199,10 @@ class AuditOrchestrator:
                     await self._sync()
             if self.on_checkpoint and phase in {"hunting", "critic", "verification"}:
                 await self._save_orchestrator_checkpoint("phase", f"{phase}_complete")
+        if self.partial and not self.budget_limited and not self.cancel.is_set():
+            final_board = await self.board.to_snapshot()
+            if not self._has_unrecovered_partial_work(final_board):
+                self.partial = False
         self.status = (
             "budget_exhausted"
             if self.budget_limited
