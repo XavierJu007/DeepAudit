@@ -242,6 +242,8 @@ docker compose up -d
 
 > 启动成功后访问 **http://localhost:3000** 登录体验。
 
+> 🪟 **Windows 用户**：请参阅 [Windows 快速部署指南](docs/WINDOWS_DEPLOY.md)（Docker Desktop + PowerShell 全程步骤与常见问题）。
+
 ### 方式二：本地源码开发
 
 环境要求：**Python 3.11+**、**Node.js 20+**、**PostgreSQL 15+**、**Docker**（用于沙箱）。

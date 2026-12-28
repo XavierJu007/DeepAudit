@@ -257,6 +257,8 @@ docker compose up -d
 
 > Once started, open **http://localhost:3000** to sign in.
 
+> 🪟 **Windows users**: see [Windows Quick Deployment Guide](docs/WINDOWS_DEPLOY.md) (Docker Desktop + PowerShell steps and troubleshooting).
+
 ### Option 2: Local Source Development
 
 Requirements: **Python 3.11+**, **Node.js 20+**, **PostgreSQL 15+**, and **Docker** (for the sandbox).
