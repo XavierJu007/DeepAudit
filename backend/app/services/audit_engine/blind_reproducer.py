@@ -52,6 +52,7 @@ from app.utils.redaction import redact_secrets
 
 from .blackboard.models import CandidateFinding
 from .prompt_defense import generate_fence_nonce, wrap_untrusted_code
+from .runtime.gateway import is_context_poisoning_error
 from .sandbox import ManagedLiveStack, detect_stack_blueprint
 
 logger = logging.getLogger(__name__)
@@ -2023,6 +2024,121 @@ def _parse_json_object(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+_PERMANENT_LLM_STATUS_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404, 422})
+_TRANSIENT_LLM_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_PERMANENT_LLM_ERROR_RE = re.compile(
+    r"(?:(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error[_ ]code|code)\s*[:=]\s*|"
+    r"(?<![:.\w]))(?:400|401|402|403|404|422)(?!\w|\.\d)"
+    r"|invalid[_ ]api[_ ]key|authentication[_ ]error|authenticationerror"
+    r"|permission[_ ]denied|permissiondeniederror",
+    re.IGNORECASE,
+)
+_TRANSIENT_LLM_ERROR_RE = re.compile(
+    r"(?:(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error[_ ]code|code)\s*[:=]\s*|"
+    r"(?<![:.\w]))(?:429|500|502|503|504)(?!\w|\.\d)"
+    r"|api服务异常|rate\s+limit|overloaded|service\s+unavailable|bad\s+gateway"
+    r"|gateway\s+timeout|connection\s+lost|apiconnectionerror|internalservererror"
+    r"|serviceunavailableerror|readtimeout|remoteprotocolerror|broken\s+pipe"
+    r"|connection\s+reset|timed\s+out",
+    re.IGNORECASE,
+)
+
+
+def _extract_llm_error_status(exc: BaseException) -> int | None:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    return status_code if isinstance(status_code, int) and not isinstance(status_code, bool) else None
+
+
+def _is_transient_blind_llm_error(exc: BaseException) -> bool:
+    """Return True when a blind-reproducer LLM failure is safe to retry with backoff."""
+    if isinstance(
+        exc,
+        (asyncio.CancelledError, KeyboardInterrupt, TypeError, ValueError, KeyError),
+    ):
+        return False
+
+    status_code = _extract_llm_error_status(exc)
+    if status_code is not None:
+        if status_code in _PERMANENT_LLM_STATUS_CODES:
+            return False
+        if status_code in _TRANSIENT_LLM_STATUS_CODES:
+            return True
+
+    if is_context_poisoning_error(exc):
+        return True
+
+    api_response = getattr(exc, "api_response", None)
+    haystack = f"{type(exc).__name__} {exc} {api_response or ''}"
+    if _PERMANENT_LLM_ERROR_RE.search(haystack):
+        return False
+
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+
+    return bool(_TRANSIENT_LLM_ERROR_RE.search(haystack))
+
+
+async def _chat_completion_with_retry(
+    llm_service: Any,
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    tools: list[dict[str, Any]] | None = None,
+    max_attempts: int = 3,
+    base_delay: float = 1.5,
+) -> Any:
+    """Invoke llm_service.chat_completion with bounded exponential backoff on transient errors."""
+    attempts = max(1, int(max_attempts))
+    cur_temperature = temperature
+    attempt = 1
+    while True:
+        kwargs: dict[str, Any] = {
+            "messages": messages,
+            "temperature": cur_temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools is not None:
+            kwargs["tools"] = tools
+        try:
+            return await llm_service.chat_completion(**kwargs)
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient_blind_llm_error(exc):
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            poisoning = is_context_poisoning_error(exc)
+            if poisoning:
+                cur_temperature = min(0.4, max(temperature, 0.0) + 0.15 * attempt)
+            status_code = _extract_llm_error_status(exc)
+            status_note = f", status={status_code}" if status_code is not None else ""
+            poison_note = ", context_poisoning=True" if poisoning else ""
+            logger.warning(
+                "Blind reproducer LLM call failed (attempt %d/%d, %s%s%s); "
+                "retrying in %.1fs (next temperature=%.2f)",
+                attempt,
+                attempts,
+                type(exc).__name__,
+                status_note,
+                poison_note,
+                delay,
+                cur_temperature,
+            )
+            await asyncio.sleep(delay)
+            attempt += 1
+
+
 async def enrich_finding_report_for_repro(
     finding: Any,
     project_root: Path,
@@ -2078,7 +2194,8 @@ async def enrich_finding_report_for_repro(
     )
 
     try:
-        resp = await llm_service.chat_completion(
+        resp = await _chat_completion_with_retry(
+            llm_service,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -2623,7 +2740,8 @@ async def _run_single_blind_attempt(
             active_tools_schema if http_steps_used < max_steps else [active_tools_schema[1]]
         )
         try:
-            turn = await llm_service.chat_completion(
+            turn = await _chat_completion_with_retry(
+                llm_service,
                 messages=messages,
                 temperature=0.0,
                 max_tokens=1400,
