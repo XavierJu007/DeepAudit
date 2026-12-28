@@ -243,7 +243,7 @@ def test_authenticated_spa_fallback_prevents_false_privesc_and_idor() -> None:
     res = probe_live_authz_matrix(routes, _transport, jar)
     by_path = _index_by_path(res)
 
-    assert len([c for c in calls if "/__shadowlens_nonexistent_" in c]) == 1
+    assert len([c for c in calls if "/__shadowlens_nonexistent_" in c]) == 3
     assert res["routes_probed"] == 4
     assert by_path["/admin/panel"]["verdict"] == "inconclusive"
     assert by_path["/api/users/{id}"]["verdict"] == "inconclusive"
@@ -404,3 +404,241 @@ func Register(r *gin.Engine) {
 
     assert ("POST", "/gin/widgets") in by_key
     assert by_key[("POST", "/gin/widgets")]["framework"] == "gin"
+
+
+def test_go_multi_mount_and_method_func_separation(tmp_path: Path) -> None:
+    srv_dir = tmp_path / "server"
+    srv_dir.mkdir()
+
+    (srv_dir / "main.go").write_text(
+        """
+package server
+
+import "github.com/labstack/echo/v4"
+
+func (s *Server) Start(e *echo.Echo) {
+    pub := e.Group("/public")
+    api := e.Group("/api")
+    api.Use(JWTMiddleware)
+    admin := e.Group("/admin")
+    admin.Use(AdminOnly)
+
+    // Same callee name: package func mounted twice, receiver method mounted once.
+    registerShared(pub)
+    registerShared(api)
+    s.registerShared(admin)
+}
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (srv_dir / "shared.go").write_text(
+        """
+package server
+
+func registerShared(g *echo.Group) {
+    g.GET("/info", infoHandler)
+}
+
+func (s *Server) registerShared(g *echo.Group) {
+    g.GET("/stats", s.statsHandler)
+}
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    matrix = extract_route_matrix(tmp_path)
+    by_key = {(r["method"], r["path"]): r for r in matrix["routes"]}
+
+    # Package function mounted under BOTH /public and /api (no AdminOnly leak!).
+    assert ("GET", "/public/info") in by_key
+    assert by_key[("GET", "/public/info")]["guards"] == []
+    assert ("GET", "/api/info") in by_key
+    assert by_key[("GET", "/api/info")]["guard_status"] == "router_inherited"
+    assert by_key[("GET", "/api/info")]["guards"] == ["JWTMiddleware"]
+    assert ("GET", "/admin/info") not in by_key
+
+    # Receiver method mounted ONLY under /admin (no /public or /api leak!).
+    assert ("GET", "/admin/stats") in by_key
+    assert by_key[("GET", "/admin/stats")]["guard_status"] == "router_inherited"
+    assert by_key[("GET", "/admin/stats")]["guards"] == ["AdminOnly"]
+    assert ("GET", "/public/stats") not in by_key
+    assert ("GET", "/api/stats") not in by_key
+
+
+def test_go_lexical_block_shadowing_does_not_leak_outer_group(tmp_path: Path) -> None:
+    srv_dir = tmp_path / "server"
+    srv_dir.mkdir()
+
+    (srv_dir / "server.go").write_text(
+        """
+package server
+
+import "github.com/labstack/echo/v4"
+
+func (s *Server) Start(e *echo.Echo) {
+    api := e.Group("/api")
+    api.Use(JWTMiddleware)
+    s.registerScoped(api)
+}
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (srv_dir / "scoped.go").write_text(
+        """
+package server
+
+func (s *Server) registerScoped(g *echo.Group) {
+    if g := g.Group("/inner", AdminOnly); g != nil {
+        g.GET("/inside", s.insideHandler)
+    }
+    if cond() {
+        g := makeOther()
+        g.GET("/detached", s.detachedHandler)
+    }
+    // Outer g must still resolve to /api with JWTMiddleware only (not /inner or AdminOnly).
+    g.GET("/outside", s.outsideHandler)
+}
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    matrix = extract_route_matrix(tmp_path)
+    by_key = {(r["method"], r["path"]): r for r in matrix["routes"]}
+
+    assert ("GET", "/api/inner/inside") in by_key
+    inside = by_key[("GET", "/api/inner/inside")]
+    assert "JWTMiddleware" in inside["guards"]
+    assert "AdminOnly" in inside["guards"]
+
+    assert ("GET", "/detached") in by_key
+    assert by_key[("GET", "/detached")]["guards"] == []
+
+    assert ("GET", "/api/outside") in by_key
+    outside = by_key[("GET", "/api/outside")]
+    assert outside["guards"] == ["JWTMiddleware"]
+    assert "AdminOnly" not in outside["guards"]
+
+
+def test_per_role_spa_canary_catches_auth_only_spa_fallback() -> None:
+    jar = _make_jar()
+    canary_roles: list[str] = []
+
+    def _transport(method, path, *, headers=None, cookies=None, json_body=None):
+        role = _role_for_headers(headers, jar)
+        if path.startswith("/__shadowlens_nonexistent_"):
+            canary_roles.append(role)
+            if role == "unauth":
+                return {"status_code": 401, "headers": {}, "body_preview": "unauthorized"}
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": _SPA_INDEX_HTML,
+            }
+        if path == "/admin/spa":
+            if role == "unauth":
+                return {"status_code": 401, "headers": {}, "body_preview": "unauthorized"}
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": _SPA_INDEX_HTML,
+            }
+        if path == "/api/docs/1001":
+            if role == "unauth":
+                return {"status_code": 401, "headers": {}, "body_preview": "unauthorized"}
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": _SPA_INDEX_HTML,
+            }
+        if path == "/public/spa":
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": _SPA_INDEX_HTML,
+            }
+        return {"status_code": 404, "headers": {}, "body_preview": "not found"}
+
+    routes = [
+        {"method": "GET", "path": "/public/spa", "guard_status": "missing_guard"},
+        {"method": "GET", "path": "/admin/spa", "guard_status": "explicit_authz"},
+        {"method": "GET", "path": "/api/docs/{id}", "guard_status": "authenticated_only"},
+    ]
+    res = probe_live_authz_matrix(routes, _transport, jar)
+    by_path = _index_by_path(res)
+
+    # /public/spa triggers unauth canary (401 -> no fallback cached for unauth),
+    # then authenticated roles get their OWN lazy canary (200 HTML -> caught!).
+    assert canary_roles.count("unauth") == 1
+    assert canary_roles.count("user_a") == 1
+    assert canary_roles.count("user_b") == 1
+    assert canary_roles.count("admin") == 1
+    assert by_path["/admin/spa"]["verdict"] == "inconclusive"
+    assert by_path["/api/docs/{id}"]["verdict"] == "inconclusive"
+    assert res["summary"]["confirmed_vertical_privesc"] == 0
+    assert res["summary"]["confirmed_horizontal_idor"] == 0
+    assert res["routes_probed"] == 3
+
+
+def test_truncated_html_preview_does_not_suppress_real_exposure() -> None:
+    shared_prefix = "<!DOCTYPE html><html><head><title>App</title></head><body>" + ("x" * 3500)
+    canary_long = shared_prefix + "<!-- spa --></body></html>"
+    real_admin_long = shared_prefix + "<div>Secret Admin Data</div></body></html>"
+
+    def _transport(method, path, *, headers=None, cookies=None, json_body=None):
+        if path.startswith("/__shadowlens_nonexistent_"):
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": canary_long[:3500],
+            }
+        if path == "/admin/long":
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": real_admin_long[:3500],
+            }
+        if path == "/admin/short-truncated-flag":
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html"},
+                "body_preview": _SPA_INDEX_HTML,
+                "body_truncated": True,
+            }
+        if path == "/admin/short-content-length":
+            return {
+                "status_code": 200,
+                "headers": {"Content-Type": "text/html", "Content-Length": "9999"},
+                "body_preview": _SPA_INDEX_HTML,
+            }
+        if path == "/admin/gzip-spa":
+            return {
+                "status_code": 200,
+                "headers": {
+                    "Content-Type": "text/html",
+                    "Content-Encoding": "gzip",
+                    "Content-Length": "9999",
+                },
+                "body_preview": _SPA_INDEX_HTML,
+            }
+        return {"status_code": 404, "headers": {}, "body_preview": "not found"}
+
+    routes = [
+        {"method": "GET", "path": "/admin/long", "guard_status": "missing_guard"},
+        {"method": "GET", "path": "/admin/short-truncated-flag", "guard_status": "missing_guard"},
+        {"method": "GET", "path": "/admin/short-content-length", "guard_status": "missing_guard"},
+        {"method": "GET", "path": "/admin/gzip-spa", "guard_status": "missing_guard"},
+    ]
+    res = probe_live_authz_matrix(routes, _transport, MultiRoleSessionJar())
+    by_path = _index_by_path(res)
+    assert by_path["/admin/long"]["verdict"] == "confirmed_unauth_exposure"
+    assert by_path["/admin/short-truncated-flag"]["verdict"] == "confirmed_unauth_exposure"
+    assert by_path["/admin/short-content-length"]["verdict"] == "confirmed_unauth_exposure"
+    # Truncated canary is never cached, so gzip response is not falsely suppressed either.
+    assert by_path["/admin/gzip-spa"]["verdict"] == "confirmed_unauth_exposure"
+

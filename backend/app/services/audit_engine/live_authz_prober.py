@@ -693,6 +693,8 @@ def _normalize_response(raw: Any, duration_ms: int) -> dict[str, Any]:
             "headers": headers,
             "set_cookies": list(set_cookies),
             "body_preview": body_text[:_MAX_BODY_PREVIEW_CHARS],
+            "body_truncated": bool(raw.get("body_truncated"))
+            or len(body_text) > _MAX_BODY_PREVIEW_CHARS,
             "duration_ms": int(raw.get("duration_ms", duration_ms) or 0),
             "error": raw.get("error"),
         }
@@ -711,11 +713,13 @@ def _normalize_response(raw: Any, duration_ms: int) -> dict[str, Any]:
             if isinstance(content, bytes)
             else str(content)
         )
+    text_str = str(text or "")
     return {
         "status_code": int(status or 0),
         "headers": headers,
         "set_cookies": set_cookies,
-        "body_preview": str(text or "")[:_MAX_BODY_PREVIEW_CHARS],
+        "body_preview": text_str[:_MAX_BODY_PREVIEW_CHARS],
+        "body_truncated": len(text_str) > _MAX_BODY_PREVIEW_CHARS,
         "duration_ms": duration_ms,
         "error": None,
     }
@@ -779,6 +783,22 @@ def _header_lower(headers: Mapping[str, Any], name: str) -> str:
         if str(k).lower() == target:
             return str(v)
     return ""
+
+
+def _is_complete_body_preview(resp: Mapping[str, Any]) -> bool:
+    """Return False when body_preview may be truncated (unsafe for equality matching)."""
+    if resp.get("body_truncated"):
+        return False
+    body = str(resp.get("body_preview") or "")
+    if len(body) >= _MAX_BODY_PREVIEW_CHARS:
+        return False
+    headers = resp.get("headers") or {}
+    content_encoding = _header_lower(headers, "content-encoding").strip().lower()
+    if not content_encoding or content_encoding == "identity":
+        content_length_raw = _header_lower(headers, "content-length").strip()
+        if content_length_raw.isdigit() and int(content_length_raw) > len(body.encode("utf-8")):
+            return False
+    return True
 
 
 def _is_html_response(resp: Mapping[str, Any]) -> bool:
@@ -1116,25 +1136,26 @@ def probe_live_authz_matrix(
     skipped_routes: list[dict[str, Any]] = []
     inconclusive_routes: list[dict[str, Any]] = []
     routes_probed = 0
-    spa_fallback_body: str | None = None
-    spa_probe_done = False
+    spa_fallback_bodies: dict[str, str] = {}
+    spa_probe_done: set[str] = set()
 
-    def _matches_spa_fallback(resp: Mapping[str, Any]) -> bool:
-        nonlocal spa_fallback_body, spa_probe_done
+    def _matches_spa_fallback(resp: Mapping[str, Any], *, role: str = "unauth") -> bool:
         status = int(resp.get("status_code", 0) or 0)
         if not (200 <= status < 300) or not _is_html_response(resp):
             return False
-        if not spa_probe_done:
+        if not _is_complete_body_preview(resp):
+            return False
+        if role not in spa_probe_done:
             if not _is_accessible(resp):
                 return False
-            spa_probe_done = True
+            spa_probe_done.add(role)
             canary_path = f"/__shadowlens_nonexistent_{secrets.token_hex(3)}"
             canary_resp = _invoke_transport(
                 transport,
                 "GET",
                 canary_path,
-                headers={},
-                cookies={},
+                headers=jar.as_headers(role),
+                cookies=jar.as_cookies(role),
                 json_body=None,
             )
             canary_status = int(canary_resp.get("status_code", 0) or 0)
@@ -1142,13 +1163,15 @@ def probe_live_authz_matrix(
                 not canary_resp.get("error")
                 and 200 <= canary_status < 300
                 and _is_html_response(canary_resp)
+                and _is_complete_body_preview(canary_resp)
             ):
                 canon = _canonical_body(str(canary_resp.get("body_preview") or ""))
                 if canon:
-                    spa_fallback_body = canon
-        if spa_fallback_body is None:
+                    spa_fallback_bodies[role] = canon
+        baseline = spa_fallback_bodies.get(role)
+        if baseline is None:
             return False
-        return _canonical_body(str(resp.get("body_preview") or "")) == spa_fallback_body
+        return _canonical_body(str(resp.get("body_preview") or "")) == baseline
 
     for route in deduped_routes:
         raw_method = str(route.get("method") or "GET").strip().upper()
@@ -1243,7 +1266,7 @@ def probe_live_authz_matrix(
                 verdict = "inconclusive"
                 reason = "Root path responded 2xx without an auth expectation"
                 evidence = [steps["unauth"]]
-            elif _matches_spa_fallback(unauth_resp):
+            elif _matches_spa_fallback(unauth_resp, role="unauth"):
                 verdict = "inconclusive"
                 reason = "Response matched SPA HTML fallback returned for nonexistent path"
                 evidence = [steps["unauth"]]
@@ -1256,7 +1279,7 @@ def probe_live_authz_matrix(
         else:
             # Unauth did not get 2xx data; check vertical privesc, horizontal IDOR, and guarded proof.
             role_spa_fallback = {
-                r: _is_accessible(raw_resps[r]) and _matches_spa_fallback(raw_resps[r])
+                r: _is_accessible(raw_resps[r]) and _matches_spa_fallback(raw_resps[r], role=r)
                 for r in auth_roles
             }
             role_accessible = {

@@ -13,7 +13,7 @@ import re
 import stat
 import tempfile
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
@@ -227,6 +227,7 @@ class _RawRoute:
     router_var: str = ""
     raw_subpath: str = ""
     go_pkg_dir: str = ""
+    go_fn_kind: str = ""
     go_enclosing_fn: str = ""
     go_param_index: int = -1
 
@@ -253,15 +254,18 @@ class _GoGroupInfo:
     prefix: str
     guards: list[str] = field(default_factory=list)
     origin_param_index: int = -1
+    use_hooks: list[tuple[int, list[str]]] = field(default_factory=list)
 
 
 @dataclass
 class _GoGroupMountEdge:
     pkg_dir: str
+    callee_kind: str
     callee_name: str
     arg_index: int
     prefix: str = ""
     guards: list[str] = field(default_factory=list)
+    source_fn_kind: str = ""
     source_fn_name: str = ""
     source_param_index: int = -1
 
@@ -1717,6 +1721,35 @@ def _go_route_framework(sel: str, owner: str, *, is_echo_file: bool, is_gin_file
     return "echo" if is_echo_file or "echo" in owner.lower() else "chi"
 
 
+_GO_SCOPE_NODE_TYPES = frozenset(
+    {
+        "block",
+        "if_statement",
+        "for_statement",
+        "expression_switch_statement",
+        "type_switch_statement",
+        "expression_case",
+        "type_case",
+        "default_case",
+        "select_statement",
+        "communication_case",
+        "func_literal",
+    }
+)
+_GO_MAX_MOUNT_DEPTH = 3
+_GO_MAX_MOUNT_VARIANTS = 8
+
+
+def _go_visible_group_state(
+    scope: dict[str, _GoGroupInfo], var_name: str, at_line: int
+) -> tuple[str, list[str], int]:
+    info = scope.get(var_name)
+    if info is None:
+        return "", [], -1
+    hook_guards = [g for h_line, h_gs in info.use_hooks if h_line <= at_line for g in h_gs]
+    return info.prefix, _dedupe(info.guards + hook_guards), info.origin_param_index
+
+
 def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[_GoGroupMountEdge]]:
     parser = _get_ts_parser("go")
     if parser is None:
@@ -1764,79 +1797,108 @@ def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[
         body_n = fn_node.child_by_field_name("body")
         if body_n is None:
             continue
+        enclosing_kind = "method" if fn_node.type == "method_declaration" else "func"
         enclosing_fn = _node_text(name_n).strip() if name_n is not None else ""
         params = _go_fn_params(fn_node)
-        param_index_by_name = {p: idx for idx, p in enumerate(params) if p}
+        init_scope: dict[str, _GoGroupInfo] = {
+            p: _GoGroupInfo(prefix="", origin_param_index=idx) for idx, p in enumerate(params) if p
+        }
 
-        groups: dict[str, _GoGroupInfo] = {}
-        use_hooks: list[tuple[str, int, list[str]]] = []
-
-        def _visible_group_state(
-            var_name: str,
-            at_line: int,
+        def _visit(
+            node: Any,
+            scope: dict[str, _GoGroupInfo],
             *,
-            _groups: dict[str, _GoGroupInfo] = groups,
-            _use_hooks: list[tuple[str, int, list[str]]] = use_hooks,
-            _params: dict[str, int] = param_index_by_name,
-        ) -> tuple[str, list[str], int]:
-            hook_guards = [
-                g
-                for h_owner, h_line, h_gs in _use_hooks
-                if h_owner == var_name and h_line <= at_line
-                for g in h_gs
-            ]
-            if var_name in _groups:
-                info = _groups[var_name]
-                return info.prefix, _dedupe(info.guards + hook_guards), info.origin_param_index
-            if var_name in _params:
-                return "", _dedupe(hook_guards), _params[var_name]
-            return "", _dedupe(hook_guards), -1
+            _enclosing_kind: str = enclosing_kind,
+            _enclosing_fn: str = enclosing_fn,
+            _pkg_dir: str = pkg_dir,
+            _is_echo_file: bool = is_echo_file,
+            _is_gin_file: bool = is_gin_file,
+        ) -> None:
+            if node.type in _GO_SCOPE_NODE_TYPES:
+                inner_scope = dict(scope)
+                if node.type == "func_literal":
+                    for pname in _go_fn_params(node):
+                        if pname:
+                            inner_scope.pop(pname, None)
+                for child in node.named_children:
+                    _visit(child, inner_scope)
+                return
 
-        for node in _walk_ts(body_n):
+            if node.type == "var_spec":
+                for name_node in node.children_by_field_name("name"):
+                    scope.pop(_node_text(name_node).strip(), None)
+                for child in node.named_children:
+                    _visit(child, scope)
+                return
+
+            if node.type == "range_clause":
+                left = node.child_by_field_name("left")
+                if left is not None:
+                    for lhs_node in left.named_children:
+                        scope.pop(_node_text(lhs_node).strip(), None)
+                right = node.child_by_field_name("right")
+                if right is not None:
+                    _visit(right, scope)
+                return
+
             line = _node_line(node)
             if node.type == "short_var_declaration":
                 left = node.child_by_field_name("left")
                 right = node.child_by_field_name("right")
                 if left is None or right is None:
-                    continue
+                    return
                 call = next((c for c in right.named_children if c.type == "call_expression"), None)
-                if call is None:
-                    continue
-                fn = call.child_by_field_name("function")
-                if fn is None or fn.type != "selector_expression":
-                    continue
-                if _node_text(fn.child_by_field_name("field")) != "Group":
-                    continue
-                parent_var = _node_text(fn.child_by_field_name("operand")).strip()
-                args_n = call.child_by_field_name("arguments")
-                args = list(args_n.named_children) if args_n is not None else []
-                sub_prefix = _go_unquote(args[0]) or "" if args else ""
-                parent_prefix, parent_guards, parent_param_idx = _visible_group_state(
-                    parent_var, line
-                )
-                g_guards = list(parent_guards)
-                for a in args[1:]:
-                    ag, _ = _go_extract_guards(a)
-                    g_guards.extend(ag)
-                joined = _join_paths(parent_prefix, sub_prefix)
-                lhs_var = _node_text(left.named_children[0]).strip() if left.named_children else ""
-                if lhs_var:
-                    groups[lhs_var] = _GoGroupInfo(
-                        prefix="" if joined == "/" else joined,
-                        guards=_dedupe(g_guards),
-                        origin_param_index=parent_param_idx,
+                fn = call.child_by_field_name("function") if call is not None else None
+                if (
+                    call is not None
+                    and fn is not None
+                    and fn.type == "selector_expression"
+                    and _node_text(fn.child_by_field_name("field")) == "Group"
+                ):
+                    parent_var = _node_text(fn.child_by_field_name("operand")).strip()
+                    args_n = call.child_by_field_name("arguments")
+                    args = list(args_n.named_children) if args_n is not None else []
+                    sub_prefix = _go_unquote(args[0]) or "" if args else ""
+                    parent_prefix, parent_guards, parent_param_idx = _go_visible_group_state(
+                        scope, parent_var, line
                     )
-                continue
+                    g_guards = list(parent_guards)
+                    for a in args[1:]:
+                        ag, _ = _go_extract_guards(a)
+                        g_guards.extend(ag)
+                    joined = _join_paths(parent_prefix, sub_prefix)
+                    lhs_nodes = list(left.named_children)
+                    if lhs_nodes:
+                        lhs_var = _node_text(lhs_nodes[0]).strip()
+                        if lhs_var:
+                            scope[lhs_var] = _GoGroupInfo(
+                                prefix="" if joined == "/" else joined,
+                                guards=_dedupe(g_guards),
+                                origin_param_index=parent_param_idx,
+                            )
+                        for extra in lhs_nodes[1:]:
+                            scope.pop(_node_text(extra).strip(), None)
+                    return
+
+                _visit(right, scope)
+                for lhs_node in left.named_children:
+                    scope.pop(_node_text(lhs_node).strip(), None)
+                return
 
             if node.type != "call_expression":
-                continue
+                for child in node.named_children:
+                    _visit(child, scope)
+                return
+
             fn = node.child_by_field_name("function")
             if fn is None:
-                continue
+                return
             args_n = node.child_by_field_name("arguments")
             args = list(args_n.named_children) if args_n is not None else []
             if not args:
-                continue
+                for child in node.named_children:
+                    _visit(child, scope)
+                return
 
             if fn.type == "identifier":
                 callee_name = _node_text(fn).strip()
@@ -1844,28 +1906,34 @@ def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[
                     if arg.type != "identifier":
                         continue
                     arg_name = _node_text(arg).strip()
-                    if arg_name not in groups and arg_name not in param_index_by_name:
+                    if arg_name not in scope:
                         continue
-                    g_prefix, g_guards, origin_idx = _visible_group_state(arg_name, line)
+                    g_prefix, g_guards, origin_idx = _go_visible_group_state(scope, arg_name, line)
                     mount_edges.append(
                         _GoGroupMountEdge(
-                            pkg_dir=pkg_dir,
+                            pkg_dir=_pkg_dir,
+                            callee_kind="func",
                             callee_name=callee_name,
                             arg_index=idx,
                             prefix=g_prefix,
                             guards=g_guards,
-                            source_fn_name=enclosing_fn if origin_idx >= 0 else "",
+                            source_fn_kind=_enclosing_kind if origin_idx >= 0 else "",
+                            source_fn_name=_enclosing_fn if origin_idx >= 0 else "",
                             source_param_index=origin_idx,
                         )
                     )
-                continue
+                for a in args:
+                    _visit(a, scope)
+                return
 
             if fn.type != "selector_expression":
-                continue
+                for child in node.named_children:
+                    _visit(child, scope)
+                return
             owner_n = fn.child_by_field_name("operand")
             sel_n = fn.child_by_field_name("field")
             if owner_n is None or sel_n is None:
-                continue
+                return
             owner = _node_text(owner_n).strip()
             sel = _node_text(sel_n).strip()
 
@@ -1875,8 +1943,12 @@ def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[
                     ag, _ = _go_extract_guards(a)
                     gs.extend(ag)
                 if gs:
-                    use_hooks.append((owner, line, _dedupe(gs)))
-                continue
+                    info = scope.get(owner)
+                    if info is None:
+                        info = _GoGroupInfo(prefix="", origin_param_index=-1)
+                        scope[owner] = info
+                    info.use_hooks.append((line, _dedupe(gs)))
+                return
 
             inline_guards: list[str] = []
             # Chi r.With(authMw).Get("/x", handler)
@@ -1894,11 +1966,11 @@ def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[
             if sel in _GO_ROUTE_METHODS:
                 raw_p = _go_unquote(args[0])
                 is_dyn = raw_p is None
-                prefix, inherited, origin_idx = _visible_group_state(owner, line)
+                prefix, inherited, origin_idx = _go_visible_group_state(scope, owner, line)
                 full_p = "<dynamic>" if is_dyn else _join_paths(prefix, raw_p or "/")
                 method = "ANY" if sel == "Any" else sel.upper()
                 fw = _go_route_framework(
-                    sel, owner, is_echo_file=is_echo_file, is_gin_file=is_gin_file
+                    sel, owner, is_echo_file=_is_echo_file, is_gin_file=_is_gin_file
                 )
                 guards = list(inline_guards)
                 pub: list[str] = []
@@ -1940,8 +2012,9 @@ def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[
                         public_markers=pub,
                         has_input_validation=has_val,
                         is_dynamic=is_dyn,
-                        go_pkg_dir=pkg_dir if origin_idx >= 0 else "",
-                        go_enclosing_fn=enclosing_fn if origin_idx >= 0 else "",
+                        go_pkg_dir=_pkg_dir if origin_idx >= 0 else "",
+                        go_fn_kind=_enclosing_kind if origin_idx >= 0 else "",
+                        go_enclosing_fn=_enclosing_fn if origin_idx >= 0 else "",
                         go_param_index=origin_idx,
                     )
                 )
@@ -1996,20 +2069,26 @@ def _extract_go_routes(rel_path: str, text: str) -> tuple[list[_RawRoute], list[
                     if arg.type != "identifier":
                         continue
                     arg_name = _node_text(arg).strip()
-                    if arg_name not in groups and arg_name not in param_index_by_name:
+                    if arg_name not in scope:
                         continue
-                    g_prefix, g_guards, origin_idx = _visible_group_state(arg_name, line)
+                    g_prefix, g_guards, origin_idx = _go_visible_group_state(scope, arg_name, line)
                     mount_edges.append(
                         _GoGroupMountEdge(
-                            pkg_dir=pkg_dir,
+                            pkg_dir=_pkg_dir,
+                            callee_kind="method",
                             callee_name=sel,
                             arg_index=idx,
                             prefix=g_prefix,
                             guards=g_guards,
-                            source_fn_name=enclosing_fn if origin_idx >= 0 else "",
+                            source_fn_kind=_enclosing_kind if origin_idx >= 0 else "",
+                            source_fn_name=_enclosing_fn if origin_idx >= 0 else "",
                             source_param_index=origin_idx,
                         )
                     )
+                for a in args:
+                    _visit(a, scope)
+
+        _visit(body_n, init_scope)
 
     return routes, mount_edges
 
@@ -2020,43 +2099,106 @@ def _apply_go_group_mounts(
 ) -> None:
     if not edges:
         return
-    edge_by_target: dict[tuple[str, str, int], _GoGroupMountEdge] = {}
+    edges_by_target: dict[tuple[str, str, str, int], list[_GoGroupMountEdge]] = {}
+    seen_edges: dict[tuple[str, str, str, int], set[tuple[Any, ...]]] = {}
     for edge in edges:
-        edge_by_target.setdefault((edge.pkg_dir, edge.callee_name, edge.arg_index), edge)
+        key = (edge.pkg_dir, edge.callee_kind, edge.callee_name, edge.arg_index)
+        sig = (
+            edge.prefix,
+            tuple(sorted(_dedupe(edge.guards))),
+            edge.source_fn_kind,
+            edge.source_fn_name,
+            edge.source_param_index,
+        )
+        bucket = seen_edges.setdefault(key, set())
+        if sig not in bucket:
+            bucket.add(sig)
+            edges_by_target.setdefault(key, []).append(edge)
 
-    def _resolve_chain(pkg_dir: str, fn_name: str, param_index: int) -> tuple[str, list[str]]:
-        prefix_parts: list[str] = []
-        guards: list[str] = []
-        cur = (pkg_dir, fn_name, param_index)
-        seen: set[tuple[str, str, int]] = set()
-        for _ in range(3):
-            if cur in seen:
-                break
-            seen.add(cur)
-            edge = edge_by_target.get(cur)
-            if edge is None:
-                break
-            if edge.prefix:
-                prefix_parts.append(edge.prefix)
-            if edge.guards:
-                guards.extend(edge.guards)
-            if not edge.source_fn_name or edge.source_param_index < 0:
-                break
-            cur = (edge.pkg_dir, edge.source_fn_name, edge.source_param_index)
-        prefix_parts.reverse()
-        full_prefix = ""
-        for part in prefix_parts:
-            full_prefix = _join_paths(full_prefix, part)
-        return ("" if full_prefix == "/" else full_prefix), _dedupe(guards)
+    def _resolve_chains(
+        pkg_dir: str, fn_kind: str, fn_name: str, param_index: int
+    ) -> list[tuple[str, list[str]]]:
+        results: list[tuple[str, list[str]]] = []
+        seen_results: set[tuple[str, tuple[str, ...]]] = set()
 
+        def _record(prefix: str, guards: list[str]) -> None:
+            norm_prefix = "" if prefix == "/" else prefix
+            deduped_guards = _dedupe(guards)
+            sig = (norm_prefix, tuple(sorted(deduped_guards)))
+            if sig not in seen_results and len(results) < _GO_MAX_MOUNT_VARIANTS:
+                seen_results.add(sig)
+                results.append((norm_prefix, deduped_guards))
+
+        def _dfs(
+            cur: tuple[str, str, str, int],
+            acc_prefix: str,
+            acc_guards: list[str],
+            depth: int,
+            path_seen: frozenset[tuple[str, str, str, int]],
+        ) -> None:
+            if len(results) >= _GO_MAX_MOUNT_VARIANTS:
+                return
+            incoming = edges_by_target.get(cur)
+            if not incoming or depth >= _GO_MAX_MOUNT_DEPTH:
+                if depth > 0:
+                    _record(acc_prefix, acc_guards)
+                return
+            for edge in incoming:
+                if len(results) >= _GO_MAX_MOUNT_VARIANTS:
+                    return
+                next_prefix = _join_paths(edge.prefix, acc_prefix) if edge.prefix else acc_prefix
+                next_guards = _dedupe(edge.guards + acc_guards) if edge.guards else acc_guards
+                if not edge.source_fn_name or edge.source_param_index < 0:
+                    _record(next_prefix, next_guards)
+                    continue
+                next_cur = (
+                    edge.pkg_dir,
+                    edge.source_fn_kind,
+                    edge.source_fn_name,
+                    edge.source_param_index,
+                )
+                if next_cur in path_seen:
+                    _record(next_prefix, next_guards)
+                    continue
+                _dfs(
+                    next_cur,
+                    next_prefix,
+                    next_guards,
+                    depth + 1,
+                    path_seen | {next_cur},
+                )
+
+        start = (pkg_dir, fn_kind, fn_name, param_index)
+        _dfs(start, "", [], 0, frozenset({start}))
+        return results
+
+    expanded: list[_RawRoute] = []
+    seen_route_keys: set[tuple[str, str, str, int, tuple[str, ...]]] = set()
     for r in routes:
         if not r.go_enclosing_fn or r.go_param_index < 0:
+            expanded.append(r)
             continue
-        inc_prefix, inc_guards = _resolve_chain(r.go_pkg_dir, r.go_enclosing_fn, r.go_param_index)
-        if inc_prefix and not r.is_dynamic:
-            r.path = _join_paths(inc_prefix, r.path)
-        if inc_guards:
-            r.inherited_guards = _dedupe(inc_guards + r.inherited_guards)
+        variants = _resolve_chains(r.go_pkg_dir, r.go_fn_kind, r.go_enclosing_fn, r.go_param_index)
+        if not variants:
+            expanded.append(r)
+            continue
+        for inc_prefix, inc_guards in variants:
+            full_path = _join_paths(inc_prefix, r.path) if (inc_prefix and not r.is_dynamic) else r.path
+            merged_guards = _dedupe(inc_guards + r.inherited_guards)
+            rkey = (full_path, r.method, r.file_path, r.line, tuple(sorted(merged_guards)))
+            if rkey in seen_route_keys:
+                continue
+            seen_route_keys.add(rkey)
+            expanded.append(
+                replace(
+                    r,
+                    path=full_path,
+                    direct_guards=list(r.direct_guards),
+                    inherited_guards=merged_guards,
+                    public_markers=list(r.public_markers),
+                )
+            )
+    routes[:] = expanded
 
 
 # ---------------------------------------------------------------------------
