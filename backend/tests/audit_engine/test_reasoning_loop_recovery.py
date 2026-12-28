@@ -132,6 +132,8 @@ def test_is_context_poisoning_error_controls():
     assert is_context_poisoning_error("the whole output spent on reasoning")
     assert is_context_poisoning_error("Model returned an empty final answer")
     assert is_context_poisoning_error("Incomplete model turn (length)")
+    assert is_context_poisoning_error("Agent stalled on repeated tool calls")
+    assert is_context_poisoning_error("Agent stalled on redundant read-only tool calls")
 
     assert not is_context_poisoning_error("等待模型输出超时")
     assert not is_context_poisoning_error("HTTP 403 Forbidden")
@@ -563,25 +565,47 @@ async def test_resume_from_stalled_checkpoint_bumps_temperature_and_keeps_histor
         [
             {"kind": "done", "artifact": _critic_artifact("f-1")},
             {"kind": "done", "artifact": _critic_artifact("f-1")},
+            {"kind": "done", "artifact": _critic_artifact("f-1")},
         ]
     )
     orch = await _setup_orchestrator(tmp_path, llm, automatic_resume=False)
     try:
+        # Empty submitted_artifacts -> resets poisoned history via execute_fresh_depoisoned
         orch.config = orch.config.model_copy(update={"audit_temperature": 0.0})
-        ckpt = _poisoned_checkpoint(orch.config.task_id, "Agent stalled on repeated tool calls")
+        ckpt_empty = _poisoned_checkpoint(orch.config.task_id, "Agent stalled on repeated tool calls")
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 stalled empty artifacts",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt_empty,
+        )
+        assert len(llm.calls) == 1
+        assert llm.calls[0]["temperature"] == 0.15
+        assert llm.calls[0]["reasoning_effort"] == "low"
+        rendered_empty = json.dumps(llm.calls[0]["messages"], ensure_ascii=False)
+        assert "POISONED_TURN_14_LOOP" not in rendered_empty
+        assert "系统恢复提示" in rendered_empty
+
+        # Non-empty submitted_artifacts -> preserves history and bumps temperature
+        ckpt_with_art = _poisoned_checkpoint(
+            orch.config.task_id, "Agent stalled on repeated tool calls"
+        )
+        ckpt_with_art["state"]["submitted_artifacts"] = [{"artifact_type": "finding", "finding_id": "f-0"}]
         await orch._agent(
             ModelRole.CRITIC,
             "Review f-1 stalled zero temp",
             prompts.CRITIC_SYSTEM_PROMPT,
             {"finding_id": "f-1"},
             finding_ids=("f-1",),
-            resume_checkpoint=ckpt,
+            resume_checkpoint=ckpt_with_art,
         )
-        assert len(llm.calls) == 1
-        assert llm.calls[0]["temperature"] == 0.15
-        rendered = json.dumps(llm.calls[0]["messages"], ensure_ascii=False)
-        assert "POISONED_TURN_14_LOOP" in rendered
-        assert "stalled on repeated identical tool calls" in rendered
+        assert len(llm.calls) == 2
+        assert llm.calls[1]["temperature"] == 0.15
+        rendered_kept = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+        assert "POISONED_TURN_14_LOOP" in rendered_kept
+        assert "stalled on repeated identical tool calls" in rendered_kept
 
         orch.config = orch.config.model_copy(update={"audit_temperature": 0.1})
         await orch._agent(
@@ -590,10 +614,10 @@ async def test_resume_from_stalled_checkpoint_bumps_temperature_and_keeps_histor
             prompts.CRITIC_SYSTEM_PROMPT,
             {"finding_id": "f-1"},
             finding_ids=("f-1",),
-            resume_checkpoint=ckpt,
+            resume_checkpoint=ckpt_with_art,
         )
-        assert len(llm.calls) == 2
-        assert llm.calls[1]["temperature"] == 0.25
+        assert len(llm.calls) == 3
+        assert llm.calls[2]["temperature"] == 0.25
         assert orch.nodes["critic-84"].status == "completed"
     finally:
         orch.index.close()

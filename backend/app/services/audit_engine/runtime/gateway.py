@@ -107,7 +107,8 @@ _CONTEXT_POISONING_ERROR_RE = re.compile(
     r"推理陷入(?:复读|了)循环|重复同一段|停止循环的回复|"
     r"repetitive\s+reasoning|reasoning\s+loop|looping\s+response|"
     r"全部消耗在推理过程|whole\s+output\s+spent\s+on\s+reasoning|"
-    r"empty\s+reply|Model returned an empty final answer|Incomplete model turn \(length\)",
+    r"empty\s+reply|Model returned an empty final answer|Incomplete model turn \(length\)|"
+    r"Agent stalled on repeated tool calls|Agent stalled on redundant read-only tool calls",
     re.IGNORECASE,
 )
 
