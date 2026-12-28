@@ -23,6 +23,21 @@ _REASONING_TRUNCATION_NUDGE = (
     "Reasoning hit the single-turn output limit. Do not deliberate further; "
     "emit your final tool call immediately."
 )
+_REASONING_LOOP_NUDGE = (
+    "Your previous reasoning entered a repetition loop and was aborted by the gateway. "
+    "Keep reasoning brief without repeating yourself, and emit your next tool call or "
+    "final submission immediately."
+)
+_REASONING_LOOP_MARKERS = (
+    "reasoning_loop",
+    "reasoning loop",
+    "repetitive reasoning",
+    "looping response",
+    "推理陷入",
+    "复读循环",
+    "重复同一段",
+    "停止循环的回复",
+)
 
 
 def _is_reasoning_only_truncation(chunk: dict) -> bool:
@@ -33,7 +48,16 @@ def _is_reasoning_only_truncation(chunk: dict) -> bool:
     )
 
 
-def _is_reasoning_exhaustion_error(message: str) -> bool:
+def _is_reasoning_loop_error(error_type: str | None, raw_err: str, message: str) -> bool:
+    if error_type == "reasoning_loop":
+        return True
+    haystack = f"{raw_err}\n{message}".lower()
+    return any(marker in haystack for marker in _REASONING_LOOP_MARKERS)
+
+
+def _is_reasoning_exhaustion_error(message: str, error_type: str | None = None) -> bool:
+    if error_type == "empty_reasoning_reply":
+        return True
     low = (message or "").lower()
     if not low:
         return False
@@ -55,6 +79,7 @@ class AgentConfig(BaseModel):
     stall_limit: int = Field(3, ge=1)
     require_terminal_tool: bool = False
     temperature: float | None = None
+    reasoning_effort: str | None = None
     max_tokens: int | None = Field(None, ge=1)
     tool_memo: Any | None = None
 
@@ -597,19 +622,32 @@ class AgentRunner:
             await self.context.compact(model=model, tools=schemas)
             if cancel.is_set():
                 return "cancelled"
+            retry_nudge: str | None = None
+            retry_temp: float | None = None
             for attempt in range(2):
                 stream_kwargs: dict[str, Any] = {}
                 if state.text_nudges > 0 and schemas:
                     stream_kwargs["tool_choice"] = "required"
-                if attempt == 1:
-                    stream_kwargs["reasoning_effort"] = "low"
+                effective_effort = "low" if attempt == 1 else self.config.reasoning_effort
+                if effective_effort is not None:
+                    stream_kwargs["reasoning_effort"] = effective_effort
+                effective_temp = (
+                    retry_temp
+                    if attempt == 1 and retry_temp is not None
+                    else self.config.temperature
+                )
+                request_messages = (
+                    [*self.context.messages, {"role": "user", "content": retry_nudge}]
+                    if attempt == 1 and retry_nudge
+                    else self.context.messages
+                )
                 retry_low_effort = False
                 stream = self.gateway.stream(
                     self.config.role,
                     self.config.agent_id,
-                    self.context.messages,
+                    request_messages,
                     tools=schemas,
-                    temperature=self.config.temperature,
+                    temperature=effective_temp,
                     max_tokens=self.config.max_tokens,
                     **stream_kwargs,
                 )
@@ -628,24 +666,36 @@ class AgentRunner:
                                 or "Model request failed"
                             )
                             raw_err = str(chunk.get("error") or "")
-                            if attempt == 0 and (
-                                _is_reasoning_exhaustion_error(raw_err)
-                                or _is_reasoning_exhaustion_error(message)
-                            ):
-                                self.gateway.budget.check()
-                                await self._emit(
-                                    "warning",
-                                    "Reasoning hit the single-turn output limit; retrying with low effort",
-                                )
-                                self.context.messages.append(
-                                    {
-                                        "role": "user",
-                                        "content": _REASONING_TRUNCATION_NUDGE,
-                                    }
-                                )
-                                retry_low_effort = True
-                                break
-                            if chunk.get("error_type") in {
+                            error_type = chunk.get("error_type")
+                            if attempt == 0:
+                                is_loop = _is_reasoning_loop_error(error_type, raw_err, message)
+                                is_exhaustion = _is_reasoning_exhaustion_error(
+                                    raw_err, error_type
+                                ) or _is_reasoning_exhaustion_error(message, error_type)
+                                if is_loop or is_exhaustion:
+                                    self.gateway.budget.check()
+                                    if is_loop:
+                                        base_temp = (
+                                            self.config.temperature
+                                            if self.config.temperature is not None
+                                            else 0.1
+                                        )
+                                        retry_temp = round(min(0.7, base_temp + 0.2), 2)
+                                        retry_nudge = _REASONING_LOOP_NUDGE
+                                        await self._emit(
+                                            "warning",
+                                            "Model reasoning entered a repetition loop; retrying turn with low reasoning effort and temperature jitter",
+                                        )
+                                    else:
+                                        retry_temp = None
+                                        retry_nudge = _REASONING_TRUNCATION_NUDGE
+                                        await self._emit(
+                                            "warning",
+                                            "Reasoning hit the single-turn output limit; retrying with low effort",
+                                        )
+                                    retry_low_effort = True
+                                    break
+                            if error_type in {
                                 "authentication",
                                 "quota_exceeded",
                                 "configuration",
@@ -667,12 +717,8 @@ class AgentRunner:
                                     "warning",
                                     "Reasoning hit the single-turn output limit; retrying with low effort",
                                 )
-                                self.context.messages.append(
-                                    {
-                                        "role": "user",
-                                        "content": _REASONING_TRUNCATION_NUDGE,
-                                    }
-                                )
+                                retry_temp = None
+                                retry_nudge = _REASONING_TRUNCATION_NUDGE
                                 retry_low_effort = True
                                 break
                             self._accept_turn(chunk)

@@ -766,6 +766,25 @@ def _is_recoverable_ephemeral_sandbox_checkpoint(checkpoint: dict | None) -> boo
     return False
 
 
+_MAX_POISONING_IN_NODE_RETRIES = 2
+_MAX_POISONING_TOTAL_RETRIES = 3
+
+
+def _is_recoverable_poisoning_checkpoint(checkpoint: dict | None) -> bool:
+    if not isinstance(checkpoint, dict) or checkpoint.get("status") != "failed":
+        return False
+    state = checkpoint.get("state")
+    if not isinstance(state, dict):
+        return False
+    if not state.get("retryable", True) or state.get("in_flight_write"):
+        return False
+    if state.get("submitted_artifacts"):
+        return False
+    if int(checkpoint.get("auto_retry_count") or 0) >= _MAX_POISONING_TOTAL_RETRIES:
+        return False
+    return is_context_poisoning_error(state.get("error"))
+
+
 class AuditOrchestrator:
     def __init__(
         self,
@@ -3036,6 +3055,10 @@ class AuditOrchestrator:
         if previous and previous.parent_agent_id in self.nodes:
             parent = previous.parent_agent_id
         ephemeral_sandbox_resume = _is_recoverable_ephemeral_sandbox_checkpoint(resume_checkpoint)
+        poisoning_auto_resume = (
+            self.config.max_auto_retries >= 1
+            and _is_recoverable_poisoning_checkpoint(resume_checkpoint)
+        )
         if resume_checkpoint and self.config.automatic_resume:
             prior_status = resume_checkpoint.get("status")
             if prior_status == "budget_exhausted":
@@ -3043,6 +3066,7 @@ class AuditOrchestrator:
                 return
             if (
                 not ephemeral_sandbox_resume
+                and not poisoning_auto_resume
                 and prior_status in {"failed", "max_iterations"}
                 and (
                     resume_checkpoint.get("auto_retry_count")
@@ -3114,10 +3138,13 @@ class AuditOrchestrator:
             ctx, slice_, list(finding_ids), self.config.verification_level == "sandbox", context
         )
         attempt = 0
-        if resume_checkpoint and self.config.automatic_resume and not ephemeral_sandbox_resume:
-            attempt = int(resume_checkpoint.get("auto_retry_count", 0))
-            if resume_checkpoint.get("status") in {"failed", "max_iterations"}:
-                attempt = 1
+        if resume_checkpoint and self.config.automatic_resume:
+            if poisoning_auto_resume:
+                attempt = int(resume_checkpoint.get("auto_retry_count") or 0)
+            elif not ephemeral_sandbox_resume:
+                attempt = int(resume_checkpoint.get("auto_retry_count", 0))
+                if resume_checkpoint.get("status") in {"failed", "max_iterations"}:
+                    attempt = 1
         last_point = None
         write_action = None
 
@@ -3312,7 +3339,7 @@ class AuditOrchestrator:
                 pending_tools=legacy_tools,
             )
 
-        async def execute_fresh_depoisoned(prior_error: str):
+        async def execute_fresh_depoisoned(prior_error: str, *, retry_step: int = 1):
             nonlocal runner
             fresh_context = ContextManager(
                 system_prompt,
@@ -3343,7 +3370,7 @@ class AuditOrchestrator:
             base_temp = (
                 self.config.audit_temperature if self.config.audit_temperature is not None else 0.1
             )
-            retry_temp = round(min(0.6, base_temp + 0.15), 2)
+            retry_temp = round(min(0.7, base_temp + 0.15 * max(1, retry_step)), 2)
             runner = AgentRunner(
                 AgentConfig(
                     agent_id=agent_id,
@@ -3356,6 +3383,7 @@ class AuditOrchestrator:
                     timeout_seconds=self.config.agent_timeout_seconds,
                     require_terminal_tool=True,
                     temperature=retry_temp,
+                    reasoning_effort="low",
                     tool_memo=self.tool_memo,
                 ),
                 active_gateway,
@@ -3382,12 +3410,17 @@ class AuditOrchestrator:
                 and not resume_state.get("in_flight_write")
                 and not resume_state.get("submitted_artifacts")
             ):
+                if self.config.automatic_resume and poisoning_auto_resume:
+                    attempt = min(_MAX_POISONING_TOTAL_RETRIES, attempt + 1)
+                    retry_step = max(1, attempt)
+                else:
+                    retry_step = 1
                 await self._warn(
                     f"{name}: 检测到上次检查点因推理循环/空回复中断，已丢弃脏上下文并微调温度干净重跑"
                     if is_chinese_output(self.config.output_language)
                     else f"{name}: Previous checkpoint failed with reasoning loop/empty reply; resetting context with bumped temperature"
                 )
-                result = await execute_fresh_depoisoned(resume_error)
+                result = await execute_fresh_depoisoned(resume_error, retry_step=retry_step)
             else:
                 result = await execute(
                     resume_checkpoint, manual_resume=not self.config.automatic_resume
@@ -3399,11 +3432,11 @@ class AuditOrchestrator:
                 self.config.automatic_resume
                 and resume_checkpoint
                 and resume_checkpoint.get("status") in {"failed", "max_iterations"}
+                and not poisoning_auto_resume
             ):
                 attempt = 0
-            if (
+            while (
                 result.status in {"failed", "max_iterations"}
-                and not attempt
                 and self.config.max_auto_retries >= 1
                 and not self.cancel.is_set()
                 and self.gateway.fatal_error is None
@@ -3413,21 +3446,24 @@ class AuditOrchestrator:
                 and state.get("retryable", True)
                 and is_recoverable_error(result.error or "")
             ):
-                attempt = 1
                 depoison_retry = (
                     result.status == "failed"
                     and is_context_poisoning_error(result.error)
                     and not state.get("submitted_artifacts")
                 )
+                retry_limit = _MAX_POISONING_IN_NODE_RETRIES if depoison_retry else 1
+                if attempt >= retry_limit:
+                    break
+                attempt += 1
                 await save({**checkpoint, "auto_retry_count": attempt})
                 await self._warn(
                     (
-                        f"{name}: 检测到模型推理循环/空回复 ({result.error})，正在清空脏上下文并微调温度重试 (1/1)"
+                        f"{name}: 检测到模型推理循环/空回复 ({result.error})，正在清空脏上下文并切换低推理模式+微调温度重试 ({attempt}/{retry_limit})"
                         if is_chinese_output(self.config.output_language)
-                        else f"{name}: Repetitive reasoning/empty reply ({result.error}); resetting context with bumped temperature (1/1)"
+                        else f"{name}: Repetitive reasoning/empty reply ({result.error}); resetting context with low reasoning effort and bumped temperature ({attempt}/{retry_limit})"
                     )
                     if depoison_retry
-                    else f"{name}: 执行中断 ({result.error or result.status})，正在从检查点自动断点重试 (1/1)"
+                    else f"{name}: 执行中断 ({result.error or result.status})，正在从检查点自动断点重试 ({attempt}/{retry_limit})"
                 )
                 if (
                     self.config.auto_retry_backoff_seconds > 0
@@ -3443,10 +3479,13 @@ class AuditOrchestrator:
                     node.status, node.result_summary = "cancelled", "Interrupted"
                     raise asyncio.CancelledError
                 result = (
-                    await execute_fresh_depoisoned(result.error or "")
+                    await execute_fresh_depoisoned(result.error or "", retry_step=attempt)
                     if depoison_retry
                     else await execute(checkpoint)
                 )
+                checkpoint = result.checkpoint
+                await save(checkpoint)
+                state = checkpoint["state"]
             node.status = result.status
             node.result_summary = result.error or result.final_text
             if node.status == "max_iterations" and not (node.result_summary or "").strip():

@@ -157,6 +157,7 @@ class _RecordingCriticLLM:
                 "messages": list(messages),
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "reasoning_effort": extra.get("reasoning_effort"),
             }
         )
         action = self._script.pop(0)
@@ -176,8 +177,11 @@ class _RecordingCriticLLM:
                     "id": f"call-{len(self.calls)}",
                     "type": "function",
                     "function": {
-                        "name": "submit_artifact",
-                        "arguments": json.dumps(action["artifact"], ensure_ascii=False),
+                        "name": action.get("tool_name", "submit_artifact"),
+                        "arguments": json.dumps(
+                            action.get("arguments", action.get("artifact", {})),
+                            ensure_ascii=False,
+                        ),
                     },
                 }
             ],
@@ -302,13 +306,22 @@ def _poisoned_checkpoint(task_id: str, error_text: str, status: str = "failed") 
     }
 
 
-async def test_in_node_retry_depoisons_context_and_bumps_temperature(tmp_path: Path):
+async def test_in_turn_loop_recovery_preserves_context_with_low_effort_and_jitter(tmp_path: Path):
+    loop_msg = (
+        "模型推理陷入复读循环被网关中止：这条回复已停止：模型的推理陷入了循环，"
+        "重复同一段 9 行 (502: you can retry your request)"
+    )
     llm = _RecordingCriticLLM(
         [
             {
+                "kind": "done",
+                "tool_name": "read_code",
+                "arguments": {"file_path": "app.py", "start_line": 1, "end_line": 2},
+            },
+            {
                 "kind": "error",
                 "error_type": "reasoning_loop",
-                "message": "模型推理陷入复读循环被网关中止：重复同一段 9 行",
+                "message": loop_msg,
             },
             {"kind": "done", "artifact": _critic_artifact("f-1")},
         ]
@@ -322,14 +335,177 @@ async def test_in_node_retry_depoisons_context_and_bumps_temperature(tmp_path: P
             {"finding_id": "f-1"},
             finding_ids=("f-1",),
         )
-        assert len(llm.calls) == 2
+        assert len(llm.calls) == 3
+        assert llm.calls[1]["temperature"] == 0.1
+        assert llm.calls[1]["reasoning_effort"] is None
+        assert llm.calls[2]["temperature"] == 0.3
+        assert llm.calls[2]["reasoning_effort"] == "low"
+        retry_rendered = json.dumps(llm.calls[2]["messages"], ensure_ascii=False)
+        assert "return eval(x)" in retry_rendered
+        assert "repetition loop" in llm.calls[2]["messages"][-1]["content"]
+        assert "系统恢复提示" not in retry_rendered
+        assert orch.nodes["critic-1"].status == "completed"
+    finally:
+        orch.index.close()
+
+
+async def test_in_node_retry_depoisons_context_and_bumps_temperature(tmp_path: Path):
+    loop_err = {
+        "kind": "error",
+        "error_type": "reasoning_loop",
+        "message": "模型推理陷入复读循环被网关中止：重复同一段 9 行",
+    }
+    llm = _RecordingCriticLLM(
+        [
+            loop_err,
+            loop_err,
+            {"kind": "done", "artifact": _critic_artifact("f-1")},
+        ]
+    )
+    orch = await _setup_orchestrator(tmp_path, llm)
+    try:
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+        )
+        assert len(llm.calls) == 3
         assert llm.calls[0]["temperature"] == 0.1
-        assert llm.calls[1]["temperature"] == 0.25
-        retry_msgs = llm.calls[1]["messages"]
+        assert llm.calls[0]["reasoning_effort"] is None
+        assert llm.calls[1]["temperature"] == 0.3
+        assert llm.calls[1]["reasoning_effort"] == "low"
+        assert llm.calls[2]["temperature"] == 0.25
+        assert llm.calls[2]["reasoning_effort"] == "low"
+        retry_msgs = llm.calls[2]["messages"]
         assert len(retry_msgs) == 3
         assert "系统恢复提示" in retry_msgs[-1]["content"]
         assert orch.nodes["critic-1"].status == "completed"
         assert any("清空脏上下文" in w for w in orch.warnings)
+    finally:
+        orch.index.close()
+
+
+async def test_in_node_poisoning_retry_escalates_second_depoisoned_attempt(tmp_path: Path):
+    loop_err = {
+        "kind": "error",
+        "error_type": "reasoning_loop",
+        "message": "模型推理陷入复读循环被网关中止：重复同一段 9 行",
+    }
+    llm = _RecordingCriticLLM(
+        [
+            loop_err,
+            loop_err,
+            loop_err,
+            loop_err,
+            {"kind": "done", "artifact": _critic_artifact("f-1")},
+        ]
+    )
+    orch = await _setup_orchestrator(tmp_path, llm)
+    try:
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+        )
+        assert len(llm.calls) == 5
+        assert llm.calls[2]["temperature"] == 0.25
+        assert llm.calls[2]["reasoning_effort"] == "low"
+        assert llm.calls[4]["temperature"] == 0.4
+        assert llm.calls[4]["reasoning_effort"] == "low"
+        assert orch.nodes["critic-1"].status == "completed"
+        assert any("(2/2)" in w for w in orch.warnings)
+    finally:
+        orch.index.close()
+
+
+async def test_automatic_resume_retries_poisoning_checkpoint_up_to_cap(tmp_path: Path):
+    llm = _RecordingCriticLLM([{"kind": "done", "artifact": _critic_artifact("f-1")}])
+    orch = await _setup_orchestrator(tmp_path, llm, automatic_resume=True)
+    try:
+        ckpt_count_2 = {
+            **_poisoned_checkpoint(orch.config.task_id, "模型推理陷入复读循环被网关中止"),
+            "auto_retry_count": 2,
+        }
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt_count_2,
+        )
+        assert len(llm.calls) == 1
+        assert llm.calls[0]["reasoning_effort"] == "low"
+        assert llm.calls[0]["temperature"] == 0.55
+        assert orch.nodes["critic-84"].status == "completed"
+
+        ckpt_count_3 = {
+            **_poisoned_checkpoint(orch.config.task_id, "模型推理陷入复读循环被网关中止"),
+            "auto_retry_count": 3,
+        }
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 capped",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt_count_3,
+        )
+        assert len(llm.calls) == 1
+        assert orch.partial is True
+
+        orch.partial = False
+        ckpt_timeout = {
+            **_poisoned_checkpoint(orch.config.task_id, "等待模型输出超时"),
+            "auto_retry_count": 1,
+        }
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 timeout",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt_timeout,
+        )
+        assert len(llm.calls) == 1
+        assert orch.partial is True
+
+        orch.partial = False
+        ckpt_non_retryable = _poisoned_checkpoint(
+            orch.config.task_id, "模型推理陷入复读循环被网关中止"
+        )
+        ckpt_non_retryable["state"]["retryable"] = False
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 non-retryable",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt_non_retryable,
+        )
+        assert len(llm.calls) == 1
+        assert orch.partial is True
+
+        orch.partial = False
+        orch.config = orch.config.model_copy(update={"max_auto_retries": 0})
+        ckpt_retries_disabled = {
+            **_poisoned_checkpoint(orch.config.task_id, "模型推理陷入复读循环被网关中止"),
+            "auto_retry_count": 1,
+        }
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 retries disabled",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt_retries_disabled,
+        )
+        assert len(llm.calls) == 1
+        assert orch.partial is True
     finally:
         orch.index.close()
 
@@ -348,6 +524,7 @@ async def test_manual_resume_from_poisoned_checkpoint_resets_context(tmp_path: P
             resume_checkpoint=ckpt,
         )
         assert len(llm.calls) == 1
+        assert llm.calls[0]["reasoning_effort"] == "low"
         assert llm.calls[0]["temperature"] == 0.25
         rendered = json.dumps(llm.calls[0]["messages"], ensure_ascii=False)
         assert "POISONED_TURN_14_LOOP" not in rendered

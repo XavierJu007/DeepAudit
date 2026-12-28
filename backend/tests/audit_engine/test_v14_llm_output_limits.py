@@ -524,3 +524,94 @@ def test_litellm_adapter_preserves_reasoning_effort_on_openai_compatible():
     )
     assert openai_kwargs["reasoning_effort"] == "low"
     assert "allowed_openai_params" not in openai_kwargs
+
+    openai_relay_adapter = LiteLLMAdapter(
+        LLMConfig(
+            LLMProvider.OPENAI,
+            "k",
+            "nvidia-spark/qwen4-35b-a3b",
+            base_url="https://relay.example.invalid/v1",
+            max_tokens=262144,
+        )
+    )
+    openai_relay_kwargs = openai_relay_adapter._request_kwargs(
+        LLMRequest([LLMMessage("user", "hi")], reasoning_effort="low")
+    )
+    assert openai_relay_kwargs["reasoning_effort"] == "low"
+    assert openai_relay_kwargs["allowed_openai_params"] == ["reasoning_effort"]
+
+
+async def test_loop_recovers_in_turn_on_reasoning_loop_without_polluting_context():
+    from pydantic import BaseModel
+
+    from app.services.audit_engine.runtime import BaseAuditTool, ToolExecutionResult
+
+    class EmptyArgs(BaseModel):
+        pass
+
+    class PingTool(BaseAuditTool[EmptyArgs]):
+        name = "ping"
+        description = "ping"
+        args_model = EmptyArgs
+        read_only = True
+
+        async def execute(self, _args):
+            return ToolExecutionResult(content="PRIOR_TOOL_OUTPUT")
+
+    loop_msg = (
+        "模型推理陷入复读循环被网关中止：这条回复已停止：模型的推理陷入了循环，"
+        "重复同一段 9 行 (502: you can retry your request)"
+    )
+    svc = _ScriptedStreamService(
+        {
+            "type": "done",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+            ],
+            "finish_reason": "tool_calls",
+        },
+        {
+            "type": "error",
+            "error_type": "reasoning_loop",
+            "error": loop_msg,
+            "user_message": loop_msg,
+        },
+        {
+            "type": "done",
+            "content": "Recovered from loop.",
+            "tool_calls": [],
+            "finish_reason": "stop",
+        },
+    )
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    runner = AgentRunner(
+        _agent_cfg(temperature=0.1),
+        LLMGateway(svc),
+        TaskEventBus("t-v14", sink=sink),
+        [PingTool()],
+    )
+    result = await runner.run("Start")
+
+    assert result.status == "completed"
+    assert result.final_text == "Recovered from loop."
+    assert len(svc.calls) == 3
+    assert svc.calls[1]["temperature"] == 0.1
+    assert "reasoning_effort" not in svc.calls[1]
+    assert svc.calls[2]["temperature"] == 0.3
+    assert svc.calls[2]["reasoning_effort"] == "low"
+    assert any(
+        m.get("role") == "tool" and "PRIOR_TOOL_OUTPUT" in str(m.get("content"))
+        for m in svc.calls[2]["messages"]
+    )
+    assert "repetition loop" in svc.calls[2]["messages"][-1]["content"]
+    assert not any(
+        "repetition loop" in str(m.get("content")) for m in runner.context.messages
+    )
+    assert any(
+        e.event_type == "warning" and "repetition loop" in e.message for e in events
+    )

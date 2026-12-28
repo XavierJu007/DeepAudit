@@ -374,9 +374,12 @@ class LiteLLMAdapter(BaseLLMAdapter):
                 kwargs["extra_body"] = body
             else:
                 kwargs["reasoning_effort"] = effort
-                if (
+                if self._litellm_model.startswith("openai/") and (
                     self.config.provider != LLMProvider.OPENAI
-                    and self.PROVIDER_PREFIX_MAP.get(self.config.provider) == "openai"
+                    or (
+                        self._api_base
+                        and self._api_base != DEFAULT_BASE_URLS[LLMProvider.OPENAI]
+                    )
                 ):
                     kwargs["allowed_openai_params"] = ["reasoning_effort"]
         return kwargs
