@@ -977,7 +977,8 @@ class AuditOrchestrator:
         ):
             return True
         if self.config.audit_profile != "quick" and any(
-            f.get("critic_verdict") is None for f in board_snap.get("findings", {}).values()
+            bool(f.get("hard_gate_passed")) and f.get("critic_verdict") is None
+            for f in board_snap.get("findings", {}).values()
         ):
             return True
         return False

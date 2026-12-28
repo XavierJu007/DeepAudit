@@ -429,10 +429,10 @@ async def test_has_unrecovered_partial_work_keeps_partial_for_real_failures(tmp_
     assert orch3.nodes["architect-1"].status == "max_iterations"
     assert orch3.status == "partial"
 
-    # 4. Unreviewed finding in non-quick profile keeps partial.
+    # 4. Unreviewed hard-gate-passed finding in non-quick profile keeps partial.
     orch4 = _make_orch(tmp_path, audit_profile="standard")
     await orch4.board.add_slice(_slice("s1", status="completed"))
-    await orch4.board.add_finding(_cand("f-unreviewed", critic_verdict=None))
+    await orch4.board.add_finding(_cand("f-unreviewed", critic_verdict=None, hard_gate_passed=True))
     orch4.partial = True
     await orch4._phases(None, None)
     assert orch4.status == "partial"
@@ -473,3 +473,16 @@ async def test_dual_critic_superseded_sibling_does_not_mask_later_failed_critic(
 
     assert orch._has_unrecovered_partial_work(await orch.board.to_snapshot()) is True
     assert orch.nodes["critic-99"].status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_has_unrecovered_partial_work_ignores_ungated_findings(tmp_path: Path) -> None:
+    orch = _make_orch(tmp_path, audit_profile="standard")
+    await orch.board.add_slice(_slice("s1", status="completed"))
+    await orch.board.add_finding(_cand("f-ungated", critic_verdict=None, hard_gate_passed=False))
+    orch.partial = True
+
+    assert orch._has_unrecovered_partial_work(await orch.board.to_snapshot()) is False
+    await orch._phases(None, None)
+    assert orch.partial is False
+    assert orch.status == "completed"
