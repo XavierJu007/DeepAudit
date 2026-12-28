@@ -599,3 +599,52 @@ const note = "discard(value)";
     )
     passed, errors, _ = HardGateValidator(tmp_path).validate(finding)
     assert passed is valid, errors
+
+
+def test_snippet_mismatch_hint_points_to_submitted_typo_without_leaking_disk_secret(tmp_path):
+    disk_secret = "SUPER_SECRET_DISK_TOKEN_987654"
+    (tmp_path / "register.js").write_text(
+        f'function register() {{\n'
+        f'    var username = $.common.trim($("input[name=\'username\']").val());\n'
+        f'    var apiKey = "{disk_secret}";\n'
+        f'}}\n',
+        encoding="utf-8",
+    )
+    typo = '    var username = $.common.trim($("input[name=\'username\\"]).val());'
+    step = EvidenceStep(
+        step=1,
+        role="source",
+        file_path="register.js",
+        line_start=2,
+        line_end=2,
+        code_snippet=typo,
+        explanation="Reads username input.",
+    )
+    finding = candidate().model_copy(
+        update={
+            "file_path": "register.js",
+            "line_start": 2,
+            "line_end": 2,
+            "evidence_chain": [step],
+        }
+    )
+    passed, errors, _ = HardGateValidator(tmp_path).validate(finding)
+    assert not passed
+    msg = errors[0]
+    assert "snippet does not match the cited source" in msg
+    assert "first mismatch near char" in msg
+    assert "username" in msg
+    assert disk_secret not in msg
+
+    # Also verify raw disk text is never echoed when the typo is inside a secret line itself
+    secret_step = step.model_copy(
+        update={"line_start": 3, "line_end": 3, "code_snippet": '    var apiKey = "WRONG_GUESS";'}
+    )
+    secret_finding = finding.model_copy(
+        update={"line_start": 3, "line_end": 3, "evidence_chain": [secret_step]}
+    )
+    passed2, errors2, _ = HardGateValidator(tmp_path).validate(secret_finding)
+    assert not passed2
+    assert "first mismatch near char" in errors2[0]
+    assert "WRONG_GUESS" in errors2[0]
+    assert disk_secret not in errors2[0]

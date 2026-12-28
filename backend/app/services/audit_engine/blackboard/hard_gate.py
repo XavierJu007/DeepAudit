@@ -155,6 +155,27 @@ def _has_symbol(symbol: str, source: _Source, start: int, end: int) -> bool:
     )
 
 
+def _snippet_mismatch_hint(
+    submitted: str, source_lines: list[str], start: int, end: int
+) -> str:
+    """Locate the first mismatch strictly inside the submitted snippet without echoing disk text."""
+    submitted_norm = submitted.strip()
+    if not submitted_norm:
+        return "empty snippet; call read_code and copy verbatim"
+    actual_norm = "\n".join(source_lines[start:end]).strip()
+    limit = min(len(submitted_norm), len(actual_norm))
+    idx = 0
+    while idx < limit and submitted_norm[idx] == actual_norm[idx]:
+        idx += 1
+    win_start = max(0, idx - 12)
+    win_end = min(len(submitted_norm), idx + 18)
+    excerpt = submitted_norm[win_start:win_end].replace("\n", "\\n")
+    return (
+        f"first mismatch near char {idx + 1} of your snippet around {excerpt!r}; "
+        "call read_code and copy verbatim"
+    )
+
+
 def _is_config_file(path: Path) -> bool:
     name = path.name.lower()
     return (
@@ -262,7 +283,8 @@ class HardGateValidator:
             if matched is None or (
                 config and step.code_snippet.strip() not in matched.code_snippet
             ):
-                errors.append(f"{label}: snippet does not match the cited source")
+                hint = _snippet_mismatch_hint(step.code_snippet, source.lines, start, end)
+                errors.append(f"{label}: snippet does not match the cited source ({hint})")
                 continue
             if (
                 path == primary

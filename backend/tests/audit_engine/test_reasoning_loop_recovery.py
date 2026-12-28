@@ -558,6 +558,47 @@ async def test_manual_resume_from_timeout_checkpoint_keeps_history(tmp_path: Pat
         orch.index.close()
 
 
+async def test_resume_from_stalled_checkpoint_bumps_temperature_and_keeps_history(tmp_path: Path):
+    llm = _RecordingCriticLLM(
+        [
+            {"kind": "done", "artifact": _critic_artifact("f-1")},
+            {"kind": "done", "artifact": _critic_artifact("f-1")},
+        ]
+    )
+    orch = await _setup_orchestrator(tmp_path, llm, automatic_resume=False)
+    try:
+        orch.config = orch.config.model_copy(update={"audit_temperature": 0.0})
+        ckpt = _poisoned_checkpoint(orch.config.task_id, "Agent stalled on repeated tool calls")
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 stalled zero temp",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt,
+        )
+        assert len(llm.calls) == 1
+        assert llm.calls[0]["temperature"] == 0.15
+        rendered = json.dumps(llm.calls[0]["messages"], ensure_ascii=False)
+        assert "POISONED_TURN_14_LOOP" in rendered
+        assert "stalled on repeated identical tool calls" in rendered
+
+        orch.config = orch.config.model_copy(update={"audit_temperature": 0.1})
+        await orch._agent(
+            ModelRole.CRITIC,
+            "Review f-1 stalled nonzero temp",
+            prompts.CRITIC_SYSTEM_PROMPT,
+            {"finding_id": "f-1"},
+            finding_ids=("f-1",),
+            resume_checkpoint=ckpt,
+        )
+        assert len(llm.calls) == 2
+        assert llm.calls[1]["temperature"] == 0.25
+        assert orch.nodes["critic-84"].status == "completed"
+    finally:
+        orch.index.close()
+
+
 def _make_finding(
     finding_id: str,
     *,

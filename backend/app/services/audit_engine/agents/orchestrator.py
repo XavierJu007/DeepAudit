@@ -3301,6 +3301,13 @@ class AuditOrchestrator:
                 if self.config.agent_timeout_seconds is not None
                 else None
             )
+            if "stalled" in str(saved.get("error") or "").lower():
+                base_temp = (
+                    self.config.audit_temperature
+                    if self.config.audit_temperature is not None
+                    else 0.1
+                )
+                runner.config.temperature = round(min(0.6, base_temp + 0.15), 2)
             # Keep the saved evidence and tool-call history, using this worker's
             # role instructions and the test inventory of the restored workspace.
             history = checkpoint["context"]["messages"]
