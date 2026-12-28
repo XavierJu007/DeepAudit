@@ -79,7 +79,11 @@ def test_dataclasses_round_trip_and_legacy_defaults():
 
 @pytest.mark.parametrize("provider", list(LLMProvider))
 def test_output_token_limit_floors_and_explicit_overrides(provider):
-    floor = {LLMProvider.OLLAMA: 8192, LLMProvider.DEEPSEEK: 16384}.get(provider, 32768)
+    floor = {
+        LLMProvider.OLLAMA: 8192,
+        LLMProvider.DEEPSEEK: 16384,
+        LLMProvider.OPENAI_COMPATIBLE: 65536,
+    }.get(provider, 32768)
     assert config(provider).output_token_limit() == floor
     cfg = config(provider, reasoning_effort="high")
     assert cfg.output_token_limit(effort="none") == floor

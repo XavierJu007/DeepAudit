@@ -321,12 +321,13 @@ def test_patch_verification_safe_copy_and_hardened_container_kwargs(tmp_path: Pa
         assert kwargs["memswap_limit"] == "1g"
         assert kwargs["security_opt"] == ["no-new-privileges:true"]
         assert kwargs["cap_drop"] == ["ALL"]
-        assert kwargs["tmpfs"] == {"/tmp": "size=128m,rw,nosuid,nodev,mode=1777"}
         assert _ulimit_map(kwargs["ulimits"]) == {
             "core": (0, 0),
             "nofile": (1024, 1024),
             "fsize": (134_217_728, 134_217_728),
         }
+    assert pv_kwargs["tmpfs"] == {"/tmp": "size=128m,rw,nosuid,nodev,mode=1777"}
+    assert dp_kwargs["tmpfs"] == {"/tmp": "size=512m,rw,nosuid,nodev,mode=1777"}
 
 
 def test_docker_compose_hardened_yaml_least_privilege_socket_proxy():
