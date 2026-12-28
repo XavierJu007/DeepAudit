@@ -374,6 +374,11 @@ class LiteLLMAdapter(BaseLLMAdapter):
                 kwargs["extra_body"] = body
             else:
                 kwargs["reasoning_effort"] = effort
+                if (
+                    self.config.provider != LLMProvider.OPENAI
+                    and self.PROVIDER_PREFIX_MAP.get(self.config.provider) == "openai"
+                ):
+                    kwargs["allowed_openai_params"] = ["reasoning_effort"]
         return kwargs
 
     async def _send_request(self, request: LLMRequest) -> LLMResponse:

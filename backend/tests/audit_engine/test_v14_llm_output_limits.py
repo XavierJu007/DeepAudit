@@ -476,3 +476,51 @@ async def test_provider_reasoning_exhaustion_error_retries_once_with_low_effort(
     res_auth = await runner_auth.run("Start")
     assert res_auth.status == "failed"
     assert len(svc_auth.calls) == 1
+
+
+def test_litellm_adapter_preserves_reasoning_effort_on_openai_compatible():
+    import litellm
+    from app.services.llm.adapters.litellm_adapter import LiteLLMAdapter
+    from app.services.llm.types import LLMMessage, LLMRequest
+
+    adapter = LiteLLMAdapter(
+        LLMConfig(
+            LLMProvider.OPENAI_COMPATIBLE,
+            "k",
+            "nvidia-spark/qwen4-35b-a3b",
+            base_url="https://example.invalid/v1",
+            max_tokens=262144,
+        )
+    )
+    kwargs = adapter._request_kwargs(
+        LLMRequest([LLMMessage("user", "hi")], reasoning_effort="low")
+    )
+    assert kwargs["reasoning_effort"] == "low"
+    assert kwargs["allowed_openai_params"] == ["reasoning_effort"]
+    assert kwargs["max_tokens"] == 262144
+
+    optional_kwargs = {
+        k: v
+        for k, v in kwargs.items()
+        if k not in {"model", "messages", "api_key", "api_base", "timeout"}
+    }
+    params = litellm.get_optional_params(
+        model="nvidia-spark/qwen4-35b-a3b",
+        custom_llm_provider="openai",
+        drop_params=True,
+        **optional_kwargs,
+    )
+    assert params["reasoning_effort"] == "low"
+
+    kwargs_no_effort = adapter._request_kwargs(LLMRequest([LLMMessage("user", "hi")]))
+    assert "reasoning_effort" not in kwargs_no_effort
+    assert "allowed_openai_params" not in kwargs_no_effort
+
+    openai_adapter = LiteLLMAdapter(
+        LLMConfig(LLMProvider.OPENAI, "k", "o3-mini", max_tokens=262144)
+    )
+    openai_kwargs = openai_adapter._request_kwargs(
+        LLMRequest([LLMMessage("user", "hi")], reasoning_effort="low")
+    )
+    assert openai_kwargs["reasoning_effort"] == "low"
+    assert "allowed_openai_params" not in openai_kwargs
