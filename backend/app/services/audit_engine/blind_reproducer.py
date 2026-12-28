@@ -2036,7 +2036,8 @@ _PERMANENT_LLM_ERROR_RE = re.compile(
 _TRANSIENT_LLM_ERROR_RE = re.compile(
     r"(?:(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error[_ ]code|code)\s*[:=]\s*|"
     r"(?<![:.\w]))(?:429|500|502|503|504)(?!\w|\.\d)"
-    r"|api服务异常|rate\s+limit|overloaded|service\s+unavailable|bad\s+gateway"
+    r"|api服务异常|请求超时|无法连接到\s*api\s*服务|api\s*调用频率超限"
+    r"|rate\s+limit|overloaded|service\s+unavailable|bad\s+gateway"
     r"|gateway\s+timeout|connection\s+lost|apiconnectionerror|internalservererror"
     r"|serviceunavailableerror|readtimeout|remoteprotocolerror|broken\s+pipe"
     r"|connection\s+reset|timed\s+out",
@@ -2053,41 +2054,51 @@ def _extract_llm_error_status(exc: BaseException) -> int | None:
 
 def _is_transient_blind_llm_error(exc: BaseException) -> bool:
     """Return True when a blind-reproducer LLM failure is safe to retry with backoff."""
-    if isinstance(
-        exc,
-        (asyncio.CancelledError, KeyboardInterrupt, TypeError, ValueError, KeyError),
-    ):
-        return False
-
-    status_code = _extract_llm_error_status(exc)
-    if status_code is not None:
-        if status_code in _PERMANENT_LLM_STATUS_CODES:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while isinstance(cur, BaseException) and id(cur) not in seen and len(seen) < 4:
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (asyncio.CancelledError, KeyboardInterrupt, TypeError, ValueError, KeyError),
+        ):
             return False
-        if status_code in _TRANSIENT_LLM_STATUS_CODES:
+
+        status_code = _extract_llm_error_status(cur)
+        if status_code is not None:
+            if status_code in _PERMANENT_LLM_STATUS_CODES:
+                return False
+            if status_code in _TRANSIENT_LLM_STATUS_CODES:
+                return True
+
+        if is_context_poisoning_error(cur):
             return True
 
-    if is_context_poisoning_error(exc):
-        return True
+        api_response = getattr(cur, "api_response", None)
+        haystack = f"{type(cur).__name__} {cur} {api_response or ''}"
+        if _PERMANENT_LLM_ERROR_RE.search(haystack):
+            return False
 
-    api_response = getattr(exc, "api_response", None)
-    haystack = f"{type(exc).__name__} {exc} {api_response or ''}"
-    if _PERMANENT_LLM_ERROR_RE.search(haystack):
-        return False
+        if isinstance(
+            cur,
+            (
+                TimeoutError,
+                asyncio.TimeoutError,
+                ConnectionError,
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx.RemoteProtocolError,
+            ),
+        ):
+            return True
 
-    if isinstance(
-        exc,
-        (
-            TimeoutError,
-            asyncio.TimeoutError,
-            ConnectionError,
-            httpx.TimeoutException,
-            httpx.NetworkError,
-            httpx.RemoteProtocolError,
-        ),
-    ):
-        return True
+        if _TRANSIENT_LLM_ERROR_RE.search(haystack):
+            return True
 
-    return bool(_TRANSIENT_LLM_ERROR_RE.search(haystack))
+        original = getattr(cur, "original_error", None)
+        cur = original if isinstance(original, BaseException) else None
+
+    return False
 
 
 async def _chat_completion_with_retry(
