@@ -54,7 +54,7 @@ PATCH_STILL_VULNERABLE = "still_vulnerable"
 PATCH_SKIPPED = "skipped"
 
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
-_TARGET_SEVERITIES = frozenset({"critical", "high"})
+_TARGET_SEVERITIES = frozenset({"critical", "high", "medium"})
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _TIER_RANK = {"tier_a_live_verified": 2, "tier_a_poc": 1}
 
@@ -1269,7 +1269,7 @@ def auto_verify_top_patches(
     poc_runner_factory: Callable[[Mapping[str, Any]], Callable[..., bool]] | None = None,
     **kwargs: Any,
 ) -> dict[str, PatchVerificationOutcome]:
-    """Verify patches for the top ``max_auto`` live-confirmed High/Critical findings with unified diffs.
+    """Verify patches for the top ``max_auto`` live-confirmed Critical/High/Medium findings with unified diffs.
 
     When ``poc_runner_factory`` is supplied (and no explicit ``poc_runner`` is passed in
     ``kwargs``), a per-finding runner is constructed via ``poc_runner_factory(finding)``.

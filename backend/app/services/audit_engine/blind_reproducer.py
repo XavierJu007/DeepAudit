@@ -589,7 +589,7 @@ class LiveVerificationConfig(BaseModel):
     role_credentials: dict[str, RoleCredentialSpec] | None = None
     allow_private_staging: bool = False
     trigger_severities: list[Literal["critical", "high", "medium", "low"]] = Field(
-        default_factory=lambda: ["critical", "high"]
+        default_factory=lambda: ["critical", "high", "medium"]
     )
     allow_dependency_cache: bool = False
     max_steps_per_finding: int = Field(6, ge=2, le=16)
@@ -810,7 +810,9 @@ def sanitize_live_verification_for_response(
         "mode": raw.get("mode", "disabled"),
         "staging_url": raw.get("staging_url"),
         "allow_private_staging": bool(raw.get("allow_private_staging", False)),
-        "trigger_severities": list(raw.get("trigger_severities") or ["critical", "high"]),
+        "trigger_severities": list(
+            raw.get("trigger_severities") or ["critical", "high", "medium"]
+        ),
         "allow_dependency_cache": bool(raw.get("allow_dependency_cache", False)),
         "max_steps_per_finding": int(raw.get("max_steps_per_finding", 6)),
         "enable_enrichment_retry": bool(raw.get("enable_enrichment_retry", True)),
@@ -967,6 +969,33 @@ def _redact_json_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
     return value
 
 
+def _redact_canary_hits(
+    hits: Sequence[Any],
+    extra_secrets: Sequence[str] = (),
+    *,
+    canary_token: str | None = None,
+) -> list[dict[str, Any]]:
+    redacted: list[dict[str, Any]] = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        matched_raw = bool(hit.get("token_matched")) or (
+            bool(canary_token)
+            and canary_token in f"{hit.get('path') or ''}{hit.get('query') or ''}"
+        )
+        clean: dict[str, Any] = {}
+        for k, v in hit.items():
+            clean[str(k)] = (
+                _redact_text_secrets(v, extra_secrets)
+                if isinstance(v, str)
+                else _redact_json_value(v, extra_secrets)
+            )
+        if matched_raw:
+            clean["token_matched"] = True
+        redacted.append(clean)
+    return redacted
+
+
 def redact_transcript_entry(
     entry: dict[str, Any],
     *,
@@ -1015,6 +1044,8 @@ def redact_transcript_entry(
         copied["body_preview"] = _redact_text_secrets(copied["body_preview"], extra_secrets)
     if isinstance(copied.get("error"), str):
         copied["error"] = _redact_text_secrets(copied["error"], extra_secrets)
+    if isinstance(copied.get("canary_hits"), list):
+        copied["canary_hits"] = _redact_canary_hits(copied["canary_hits"], extra_secrets)
     return copied
 
 
@@ -1221,8 +1252,9 @@ def _lock_same_origin_url(base_url: str, path_or_url: str) -> tuple[str | None, 
     if any(ch in raw_path for ch in ("\r", "\n", "\x00")) or raw_path.startswith(("//", "\\")):
         return None, "Off-origin or malformed path blocked"
 
-    first_segment = raw_path.split("/", 1)[0]
-    if "://" in raw_path or (not raw_path.startswith("/") and _URI_SCHEME_RE.match(first_segment)):
+    path_head = raw_path.split("?", 1)[0].split("#", 1)[0]
+    first_segment = path_head.split("/", 1)[0]
+    if "://" in path_head or (not path_head.startswith("/") and _URI_SCHEME_RE.match(first_segment)):
         parsed = urllib.parse.urlsplit(raw_path)
         try:
             actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1296,6 +1328,16 @@ class ManagedStackHttpTransport:
     @property
     def base_url(self) -> str:
         return self._stack.base_url
+
+    @property
+    def canary_url(self) -> str | None:
+        return getattr(self._stack, "canary_url", None)
+
+    async def read_canary_hits(self, token: str | None = None) -> list[dict[str, Any]]:
+        reader = getattr(self._stack, "aread_canary_hits", None)
+        if not callable(reader):
+            return []
+        return await reader(token=token)
 
     async def probe_http(
         self,
@@ -1584,6 +1626,19 @@ def validate_live_repro_verdict(
 
     if norm_verdict != "live_reproduced":
         return norm_verdict, None
+
+    # Rule 3b (evaluated before Rule 1): an app may hit the isolated canary and then time out.
+    if canary_token and any(
+        isinstance(hit, dict)
+        and (
+            bool(hit.get("token_matched"))
+            or canary_token in f"{hit.get('path') or ''}{hit.get('query') or ''}"
+        )
+        for step in (transcript or [])
+        if isinstance(step, dict)
+        for hit in (step.get("canary_hits") or ())
+    ):
+        return "live_reproduced", None
 
     # Rule 1: At least 1 real HTTP request ran with status_code > 0 and no transport error.
     if not valid_steps:
@@ -2710,6 +2765,22 @@ async def _run_single_blind_attempt(
         f"Maximum HTTP steps allowed: {max_steps}",
         f"Report Brief (zero-source):\n{json.dumps(blind_brief, ensure_ascii=False, indent=2)}",
     ]
+    raw_canary_origin = getattr(transport, "canary_url", None)
+    canary_origin = (
+        raw_canary_origin.strip()
+        if isinstance(raw_canary_origin, str) and raw_canary_origin.strip()
+        else None
+    )
+    if canary_origin:
+        user_parts.append(
+            f"Internal OOB/SSRF Canary Server: {canary_origin} (reachable ONLY by the target "
+            "application inside the isolated network, NOT by blind_http_request). Use "
+            f"{canary_origin}/{canary_token} (text), {canary_origin}/{canary_token}.png "
+            f"(valid 1x1 image/png), {canary_origin}/{canary_token}.gif, "
+            f"{canary_origin}/{canary_token}.svg, or {canary_origin}/{canary_token}.json "
+            "in SSRF/webhook/URL-fetch payloads. Recorded target-side callbacks will appear "
+            "in tool observation field 'canary_hits'."
+        )
     if available_roles:
         role_note = (
             f"Pre-authenticated session roles available (pass via `role` field on `blind_http_request`): "
@@ -2829,6 +2900,7 @@ async def _run_single_blind_attempt(
         ):
             effective_role = suggested_role
 
+        matched_canary_hits: list[dict[str, Any]] = []
         if effective_role and sessions is not None and effective_role not in role_choices:
             resp = _http_error_result(f"Unknown session role requested: {effective_role!r}")
         else:
@@ -2844,6 +2916,14 @@ async def _run_single_blind_attempt(
                 cookies=dispatch_cookies,
                 timeout=10.0,
             )
+            canary_reader = getattr(transport, "read_canary_hits", None)
+            if canary_origin and callable(canary_reader):
+                try:
+                    raw_hits = await canary_reader(token=canary_token)
+                    if isinstance(raw_hits, list):
+                        matched_canary_hits = [h for h in raw_hits if isinstance(h, dict)]
+                except Exception:
+                    matched_canary_hits = []
             harvested_secrets = _harvest_session_from_step(
                 sessions,
                 method=method,
@@ -2869,6 +2949,16 @@ async def _run_single_blind_attempt(
         if effective_role:
             req_record["role"] = effective_role
 
+        # Recompute from the live session_secrets sequence because callers like
+        # _ChainStateTransport append newly captured response secrets in-place.
+        effective_secrets = list(dict.fromkeys([*session_secrets, *harvested_session_secrets]))
+        safe_canary_hits = (
+            _redact_canary_hits(
+                matched_canary_hits, effective_secrets, canary_token=canary_token
+            )
+            if matched_canary_hits
+            else []
+        )
         step_record = {
             "step": http_steps_used,
             "request": req_record,
@@ -2879,11 +2969,10 @@ async def _run_single_blind_attempt(
             "duration_ms": int(resp.get("duration_ms") or 0),
             "error": resp.get("error"),
         }
+        if safe_canary_hits:
+            step_record["canary_hits"] = safe_canary_hits
         raw_transcript.append(step_record)
 
-        # Recompute from the live session_secrets sequence because callers like
-        # _ChainStateTransport append newly captured response secrets in-place.
-        effective_secrets = list(dict.fromkeys([*session_secrets, *harvested_session_secrets]))
         obs_body = step_record["body_preview"]
         obs_headers = step_record["headers"]
         obs_set_cookies = step_record["set_cookies"]
@@ -2912,6 +3001,8 @@ async def _run_single_blind_attempt(
             else step_record["error"],
             "remaining_steps": max(0, max_steps - http_steps_used),
         }
+        if safe_canary_hits:
+            tool_observation["canary_hits"] = safe_canary_hits
 
         # Preserve proper OpenAI tool message pairing when native tool_calls were used.
         raw_tool_calls = (turn or {}).get("tool_calls") if isinstance(turn, dict) else None
@@ -2946,6 +3037,27 @@ async def _run_single_blind_attempt(
         evidence_summary = (
             evidence_summary or "Step budget exhausted without submitting a conclusive verdict"
         )
+
+    canary_reader = getattr(transport, "read_canary_hits", None)
+    if canary_origin and raw_transcript and callable(canary_reader):
+        try:
+            final_raw_hits = await canary_reader(token=canary_token)
+            if isinstance(final_raw_hits, list) and final_raw_hits:
+                final_secrets = list(dict.fromkeys([*session_secrets, *harvested_session_secrets]))
+                final_safe_hits = _redact_canary_hits(
+                    final_raw_hits, final_secrets, canary_token=canary_token
+                )
+                existing_hits = list(raw_transcript[-1].get("canary_hits") or [])
+                seen_keys = {json.dumps(h, sort_keys=True) for h in existing_hits}
+                for hit in final_safe_hits:
+                    key = json.dumps(hit, sort_keys=True)
+                    if key not in seen_keys:
+                        existing_hits.append(hit)
+                        seen_keys.add(key)
+                if existing_hits:
+                    raw_transcript[-1]["canary_hits"] = existing_hits
+        except Exception:
+            pass
 
     validated_verdict, downgrade_reason = validate_live_repro_verdict(
         submitted_verdict,

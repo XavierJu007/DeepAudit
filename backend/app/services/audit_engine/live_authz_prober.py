@@ -2695,6 +2695,300 @@ _SAFE_ROLE_VAL_RE = re.compile(r"^[A-Za-z0-9_ -]{1,32}$")
 _SAFE_HASH_VAL_RE = re.compile(r"^[A-Za-z0-9$./+_=:-]{8,255}$")
 _PBKDF2_SHA256_RE = re.compile(r"^pbkdf2_sha256\$(\d+)\$([^$]+)\$([^$]+)$")
 _BCRYPT_PREFIX_RE = re.compile(r"^\$(2[aby])\$(\d{2})\$")
+_SQL_SESSION_TABLE_RE = re.compile(
+    r"(?:^|_)(?:sessions?|user_sessions?|auth_sessions?|ops_sessions?|login_sessions?)$",
+    re.IGNORECASE,
+)
+_SQL_USER_TABLE_RE = re.compile(
+    r"(?:^|_)(?:users?|accounts?|members?|auth_users?|sys_users?|app_users?|ops_users?|portal_users?)$",
+    re.IGNORECASE,
+)
+_SQL_SESSION_TOKEN_COLS: tuple[str, ...] = ("token", "session_token", "session_id", "access_token")
+_SQL_SESSION_USER_FK_COLS: tuple[str, ...] = ("user_id", "account_id", "uid")
+_SQL_SESSION_EXPIRES_COLS: tuple[str, ...] = ("expires_at", "expire_time", "valid_until")
+_SQL_SESSION_CREATED_COLS: tuple[str, ...] = ("created_at", "create_time")
+_SQL_SESSION_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
+_SQL_USER_ID_NUMERIC_RE = re.compile(r"^\d{1,20}$")
+_SQL_USER_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SQL_NUMERIC_TYPE_RE = re.compile(
+    r"\b(?:tinyint|smallint|mediumint|int|integer|bigint|numeric|decimal|number|serial|bigserial|smallserial)\b",
+    re.IGNORECASE,
+)
+_SQL_NON_NUMERIC_TYPE_RE = re.compile(r"\b(?:char|varchar|text|clob|uuid|binary)\b", re.IGNORECASE)
+_SQL_ADMIN_ROLE_RE = re.compile(
+    r"(?:^|[^a-z])(?:admin|administrator|superadmin|root)(?:[^a-z]|$)",
+    re.IGNORECASE,
+)
+_JAVA_GET_HEADER_RE = re.compile(r"""\bgetHeader\s*\(\s*"([A-Za-z0-9_-]{2,64})"\s*\)""")
+_IGNORED_JAVA_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "content-type",
+        "accept",
+        "user-agent",
+        "host",
+        "origin",
+        "referer",
+        "x-forwarded-for",
+        "x-real-ip",
+        "cookie",
+        "set-cookie",
+        "cache-control",
+        "connection",
+    }
+)
+_YAML_KV_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
+_YAML_LIST_ITEM_RE = re.compile(r"^(\s*)-\s*(.+)$")
+_SESSION_HDR_KEY_RE = re.compile(r"(?:^|\.)session\.(?:header-name|header_name|headername)$")
+_SESSION_COOKIE_KEY_RE = re.compile(r"(?:^|\.)session\.(?:cookie-name|cookie_name|cookiename)$")
+_DATA_LOCATIONS_KEY_RE = re.compile(
+    r"^spring\.sql\.init\.(?:data-locations|data_locations|datalocations)$"
+)
+_UNSAFE_SPRING_LOC_RE = re.compile(r"[\r\n\x00;|&$`'\"<>]")
+_SPRING_CONFIG_MAX_FILES = 20
+_SPRING_CONFIG_MAX_BYTES = 256 * 1024
+_JAVA_FILTER_MAX_FILES = 6
+_JAVA_FILTER_MAX_BYTES = 64 * 1024
+_JAVA_FILTER_FILE_RE = re.compile(r"(?:SessionInterceptor|AuthFilter).*\.java$", re.IGNORECASE)
+
+
+def _strip_yaml_comment_and_quotes(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    if text[0] in {"'", '"'}:
+        quote = text[0]
+        end = text.find(quote, 1)
+        if end != -1:
+            return text[1:end].strip()
+    comment_idx = -1
+    for idx, ch in enumerate(text):
+        if ch == "#" and (idx == 0 or text[idx - 1].isspace()):
+            comment_idx = idx
+            break
+    if comment_idx != -1:
+        text = text[:comment_idx].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
+    return text
+
+
+def _split_data_locations(raw: str) -> list[str]:
+    text = raw.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    out: list[str] = []
+    for part in text.split(","):
+        cleaned = _strip_yaml_comment_and_quotes(part)
+        if cleaned and not _UNSAFE_SPRING_LOC_RE.search(cleaned):
+            out.append(cleaned)
+    return out
+
+
+def _collect_bounded_spring_configs(root: Path) -> list[tuple[str, str]]:
+    results: list[tuple[str, str]] = []
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SEED_SKIP_DIRS and not d.startswith("."))
+        if len(Path(folder).relative_to(root).parts) > 5:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            lower = fname.lower()
+            if not (
+                lower.startswith("application") and lower.endswith((".yml", ".yaml", ".properties"))
+            ):
+                continue
+            fpath = Path(folder) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                resolved = fpath.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                continue
+            try:
+                with resolved.open("rb") as fh:
+                    raw = fh.read(_SPRING_CONFIG_MAX_BYTES)
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            results.append((resolved.relative_to(root).as_posix(), raw.decode("utf-8", errors="replace")))
+            if len(results) >= _SPRING_CONFIG_MAX_FILES:
+                return results
+    return results
+
+
+def _parse_spring_config_session_and_locations(
+    configs: Sequence[tuple[str, str]],
+) -> tuple[str | None, str | None, list[str]]:
+    header_name: str | None = None
+    cookie_name: str | None = None
+    data_locations: list[str] = []
+
+    ordered = sorted(
+        configs,
+        key=lambda item: (
+            0 if Path(item[0]).name.lower() in {"application.yml", "application.yaml", "application.properties"} else 1,
+            item[0],
+        ),
+    )
+    for rel_path, content in ordered:
+        lower_name = Path(rel_path).name.lower()
+        if lower_name.endswith(".properties"):
+            file_locs: list[str] = []
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith(("#", "!")):
+                    continue
+                sep_eq = line.find("=")
+                sep_col = line.find(":")
+                if sep_eq == -1 and sep_col == -1:
+                    continue
+                if sep_eq == -1:
+                    sep = sep_col
+                elif sep_col == -1:
+                    sep = sep_eq
+                else:
+                    sep = min(sep_eq, sep_col)
+                key = line[:sep].strip().lower()
+                val = line[sep + 1 :].strip()
+                if header_name is None and _SESSION_HDR_KEY_RE.search(key):
+                    if _SQL_SESSION_HEADER_NAME_RE.match(val):
+                        header_name = val
+                elif cookie_name is None and _SESSION_COOKIE_KEY_RE.search(key):
+                    if _SQL_SESSION_HEADER_NAME_RE.match(val):
+                        cookie_name = val
+                elif not data_locations and _DATA_LOCATIONS_KEY_RE.match(key):
+                    file_locs.extend(_split_data_locations(val))
+            if not data_locations and file_locs:
+                data_locations = file_locs
+            continue
+
+        # Minimal indentation-aware YAML scan for session header/cookie and data-locations.
+        stack: list[tuple[int, str]] = []
+        data_loc_parent_indent: int | None = None
+        file_locs = []
+        for raw_line in content.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#") or stripped in {"---", "..."}:
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if data_loc_parent_indent is not None:
+                lm = _YAML_LIST_ITEM_RE.match(raw_line)
+                if lm and len(lm.group(1)) >= data_loc_parent_indent:
+                    item_val = _strip_yaml_comment_and_quotes(lm.group(2))
+                    if item_val and not _UNSAFE_SPRING_LOC_RE.search(item_val):
+                        file_locs.append(item_val)
+                    continue
+                if indent <= data_loc_parent_indent:
+                    data_loc_parent_indent = None
+            m = _YAML_KV_RE.match(raw_line)
+            if not m:
+                continue
+            key = m.group(2).strip().lower()
+            raw_val = m.group(3)
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            full_key = ".".join([k for _, k in stack] + [key])
+            val = _strip_yaml_comment_and_quotes(raw_val)
+            if not val:
+                stack.append((indent, key))
+                if not data_locations and _DATA_LOCATIONS_KEY_RE.match(full_key):
+                    data_loc_parent_indent = indent
+                continue
+            if header_name is None and _SESSION_HDR_KEY_RE.search(full_key):
+                if _SQL_SESSION_HEADER_NAME_RE.match(val):
+                    header_name = val
+            elif cookie_name is None and _SESSION_COOKIE_KEY_RE.search(full_key):
+                if _SQL_SESSION_HEADER_NAME_RE.match(val):
+                    cookie_name = val
+            elif not data_locations and _DATA_LOCATIONS_KEY_RE.match(full_key):
+                file_locs.extend(_split_data_locations(val))
+        if not data_locations and file_locs:
+            data_locations = file_locs
+
+    return header_name, cookie_name, data_locations
+
+
+def _scan_java_session_header(project_root: Path | None) -> str | None:
+    if project_root is None:
+        return None
+    try:
+        root = Path(project_root).resolve(strict=True)
+    except OSError:
+        return None
+    if not root.is_dir():
+        return None
+    scanned = 0
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SEED_SKIP_DIRS and not d.startswith("."))
+        if len(Path(folder).relative_to(root).parts) > 10:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            if not _JAVA_FILTER_FILE_RE.search(fname):
+                continue
+            fpath = Path(folder) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                resolved = fpath.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                continue
+            try:
+                with resolved.open("rb") as fh:
+                    raw = fh.read(_JAVA_FILTER_MAX_BYTES)
+            except OSError:
+                continue
+            scanned += 1
+            text = raw.decode("utf-8", errors="replace")
+            for match in _JAVA_GET_HEADER_RE.finditer(text):
+                hdr = match.group(1).strip()
+                if hdr.lower() not in _IGNORED_JAVA_HEADERS and _SQL_SESSION_HEADER_NAME_RE.match(hdr):
+                    return hdr
+            if scanned >= _JAVA_FILTER_MAX_FILES:
+                return None
+    return None
+
+
+def _detect_session_transport_names(
+    project_root: Path | None,
+    *,
+    spring_configs: Sequence[tuple[str, str]] | None = None,
+) -> tuple[str | None, str | None, list[str]]:
+    configs = list(spring_configs) if spring_configs is not None else []
+    if spring_configs is None and project_root is not None:
+        try:
+            root = Path(project_root).resolve(strict=True)
+            if root.is_dir():
+                configs = _collect_bounded_spring_configs(root)
+        except OSError:
+            configs = []
+    header_name, cookie_name, data_locations = _parse_spring_config_session_and_locations(configs)
+    if header_name is None and project_root is not None:
+        header_name = _scan_java_session_header(project_root)
+    return header_name, cookie_name, data_locations
+
+
+def _format_sql_user_fk_literal(uid: str, fk_data_type: str) -> str | None:
+    cleaned = str(uid).strip()
+    if not cleaned:
+        return None
+    dtype = str(fk_data_type or "")
+    is_numeric = bool(_SQL_NUMERIC_TYPE_RE.search(dtype)) and not bool(
+        _SQL_NON_NUMERIC_TYPE_RE.search(dtype)
+    )
+    if is_numeric:
+        return cleaned if _SQL_USER_ID_NUMERIC_RE.match(cleaned) else None
+    if _SQL_NON_NUMERIC_TYPE_RE.search(dtype):
+        return f"'{cleaned}'" if _SQL_USER_ID_SAFE_RE.match(cleaned) else None
+    if _SQL_USER_ID_NUMERIC_RE.match(cleaned):
+        return cleaned
+    return f"'{cleaned}'" if _SQL_USER_ID_SAFE_RE.match(cleaned) else None
 
 
 def _exec_postgres_sql_b64(
@@ -3021,6 +3315,257 @@ def _seed_generic_sql_accounts(
             f"Seeded ephemeral accounts in disposable {label}.{target_table} ({hash_desc}): {sorted(seeded_ids)}"
         )
     return seeded_ids, notes
+
+
+def _inspect_sql_table_columns(
+    exec_sql: Any,
+    db_kind: Literal["mysql", "postgres"],
+    container: Any,
+    db_name: str,
+    db_password: str,
+    table_name: str,
+) -> dict[str, dict[str, str]] | None:
+    col_sql = (
+        "SELECT COLUMN_NAME, IS_NULLABLE, COALESCE(COLUMN_DEFAULT, ''), COALESCE(EXTRA, ''), DATA_TYPE "
+        f"FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table_name}';"
+        if db_kind == "mysql"
+        else "SELECT column_name, is_nullable, COALESCE(column_default, ''), is_identity, data_type "
+        f"FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '{table_name}';"
+    )
+    rc_c, cols_out, _ = exec_sql(container, db_name, db_password, col_sql)
+    if rc_c != 0 or not cols_out:
+        return None
+    cols: dict[str, dict[str, str]] = {}
+    for line in cols_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        cname = parts[0].strip()
+        if not _SAFE_DB_NAME_RE.match(cname):
+            continue
+        cols[cname.lower()] = {
+            "name": cname,
+            "nullable": parts[1].strip().upper(),
+            "default": parts[2].strip(),
+            "extra": parts[3].strip().lower(),
+            "data_type": parts[4].strip().lower(),
+        }
+    return cols
+
+
+def _seed_generic_sql_sessions(
+    db_kind: Literal["mysql", "postgres"],
+    container: Any,
+    db_name: str,
+    db_password: str,
+    *,
+    project_root: Path | str | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Insert ephemeral session rows into a disposable MySQL/PostgreSQL session table.
+
+    Used as a fallback when generic account seeding skips due to ambiguous password
+    hash formats; never logs or returns plaintext tokens inside ``notes``.
+    """
+    notes: list[str] = []
+    exec_sql = _exec_mysql_sql_b64 if db_kind == "mysql" else _exec_postgres_sql_b64
+    label = "MySQL" if db_kind == "mysql" else "PostgreSQL"
+
+    table_list_sql = (
+        "SHOW TABLES;"
+        if db_kind == "mysql"
+        else "SELECT tablename FROM pg_tables WHERE schemaname = 'public';"
+    )
+    rc, tables_out, _ = exec_sql(container, db_name, db_password, table_list_sql)
+    if rc != 0:
+        notes.append(f"Disposable {label} table inspection failed; skipping session seeding")
+        return {}, notes
+
+    existing_tables = {
+        line.strip().lower(): line.strip()
+        for line in tables_out.splitlines()
+        if line.strip() and _SAFE_DB_NAME_RE.match(line.strip())
+    }
+    session_table = next(
+        (orig for low, orig in existing_tables.items() if _SQL_SESSION_TABLE_RE.search(low)),
+        None,
+    )
+    user_table = next(
+        (existing_tables[t] for t in _GENERIC_USER_TABLES if t in existing_tables),
+        None,
+    ) or next(
+        (
+            orig
+            for low, orig in existing_tables.items()
+            if _SQL_USER_TABLE_RE.search(low) and low != (session_table or "").lower()
+        ),
+        None,
+    )
+    if not session_table or not user_table:
+        notes.append(f"No matching generic user/session table pair found in disposable {label}")
+        return {}, notes
+
+    sess_cols = _inspect_sql_table_columns(
+        exec_sql, db_kind, container, db_name, db_password, session_table
+    )
+    user_cols = _inspect_sql_table_columns(
+        exec_sql, db_kind, container, db_name, db_password, user_table
+    )
+    if not sess_cols or not user_cols:
+        notes.append(
+            f"Disposable {label} column inspection failed for session/user tables ({session_table}/{user_table})"
+        )
+        return {}, notes
+
+    def _pick(cmap: dict[str, dict[str, str]], candidates: Sequence[str]) -> str | None:
+        return next((cmap[c]["name"] for c in candidates if c in cmap), None)
+
+    token_col = _pick(sess_cols, _SQL_SESSION_TOKEN_COLS)
+    user_fk_col = _pick(sess_cols, _SQL_SESSION_USER_FK_COLS)
+    expires_col = _pick(sess_cols, _SQL_SESSION_EXPIRES_COLS)
+    created_col = _pick(sess_cols, _SQL_SESSION_CREATED_COLS)
+    if not token_col or not user_fk_col:
+        notes.append(
+            f"Skipped generic {label} session seeding on '{session_table}': missing token or user FK column"
+        )
+        return {}, notes
+
+    managed_sess = {
+        c.lower() for c in (token_col, user_fk_col, expires_col, created_col) if c
+    }
+    for cname_low, meta in sess_cols.items():
+        if meta["nullable"] != "NO" or meta["default"]:
+            continue
+        if "auto_increment" in meta["extra"] or meta["extra"] == "yes":
+            continue
+        if cname_low in managed_sess:
+            continue
+        notes.append(
+            f"Skipped generic {label} session seeding on '{session_table}': unsupported required column '{meta['name']}'"
+        )
+        return {}, notes
+
+    pk_col = _pick(user_cols, ("id", "user_id"))
+    username_col = _pick(
+        user_cols, ("username", "user_name", "login", "login_name", "email", "e_mail", "mail")
+    )
+    role_col = _pick(user_cols, ("role", "roles", "role_name", "role_key", "user_role"))
+    admin_flag_col = _pick(user_cols, ("is_admin", "is_superuser", "admin"))
+    if not pk_col or (not username_col and not role_col):
+        notes.append(
+            f"Skipped generic {label} session seeding on '{user_table}': lacks id and username/role columns"
+        )
+        return {}, notes
+
+    header_name, cookie_name, _ = _detect_session_transport_names(
+        Path(project_root) if project_root is not None else None
+    )
+    if not header_name and not cookie_name:
+        notes.append(
+            f"Skipped generic {label} session seeding on '{session_table}': no session header/cookie name detected"
+        )
+        return {}, notes
+
+    select_cols = [pk_col]
+    for c in (username_col, role_col, admin_flag_col):
+        if c and c not in select_cols:
+            select_cols.append(c)
+    rc_u, users_out, _ = exec_sql(
+        container,
+        db_name,
+        db_password,
+        f"SELECT {', '.join(select_cols)} FROM {user_table} LIMIT 50;",
+    )
+    if rc_u != 0 or not users_out:
+        notes.append(f"No existing user rows available in disposable {label}.{user_table}")
+        return {}, notes
+
+    fk_dtype = sess_cols[user_fk_col.lower()]["data_type"]
+    admin_row: tuple[str, str, str] | None = None
+    non_admin_rows: list[tuple[str, str, str]] = []
+    seen_users: set[tuple[str, str]] = set()
+    col_pos = {name: idx for idx, name in enumerate(select_cols)}
+    for line in users_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 1:
+            continue
+        raw_uid = parts[col_pos[pk_col]].strip()
+        uid_sql = _format_sql_user_fk_literal(raw_uid, fk_dtype)
+        if not uid_sql:
+            continue
+        uname = (
+            parts[col_pos[username_col]].strip()
+            if username_col and col_pos[username_col] < len(parts)
+            else ""
+        )
+        rval = (
+            parts[col_pos[role_col]].strip()
+            if role_col and col_pos[role_col] < len(parts)
+            else ""
+        )
+        flag_val = (
+            parts[col_pos[admin_flag_col]].strip().lower()
+            if admin_flag_col and col_pos[admin_flag_col] < len(parts)
+            else ""
+        )
+        dedupe_key = (raw_uid, uname.lower())
+        if dedupe_key in seen_users:
+            continue
+        seen_users.add(dedupe_key)
+        is_admin = (
+            bool(rval and _SQL_ADMIN_ROLE_RE.search(rval))
+            or flag_val in {"1", "true", "t", "yes"}
+            or uname.lower() == "admin"
+        )
+        if is_admin and admin_row is None:
+            admin_row = (raw_uid, uid_sql, uname)
+        elif not is_admin and len(non_admin_rows) < 2:
+            non_admin_rows.append((raw_uid, uid_sql, uname))
+
+    selected: list[tuple[str, str, str, str]] = []
+    if admin_row is not None:
+        selected.append(("admin", *admin_row))
+    for role_name, row in zip(("user_a", "user_b"), non_admin_rows, strict=False):
+        selected.append((role_name, *row))
+    if not selected:
+        notes.append(f"No valid user rows matched for session seeding in {label}.{user_table}")
+        return {}, notes
+
+    created_required = bool(
+        created_col
+        and sess_cols[created_col.lower()]["nullable"] == "NO"
+        and not sess_cols[created_col.lower()]["default"]
+    )
+    seeded_sessions: dict[str, dict[str, Any]] = {}
+    for role, raw_uid, uid_sql, uname in selected:
+        token = f"sl_sess_{role}_{secrets.token_hex(16)}"
+        ins_cols = [token_col, user_fk_col]
+        ins_vals = [f"'{token}'", uid_sql]
+        if expires_col:
+            ins_cols.append(expires_col)
+            ins_vals.append("TIMESTAMP '2099-12-31 23:59:59'")
+        if created_required and created_col:
+            ins_cols.append(created_col)
+            ins_vals.append("CURRENT_TIMESTAMP")
+        sql = f"INSERT INTO {session_table} ({', '.join(ins_cols)}) VALUES ({', '.join(ins_vals)});"
+        rc_i, _, _ = exec_sql(container, db_name, db_password, sql)
+        if rc_i != 0:
+            notes.append(
+                f"Failed to seed ephemeral {role} session in disposable {label}.{session_table}"
+            )
+            continue
+        seeded_sessions[role] = {
+            "headers": {header_name: token} if header_name else {},
+            "cookies": {cookie_name: token} if cookie_name else {},
+            "user_id": int(raw_uid) if raw_uid.isdigit() else raw_uid,
+            "username": uname or None,
+            "secrets": [token],
+        }
+
+    if seeded_sessions:
+        notes.append(
+            f"Seeded ephemeral sessions in disposable {label}.{session_table}: {sorted(seeded_sessions)}"
+        )
+    return seeded_sessions, notes
 
 
 def _extract_login_credentials(
@@ -3473,7 +4018,66 @@ def provision_multirole_sessions(
             "External staging target: disposable DB seeding and workspace seed inspection disabled"
         )
     else:
+        raw_root = (
+            project_root
+            if project_root is not None
+            else (getattr(stack, "_project_root", None) or getattr(stack, "project_root", None))
+        )
+
+        def _apply_preseeded_sessions(sessions_map: Mapping[str, Any]) -> None:
+            for role in ("admin", "user_a", "user_b"):
+                if jar.get_session(role) is not None:
+                    continue
+                spec = sessions_map.get(role)
+                if not isinstance(spec, Mapping):
+                    continue
+                p_headers = (
+                    {
+                        str(k): str(v)
+                        for k, v in spec["headers"].items()
+                        if str(k).strip() and str(v)
+                    }
+                    if isinstance(spec.get("headers"), Mapping)
+                    else {}
+                )
+                p_cookies = (
+                    {
+                        str(k): str(v)
+                        for k, v in spec["cookies"].items()
+                        if str(k).strip() and str(v)
+                    }
+                    if isinstance(spec.get("cookies"), Mapping)
+                    else {}
+                )
+                if not p_headers and not p_cookies:
+                    continue
+                for sec in spec.get("secrets") or ():
+                    if isinstance(sec, str) and sec:
+                        jar.add_redaction_secret(sec)
+                for hk, hv in p_headers.items():
+                    jar.add_redaction_secret(hv)
+                    if _SENSITIVE_HEADER_RE.search(hk):
+                        match = _AUTH_SCHEME_RE.match(hv.strip())
+                        if match:
+                            jar.add_redaction_secret(match.group(2).strip())
+                for cv in p_cookies.values():
+                    jar.add_redaction_secret(cv)
+                jar.set_session(
+                    role,
+                    headers=p_headers or None,
+                    cookies=p_cookies or None,
+                    user_id=spec.get("user_id"),
+                    username=spec.get("username"),
+                )
+                jar.notes.append(
+                    f"Authenticated role '{role}' via disposable SQL session bootstrap"
+                )
+
         if seed_accounts:
+            preseeded = getattr(stack, "preseeded_sessions", None)
+            if isinstance(preseeded, Mapping) and preseeded:
+                _apply_preseeded_sessions(preseeded)
+
             unfilled_creds = {
                 role: pair for role, pair in creds.items() if jar.get_session(role) is None
             }
@@ -3491,6 +4095,13 @@ def provision_multirole_sessions(
                     )
                     seeded_user_ids.update(generic_ids)
                     jar.notes.extend(generic_notes)
+                    if not generic_ids:
+                        sess_map, sess_notes = _seed_generic_sql_sessions(
+                            "mysql", db_container, db_name, db_password, project_root=raw_root
+                        )
+                        jar.notes.extend(sess_notes)
+                        if sess_map:
+                            _apply_preseeded_sessions(sess_map)
             elif (
                 db_kind == "postgres"
                 and db_container is not None
@@ -3502,15 +4113,17 @@ def provision_multirole_sessions(
                 )
                 seeded_user_ids.update(pg_ids)
                 jar.notes.extend(pg_notes)
+                if not pg_ids:
+                    sess_map, sess_notes = _seed_generic_sql_sessions(
+                        "postgres", db_container, db_name, db_password, project_root=raw_root
+                    )
+                    jar.notes.extend(sess_notes)
+                    if sess_map:
+                        _apply_preseeded_sessions(sess_map)
             elif db_kind == "postgres" and unfilled_creds:
                 jar.notes.append(
                     "No supported disposable PostgreSQL auth schema configured; attempting HTTP/seed bootstrap"
                 )
-        raw_root = (
-            project_root
-            if project_root is not None
-            else (getattr(stack, "_project_root", None) or getattr(stack, "project_root", None))
-        )
         if raw_root is not None:
             seed_accounts_found, scanned_files = _discover_seed_accounts(Path(raw_root))
             for acc in seed_accounts_found:

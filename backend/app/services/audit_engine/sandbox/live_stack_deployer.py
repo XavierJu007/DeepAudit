@@ -42,8 +42,9 @@ import sys
 import tarfile
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Self
 from xml.sax.saxutils import escape as xml_escape
@@ -53,7 +54,20 @@ from docker.errors import DockerException, NotFound
 from docker.types import Mount, Ulimit
 from pydantic import BaseModel, Field
 
-from ..live_authz_prober import MultiRoleSessionJar, _classify_response_guard
+from ..live_authz_prober import (
+    _SQL_ADMIN_ROLE_RE,
+    _SQL_SESSION_CREATED_COLS,
+    _SQL_SESSION_EXPIRES_COLS,
+    _SQL_SESSION_TABLE_RE,
+    _SQL_SESSION_TOKEN_COLS,
+    _SQL_SESSION_USER_FK_COLS,
+    _SQL_USER_TABLE_RE,
+    MultiRoleSessionJar,
+    _classify_response_guard,
+    _detect_session_transport_names,
+    _format_sql_user_fk_literal,
+    _strip_sql_comments,
+)
 from ._workspace import MAX_ARCHIVE_FILES, MAX_ARCHIVE_TOTAL_BYTES, project_archive
 from .client import create_docker_client
 from .manager import _validate_exec_env
@@ -61,6 +75,7 @@ from .manager import _validate_exec_env
 logger = logging.getLogger(__name__)
 
 DEFAULT_APP_PORT = 8080
+DEFAULT_CANARY_PORT = 8088
 DEFAULT_BASE_SANDBOX_IMAGE = "deepaudit/sandbox:latest"
 DEFAULT_JVM_GO_SANDBOX_IMAGE = "deepaudit/sandbox-jvm-go:latest"
 DEFAULT_BUILDER_SANDBOX_IMAGE = "shadowlens/sandbox-builder:latest"
@@ -252,7 +267,8 @@ if any(ch in raw_path for ch in ("\r", "\n", "\x00")) or raw_path.startswith("//
     }))
     sys.exit(0)
 
-if "://" in raw_path or (":" in raw_path.split("/", 1)[0] and not raw_path.startswith("/")):
+path_head = raw_path.split("?", 1)[0].split("#", 1)[0]
+if "://" in path_head or (":" in path_head.split("/", 1)[0] and not path_head.startswith("/")):
     parsed = urllib.parse.urlsplit(raw_path)
     actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
     if (
@@ -358,6 +374,117 @@ except Exception as exc:
     }
 
 print(json.dumps(out))
+"""
+
+_CANARY_SERVER_SCRIPT = r"""
+import base64
+import json
+import os
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = 8088
+HITS_PATH = "/tmp/canary_hits.jsonl"
+MAX_HITS = 500
+_LOCK = threading.Lock()
+_hit_count = 0
+
+if os.path.exists(HITS_PATH):
+    try:
+        with open(HITS_PATH, "r", encoding="utf-8", errors="replace") as _fh:
+            _hit_count = sum(1 for _ in _fh)
+    except OSError:
+        _hit_count = 0
+
+_PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+_GIF_1X1 = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+_SVG_1X1 = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+
+
+def _record_hit(method, path, query, user_agent, content_length):
+    global _hit_count
+    entry = {
+        "method": method,
+        "path": path[:512],
+        "query": query[:1024],
+        "user_agent": user_agent[:256],
+        "content_length": content_length,
+        "ts": time.time(),
+    }
+    line = json.dumps(entry, ensure_ascii=True) + "\n"
+    with _LOCK:
+        if _hit_count >= MAX_HITS:
+            return
+        try:
+            with open(HITS_PATH, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            _hit_count += 1
+        except OSError:
+            pass
+
+
+class _CanaryHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _send(self, content_type, body):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-ShadowLens-Canary", "ok")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _handle(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            content_length = max(0, int(raw_cl))
+        except (TypeError, ValueError):
+            content_length = 0
+        if self.command in ("POST", "PUT") and content_length > 0:
+            self.rfile.read(min(content_length, 4096))
+
+        if parsed.path in ("/ping", "/health"):
+            self._send("text/plain", b"SHADOWLENS_CANARY_OK")
+            return
+
+        _record_hit(
+            self.command,
+            parsed.path,
+            parsed.query,
+            self.headers.get("User-Agent", ""),
+            content_length,
+        )
+        lower_path = parsed.path.lower()
+        if lower_path.endswith(".png"):
+            self._send("image/png", _PNG_1X1)
+        elif lower_path.endswith(".gif"):
+            self._send("image/gif", _GIF_1X1)
+        elif lower_path.endswith(".svg"):
+            self._send("image/svg+xml", _SVG_1X1)
+        elif lower_path.endswith(".json"):
+            body = json.dumps({"canary": "SHADOWLENS_CANARY_OK", "path": parsed.path}).encode("utf-8")
+            self._send("application/json", body)
+        else:
+            body = f"SHADOWLENS_CANARY_OK:{parsed.path}".encode("utf-8", errors="replace")
+            self._send("text/plain", body)
+
+    do_GET = _handle
+    do_HEAD = _handle
+    do_POST = _handle
+    do_PUT = _handle
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), _CanaryHandler)
+    server.daemon_threads = True
+    server.serve_forever()
 """
 
 
@@ -576,10 +703,11 @@ def _safe_read_text(path: Path, *, max_bytes: int = _MAX_MANIFEST_BYTES) -> str:
 
 def _safe_rel_posix(root: Path, path: Path) -> str | None:
     try:
+        root_resolved = root.resolve(strict=True)
         resolved = path.resolve(strict=True)
-        if not resolved.is_relative_to(root):
+        if not resolved.is_relative_to(root_resolved):
             return None
-        return resolved.relative_to(root).as_posix()
+        return resolved.relative_to(root_resolved).as_posix()
     except OSError:
         return None
 
@@ -638,6 +766,497 @@ def _collect_spring_configs(root: Path) -> list[tuple[str, str]]:
             if len(results) >= 20:
                 return results
     return results
+
+
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SESSION_SQL_FILE_RE = re.compile(r"^(?:schema|data|init|seed).*\.sql$", re.I)
+_SESSION_SEED_DATA_FILE_RE = re.compile(r"^(?:data|seed).*\.sql$", re.I)
+_SQL_CREATE_TABLE_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"\[\]\w.]+)\s*\(", re.I
+)
+_SQL_INSERT_INTO_RE = re.compile(
+    r"\bINSERT\s+(?:LOW_PRIORITY\s+|DELAYED\s+|HIGH_PRIORITY\s+)?"
+    r"(?:IGNORE\s+|OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK)\s+)?"
+    r"INTO\s+([`\"\[\]\w.]+)\s*\(([^)]+)\)\s*VALUES\s*",
+    re.I,
+)
+_SQL_CONSTRAINT_START_RE = re.compile(
+    r"^(?:PRIMARY|UNIQUE|KEY|INDEX|CONSTRAINT|FOREIGN|CHECK|FULLTEXT|SPATIAL)\b", re.I
+)
+_SQL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
+_SQL_AUTO_ID_RE = re.compile(
+    r"\b(?:AUTO_INCREMENT|IDENTITY|GENERATED|SERIAL|BIGSERIAL|SMALLSERIAL)\b", re.I
+)
+_SQL_HAS_DEFAULT_RE = re.compile(
+    r"\b(?:DEFAULT|AUTO_INCREMENT|IDENTITY|GENERATED|SERIAL|BIGSERIAL|SMALLSERIAL)\b", re.I
+)
+_SESSION_SQL_MAX_FILES = 8
+
+
+def _collect_bounded_sql_seed_files(root: Path) -> list[tuple[str, str]]:
+    """Collect up to 8 non-symlink schema/data/init/seed SQL files (max 256 KiB each)."""
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError:
+        return []
+    files: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for rel_dir in ("src/main/resources", "sql", "db"):
+        subdir = resolved_root / rel_dir
+        if subdir.is_symlink() or not subdir.is_dir():
+            continue
+        for entry in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
+            if not _SESSION_SQL_FILE_RE.match(entry.name):
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            rel = _safe_rel_posix(resolved_root, entry)
+            if not rel or rel in seen:
+                continue
+            text = _safe_read_text(entry, max_bytes=_MAX_MANIFEST_BYTES)
+            if not text:
+                continue
+            seen.add(rel)
+            files.append((rel, text))
+            if len(files) >= _SESSION_SQL_MAX_FILES:
+                return files
+    return files
+
+
+def _unquote_sql_ident(raw: str) -> str:
+    last = raw.strip().rsplit(".", 1)[-1].strip()
+    return last.strip('`"[]')
+
+
+def _extract_paren_block(sql: str, open_idx: int) -> tuple[str, int] | None:
+    if open_idx >= len(sql) or sql[open_idx] != "(":
+        return None
+    depth = 0
+    in_single = False
+    in_double = False
+    i = open_idx
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return sql[open_idx + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _split_top_level_commas(body: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        nxt = body[i + 1] if i + 1 < n else ""
+        if in_single:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            chunk = "".join(buf).strip()
+            if chunk:
+                parts.append(chunk)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_sql_tuples(text: str, start_idx: int) -> list[list[tuple[str | None, bool]]]:
+    """Parse ``VALUES (...), (...);`` tuples preserving ``(value, was_quoted)``."""
+    tuples: list[list[tuple[str | None, bool]]] = []
+    i = start_idx
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] != "(":
+            break
+        i += 1
+        row: list[tuple[str | None, bool]] = []
+        buf: list[str] = []
+        depth = 0
+        in_quote = False
+        was_quoted = False
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                if ch == "'" and nxt == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_quote = False
+                else:
+                    buf.append(ch)
+                i += 1
+                continue
+            if ch == "'":
+                in_quote = True
+                was_quoted = True
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")":
+                if depth == 0:
+                    tok = "".join(buf).strip()
+                    if was_quoted:
+                        row.append((tok, True))
+                    elif not tok or tok.upper() == "NULL":
+                        row.append((None, False))
+                    else:
+                        row.append((tok, False))
+                    i += 1
+                    break
+                depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "," and depth == 0:
+                tok = "".join(buf).strip()
+                if was_quoted:
+                    row.append((tok, True))
+                elif not tok or tok.upper() == "NULL":
+                    row.append((None, False))
+                else:
+                    row.append((tok, False))
+                buf = []
+                was_quoted = False
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        if row:
+            tuples.append(row)
+        while i < n and text[i].isspace():
+            i += 1
+        if i < n and text[i] == ",":
+            i += 1
+            continue
+        break
+    return tuples
+
+
+def _parse_create_tables(sql_texts: Sequence[str]) -> dict[str, dict[str, dict[str, Any]]]:
+    tables: dict[str, dict[str, dict[str, Any]]] = {}
+    for raw_sql in sql_texts:
+        cleaned = _strip_sql_comments(raw_sql)
+        for match in _SQL_CREATE_TABLE_RE.finditer(cleaned):
+            tname = _unquote_sql_ident(match.group(1))
+            if not _SQL_IDENT_RE.match(tname):
+                continue
+            extracted = _extract_paren_block(cleaned, match.end() - 1)
+            if extracted is None:
+                continue
+            body, _ = extracted
+            col_map: dict[str, dict[str, Any]] = {}
+            for item in _split_top_level_commas(body):
+                if _SQL_CONSTRAINT_START_RE.match(item):
+                    continue
+                col_match = re.match(r"""^\s*([`"\[\]A-Za-z0-9_]+)\s+(.+)$""", item, re.S)
+                if not col_match:
+                    continue
+                cname = _unquote_sql_ident(col_match.group(1))
+                if not _SQL_IDENT_RE.match(cname):
+                    continue
+                rest = col_match.group(2).strip()
+                dtype_token = rest.split(None, 1)[0] if rest else ""
+                col_map[cname.lower()] = {
+                    "name": cname,
+                    "data_type": dtype_token.lower(),
+                    "not_null": bool(_SQL_NOT_NULL_RE.search(rest)),
+                    "has_default": bool(_SQL_HAS_DEFAULT_RE.search(rest)),
+                    "auto_id": bool(_SQL_AUTO_ID_RE.search(rest)),
+                }
+            if col_map:
+                tables[tname.lower()] = {"_table_name": {"name": tname}, **col_map}
+    return tables
+
+
+def _plan_sql_session_seed(root: Path) -> dict[str, Any] | None:
+    """Plan isolated H2/embedded SQL session-table seeding from bounded schema/data/config files."""
+    sql_files = _collect_bounded_sql_seed_files(root)
+    if not sql_files:
+        return None
+    tables = _parse_create_tables([text for _, text in sql_files])
+    if not tables:
+        return None
+
+    user_table_name: str | None = None
+    user_cols: dict[str, dict[str, Any]] = {}
+    session_table_name: str | None = None
+    session_cols: dict[str, dict[str, Any]] = {}
+    session_spec: dict[str, Any] = {}
+
+    for tlow, raw_cols in tables.items():
+        cols = {k: v for k, v in raw_cols.items() if k != "_table_name"}
+        orig_name = raw_cols["_table_name"]["name"]
+        if not _SQL_IDENT_RE.match(orig_name):
+            continue
+        if user_table_name is None and _SQL_USER_TABLE_RE.search(tlow):
+            has_pk = "id" in cols or "user_id" in cols
+            has_ident = any(k in cols for k in ("username", "email", "role"))
+            if has_pk and has_ident:
+                user_table_name = orig_name
+                user_cols = cols
+        if session_table_name is None and _SQL_SESSION_TABLE_RE.search(tlow):
+            token_col = next((cols[c]["name"] for c in _SQL_SESSION_TOKEN_COLS if c in cols), None)
+            user_fk_col = next(
+                (cols[c]["name"] for c in _SQL_SESSION_USER_FK_COLS if c in cols), None
+            )
+            expires_col = next(
+                (cols[c]["name"] for c in _SQL_SESSION_EXPIRES_COLS if c in cols), None
+            )
+            created_col = next(
+                (cols[c]["name"] for c in _SQL_SESSION_CREATED_COLS if c in cols), None
+            )
+            if not token_col or not user_fk_col:
+                continue
+            managed = {c.lower() for c in (token_col, user_fk_col, expires_col, created_col) if c}
+            unsupported = any(
+                meta["not_null"] and not meta["has_default"]
+                for cname_low, meta in cols.items()
+                if cname_low not in managed
+            )
+            if unsupported:
+                continue
+            session_table_name = orig_name
+            session_cols = cols
+            session_spec = {
+                "token_col": token_col,
+                "user_fk_col": user_fk_col,
+                "fk_data_type": cols[user_fk_col.lower()]["data_type"],
+                "expires_col": expires_col,
+                "created_col": created_col,
+                "created_required": bool(
+                    created_col
+                    and cols[created_col.lower()]["not_null"]
+                    and not cols[created_col.lower()]["has_default"]
+                ),
+            }
+
+    if not user_table_name or not session_table_name or not session_cols:
+        return None
+
+    configs = _collect_spring_configs(root)
+    header_name, cookie_name, data_locations = _detect_session_transport_names(
+        root, spring_configs=configs
+    )
+    if not header_name and not cookie_name:
+        return None
+
+    user_pk_low = "id" if "id" in user_cols else "user_id"
+    if user_pk_low not in user_cols:
+        return None
+    fk_dtype = session_spec["fk_data_type"]
+
+    data_files = [
+        (rel, text) for rel, text in sql_files if _SESSION_SEED_DATA_FILE_RE.match(Path(rel).name)
+    ]
+    if not data_files:
+        data_files = sql_files
+
+    admin_row: tuple[str, str, str] | None = None
+    non_admin_rows: list[tuple[str, str, str]] = []
+    seen_users: set[tuple[str, str]] = set()
+    for _rel, text in data_files:
+        cleaned = _strip_sql_comments(text)
+        for match in _SQL_INSERT_INTO_RE.finditer(cleaned):
+            ins_table = _unquote_sql_ident(match.group(1))
+            if ins_table.lower() != user_table_name.lower():
+                continue
+            ins_cols = [_unquote_sql_ident(c).lower() for c in match.group(2).split(",")]
+            for row in _parse_sql_tuples(cleaned, match.end()):
+                if len(row) != len(ins_cols):
+                    continue
+                row_map = {col: val for col, (val, _quoted) in zip(ins_cols, row, strict=True)}
+                raw_uid = row_map.get("id") or row_map.get("user_id")
+                if raw_uid is None:
+                    # Never guess DB-generated IDs from insertion order (could collide with an explicit admin ID).
+                    continue
+                uid_sql = _format_sql_user_fk_literal(raw_uid, fk_dtype)
+                if not uid_sql:
+                    continue
+                uname = (
+                    row_map.get("username")
+                    or row_map.get("user_name")
+                    or row_map.get("login")
+                    or row_map.get("login_name")
+                    or row_map.get("email")
+                    or ""
+                ).strip()
+                rval = (
+                    row_map.get("role")
+                    or row_map.get("roles")
+                    or row_map.get("role_name")
+                    or row_map.get("role_key")
+                    or row_map.get("user_role")
+                    or ""
+                ).strip()
+                flag_val = (
+                    row_map.get("is_admin")
+                    or row_map.get("is_superuser")
+                    or row_map.get("admin")
+                    or ""
+                ).strip().lower()
+                dedupe_key = (raw_uid.strip(), uname.lower())
+                if dedupe_key in seen_users:
+                    continue
+                seen_users.add(dedupe_key)
+                is_admin = (
+                    bool(rval and _SQL_ADMIN_ROLE_RE.search(rval))
+                    or flag_val in {"1", "true", "yes"}
+                    or uname.lower() == "admin"
+                )
+                if is_admin and admin_row is None:
+                    admin_row = (raw_uid.strip(), uid_sql, uname)
+                elif not is_admin and len(non_admin_rows) < 2:
+                    non_admin_rows.append((raw_uid.strip(), uid_sql, uname))
+
+    selected: list[tuple[str, str, str, str]] = []
+    if admin_row is not None:
+        selected.append(("admin", *admin_row))
+    for role_name, row in zip(("user_a", "user_b"), non_admin_rows, strict=False):
+        selected.append((role_name, *row))
+    if not selected:
+        return None
+
+    if not data_locations:
+        default_data = root / "src/main/resources/data.sql"
+        if default_data.is_file() and not default_data.is_symlink():
+            data_locations = ["classpath:data.sql"]
+
+    return {
+        "session_table": session_table_name,
+        **session_spec,
+        "header_name": header_name,
+        "cookie_name": cookie_name,
+        "data_locations": data_locations,
+        "users": selected,
+    }
+
+
+def _materialize_sql_session_seed(
+    plan: Mapping[str, Any],
+) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """Generate random tokens, compatible INSERT SQL, base64 payload, and session specs."""
+    session_table = str(plan["session_table"])
+    token_col = str(plan["token_col"])
+    user_fk_col = str(plan["user_fk_col"])
+    expires_col = plan.get("expires_col")
+    created_col = plan.get("created_col")
+    created_required = bool(plan.get("created_required"))
+    header_name = plan.get("header_name")
+    cookie_name = plan.get("cookie_name")
+
+    for ident in (session_table, token_col, user_fk_col, expires_col, created_col):
+        if ident is not None and not _SQL_IDENT_RE.match(str(ident)):
+            raise ValueError(f"Unsafe SQL identifier in session seed plan: {ident!r}")
+
+    lines: list[str] = []
+    sessions: dict[str, dict[str, Any]] = {}
+    for role, raw_uid, uid_sql, uname in plan["users"]:
+        tok = f"sl_sess_{role}_{secrets.token_hex(16)}"
+        cols = [token_col, user_fk_col]
+        vals = [f"'{tok}'", str(uid_sql)]
+        if expires_col:
+            cols.append(str(expires_col))
+            vals.append("TIMESTAMP '2099-12-31 23:59:59'")
+        if created_required and created_col:
+            cols.append(str(created_col))
+            vals.append("CURRENT_TIMESTAMP")
+        lines.append(f"INSERT INTO {session_table} ({', '.join(cols)}) VALUES ({', '.join(vals)});")
+        sessions[str(role)] = {
+            "headers": {str(header_name): tok} if header_name else {},
+            "cookies": {str(cookie_name): tok} if cookie_name else {},
+            "user_id": int(raw_uid) if str(raw_uid).isdigit() else str(raw_uid),
+            "username": str(uname) or None,
+            "secrets": [tok],
+        }
+
+    sql = "\n".join(lines) + "\n"
+    sql_b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
+    return sql, sql_b64, sessions
 
 
 def _detect_java_blueprint(root: Path) -> StackBlueprint | None:
@@ -874,6 +1493,10 @@ def _go_mod_requires_cgo(root: Path, gomod_text: str) -> bool:
 
 def _extract_go_viper_env(root: Path, *, app_port: int) -> dict[str, str]:
     """Generically detect Cobra/Viper ``SetEnvPrefix`` and wire referenced port/data/mode env vars."""
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return {}
     candidates: list[Path] = []
     seen: set[Path] = set()
 
@@ -884,7 +1507,7 @@ def _extract_go_viper_env(root: Path, *, app_port: int) -> dict[str, str]:
             resolved = path.resolve(strict=True)
         except OSError:
             return
-        if not resolved.is_relative_to(root) or resolved in seen:
+        if not resolved.is_relative_to(root_resolved) or resolved in seen:
             return
         low = path.name.lower()
         if not low.endswith(".go") or low.endswith("_test.go"):
@@ -1009,6 +1632,35 @@ def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
     )
 
 
+_PY_DECORATOR_ROUTE_METHODS: frozenset[str] = frozenset(
+    {"route", "get", "post", "put", "delete", "patch", "options", "head"}
+)
+_PY_ROUTE_METHODS: frozenset[str] = _PY_DECORATOR_ROUTE_METHODS | frozenset(
+    {"register_blueprint", "include_router", "add_url_rule"}
+)
+_PY_CLI_SERVER_LIBS: frozenset[str] = frozenset(
+    {"eventlet", "waitress", "gevent", "werkzeug", "uvicorn"}
+)
+_PY_NON_HTTP_RUN_RECEIVERS: frozenset[str] = frozenset(
+    {
+        "subprocess",
+        "asyncio",
+        "trio",
+        "anyio",
+        "pytest",
+        "unittest",
+        "re",
+        "os",
+        "sys",
+        "pathlib",
+        "logging",
+        "threading",
+        "multiprocessing",
+    }
+)
+_SAFE_PY_SCRIPT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\.py$")
+
+
 def _infer_python_framework(text: str) -> str | None:
     low = text.lower()
     if "fastapi" in low or "uvicorn" in low:
@@ -1020,6 +1672,84 @@ def _infer_python_framework(text: str) -> str | None:
     return None
 
 
+def _call_registers_python_route(node: ast.Call, attr: str) -> bool:
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name) and func.value.id == attr:
+            if func.attr in _PY_ROUTE_METHODS:
+                return True
+        if func.attr == "add_resource":
+            return True
+    return False
+
+
+def _decorator_registers_python_route(dec: ast.expr, attr: str) -> bool:
+    if isinstance(dec, ast.Call):
+        return _call_registers_python_route(dec, attr)
+    if isinstance(dec, ast.Attribute):
+        return (
+            isinstance(dec.value, ast.Name)
+            and dec.value.id == attr
+            and dec.attr in _PY_DECORATOR_ROUTE_METHODS
+        )
+    return False
+
+
+def _stmts_register_python_route(
+    stmts: list[ast.stmt], attr: str, *, include_defs: bool
+) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if any(_decorator_registers_python_route(d, attr) for d in stmt.decorator_list):
+                return True
+            if include_defs and _stmts_register_python_route(
+                stmt.body, attr, include_defs=True
+            ):
+                return True
+        elif isinstance(stmt, ast.If):
+            if _stmts_register_python_route(stmt.body, attr, include_defs=include_defs):
+                return True
+            if _stmts_register_python_route(stmt.orelse, attr, include_defs=include_defs):
+                return True
+        elif isinstance(stmt, ast.Try):
+            if _stmts_register_python_route(stmt.body, attr, include_defs=include_defs):
+                return True
+            if any(
+                _stmts_register_python_route(h.body, attr, include_defs=include_defs)
+                for h in stmt.handlers
+            ):
+                return True
+            if _stmts_register_python_route(stmt.orelse, attr, include_defs=include_defs):
+                return True
+            if _stmts_register_python_route(stmt.finalbody, attr, include_defs=include_defs):
+                return True
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            if _stmts_register_python_route(stmt.body, attr, include_defs=include_defs):
+                return True
+        elif isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)):
+            if stmt.value is not None and any(
+                isinstance(sub, ast.Call) and _call_registers_python_route(sub, attr)
+                for sub in ast.walk(stmt.value)
+            ):
+                return True
+    return False
+
+
+def _python_app_has_deferred_routes(text: str, attr: str) -> bool:
+    """Return True iff ``attr`` has no top-level routes and >=1 function registers routes on it."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    if _stmts_register_python_route(tree.body, attr, include_defs=False):
+        return False
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and _stmts_register_python_route(node.body, attr, include_defs=True)
+        for node in ast.walk(tree)
+    )
+
+
 def _match_python_file_entrypoint(
     text: str, module_name: str
 ) -> tuple[int, str, str | None] | None:
@@ -1028,7 +1758,8 @@ def _match_python_file_entrypoint(
         attr, fw_class = match.group(1), match.group(2).lower()
         entry = f"{module_name}:{attr}"
         if _SAFE_PY_ENTRYPOINT_RE.match(entry):
-            return 1, entry, fw_class
+            prio = 5 if _python_app_has_deferred_routes(text, attr) else 1
+            return prio, entry, fw_class
 
     if match := _PY_TOPLEVEL_FACTORY_ASSIGN_RE.search(text):
         attr = match.group(1)
@@ -1073,6 +1804,10 @@ def _match_python_file_entrypoint(
 
 def _iter_python_entrypoint_candidates(root: Path) -> list[tuple[Path, str]]:
     """Yield preferred entrypoints first, then root-level and 1-level package .py files."""
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return []
     seen: set[Path] = set()
     candidates: list[tuple[Path, str]] = []
 
@@ -1085,7 +1820,7 @@ def _iter_python_entrypoint_candidates(root: Path) -> list[tuple[Path, str]]:
             resolved = fpath.resolve(strict=True)
         except OSError:
             return
-        if not resolved.is_relative_to(root) or resolved in seen:
+        if not resolved.is_relative_to(root_resolved) or resolved in seen:
             return
         seen.add(resolved)
         candidates.append((fpath, module_name))
@@ -1146,23 +1881,313 @@ def _iter_python_entrypoint_candidates(root: Path) -> list[tuple[Path, str]]:
     return candidates
 
 
-def _find_python_entrypoint(root: Path) -> tuple[str | None, str | None]:
-    """Return (asgi_or_wsgi_entrypoint, detected_framework_hint)."""
+def _find_python_entrypoint_scored(root: Path) -> tuple[str | None, str | None, int | None]:
+    """Return (asgi_or_wsgi_entrypoint, detected_framework_hint, priority)."""
     best: tuple[int, str, str | None] | None = None
     for fpath, module_name in _iter_python_entrypoint_candidates(root):
-        text = _safe_read_text(fpath, max_bytes=65_536)
+        text = _safe_read_text(fpath, max_bytes=_MAX_MANIFEST_BYTES)
         if not text:
             continue
         hit = _match_python_file_entrypoint(text, module_name)
         if hit is None:
             continue
         if hit[0] == 1:
-            return hit[1], hit[2]
+            return hit[1], hit[2], hit[0]
         if best is None or hit[0] < best[0]:
             best = hit
     if best is not None:
-        return best[1], best[2]
-    return None, None
+        return best[1], best[2], best[0]
+    return None, None, None
+
+
+def _find_python_entrypoint(root: Path) -> tuple[str | None, str | None]:
+    """Return (asgi_or_wsgi_entrypoint, detected_framework_hint)."""
+    entry, fw, _prio = _find_python_entrypoint_scored(root)
+    return entry, fw
+
+
+def _build_python_import_aliases(tree: ast.Module) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                aliases[local] = target
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                aliases[local] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def _resolve_dotted_call(func: ast.expr, aliases: dict[str, str]) -> str | None:
+    parts: list[str] = []
+    cur: ast.expr = func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    head = aliases.get(parts[0], parts[0])
+    if len(parts) == 1:
+        return head
+    return ".".join([head, *parts[1:]])
+
+
+def _parse_getopt_shortopts(shortopts: str) -> dict[str, bool]:
+    """Parse getopt short option string into {opt_char: takes_arg}."""
+    parsed: dict[str, bool] = {}
+    idx = 0
+    n = len(shortopts)
+    while idx < n:
+        ch = shortopts[idx]
+        if idx == 0 and ch in {":", "+", "-"}:
+            idx += 1
+            continue
+        if ch == ":":
+            idx += 1
+            continue
+        takes_arg = idx + 1 < n and shortopts[idx + 1] == ":"
+        parsed[ch] = takes_arg
+        idx += 2 if takes_arg else 1
+    return parsed
+
+
+def _iter_module_level_calls(stmts: list[ast.stmt]) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.If):
+            calls.extend(_iter_module_level_calls(stmt.body))
+            calls.extend(_iter_module_level_calls(stmt.orelse))
+        elif isinstance(stmt, ast.Try):
+            calls.extend(_iter_module_level_calls(stmt.body))
+            for handler in stmt.handlers:
+                calls.extend(_iter_module_level_calls(handler.body))
+            calls.extend(_iter_module_level_calls(stmt.orelse))
+            calls.extend(_iter_module_level_calls(stmt.finalbody))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            calls.extend(_iter_module_level_calls(stmt.body))
+        else:
+            calls.extend(n for n in ast.walk(stmt) if isinstance(n, ast.Call))
+    return calls
+
+
+def _inspect_python_cli_server(
+    target_tree: ast.Module, target_text: str
+) -> tuple[bool, list[str], list[str]]:
+    """Inspect a main() module via AST for HTTP server calls and safe CLI flags."""
+    aliases = _build_python_import_aliases(target_tree)
+    has_server = False
+    extra_modules: set[str] = set()
+    short_opts: dict[str, bool] = {}
+    argparse_flags: set[str] = set()
+
+    for node in ast.walk(target_tree):
+        if not isinstance(node, ast.Call):
+            continue
+        resolved = _resolve_dotted_call(node.func, aliases)
+
+        if resolved is not None:
+            if resolved == "eventlet.wsgi.server" or resolved.endswith(".eventlet.wsgi.server"):
+                has_server = True
+                extra_modules.add("eventlet")
+            elif resolved == "waitress.serve" or resolved.endswith(".waitress.serve"):
+                has_server = True
+                extra_modules.add("waitress")
+            elif resolved == "gevent.pywsgi" or resolved.startswith("gevent.pywsgi."):
+                has_server = True
+                extra_modules.add("gevent")
+            elif resolved == "run_simple" or resolved.endswith(".run_simple"):
+                has_server = True
+                extra_modules.add("werkzeug")
+            elif resolved == "make_server" or resolved.endswith(".make_server"):
+                has_server = True
+            elif resolved == "uvicorn.run" or resolved.endswith(".uvicorn.run"):
+                has_server = True
+                extra_modules.add("uvicorn")
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "run"
+                and resolved.split(".", 1)[0] not in _PY_NON_HTTP_RUN_RECEIVERS
+            ):
+                has_server = True
+
+            if resolved in {"getopt", "gnu_getopt", "getopt.getopt", "getopt.gnu_getopt"}:
+                opt_node: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+                if opt_node is None:
+                    for kw in node.keywords:
+                        if kw.arg == "shortopts":
+                            opt_node = kw.value
+                            break
+                if isinstance(opt_node, ast.Constant) and isinstance(opt_node.value, str):
+                    for ch, takes_arg in _parse_getopt_shortopts(opt_node.value).items():
+                        short_opts[ch] = takes_arg
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "run":
+            has_server = True
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            takes_single_value = True
+            for kw in node.keywords:
+                if (
+                    kw.arg == "action"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value
+                    in {"store_true", "store_false", "store_const", "count", "help", "version"}
+                ):
+                    takes_single_value = False
+                    break
+                if (
+                    kw.arg == "nargs"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value in {0, "?"}
+                ):
+                    takes_single_value = False
+                    break
+            if takes_single_value:
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        argparse_flags.add(arg.value)
+
+    if not has_server:
+        return False, [], []
+
+    cli_args: list[str] = []
+    has_port = False
+    has_host = False
+    target_low = target_text.lower()
+
+    if short_opts:
+        if short_opts.get("d") is True and any(
+            k in target_low for k in ("datastore", "data_dir", "datadir")
+        ):
+            cli_args.extend(["-d", "/tmp/datastore"])
+        if short_opts.get("C") is False and any(
+            k in target_low for k in ("create", "mkdir", "makedirs")
+        ):
+            cli_args.append("-C")
+        if short_opts.get("h") is True:
+            cli_args.extend(["-h", "0.0.0.0"])
+            has_host = True
+        if short_opts.get("p") is True:
+            cli_args.extend(["-p", str(DEFAULT_APP_PORT)])
+            has_port = True
+
+    if not has_host and "--host" in argparse_flags:
+        cli_args.extend(["--host", "0.0.0.0"])
+    if not has_port and "--port" in argparse_flags:
+        cli_args.extend(["--port", str(DEFAULT_APP_PORT)])
+
+    return True, cli_args, sorted(extra_modules)
+
+
+def _has_top_level_main_def(tree: ast.Module) -> bool:
+    return any(
+        isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "main"
+        for stmt in tree.body
+    )
+
+
+def _find_python_cli_server_entrypoint(
+    root: Path,
+) -> tuple[list[str], str, list[str]] | None:
+    """Discover a safe root-level Python CLI server launcher strictly via AST."""
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return None
+    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.suffix != ".py":
+            continue
+        low = entry.name.lower()
+        if low in _PY_SKIP_FILES or low.startswith("test_") or low.endswith("_test.py"):
+            continue
+        script_rel = entry.name
+        if not _SAFE_PY_SCRIPT_RE.match(script_rel):
+            continue
+        try:
+            resolved = entry.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root_resolved):
+            continue
+
+        script_text = _safe_read_text(entry, max_bytes=_MAX_MANIFEST_BYTES)
+        if not script_text:
+            continue
+        try:
+            script_tree = ast.parse(script_text)
+        except SyntaxError:
+            continue
+
+        aliases = _build_python_import_aliases(script_tree)
+        mod_calls = _iter_module_level_calls(script_tree.body)
+        target_text: str | None = None
+        target_tree: ast.Module | None = None
+
+        # (a) Root script invokes <pkg>.main() where <pkg>/__init__.py defines def main(...).
+        for call in mod_calls:
+            dotted = _resolve_dotted_call(call.func, aliases)
+            if not dotted or not dotted.endswith(".main"):
+                continue
+            pkg_name = dotted.rsplit(".", 1)[0]
+            if not pkg_name.isidentifier():
+                continue
+            pkg_dir = root / pkg_name
+            init_path = pkg_dir / "__init__.py"
+            if (
+                pkg_dir.is_symlink()
+                or not pkg_dir.is_dir()
+                or init_path.is_symlink()
+                or not init_path.is_file()
+            ):
+                continue
+            try:
+                init_resolved = init_path.resolve(strict=True)
+            except OSError:
+                continue
+            if not init_resolved.is_relative_to(root_resolved):
+                continue
+            init_text = _safe_read_text(init_path, max_bytes=_MAX_MANIFEST_BYTES)
+            if not init_text:
+                continue
+            try:
+                init_tree = ast.parse(init_text)
+            except SyntaxError:
+                continue
+            if _has_top_level_main_def(init_tree):
+                target_text = init_text
+                target_tree = init_tree
+                break
+
+        # (b) Root script directly defines def main(...) and calls main().
+        if target_tree is None and _has_top_level_main_def(script_tree):
+            if any(
+                isinstance(call.func, ast.Name) and call.func.id == "main" for call in mod_calls
+            ):
+                target_text = script_text
+                target_tree = script_tree
+
+        if target_tree is None or target_text is None:
+            continue
+
+        has_server, cli_args, extra_modules = _inspect_python_cli_server(target_tree, target_text)
+        if not has_server:
+            continue
+
+        run_cmd = ["python3", script_rel, *cli_args]
+        framework = _infer_python_framework(target_text) or "flask"
+        return run_cmd, framework, extra_modules
+
+    return None
 
 
 def _is_import_error_try(node: ast.Try) -> bool:
@@ -1237,6 +2262,10 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
     Skips ``try ... except ImportError`` guards and ``if TYPE_CHECKING:`` blocks so
     apps with compatibility shims stay on the fast zero-network path.
     """
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return [], False
     local_modules: set[str] = set()
     for entry in root.iterdir():
         if entry.is_symlink() or entry.name.startswith("."):
@@ -1259,9 +2288,9 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
             resolved = fpath.resolve(strict=True)
         except OSError:
             return
-        if not resolved.is_relative_to(root) or resolved in seen_files:
+        if not resolved.is_relative_to(root_resolved) or resolved in seen_files:
             return
-        text = _safe_read_text(fpath, max_bytes=65_536)
+        text = _safe_read_text(fpath, max_bytes=_MAX_MANIFEST_BYTES)
         if not text:
             return
         seen_files.add(resolved)
@@ -1304,13 +2333,20 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
         if scanned >= 64:
             break
 
-    # Also ensure the CLI runner module itself (e.g. uvicorn / flask) is present.
+    # Also ensure the CLI runner module itself (e.g. uvicorn / flask) or CLI server libs exist.
     if "-m" in run_cmd:
         idx = run_cmd.index("-m")
         if idx + 1 < len(run_cmd):
             runner_mod = run_cmd[idx + 1].split(".", 1)[0]
             if _PY_MODULE_NAME_RE.match(runner_mod):
                 raw_imports.add(runner_mod)
+    elif len(run_cmd) >= 2 and _SAFE_PY_SCRIPT_RE.match(run_cmd[1]):
+        _scan_py_file(root / run_cmd[1])
+        cli_hit = _find_python_cli_server_entrypoint(root)
+        if cli_hit is not None and cli_hit[0][:2] == run_cmd[:2]:
+            for mod in cli_hit[2]:
+                if _PY_MODULE_NAME_RE.match(mod):
+                    raw_imports.add(mod)
 
     stdlib = sys.stdlib_module_names - _PY_MISSING_MOD_TO_PACKAGE.keys()
     filtered = sorted(
@@ -1374,26 +2410,10 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
         manifest_lines.append(_safe_read_text(pyproject_path).lower())
 
     dep_text = "\n".join(manifest_lines)
-    entrypoint, code_fw = _find_python_entrypoint(root)
-
-    framework: str | None = code_fw
-    if framework is None:
-        if any(tok in dep_text for tok in ("fastapi", "uvicorn", "starlette")):
-            framework = "fastapi"
-        elif "flask" in dep_text:
-            framework = "flask"
-        elif "django" in dep_text:
-            framework = "django"
-        elif entrypoint:
-            framework = "python_web"
-
-    if framework is None:
-        return None
-
-    if entrypoint is None:
-        entrypoint = "app.main:app"
-    if not _SAFE_PY_ENTRYPOINT_RE.match(entrypoint):
-        return None
+    entrypoint, code_fw, entry_prio = _find_python_entrypoint_scored(root)
+    cli_hit: tuple[list[str], str, list[str]] | None = None
+    if entry_prio is None or entry_prio >= 4:
+        cli_hit = _find_python_cli_server_entrypoint(root)
 
     needs_mysql = any(
         tok in dep_text for tok in ("pymysql", "mysqlclient", "mysql-connector", "aiomysql")
@@ -1401,50 +2421,73 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
     needs_postgres = any(tok in dep_text for tok in ("psycopg", "psycopg2", "asyncpg"))
     needs_redis = any(tok in dep_text for tok in ("redis", "aioredis", "celery"))
 
-    if framework == "flask":
-        module_only, attr = entrypoint.split(":", 1)
-        flask_target = module_only if attr == "app" else entrypoint
-        run_cmd = [
-            "python3",
-            "-m",
-            "flask",
-            "--app",
-            flask_target,
-            "run",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(DEFAULT_APP_PORT),
-        ]
-    elif framework == "django":
-        run_cmd = [
-            "python3",
-            "manage.py",
-            "runserver",
-            f"0.0.0.0:{DEFAULT_APP_PORT}",
-            "--noreload",
-        ]
+    if cli_hit is not None:
+        run_cmd, framework, _cli_extra_modules = cli_hit
     else:
-        run_cmd = [
-            "python3",
-            "-m",
-            "uvicorn",
-            entrypoint,
-        ]
-        if entrypoint.endswith(":create_app"):
-            run_cmd.append("--factory")
-        run_cmd.extend(
-            [
+        framework = code_fw
+        if framework is None:
+            if any(tok in dep_text for tok in ("fastapi", "uvicorn", "starlette")):
+                framework = "fastapi"
+            elif "flask" in dep_text:
+                framework = "flask"
+            elif "django" in dep_text:
+                framework = "django"
+            elif entrypoint:
+                framework = "python_web"
+
+        if framework is None:
+            return None
+
+        if entrypoint is None:
+            entrypoint = "app.main:app"
+        if not _SAFE_PY_ENTRYPOINT_RE.match(entrypoint):
+            return None
+
+        if framework == "flask":
+            module_only, attr = entrypoint.split(":", 1)
+            flask_target = module_only if attr == "app" else entrypoint
+            run_cmd = [
+                "python3",
+                "-m",
+                "flask",
+                "--app",
+                flask_target,
+                "run",
                 "--host",
                 "0.0.0.0",
                 "--port",
                 str(DEFAULT_APP_PORT),
             ]
-        )
+        elif framework == "django":
+            run_cmd = [
+                "python3",
+                "manage.py",
+                "runserver",
+                f"0.0.0.0:{DEFAULT_APP_PORT}",
+                "--noreload",
+            ]
+        else:
+            run_cmd = [
+                "python3",
+                "-m",
+                "uvicorn",
+                entrypoint,
+            ]
+            if entrypoint.endswith(":create_app"):
+                run_cmd.append("--factory")
+            run_cmd.extend(
+                [
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    str(DEFAULT_APP_PORT),
+                ]
+            )
 
     app_env = {
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": "/workspace",
+        "PORT": str(DEFAULT_APP_PORT),
         "BENCH_DB_PATH": "/tmp/bench.db",
         "BENCH_EXPORT_DIR": "/tmp/exports",
     }
@@ -1593,7 +2636,8 @@ def _validate_and_lock_probe_url(
     except ValueError:
         return None, f"Invalid probe base URL port: {base_url}"
 
-    if _URI_SCHEME_RE.match(cleaned) or "://" in cleaned:
+    path_head = cleaned.split("?", 1)[0].split("#", 1)[0]
+    if _URI_SCHEME_RE.match(path_head) or "://" in path_head:
         parsed = urllib.parse.urlsplit(cleaned)
         try:
             actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1867,9 +2911,11 @@ class ManagedLiveStack:
         self._containers: list[Any] = []
         self._ephemeral_volumes: list[Any] = []
         self._probe_container: Any = None
+        self._canary_container: Any = None
         self._app_container: Any = None
         self._db_password: str = secrets.token_hex(12)
         self._runtime_credentials: dict[str, str] = {}
+        self._preseeded_sessions: dict[str, dict[str, Any]] = {}
         self._runtime_notes: str = ""
         self._started: bool = False
         self._lifecycle = asyncio.Lock()
@@ -1895,6 +2941,14 @@ class ManagedLiveStack:
         return f"http://app:{self._blueprint.app_port}"
 
     @property
+    def canary_url(self) -> str | None:
+        return (
+            f"http://canary:{DEFAULT_CANARY_PORT}"
+            if self._canary_container is not None
+            else None
+        )
+
+    @property
     def started(self) -> bool:
         return self._started
 
@@ -1905,6 +2959,10 @@ class ManagedLiveStack:
     @property
     def runtime_credentials(self) -> dict[str, str]:
         return dict(self._runtime_credentials)
+
+    @property
+    def preseeded_sessions(self) -> dict[str, dict[str, Any]]:
+        return deepcopy(self._preseeded_sessions)
 
     def _stack_labels(self, role: str, *, ephemeral: bool = False) -> dict[str, str]:
         labels = {
@@ -2199,6 +3257,89 @@ class ManagedLiveStack:
         probe.start()
         self._probe_container = probe
         return probe
+
+    def _start_canary_sidecar(self, client: docker.DockerClient) -> Any | None:
+        canary: Any = None
+        try:
+            canary = self._create_hardened_container(
+                client,
+                role="canary",
+                image=DEFAULT_BASE_SANDBOX_IMAGE,
+                command=["python3", "-I", "-c", _CANARY_SERVER_SCRIPT],
+                alias="canary",
+                mem_limit="64m",
+                pids_limit=32,
+                read_only=True,
+                user="65534:65534",
+                tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777,size=8m"},
+            )
+            canary.start()
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                res = canary.exec_run(
+                    [
+                        "python3",
+                        "-I",
+                        "-c",
+                        (
+                            "import urllib.request; "
+                            f"print(urllib.request.urlopen('http://127.0.0.1:{DEFAULT_CANARY_PORT}/ping', timeout=1).read().decode())"
+                        ),
+                    ],
+                    user="65534:65534",
+                )
+                raw_out = res.output[0] if isinstance(res.output, tuple) else (res.output or b"")
+                if res.exit_code == 0 and b"SHADOWLENS_CANARY_OK" in (raw_out or b""):
+                    self._canary_container = canary
+                    return canary
+                time.sleep(0.25)
+            raise RuntimeError("Canary sidecar failed readiness check on /ping")
+        except Exception as exc:
+            logger.warning(
+                "Failed to start canary sidecar (stack=%s); continuing without OOB canary: %s",
+                self._stack_id,
+                exc,
+            )
+            if canary is not None:
+                if canary in self._containers:
+                    self._containers.remove(canary)
+                with suppress(Exception):
+                    canary.remove(force=True, v=True)
+            self._canary_container = None
+            return None
+
+    def read_canary_hits(self, token: str | None = None) -> list[dict[str, Any]]:
+        """Read recorded OOB/SSRF hits from the isolated canary sidecar via host exec."""
+        if self._canary_container is None:
+            return []
+        res = self._canary_container.exec_run(
+            ["sh", "-c", "cat /tmp/canary_hits.jsonl 2>/dev/null || true"],
+            user="65534:65534",
+            demux=True,
+        )
+        if res.exit_code != 0:
+            return []
+        raw_out = res.output if isinstance(res.output, tuple) else (res.output, b"")
+        stdout = (raw_out[0] or b"").decode("utf-8", errors="replace")
+        hits: list[dict[str, Any]] = []
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if token and token not in f"{entry.get('path') or ''}{entry.get('query') or ''}":
+                continue
+            hits.append(entry)
+        return hits
+
+    async def aread_canary_hits(self, token: str | None = None) -> list[dict[str, Any]]:
+        """Async wrapper around ``read_canary_hits``."""
+        return await asyncio.to_thread(self.read_canary_hits, token)
 
     def _start_redis_sidecar(self, client: docker.DockerClient) -> None:
         redis_c = self._create_hardened_container(
@@ -2549,6 +3690,23 @@ class ManagedLiveStack:
                 ]
             )
 
+        self._preseeded_sessions = {}
+        session_seed_b64: str | None = None
+        if not self._blueprint.needs_mysql and not self._blueprint.needs_postgres:
+            session_plan = _plan_sql_session_seed(self._project_root)
+            if session_plan is not None:
+                _seed_sql, session_seed_b64, preseeded = _materialize_sql_session_seed(session_plan)
+                self._preseeded_sessions = preseeded
+                data_locs = list(session_plan["data_locations"]) + [
+                    "file:/tmp/shadowlens-session-seed.sql"
+                ]
+                java_args.extend(
+                    [
+                        "--spring.sql.init.mode=always",
+                        f"--spring.sql.init.data-locations={','.join(data_locs)}",
+                    ]
+                )
+
         java_tmpfs = {
             "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
             "/var/tmp": "rw,exec,nosuid,nodev,mode=1777,size=256m",
@@ -2557,6 +3715,15 @@ class ManagedLiveStack:
             # RuoYi logback.xml hardcodes /home/ruoyi/logs outside /tmp.
             java_tmpfs["/home/ruoyi/logs"] = "rw,nosuid,nodev,mode=1777,size=64m"
 
+        app_environment = {
+            **self._blueprint.app_env,
+            **self._runtime_env_overrides,
+            **self._extra_env,
+            "HOME": "/tmp",
+        }
+        if session_seed_b64 is not None:
+            app_environment["SHADOWLENS_SESSION_SEED_B64"] = session_seed_b64
+
         app = self._create_hardened_container(
             client,
             role="app",
@@ -2564,7 +3731,7 @@ class ManagedLiveStack:
             command=[
                 "sh",
                 "-ec",
-                'mkdir -p /tmp/ruoyi-upload /tmp/logs && exec "$@"',
+                'mkdir -p /tmp/ruoyi-upload /tmp/logs && if [ -n "${SHADOWLENS_SESSION_SEED_B64:-}" ]; then printf %s "$SHADOWLENS_SESSION_SEED_B64" | base64 -d > /tmp/shadowlens-session-seed.sql; fi && exec "$@"',
                 "--",
                 *java_args,
             ],
@@ -2573,12 +3740,7 @@ class ManagedLiveStack:
             pids_limit=self._pids_limit,
             read_only=True,
             user="65534:65534",
-            environment={
-                **self._blueprint.app_env,
-                **self._runtime_env_overrides,
-                **self._extra_env,
-                "HOME": "/tmp",
-            },
+            environment=app_environment,
             volumes={app_vol.name: {"bind": "/workspace", "mode": "rw"}},
             working_dir="/workspace",
             tmpfs=java_tmpfs,
@@ -2590,6 +3752,10 @@ class ManagedLiveStack:
         notes = [f"Isolated Java ({self._blueprint.framework}) service at {self.base_url}."]
         if self._blueprint.seed_credentials_hint:
             notes.append(self._blueprint.seed_credentials_hint)
+        if self._preseeded_sessions:
+            notes.append(
+                f"Preseeded {len(self._preseeded_sessions)} ephemeral SQL session(s) for roles {sorted(self._preseeded_sessions)}."
+            )
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
@@ -3518,6 +4684,7 @@ class ManagedLiveStack:
         health_paths = list(self._blueprint.health_paths or ["/"])
         deadline = time.monotonic() + self._startup_timeout
         last_resp: dict[str, Any] = {}
+        grace_404_cycles = 0
         while time.monotonic() < deadline:
             if self._app_container is not None:
                 with suppress(Exception):
@@ -3530,9 +4697,20 @@ class ManagedLiveStack:
                     raise RuntimeError(
                         f"App container exited prematurely (status={status}):\n{logs}"
                     )
+            saw_404 = False
             for path in health_paths:
                 last_resp = self._probe_http_sync("GET", path, timeout=3.0)
-                if last_resp.get("status_code", 0) > 0:
+                code = int(last_resp.get("status_code", 0))
+                if code > 0 and code != 404:
+                    return
+                if code == 404:
+                    saw_404 = True
+            if saw_404:
+                grace_404_cycles += 1
+                if grace_404_cycles >= 3:
+                    warning = "Warning: all health paths returned HTTP 404"
+                    if warning not in self._runtime_notes:
+                        self._runtime_notes = f"{self._runtime_notes} {warning}".strip()
                     return
             time.sleep(0.75)
 
@@ -3553,6 +4731,7 @@ class ManagedLiveStack:
         try:
             self._create_internal_network(client)
             self._start_probe_container(client)
+            self._start_canary_sidecar(client)
 
             if self._blueprint.needs_redis:
                 self._start_redis_sidecar(client)
@@ -3653,7 +4832,9 @@ class ManagedLiveStack:
         self._ephemeral_volumes.clear()
         self._network = None
         self._probe_container = None
+        self._canary_container = None
         self._app_container = None
+        self._preseeded_sessions.clear()
         self._started = False
 
         try:
@@ -4167,6 +5348,7 @@ def provision_multirole_sessions(
 
 __all__ = [
     "DEFAULT_APP_PORT",
+    "DEFAULT_CANARY_PORT",
     "DEFAULT_BASE_SANDBOX_IMAGE",
     "DEFAULT_BUILDER_SANDBOX_IMAGE",
     "DEFAULT_JVM_GO_SANDBOX_IMAGE",

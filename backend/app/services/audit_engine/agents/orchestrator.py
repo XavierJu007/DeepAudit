@@ -176,11 +176,55 @@ _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
 _HIGH_SEVERITIES = frozenset({"critical", "high"})
+_AUTO_PATCH_SEVERITIES = frozenset({"critical", "high", "medium"})
+_MAX_MEDIUM_BLIND_REPRO_FINDINGS = 8
+_NON_HTTP_STATIC_TYPES = frozenset(
+    {
+        "weak_hash",
+        "weak_crypto",
+        "hardcoded_secret",
+        "insecure_random",
+        "missing_hsts",
+        "insecure_cookie",
+        "cleartext_storage",
+        "weak_cipher",
+        "improper_certificate_validation",
+    }
+)
+_NON_HTTP_STATIC_CWES = frozenset(
+    {
+        "CWE-259",
+        "CWE-295",
+        "CWE-327",
+        "CWE-328",
+        "CWE-330",
+        "CWE-338",
+        "CWE-614",
+        "CWE-798",
+        "CWE-1004",
+    }
+)
+_HTTP_ROUTE_HINT_RE = re.compile(
+    r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/[A-Za-z0-9_./{}:-]*",
+    re.IGNORECASE,
+)
+_CWE_PREFIX_RE = re.compile(r"^(CWE-\d+)", re.IGNORECASE)
 _LOGIN_ENDPOINT_RE = re.compile(
     r"(?:/login|/signin|/sign-in|/auth/login|/auth/token)(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 _LOGIN_CRED_RE = re.compile(r"(?:password|passwd|token|cookie|session)", re.IGNORECASE)
+
+
+def _is_http_reproducible_medium(cand: CandidateFinding) -> bool:
+    vtype = str(getattr(cand, "vulnerability_type", "") or "").strip().lower().replace("-", "_")
+    raw_cwe = str(getattr(cand, "cwe_id", "") or "").strip().upper()
+    cwe_match = _CWE_PREFIX_RE.match(raw_cwe)
+    cwe = cwe_match.group(1).upper() if cwe_match else raw_cwe
+    if vtype in _NON_HTTP_STATIC_TYPES or cwe in _NON_HTTP_STATIC_CWES:
+        text = "\n".join(str(getattr(cand, attr, "") or "") for attr in ("poc_script", "summary"))
+        return bool(_HTTP_ROUTE_HINT_RE.search(text))
+    return True
 
 
 def _is_login_first_candidate(cand: Any) -> bool:
@@ -5566,16 +5610,26 @@ class AuditOrchestrator:
         snapshot = await self.board.to_snapshot()
         raw_findings = snapshot.get("findings") or {}
         trigger_set = {s.lower() for s in live_cfg.trigger_severities}
-        eligible: list[CandidateFinding] = []
+        high_and_other: list[CandidateFinding] = []
+        medium_candidates: list[CandidateFinding] = []
         for raw in raw_findings.values():
             cand = CandidateFinding.model_validate(raw)
+            sev = (cand.severity or "").lower()
             if (
                 cand.critic_verdict != "rejected_fp"
-                and (cand.severity or "").lower() in trigger_set
+                and sev in trigger_set
                 and cand.verification_tier != "tier_a_live_verified"
             ):
-                eligible.append(cand)
+                if sev == "medium":
+                    if _is_http_reproducible_medium(cand):
+                        medium_candidates.append(cand)
+                else:
+                    high_and_other.append(cand)
 
+        medium_candidates.sort(
+            key=lambda c: (0 if _is_login_first_candidate(c) else 1, c.finding_id)
+        )
+        eligible = high_and_other + medium_candidates[:_MAX_MEDIUM_BLIND_REPRO_FINDINGS]
         eligible.sort(
             key=lambda c: (-_SEVERITY_RANK.get((c.severity or "").lower(), 0), c.finding_id)
         )
@@ -5973,7 +6027,7 @@ class AuditOrchestrator:
             for raw in raw_findings.values()
             if isinstance(raw, Mapping)
             and raw.get("critic_verdict") != "rejected_fp"
-            and str(raw.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
+            and str(raw.get("severity") or "").strip().lower() in _AUTO_PATCH_SEVERITIES
             and str(raw.get("verification_tier") or "").strip().lower() in _LIVE_CONFIRMED_TIERS
             and _resolve_unified_fix_diff(raw) is not None
         ]

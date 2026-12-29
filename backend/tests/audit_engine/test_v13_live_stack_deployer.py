@@ -424,7 +424,14 @@ async def test_managed_live_stack_enforces_hardening_alias_connect_and_maven_cac
                     m["Source"]
                 )
 
-        assert set(roles_seen.keys()) == {"probe", "redis", "mysql", "maven-build", "app"}
+        assert set(roles_seen.keys()) == {
+            "probe",
+            "canary",
+            "redis",
+            "mysql",
+            "maven-build",
+            "app",
+        }
 
         # Runtime roles run non-root with read_only=True (mysql runs as 999:999, read_only=False).
         assert roles_seen["probe"][0]["user"] == "65534:65534"
@@ -457,12 +464,12 @@ async def test_managed_live_stack_enforces_hardening_alias_connect_and_maven_cac
 
         # Runtime containers disconnected default bridge and connected to internal network with aliases.
         connected_aliases = [call.kwargs.get("aliases") for call in net.connect.call_args_list]
-        assert connected_aliases == [["probe"], ["redis"], ["mysql"], ["app"]]
-        assert default_bridge.disconnect.call_count == 4
+        assert connected_aliases == [["probe"], ["canary"], ["redis"], ["mysql"], ["app"]]
+        assert default_bridge.disconnect.call_count == 5
 
     # 4. Teardown removed all runtime containers, ephemeral volumes (including the
     #    task-scoped m2 cache volume), and the internal network.
-    for role in ("probe", "redis", "mysql", "app"):
+    for role in ("probe", "canary", "redis", "mysql", "app"):
         roles_seen[role][1].remove.assert_called_once_with(force=True, v=True)
     for _, vol in created_volumes:
         vol.remove.assert_called_once_with(force=True)
@@ -540,7 +547,7 @@ async def test_managed_live_stack_blocks_sensitive_extra_env_and_rolls_back_part
         await stack.start()
 
     assert stack.started is False
-    assert len(created_containers) == 2  # probe + app
+    assert len(created_containers) == 3  # probe + canary + app
     for _, c in created_containers:
         c.remove.assert_called_once_with(force=True, v=True)
     for _, v in created_volumes:
@@ -779,7 +786,7 @@ async def test_live_docker_python_fastapi_stack_probe_hardening_and_zero_leaks()
             stack_containers = client.containers.list(
                 filters={"label": f"shadowlens.stack_id={stack_id}"}
             )
-            assert len(stack_containers) == 2  # app + probe
+            assert len(stack_containers) == 3  # app + probe + canary
             for c in stack_containers:
                 c.reload()
                 hcfg = c.attrs["HostConfig"]
