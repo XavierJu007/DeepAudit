@@ -734,3 +734,94 @@ def test_sql_session_seed_skips_rows_without_explicit_id(tmp_path: Path) -> None
     assert plan is not None
     roles = {entry[0] for entry in plan["users"]}
     assert roles == {"admin"}
+
+
+def test_probe_live_authz_matrix_preserves_sessions_on_logout_and_credential_routes() -> None:
+    from app.services.audit_engine.live_authz_prober import (
+        MultiRoleSessionJar,
+        probe_live_authz_matrix,
+    )
+
+    jar = MultiRoleSessionJar()
+    jar.set_session(
+        "admin",
+        headers={"X-Session-Token": "tok-admin-live"},
+        cookies={"OPS_SESSION": "tok-admin-live"},
+        user_id=1,
+        username="admin",
+    )
+    jar.set_session(
+        "user_a",
+        headers={"X-Session-Token": "tok-alice-live"},
+        cookies={"OPS_SESSION": "tok-alice-live"},
+        user_id=2,
+        username="alice",
+    )
+
+    active_tokens = {"tok-admin-live", "tok-alice-live"}
+    seen_calls: list[tuple[str, str, bool]] = []
+
+    def transport(
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        json_body: Any = None,
+    ) -> dict[str, Any]:
+        del json_body
+        tok = (headers or {}).get("X-Session-Token") or (cookies or {}).get("OPS_SESSION")
+        seen_calls.append((method, path, bool(tok)))
+        if path == "/api/auth/logout":
+            if tok:
+                active_tokens.discard(tok)
+                return {"status_code": 200, "body_preview": '{"ok":true}'}
+            return {"status_code": 401, "body_preview": '{"error":"auth required"}'}
+        if path in {"/api/sessions/revoke", "/api/admin/sessions/revoke"}:
+            if tok:
+                active_tokens.discard(tok)
+                return {"status_code": 200, "body_preview": '{"ok":true}'}
+            return {"status_code": 401, "body_preview": '{"error":"auth required"}'}
+        if path == "/api/auth/reset-password":
+            # Intentionally buggy unauthenticated exposure must still be caught!
+            return {"status_code": 200, "body_preview": '{"reset":"ok","user":"admin"}'}
+        if path == "/api/reports/formulas/evaluate":
+            if tok in active_tokens:
+                return {"status_code": 200, "body_preview": '{"result":2}'}
+            return {"status_code": 401, "body_preview": '{"error":"auth required"}'}
+        return {"status_code": 404, "body_preview": ""}
+
+    routes = [
+        {"method": "POST", "path": "/api/auth/logout", "guard_status": "public_declared", "risk_score": 80},
+        {"method": "POST", "path": "/api/sessions/revoke", "guard_status": "authenticated_only", "risk_score": 70},
+        {"method": "POST", "path": "/api/admin/sessions/revoke", "guard_status": "authenticated_only", "risk_score": 85},
+        {"method": "POST", "path": "/api/auth/reset-password", "guard_status": "missing_guard", "risk_score": 90},
+        {"method": "POST", "path": "/api/reports/formulas/evaluate", "guard_status": "authenticated_only", "risk_score": 60},
+    ]
+
+    report = probe_live_authz_matrix(routes, transport, jar, allow_mutations=True)
+
+    # Logout and revoke MUST NEVER receive authenticated credentials.
+    assert not any(
+        has_auth
+        for _m, p, has_auth in seen_calls
+        if p
+        in {
+            "/api/auth/logout",
+            "/api/sessions/revoke",
+            "/api/admin/sessions/revoke",
+            "/api/auth/reset-password",
+        }
+    )
+    # Both live sessions remain intact for downstream probes and blind_repro!
+    assert active_tokens == {"tok-admin-live", "tok-alice-live"}
+    # Unauthenticated exposure on /api/auth/reset-password is still detected.
+    finding_paths = {f["path"] for f in report["findings"]}
+    assert "/api/auth/reset-password" in finding_paths
+    # Non-privileged /api/sessions/revoke is guarded; privileged /api/admin/sessions/revoke stays inconclusive.
+    guarded_paths = {g["path"] for g in report["guarded_routes"]}
+    inconclusive_paths = {r["path"] for r in report["inconclusive_routes"]}
+    assert "/api/auth/logout" in guarded_paths
+    assert "/api/sessions/revoke" in guarded_paths
+    assert "/api/admin/sessions/revoke" in inconclusive_paths
+    assert "/api/admin/sessions/revoke" not in guarded_paths

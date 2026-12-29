@@ -2163,8 +2163,8 @@ async def _chat_completion_with_retry(
     temperature: float,
     max_tokens: int,
     tools: list[dict[str, Any]] | None = None,
-    max_attempts: int = 3,
-    base_delay: float = 1.5,
+    max_attempts: int = 4,
+    base_delay: float = 2.0,
 ) -> Any:
     """Invoke llm_service.chat_completion with bounded exponential backoff on transient errors."""
     attempts = max(1, int(max_attempts))

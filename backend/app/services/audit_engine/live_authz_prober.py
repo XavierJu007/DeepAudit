@@ -207,6 +207,12 @@ _PUBLIC_SAFE_PATHS: frozenset[str] = frozenset(
         "/captcha",
     }
 )
+_SESSION_DESTROYING_ROUTE_RE = re.compile(
+    r"(?:^|/)(?:logout|log[-_]?out|sign[-_]?out|revoke[-_]?token|revoke|"
+    r"invalidate|change[-_]?password|reset[-_]?password|"
+    r"delete[-_]?account|deactivate)(?:/|$)",
+    re.IGNORECASE,
+)
 _TRIVIAL_BODY_RE = re.compile(
     r"^(?:\s*|\{\s*\}|\[\s*\]|null|none|ok|pong|healthy|alive|success|"
     r'\{\s*"(?:status|msg|message|code|result|ok)"\s*:\s*'
@@ -958,7 +964,18 @@ def _is_intentionally_public_route(route: Mapping[str, Any], path: str) -> bool:
         return True
     if any(
         norm.endswith(sfx)
-        for sfx in ("/login", "/signin", "/register", "/health", "/healthz", "/openapi.json")
+        for sfx in (
+            "/login",
+            "/logout",
+            "/log-out",
+            "/signin",
+            "/signout",
+            "/sign-out",
+            "/register",
+            "/health",
+            "/healthz",
+            "/openapi.json",
+        )
     ):
         return True
     return route.get("guard_status") == "public_declared" and not route.get("anomaly")
@@ -1208,7 +1225,14 @@ def probe_live_authz_matrix(
         probed_path = _substitute_canary_path(path, canary_id=canary_id) if is_dynamic else path
         json_body = dict(_CANARY_PAYLOAD) if probe_method in {"POST", "PUT", "PATCH"} else None
 
-        roles_to_probe: list[str] = ["unauth"] + [r for r in auth_roles if r != "unauth"]
+        is_public = _is_intentionally_public_route(route, path)
+        is_privileged = _is_privileged_route(route, path)
+        preserve_sessions = is_public or bool(_SESSION_DESTROYING_ROUTE_RE.search(path))
+        roles_to_probe: list[str] = (
+            ["unauth"]
+            if preserve_sessions
+            else ["unauth"] + [r for r in auth_roles if r != "unauth"]
+        )
         raw_resps: dict[str, dict[str, Any]] = {}
         steps: dict[str, dict[str, Any]] = {}
         for role in roles_to_probe:
@@ -1241,8 +1265,6 @@ def probe_live_authz_matrix(
         unauth_resp = raw_resps["unauth"]
         unauth_guarded = steps["unauth"]["guarded"]
         unauth_status = int(unauth_resp.get("status_code", 0) or 0)
-        is_public = _is_intentionally_public_route(route, path)
-        is_privileged = _is_privileged_route(route, path)
 
         verdict: Verdict
         reason: str
@@ -1276,6 +1298,27 @@ def probe_live_authz_matrix(
                 evidence = [steps["unauth"]]
                 if admin_role and admin_role in steps:
                     counter_evidence = [steps[admin_role]]
+        elif preserve_sessions and unauth_guarded and not (is_privileged or is_dynamic):
+            verdict = "confirmed_guarded"
+            reason = (
+                f"Unauthenticated access blocked ({steps['unauth']['guard_reason']}); "
+                "authenticated probe skipped to preserve live sessions"
+            )
+            evidence = [steps["unauth"]]
+        elif preserve_sessions:
+            verdict = "inconclusive"
+            reason = (
+                (
+                    f"Unauthenticated access blocked ({steps['unauth']['guard_reason']}), "
+                    "but privileged/dynamic authenticated probe skipped to preserve live sessions"
+                )
+                if unauth_guarded
+                else (
+                    f"Non-definitive unauth status ({unauth_status}); "
+                    "authenticated probe skipped to preserve live sessions"
+                )
+            )
+            evidence = [steps["unauth"]]
         else:
             # Unauth did not get 2xx data; check vertical privesc, horizontal IDOR, and guarded proof.
             role_spa_fallback = {
