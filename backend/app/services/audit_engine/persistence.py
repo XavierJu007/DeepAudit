@@ -46,6 +46,7 @@ from app.models.agent_task import (
 from app.models.project import Project
 from app.models.prompt_template import PromptTemplate
 from app.models.user_config import UserConfig
+from app.services.finding_diff import compute_finding_fingerprint
 from app.services.finding_localization_service import localized_finding_attr
 from app.services.git_ssh_service import GitSSHOperations
 from app.services.llm import LLMError, LLMService
@@ -54,11 +55,13 @@ from app.services.llm.factory import LLMFactory
 from app.services.llm.types import FatalLLMError
 from app.services.masking import resolve_effective_policy
 from app.services.report_locale import ReportLocale
+from app.services.suppression_store import get_active_suppression_map
 from app.utils.redaction import redact_log_value, redact_secrets
 from app.utils.repo_utils import repository_token
 
 from .agents.budget import AuditTokenBudget
 from .agents.prompts import is_chinese_output, normalize_output_language
+from .audit_domain import classify_finding_domain
 from .blackboard import models as board_models
 from .blackboard.store import apply_blackboard_delta
 from .blind_reproducer import (
@@ -137,6 +140,31 @@ _LIVE_CHECKPOINT_TYPES = ("start", "turn", "tool_result", "write_intent")
 _TERMINAL_EVENTS = {"task_complete", "task_cancel", "task_error", "task_end"}
 _VALID_AUDIT_DOMAINS = frozenset({"security", "quality", "performance", "all"})
 _VALID_ISSUE_DOMAINS = frozenset({"security", "quality", "performance"})
+_DOMAIN_REPORT_TITLES: dict[str, tuple[str, str]] = {
+    "security": ("安全审计报告", "Security Audit Report"),
+    "quality": ("代码质量审计报告", "Code Quality Audit Report"),
+    "performance": ("性能审计报告", "Performance Audit Report"),
+    "all": ("全维度审计报告", "Full-Stack Audit Report"),
+}
+
+
+async def _dispatch_task_alerts_safely(
+    project_id: str,
+    alert_summary: dict[str, Any],
+    *,
+    event: str,
+) -> None:
+    try:
+        from app.services.outbound_notify import dispatch_task_alerts
+
+        await dispatch_task_alerts(project_id, alert_summary, event=event)
+    except Exception:
+        logger.warning(
+            "Non-fatal alert dispatch failure for project %s task %s",
+            project_id,
+            alert_summary.get("task_id"),
+            exc_info=True,
+        )
 
 
 def normalize_audit_domain(raw: Any) -> Literal["security", "quality", "performance", "all"]:
@@ -959,6 +987,8 @@ async def sync_pipeline_state(
         task = await _checkpoint_task(db, task_id, run_id, snapshot.status)
         if task is None:
             return
+        prev_status = task.status
+        active_suppressions = get_active_suppression_map(task.project_id) if task.project_id else {}
 
         # 1. Upsert slices and maintain slice_key -> DB UUID map
         existing_slices = {
@@ -1045,6 +1075,8 @@ async def sync_pipeline_state(
             else {}
         )
         persisted_verified_count = 0
+        suppressed_candidate_ids: set[str] = set()
+        active_candidate_fps: list[str] = []
         existing_findings = {
             (row.finding_metadata or {}).get("candidate_id", row.id): row
             for row in (
@@ -1243,6 +1275,23 @@ async def sync_pipeline_state(
                 and prev_description == row.description
             ):
                 next_meta["translations"] = cached_translations
+            cand_fp = compute_finding_fingerprint(
+                {
+                    "file_path": row.file_path,
+                    "vulnerability_type": row.vulnerability_type,
+                    "cwe_id": row.cwe_id,
+                    "code_snippet": row.code_snippet,
+                    "title": row.title,
+                    "description": row.description,
+                }
+            )
+            supp_rule = active_suppressions.get(cand_fp) if active_suppressions else None
+            if supp_rule is not None:
+                next_meta["suppression"] = {"active": True, **supp_rule}
+                if cand.critic_verdict != CriticVerdict.REJECTED_FP:
+                    suppressed_candidate_ids.add(cand.finding_id)
+            elif cand.critic_verdict != CriticVerdict.REJECTED_FP:
+                active_candidate_fps.append(cand_fp)
             row.finding_metadata = _clean_pg_value(next_meta)
 
             prev_vr = (
@@ -1263,7 +1312,7 @@ async def sync_pipeline_state(
 
             if is_verified and row.verified_at is None:
                 row.verified_at = datetime.now(UTC)
-            if row.is_verified:
+            if row.is_verified and cand.finding_id not in suppressed_candidate_ids:
                 persisted_verified_count += 1
             finding_id_map[cand.finding_id] = row.id
 
@@ -1306,9 +1355,13 @@ async def sync_pipeline_state(
                 }
 
         # 6. Update AgentTask aggregates
-        active_findings = [
+        non_rejected_findings = [
             f for f in snapshot.findings if f.critic_verdict != CriticVerdict.REJECTED_FP
         ]
+        active_findings = [
+            f for f in non_rejected_findings if f.finding_id not in suppressed_candidate_ids
+        ]
+        suppressed_count = len(non_rejected_findings) - len(active_findings)
         rejected_findings = [
             f for f in snapshot.findings if f.critic_verdict == CriticVerdict.REJECTED_FP
         ]
@@ -1350,6 +1403,8 @@ async def sync_pipeline_state(
             "entrypoints_count": sum(len(s.entry_points) for s in snapshot.slices),
             "defenses_count": len(defenses_map),
             "warnings": _clean_pg_value(list(snapshot.warnings)),
+            "active_findings_count": len(active_findings),
+            "suppressed_count": suppressed_count,
         }
         if interruption_reasons:
             summary_payload["interruption_reasons"] = _clean_pg_value(interruption_reasons)
@@ -1455,9 +1510,91 @@ async def sync_pipeline_state(
         ):
             task.completed_at = datetime.now(UTC)
 
+        alert_dispatch_info: tuple[str, str, dict[str, Any]] | None = None
+        if (
+            task.status
+            in {
+                AgentTaskStatus.COMPLETED,
+                AgentTaskStatus.PARTIAL,
+                AgentTaskStatus.FAILED,
+            }
+            and prev_status != task.status
+            and task.project_id
+        ):
+            prior_task_id = await db.scalar(
+                select(AgentTask.id)
+                .where(
+                    AgentTask.project_id == task.project_id,
+                    AgentTask.status == AgentTaskStatus.COMPLETED,
+                    AgentTask.id != task.id,
+                )
+                .order_by(AgentTask.created_at.desc(), AgentTask.id.desc())
+                .limit(1)
+            )
+            if prior_task_id is not None:
+                prior_rows = (
+                    await db.execute(
+                        select(
+                            AgentFinding.file_path,
+                            AgentFinding.vulnerability_type,
+                            AgentFinding.cwe_id,
+                            AgentFinding.code_snippet,
+                            AgentFinding.title,
+                            AgentFinding.description,
+                        ).where(
+                            AgentFinding.task_id == prior_task_id,
+                            AgentFinding.critic_verdict.is_(None)
+                            | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+                        )
+                    )
+                ).all()
+                prior_fps = {
+                    compute_finding_fingerprint(
+                        {
+                            "file_path": pr.file_path,
+                            "vulnerability_type": pr.vulnerability_type,
+                            "cwe_id": pr.cwe_id,
+                            "code_snippet": pr.code_snippet,
+                            "title": pr.title,
+                            "description": pr.description,
+                        }
+                    )
+                    for pr in prior_rows
+                }
+                new_findings_count = sum(1 for fp in active_candidate_fps if fp not in prior_fps)
+            else:
+                new_findings_count = len(active_findings)
+            alert_event = (
+                "audit_failed" if task.status == AgentTaskStatus.FAILED else "audit_completed"
+            )
+            alert_dispatch_info = (
+                task.project_id,
+                alert_event,
+                {
+                    "task_id": task.id,
+                    "task_name": task.name or task.id,
+                    "status": task.status,
+                    "audit_domain": normalize_audit_domain(
+                        (task.audit_plan or {}).get("audit_domain")
+                    ),
+                    "findings_count": len(active_findings),
+                    "active_findings_count": len(active_findings),
+                    "suppressed_count": suppressed_count,
+                    "critical_count": task.critical_count,
+                    "high_count": task.high_count,
+                    "medium_count": task.medium_count,
+                    "low_count": task.low_count,
+                    "new_findings_count": new_findings_count,
+                    "error_message": task.error_message,
+                },
+            )
+
         if checkpoint is not None:
             await _add_checkpoint(db, task, checkpoint)
         await db.commit()
+    if alert_dispatch_info is not None:
+        proj_id, alert_event, alert_summary = alert_dispatch_info
+        await _dispatch_task_alerts_safely(proj_id, alert_summary, event=alert_event)
 
 
 async def _last_write_budget(db, agent_id: str, scope) -> dict | None:
@@ -2643,6 +2780,7 @@ async def run_v2_task_worker(
     except Exception as exc:
         logger.exception("v2 audit task %s failed: %s", task_id, exc)
         state = await load_resume_state(session_factory, task_id)
+        failed_alert_info: tuple[str, dict[str, Any]] | None = None
         async with session_factory() as db:
             task = await locked_run_task(db, task_id, run_id)
             if task is None:
@@ -2669,7 +2807,31 @@ async def run_v2_task_worker(
                         "state_data": state,
                     },
                 )
+            if task.project_id:
+                failed_alert_info = (
+                    task.project_id,
+                    {
+                        "task_id": task.id,
+                        "task_name": task.name or task.id,
+                        "status": AgentTaskStatus.FAILED,
+                        "audit_domain": normalize_audit_domain(
+                            (task.audit_plan or {}).get("audit_domain")
+                        ),
+                        "findings_count": int(task.findings_count or 0),
+                        "active_findings_count": int(task.findings_count or 0),
+                        "suppressed_count": 0,
+                        "critical_count": int(task.critical_count or 0),
+                        "high_count": int(task.high_count or 0),
+                        "medium_count": int(task.medium_count or 0),
+                        "low_count": int(task.low_count or 0),
+                        "new_findings_count": 0,
+                        "error_message": task.error_message,
+                    },
+                )
             await db.commit()
+        if failed_alert_info is not None:
+            proj_id, alert_summary = failed_alert_info
+            await _dispatch_task_alerts_safely(proj_id, alert_summary, event="audit_failed")
         await bus.publish(
             RuntimeEvent(
                 task_id=task_id,
@@ -2857,12 +3019,37 @@ async def stream_activity_log(
         await rows.close()
 
 
+def _partition_report_findings(
+    task: AgentTask, findings: list[AgentFinding]
+) -> tuple[list[AgentFinding], list[AgentFinding], list[AgentFinding], dict[str, int]]:
+    project_id = getattr(task, "project_id", None)
+    active_suppressions = get_active_suppression_map(project_id) if project_id else {}
+    non_rejected = [f for f in findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
+    rejected = [f for f in findings if f.critic_verdict == CriticVerdict.REJECTED_FP]
+    active: list[AgentFinding] = []
+    suppressed: list[AgentFinding] = []
+    by_domain = {"security": 0, "quality": 0, "performance": 0}
+    for f in non_rejected:
+        if active_suppressions and compute_finding_fingerprint(f) in active_suppressions:
+            suppressed.append(f)
+            continue
+        active.append(f)
+        meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        dom = classify_finding_domain(
+            {
+                **({"issue_domain": meta["issue_domain"]} if meta.get("issue_domain") else {}),
+                "vulnerability_type": getattr(f, "vulnerability_type", "") or "",
+            }
+        )
+        by_domain[dom] += 1
+    return active, suppressed, rejected, by_domain
+
+
 def build_json_report(
     task: AgentTask, project_name: str, findings: list[AgentFinding]
 ) -> dict[str, Any]:
     """Build structured JSON audit report covering both v2 evidence chains and legacy v1 rows."""
-    active = [f for f in findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
-    rejected = [f for f in findings if f.critic_verdict == CriticVerdict.REJECTED_FP]
+    active, suppressed, rejected, by_domain = _partition_report_findings(task, findings)
     duration = (
         int((task.completed_at - task.started_at).total_seconds())
         if task.completed_at and task.started_at
@@ -2912,6 +3099,9 @@ def build_json_report(
             "engine_mode": task.engine_mode or "standard",
             "audit_profile": task.audit_profile or "standard",
             "audit_domain": audit_domain,
+            "suppressed_count": len(suppressed),
+            "active_findings_count": len(active),
+            "by_domain": by_domain,
             "generated_at": datetime.now(UTC).isoformat(),
             "task_status": task.status,
             "duration_seconds": duration,
@@ -2921,6 +3111,9 @@ def build_json_report(
             "security_score": task.security_score,
             "total_files_analyzed": task.analyzed_files or 0,
             "total_findings": len(active),
+            "active_findings_count": len(active),
+            "suppressed_count": len(suppressed),
+            "by_domain": by_domain,
             "verified_findings": sum(1 for f in active if f.is_verified),
             "findings_rejected_fp": len(rejected),
             "slices_total": task.slices_total or 0,
@@ -2998,8 +3191,8 @@ def build_markdown_report(
         if task.target_files
         else t("全仓深扫", "Full Repository Scan")
     )
-    active = [f for f in findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
-    rejected_count = sum(1 for f in findings if f.critic_verdict == CriticVerdict.REJECTED_FP)
+    active, suppressed, rejected, by_domain = _partition_report_findings(task, findings)
+    rejected_count = len(rejected)
     vb = compute_verification_breakdown(active)
     review = t(
         "（已验证 `{verified}`，Critic 拦截误报 `{rejected}`）",
@@ -3012,8 +3205,9 @@ def build_markdown_report(
     raw_plan = getattr(task, "audit_plan", None)
     plan = raw_plan if isinstance(raw_plan, dict) else {}
     audit_domain = normalize_audit_domain(plan.get("audit_domain"))
+    zh_title, en_title = _DOMAIN_REPORT_TITLES.get(audit_domain, _DOMAIN_REPORT_TITLES["security"])
     lines = [
-        f"# ShadowLens {t('安全审计报告', 'Security Audit Report')} — {project_name}",
+        f"# ShadowLens {t(zh_title, en_title)} — {project_name}",
         "",
         f"- **{t('任务 ID', 'Task ID')}**: `{task.id}`",
         f"- **{t('引擎版本', 'Engine Version')}**: `{task.engine_version or 'v1'}` ({task.engine_mode or 'standard'} / {scope})",
@@ -3025,6 +3219,13 @@ def build_markdown_report(
         f"- **{t('任务状态', 'Task Status')}**: `{task.status}`",
         f"- **{t('安全评分', 'Security Score')}**: `{task.security_score if task.security_score is not None else 'N/A'}`",
         f"- **{t('有效漏洞数', 'Active Findings')}**: `{len(active)}`{review}",
+        f"- **{t('已忽略发现数', 'Suppressed Findings')}**: `{len(suppressed)}`",
+        (
+            f"- **{t('维度分布', 'By Domain')}**: "
+            f"`security={by_domain['security']}`, "
+            f"`quality={by_domain['quality']}`, "
+            f"`performance={by_domain['performance']}`"
+        ),
         (
             f"- **{t('验证分层统计', 'Verification Breakdown')}**: "
             f"`tier_a_live_verified={vb['tier_a_live_verified']}`, "
