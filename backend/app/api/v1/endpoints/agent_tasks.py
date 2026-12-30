@@ -3396,11 +3396,115 @@ async def export_agent_task_sarif(
     )
 
 
+def _partition_report_finding_dicts(
+    findings: Sequence[AgentFinding],
+    suppressed_map: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split non-rejected findings into active and live-suppressed report dicts."""
+    active_dicts: list[dict[str, Any]] = []
+    suppressed_dicts: list[dict[str, Any]] = []
+    for finding in findings:
+        if finding.critic_verdict == CriticVerdict.REJECTED_FP:
+            continue
+        fp = compute_finding_fingerprint(
+            {
+                "file_path": finding.file_path,
+                "vulnerability_type": finding.vulnerability_type,
+                "cwe_id": finding.cwe_id,
+                "code_snippet": finding.code_snippet,
+                "title": finding.title,
+                "description": finding.description,
+            }
+        )
+        item = _serialize_finding(finding).model_dump()
+        item["fingerprint"] = fp
+        item["fix_diff"] = finding.fix_code
+        item["verification_result"] = finding.verification_result
+        matched_rule = suppressed_map.get(fp)
+        if matched_rule is None:
+            item["suppressed"] = False
+            item["suppression_rule"] = None
+            active_dicts.append(item)
+            continue
+        sup_rule = {
+            **dict(matched_rule),
+            "status": matched_rule.get("status") or item.get("status") or "suppressed",
+            "reason": matched_rule.get("reason") or "",
+            "expires_at": matched_rule.get("expires_at") or "",
+        }
+        item["suppressed"] = True
+        item["suppression_rule"] = sup_rule
+        meta = dict(item["finding_metadata"]) if isinstance(item.get("finding_metadata"), dict) else {}
+        meta["suppression"] = {"active": True, **sup_rule}
+        item["finding_metadata"] = meta
+        suppressed_dicts.append(item)
+    return active_dicts, suppressed_dicts
+
+
+def _build_bundle_patch_text(active_dicts: Sequence[Mapping[str, Any]]) -> str:
+    """Validate and merge active unified diffs using the shared patch bundler."""
+    from app.services.patch_verification_service import build_unified_patch_bundle
+
+    valid_patches: list[tuple[str, str]] = []
+    for item in active_dicts:
+        raw_patch = item.get("fix_diff") or item.get("fix_code")
+        if not isinstance(raw_patch, str) or not raw_patch.strip():
+            continue
+        fid = str(item.get("id") or "finding").strip() or "finding"
+        try:
+            build_unified_patch_bundle([(fid, raw_patch)])
+        except ValueError:
+            continue
+        valid_patches.append((fid, raw_patch))
+    if not valid_patches:
+        return ""
+    return build_unified_patch_bundle(valid_patches)
+
+
+async def _try_build_bundle_sbom(
+    project: Project,
+    task: AgentTask,
+    current_user: User,
+) -> dict[str, Any] | None:
+    """Optionally attach a CycloneDX VEX SBOM when the project workspace loads cleanly."""
+    if project.source_type != "zip" and not (
+        project.source_type == "repository" and project.repository_url
+    ):
+        return None
+    from app.services.sbom_service import generate_cyclonedx_sbom
+
+    workspace_id = f"bundle-sbom-{uuid4().hex}"
+    try:
+        loaded = (
+            await _stage_task_workspace(project, task, current_user, workspace_id)
+            if project.source_type == "repository"
+            else await _get_project_root(
+                project,
+                task.id,
+                branch_name=task.branch_name,
+                workspace_id=workspace_id,
+            )
+        )
+        workspace_path = Path(loaded[0] if isinstance(loaded, tuple) else loaded)
+        return await asyncio.to_thread(generate_cyclonedx_sbom, workspace_path, project.name)
+    except Exception as exc:
+        logger.warning(
+            "Omitting SBOM from deliverable bundle for task %s: %s",
+            task.id,
+            redact_secrets(str(exc)),
+        )
+        return None
+    finally:
+        await asyncio.to_thread(cleanup_workspace, workspace_id)
+
+
 @router.get("/{task_id}/report")
 @router.get("/{task_id}/export")
 async def generate_audit_report(
     task_id: str,
-    format: Literal["markdown", "json", "pdf", "html"] = Query("markdown"),
+    format: Literal["markdown", "json", "pdf", "html", "slides", "csv", "bundle"] = Query(
+        "markdown"
+    ),
     locale: str = "zh",
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
@@ -3425,8 +3529,43 @@ async def generate_audit_report(
         .all()
     )
 
+    audit_domain = normalize_audit_domain((task.audit_plan or {}).get("audit_domain"))
+    repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else None
+
     if format == "json":
         return build_json_report(task, project.name, findings)
+
+    if format == "markdown":
+        markdown = build_markdown_report(task, project.name, findings, locale=locale)
+        filename = f"audit-report-{task.id[:8]}.md"
+        return Response(
+            content=markdown.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": _sarif_content_disposition(filename)},
+        )
+
+    suppressed_map = get_active_suppression_map(task.project_id)
+    active_dicts, suppressed_dicts = _partition_report_finding_dicts(findings, suppressed_map)
+    task_payload: dict[str, Any] = {
+        "id": task.id,
+        "project_name": project.name,
+        "engine_version": task.engine_version,
+        "engine_mode": task.engine_mode,
+        "audit_profile": task.audit_profile,
+        "audit_domain": audit_domain,
+        "status": task.status,
+        "branch_name": task.branch_name,
+        "commit_sha": task.commit_sha,
+        "diff_base": task.diff_base,
+        "provenance": task.provenance,
+        "security_score": task.security_score,
+        "quality_score": task.quality_score,
+        "analyzed_files": task.analyzed_files,
+        "total_files": task.total_files,
+        "completed_at": task.completed_at,
+        "started_at": task.started_at,
+        "created_at": task.created_at,
+    }
 
     if format == "html":
         from app.services.html_report_generator import (
@@ -3434,33 +3573,13 @@ async def generate_audit_report(
             generate_interactive_html_report,
         )
 
-        active_dicts: list[dict[str, Any]] = []
-        for f in findings:
-            if f.critic_verdict == CriticVerdict.REJECTED_FP:
-                continue
-            item = _serialize_finding(f).model_dump()
-            item["fix_diff"] = f.fix_code
-            item["verification_result"] = f.verification_result
-            active_dicts.append(item)
-        repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else None
         html_doc = generate_interactive_html_report(
-            {
-                "id": task.id,
-                "project_name": project.name,
-                "engine_version": task.engine_version,
-                "engine_mode": task.engine_mode,
-                "audit_profile": task.audit_profile,
-                "status": task.status,
-                "branch_name": task.branch_name,
-                "commit_sha": task.commit_sha,
-                "security_score": task.security_score,
-                "quality_score": task.quality_score,
-                "analyzed_files": task.analyzed_files,
-                "total_files": task.total_files,
-            },
+            task_payload,
             active_dicts,
             repo_stats=repo_stats,
             locale=locale,
+            audit_domain=audit_domain,
+            suppressed_findings=suppressed_dicts,
         )
         filename = f"shadowlens-report-{task.id[:8]}.html"
         return HTMLResponse(
@@ -3475,37 +3594,131 @@ async def generate_audit_report(
     if format == "pdf":
         from app.services.report_generator import ReportGenerator
 
-        active_dicts = [
-            _serialize_finding(f).model_dump()
-            for f in findings
-            if f.critic_verdict != CriticVerdict.REJECTED_FP
-        ]
-        pdf_bytes = ReportGenerator.generate_agent_report(
-            {
-                "id": task.id,
-                "engine_version": task.engine_version,
-                "engine_mode": task.engine_mode,
-                "security_score": task.security_score,
-                "quality_score": task.quality_score,
-                "analyzed_files": task.analyzed_files,
-            },
+        pdf_bytes = await asyncio.to_thread(
+            ReportGenerator.generate_agent_report,
+            task_payload,
             active_dicts,
             project=project.name,
             locale=locale,
+            audit_domain=audit_domain,
+            suppressed_findings=suppressed_dicts,
+            repo_stats=repo_stats,
         )
+        filename = f"shadowlens-report-{task.id[:8]}.pdf"
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
+            headers={"Content-Disposition": _sarif_content_disposition(filename)},
+        )
+
+    if format == "slides":
+        from app.services.executive_slide_generator import generate_executive_slides
+        from app.services.html_report_generator import HTML_REPORT_CSP
+
+        slides_html = generate_executive_slides(
+            task_payload,
+            active_dicts,
+            suppressed_findings=suppressed_dicts,
+            repo_stats=repo_stats,
+            audit_domain=audit_domain,
+            locale=locale,
+        )
+        filename = f"shadowlens-slides-{task.id[:8]}.html"
+        return HTMLResponse(
+            content=slides_html,
             headers={
-                "Content-Disposition": f'attachment; filename="audit-report-{task.id[:8]}.pdf"'
+                "Content-Disposition": _sarif_content_disposition(filename),
+                "Content-Security-Policy": HTML_REPORT_CSP,
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
-    markdown = build_markdown_report(task, project.name, findings, locale=locale)
+    if format == "csv":
+        from app.services.deliverable_bundle import build_findings_csv
+
+        csv_bytes = build_findings_csv(
+            active_dicts,
+            suppressed_findings=suppressed_dicts,
+            locale=locale,
+        )
+        filename = f"shadowlens-tracker-{task.id[:8]}.csv"
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": _sarif_content_disposition(filename)},
+        )
+
+    # format == "bundle"
+    from app.services.deliverable_bundle import build_deliverable_zip
+    from app.services.executive_slide_generator import generate_executive_slides
+    from app.services.html_report_generator import generate_interactive_html_report
+    from app.services.report_generator import ReportGenerator
+
+    html_doc = generate_interactive_html_report(
+        task_payload,
+        active_dicts,
+        repo_stats=repo_stats,
+        locale=locale,
+        audit_domain=audit_domain,
+        suppressed_findings=suppressed_dicts,
+    )
+    slides_html = generate_executive_slides(
+        task_payload,
+        active_dicts,
+        suppressed_findings=suppressed_dicts,
+        repo_stats=repo_stats,
+        audit_domain=audit_domain,
+        locale=locale,
+    )
+    markdown_doc = build_markdown_report(task, project.name, findings, locale=locale)
+    sarif_findings = _filter_findings_preserving_suppressed(
+        [f for f in findings if f.critic_verdict != CriticVerdict.REJECTED_FP],
+        suppressed_map,
+    )
+    sarif_doc = export_task_sarif(task, sarif_findings, kind="agent", suppressed_map=suppressed_map)
+    patch_text = _build_bundle_patch_text(active_dicts)
+
+    pdf_bytes: bytes | None = None
+    try:
+        pdf_bytes = await asyncio.to_thread(
+            ReportGenerator.generate_agent_report,
+            task_payload,
+            active_dicts,
+            project=project.name,
+            locale=locale,
+            audit_domain=audit_domain,
+            suppressed_findings=suppressed_dicts,
+            repo_stats=repo_stats,
+        )
+    except OSError as exc:
+        logger.warning(
+            "WeasyPrint native libraries unavailable; omitting PDF from bundle for task %s: %s",
+            task.id,
+            redact_secrets(str(exc)),
+        )
+
+    sbom_doc = await _try_build_bundle_sbom(project, task, current_user)
+    zip_bytes = build_deliverable_zip(
+        task=task_payload,
+        project_name=project.name,
+        active_findings=active_dicts,
+        suppressed_findings=suppressed_dicts,
+        repo_stats=repo_stats,
+        audit_domain=audit_domain,
+        locale=locale,
+        html_doc=html_doc,
+        pdf_bytes=pdf_bytes,
+        slides_html=slides_html,
+        markdown_doc=markdown_doc,
+        sarif_doc=sarif_doc,
+        patch_text=patch_text,
+        sbom_doc=sbom_doc,
+    )
+    filename = f"shadowlens-deliverables-{task.id[:8]}.zip"
     return Response(
-        content=markdown.encode("utf-8"),
-        media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="audit-report-{task.id[:8]}.md"'},
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": _sarif_content_disposition(filename)},
     )
 
 
