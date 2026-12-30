@@ -36,6 +36,7 @@ from app.api.v1.endpoints.tasks import (
 )
 from app.db.base import Base
 from app.db.session import get_db
+from app.models.agent_task import AgentFinding, AgentTask
 from app.models.audit import AuditIssue, AuditTask
 from app.models.finding_review import FindingReview
 from app.models.project import Project, ProjectMember
@@ -190,6 +191,8 @@ async def test_issue_counts_group_only_readable_tasks():
                     ProjectMember.__table__,
                     AuditTask.__table__,
                     AuditIssue.__table__,
+                    AgentTask.__table__,
+                    AgentFinding.__table__,
                 ],
             )
         async with async_sessionmaker(engine)() as db:
