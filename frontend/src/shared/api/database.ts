@@ -19,9 +19,38 @@ import type {
   FindingReview,
   UsageSummary,
   InstantAnalysis,
+  CodeAnalysisResult,
   CreateProjectForm,
   CreateAuditTaskForm
 } from "../types/index";
+
+export type InstantAuditDomain = "security" | "quality" | "performance" | "all";
+
+export interface DeterministicInstantFinding {
+  rule_id: string;
+  issue_domain: "security" | "quality" | "performance" | string;
+  category: string;
+  severity: string;
+  title: string;
+  title_zh?: string;
+  description: string;
+  file_path: string;
+  line: number;
+  line_start: number;
+  line_end: number;
+  remediation: string;
+  engine: string;
+  cwe_id?: string;
+  code_snippet?: string;
+  symbol_name?: string;
+  vulnerability_type?: string;
+  domain_metrics?: Record<string, unknown>;
+}
+
+export type InstantAnalysisApiResult = CodeAnalysisResult & {
+  audit_domain?: InstantAuditDomain;
+  deterministic_findings?: DeterministicInstantFinding[];
+};
 
 interface ProjectFilters {
   search?: string;
@@ -219,6 +248,21 @@ export const api = {
   },
 
   // ==================== InstantAnalysis 相关方法 ====================
+
+  async runInstantAnalysis(params: {
+    code: string;
+    language: string;
+    prompt_template_id?: string;
+    audit_domain?: InstantAuditDomain;
+  }): Promise<InstantAnalysisApiResult> {
+    const res = await apiClient.post<InstantAnalysisApiResult>("/scan/instant", {
+      code: params.code,
+      language: params.language,
+      prompt_template_id: params.prompt_template_id || undefined,
+      audit_domain: params.audit_domain || "security",
+    });
+    return res.data;
+  },
 
   async getInstantAnalyses(_userId?: string): Promise<InstantAnalysis[]> {
     try {

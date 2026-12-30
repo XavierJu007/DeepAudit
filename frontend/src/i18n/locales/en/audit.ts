@@ -384,5 +384,16 @@ export default {
   "domainQuality": "Quality",
   "domainPerformance": "Performance",
   "domainFullStack": "Full-Stack",
-  "suppressedCountLabel": "Suppressed"
+  "suppressedCountLabel": "Suppressed",
+  "instantDomainLabel": "Audit domain",
+  "instantDeterministicHeading": "Instant AST / semantic hits",
+  "instantLlmHeading": "LLM findings",
+  "instantEngineSemantic": "Semantic",
+  "instantEngineQualityAst": "Quality AST",
+  "instantEnginePerfAst": "Perf AST",
+  "instantEngineDeterministic": "AST / Semantic",
+  "instantEngineLlm": "LLM",
+  "instantResultsSummary": "Score {{score}} · {{total}} findings · {{time}}s",
+  "instantSourceAll": "All sources",
+  "instantSourceDeterministic": "AST / Semantic ({{count}})"
 };

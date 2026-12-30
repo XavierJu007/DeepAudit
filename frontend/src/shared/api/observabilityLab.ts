@@ -173,6 +173,51 @@ export interface BenchmarkV14CorpusMetrics {
   duration_ms?: number;
 }
 
+export interface BenchmarkV26BucketMetrics {
+  tp: number;
+  fp: number;
+  fn: number;
+  tn: number;
+  total_tps: number;
+  decoy_count: number;
+  decoy_rejected: number;
+  recall: number;
+  precision: number;
+  f1: number;
+  fp_decoy_rejection_rate: number;
+}
+
+export interface BenchmarkV26OverallMetrics extends BenchmarkV26BucketMetrics {
+  duration_ms?: number;
+}
+
+export interface BenchmarkV26FailedCase {
+  case_id: string;
+  domain: string;
+  language: string;
+  analyzer?: string;
+  kind?: string;
+  detail?: string;
+}
+
+export interface BenchmarkV26Delta {
+  recall_delta: number;
+  precision_delta: number;
+  f1_delta: number;
+  fp_rejection_delta: number;
+  prior_run_id: string;
+}
+
+export interface BenchmarkV26AdversarialMetrics {
+  per_domain: Record<string, BenchmarkV26BucketMetrics>;
+  per_language: Record<string, BenchmarkV26BucketMetrics>;
+  per_analyzer?: Record<string, BenchmarkV26BucketMetrics>;
+  overall: BenchmarkV26OverallMetrics;
+  failed_cases?: BenchmarkV26FailedCase[];
+  passed: boolean;
+  delta_vs_prior?: BenchmarkV26Delta | null;
+}
+
 export interface OfflineBenchmarkRun {
   run_id: string;
   created_at: string;
@@ -182,6 +227,7 @@ export interface OfflineBenchmarkRun {
   call_chain: BenchmarkCallChainResult;
   smoke_checks: BenchmarkSmokeCheck[];
   v14_corpus?: BenchmarkV14CorpusMetrics | null;
+  v26_adversarial?: BenchmarkV26AdversarialMetrics | null;
   summary: BenchmarkRunSummary;
 }
 
