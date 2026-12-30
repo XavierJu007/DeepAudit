@@ -231,3 +231,130 @@ def test_failure_lesson_distillation_and_redacted_feedback(tmp_path: Path) -> No
     assert "Prior repro failure hints:" in hints
     assert "supersecret_tok_12345" not in hints
     assert "secretcsrf999" not in hints
+
+
+@pytest.mark.asyncio
+async def test_external_staging_modern_protocol_probes_enforce_ssrf_boundary() -> None:
+    from app.services.audit_engine.agents.orchestrator import _run_modern_protocol_live_probes
+    from app.services.audit_engine.blind_reproducer import ExternalStagingHttpTransport
+
+    called_requests: list[tuple[str, str]] = []
+
+    transport = ExternalStagingHttpTransport(
+        "http://93.184.216.34:8080",
+        allow_private_staging=False,
+    )
+
+    async def _fake_request(
+        *, method: str, path: str, headers: Any = None, body: Any = None, timeout: float = 10.0
+    ) -> dict[str, Any]:
+        called_requests.append((method, path))
+        return {
+            "status_code": 200,
+            "headers": {"content-type": "application/json"},
+            "body_preview": json.dumps({"data": {"__typename": "Query"}}),
+        }
+
+    transport.probe_http = _fake_request  # type: ignore[method-assign]
+    matrix = {
+        "routes": [{"path": "/graphql"}],
+        "modern_protocols": {
+            "graphql": {"schemas": ["schema.graphql"], "resolvers": []},
+            "websocket": {"endpoints": [{"target": "/ws"}]},
+            "grpc": {"services": ["svc.Echo"], "servers": [{"file_path": "srv.py"}]},
+            "ai_mcp": {"mcp_servers": []},
+        },
+    }
+    report = await _run_modern_protocol_live_probes(
+        Path("."), matrix, transport, mode="external_staging"
+    )
+    await transport.close()
+    assert report is not None
+    # GraphQL MUST route through ExternalStagingHttpTransport.request
+    assert called_requests
+    assert all(p == "/graphql" for _, p in called_requests)
+    # Direct unpinned WS/gRPC sockets MUST be skipped in external_staging mode
+    assert report["websocket"] == []
+    assert report["grpc"] is None
+
+
+@pytest.mark.asyncio
+async def test_graphql_live_probe_enforces_response_byte_cap() -> None:
+    import httpx
+
+    from app.services.audit_engine.protocol_probes import _MAX_GQL_RESPONSE_BYTES
+
+    class _OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"A" * (_MAX_GQL_RESPONSE_BYTES + 1024)
+
+    class _OversizedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_OversizedStream(), request=request)
+
+    res = await probe_graphql_live(
+        "http://127.0.0.1:9999",
+        endpoint="/graphql",
+        transport=_OversizedTransport(),
+        timeout_s=5.0,
+    )
+    assert res["error"]
+    assert "bytes limit" in res["error"]
+
+
+def test_repaired_patch_outcome_carries_applied_diff_and_digest(tmp_path: Path) -> None:
+    import hashlib
+
+    from app.services.audit_engine.patch_auto_verifier import verify_single_finding_patch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    class _RepairLLM:
+        def chat_completion(self, messages: Any, **kw: Any) -> dict[str, str]:
+            return {
+                "content": (
+                    "--- a/app.py\n"
+                    "+++ b/app.py\n"
+                    "@@ -1,2 +1,2 @@\n"
+                    " def f():\n"
+                    "-    return 1\n"
+                    "+    return 2\n"
+                )
+            }
+
+    def _poc(copy_root: Path, phase: str) -> bool:
+        return "return 1" in (copy_root / "app.py").read_text(encoding="utf-8")
+
+    out = verify_single_finding_patch(
+        {
+            "finding_id": "f-rep",
+            "file_path": "app.py",
+            "fix_diff": "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-    return 999\n+    return 2\n",
+        },
+        repo,
+        poc_runner=_poc,
+        llm_service=_RepairLLM(),
+        known_live_confirmed=True,
+    )
+    assert out.patch_status == "patch_verified"
+    assert out.repaired is True
+    assert out.applied_diff is not None
+    assert "-    return 1" in out.applied_diff
+    assert out.applied_diff_sha256 == hashlib.sha256(out.applied_diff.encode("utf-8")).hexdigest()
+
+
+def test_constant_time_compare_does_not_kill_dataflow_taint() -> None:
+    from app.services.audit_engine.taint_flow_multilang import analyze_function_taint
+
+    src = """\
+def handle(user_input, expected):
+    if hmac.compare_digest(user_input, expected):
+        cursor.execute("SELECT * FROM t WHERE k='" + user_input + "'")
+"""
+    res = analyze_function_taint("python", src, ["user_input", "expected"])
+    assert "user_input" in res.tainted_params_to_sink, (
+        f"Expected user_input taint to survive compare_digest, got {res}"
+    )
+    assert "constant_time_compare" in res.sanitizers

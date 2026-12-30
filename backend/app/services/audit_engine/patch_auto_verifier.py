@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import inspect
 import os
 import re
@@ -592,6 +593,9 @@ class PatchVerificationOutcome:
     duration_ms: int = 0
     summary_excerpt: str = ""
     language: str | None = None
+    applied_diff: str | None = None
+    applied_diff_sha256: str | None = None
+    repaired: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -603,6 +607,9 @@ class PatchVerificationOutcome:
             "duration_ms": self.duration_ms,
             "summary_excerpt": self.summary_excerpt,
             "language": self.language,
+            "applied_diff": self.applied_diff,
+            "applied_diff_sha256": self.applied_diff_sha256,
+            "repaired": self.repaired,
         }
 
 
@@ -1725,6 +1732,8 @@ def verify_single_finding_patch(
 
         # 1. Validate unified diff strictly and run git apply --check + git apply (+ fuzzy fallback).
         patch_file = tmp_path / "fix.patch"
+        active_diff = fix_diff
+        was_repaired = False
         applied, apply_msg = _validate_and_apply_git_patch(
             patched_copy,
             patch_file,
@@ -1754,9 +1763,14 @@ def verify_single_finding_patch(
                 )
                 if repaired_ok:
                     applied = True
+                    active_diff = repaired_diff
+                    was_repaired = True
                     apply_msg = f"{repaired_msg} (after 1-shot LLM diff repair)"
                 else:
                     apply_msg = f"{apply_msg}; 1-shot LLM diff repair rejected: {repaired_msg}"
+        applied_diff_sha256 = (
+            hashlib.sha256(active_diff.encode("utf-8")).hexdigest() if applied else None
+        )
         if not applied:
             return PatchVerificationOutcome(
                 finding_id=finding_id,
@@ -1903,6 +1917,9 @@ def verify_single_finding_patch(
             duration_ms=int((time.monotonic() - started) * 1000),
             summary_excerpt=_safe("; ".join(summary_notes), 320),
             language=language,
+            applied_diff=active_diff if was_repaired else None,
+            applied_diff_sha256=applied_diff_sha256,
+            repaired=was_repaired,
         )
 
 

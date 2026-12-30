@@ -235,10 +235,13 @@ async def probe_graphql_live(
         transport=transport,
         timeout=httpx.Timeout(timeout_s),
         follow_redirects=False,
+        trust_env=False,
     ) as client:
         try:
             # 1) Introspection probe
-            r_intro = await client.post(url, json={"query": introspection_query})
+            r_intro = await _bounded_gql_post(
+                client, url, json_body={"query": introspection_query}, timeout_s=timeout_s
+            )
             verdict["reachable"] = True
             intro_json = _safe_json(r_intro)
             schema = (
@@ -275,7 +278,9 @@ async def probe_graphql_live(
                 )
 
             # 2) Bounded alias & array-batch probe (non-destructive)
-            r_alias = await client.post(url, json={"query": alias_query})
+            r_alias = await _bounded_gql_post(
+                client, url, json_body={"query": alias_query}, timeout_s=timeout_s
+            )
             alias_json = _safe_json(r_alias)
             alias_data = alias_json.get("data") if isinstance(alias_json, dict) else None
             if (
@@ -285,7 +290,9 @@ async def probe_graphql_live(
             ):
                 verdict["alias_probe_allowed"] = True
 
-            r_batch = await client.post(url, json=batch_payload)
+            r_batch = await _bounded_gql_post(
+                client, url, json_body=batch_payload, timeout_s=timeout_s
+            )
             batch_json = _safe_json(r_batch)
             if (
                 r_batch.status_code == 200
@@ -315,8 +322,16 @@ async def probe_graphql_live(
 
             # 3) Optional unauth vs auth diff
             if auth_headers and diff_query:
-                r_unauth = await client.post(url, json={"query": diff_query})
-                r_auth = await client.post(url, json={"query": diff_query}, headers=auth_headers)
+                r_unauth = await _bounded_gql_post(
+                    client, url, json_body={"query": diff_query}, timeout_s=timeout_s
+                )
+                r_auth = await _bounded_gql_post(
+                    client,
+                    url,
+                    json_body={"query": diff_query},
+                    headers=auth_headers,
+                    timeout_s=timeout_s,
+                )
                 u_json = _safe_json(r_unauth)
                 a_json = _safe_json(r_auth)
                 u_data = u_json.get("data") if isinstance(u_json, dict) else None
@@ -352,6 +367,39 @@ async def probe_graphql_live(
         except Exception as exc:
             verdict["error"] = redact_secrets(f"{type(exc).__name__}: {exc}")[:240]
     return verdict
+
+
+_MAX_GQL_RESPONSE_BYTES = 262_144
+
+
+async def _bounded_gql_post(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    json_body: Any,
+    timeout_s: float,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = _MAX_GQL_RESPONSE_BYTES,
+) -> httpx.Response:
+    """Stream POST response with hard byte cap and wall-clock deadline."""
+
+    async def _do_stream() -> httpx.Response:
+        async with client.stream("POST", url, json=json_body, headers=headers) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"GraphQL response exceeded {max_bytes} bytes limit")
+                chunks.append(chunk)
+            return httpx.Response(
+                status_code=resp.status_code,
+                headers=resp.headers,
+                content=b"".join(chunks),
+                request=resp.request,
+            )
+
+    return await asyncio.wait_for(_do_stream(), timeout=max(0.5, float(timeout_s)))
 
 
 def _safe_json(resp: httpx.Response) -> Any:

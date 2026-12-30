@@ -293,7 +293,7 @@ class _LoopBoundRepairLLM:
 
 
 class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
-    """Bridge ManagedStackHttpTransport.probe_http() into httpx.AsyncBaseTransport."""
+    """Bridge ShadowLens locked HTTP transports (managed stack or staging) into httpx."""
 
     def __init__(self, transport: Any) -> None:
         self._transport = transport
@@ -311,7 +311,12 @@ class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
                     body = raw
             else:
                 body = raw
-        resp = await self._transport.probe_http(
+        call_fn = getattr(self._transport, "probe_http", None) or getattr(
+            self._transport, "request", None
+        )
+        if not callable(call_fn):
+            raise httpx.ConnectError("Transport exposes neither probe_http nor request", request=request)
+        resp = await call_fn(
             method=request.method,
             path=path,
             headers=dict(request.headers),
@@ -362,7 +367,8 @@ async def _run_modern_protocol_live_probes(
 
     base_url = str(getattr(transport, "base_url", "") or "").strip()
     parsed = urllib.parse.urlsplit(base_url)
-    host_reachable = mode == "external_staging" or parsed.hostname in {
+    # Never open raw unpinned WS/gRPC sockets to external_staging hostnames (DNS-rebinding SSRF).
+    host_reachable = mode != "external_staging" and parsed.hostname in {
         "127.0.0.1",
         "localhost",
         "::1",
@@ -384,10 +390,12 @@ async def _run_modern_protocol_live_probes(
             gql_paths = ["/graphql"]
         hx_transport = (
             _ManagedToHttpxTransport(transport)
-            if isinstance(transport, ManagedStackHttpTransport)
+            if isinstance(transport, (ManagedStackHttpTransport, ExternalStagingHttpTransport))
             else None
         )
         for ep in gql_paths[:2]:
+            if hx_transport is None and mode == "external_staging":
+                continue
             try:
                 report["graphql"].append(
                     await probe_graphql_live(
@@ -6942,6 +6950,20 @@ class AuditOrchestrator:
                 str(fid): (out.to_dict() if hasattr(out, "to_dict") else dict(out))
                 for fid, out in outcomes.items()
             }
+            repaired_verified = {
+                str(fid): out.applied_diff
+                for fid, out in outcomes.items()
+                if getattr(out, "patch_status", "") == "patch_verified"
+                and getattr(out, "repaired", False)
+                and getattr(out, "applied_diff", None)
+            }
+            if repaired_verified:
+                async with self.board._lock:
+                    for fid, new_diff in repaired_verified.items():
+                        cand = self.board._state.findings.get(fid)
+                        if cand is not None:
+                            cand.fix_diff = new_diff
+                            self.board._state.findings[fid] = cand
             patch_failures = [
                 {
                     "finding_id": str(fid),

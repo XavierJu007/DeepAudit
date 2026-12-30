@@ -1091,7 +1091,8 @@ class _TaintAnalyzer:
             }:
                 found_sanitizers.append("allowlist")
             elif semantic.matched_pattern == "constant_time_compare":
-                found_sanitizers.append("constant_time_compare")
+                # Timing-safety property only; never treat equality checks as input sanitization.
+                self._add_unique(self.sanitizers, "constant_time_compare")
         allowlist_match = re.search(
             r"\b(?:ALLOWED|ALLOWLIST|WHITELIST|VALID_)\w*\b", cond_text, re.I
         ) or (self.lang == "python" and re.search(r"\b(?:in|not\s+in)\s*[\(\[\{]", cond_text))
