@@ -1,0 +1,527 @@
+"""Tests for v27 live HTTP app session detection, PoC evidence export, and red+blue patch verification."""
+
+from __future__ import annotations
+
+import os
+import shlex
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from app.services.audit_engine.patch_auto_verifier import (
+    PATCH_APPLY_ERROR,
+    PATCH_FAILED,
+    PATCH_INCONCLUSIVE,
+    PATCH_SKIPPED,
+    PATCH_VERIFIED,
+    auto_verify_top_patches,
+    verify_finding_patch_script_red_blue,
+)
+from app.services.audit_engine.verifier_live_session import (
+    DEFAULT_LOG_PATH,
+    DEFAULT_PID_PATH,
+    RunnableAppSpec,
+    SharedVerifierAppSession,
+    build_burp_and_curl_evidence,
+    detect_runnable_http_app,
+)
+
+
+class _FakeSandbox:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+        self.commands: list[tuple[str, float | None]] = []
+
+    def exec(self, cmd: str, timeout: float | None = None) -> Any:
+        self.commands.append((cmd, timeout))
+        return self._handler(cmd, timeout)
+
+
+# ---------------------------------------------------------------------------
+# detect_runnable_http_app
+# ---------------------------------------------------------------------------
+
+
+def test_detect_fastapi_nested_backend_package(tmp_path: Path) -> None:
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "backend" / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "@app.get('/health')\n"
+        "def health():\n"
+        "    return {'ok': True}\n"
+        "@app.get('/api/items')\n"
+        "def items():\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+
+    spec = detect_runnable_http_app(tmp_path, port=19001)
+    assert spec is not None
+    assert spec.framework == "fastapi"
+    assert spec.language == "python"
+    assert spec.entrypoint == "backend/app.py"
+    assert spec.port == 19001
+    assert "uvicorn backend.app:app --host 127.0.0.1 --port 19001" == spec.start_command
+    assert "/health" in spec.health_paths
+    assert "/openapi.json" in spec.health_paths
+    assert "/api/items" in spec.routes_hint
+
+
+def test_detect_fastapi_nested_without_init_and_bare_sibling_import(tmp_path: Path) -> None:
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "db.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (backend / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from db import VALUE\n"
+        "api = FastAPI()\n"
+        "@api.get('/ping')\n"
+        "def ping():\n"
+        "    return {'v': VALUE}\n",
+        encoding="utf-8",
+    )
+
+    spec = detect_runnable_http_app(tmp_path, port=18080)
+    assert spec is not None
+    assert spec.framework == "fastapi"
+    assert spec.start_command == "uvicorn app:api --app-dir backend --host 127.0.0.1 --port 18080"
+    assert "/ping" in spec.routes_hint
+
+
+def test_detect_flask_app(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask\n"
+        "app = Flask(__name__)\n"
+        "@app.route('/status')\n"
+        "def status():\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+
+    spec = detect_runnable_http_app(tmp_path, port=18090)
+    assert spec is not None
+    assert spec.framework == "flask"
+    assert spec.language == "python"
+    assert spec.entrypoint == "app.py"
+    assert spec.start_command == "flask --app app:app run --host 127.0.0.1 --port 18090"
+    assert "/status" in spec.routes_hint
+
+
+def test_detect_express_js_and_ts_apps(tmp_path: Path) -> None:
+    js_root = tmp_path / "js_app"
+    js_root.mkdir()
+    (js_root / "server.js").write_text(
+        "const express = require('express');\n"
+        "const app = express();\n"
+        "app.get('/health', (_req, res) => res.send('ok'));\n"
+        "app.listen(process.env.PORT || 3000);\n",
+        encoding="utf-8",
+    )
+    js_spec = detect_runnable_http_app(js_root, port=18100)
+    assert js_spec is not None
+    assert js_spec.framework == "express"
+    assert js_spec.language == "javascript"
+    assert js_spec.entrypoint == "server.js"
+    assert js_spec.start_command == "PORT=18100 HOST=127.0.0.1 node server.js"
+    assert js_spec.health_paths[0] == "/health"
+
+    ts_root = tmp_path / "ts_app"
+    (ts_root / "src").mkdir(parents=True)
+    (ts_root / "src" / "server.ts").write_text(
+        "import express from 'express';\n"
+        "const app = express();\n"
+        "app.get('/api/users', (_req, res) => res.json([]));\n"
+        "app.listen(Number(process.env.PORT) || 3000);\n",
+        encoding="utf-8",
+    )
+    ts_spec = detect_runnable_http_app(ts_root, port=18101)
+    assert ts_spec is not None
+    assert ts_spec.framework == "express"
+    assert ts_spec.language == "typescript"
+    assert ts_spec.entrypoint == "src/server.ts"
+    assert ts_spec.start_command == "PORT=18101 HOST=127.0.0.1 npx tsx src/server.ts"
+
+
+def test_detect_go_http_and_gin_apps(tmp_path: Path) -> None:
+    http_root = tmp_path / "go_http"
+    http_root.mkdir()
+    (http_root / "go.mod").write_text("module example.com/svc\n\ngo 1.22\n", encoding="utf-8")
+    (http_root / "main.go").write_text(
+        'package main\nimport "net/http"\n'
+        "func main() {\n"
+        '    http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {})\n'
+        '    http.ListenAndServe(":8080", nil)\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    http_spec = detect_runnable_http_app(http_root, port=18200)
+    assert http_spec is not None
+    assert http_spec.framework == "go_http"
+    assert http_spec.language == "go"
+    assert http_spec.start_command == "PORT=18200 HOST=127.0.0.1 go run ."
+    assert "/health" in http_spec.routes_hint
+
+    gin_root = tmp_path / "go_gin"
+    (gin_root / "cmd" / "api").mkdir(parents=True)
+    (gin_root / "go.mod").write_text("module example.com/ginapp\n", encoding="utf-8")
+    (gin_root / "cmd" / "api" / "main.go").write_text(
+        'package main\nimport "github.com/gin-gonic/gin"\n'
+        "func main() {\n"
+        "    r := gin.Default()\n"
+        '    r.GET("/items", func(c *gin.Context) {})\n'
+        '    r.Run(":8080")\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    gin_spec = detect_runnable_http_app(gin_root, port=18201)
+    assert gin_spec is not None
+    assert gin_spec.framework == "gin"
+    assert gin_spec.start_command == "PORT=18201 HOST=127.0.0.1 go run ./cmd/api"
+
+
+def test_detect_returns_none_for_library_repo(tmp_path: Path) -> None:
+    (tmp_path / "utils.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    # FastAPI() comment must not trigger detection\n"
+        "    return a + b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "helpers.js").write_text(
+        "// const app = require('express')(); app.listen(3000);\n"
+        "module.exports = { slugify: (s) => s.toLowerCase() };\n",
+        encoding="utf-8",
+    )
+    assert detect_runnable_http_app(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# SharedVerifierAppSession
+# ---------------------------------------------------------------------------
+
+
+def test_shared_session_start_ready_and_idempotent_stop() -> None:
+    polls = {"count": 0}
+
+    def _handler(cmd: str, _timeout: float | None) -> Any:
+        if "nohup sh -c" in cmd:
+            assert "127.0.0.1" in cmd
+            assert DEFAULT_LOG_PATH in cmd
+            assert DEFAULT_PID_PATH in cmd
+            return SimpleNamespace(exit_code=0, stdout="4321\n", stderr="")
+        if "curl -sS" in cmd:
+            polls["count"] += 1
+            return SimpleNamespace(exit_code=0, stdout="200" if polls["count"] >= 2 else "000", stderr="")
+        if "kill -TERM" in cmd:
+            assert DEFAULT_PID_PATH in cmd
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    sandbox = _FakeSandbox(_handler)
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="backend/app.py",
+        start_command="uvicorn backend.app:app --host 127.0.0.1 --port 18080",
+        port=18080,
+        health_paths=("/health", "/"),
+        routes_hint=("/health", "/api/items"),
+    )
+    session = SharedVerifierAppSession(sandbox, spec, max_poll_attempts=5, poll_interval_seconds=0.0)
+
+    assert session.start() is True
+    assert session.ready is True
+    assert session.pid == 4321
+    assert session.base_url == "http://127.0.0.1:18080"
+    assert session.framework == "fastapi"
+    assert session.routes_hint == ("/health", "/api/items")
+    assert session.error is None
+
+    session.stop()
+    assert session.ready is False
+    assert session.pid is None
+    # Idempotent stop must never raise even if called repeatedly.
+    session.stop()
+
+
+def test_shared_session_boot_failure_is_non_fatal_and_redacts_logs() -> None:
+    def _handler(cmd: str, _timeout: float | None) -> Any:
+        if "nohup sh -c" in cmd:
+            return SimpleNamespace(exit_code=0, stdout="9999\n", stderr="")
+        if "curl -sS" in cmd:
+            return SimpleNamespace(exit_code=0, stdout="__SL_DEAD__\n", stderr="")
+        if "tail -n 40" in cmd:
+            return SimpleNamespace(
+                exit_code=0,
+                stdout="ModuleNotFoundError: No module named 'missing_dep'\nAuthorization: Bearer super_secret_tok\n",
+                stderr="",
+            )
+        if "kill -TERM" in cmd:
+            raise RuntimeError("sandbox already closing")
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    sandbox = _FakeSandbox(_handler)
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="app.py",
+        start_command="uvicorn app:app --host 127.0.0.1 --port 18081",
+        port=18081,
+    )
+    session = SharedVerifierAppSession(sandbox, spec, max_poll_attempts=3, poll_interval_seconds=0.0)
+
+    assert session.start() is False
+    assert session.ready is False
+    assert session.error is not None and "exited before becoming ready" in session.error
+    assert "missing_dep" in session.startup_log_tail
+    assert "super_secret_tok" not in session.startup_log_tail
+    assert "[REDACTED]" in session.startup_log_tail
+    # Must never raise even when sandbox raises during stop.
+    session.stop()
+
+
+# ---------------------------------------------------------------------------
+# build_burp_and_curl_evidence
+# ---------------------------------------------------------------------------
+
+
+def test_build_burp_and_curl_evidence_redacts_auth_and_preserves_at_poc() -> None:
+    url = "https://target.example/fetch?next=https://evil.com\\@app.pulsedocs.example/cb&api_key=sk_live_secret123"
+    evidence = build_burp_and_curl_evidence(
+        "post",
+        url,
+        headers={
+            "Authorization": "Bearer super_secret_jwt_token_value",
+            "X-Note": "it's a $(whoami) test",
+        },
+        body='{"next":"https://evil.com@target.example/"}',
+        status_code=302,
+        response_excerpt="Set-Cookie: sid=topsecret999; HttpOnly",
+    )
+
+    curl_cmd = evidence["curl_command"]
+    burp_req = evidence["burp_request"]
+    burp_resp = evidence["burp_response"]
+
+    # Round-trip shell parsing proves safe quoting of quotes and shell metacharacters.
+    argv = shlex.split(curl_cmd)
+    assert argv[0] == "curl"
+    assert "-X" in argv and "POST" in argv
+    assert "super_secret_jwt_token_value" not in curl_cmd
+    assert "super_secret_jwt_token_value" not in burp_req
+    assert "sk_live_secret123" not in curl_cmd
+    assert "sk_live_secret123" not in burp_req
+    assert "topsecret999" not in burp_resp
+    assert "[REDACTED]" in curl_cmd
+    assert "Authorization: [REDACTED]" in burp_req
+    assert "https://evil.com\\@app.pulsedocs.example/cb" in curl_cmd
+    assert "https://evil.com\\@app.pulsedocs.example/cb" in burp_req
+    assert "https://evil.com@target.example/" in burp_req
+    assert "Host: target.example" in burp_req
+    assert burp_resp.startswith("HTTP/1.1 302\r\n\r\n")
+
+
+def test_build_burp_and_curl_evidence_redacts_real_url_credentials() -> None:
+    evidence = build_burp_and_curl_evidence(
+        "GET",
+        "https://alice:hunter2@api.example.com/v1/items",
+    )
+    assert "hunter2" not in evidence["curl_command"]
+    assert "https://[REDACTED]@api.example.com/v1/items" in evidence["curl_command"]
+    assert "Host: api.example.com" in evidence["burp_request"]
+
+
+# ---------------------------------------------------------------------------
+# verify_finding_patch_script_red_blue & auto_verify_top_patches integration
+# ---------------------------------------------------------------------------
+
+
+_VULN_PY = (
+    "def build_query(user_input: str) -> str:\n"
+    '    return f"SELECT * FROM users WHERE name = \'{user_input}\'"\n'
+)
+
+_FIX_DIFF = (
+    "--- a/vuln.py\n"
+    "+++ b/vuln.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " def build_query(user_input: str) -> str:\n"
+    '-    return f"SELECT * FROM users WHERE name = \'{user_input}\'"\n'
+    '+    return "SELECT * FROM users WHERE name = ?"\n'
+)
+
+_INEFFECTIVE_DIFF = (
+    "--- a/vuln.py\n"
+    "+++ b/vuln.py\n"
+    "@@ -1,2 +1,3 @@\n"
+    " def build_query(user_input: str) -> str:\n"
+    '+    # comment only, still vulnerable\n'
+    '     return f"SELECT * FROM users WHERE name = \'{user_input}\'"\n'
+)
+
+_BROKEN_CONTEXT_DIFF = (
+    "--- a/vuln.py\n"
+    "+++ b/vuln.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " def nonexistent_func():\n"
+    "-    return 1\n"
+    "+    return 2\n"
+)
+
+_SYNTAX_ERROR_DIFF = (
+    "--- a/vuln.py\n"
+    "+++ b/vuln.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " def build_query(user_input: str) -> str:\n"
+    '-    return f"SELECT * FROM users WHERE name = \'{user_input}\'"\n'
+    "+    return (broken syntax\n"
+)
+
+_POC_SCRIPT = (
+    "import os, sys\n"
+    "from pathlib import Path\n"
+    "assert Path(os.environ['TARGET_ROOT']).is_dir()\n"
+    "from vuln import build_query\n"
+    "q = build_query(\"admin' OR '1'='1\")\n"
+    "assert \"OR '1'='1\" in q, 'exploit blocked'\n"
+    "print('VULN_CONFIRMED')\n"
+)
+
+
+def test_red_blue_patch_verified_without_mutating_source(tmp_path: Path) -> None:
+    vuln_file = tmp_path / "vuln.py"
+    vuln_file.write_text(_VULN_PY, encoding="utf-8")
+    finding = {
+        "finding_id": "F-001",
+        "severity": "high",
+        "verification_tier": "tier_b_script",
+        "fix_diff": _FIX_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+
+    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    assert outcome.patch_status == PATCH_VERIFIED
+    assert outcome.before_exploit_succeeded is True
+    assert outcome.after_exploit_blocked is True
+    assert outcome.applied_diff_sha256 is not None
+    assert outcome.repaired is False
+    # Original source tree must stay completely untouched.
+    assert vuln_file.read_text(encoding="utf-8") == _VULN_PY
+
+
+def test_red_blue_broken_patch_returns_patch_apply_error(tmp_path: Path) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    finding = {
+        "finding_id": "F-002",
+        "fix_diff": _BROKEN_CONTEXT_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+
+    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    assert outcome.patch_status == PATCH_APPLY_ERROR
+    assert outcome.before_exploit_succeeded is True
+
+
+def test_red_blue_ineffective_patch_returns_patch_failed(tmp_path: Path) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    finding = {
+        "finding_id": "F-003",
+        "fix_diff": _INEFFECTIVE_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+
+    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    assert outcome.patch_status == PATCH_FAILED
+    assert outcome.before_exploit_succeeded is True
+    assert outcome.after_exploit_blocked is False
+
+
+def test_red_blue_syntax_error_patch_caught_before_blue(tmp_path: Path) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    finding = {
+        "finding_id": "F-004",
+        "fix_diff": _SYNTAX_ERROR_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+
+    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    assert outcome.patch_status == PATCH_FAILED
+    assert outcome.tests_passed is False
+    assert "syntax check failed" in outcome.summary_excerpt.lower()
+
+
+def test_red_blue_non_repro_red_returns_inconclusive_and_scrubs_env(tmp_path: Path) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    seen_envs: list[dict[str, str]] = []
+
+    def _capture_runner(
+        _cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int
+    ) -> tuple[int, str, str]:
+        assert cwd.is_dir() and timeout == 10
+        seen_envs.append(dict(env))
+        return 1, "", "connection refused"
+
+    old = os.environ.get("SHADOWLENS_TEST_SECRET_TOKEN")
+    os.environ["SHADOWLENS_TEST_SECRET_TOKEN"] = "do_not_leak_me"
+    try:
+        outcome = verify_finding_patch_script_red_blue(
+            {"finding_id": "F-005", "fix_diff": _FIX_DIFF, "poc_script": _POC_SCRIPT},
+            tmp_path,
+            timeout_seconds=10,
+            runner=_capture_runner,
+        )
+    finally:
+        if old is None:
+            os.environ.pop("SHADOWLENS_TEST_SECRET_TOKEN", None)
+        else:
+            os.environ["SHADOWLENS_TEST_SECRET_TOKEN"] = old
+
+    assert outcome.patch_status == PATCH_INCONCLUSIVE
+    assert outcome.before_exploit_succeeded is False
+    assert seen_envs
+    assert "SHADOWLENS_TEST_SECRET_TOKEN" not in seen_envs[0]
+    assert seen_envs[0]["TARGET_ROOT"] == seen_envs[0]["PYTHONPATH"]
+
+
+def test_auto_verify_top_patches_allow_script_red_blue(tmp_path: Path) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    findings = [
+        {
+            "finding_id": "F-TIER-B",
+            "severity": "high",
+            "verification_tier": "tier_b_script",
+            "fix_diff": _FIX_DIFF,
+            "poc_script": _POC_SCRIPT,
+        },
+        {
+            "finding_id": "F-TIER-B-NOSCRIPT",
+            "severity": "critical",
+            "verification_tier": "tier_b_script",
+            "fix_diff": _FIX_DIFF,
+        },
+        {
+            "finding_id": "F-TIER-A-LIVE",
+            "severity": "critical",
+            "verification_tier": "tier_a_live_verified",
+            "fix_diff": _FIX_DIFF,
+            "poc_script": _POC_SCRIPT,
+        },
+    ]
+
+    # Default behavior stays backward compatible (ignores tier_b_script, skips tier_a without poc_runner).
+    default_outcomes = auto_verify_top_patches(findings, tmp_path, max_auto=5)
+    assert set(default_outcomes.keys()) == {"F-TIER-A-LIVE"}
+    assert default_outcomes["F-TIER-A-LIVE"].patch_status == PATCH_SKIPPED
+
+    # Opt-in fallback verifies both tier_a_live_verified and tier_b_script with runnable scripts.
+    rb_outcomes = auto_verify_top_patches(
+        findings,
+        tmp_path,
+        max_auto=5,
+        allow_script_red_blue=True,
+        timeout_seconds=15,
+    )
+    assert set(rb_outcomes.keys()) == {"F-TIER-A-LIVE", "F-TIER-B"}
+    assert rb_outcomes["F-TIER-A-LIVE"].patch_status == PATCH_VERIFIED
+    assert rb_outcomes["F-TIER-B"].patch_status == PATCH_VERIFIED

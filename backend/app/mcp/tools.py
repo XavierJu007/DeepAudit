@@ -1,11 +1,14 @@
-"""Read-mostly ShadowLens MCP tools (exact allowlist of 11 tools)."""
+"""Read-mostly ShadowLens MCP tools (exact allowlist of 15 tools)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
+import hashlib
 import json
 import os
+import re
 import tempfile
 import uuid
 import zipfile
@@ -70,6 +73,23 @@ _VALID_TRACE_DIRECTIONS = ("incoming", "outgoing", "both")
 _VALID_REACHABILITY_VALUES = ("reachable", "imported_only", "unreachable")
 _REACHABILITY_RANK = {"reachable": 3, "imported_only": 2, "unreachable": 1}
 _MAX_VARIANT_SIBLING_PROJECTS = 20
+_VALID_EXPORT_FORMATS = ("markdown", "json", "html", "slides", "csv", "pdf", "bundle")
+_BINARY_EXPORT_FORMATS = frozenset({"pdf", "bundle"})
+_EXPORT_FORMAT_EXT = {
+    "markdown": "md",
+    "json": "json",
+    "html": "html",
+    "slides": "html",
+    "csv": "csv",
+    "pdf": "pdf",
+    "bundle": "zip",
+}
+_VALID_EXPORT_LOCALES = ("zh-CN", "en-US")
+_VALID_INSTANT_DOMAINS = ("security", "quality", "performance", "all")
+_MAX_INSTANT_CODE_LEN = 200_000
+_MAX_MCP_INLINE_BASE64_BYTES = 2 * 1024 * 1024
+_BINARY_PREVIEW_BYTES = 256
+_CONTENT_DISPOSITION_FILENAME_RE = re.compile(r'filename="?([^";]+)"?', re.I)
 
 _AGENT_FINDING_STATUSES = frozenset(
     {
@@ -314,6 +334,81 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "include_sibling_projects": {"type": "boolean", "default": False},
                 "max_matches": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
             },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_export_report",
+        "description": (
+            "Export an authorized Agent audit task report in markdown, json, html, slides, "
+            "csv, pdf, or deliverable bundle format. Binary formats return safe metadata "
+            "and a small preview unless include_base64=true (capped at 2 MiB)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "minLength": 1},
+                "format": {"type": "string", "enum": list(_VALID_EXPORT_FORMATS)},
+                "locale": {
+                    "type": "string",
+                    "enum": list(_VALID_EXPORT_LOCALES),
+                    "default": "zh-CN",
+                },
+                "include_base64": {"type": "boolean", "default": False},
+            },
+            "required": ["task_id", "format"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_instant_scan",
+        "description": (
+            "Run deterministic AST and semantic 3-domain pre-analysis (security, quality, "
+            "performance, or all) on a code snippet without invoking an LLM."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "minLength": 1, "maxLength": _MAX_INSTANT_CODE_LEN},
+                "language": {"type": "string", "minLength": 1, "maxLength": 32},
+                "audit_domain": {
+                    "type": "string",
+                    "enum": list(_VALID_INSTANT_DOMAINS),
+                    "default": "security",
+                },
+            },
+            "required": ["code", "language"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_governance_overview",
+        "description": (
+            "Return the global security, quality, and performance governance posture scoped "
+            "to projects accessible by the authenticated user."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_get_verified_patches",
+        "description": (
+            "Return redacted unified diff patches (fix_diff) and patch verification statuses "
+            "for active findings in an authorized Agent audit task."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "minLength": 1},
+            },
+            "required": ["task_id"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -2014,13 +2109,269 @@ async def _exec_shadowlens_variant_sweep(
     }
 
 
+async def _exec_shadowlens_export_report(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    from urllib.parse import unquote
+
+    from app.api.v1.endpoints.agent_tasks import generate_audit_report
+
+    task_id = _require_str(args, "task_id")
+    fmt = _require_str(args, "format").lower()
+    if fmt not in _VALID_EXPORT_FORMATS:
+        raise MCPError(INVALID_PARAMS, f"Invalid export format: {fmt}")
+    locale = _optional_str(args, "locale", max_len=16) or "zh-CN"
+    if locale not in _VALID_EXPORT_LOCALES:
+        raise MCPError(INVALID_PARAMS, f"Invalid locale: {locale}")
+    include_base64 = _optional_bool(args, "include_base64", default=False)
+
+    try:
+        exported = await generate_audit_report(
+            task_id=task_id,
+            format=fmt,  # type: ignore[arg-type]
+            locale=locale,
+            db=db,
+            current_user=current_user,
+        )
+    except HTTPException as exc:
+        raise _translate_http_error(exc) from None
+    except OSError as exc:
+        raise MCPError(
+            -32603, sanitize_mcp_text(f"Export failed for format '{fmt}': {exc}")
+        ) from None
+
+    ext = _EXPORT_FORMAT_EXT[fmt]
+    default_filename = f"shadowlens-report-{task_id[:8]}.{ext}"
+    base: dict[str, Any] = {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "task_id": task_id,
+        "format": fmt,
+        "locale": locale,
+    }
+
+    if fmt == "json":
+        encoded = json.dumps(exported, ensure_ascii=False, default=str).encode("utf-8")
+        return {
+            **base,
+            "content_type": "application/json",
+            "filename": default_filename,
+            "size_bytes": len(encoded),
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            "is_binary": False,
+            "content": exported,
+        }
+
+    headers = getattr(exported, "headers", {}) or {}
+    content_type = str(
+        getattr(exported, "media_type", None) or headers.get("content-type") or "application/octet-stream"
+    )
+    disposition = str(headers.get("content-disposition") or "")
+    filename = default_filename
+    utf8_marker = "filename*=UTF-8''"
+    if utf8_marker in disposition:
+        filename = unquote(disposition.split(utf8_marker, 1)[1].split(";", 1)[0].strip())
+    else:
+        match = _CONTENT_DISPOSITION_FILENAME_RE.search(disposition)
+        if match:
+            filename = match.group(1).strip()
+
+    raw_body = getattr(exported, "body", b"")
+    raw_bytes = raw_body if isinstance(raw_body, bytes) else bytes(raw_body)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+
+    if fmt in _BINARY_EXPORT_FORMATS:
+        result: dict[str, Any] = {
+            **base,
+            "content_type": content_type,
+            "filename": filename,
+            "size_bytes": len(raw_bytes),
+            "sha256": digest,
+            "is_binary": True,
+            "download_path": f"/api/v1/agent-tasks/{task_id}/export?format={fmt}&locale={locale}",
+        }
+        if include_base64 and len(raw_bytes) <= _MAX_MCP_INLINE_BASE64_BYTES:
+            result["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            result["truncated"] = False
+        else:
+            result["base64_preview"] = base64.b64encode(
+                raw_bytes[:_BINARY_PREVIEW_BYTES]
+            ).decode("ascii")
+            result["truncated"] = True
+        return result
+
+    return {
+        **base,
+        "content_type": content_type,
+        "filename": filename,
+        "size_bytes": len(raw_bytes),
+        "sha256": digest,
+        "is_binary": False,
+        "content": raw_bytes.decode("utf-8", errors="replace"),
+    }
+
+
+async def _exec_shadowlens_instant_scan(args: dict[str, Any]) -> dict[str, Any]:
+    from app.api.v1.endpoints.scan import (
+        _resolve_instant_language,
+        _run_deterministic_instant_analysis,
+    )
+
+    code = _require_str(args, "code", max_len=_MAX_INSTANT_CODE_LEN)
+    language = _require_str(args, "language", max_len=32)
+    audit_domain = (_optional_str(args, "audit_domain", max_len=16) or "security").lower()
+    if audit_domain not in _VALID_INSTANT_DOMAINS:
+        raise MCPError(INVALID_PARAMS, f"Invalid audit_domain: {audit_domain}")
+
+    default_name, _ = _resolve_instant_language(language)
+    raw_findings = await asyncio.to_thread(
+        _run_deterministic_instant_analysis, code, language, audit_domain
+    )
+
+    findings: list[dict[str, Any]] = []
+    by_domain: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    for item in raw_findings:
+        copied = dict(item)
+        raw_path = str(copied.get("file_path") or "").replace("\\", "/")
+        copied["file_path"] = PurePosixPath(raw_path).name if raw_path else default_name
+        dom = str(copied.get("issue_domain") or "security")
+        sev = normalize_severity(copied.get("severity"))
+        by_domain[dom] = by_domain.get(dom, 0) + 1
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        findings.append(copied)
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "language": language,
+        "audit_domain": audit_domain,
+        "llm_used": False,
+        "total_findings": len(findings),
+        "findings_by_domain": by_domain,
+        "findings_by_severity": by_severity,
+        "findings": findings,
+    }
+
+
+async def _exec_shadowlens_governance_overview(
+    db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    from app.api.v1.endpoints.governance import get_global_governance_overview
+
+    overview = await get_global_governance_overview(db=db, current_user=current_user)
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        **overview,
+    }
+
+
+async def _exec_shadowlens_get_verified_patches(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    task_id = _require_str(args, "task_id")
+    task = await db.get(AgentTask, task_id)
+    if task is None:
+        raise MCPError(NOT_FOUND, f"Agent task not found: {task_id}")
+    await _require_permission(db, task.project_id, current_user, ProjectPermission.VIEW)
+
+    sev_rank = case(
+        (func.lower(AgentFinding.severity) == "critical", 1),
+        (func.lower(AgentFinding.severity) == "high", 2),
+        (func.lower(AgentFinding.severity) == "medium", 3),
+        (func.lower(AgentFinding.severity) == "low", 4),
+        else_=5,
+    )
+    findings = (
+        (
+            await db.execute(
+                select(AgentFinding)
+                .where(
+                    AgentFinding.task_id == task.id,
+                    AgentFinding.critic_verdict.is_(None)
+                    | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+                    AgentFinding.status.is_(None)
+                    | AgentFinding.status.not_in(_EXCLUDED_AGENT_STATUSES),
+                )
+                .order_by(sev_rank, AgentFinding.created_at.desc(), AgentFinding.id.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else {}
+    raw_pv_map = repo_stats.get("patch_verification")
+    pv_map = raw_pv_map if isinstance(raw_pv_map, dict) else {}
+
+    patches: list[dict[str, Any]] = []
+    status_counts: dict[str, int] = {}
+    verified_count = 0
+
+    for finding in findings:
+        meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+        vr = finding.verification_result if isinstance(finding.verification_result, dict) else {}
+        candidate_id = str(meta.get("candidate_id") or "").strip() or None
+        pv_entry = pv_map.get(finding.id)
+        if not isinstance(pv_entry, dict) and candidate_id:
+            pv_entry = pv_map.get(candidate_id)
+        if not isinstance(pv_entry, dict):
+            pv_entry = meta.get("patch_verification")
+        if not isinstance(pv_entry, dict):
+            pv_entry = vr.get("patch_verification")
+        if not isinstance(pv_entry, dict):
+            pv_entry = None
+
+        raw_diff = finding.fix_code
+        if (not isinstance(raw_diff, str) or not raw_diff.strip()) and pv_entry is not None:
+            raw_diff = pv_entry.get("applied_diff")
+        fix_diff = raw_diff if isinstance(raw_diff, str) and raw_diff.strip() else None
+
+        if fix_diff is None and pv_entry is None:
+            continue
+
+        patch_status = (
+            str(pv_entry.get("patch_status") or "unverified")
+            if pv_entry is not None
+            else "unverified"
+        )
+        status_counts[patch_status] = status_counts.get(patch_status, 0) + 1
+        if patch_status == "patch_verified":
+            verified_count += 1
+
+        patches.append(
+            {
+                "finding_id": finding.id,
+                "candidate_id": candidate_id,
+                "title": finding.title,
+                "severity": normalize_severity(finding.severity),
+                "category": finding.vulnerability_type,
+                "file_path": _safe_rel_path(finding.file_path),
+                "line_start": finding.line_start,
+                "line_end": finding.line_end,
+                "status": finding.status,
+                "fix_diff": fix_diff,
+                "patch_status": patch_status,
+                "patch_verification": pv_entry,
+            }
+        )
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "task_id": task.id,
+        "project_id": task.project_id,
+        "total_patches": len(patches),
+        "verified_count": verified_count,
+        "patch_verification_summary": status_counts,
+        "patches": patches,
+    }
+
+
 async def execute_tool_payload(
     name: str,
     arguments: dict[str, Any] | None,
     db: AsyncSession,
     current_user: User,
 ) -> dict[str, Any]:
-    """Execute one of the 11 allowlisted tools and return its sanitized dict payload."""
+    """Execute one of the 15 allowlisted tools and return its sanitized dict payload."""
     if arguments is None:
         args: dict[str, Any] = {}
     elif isinstance(arguments, dict):
@@ -2050,6 +2401,14 @@ async def execute_tool_payload(
         payload = await _exec_shadowlens_reachable_sca(args, db, current_user)
     elif name == "shadowlens_variant_sweep":
         payload = await _exec_shadowlens_variant_sweep(args, db, current_user)
+    elif name == "shadowlens_export_report":
+        payload = await _exec_shadowlens_export_report(args, db, current_user)
+    elif name == "shadowlens_instant_scan":
+        payload = await _exec_shadowlens_instant_scan(args)
+    elif name == "shadowlens_governance_overview":
+        payload = await _exec_shadowlens_governance_overview(db, current_user)
+    elif name == "shadowlens_get_verified_patches":
+        payload = await _exec_shadowlens_get_verified_patches(args, db, current_user)
     else:
         raise MCPError(INVALID_PARAMS, f"Unknown tool: {name}")
 

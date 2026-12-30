@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -18,11 +19,15 @@ from app.core.permissions import (
     require_task_mutation_permission,
 )
 from app.db.session import get_db
-from app.models.agent_task import AgentTask
+from app.models.agent_task import AgentFinding, AgentTask, CriticVerdict, FindingStatus
 from app.models.audit import AuditIssue, AuditTask
 from app.models.finding_review import FindingReview
 from app.models.project import Project
 from app.models.user import User
+from app.services.audit_engine.audit_domain import (
+    classify_finding_domain,
+    normalize_issue_domain,
+)
 from app.services.audit_log_service import record_audit_event
 from app.services.finding_diff import compute_task_diff, normalize_audit_issue
 from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
@@ -200,6 +205,38 @@ async def list_tasks(
     return result.scalars().all()
 
 
+_QUALITY_BUG_RE = re.compile(r"bug|null|resource|leak|crash", re.I)
+_QUALITY_STYLE_RE = re.compile(r"style|naming|format|dead_code", re.I)
+
+
+def _map_agent_finding_bucket(vulnerability_type: str | None, finding_metadata: Any) -> str:
+    meta = finding_metadata if isinstance(finding_metadata, dict) else {}
+    raw_domain = meta.get("issue_domain")
+    explicit_domain = (
+        normalize_issue_domain(raw_domain)
+        if raw_domain is not None and str(raw_domain).strip()
+        else None
+    )
+    vuln_type = vulnerability_type or ""
+    classified_by_type = classify_finding_domain({"vulnerability_type": vuln_type})
+
+    if explicit_domain == "performance" or (
+        explicit_domain != "quality" and classified_by_type == "performance"
+    ):
+        return "performance"
+
+    resolved_domain = explicit_domain or classified_by_type
+    if resolved_domain == "quality":
+        combined = f"{meta.get('category') or ''} {vuln_type}"
+        if _QUALITY_BUG_RE.search(combined):
+            return "bug"
+        if _QUALITY_STYLE_RE.search(combined):
+            return "style"
+        return "maintainability"
+
+    return "security"
+
+
 @router.get("/stats", response_model=TaskStats)
 async def get_task_stats(
     db: AsyncSession = Depends(get_db),
@@ -214,7 +251,29 @@ async def get_task_stats(
         .group_by(AuditIssue.issue_type)
     )
     # Result exposes keys(), so pass its row iterator to dict().
-    return TaskStats(issues_by_type=dict(iter(counts)))
+    issues_by_type: dict[str, int] = dict(iter(counts))
+
+    agent_rows = await db.execute(
+        select(AgentFinding.vulnerability_type, AgentFinding.finding_metadata)
+        .join(AgentTask, AgentFinding.task_id == AgentTask.id)
+        .join(Project, AgentTask.project_id == Project.id)
+        .where(
+            accessible_projects_filter(current_user),
+            or_(
+                AgentFinding.critic_verdict.is_(None),
+                AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP,
+            ),
+            or_(
+                AgentFinding.status.is_(None),
+                AgentFinding.status.not_in((FindingStatus.FALSE_POSITIVE, "rejected_fp")),
+            ),
+        )
+    )
+    for vuln_type, finding_metadata in agent_rows:
+        bucket = _map_agent_finding_bucket(vuln_type, finding_metadata)
+        issues_by_type[bucket] = issues_by_type.get(bucket, 0) + 1
+
+    return TaskStats(issues_by_type=issues_by_type)
 
 
 @router.get("/usage-summary", response_model=UsageSummarySchema)
