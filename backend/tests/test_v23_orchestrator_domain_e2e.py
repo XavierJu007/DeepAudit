@@ -246,3 +246,215 @@ async def test_all_domain_filters_phase45_strictly_to_security_findings(
 
     await orch._run_blind_live_reproduction()
     assert seen_ids == ["f-sec"]
+
+
+def test_finding_input_and_hard_gate_accept_non_security_without_evidence_chain(
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    from app.services.audit_engine.blackboard.hard_gate import HardGateValidator
+    from app.services.audit_engine.tools.submissions import FindingInput
+
+    (tmp_path / "svc.py").write_text(
+        "def f():\n    try:\n        return 1\n    except Exception:\n        pass\n",
+        encoding="utf-8",
+    )
+    q_in = FindingInput.model_validate(
+        {
+            "finding_id": "q-no-chain",
+            "title": "Swallowed exception",
+            "vulnerability_type": "swallowed_exception",
+            "issue_domain": "quality",
+            "severity": "medium",
+            "file_path": "svc.py",
+            "line_start": 4,
+            "summary": "Exception silently ignored.",
+            "remediation_guide": "Log or re-raise the exception.",
+            "evidence_chain": [],
+        }
+    )
+    assert q_in.evidence_chain == []
+
+    p_in = FindingInput.model_validate(
+        {
+            "finding_id": "p-no-chain",
+            "title": "N+1 query",
+            "vulnerability_type": "n_plus_one_query",
+            "issue_domain": "performance",
+            "severity": "high",
+            "file_path": "svc.py",
+            "line_start": 1,
+            "summary": "Query executed inside loop.",
+            "remediation_guide": "Batch load records before the loop.",
+            "evidence_chain": [],
+        }
+    )
+    assert p_in.evidence_chain == []
+
+    with pytest.raises(ValidationError):
+        FindingInput.model_validate(
+            {
+                "finding_id": "s-no-chain",
+                "title": "SQL injection",
+                "vulnerability_type": "sql_injection",
+                "issue_domain": "security",
+                "severity": "high",
+                "file_path": "svc.py",
+                "line_start": 1,
+                "summary": "Unsanitized SQL.",
+                "evidence_chain": [],
+            }
+        )
+
+    # HardGateValidator seeded with audit_domain="quality" passes omitted issue_domain.
+    hg_qual = HardGateValidator(tmp_path, audit_domain="quality")
+    omitted_cand = CandidateFinding(
+        finding_id="q-omitted",
+        author_agent_id="hunter-1",
+        title="Maintenance hotspot",
+        vulnerability_type="other",
+        severity="medium",
+        file_path="svc.py",
+        line_start=4,
+        summary="Silently drops errors hiding real bugs.",
+        remediation_guide="Log with traceback or re-raise.",
+        evidence_chain=[],
+    )
+    passed, errors, _ = hg_qual.validate_aligned(omitted_cand)
+    assert passed is True, errors
+    assert omitted_cand.issue_domain == "quality"
+
+    hg_sec = HardGateValidator(tmp_path, audit_domain="security")
+    sec_cand = CandidateFinding(
+        finding_id="s-empty",
+        author_agent_id="hunter-1",
+        title="SQLi",
+        vulnerability_type="sql_injection",
+        severity="high",
+        file_path="svc.py",
+        line_start=1,
+        summary="Bad SQL",
+        evidence_chain=[],
+    )
+    sec_passed, sec_errors, _ = hg_sec.validate_aligned(sec_cand)
+    assert sec_passed is False
+    assert any("Evidence chain is empty" in e for e in sec_errors)
+
+
+@pytest.mark.asyncio
+async def test_assignments_accepts_empty_chain_for_quality_and_blocks_security(
+    tmp_path: Path,
+) -> None:
+    from app.services.audit_engine.agents.assignments import _AssignedSubmission
+    from app.services.audit_engine.blackboard import AuditSlice
+    from app.services.audit_engine.blackboard.hard_gate import HardGateValidator
+    from app.services.audit_engine.tools import AuditToolContext
+    from app.services.audit_engine.tools.submissions import FindingInput, HunterSubmission
+
+    (tmp_path / "svc.py").write_text("def f():\n    pass\n", encoding="utf-8")
+    board = AuditBlackboard("t-assign", tmp_path)
+    sl = AuditSlice(
+        slice_id="s-1",
+        title="svc",
+        slice_type="business_logic",
+        priority="P1",
+        target_files=["svc.py"],
+    )
+    ctx_q = AuditToolContext(
+        task_id="t-assign",
+        agent_id="hunter-1",
+        role="hunter",
+        project_root=tmp_path,
+        intelligence=SimpleNamespace(),  # type: ignore[arg-type]
+        blackboard=board,
+        hard_gate=HardGateValidator(tmp_path, audit_domain="quality"),
+        in_scope_files={"svc.py"},
+    )
+    tool_q = _AssignedSubmission(ctx_q, sl, set())
+    q_sub = HunterSubmission(
+        artifact_type="candidate_finding",
+        payload=FindingInput(
+            finding_id="q-1",
+            title="Empty function",
+            vulnerability_type="code_smell",
+            issue_domain="quality",
+            severity="low",
+            file_path="svc.py",
+            line_start=1,
+            summary="No-op function left in code.",
+            remediation_guide="Remove or implement.",
+            evidence_chain=[],
+        ),
+    )
+    res_q = await tool_q.execute(q_sub)
+    assert res_q.is_error is False, res_q.content
+
+    ctx_s = AuditToolContext(
+        task_id="t-assign",
+        agent_id="hunter-2",
+        role="hunter",
+        project_root=tmp_path,
+        intelligence=SimpleNamespace(),  # type: ignore[arg-type]
+        blackboard=board,
+        hard_gate=HardGateValidator(tmp_path, audit_domain="security"),
+        in_scope_files={"svc.py"},
+    )
+    tool_s = _AssignedSubmission(ctx_s, sl, set())
+    s_sub = HunterSubmission(
+        artifact_type="candidate_finding",
+        payload=FindingInput(
+            finding_id="s-1",
+            title="Missing chain",
+            vulnerability_type="other",
+            severity="high",
+            file_path="svc.py",
+            line_start=1,
+            summary="Claimed vuln without chain.",
+            evidence_chain=[],
+        ),
+    )
+    res_s = await tool_s.execute(s_sub)
+    assert res_s.is_error is True
+    assert '"incomplete_chain"' in res_s.content
+
+
+def test_slice_memory_partitions_fingerprints_by_audit_domain(tmp_path: Path) -> None:
+    from app.services.audit_engine.slice_memory import (
+        compute_auth_route_config_fingerprint,
+        compute_slice_fingerprint,
+    )
+
+    f = tmp_path / "svc.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    hashes = {"svc.py": "abc123"}
+    cfg_sec = compute_auth_route_config_fingerprint(
+        tmp_path, {}, hashes, audit_profile="standard", audit_domain="security"
+    )
+    cfg_qual = compute_auth_route_config_fingerprint(
+        tmp_path, {}, hashes, audit_profile="standard", audit_domain="quality"
+    )
+    assert cfg_sec != cfg_qual
+    fp_sec = compute_slice_fingerprint(["svc.py"], hashes, {}, cfg_sec, audit_domain="security")
+    fp_qual = compute_slice_fingerprint(["svc.py"], hashes, {}, cfg_qual, audit_domain="quality")
+    fp_perf = compute_slice_fingerprint(["svc.py"], hashes, {}, cfg_sec, audit_domain="performance")
+    assert len({fp_sec, fp_qual, fp_perf}) == 3
+
+
+def test_dual_critic_restricted_to_security_findings() -> None:
+    orch = object.__new__(AuditOrchestrator)
+    orch.audit_domain = "all"
+    orch.config = SimpleNamespace(dual_critic_high_severity=True, audit_domain="all")
+    assert orch._should_use_dual_critic({"severity": "high", "issue_domain": "security"}) is True
+    assert orch._should_use_dual_critic({"severity": "high", "issue_domain": "quality"}) is False
+    assert (
+        orch._should_use_dual_critic({"severity": "critical", "issue_domain": "performance"})
+        is False
+    )
+
+
+def test_go_module_prefix_reads_bounded_prefix(tmp_path: Path) -> None:
+    from app.services.audit_engine.quality_analyzer import _read_go_module_prefix
+
+    (tmp_path / "go.mod").write_bytes(b"module example.com/bounded\n" + b"a" * 500_000)
+    assert _read_go_module_prefix(tmp_path) == "example.com/bounded"

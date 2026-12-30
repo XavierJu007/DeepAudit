@@ -1186,7 +1186,11 @@ class AuditOrchestrator:
         self.audit_domain = normalize_audit_domain(getattr(config, "audit_domain", None))
         self.slicer = RiskWeightedSlicer(config.audit_profile, audit_domain=self.audit_domain)
         self.framework_truth: FrameworkTruthTable | None = None
-        self.hard_gate = HardGateValidator(self.root, framework_truth=self.framework_truth)
+        self.hard_gate = HardGateValidator(
+            self.root,
+            framework_truth=self.framework_truth,
+            audit_domain=self.audit_domain,
+        )
         self._second_order_seeds: list[dict[str, Any]] = []
         self._business_logic_seeds: list[dict[str, Any]] = []
         self._fullstack_seeds: list[dict[str, Any]] = []
@@ -2496,7 +2500,11 @@ class AuditOrchestrator:
                 await self.board.add_signal(sig)
                 if str(sig.severity or "").strip().lower() in _HIGH_SEVERITIES:
                     self.p0_signals.add(sig.signal_id)
-        self.hard_gate = HardGateValidator(self.root, framework_truth=self.framework_truth)
+        self.hard_gate = HardGateValidator(
+            self.root,
+            framework_truth=self.framework_truth,
+            audit_domain=self.audit_domain,
+        )
         await self._run_wave14b_analyzers(raw_route_matrix)
         await self._hydrate_project_security_memory()
         await self._refresh_call_chains_and_summaries(
@@ -2793,6 +2801,7 @@ class AuditOrchestrator:
                     self._scope_file_hashes,
                     rule_version="v12",
                     audit_profile=self.config.audit_profile,
+                    audit_domain=getattr(self, "audit_domain", "security"),
                 )
             except Exception as exc:
                 await self._warn(f"Slice memory fingerprint unavailable: {exc}")
@@ -2835,6 +2844,7 @@ class AuditOrchestrator:
                 self.compositional_summaries,
                 auth_config_fp,
                 rule_version="v12",
+                audit_domain=getattr(self, "audit_domain", "security"),
             )
         except Exception as exc:
             await self._warn(f"Slice memory fingerprint computation failed: {exc}")
@@ -4575,9 +4585,17 @@ class AuditOrchestrator:
         return task, iterations, ext_iterations
 
     def _should_use_dual_critic(self, finding: dict) -> bool:
-        return bool(getattr(self.config, "dual_critic_high_severity", False)) and (
-            str(finding.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
+        if not (
+            bool(getattr(self.config, "dual_critic_high_severity", False))
+            and str(finding.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
+        ):
+            return False
+        cur_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
         )
+        default_dom = cur_domain if cur_domain != "all" else "security"
+        return classify_finding_domain(finding, default_domain=default_dom) == "security"
 
     def _verifier_iteration_budget(self, finding: Mapping[str, Any]) -> tuple[int, int]:
         severity = str(finding.get("severity") or "").strip().lower()

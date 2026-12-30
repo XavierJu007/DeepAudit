@@ -1984,7 +1984,9 @@ def _read_go_module_prefix(root: Path) -> str | None:
     for candidate in (root / "go.mod", root / "backend" / "go.mod"):
         if candidate.is_file() and not candidate.is_symlink():
             try:
-                text = candidate.read_text(encoding="utf-8", errors="replace")[:4096]
+                with candidate.open("rb") as fh:
+                    raw = fh.read(4096)
+                text = raw.decode("utf-8", errors="replace")
             except OSError:
                 continue
             for line in text.splitlines():

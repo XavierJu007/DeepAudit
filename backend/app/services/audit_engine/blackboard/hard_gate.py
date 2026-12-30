@@ -186,11 +186,18 @@ def _is_config_file(path: Path) -> bool:
 
 
 class HardGateValidator:
-    def __init__(self, project_root: Path, *, framework_truth: Any = None):
+    def __init__(
+        self,
+        project_root: Path,
+        *,
+        framework_truth: Any = None,
+        audit_domain: str = "security",
+    ):
         self.project_root = Path(project_root).resolve(strict=True)
         if not self.project_root.is_dir():
             raise NotADirectoryError(self.project_root)
         self.framework_truth = framework_truth
+        self.audit_domain = audit_domain or "security"
 
     def validate(self, finding: CandidateFinding) -> tuple[bool, list[str], dict[int, str]]:
         passed, errors, matches = self.validate_aligned(finding)
@@ -236,9 +243,15 @@ class HardGateValidator:
     def validate_aligned(
         self, finding: CandidateFinding
     ) -> tuple[bool, list[str], dict[int, _Match]]:
+        from ..audit_domain import classify_finding_domain, normalize_audit_domain
         from ..grounding import anchor_finding_to_disk
 
-        is_non_security = finding.issue_domain in {"quality", "performance"}
+        hg_domain = normalize_audit_domain(self.audit_domain, "security")
+        default_dom = hg_domain if hg_domain != "all" else "security"
+        resolved_domain = classify_finding_domain(finding, default_domain=default_dom)
+        if "issue_domain" not in finding.model_fields_set:
+            finding.issue_domain = resolved_domain
+        is_non_security = resolved_domain in {"quality", "performance"}
         errors: list[str] = []
         repairs: dict[int, _Match] = {}
         files: dict[Path, _Source] = {}

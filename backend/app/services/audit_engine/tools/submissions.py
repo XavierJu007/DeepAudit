@@ -5,8 +5,9 @@ import json
 import re
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from ..audit_domain import classify_finding_domain, normalize_audit_domain
 from ..blackboard import (
     AuditSlice,
     CandidateFinding,
@@ -93,9 +94,15 @@ class FindingInput(CandidateFinding):
     model_config = ConfigDict(extra="forbid")
     finding_id: NonEmpty
     author_agent_id: str = Field("", description="Assigned from the calling agent.")
-    evidence_chain: list[EvidenceStep] = Field(min_length=1)
+    evidence_chain: list[EvidenceStep] = Field(default_factory=list)
     issue_domain: Literal["security", "quality", "performance"] | None = None
     domain_metrics: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _require_evidence_for_explicit_security(self) -> "FindingInput":
+        if self.issue_domain == "security" and not self.evidence_chain:
+            raise ValueError("evidence_chain must contain at least 1 step for security findings")
+        return self
 
     @field_validator("evidence_chain")
     @classmethod
@@ -417,6 +424,12 @@ class SubmitArtifactTool(AuditTool[Submission]):
             and not (key == "issue_domain" and value is None)
         }
         finding = CandidateFinding(**candidate_kwargs, author_agent_id=self.ctx.agent_id)
+        if payload.issue_domain is None:
+            hg_domain = normalize_audit_domain(
+                getattr(self.ctx.hard_gate, "audit_domain", None), "security"
+            )
+            default_dom = hg_domain if hg_domain != "all" else "security"
+            finding.issue_domain = classify_finding_domain(finding, default_domain=default_dom)
         if not (finding.cwe_id or "").strip():
             extracted_cwe = canonical_cwe(finding.cwe_id, finding.title)
             if extracted_cwe:

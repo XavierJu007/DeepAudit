@@ -283,6 +283,7 @@ def compute_auth_route_config_fingerprint(
     *,
     rule_version: str = "v12",
     audit_profile: str = "standard",
+    audit_domain: str = "security",
 ) -> str:
     """Hash repo auth/route/middleware/filter/config/manifest state + rule_version + audit_profile."""
     norm_hashes: dict[str, str] = {}
@@ -306,9 +307,10 @@ def compute_auth_route_config_fingerprint(
             hashed_files.append([rel, sha])
 
     payload = {
-        "version": "auth_route_cfg_v1",
+        "version": "auth_route_cfg_v2",
         "rule_version": str(rule_version or "v12").strip(),
         "audit_profile": str(audit_profile or "standard").strip().lower(),
+        "audit_domain": str(audit_domain or "security").strip().lower(),
         "files": hashed_files,
         "recon": _extract_recon_structural_digest(recon_model),
     }
@@ -336,6 +338,7 @@ def compute_slice_fingerprint(
     auth_config_fp: str,
     *,
     rule_version: str = "v12",
+    audit_domain: str = "security",
 ) -> str:
     """Hash sorted target file SHAs + sorted matching callee_summary_sha256 + auth_config_fp + rule_version."""
     norm_hashes: dict[str, str] = {}
@@ -364,8 +367,9 @@ def compute_slice_fingerprint(
         matched_callees.append([key_str, callee_sha])
 
     payload = {
-        "version": "slice_fp_v1",
+        "version": "slice_fp_v2",
         "rule_version": str(rule_version or "v12").strip(),
+        "audit_domain": str(audit_domain or "security").strip().lower(),
         "auth_config_fp": str(auth_config_fp or "").strip(),
         "targets": [[rel, norm_hashes.get(rel, "<missing>")] for rel in sorted_targets],
         "callee_summaries": sorted(matched_callees),

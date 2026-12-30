@@ -7,6 +7,7 @@ from typing import Any, Literal, get_args
 
 from pydantic import Field, field_validator
 
+from ..audit_domain import classify_finding_domain, normalize_audit_domain
 from ..blackboard import AuditSlice
 from ..intelligence.search import workspace_path
 from ..poc_template_synthesizer import build_verification_artifact
@@ -573,15 +574,29 @@ class _AssignedSubmission(SubmitArtifactTool):
                 return ToolExecutionResult.failure("wrong_slice", "Use your assigned slice_id.")
             payload.slice_id = self.slice.slice_id
             if isinstance(payload, FindingInput):
+                hg_domain = normalize_audit_domain(
+                    getattr(self.ctx.hard_gate, "audit_domain", None), "security"
+                )
+                default_dom = hg_domain if hg_domain != "all" else "security"
+                resolved_dom = classify_finding_domain(payload, default_domain=default_dom)
                 chain = payload.evidence_chain
-                if (
-                    chain[0].role != "source"
-                    or chain[-1].role != "sink"
-                    or [step.step for step in chain] != sorted(step.step for step in chain)
+                if resolved_dom == "security":
+                    if (
+                        not chain
+                        or chain[0].role != "source"
+                        or chain[-1].role != "sink"
+                        or [step.step for step in chain] != sorted(step.step for step in chain)
+                    ):
+                        return ToolExecutionResult.failure(
+                            "incomplete_chain",
+                            "Order the cited hops from the external source to the sink.",
+                        )
+                elif chain and [step.step for step in chain] != sorted(
+                    step.step for step in chain
                 ):
                     return ToolExecutionResult.failure(
                         "incomplete_chain",
-                        "Order the cited hops from the external source to the sink.",
+                        "Order diagnostic evidence steps sequentially.",
                     )
             elif not await _can_triage(
                 self.ctx, self.slice, {t.signal_id for t in payload.triaged_signals}
