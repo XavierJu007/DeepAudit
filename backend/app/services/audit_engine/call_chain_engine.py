@@ -97,6 +97,7 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"os\.(?:system|popen|exec\w*)|"
             r"child_process\.(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)|"
             r"Runtime\.getRuntime\(\)\.exec|new\s+ProcessBuilder|ProcessBuilder|"
+            r"Process\.Start|"
             r"exec\.CommandContext|exec\.Command|syscall\.Exec|"
             r"shell_exec|passthru|proc_open|pcntl_exec)\s*\("
         ),
@@ -130,7 +131,8 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"dill\.loads|cloudpickle\.loads|"
             r"yaml\.(?:load|unsafe_load|full_load)|js-yaml\.load|"
             r"unserialize|ObjectInputStream|readObject|readUnshared|XMLDecoder|"
-            r"XStream\.fromXML|fromXML|Yaml\s*\(|JSON\.parseObject|HessianInput|readClassAndObject)\s*\("
+            r"XStream\.fromXML|fromXML|Yaml\s*\(|JSON\.parseObject|HessianInput|readClassAndObject|"
+            r"BinaryFormatter\.Deserialize|new\s+BinaryFormatter\s*\(\s*\)\.Deserialize)\s*\("
         ),
     ),
     (
@@ -148,8 +150,9 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "sql_exec",
         re.compile(
-            r"\b(?:execute|executemany|raw|execQuery|query|whereRaw|mysqli_query|mysql_query)\s*\("
-            r"|\b[A-Za-z_]\w*\.Raw\s*\("
+            r"\b(?:execute|executemany|raw|execQuery|query|whereRaw|mysqli_query|mysql_query|"
+            r"SqlCommand|FromSqlRaw|ExecuteSqlRaw(?:Async)?)\s*\("
+            r"|\b(?!Html\.)[A-Za-z_]\w*\.Raw\s*\("
             r"|\b(?i:[a-z_]*?(?:db|sql|tx|conn|gorm|stmt|pool|database|dao|pgx|sqlx))\."
             r"(?:Exec|ExecContext|Query|QueryRow|QueryContext|QueryRowContext)\s*\("
         ),
@@ -160,8 +163,13 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:requests\.(?:get|post|put|request)|httpx\.(?:get|post|put|request)|"
             r"urllib\.request\.urlopen|fetch|axios\.(?:get|post|put|request)|"
             r"undici\.request|http\.(?:Get|Post|Head|PostForm|NewRequest|NewRequestWithContext)|"
-            r"WebClient|RestTemplate|URL\.openConnection|curl_exec)\s*\("
+            r"WebClient|RestTemplate|URL\.openConnection|curl_exec|"
+            r"(?:new\s+)?HttpClient(?:\s*\(\s*\))?\.GetAsync|_?[Hh]ttp(?:Client)?\.GetAsync)\s*\("
         ),
+    ),
+    (
+        "xss",
+        re.compile(r"\bHtml\.Raw\s*\("),
     ),
     (
         "path_io",
@@ -170,6 +178,7 @@ _DANGEROUS_SINK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"file_get_contents|file_put_contents|move_uploaded_file|fopen|readfile|"
             r"Files\.(?:readAllBytes|readString|readAllLines|newInputStream|newOutputStream|"
             r"newBufferedReader|newBufferedWriter|write|writeString|copy|move|delete|deleteIfExists)|"
+            r"File\.(?:ReadAllText|ReadAllTextAsync|OpenRead|Open|WriteAllText|WriteAllTextAsync|ReadAllBytes|Delete)|"
             r"FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile|"
             r"FileCopyUtils\.copy|"
             r"FileUtils\.(?:writeBytes|deleteFile|readFileToByteArray|readFileToString|"
@@ -192,6 +201,8 @@ _SINK_FAMILY_META: dict[str, tuple[str, str]] = {
     "archive_extract": ("CWE-22", "high"),
     "sql_exec": ("CWE-89", "high"),
     "ssrf": ("CWE-918", "high"),
+    "xss": ("CWE-79", "high"),
+    "xxe": ("CWE-611", "high"),
     "path_io": ("CWE-22", "high"),
 }
 
@@ -202,7 +213,7 @@ _SAFE_SINK_LINE_RE = re.compile(
 )
 _SAFE_SQL_LITERAL = r"""(?:'[^'{}]*'|"(?:[^"{}$]|\$(?![A-Za-z_{]))*")"""
 _SAFE_SQL_LINE_RE = re.compile(
-    rf"""\b(?:execute|executemany|query|raw|whereRaw|Raw|Query|Exec|QueryRow)\s*\(\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
+    rf"""\b(?:execute|executemany|query|raw|whereRaw|Raw|Query|Exec|QueryRow|SqlCommand|FromSqlRaw|ExecuteSqlRaw(?:Async)?)\s*\(\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
     rf"""|\b(?:QueryContext|ExecContext|QueryRowContext)\s*\(\s*[\w.]+(?:\(\s*\))?\s*,\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
 )
 _JINJA_IMPORT_RE = re.compile(r"\b(?:from\s+jinja2\b|import\s+jinja2\b)")
@@ -215,7 +226,8 @@ _AUTH_GUARD_RE = re.compile(
     r"status_code\s*=\s*(?:401|403)|PermissionError|Unauthorized|Forbidden|"
     r"IsAuthenticated|IsAdminUser|IsAuthenticatedOrReadOnly|DjangoModelPermissions|"
     r"@UseGuards|AuthGuard|@PreAuthorize|@Secured|@RolesAllowed|hasAuthority|hasRole|"
-    r"SecurityContextHolder|StatusUnauthorized|StatusForbidden|Gate::authorize)",
+    r"SecurityContextHolder|StatusUnauthorized|StatusForbidden|Gate::authorize|"
+    r"\[Authorize\b|User\.IsInRole)",
     re.I,
 )
 
@@ -226,7 +238,10 @@ _SANITIZER_RE = re.compile(
     r"SimpleEvaluationContext|SafeConstructor|SafeLoader|"
     r"allowed_classes['\"]?\s*=>\s*false|ObjectInputFilter|"
     r"filepath\.Clean|filepath\.Base|strings\.HasPrefix|strconv\.(?:Atoi|ParseInt|ParseUint)|"
-    r"\bbasename\s*\(|\bprepare\s*\(|bindParam|bindValue|escapeshellarg|\.safeParse\s*\()",
+    r"\bbasename\s*\(|\bprepare\s*\(|bindParam|bindValue|escapeshellarg|\.safeParse\s*\(|"
+    r"SqlParameter|FromSqlInterpolated|ExecuteSqlInterpolated|HtmlEncoder|"
+    r"HttpUtility\.HtmlEncode|(?:int|Int32|Guid)\.TryParse|Path\.GetFileName|"
+    r"DtdProcessing\.Prohibit|XmlResolver\s*=\s*null)",
     re.I,
 )
 
@@ -338,6 +353,32 @@ _NEST_MW_RE = re.compile(r"@(?:UseGuards|UseInterceptors|UsePipes)\s*\(([^)]+)\)
 _NEXT_APP_ROUTE_RE = re.compile(r"(?:^|/)app/api/.+/route\.[cm]?[jt]sx?$")
 _NEXT_PAGES_API_RE = re.compile(r"(?:^|/)pages/api/.+\.[cm]?[jt]sx?$")
 _JVM_CTOR_ASSIGN_RE = re.compile(r"\bthis\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;")
+_CS_CLASS_RE = re.compile(
+    r"\b(?:class|record|struct|interface)\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*"
+    r"(?:\([^)]*\))?\s*:\s*([^{]+?)(?:\bwhere\b[^{]+)?\s*(?:\{|$|;)",
+    re.S,
+)
+_CS_PRIMARY_CTOR_RE = re.compile(
+    r"\b(?:class|record|struct)\s+[A-Za-z_]\w*(?:<[^>]*>)?\s*\(([^)]*)\)"
+)
+_CS_FIELD_RE = re.compile(
+    r"\b(?:private|protected|public|internal)\s+(?:readonly\s+)?(?:static\s+)?"
+    r"([A-Za-z_][\w.]*)(?:<[^>]*>)?\??\s+([A-Za-z_]\w*)\s*[;=]"
+)
+_CS_CTOR_ASSIGN_RE = re.compile(
+    r"\b(?:this\.)?([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*(?:;|\?\?)"
+)
+_CS_CTRL_ATTR_RE = re.compile(r"\[(?:ApiController|Route)\b")
+_CS_ROUTE_ATTR_RE = re.compile(r"\[(?:ApiController|Route|Http(?:Get|Post|Put|Delete|Patch))\b")
+_CS_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w.]*)", re.M)
+_CS_ATTR_STRIP_RE = re.compile(
+    r"\[[A-Za-z_]\w*(?:\s*\([^)]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^)]*\))?)*\]"
+)
+_CS_SKIP_BASES = frozenset({"ControllerBase", "Controller", "IDisposable", "Object"})
+_CS_HTTP_GETASYNC_RE = re.compile(r"\.\s*GetAsync\s*\(")
+_CS_DESERIALIZE_RE = re.compile(r"\.\s*Deserialize\s*\(")
+_CS_SAFE_HTML_LINE_RE = re.compile(r"\b(?:HtmlEncoder|HttpUtility\.HtmlEncode)\b")
+_CS_NON_NULL_XMLRESOLVER_RE = re.compile(r"\bXmlResolver\s*=\s*(?!null\b)\S")
 _JVM_ASYNC_METHOD_REF_RE = re.compile(
     r"\b(?:CompletableFuture\.(?:supplyAsync|runAsync)|[A-Za-z_]\w*\.(?:submit|execute))\s*\(\s*([A-Za-z_]\w*)::([A-Za-z_]\w*)"
 )
@@ -629,6 +670,8 @@ def _extract_param_names(signature: str, language: str) -> list[str]:
             match = re.search(r"func\s+[A-Za-z_]\w*\s*\(([^)]*)\)", signature)
     else:
         cleaned = re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", signature)
+        if language == "csharp":
+            cleaned = _CS_ATTR_STRIP_RE.sub("", cleaned)
         match = re.search(r"\(([^)]*)\)", cleaned)
     if not match:
         return []
@@ -712,6 +755,7 @@ class CallSupergraph:
         self._max_impls_per_interface: int = 8
         self._c_fnptr_targets: dict[str, list[str]] = defaultdict(list)
         self._c_fnptr_var_targets: dict[tuple[str, str], list[str]] = defaultdict(list)
+        self._cs_namespaces: dict[str, str] = {}
 
     @property
     def entrypoints(self) -> list[str]:
@@ -1033,6 +1077,15 @@ class CallSupergraph:
                 line = int(row["line"] or 1)
                 resolved_id = str(row["resolved_callee_id"]) if row["resolved_callee_id"] else None
                 if resolved_id and resolved_id in graph.symbols:
+                    if resolved_id == caller_id and qualifier and qualifier not in {
+                        "self",
+                        "this",
+                        "super",
+                    }:
+                        unresolved_edges.append(
+                            (caller_id, caller_file, callee_name, qualifier, line)
+                        )
+                        continue
                     graph._add_edge(
                         SupergraphEdge(
                             src_id=caller_id,
@@ -1071,7 +1124,14 @@ class CallSupergraph:
         direct_subclasses: dict[str, set[str]] = defaultdict(set)
         interface_methods: dict[str, set[str]] = {}
 
-        # 1. Explicit inheritance / implements across Python, TS/JS, Java/Kotlin.
+        # Pre-index C# namespaces (both file-scoped and block-scoped) for type disambiguation.
+        for sym in self.symbols.values():
+            if sym.language == "csharp" and sym.file_path not in self._cs_namespaces:
+                lines = self._read_lines(sym.file_path)
+                if lines and (ns_m := _CS_NAMESPACE_RE.search("\n".join(lines))):
+                    self._cs_namespaces[sym.file_path] = ns_m.group(1)
+
+        # 1. Explicit inheritance / implements across Python, TS/JS, Java/Kotlin, C#.
         for cid, node in self.symbols.items():
             if node.kind not in {"class", "interface", "struct"}:
                 continue
@@ -1106,6 +1166,16 @@ class CallSupergraph:
                     base_names.extend(_split_type_list(m.group(2)))
                     base_names.extend(_split_type_list(m.group(3)))
                     base_names.extend(_split_type_list(m.group(4)))
+            elif node.language == "csharp":
+                if m := _CS_CLASS_RE.search(header):
+                    for part in _split_top_level_commas(m.group(2)):
+                        cleaned = _strip_generics(part)
+                        if (
+                            cleaned
+                            and cleaned not in _CS_SKIP_BASES
+                            and re.match(r"^[A-Za-z_]\w*$", cleaned)
+                        ):
+                            base_names.append(cleaned)
             elif node.language in {"cpp", "c"}:
                 if m := _CPP_CLASS_RE.search(header):
                     for part in m.group(2).split(","):
@@ -1129,6 +1199,7 @@ class CallSupergraph:
             imported_files = {
                 res for _, _, _, res in self.imports_by_file.get(node.file_path, ()) if res
             }
+            node_ns = self._cs_namespaces.get(node.file_path) if node.language == "csharp" else None
             for base_name in base_names:
                 candidates = self.classes_by_name.get(base_name, ())
                 preferred = [
@@ -1138,6 +1209,10 @@ class CallSupergraph:
                     and (
                         self.symbols[b].file_path == node.file_path
                         or self.symbols[b].file_path in imported_files
+                        or (
+                            node_ns
+                            and self._cs_namespaces.get(self.symbols[b].file_path) == node_ns
+                        )
                     )
                 ]
                 chosen = preferred or [
@@ -1338,11 +1413,13 @@ class CallSupergraph:
         if not candidates:
             return []
         imported_files = {res for _, _, _, res in self.imports_by_file.get(file_path, ()) if res}
+        src_ns = self._cs_namespaces.get(file_path) if lang_family == "csharp" else None
         preferred = [
             cid
             for cid in candidates
             if self.symbols[cid].file_path == file_path
             or self.symbols[cid].file_path in imported_files
+            or (src_ns and self._cs_namespaces.get(self.symbols[cid].file_path) == src_ns)
         ]
         if preferred:
             return preferred[:4]
@@ -1526,6 +1603,24 @@ class CallSupergraph:
                                             toks[-1].rstrip(")"),
                                             toks[-2],
                                         )
+                    elif lang == "csharp":
+                        cleaned_sig = _CS_ATTR_STRIP_RE.sub("", sym.signature)
+                        if paren := re.search(r"\((.*)\)", cleaned_sig, re.S):
+                            for part in _split_top_level_commas(paren.group(1)):
+                                toks = part.split("=", 1)[0].strip().split()
+                                if len(toks) >= 2:
+                                    pname = toks[-1].rstrip(")")
+                                    ptype = _strip_generics(toks[-2].rstrip("?"))
+                                    record_var(sid, pname, ptype)
+                                    if (
+                                        sym.parent_name in local_classes
+                                        and sym.name == sym.parent_name
+                                    ):
+                                        record_field(
+                                            local_classes[sym.parent_name],
+                                            pname,
+                                            ptype,
+                                        )
                     elif lang == "go":
                         if paren := re.search(
                             r"\bfunc\s*(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(([^)]*)\)|^\s*[A-Za-z_]\w*\s*\(([^)]*)\)",
@@ -1693,6 +1788,52 @@ class CallSupergraph:
                             for fname, pname in _JVM_CTOR_ASSIGN_RE.findall(body_chunk):
                                 if pname in param_types:
                                     record_field(cid, fname, param_types[pname])
+            elif lang == "csharp":
+                for _cname, cid in local_classes.items():
+                    cnode = self.symbols[cid]
+                    c_blob = " ".join(str(d) for d in cnode.decorators) + "\n" + cnode.signature
+                    if _CS_CTRL_ATTR_RE.search(c_blob):
+                        cnode.is_entrypoint = True
+                    # C# 12 primary constructor parameters bind directly as DI dependencies.
+                    if pc_m := _CS_PRIMARY_CTOR_RE.search(cnode.signature):
+                        for part in _split_top_level_commas(pc_m.group(1)):
+                            toks = part.split("=", 1)[0].strip().split()
+                            if len(toks) >= 2:
+                                record_field(
+                                    cid,
+                                    toks[-1].rstrip(")"),
+                                    _strip_generics(toks[-2].rstrip("?")),
+                                )
+                    chunk = "\n".join(
+                        lines[max(0, cnode.line_start - 1) : min(len(lines), cnode.line_end)]
+                    )
+                    for tname, fname in _CS_FIELD_RE.findall(chunk):
+                        record_field(cid, fname, tname)
+                    for ctor_id in self.methods_by_class.get(cid, {}).get(cnode.name, ()):
+                        csym = self.symbols[ctor_id]
+                        cleaned_csig = _CS_ATTR_STRIP_RE.sub("", csym.signature)
+                        if paren := re.search(r"\((.*)\)", cleaned_csig, re.S):
+                            param_types: dict[str, str] = {}
+                            for part in _split_top_level_commas(paren.group(1)):
+                                toks = part.split("=", 1)[0].strip().split()
+                                if len(toks) >= 2:
+                                    param_types[toks[-1].rstrip(")")] = _strip_generics(
+                                        toks[-2].rstrip("?")
+                                    )
+                            body_chunk = "\n".join(
+                                lines[max(0, csym.line_start - 1) : min(len(lines), csym.line_end)]
+                            )
+                            for fname, pname in _CS_CTOR_ASSIGN_RE.findall(body_chunk):
+                                if pname in param_types:
+                                    record_field(cid, fname, param_types[pname])
+                    for mlist in self.methods_by_class.get(cid, {}).values():
+                        for mid in mlist:
+                            msym = self.symbols[mid]
+                            m_blob = (
+                                " ".join(str(d) for d in msym.decorators) + "\n" + msym.signature
+                            )
+                            if _CS_ROUTE_ATTR_RE.search(m_blob):
+                                msym.is_entrypoint = True
             elif lang == "go":
                 for _cname, cid in local_classes.items():
                     cnode = self.symbols[cid]
@@ -2362,6 +2503,7 @@ class CallSupergraph:
         hits: list[dict[str, Any]] = []
         seen: set[tuple[str, int, str]] = set()
         has_jinja_by_file: dict[str, bool] = {}
+        cs_file_traits: dict[str, tuple[bool, bool]] = {}
         for sym in self.symbols.values():
             if sym.kind not in {"function", "method", "route"} or TEST_PATH.search(sym.file_path):
                 continue
@@ -2373,8 +2515,17 @@ class CallSupergraph:
                     sym.language == "python" and _JINJA_IMPORT_RE.search("\n".join(lines))
                 )
             file_has_jinja = has_jinja_by_file[sym.file_path]
+            if sym.language == "csharp" and sym.file_path not in cs_file_traits:
+                ftext = "\n".join(lines)
+                cs_file_traits[sym.file_path] = (
+                    "HttpClient" in ftext,
+                    "BinaryFormatter" in ftext,
+                )
+            cs_has_httpclient, cs_has_binfmt = cs_file_traits.get(sym.file_path, (False, False))
             start_idx = max(0, sym.line_start - 1)
             end_idx = min(len(lines), sym.line_end)
+            sym_body_text = "\n".join(lines[start_idx:end_idx]) if sym.language == "csharp" else ""
+            sym_has_xmldoc = sym.language == "csharp" and "XmlDocument" in sym_body_text
             for lineno in range(start_idx + 1, end_idx + 1):
                 line_text = lines[lineno - 1]
                 stripped = line_text.strip()
@@ -2390,8 +2541,34 @@ class CallSupergraph:
                 if file_has_jinja and _JINJA_BARE_TEMPLATE_RE.search(line_text):
                     if "ssti" not in matched_families:
                         matched_families.append("ssti")
+                if sym.language == "csharp":
+                    if (
+                        cs_has_httpclient
+                        and "ssrf" not in matched_families
+                        and _CS_HTTP_GETASYNC_RE.search(line_text)
+                    ):
+                        matched_families.append("ssrf")
+                    if (
+                        cs_has_binfmt
+                        and "deser" not in matched_families
+                        and _CS_DESERIALIZE_RE.search(line_text)
+                        and "JsonSerializer" not in line_text
+                    ):
+                        matched_families.append("deser")
+                    if (
+                        sym_has_xmldoc
+                        and "xxe" not in matched_families
+                        and _CS_NON_NULL_XMLRESOLVER_RE.search(line_text)
+                    ):
+                        matched_families.append("xxe")
                 for family_name in matched_families:
                     if family_name == "sql_exec" and _SAFE_SQL_LINE_RE.search(line_text):
+                        continue
+                    if (
+                        family_name == "xss"
+                        and sym.language == "csharp"
+                        and _CS_SAFE_HTML_LINE_RE.search(line_text)
+                    ):
                         continue
                     key = (sym.file_path, lineno, family_name)
                     if key in seen:
@@ -2810,6 +2987,12 @@ class CallSupergraph:
                 ]
             )
         )
+        # Forward concrete implementation taint summaries across C# interface declarations
+        # so multi-hop void/async calls through DI interfaces preserve sink connectivity.
+        if sym.language == "csharp" and sym.is_declaration:
+            for c in callee_summaries:
+                tainted_to_sink.extend(c.tainted_params_to_sink)
+                tainted_to_return.extend(c.tainted_params_to_return)
         sanitizers = list(dict.fromkeys([*ml_sans, *regex_sanitizers]))
         auth_checks = list(dict.fromkeys([*ml_auth, *regex_auth_checks]))
 

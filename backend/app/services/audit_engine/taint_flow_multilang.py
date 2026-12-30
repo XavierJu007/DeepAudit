@@ -1,9 +1,10 @@
 """Fast intra-procedural multi-language Tree-sitter taint flow analysis.
 
-Covers 7 language families (10 Tree-sitter grammars):
+Covers 8 language families (11 Tree-sitter grammars):
 - python
 - javascript / typescript
 - java / kotlin
+- csharp
 - go
 - php
 - c / cpp
@@ -46,6 +47,8 @@ _LANG_MAP: dict[str, str] = {
     "kotlin": "kotlin",
     "kt": "kotlin",
     "kts": "kotlin",
+    "csharp": "csharp",
+    "cs": "csharp",
     "go": "go",
     "golang": "go",
     "php": "php",
@@ -89,7 +92,7 @@ _AUTH_CHECK_RE = re.compile(
     r"current_user|rbac|authz|HTTPException\s*\([^)]*(?:401|403)|"
     r"status_code\s*=\s*(?:401|403)|PermissionError|Unauthorized|Forbidden|"
     r"@PreAuthorize|@Secured|@RolesAllowed|hasAuthority|hasRole|"
-    r"SecurityContextHolder|AuthMiddleware)",
+    r"SecurityContextHolder|AuthMiddleware|\[Authorize\b|User\.IsInRole)",
     re.I,
 )
 
@@ -105,6 +108,7 @@ _FUNC_NODE_TYPES = frozenset(
     {
         "function_definition",
         "method_declaration",
+        "local_function_statement",
         "function_declaration",
         "function_item",
         "method_definition",
@@ -179,6 +183,19 @@ _SANITIZER_CALLS: dict[str, tuple[str, str]] = {
     "validator.isAlphanumeric": ("all", "validator"),
     "validator.isInt": ("all", "validator"),
     "validator.isUUID": ("all", "validator"),
+    # C# / ASP.NET Core
+    "SqlParameter": ("all", "SqlParameter"),
+    "FromSqlInterpolated": ("all", "FromSqlInterpolated"),
+    "ExecuteSqlInterpolated": ("all", "ExecuteSqlInterpolated"),
+    "ExecuteSqlInterpolatedAsync": ("all", "ExecuteSqlInterpolated"),
+    "HtmlEncoder.Default.Encode": ("all", "HtmlEncoder"),
+    "HttpUtility.HtmlEncode": ("all", "HttpUtility.HtmlEncode"),
+    "System.Web.HttpUtility.HtmlEncode": ("all", "HttpUtility.HtmlEncode"),
+    "int.TryParse": ("all", "int.TryParse"),
+    "Int32.TryParse": ("all", "int.TryParse"),
+    "Guid.TryParse": ("all", "Guid.TryParse"),
+    "Path.GetFileName": ("all", "Path.GetFileName"),
+    "System.IO.Path.GetFileName": ("all", "Path.GetFileName"),
 }
 
 _SANITIZER_METHOD_SUFFIXES: dict[str, str] = {
@@ -335,6 +352,37 @@ _JVM_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "Files.writeString": ("path_io", (0,)),
     "FileOutputStream": ("path_io", (0,)),
 }
+
+_CSHARP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "SqlCommand": ("sql_exec", (0,)),
+    "System.Data.SqlClient.SqlCommand": ("sql_exec", (0,)),
+    "Microsoft.Data.SqlClient.SqlCommand": ("sql_exec", (0,)),
+    "FromSqlRaw": ("sql_exec", (0,)),
+    "ExecuteSqlRaw": ("sql_exec", (0,)),
+    "ExecuteSqlRawAsync": ("sql_exec", (0,)),
+    "Process.Start": ("cmd_exec", None),
+    "System.Diagnostics.Process.Start": ("cmd_exec", None),
+    "BinaryFormatter.Deserialize": ("deser", (0,)),
+    "File.ReadAllText": ("path_io", (0,)),
+    "File.ReadAllTextAsync": ("path_io", (0,)),
+    "File.OpenRead": ("path_io", (0,)),
+    "File.Open": ("path_io", (0,)),
+    "System.IO.File.ReadAllText": ("path_io", (0,)),
+    "System.IO.File.ReadAllTextAsync": ("path_io", (0,)),
+    "System.IO.File.OpenRead": ("path_io", (0,)),
+    "System.IO.File.Open": ("path_io", (0,)),
+    "HttpClient.GetAsync": ("ssrf", (0,)),
+    "GetAsync": ("ssrf", (0,)),
+    "Html.Raw": ("xss", (0,)),
+}
+
+_CS_REQUEST_SOURCE_RE = re.compile(r"(?:^|\.)(Request\.(?:Query|Form|Headers|Cookies))(?:\.|$)")
+_CS_HTTP_ATTR_RE = re.compile(r"\[(?:Http(?:Get|Post|Put|Delete|Patch))\b")
+_CS_PARAM_BIND_ATTR_RE = re.compile(r"\[From(?:Query|Body|Route|Header)\b")
+_CS_TRYPARSE_RE = re.compile(r"\b(?:int|Int32|long|Int64|Guid)\.TryParse\s*\(")
+_CS_ATTR_STRIP_RE = re.compile(
+    r"\[[A-Za-z_]\w*(?:\s*\([^)]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^)]*\))?)*\]"
+)
 
 _GO_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "plugin.Open": ("code_eval", (0,)),
@@ -536,6 +584,10 @@ def _parse_fragment(lang: str, source: str) -> tuple[Node, int, bool]:
         candidates.append((dedented, 0, False))
         candidates.append((f"class __SLW__ {{\n{dedented}\n}}\n", 1, False))
         candidates.append((f"fun __sl_w__() {{\n{dedented}\n}}\n", 1, True))
+    elif lang == "csharp":
+        candidates.append((dedented, 0, False))
+        candidates.append((f"class __SLW__ {{\n{dedented}\n}}\n", 1, False))
+        candidates.append((f"class __SLW__ {{ void __sl_w__() {{\n{dedented}\n}} }}\n", 1, True))
     elif lang == "go":
         if re.search(r"^\s*package\s+", dedented, re.M):
             candidates.append((dedented, 0, False))
@@ -579,8 +631,9 @@ def _node_text(node: Node | None) -> str:
 def _extract_params_from_sig(signature: str) -> list[str]:
     m = re.search(r"func\s*\([^)]*\)\s*[A-Za-z_]\w*\s*\(([^)]*)\)", signature)
     if not m:
-        # Skip leading Java/Kotlin annotations with parens on earlier lines.
+        # Skip leading Java/Kotlin annotations and C# attributes with parens.
         cleaned = re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", signature)
+        cleaned = _CS_ATTR_STRIP_RE.sub("", cleaned)
         m = re.search(r"\(([^)]*)\)", cleaned)
     if not m:
         return []
@@ -653,7 +706,12 @@ def _summary_get(summary: Any, key: str, default: Any = None) -> Any:
 def _is_string_literal_node(node: Node | None, lang: str) -> bool:
     if node is None:
         return False
-    if node.type in {"raw_string_literal", "character_literal", "interpreted_string_literal"}:
+    if node.type in {
+        "raw_string_literal",
+        "character_literal",
+        "interpreted_string_literal",
+        "verbatim_string_literal",
+    }:
         return True
     if node.type in {"string_literal", "string"}:
         # Check for Python f-string / Kotlin string interpolation.
@@ -721,10 +779,11 @@ def _normalize_var_key(node: Node, lang: str) -> str | None:
             key = _normalize_var_key(child, lang)
             if key:
                 return key
-    if ntype in {"subscript", "subscript_expression", "index_expression"}:
+    if ntype in {"subscript", "subscript_expression", "index_expression", "element_access_expression"}:
         obj = (
             node.child_by_field_name("value")
             or node.child_by_field_name("object")
+            or node.child_by_field_name("expression")
             or (node.named_children[0] if node.named_children else None)
         )
         if obj is not None:
@@ -759,7 +818,12 @@ def _call_target_and_args(
         callee = _node_text(typ).strip()
         args_node = node.child_by_field_name("arguments")
         if args_node:
-            pos_args = [c for c in args_node.named_children if c.type not in _COMMENT_TYPES]
+            for c in args_node.named_children:
+                if c.type in _COMMENT_TYPES:
+                    continue
+                pos_args.append(
+                    c.named_children[-1] if c.type == "argument" and c.named_children else c
+                )
         return callee, None, pos_args, kw_args
 
     if node.type == "new_expression":
@@ -837,11 +901,13 @@ def _call_target_and_args(
         "field_expression",
         "selector_expression",
         "navigation_expression",
+        "member_access_expression",
     }:
         receiver = (
             func.child_by_field_name("object")
             or func.child_by_field_name("value")
             or func.child_by_field_name("operand")
+            or func.child_by_field_name("expression")
             or (func.named_children[0] if func.named_children else None)
         )
     callee = re.sub(r"\s+", "", _node_text(func)) if func is not None else ""
@@ -934,6 +1000,9 @@ class _TaintAnalyzer:
 
         self.prepared_vars: set[str] = set()
         self.safe_context_markers: set[str] = set()
+        self.xml_unsafe_resolver_vars: set[str] = set()
+        self.binary_formatter_vars: set[str] = set()
+        self.http_client_vars: set[str] = set()
         self.in_unsafe = False
         self.to_sink: dict[str, set[str]] = {}
         self.to_return: set[str] = set()
@@ -1049,6 +1118,23 @@ class _TaintAnalyzer:
             return "filepath.Clean"
         if self.lang == "go" and bare == "Atoi" and "strconv" in callee:
             return "strconv.Atoi()"
+        if self.lang == "csharp":
+            if bare == "GetFileName" and ("Path" in callee or "path" in callee.lower()):
+                return "Path.GetFileName"
+            if (
+                bare == "Encode"
+                and receiver is not None
+                and "htmlencoder" in _node_text(receiver).lower()
+            ):
+                return "HtmlEncoder"
+            if bare == "HtmlEncode" and "HttpUtility" in callee:
+                return "HttpUtility.HtmlEncode"
+            if bare == "TryParse" and receiver is not None:
+                recv_txt = _node_text(receiver).strip()
+                if recv_txt in {"int", "Int32", "System.Int32"}:
+                    return "int.TryParse"
+                if recv_txt in {"Guid", "System.Guid"}:
+                    return "Guid.TryParse"
         return None
 
     def _check_auth_text(self, text: str) -> None:
@@ -1106,6 +1192,10 @@ class _TaintAnalyzer:
             and re.search(r"[<>]=?", cond_text)
         ):
             found_sanitizers.append("bounds_check")
+        if self.lang == "csharp" and _CS_TRYPARSE_RE.search(cond_text):
+            found_sanitizers.append(
+                "Guid.TryParse" if "Guid.TryParse" in cond_text else "int.TryParse"
+            )
         if found_sanitizers and cond_node is not None:
             for sub in self._iter_identifiers(cond_node):
                 if sub in self.env or sub in self.param_lookup:
@@ -1197,6 +1287,43 @@ class _TaintAnalyzer:
             self._record_sink(line, callee or bare, sql_taint)
         return sql_taint
 
+    def _inspect_csharp_object_init(self, node: Node, target_key: str | None = None) -> bool:
+        """Inspect a C# ``object_creation_expression`` initializer for XML/deser/HTTP traits.
+
+        Returns True when an ``XmlDocument`` explicitly sets a non-null ``XmlResolver``.
+        """
+        typ = _node_text(node.child_by_field_name("type")).strip()
+        bare_typ = typ.rsplit(".", 1)[-1]
+        if target_key:
+            if bare_typ == "BinaryFormatter":
+                self.binary_formatter_vars.add(target_key)
+            elif bare_typ == "HttpClient":
+                self.http_client_vars.add(target_key)
+        init = node.child_by_field_name("initializer")
+        if init is None:
+            return False
+        unsafe_xml = False
+        for child in init.named_children:
+            if child.type != "assignment_expression":
+                continue
+            left = _node_text(child.child_by_field_name("left")).strip()
+            right = child.child_by_field_name("right")
+            right_txt = _node_text(right).strip()
+            if left == "DtdProcessing" and "DtdProcessing.Prohibit" in right_txt:
+                self._add_unique(self.sanitizers, "DtdProcessing.Prohibit")
+            elif left == "XmlResolver":
+                if right is not None and right.type == "null_literal":
+                    self._add_unique(self.sanitizers, "XmlResolver = null")
+                    if target_key:
+                        self.xml_unsafe_resolver_vars.discard(target_key)
+                elif bare_typ == "XmlDocument" and right is not None:
+                    unsafe_xml = True
+                    if target_key:
+                        self.xml_unsafe_resolver_vars.add(target_key)
+                    self._add_unique(self.unsafe_constructs, "XmlDocument.XmlResolver")
+                    self._add_unique(self.sinks_reached, f"{self._line(node)}:XmlDocument")
+        return unsafe_xml
+
     def _eval_call(self, node: Node) -> set[str]:
         callee, receiver, args, kw_args = _call_target_and_args(node, self.lang)
         bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
@@ -1270,6 +1397,18 @@ class _TaintAnalyzer:
                     self._record_bypassable_guard(line, eval_res, call_text)
                 else:
                     self._add_unique(self.sanitizers, san_label)
+                    if (
+                        self.lang == "csharp"
+                        and san_label in {"int.TryParse", "Guid.TryParse"}
+                        and len(args) >= 2
+                    ):
+                        out_name = (
+                            args[1].child_by_field_name("name")
+                            if args[1].type == "declaration_expression"
+                            else args[1]
+                        )
+                        if out_name is not None:
+                            self._assign(_normalize_var_key(out_name, self.lang), set())
                     return set()
         elif bare in _WEAK_TRANSFORM_CALL_NAMES:
             call_text = _node_text(node)
@@ -1461,8 +1600,49 @@ class _TaintAnalyzer:
             self._add_unique(self.sanitizers, "allowed_classes=false")
             return set()
 
-        # Java StringBuilder.append / Rust String::push_str mutation propagation
-        if bare in {"append", "push_str", "WriteString"} and receiver is not None and args:
+        # C# XmlDocument / BinaryFormatter handling.
+        if self.lang == "csharp":
+            if node.type == "object_creation_expression":
+                self._inspect_csharp_object_init(node)
+                if bare == "XmlDocument":
+                    return set()
+            elif bare in {"Load", "LoadXml"} and receiver is not None:
+                recv_key = _normalize_var_key(receiver, self.lang)
+                inline_unsafe = (
+                    receiver.type == "object_creation_expression"
+                    and self._inspect_csharp_object_init(receiver)
+                )
+                if inline_unsafe or (recv_key and recv_key in self.xml_unsafe_resolver_vars):
+                    origins = set()
+                    for a in args:
+                        origins.update(self._eval_expr(a))
+                    if origins:
+                        self._record_sink(line, "XmlDocument", origins)
+                    else:
+                        self._add_unique(self.sinks_reached, f"{line}:XmlDocument")
+                    return origins
+            elif bare == "Deserialize" and receiver is not None:
+                recv_key = _normalize_var_key(receiver, self.lang)
+                recv_txt = _node_text(receiver)
+                if (
+                    recv_key and recv_key in self.binary_formatter_vars
+                ) or "BinaryFormatter" in recv_txt:
+                    origins = set()
+                    for a in args:
+                        origins.update(self._eval_expr(a))
+                    if origins:
+                        self._record_sink(line, "BinaryFormatter.Deserialize", origins)
+                    return origins
+
+        # Java StringBuilder.append / C# StringBuilder.Append / Rust String::push_str mutation propagation
+        if (
+            (
+                bare in {"append", "push_str", "WriteString"}
+                or (self.lang == "csharp" and bare in {"Append", "AppendLine", "AppendFormat"})
+            )
+            and receiver is not None
+            and args
+        ):
             recv_key = _normalize_var_key(receiver, self.lang)
             arg_taint = set()
             for a in args:
@@ -1524,6 +1704,17 @@ class _TaintAnalyzer:
             sink_spec = _GO_SINKS.get(callee)
         elif self.lang == "php":
             sink_spec = _PHP_SINKS.get(callee) or _PHP_SINKS.get(bare)
+        elif self.lang == "csharp":
+            sink_spec = _CSHARP_SINKS.get(callee) or _CSHARP_SINKS.get(bare)
+            if sink_spec is not None and bare == "GetAsync" and receiver is not None:
+                recv_key = _normalize_var_key(receiver, self.lang)
+                recv_low = _node_text(receiver).lower()
+                if not (
+                    (recv_key and recv_key in self.http_client_vars)
+                    or "http" in recv_low
+                    or "client" in recv_low
+                ):
+                    sink_spec = None
 
         if sink_spec is not None:
             _, arg_idxs = sink_spec
@@ -1584,6 +1775,7 @@ class _TaintAnalyzer:
             "call_expression",
             "call",
             "method_invocation",
+            "invocation_expression",
             "function_call_expression",
             "member_call_expression",
             "scoped_call_expression",
@@ -1618,11 +1810,16 @@ class _TaintAnalyzer:
                 and key.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
             ):
                 return {"request"}
+            if self.lang == "csharp" and key:
+                cs_src = _CS_REQUEST_SOURCE_RE.search(key)
+                if cs_src:
+                    return {cs_src.group(1)}
             # Also check receiver if field wasn't individually assigned.
             recv = (
                 node.child_by_field_name("object")
                 or node.child_by_field_name("value")
                 or node.child_by_field_name("operand")
+                or node.child_by_field_name("expression")
                 or (node.named_children[0] if node.named_children else None)
             )
             if recv is not None and _node_text(recv) not in {"self", "this", "$this"}:
@@ -1654,9 +1851,13 @@ class _TaintAnalyzer:
             "true",
             "false",
             "null",
+            "null_literal",
             "none",
             "boolean",
         }:
+            return set()
+
+        if self.lang == "csharp" and ntype == "declaration_expression":
             return set()
 
         # Check auth expressions inside arbitrary exprs (e.g. Python raise/call).
@@ -1687,6 +1888,11 @@ class _TaintAnalyzer:
         elif ntype in {"variable_declarator", "init_declarator"}:
             lhs = node.child_by_field_name("name") or node.child_by_field_name("declarator")
             rhs = node.child_by_field_name("value")
+            if rhs is None and self.lang == "csharp" and lhs is not None:
+                for child in node.named_children:
+                    if child.id != lhs.id and child.type not in _COMMENT_TYPES:
+                        rhs = child
+                        break
         elif ntype == "let_declaration":
             lhs = node.child_by_field_name("pattern")
             rhs = node.child_by_field_name("value")
@@ -1725,6 +1931,29 @@ class _TaintAnalyzer:
                 if rhs_taint:
                     self._record_sink(self._line(lhs), lhs_txt.rsplit(".", 1)[-1], rhs_taint)
                 return
+
+        # C# XmlResolver / DtdProcessing / BinaryFormatter / HttpClient tracking.
+        if self.lang == "csharp":
+            lhs_txt = _node_text(lhs).strip()
+            lkey_cs = _normalize_var_key(lhs, self.lang)
+            if lhs_txt.endswith(".XmlResolver") or lhs_txt == "XmlResolver":
+                owner = lhs_txt.rsplit(".", 1)[0] if "." in lhs_txt else None
+                if rhs.type == "null_literal":
+                    self._add_unique(self.sanitizers, "XmlResolver = null")
+                    if owner:
+                        self.xml_unsafe_resolver_vars.discard(owner)
+                else:
+                    if owner:
+                        self.xml_unsafe_resolver_vars.add(owner)
+                    self._add_unique(self.unsafe_constructs, "XmlDocument.XmlResolver")
+                    self._add_unique(self.sinks_reached, f"{self._line(lhs)}:XmlDocument")
+                return
+            if lhs_txt.endswith(".DtdProcessing") or lhs_txt == "DtdProcessing":
+                if "DtdProcessing.Prohibit" in _node_text(rhs):
+                    self._add_unique(self.sanitizers, "DtdProcessing.Prohibit")
+                return
+            if rhs.type == "object_creation_expression" and lkey_cs:
+                self._inspect_csharp_object_init(rhs, target_key=lkey_cs)
 
         # Check augmented assignment operators (+=, .=)
         op_node = node.child_by_field_name("operator")
@@ -1870,6 +2099,7 @@ class _TaintAnalyzer:
             "call_expression",
             "call",
             "method_invocation",
+            "invocation_expression",
             "function_call_expression",
             "member_call_expression",
             "scoped_call_expression",
@@ -1903,23 +2133,27 @@ class _TaintAnalyzer:
                 if marker in body_text:
                     self.safe_context_markers.add(marker)
         children = [c for c in body.named_children if c.type not in _COMMENT_TYPES]
-        for idx, stmt in enumerate(children):
-            self._walk_stmt(stmt)
-            # Rust implicit tail return expression (no trailing semicolon).
-            if (
-                self.lang == "rust"
-                and idx == len(children) - 1
-                and stmt.type
-                not in {
-                    "expression_statement",
-                    "let_declaration",
-                    "return_statement",
-                    "if_expression",
-                    "match_expression",
-                    "unsafe_block",
-                }
-            ):
-                self.to_return.update(self._eval_expr(stmt))
+        if self.lang == "csharp" and body.type == "arrow_expression_clause":
+            for expr in children:
+                self.to_return.update(self._eval_expr(expr))
+        else:
+            for idx, stmt in enumerate(children):
+                self._walk_stmt(stmt)
+                # Rust implicit tail return expression (no trailing semicolon).
+                if (
+                    self.lang == "rust"
+                    and idx == len(children) - 1
+                    and stmt.type
+                    not in {
+                        "expression_statement",
+                        "let_declaration",
+                        "return_statement",
+                        "if_expression",
+                        "match_expression",
+                        "unsafe_block",
+                    }
+                ):
+                    self.to_return.update(self._eval_expr(stmt))
         return MultiLangTaintResult(
             tainted_params_to_sink={k: sorted(v) for k, v in sorted(self.to_sink.items()) if v},
             tainted_params_to_return=sorted(self.to_return),
@@ -1962,6 +2196,37 @@ def _find_body_node(root: Node, wrapped_fn: bool) -> Node:
     return root
 
 
+def _collect_csharp_entry_params_and_attrs(root: Node, analyzer: _TaintAnalyzer) -> None:
+    """Seed ASP.NET Core HTTP/binding parameters and capture method-level auth attributes."""
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "attribute_list":
+            analyzer._check_auth_text(_node_text(cur))
+            continue
+        if cur.type in {"method_declaration", "local_function_statement"}:
+            method_attrs = " ".join(
+                _node_text(c) for c in cur.named_children if c.type == "attribute_list"
+            )
+            analyzer._check_auth_text(method_attrs)
+            is_http_action = bool(_CS_HTTP_ATTR_RE.search(method_attrs))
+            params_node = cur.child_by_field_name("parameters")
+            if params_node is not None:
+                for pnode in params_node.named_children:
+                    if pnode.type != "parameter":
+                        continue
+                    pattrs = " ".join(
+                        _node_text(c) for c in pnode.named_children if c.type == "attribute_list"
+                    )
+                    if is_http_action or _CS_PARAM_BIND_ATTR_RE.search(pattrs):
+                        pname = _node_text(pnode.child_by_field_name("name")).strip()
+                        if pname and pname not in analyzer.env:
+                            analyzer.param_lookup[pname] = pname
+                            analyzer.env[pname] = {pname}
+            continue
+        stack.extend(cur.named_children)
+
+
 def analyze_function_taint(
     language: str,
     source: str,
@@ -1981,6 +2246,8 @@ def analyze_function_taint(
         line_offset=line_offset,
         callee_summaries=callee_summaries,
     )
+    if lang == "csharp":
+        _collect_csharp_entry_params_and_attrs(root, analyzer)
     # Inspect decorators/annotations preceding the body for auth guards.
     for child in root.named_children:
         if child.type in {"decorated_definition", "modifiers", "annotation", "marker_annotation"}:
