@@ -15,7 +15,13 @@ _PRIVATE_KEY = re.compile(
     r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)",
     re.S,
 )
-_URL_CREDENTIAL = re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^/\s@?#]+@", re.I)
+_URL_CREDENTIAL = re.compile(
+    r"(\b[a-z][a-z0-9+.-]*://)"
+    r"(?:(?:gh[pousr]_|github_pat_|glpat-)[^/\s@?#\\]*|"
+    r"(?:x-access-token|oauth2)(?::[^/\s@?#\\]*)?|"
+    r"[^/\s@?#\\:]+:[^/\s@?#\\]*)@",
+    re.I,
+)
 _COOKIE_ATTR_NAMES = frozenset(
     {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "partitioned"}
 )

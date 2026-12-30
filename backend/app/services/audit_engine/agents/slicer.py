@@ -114,6 +114,26 @@ def _small(item: AuditSlice, max_files: int) -> bool:
     return len(item.target_files) <= max_files and len(item.signal_ids) < 12
 
 
+def _split_by_stack(files: list[str]) -> list[list[str]]:
+    if len(files) <= 1:
+        return [sorted(files)] if files else []
+    by_stack: dict[str, list[str]] = defaultdict(list)
+    for path in files:
+        stack = LANGUAGE_BY_SUFFIX.get(PurePosixPath(path).suffix.lower(), "other")
+        by_stack[stack].append(path)
+    if len(by_stack) <= 1:
+        mid = (len(files) + 1) // 2
+        return [sorted(files[:mid]), sorted(files[mid:])]
+    left: list[str] = []
+    right: list[str] = []
+    for _, stack_files in sorted(by_stack.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(left) <= len(right):
+            left.extend(stack_files)
+        else:
+            right.extend(stack_files)
+    return [sorted(left), sorted(right)]
+
+
 def _domain_slice_label(audit_domain: str) -> str | None:
     if audit_domain == "quality":
         return "Code quality review"
@@ -796,10 +816,26 @@ class RiskWeightedSlicer:
             )
 
         domain_label = _domain_slice_label(effective_domain)
+        micro_label = domain_label or (
+            "Security review" if effective_domain == "security" and recon_model is not None else None
+        )
+        root_resolved_for_loc = index.repo_root.resolve()
+
+        def _file_line_count(path: str) -> int:
+            if path in risk:
+                return risk[path].line_count
+            try:
+                resolved = (index.repo_root / path).resolve(strict=True)
+                if not resolved.is_relative_to(root_resolved_for_loc) or not resolved.is_file():
+                    return 0
+                return len(resolved.read_bytes().splitlines())
+            except OSError:
+                return 0
 
         def _coalesce_micro_repo(items: list[AuditSlice]) -> list[AuditSlice]:
-            if not domain_label or not items:
+            if not micro_label or not items:
                 return items
+            is_security_small_repo = effective_domain == "security" and domain_label is None
             file_priority: dict[str, str] = {}
             ordered_files: list[str] = []
             for item in sorted(items, key=lambda s: (*order(s), s.slice_id)):
@@ -809,18 +845,35 @@ class RiskWeightedSlicer:
                         ordered_files.append(path)
                     else:
                         file_priority[path] = min(file_priority[path], item.priority)
-            if not (1 <= len(ordered_files) <= 6):
+            if not ordered_files:
                 return items
+            if is_security_small_repo:
+                scope_files = (
+                    set(ordered_files) | (required or (non_test_sources | template_signal_files))
+                )
+                if len(scope_files) > 12:
+                    return items
+                total_lines = sum(_file_line_count(p) for p in scope_files)
+                if total_lines > 1500:
+                    return items
+            else:
+                if len(ordered_files) > 6:
+                    return items
+                total_lines = sum(risk[p].line_count for p in ordered_files if p in risk)
             by_priority: dict[str, list[str]] = defaultdict(list)
             for path in ordered_files:
                 by_priority[file_priority[path]].append(path)
             chunk_groups: list[tuple[str, list[str]]] = []
-            total_lines = sum(risk[p].line_count for p in ordered_files if p in risk)
-            if len(ordered_files) <= 4 and total_lines <= 1000:
+            if is_security_small_repo and len(scope_files) <= 8 and total_lines <= 800:
+                chunk_groups.append((min(by_priority), sorted(ordered_files)))
+            elif not is_security_small_repo and len(ordered_files) <= 4 and total_lines <= 1000:
                 chunk_groups.append((min(by_priority), sorted(ordered_files)))
             elif len(by_priority) == 1:
                 only_prio, only_files = next(iter(by_priority.items()))
-                if len(only_files) <= 4:
+                if is_security_small_repo:
+                    for group in _split_by_stack(sorted(only_files)):
+                        chunk_groups.append((only_prio, group))
+                elif len(only_files) <= 4:
                     chunk_groups.append((only_prio, sorted(only_files)))
                 else:
                     mid = (len(only_files) + 1) // 2
@@ -834,6 +887,15 @@ class RiskWeightedSlicer:
                 chunk_groups.append((sorted_prios[0], sorted(by_priority[sorted_prios[0]])))
                 rest_files = [p for prio in sorted_prios[1:] for p in by_priority[prio]]
                 chunk_groups.append((sorted_prios[1], sorted(rest_files)))
+            item_signals_by_file: dict[str, set[str]] = defaultdict(set)
+            item_entries_by_file: dict[str, set[str]] = defaultdict(set)
+            for item in items:
+                for path in item.target_files:
+                    item_entries_by_file[path].update(item.entry_points)
+                    for sig_id in item.signal_ids:
+                        owner_path = known_signals.get(sig_id)
+                        if owner_path is None or owner_path not in file_priority or owner_path == path:
+                            item_signals_by_file[path].add(sig_id)
             coalesced: list[AuditSlice] = []
             for prio, chunk in chunk_groups:
                 dirs = sorted({_module(p) for p in chunk})
@@ -842,11 +904,17 @@ class RiskWeightedSlicer:
                     AuditSlice(
                         slice_id=_key("micro", effective_domain, prio, *chunk),
                         slice_type="entrypoint_module",
-                        title=f"{domain_label}: {dir_label}",
+                        title=f"{micro_label}: {dir_label}",
                         priority=prio,
                         target_files=chunk,
-                        signal_ids=sorted({s for p in chunk for s in by_file[p]}),
-                        entry_points=sorted({e for p in chunk for e in entries[p]}),
+                        signal_ids=sorted(
+                            {s for p in chunk for s in by_file[p]}
+                            | {s for p in chunk for s in item_signals_by_file[p]}
+                        ),
+                        entry_points=sorted(
+                            {e for p in chunk for e in entries[p]}
+                            | {e for p in chunk for e in item_entries_by_file[p]}
+                        ),
                     )
                 )
             return coalesced
@@ -914,7 +982,7 @@ class RiskWeightedSlicer:
                         )
                     )
 
-            if domain_label and not proposed:
+            if micro_label and not proposed:
                 quick_slices = _coalesce_micro_repo(quick_slices)
             used_ids = set()
             for item in quick_slices:
@@ -1083,7 +1151,7 @@ class RiskWeightedSlicer:
                 audit_domain=effective_domain,
             )
         )
-        if domain_label and not architect:
+        if micro_label and not architect:
             result = _coalesce_micro_repo(result)
         used_ids = set()
         for item in result:
