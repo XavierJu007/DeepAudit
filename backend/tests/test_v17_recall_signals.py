@@ -369,5 +369,5 @@ func NewServer() *echo.Echo {
 
     jinja_low_slice = _slice_for("views/low_note.j2")
     assert jinja_low_slice.status == "pending"
-    assert jinja_low_slice.priority == "P1"
+    assert jinja_low_slice.priority in {"P0", "P1"}
     assert "sig-jinja-low" in jinja_low_slice.signal_ids

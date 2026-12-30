@@ -816,10 +816,25 @@ class RiskWeightedSlicer:
             )
 
         domain_label = _domain_slice_label(effective_domain)
+        is_security_small_repo = effective_domain == "security" and domain_label is None
         micro_label = domain_label or (
-            "Security review" if effective_domain == "security" and recon_model is not None else None
+            "Security review" if is_security_small_repo and recon_model is not None else None
         )
         root_resolved_for_loc = index.repo_root.resolve()
+
+        def _is_standard_p2_skip(item: AuditSlice) -> bool:
+            return (
+                self.audit_profile == "standard"
+                and recon_model is not None
+                and item.priority == "P2"
+                and not (
+                    item.signal_ids
+                    and any(
+                        PurePosixPath(p).suffix.lower() in _TEMPLATE_SUFFIXES
+                        for p in item.target_files
+                    )
+                )
+            )
 
         def _file_line_count(path: str) -> int:
             if path in risk:
@@ -832,10 +847,13 @@ class RiskWeightedSlicer:
             except OSError:
                 return 0
 
-        def _coalesce_micro_repo(items: list[AuditSlice]) -> list[AuditSlice]:
+        def _coalesce_micro_repo(
+            items: list[AuditSlice],
+            *,
+            focus_slice_ids: set[str] | frozenset[str] = frozenset(),
+        ) -> list[AuditSlice]:
             if not micro_label or not items:
                 return items
-            is_security_small_repo = effective_domain == "security" and domain_label is None
             file_priority: dict[str, str] = {}
             ordered_files: list[str] = []
             for item in sorted(items, key=lambda s: (*order(s), s.slice_id)):
@@ -890,8 +908,15 @@ class RiskWeightedSlicer:
             item_signals_by_file: dict[str, set[str]] = defaultdict(set)
             item_entries_by_file: dict[str, set[str]] = defaultdict(set)
             for item in items:
+                focus_hint = (
+                    f"Focus ({item.slice_type}): {item.title}"
+                    if item.slice_id in focus_slice_ids and item.title
+                    else None
+                )
                 for path in item.target_files:
                     item_entries_by_file[path].update(item.entry_points)
+                    if focus_hint:
+                        item_entries_by_file[path].add(focus_hint)
                     for sig_id in item.signal_ids:
                         owner_path = known_signals.get(sig_id)
                         if owner_path is None or owner_path not in file_priority or owner_path == path:
@@ -982,8 +1007,13 @@ class RiskWeightedSlicer:
                         )
                     )
 
-            if micro_label and not proposed:
-                quick_slices = _coalesce_micro_repo(quick_slices)
+            quick_proposal_ids = {item.slice_id for item in candidates[:proposal_count]}
+            if (micro_label and not proposed) or (
+                is_security_small_repo and recon_model is not None and len(quick_slices) > 2
+            ):
+                quick_slices = _coalesce_micro_repo(
+                    quick_slices, focus_slice_ids=quick_proposal_ids
+                )
             used_ids = set()
             for item in quick_slices:
                 while item.slice_id in used_ids:
@@ -1151,8 +1181,14 @@ class RiskWeightedSlicer:
                 audit_domain=effective_domain,
             )
         )
-        if micro_label and not architect:
-            result = _coalesce_micro_repo(result)
+        focus_ids = {item.slice_id for item in (*architect, *call_chain_slices, *wave14b_slices)}
+        skipped_p2 = [item for item in result if _is_standard_p2_skip(item)]
+        active_items = [item for item in result if not _is_standard_p2_skip(item)]
+        if (micro_label and not architect) or (
+            is_security_small_repo and recon_model is not None and len(active_items) > 2
+        ):
+            active_items = _coalesce_micro_repo(active_items, focus_slice_ids=focus_ids)
+        result = active_items + skipped_p2
         used_ids = set()
         for item in result:
             while item.slice_id in used_ids:
@@ -1166,17 +1202,7 @@ class RiskWeightedSlicer:
             )
             utility_kept = 0
             for item in result:
-                if (
-                    recon_model is not None
-                    and item.priority == "P2"
-                    and not (
-                        item.signal_ids
-                        and any(
-                            PurePosixPath(p).suffix.lower() in _TEMPLATE_SUFFIXES
-                            for p in item.target_files
-                        )
-                    )
-                ):
+                if _is_standard_p2_skip(item):
                     item.status = "skipped_scope"
                 elif has_attack_surface and _is_pure_utility(item):
                     if utility_kept >= MAX_UTILITY_DEMO_SLICES_STANDARD:

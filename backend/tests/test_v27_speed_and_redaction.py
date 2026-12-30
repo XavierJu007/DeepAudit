@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.services.audit_engine.agents.slicer import RiskWeightedSlicer
-from app.services.audit_engine.blackboard import SastSignal
+from app.services.audit_engine.blackboard import AuditSlice, SastSignal
 from app.services.audit_engine.intelligence import CodeIndex
 from app.services.audit_engine.review_batcher import (
     group_findings_for_critic,
@@ -200,6 +200,183 @@ def test_security_slicer_leaves_larger_or_high_loc_repos_uncoalesced(tmp_path: P
         )
     assert len(tall_slices) == 6
     assert all(not s.title.startswith("Security review:") for s in tall_slices)
+
+
+def test_security_slicer_coalesces_architect_and_wave14b_proposals_on_8_file_standard_repo(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "backend/app.py": "def api_get_document(doc_id, current_user):\n    return doc_id\n",
+        "backend/repositories/user_repo.py": "def find_users_by_term(q):\n    return q\n",
+        "backend/services/user_service.py": "def search_directory(q):\n    return q\n",
+        "backend/services/doc_service.py": "def load_document_for_view(doc_id):\n    return doc_id\n",
+        "backend/utils/http_client.py": "def fetch_remote_metadata(u):\n    return u\n",
+        "backend/utils/redirect_guard.py": "def validate_redirect_target(u):\n    return u\n",
+        "frontend_api/http_helper.ts": "export function fetchRemoteAsset(u: string) { return u; }\n",
+        "frontend_api/preview.ts": "export function previewHandler(u: string) { return u; }\n",
+    }
+    _write_files(tmp_path, files)
+    signals = [
+        _sig("sig-sqli", "backend/repositories/user_repo.py", "high", "CWE-89"),
+        _sig("sig-ssrf-py", "backend/utils/http_client.py", "high", "CWE-918"),
+        _sig("sig-ssrf-ts", "frontend_api/http_helper.ts", "medium", "CWE-918"),
+    ]
+    proposals = [
+        AuditSlice(
+            slice_id="prop-sqli",
+            slice_type="call_chain",
+            title="SQLi search chain",
+            priority="P0",
+            target_files=["backend/repositories/user_repo.py", "backend/services/user_service.py"],
+        ),
+        AuditSlice(
+            slice_id="prop-ssrf",
+            slice_type="sink_family",
+            title="SSRF cluster",
+            priority="P0",
+            target_files=[
+                "backend/utils/http_client.py",
+                "frontend_api/http_helper.ts",
+                "frontend_api/preview.ts",
+            ],
+        ),
+        AuditSlice(
+            slice_id="prop-idor",
+            slice_type="business_logic",
+            title="Horizontal IDOR",
+            priority="P0",
+            target_files=["backend/services/doc_service.py"],
+        ),
+        AuditSlice(
+            slice_id="prop-redir",
+            slice_type="entrypoint_module",
+            title="Open Redirect check",
+            priority="P0",
+            target_files=["backend/utils/redirect_guard.py"],
+        ),
+    ]
+    with CodeIndex(tmp_path) as index:
+        index.build()
+        slices = RiskWeightedSlicer("standard", audit_domain="security").plan(
+            index,
+            signals,
+            proposals,
+            recon_model={"entrypoints": [{"file_path": "backend/app.py", "line": 1, "symbol": "GET /api/docs"}]},
+            business_logic_seeds=[
+                {
+                    "seed_id": "bl-idor",
+                    "files": ["backend/app.py"],
+                    "pattern": "horizontal_idor_candidate",
+                    "cwe_id": "CWE-639",
+                    "priority": "P0",
+                }
+            ],
+        )
+
+    assert len(slices) == 1
+    sl = slices[0]
+    assert sl.status == "pending"
+    assert sl.priority == "P0"
+    assert sl.target_files == sorted(files)
+    assert set(sl.signal_ids) == {"sig-sqli", "sig-ssrf-py", "sig-ssrf-ts"}
+    assert "Focus (call_chain): SQLi search chain" in sl.entry_points
+    assert "Focus (sink_family): SSRF cluster" in sl.entry_points
+    assert "Focus (business_logic): Horizontal IDOR" in sl.entry_points
+    assert "Focus (entrypoint_module): Open Redirect check" in sl.entry_points
+
+
+def test_security_slicer_coalesces_architect_proposals_on_10_file_repo_into_at_most_two_slices(
+    tmp_path: Path,
+) -> None:
+    files = {
+        **{f"backend/mod_{i}.py": f"def fn_{i}():\n    return {i}\n" for i in range(5)},
+        **{f"frontend/comp_{i}.ts": f"export const c{i} = {i};\n" for i in range(5)},
+    }
+    _write_files(tmp_path, files)
+    proposals = [
+        AuditSlice(
+            slice_id=f"prop-{i}",
+            slice_type="entrypoint_module",
+            title=f"Proposal {i}",
+            priority="P1",
+            target_files=[f"backend/mod_{i}.py", f"frontend/comp_{i}.ts"],
+        )
+        for i in range(5)
+    ]
+    with CodeIndex(tmp_path) as index:
+        index.build()
+        slices = RiskWeightedSlicer("standard", audit_domain="security").plan(
+            index,
+            [_sig("sig-py", "backend/mod_0.py", "high", "CWE-89")],
+            proposals,
+            recon_model={},
+        )
+
+    assert 1 <= len(slices) <= 2
+    covered = [p for s in slices for p in s.target_files]
+    assert sorted(covered) == sorted(files)
+    assert len(covered) == len(set(covered))
+    assert {sid for s in slices for sid in s.signal_ids} == {"sig-py"}
+
+
+def test_security_slicer_standard_keeps_p2_dto_skipped_scope_while_coalescing_active_proposals(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "api/auth.py": "def login(req):\n    return req\n",
+        "api/docs.py": "def docs(req):\n    return req\n",
+        "api/fetch.py": "def fetch(req):\n    return req\n",
+        "services/db.py": "def query(q):\n    return q\n",
+        "services/http.py": "def call(u):\n    return u\n",
+        "dto/item_dto.py": "class ItemDto:\n    pass\n",
+    }
+    _write_files(tmp_path, files)
+    proposals = [
+        AuditSlice(
+            slice_id="p0-auth",
+            slice_type="entrypoint_module",
+            title="Auth API",
+            priority="P0",
+            target_files=["api/auth.py"],
+        ),
+        AuditSlice(
+            slice_id="p0-docs",
+            slice_type="entrypoint_module",
+            title="Docs & DB",
+            priority="P0",
+            target_files=["api/docs.py", "services/db.py"],
+        ),
+        AuditSlice(
+            slice_id="p1-fetch",
+            slice_type="entrypoint_module",
+            title="Fetch & HTTP",
+            priority="P1",
+            target_files=["api/fetch.py", "services/http.py"],
+        ),
+        AuditSlice(
+            slice_id="p2-dto",
+            slice_type="entrypoint_module",
+            title="DTO models",
+            priority="P2",
+            target_files=["dto/item_dto.py"],
+        ),
+    ]
+    with CodeIndex(tmp_path) as index:
+        index.build()
+        slices = RiskWeightedSlicer("standard", audit_domain="security").plan(
+            index, [], proposals, recon_model={}
+        )
+
+    pending = [s for s in slices if s.status == "pending"]
+    skipped = [s for s in slices if s.status == "skipped_scope"]
+    assert len(pending) == 1
+    assert pending[0].target_files == sorted(p for p in files if p != "dto/item_dto.py")
+    assert "Focus (entrypoint_module): Auth API" in pending[0].entry_points
+    assert "Focus (entrypoint_module): Docs & DB" in pending[0].entry_points
+    assert "Focus (entrypoint_module): Fetch & HTTP" in pending[0].entry_points
+    assert len(skipped) == 1
+    assert skipped[0].slice_id == "p2-dto"
+    assert skipped[0].target_files == ["dto/item_dto.py"]
 
 
 # ---------------------------------------------------------------------------
