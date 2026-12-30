@@ -134,7 +134,7 @@ from ..protocol_probes import (
 )
 from ..reachable_sca import analyze_gadget_reachability
 from ..recon_model import build_recon_model, format_recon_prompt_context
-from ..review_batcher import group_findings_for_critic
+from ..review_batcher import effective_finding_domain, group_findings_for_critic
 from ..route_matrix import extract_route_matrix
 from ..rule_distiller import distill_repro_failure_lessons, load_repro_lessons
 from ..runtime import (
@@ -167,13 +167,13 @@ from ..workspace_loader import DiffScope, resolve_git_diff_scope
 from .assignments import _AssignedSubmission, assignment_tools
 from .budget import AuditGateway, AuditTokenBudget
 from .prompts import (
-    ARCHITECT_SYSTEM_PROMPT,
     CRITIC_SKEPTIC_ADDENDUM,
     QUICK_REVIEW_SYSTEM_PROMPT,
     VERIFIER_SYSTEM_PROMPT,
     apply_output_language_directive,
     apply_prompt_template_guidance,
     is_chinese_output,
+    select_architect_prompt,
     select_critic_prompt,
     select_hunter_prompt,
 )
@@ -641,6 +641,20 @@ def _should_fast_path_low_info_verifier(finding: Mapping[str, Any]) -> bool:
     """Return True when a Critic-confirmed low/info finding can skip dynamic Verifier loops."""
     return (
         str(finding.get("severity") or "").strip().lower() in _LOW_INFO_SEVERITIES
+        and finding.get("critic_verdict") in {"accepted", "downgraded"}
+        and not _is_verification_complete(dict(finding))
+    )
+
+
+def _should_fast_path_verifier(
+    finding: Mapping[str, Any], *, audit_domain: str = "security"
+) -> bool:
+    """Return True when a Critic-reviewed finding can skip dynamic Verifier execution."""
+    if _should_fast_path_low_info_verifier(finding):
+        return True
+    return (
+        effective_finding_domain(finding, audit_domain=audit_domain)
+        in {"quality", "performance"}
         and finding.get("critic_verdict") in {"accepted", "downgraded"}
         and not _is_verification_complete(dict(finding))
     )
@@ -2345,112 +2359,121 @@ class AuditOrchestrator:
             self.in_scope_files = self.index.file_paths()
         languages = sorted(repo.languages, key=lambda lang: (-repo.languages[lang], lang))
         self._sandbox_languages = list(languages)
-        if self.sandbox is not None:
-            # Caller/test injected an external sandbox; do not overwrite or close it.
-            self._owns_sandbox = False
-            self._baseline_had_sandbox = True
-        elif self.config.use_sandbox:
-            try:
-                selection = await asyncio.to_thread(
-                    SandboxImageRouter().route, languages, self.config.engine_mode
-                )
-                requested = selection.requested_profile or selection.profile
-                actual = selection.actual_profile or selection.profile
-                self.engine_selection = {
-                    "requested_profile": requested.value,
-                    "actual_profile": actual.value,
-                    "selected_image": selection.image,
-                    "build_command": selection.build_command,
-                    "degraded": bool(selection.degraded),
-                    "degraded_reason": selection.degraded_reason,
-                }
-                self.degraded = bool(selection.degraded)
-                self.degraded_reason = selection.degraded_reason
-                if selection.degraded:
-                    notice = (
-                        selection.fallback_notice
-                        or selection.degraded_reason
-                        or f"Sandbox degraded from {requested.value} to {actual.value}."
-                    )
-                    await self._warn(notice)
-                    if self.config.require_engine:
-                        raise RuntimeError(
-                            f"Required engine profile '{requested.value}' is unavailable "
-                            f"({selection.degraded_reason or notice})"
-                        )
-                elif selection.fallback_notice:
-                    await self._warn(selection.fallback_notice)
-                sandbox = PersistentSandbox(
-                    SandboxSpec(
-                        task_id=self.config.task_id,
-                        profile=selection.profile,
-                        image=selection.image,
-                        labels={"deepaudit.run_id": self.config.run_id}
-                        if self.config.run_id
-                        else {},
-                        exclude_patterns=self.config.exclude_patterns,
-                    )
-                )
-                stack.push_async_callback(sandbox.close)
-                await sandbox.start(self.root)
-                self.sandbox = sandbox
-                self._owned_sandbox = sandbox
-                self._owns_sandbox = True
-                self._baseline_had_sandbox = True
-            except (DockerException, OSError, RuntimeError) as exc:
-                if self.config.require_engine and self.degraded:
-                    raise
-                await self._warn(f"Sandbox unavailable. Continuing with the source index. {exc}")
-        try:
+        is_non_security = self.audit_domain in {"quality", "performance"}
+        if is_non_security:
+            self.repo_stats["baseline_sast"] = {
+                "tools_executed": [],
+                "skipped_reason": f"Skipped security SAST for {self.audit_domain} domain",
+            }
+        else:
             if self.sandbox is not None:
-                self.custom_rules = CustomRuleRunner(self.sandbox)
-            if self.baseline_completed:
-                # Deep analysis databases are sandbox-local, even when the baseline signals are durable.
-                if self.sandbox is not None and not self._taint_engine_skipped():
-                    await self._prepare_taint(languages)
-            elif self.sandbox is None:
-                if (
-                    not self._is_engine_skipped("baseline", "sast", "baseline_sast")
-                    and is_host_sast_fallback_enabled()
-                ):
-                    fallback = await run_host_static_fallback(
-                        self.root,
-                        languages=languages,
-                        exclude_patterns=self.config.exclude_patterns,
-                        external_rules=self.external_pack.external_rules(),
+                # Caller/test injected an external sandbox; do not overwrite or close it.
+                self._owns_sandbox = False
+                self._baseline_had_sandbox = True
+            elif self.config.use_sandbox:
+                try:
+                    selection = await asyncio.to_thread(
+                        SandboxImageRouter().route, languages, self.config.engine_mode
                     )
-                    self.repo_stats["baseline_scan_source"] = fallback.source
-                    self.repo_stats["baseline_sast"] = {
-                        "source": fallback.source,
-                        "tools_executed": fallback.tools_executed,
-                        "tools_skipped": fallback.tools_skipped,
-                        "errors": fallback.errors,
-                        "duration_ms": fallback.duration_ms,
+                    requested = selection.requested_profile or selection.profile
+                    actual = selection.actual_profile or selection.profile
+                    self.engine_selection = {
+                        "requested_profile": requested.value,
+                        "actual_profile": actual.value,
+                        "selected_image": selection.image,
+                        "build_command": selection.build_command,
+                        "degraded": bool(selection.degraded),
+                        "degraded_reason": selection.degraded_reason,
                     }
-                    for signal in fallback.signals:
-                        if self.in_scope_files is None or signal.file_path in self.in_scope_files:
-                            await self.board.add_signal(signal)
-                    await self._warn(
-                        "Docker sandbox unavailable; ran opt-in read-only host static SAST fallback "
-                        "(dynamic sandbox verification remains disabled)."
+                    self.degraded = bool(selection.degraded)
+                    self.degraded_reason = selection.degraded_reason
+                    if selection.degraded:
+                        notice = (
+                            selection.fallback_notice
+                            or selection.degraded_reason
+                            or f"Sandbox degraded from {requested.value} to {actual.value}."
+                        )
+                        await self._warn(notice)
+                        if self.config.require_engine:
+                            raise RuntimeError(
+                                f"Required engine profile '{requested.value}' is unavailable "
+                                f"({selection.degraded_reason or notice})"
+                            )
+                    elif selection.fallback_notice:
+                        await self._warn(selection.fallback_notice)
+                    sandbox = PersistentSandbox(
+                        SandboxSpec(
+                            task_id=self.config.task_id,
+                            profile=selection.profile,
+                            image=selection.image,
+                            labels={"deepaudit.run_id": self.config.run_id}
+                            if self.config.run_id
+                            else {},
+                            exclude_patterns=self.config.exclude_patterns,
+                        )
                     )
-                    for warning in fallback.errors:
-                        await self._warn(warning)
-                else:
+                    stack.push_async_callback(sandbox.close)
+                    await sandbox.start(self.root)
+                    self.sandbox = sandbox
+                    self._owned_sandbox = sandbox
+                    self._owns_sandbox = True
+                    self._baseline_had_sandbox = True
+                except (DockerException, OSError, RuntimeError) as exc:
+                    if self.config.require_engine and self.degraded:
+                        raise
+                    await self._warn(
+                        f"Sandbox unavailable. Continuing with the source index. {exc}"
+                    )
+            try:
+                if self.sandbox is not None:
+                    self.custom_rules = CustomRuleRunner(self.sandbox)
+                if self.baseline_completed:
+                    # Deep analysis databases are sandbox-local, even when the baseline signals are durable.
+                    if self.sandbox is not None and not self._taint_engine_skipped():
+                        await self._prepare_taint(languages)
+                elif self.sandbox is None:
+                    if (
+                        not self._is_engine_skipped("baseline", "sast", "baseline_sast")
+                        and is_host_sast_fallback_enabled()
+                    ):
+                        fallback = await run_host_static_fallback(
+                            self.root,
+                            languages=languages,
+                            exclude_patterns=self.config.exclude_patterns,
+                            external_rules=self.external_pack.external_rules(),
+                        )
+                        self.repo_stats["baseline_scan_source"] = fallback.source
+                        self.repo_stats["baseline_sast"] = {
+                            "source": fallback.source,
+                            "tools_executed": fallback.tools_executed,
+                            "tools_skipped": fallback.tools_skipped,
+                            "errors": fallback.errors,
+                            "duration_ms": fallback.duration_ms,
+                        }
+                        for signal in fallback.signals:
+                            if self.in_scope_files is None or signal.file_path in self.in_scope_files:
+                                await self.board.add_signal(signal)
+                        await self._warn(
+                            "Docker sandbox unavailable; ran opt-in read-only host static SAST fallback "
+                            "(dynamic sandbox verification remains disabled)."
+                        )
+                        for warning in fallback.errors:
+                            await self._warn(warning)
+                    else:
+                        self.repo_stats["baseline_sast"] = {
+                            "tools_executed": [],
+                            "skipped_reason": "No task sandbox",
+                        }
+                elif self._is_engine_skipped("baseline", "sast", "baseline_sast"):
                     self.repo_stats["baseline_sast"] = {
                         "tools_executed": [],
-                        "skipped_reason": "No task sandbox",
+                        "skipped_reason": "Skipped by steering control",
                     }
-            elif self._is_engine_skipped("baseline", "sast", "baseline_sast"):
-                self.repo_stats["baseline_sast"] = {
-                    "tools_executed": [],
-                    "skipped_reason": "Skipped by steering control",
-                }
-            else:
-                await self._baseline_scans(languages)
-        finally:
-            if self._owns_sandbox and not self.taint_ready:
-                await self._release_owned_sandbox()
+                else:
+                    await self._baseline_scans(languages)
+            finally:
+                if self._owns_sandbox and not self.taint_ready:
+                    await self._release_owned_sandbox()
         lsp = LSPBridge(self.sandbox, primary_languages=languages if self.sandbox else [])
         stack.push_async_callback(lsp.close)
         self.intelligence = CodeIntelligenceService(
@@ -2487,29 +2510,38 @@ class AuditOrchestrator:
                 if isinstance(self.recon_model, Mapping) and self.recon_model.get(hk):
                     self.repo_stats[hk] = self.recon_model[hk]
         self._sync_phase0_ux_stats()
-        self.framework_truth = await asyncio.to_thread(extract_framework_truth, self.root)
-        self.repo_stats["framework_truth"] = self.framework_truth.to_public_dict()
-        try:
-            from ..framework_truth import emit_truth_sast_signals
-        except ImportError:
-            emit_truth_sast_signals = None  # type: ignore[assignment]
-        if callable(emit_truth_sast_signals):
-            for sig in emit_truth_sast_signals(self.framework_truth):
-                if self.in_scope_files is not None and sig.file_path not in self.in_scope_files:
-                    continue
-                await self.board.add_signal(sig)
-                if str(sig.severity or "").strip().lower() in _HIGH_SEVERITIES:
-                    self.p0_signals.add(sig.signal_id)
-        self.hard_gate = HardGateValidator(
-            self.root,
-            framework_truth=self.framework_truth,
-            audit_domain=self.audit_domain,
-        )
-        await self._run_wave14b_analyzers(raw_route_matrix)
-        await self._hydrate_project_security_memory()
-        await self._refresh_call_chains_and_summaries(
-            allow_llm_summaries=not self.baseline_completed
-        )
+        if is_non_security:
+            self.framework_truth = None
+            self.hard_gate = HardGateValidator(
+                self.root,
+                framework_truth=None,
+                audit_domain=self.audit_domain,
+            )
+            await self._hydrate_project_security_memory()
+        else:
+            self.framework_truth = await asyncio.to_thread(extract_framework_truth, self.root)
+            self.repo_stats["framework_truth"] = self.framework_truth.to_public_dict()
+            try:
+                from ..framework_truth import emit_truth_sast_signals
+            except ImportError:
+                emit_truth_sast_signals = None  # type: ignore[assignment]
+            if callable(emit_truth_sast_signals):
+                for sig in emit_truth_sast_signals(self.framework_truth):
+                    if self.in_scope_files is not None and sig.file_path not in self.in_scope_files:
+                        continue
+                    await self.board.add_signal(sig)
+                    if str(sig.severity or "").strip().lower() in _HIGH_SEVERITIES:
+                        self.p0_signals.add(sig.signal_id)
+            self.hard_gate = HardGateValidator(
+                self.root,
+                framework_truth=self.framework_truth,
+                audit_domain=self.audit_domain,
+            )
+            await self._run_wave14b_analyzers(raw_route_matrix)
+            await self._hydrate_project_security_memory()
+            await self._refresh_call_chains_and_summaries(
+                allow_llm_summaries=not self.baseline_completed
+            )
         if self.config.diff_base and self.call_supergraph is not None:
             diff_scope = self._diff_scope
             if diff_scope is None and (self.root / ".git").exists():
@@ -4004,11 +4036,48 @@ class AuditOrchestrator:
             await self._restore_resume_slices(snapshot)
             await self._save_orchestrator_checkpoint("phase", "architect_complete")
             return
+        resolved = self.external_pack.resolve_prompt(
+            "architect", select_architect_prompt(self.audit_domain)
+        )
+        indexed_files = len(self.index.file_paths())
+        if (
+            self.audit_domain in {"quality", "performance"}
+            and indexed_files <= 6
+            and not resolved.is_external
+            and not self.architect_completed
+        ):
+            self.repo_stats["architect_fast_path"] = {
+                "reason": "micro_repo_non_security",
+                "indexed_files": indexed_files,
+            }
+            await self._plan_slices(snapshot)
+            self.architect_completed = not self.budget_limited and not self.cancel.is_set()
+            await self._save_orchestrator_checkpoint("phase", "architect_complete")
+            return
         architect = next(
             (c for c in self.agent_checkpoints.values() if c["role"] == "architect"), None
         )
+        architect_task_text = {
+            "quality": (
+                "Map this repository's module structure, maintainability and complexity hotspots, "
+                "duplication, error handling, and resource lifecycles, then propose focused "
+                "code-quality review slices."
+            ),
+            "performance": (
+                "Map this repository's hot paths, IO/network/DB loops, unbounded queries, blocking "
+                "async calls, and caching/lifecycle modules, then propose focused performance "
+                "review slices."
+            ),
+            "all": (
+                "Map this repository's external inputs, defenses, code-quality hotspots, and "
+                "performance hotspots, then propose comprehensive review slices."
+            ),
+        }.get(
+            self.audit_domain,
+            "Map this repository's external inputs and defenses, then propose review slices.",
+        )
         task = {
-            "task": "Map this repository's external inputs and defenses, then propose review slices.",
+            "task": architect_task_text,
             "languages": self.repo_stats["languages"],
             "sandbox_available": self.sandbox is not None,
         }
@@ -4032,7 +4101,6 @@ class AuditOrchestrator:
         if self.steering_directives:
             task["steering_directives"] = list(self.steering_directives)
         if not any(n.role == "architect" and n.status == "completed" for n in self.nodes.values()):
-            resolved = self.external_pack.resolve_prompt("architect", ARCHITECT_SYSTEM_PROMPT)
             await self._agent(
                 ModelRole.ARCHITECT,
                 "Architect",
@@ -4077,7 +4145,8 @@ class AuditOrchestrator:
         self, custom_taint_spec: ProjectTaintSpec | None = None
     ) -> None:
         if (
-            self.config.audit_profile == "quick"
+            self.audit_domain in {"quality", "performance"}
+            or self.config.audit_profile == "quick"
             or not self.config.use_sandbox
             or not self.config.enable_hybrid_joern
             or self.config.engine_mode != "standard"
@@ -4624,15 +4693,31 @@ class AuditOrchestrator:
                     return fallback
         return resolved
 
+    def _critic_iteration_budget(self, finding_ids: Sequence[str]) -> int:
+        if self.audit_domain in {"quality", "performance"}:
+            return max(12, 4 * len(finding_ids))
+        return max(30, 15 * len(finding_ids))
+
     async def _apply_low_info_static_fast_path(self, finding_id: str) -> dict | None:
         async with self.board._lock:
             cand = self.board._state.findings.get(finding_id)
             if cand is None:
                 return None
-            if not _should_fast_path_low_info_verifier(cand.model_dump()):
-                return cand.model_dump()
+            dump = cand.model_dump()
+            if not _should_fast_path_verifier(dump, audit_domain=self.audit_domain):
+                return dump
+            eff_domain = effective_finding_domain(dump, audit_domain=self.audit_domain)
             cand.verification_tier = "tier_c_static"
-            cand.verification_status = "confirmed"
+            if eff_domain in {"quality", "performance"}:
+                cand.verification_status = "static_reviewed"
+                if not (cand.expected_observation or "").strip():
+                    cand.expected_observation = (
+                        f"已完成 {eff_domain} 静态评审；无需启动动态安全沙箱验证。"
+                        if is_chinese_output(self.config.output_language)
+                        else f"Static review completed for {eff_domain} finding; dynamic security sandbox verification skipped."
+                    )
+            else:
+                cand.verification_status = "confirmed"
             cand.poc_output = None
             self.finding_checkpoints.pop(("verifier", finding_id), None)
             return cand.model_dump()
@@ -5019,7 +5104,7 @@ class AuditOrchestrator:
     ) -> dict | None:
         ids = [finding["finding_id"]]
         role = "verifier" if verify else "critic"
-        if verify and _should_fast_path_low_info_verifier(finding):
+        if verify and _should_fast_path_verifier(finding, audit_domain=self.audit_domain):
             return await self._apply_low_info_static_fast_path(ids[0])
         checkpoint = self.finding_checkpoints.get((role, ids[0]))
         if checkpoint:
@@ -5127,7 +5212,7 @@ class AuditOrchestrator:
                 self._localize_prompt(resolved.content),
                 task,
                 finding_ids=ids,
-                iterations=max(30, 15 * len(ids)),
+                iterations=self._critic_iteration_budget(ids),
                 resume_checkpoint=checkpoint,
                 is_external_prompt=resolved.is_external,
                 gateway_override=critic_gateway,
@@ -5240,20 +5325,69 @@ class AuditOrchestrator:
         resolved = self.external_pack.resolve_prompt(
             "critic", select_critic_prompt(getattr(self, "audit_domain", "security"))
         )
-        await self._agent(
-            ModelRole.CRITIC,
-            "Review " + ", ".join(ids),
-            self._localize_prompt(resolved.content),
-            task,
-            finding_ids=ids,
-            iterations=max(30, 15 * len(ids)),
-            resume_checkpoint=checkpoint,
-            is_external_prompt=resolved.is_external,
-            gateway_override=critic_gateway,
-        )
+        nodes_before = set(self.nodes)
+        batch_error: Exception | None = None
+        try:
+            await self._agent(
+                ModelRole.CRITIC,
+                "Review " + ", ".join(ids),
+                self._localize_prompt(resolved.content),
+                task,
+                finding_ids=ids,
+                iterations=self._critic_iteration_budget(ids),
+                resume_checkpoint=checkpoint,
+                is_external_prompt=resolved.is_external,
+                gateway_override=critic_gateway,
+            )
+        except Exception as exc:
+            if isinstance(exc, (asyncio.CancelledError, FatalLLMError)) or (
+                not isinstance(exc, TimeoutError) and not is_recoverable_error(exc)
+            ):
+                raise
+            batch_error = exc
+            await self._warn(
+                f"Batched Critic failed for {', '.join(ids)} ({exc}); "
+                "falling back to per-finding review."
+            )
         post_snapshot = await self.board.to_snapshot()
+        batch_nodes = [self.nodes[nid] for nid in self.nodes if nid not in nodes_before]
+        batch_failed = batch_error is not None or any(
+            n.status in {"failed", "max_iterations"} for n in batch_nodes
+        )
+        unreviewed_ids = [
+            fid
+            for fid in ids
+            if (updated := post_snapshot["findings"].get(fid)) is not None
+            and updated.get("critic_verdict") is None
+        ]
+        fallback_reviewed: dict[str, dict] = {}
+        if (
+            unreviewed_ids
+            and not self.cancel.is_set()
+            and not self.budget_limited
+            and self.gateway.fatal_error is None
+            and (batch_failed or len(unreviewed_ids) < len(ids))
+        ):
+            findings_by_id = {f["finding_id"]: f for f in batch}
+            for fid in unreviewed_ids:
+                if (
+                    self.cancel.is_set()
+                    or self.budget_limited
+                    or self.gateway.fatal_error is not None
+                ):
+                    break
+                fallback_src = post_snapshot["findings"].get(fid) or findings_by_id[fid]
+                updated = await self._review_one(
+                    fallback_src, verify=False, candidate_tests=candidate_tests
+                )
+                if updated is not None:
+                    fallback_reviewed[fid] = updated
+            post_snapshot = await self.board.to_snapshot()
         reviewed: list[dict] = []
         for fid in ids:
+            if fid in fallback_reviewed:
+                reviewed.append(fallback_reviewed[fid])
+                continue
             updated = post_snapshot["findings"].get(fid)
             if updated is not None:
                 should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
@@ -5268,7 +5402,7 @@ class AuditOrchestrator:
         streaming = self._streaming_active if streaming is None else streaming
         self._streaming_active = streaming
 
-        critic_queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        critic_queue: asyncio.Queue[list[dict] | None] = asyncio.Queue()
         verifier_queue: asyncio.Queue[dict | None] = asyncio.Queue()
         queued_critic: set[str] = set()
         queued_verifier: set[str] = set()
@@ -5282,23 +5416,37 @@ class AuditOrchestrator:
         critic_tasks: list[asyncio.Task] = []
         verifier_tasks: list[asyncio.Task] = []
 
-        async def _enqueue_ready_findings():
+        async def _enqueue_ready_findings(slice_id: str | None = None):
             live = await self.board.to_snapshot()
-            for fid in sorted(live["findings"]):
-                f = live["findings"][fid]
-                if (
-                    f["hard_gate_passed"]
-                    and f["critic_verdict"] is None
-                    and fid not in queued_critic
-                ):
-                    queued_critic.add(fid)
-                    await critic_queue.put(f)
+            ready = [
+                live["findings"][fid]
+                for fid in sorted(live["findings"])
+                if live["findings"][fid]["hard_gate_passed"]
+                and live["findings"][fid]["critic_verdict"] is None
+                and fid not in queued_critic
+                and (slice_id is None or live["findings"][fid].get("slice_id") == slice_id)
+            ]
+            if not ready:
+                return
+            for batch in group_findings_for_critic(
+                ready,
+                dual_critic_high_severity=bool(
+                    getattr(self.config, "dual_critic_high_severity", False)
+                ),
+                max_batch_size=6,
+                audit_domain=self.audit_domain,
+            ):
+                if not batch:
+                    continue
+                for f in batch:
+                    queued_critic.add(f["finding_id"])
+                await critic_queue.put(batch)
 
         async def _critic_worker():
             while True:
-                item = await critic_queue.get()
+                batch = await critic_queue.get()
                 try:
-                    if item is None:
+                    if batch is None:
                         return
                     if (
                         self.cancel.is_set()
@@ -5306,32 +5454,46 @@ class AuditOrchestrator:
                         or self.gateway.fatal_error is not None
                     ):
                         continue
-                    fid = item["finding_id"]
-                    fp = item.get("file_path") or ""
-                    lock = self._streaming_critic_locks.setdefault(fp, asyncio.Lock())
+                    lock_key = str(batch[0].get("slice_id") or batch[0].get("file_path") or "")
+                    lock = self._streaming_critic_locks.setdefault(lock_key, asyncio.Lock())
                     async with lock, self.slots:
                         try:
-                            updated = await self._review_one(
-                                item, verify=False, candidate_tests=candidate_tests
-                            )
+                            if len(batch) > 1:
+                                reviewed = await self._review_critic_batch(
+                                    batch, candidate_tests=candidate_tests
+                                )
+                            else:
+                                one = await self._review_one(
+                                    batch[0], verify=False, candidate_tests=candidate_tests
+                                )
+                                reviewed = [one] if one is not None else []
                         finally:
                             await self._save_orchestrator_checkpoint("review", "critic_batch")
-                    if (
-                        self.config.enable_verifier
-                        and updated is not None
-                        and updated.get("critic_verdict") in {"accepted", "downgraded"}
-                        and not _is_verification_complete(updated)
-                        and fid not in queued_verifier
-                    ):
-                        if _should_fast_path_low_info_verifier(updated):
-                            await self._apply_low_info_static_fast_path(fid)
-                            await self._save_orchestrator_checkpoint("review", "verify_finding")
-                        else:
-                            f_path = updated.get("file_path") or ""
-                            if f_path not in candidate_tests:
-                                candidate_tests[f_path] = _candidate_test_files(f_path, tests_cache)
-                            queued_verifier.add(fid)
-                            await verifier_queue.put(updated)
+                    if not self.config.enable_verifier:
+                        continue
+                    fast_pathed = False
+                    for updated in reviewed:
+                        fid = updated["finding_id"]
+                        if (
+                            updated.get("critic_verdict") in {"accepted", "downgraded"}
+                            and not _is_verification_complete(updated)
+                            and fid not in queued_verifier
+                        ):
+                            if _should_fast_path_verifier(
+                                updated, audit_domain=self.audit_domain
+                            ):
+                                if await self._apply_low_info_static_fast_path(fid) is not None:
+                                    fast_pathed = True
+                            else:
+                                f_path = updated.get("file_path") or ""
+                                if f_path not in candidate_tests:
+                                    candidate_tests[f_path] = _candidate_test_files(
+                                        f_path, tests_cache
+                                    )
+                                queued_verifier.add(fid)
+                                await verifier_queue.put(updated)
+                    if fast_pathed:
+                        await self._save_orchestrator_checkpoint("review", "verify_finding")
                 finally:
                     critic_queue.task_done()
 
@@ -5407,7 +5569,7 @@ class AuditOrchestrator:
                 try:
                     await hunt(item)
                     if streaming and item[1].status == "completed":
-                        await _enqueue_ready_findings()
+                        await _enqueue_ready_findings(item[1].slice_id)
                 finally:
                     completed += 1
                     if (
@@ -5773,7 +5935,7 @@ class AuditOrchestrator:
             fast_pathed = False
             findings = []
             for f in pending:
-                if _should_fast_path_low_info_verifier(f):
+                if _should_fast_path_verifier(f, audit_domain=self.audit_domain):
                     if await self._apply_low_info_static_fast_path(f["finding_id"]) is not None:
                         fast_pathed = True
                 else:
@@ -5830,13 +5992,14 @@ class AuditOrchestrator:
                 dual_critic_high_severity=bool(
                     getattr(self.config, "dual_critic_high_severity", False)
                 ),
-                max_batch_size=4,
+                max_batch_size=6,
+                audit_domain=self.audit_domain,
             )
             batches_by_file: dict[str, list[list[dict]]] = defaultdict(list)
             for batch in batches:
                 if not batch:
                     continue
-                file_key = str(batch[0].get("file_path") or "")
+                file_key = str(batch[0].get("slice_id") or batch[0].get("file_path") or "")
                 batches_by_file[file_key].append(batch)
 
             async def review_file_batches(file_batches: list[list[dict]]):
