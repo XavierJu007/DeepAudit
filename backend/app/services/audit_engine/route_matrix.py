@@ -18,6 +18,10 @@ from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
 from app.services.audit_engine.ast_context import _get_ts_parser, _node_line, _node_text, _walk_ts
+from app.services.audit_engine.protocol_modeling import (
+    empty_modern_protocols,
+    model_modern_protocols,
+)
 
 _SKIP_DIRS = frozenset(
     {
@@ -286,6 +290,7 @@ def empty_route_matrix() -> dict[str, Any]:
             "unknown": 0,
             "anomalies": 0,
         },
+        "modern_protocols": empty_modern_protocols(),
     }
 
 
@@ -2386,8 +2391,11 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
     if not project_root or max_files <= 0:
         return empty_route_matrix()
     files = _collect_source_files(project_root, max_files)
+    modern_protocols = model_modern_protocols(project_root, max_files=max_files)
     if not files:
-        return empty_route_matrix()
+        empty = empty_route_matrix()
+        empty["modern_protocols"] = modern_protocols
+        return empty
 
     py_files = {rel for rel, _ in files if rel.endswith(".py")}
     raw_routes: list[_RawRoute] = []
@@ -2438,6 +2446,7 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
         "frameworks": frameworks,
         "routes": routes,
         "summary": summary,
+        "modern_protocols": modern_protocols,
     }
 
 
