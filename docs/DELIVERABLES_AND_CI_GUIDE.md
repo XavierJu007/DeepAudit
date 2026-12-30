@@ -1,4 +1,4 @@
-# ShadowLens v26 交付物、报告与 CI/CD 集成指南
+# ShadowLens v27 交付物、报告与 CI/CD 集成指南
 
 本指南面向研发与安全工程团队，覆盖 `shadowlens` CLI、全部 7 种报告/交付物格式、治理抑制生命周期、SARIF 2.1.0 `suppressions`、可达性 SCA / CycloneDX 1.5 VEX，以及 SSRF 安全的出站告警与 PR 行内评审配置。
 
@@ -40,10 +40,10 @@ API 入口：`GET /api/v1/agent-tasks/{task_id}/report?format=<fmt>&locale=zh|en
 | :--- | :--- | :--- |
 | `markdown` | 结构化文字审计报告，便于归档与贴入 Issue/Wiki | [agent_tasks.py](../backend/app/api/v1/endpoints/agent_tasks.py) / [task_markdown_report.py](../backend/app/services/task_markdown_report.py) |
 | `json` | 机器可读的任务摘要、发现列表与元数据 | [agent_tasks.py](../backend/app/api/v1/endpoints/agent_tasks.py) |
-| `html` | **交互式离线 HTML v2**：Light Paper / Obsidian Dark 切换（`sessionStorage` + `prefers-color-scheme`）、SVG 评分环与严重度×维度矩阵、OWASP Top 10 / 质量与性能热点柱图、Reachable SCA 降噪条、P0/P1/P2 修复路线图、粘性目录与多维筛选、Pygments `DiffLexer` 着色补丁、一键复制定位/Patch/cURL/Burp、可折叠抑制附录 | [html_report_generator.py](../backend/app/services/html_report_generator.py) |
-| `pdf` | **WeasyPrint PDF v2（`_PUBLICATION_TEMPLATE`）**：封面（徽章 + SVG 评分环 + KPI）、`target-counter` 自动目录、SVG 矩阵与 OWASP/热点图、Reachable SCA 表格、P0/P1/P2 路线图、`break-inside: avoid` 发现卡片与抑制附录（宿主需具备 glib/pango/cairo，即 `libgobject-2.0-0`） | [report_generator.py](../backend/app/services/report_generator.py) |
+| `html` | **交互式离线 HTML v2**：Light Paper / Obsidian Dark 切换（`sessionStorage` + `prefers-color-scheme`）、SVG 评分环与严重度×维度矩阵、OWASP Top 10 / 质量与性能热点柱图、Reachable SCA 降噪条、P0/P1/P2 修复路线图、粘性目录与多维筛选、验证层级与补丁验证状态徽章（`patch_verified` / `patch_failed` / `patch_apply_error` / `inconclusive`）、Pygments `DiffLexer` 着色补丁、一键复制定位/Patch/cURL/Burp、可折叠抑制附录 | [html_report_generator.py](../backend/app/services/html_report_generator.py) |
+| `pdf` | **WeasyPrint PDF v2（`_PUBLICATION_TEMPLATE`）**：封面（徽章 + SVG 评分环 + KPI）、`target-counter` 自动目录、SVG 矩阵与 OWASP/热点图、Reachable SCA 表格、P0/P1/P2 路线图、`break-inside: avoid` 发现卡片（含补丁验证状态标签）与抑制附录（宿主需具备 glib/pango/cairo，即 `libgobject-2.0-0`） | [report_generator.py](../backend/app/services/report_generator.py) |
 | `slides` | **16:9 离线管理层幻灯片**：默认 5 页（`audit_domain="all"` 且同时含 SCA 与热点数据时 6 页），键盘翻页（`ArrowLeft`/`ArrowRight`/`Space`/`Home`/`End`）、网格总览（`G`/`Esc`）、浅/深主题与 `@page { size: 297mm 167mm; margin: 0; }` 打印样式 | [executive_slide_generator.py](../backend/app/services/executive_slide_generator.py) |
-| `csv` | **UTF-8 BOM 修复跟踪表**（`\xef\xbb\xbf`）：含 `active` 与 `suppressed` 记录、优先级、维度、严重度、CWE/OWASP、验证层级、抑制原因与到期时间 | [deliverable_bundle.py](../backend/app/services/deliverable_bundle.py) |
+| `csv` | **UTF-8 BOM 修复跟踪表**（`\xef\xbb\xbf`）：含 `active` 与 `suppressed` 记录、优先级、维度、严重度、CWE/OWASP、验证层级、抑制原因、到期时间与末尾 `patch_status` 补丁验证状态列 | [deliverable_bundle.py](../backend/app/services/deliverable_bundle.py) |
 | `bundle` | **确定性一键交付 ZIP**（固定时间戳 `(2026, 1, 1, 0, 0, 0)`，含 `SHA-256` 清单） | [deliverable_bundle.py](../backend/app/services/deliverable_bundle.py) |
 
 ### Deliverable ZIP 清单
@@ -54,7 +54,7 @@ API 入口：`GET /api/v1/agent-tasks/{task_id}/report?format=<fmt>&locale=zh|en
 - `04_audit_report.md` — Markdown 审计报告
 - `05_findings.sarif.json` — SARIF 2.1.0（含 `suppressions`）
 - `06_remediation_tracker.csv` — UTF-8 BOM 修复跟踪 CSV
-- `07_fixes.patch` — 合并统一补丁（可选；仅在存在非空修复 diff 时生成）
+- `07_fixes.patch` — 合并统一补丁（可选；仅在存在非空修复 diff 时生成；存在 `patch_verification` 状态时自动附带已验证/未验证统计头部注释与逐条状态标记）
 - `08_sbom.cdx.json` — CycloneDX 1.5 JSON SBOM + VEX（可选；工作区可用时生成）
 - `README.txt` — 包内全部文件说明与 `SHA-256` 校验摘要
 

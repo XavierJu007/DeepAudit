@@ -13,7 +13,9 @@ from typing import Any
 from app.services.audit_engine.audit_domain import normalize_audit_domain
 from app.services.executive_slide_generator import generate_executive_slides
 from app.services.html_report_generator import (
+    _build_patch_verification_index,
     extract_issue_domain,
+    extract_patch_status,
     extract_suppression_info,
     generate_interactive_html_report,
     infer_cwe,
@@ -55,10 +57,12 @@ def build_findings_csv(
     active_findings: Sequence[Mapping[str, Any]],
     *,
     suppressed_findings: Sequence[Mapping[str, Any]] | None = None,
+    repo_stats: Mapping[str, Any] | None = None,
     locale: str = "zh",
 ) -> bytes:
     """Build a UTF-8 BOM CSV remediation tracker with formula-injection neutralization."""
     is_en = is_english_locale(locale)
+    pv_by_id = _build_patch_verification_index(repo_stats)
     headers = (
         [
             "State",
@@ -76,6 +80,7 @@ def build_findings_csv(
             "Suppression Expires",
             "Description",
             "Remediation",
+            "patch_status",
         ]
         if is_en
         else [
@@ -94,6 +99,7 @@ def build_findings_csv(
             "到期时间",
             "描述",
             "修复建议",
+            "patch_status",
         ]
     )
 
@@ -132,6 +138,7 @@ def build_findings_csv(
                     or finding.get("fix_description")
                     or ""
                 ),
+                _neutralize_csv_cell(extract_patch_status(finding, pv_by_id=pv_by_id)),
             ]
         )
 
@@ -167,6 +174,7 @@ def build_findings_csv(
                     or finding.get("fix_description")
                     or ""
                 ),
+                _neutralize_csv_cell(extract_patch_status(finding, pv_by_id=pv_by_id)),
             ]
         )
 
@@ -226,13 +234,40 @@ def _build_markdown_fallback(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _collect_patch_text(active_findings: Sequence[Mapping[str, Any]]) -> str:
-    blocks: list[str] = []
+def _collect_patch_text(
+    active_findings: Sequence[Mapping[str, Any]],
+    repo_stats: Mapping[str, Any] | None = None,
+) -> str:
+    pv_by_id = _build_patch_verification_index(repo_stats)
+    entries: list[tuple[str, str, str]] = []
+    has_patch_status = False
     for f in active_findings:
         raw_patch = f.get("fix_diff") or f.get("fix_code") or ""
-        if isinstance(raw_patch, str) and raw_patch.strip():
-            blocks.append(safe_redact(raw_patch).rstrip())
-    return "\n\n".join(blocks) + ("\n" if blocks else "")
+        if not (isinstance(raw_patch, str) and raw_patch.strip()):
+            continue
+        fid = safe_redact(f.get("finding_id") or f.get("id") or "unknown")
+        status = extract_patch_status(f, pv_by_id=pv_by_id)
+        if status:
+            has_patch_status = True
+        entries.append((fid, status, safe_redact(raw_patch).rstrip()))
+    if not entries:
+        return ""
+    if not has_patch_status:
+        return "\n\n".join(patch for _, _, patch in entries) + "\n"
+    verified_count = sum(1 for _, status, _ in entries if status == "patch_verified")
+    unverified_count = len(entries) - verified_count
+    blocks = []
+    for fid, status, patch in entries:
+        if status == "patch_verified":
+            tag = "verified (patch_verified)"
+        else:
+            tag = f"unverified ({status})" if status else "unverified (not_run)"
+        blocks.append(f"# Finding: {fid} | Patch Status: {tag}\n{patch}")
+    header = (
+        "# ShadowLens Unified Fixes Patch\n"
+        f"# Verified patches: {verified_count} | Unverified patches: {unverified_count}\n"
+    )
+    return header + "\n" + "\n\n".join(blocks) + "\n"
 
 
 def _serialize_json_artifact(doc: str | bytes | Mapping[str, Any]) -> bytes:
@@ -310,10 +345,15 @@ def build_deliverable_zip(
         else export_task_sarif(task_with_project, active_findings, kind="agent")
     )
     csv_bytes = build_findings_csv(
-        active_findings, suppressed_findings=suppressed_seq, locale=locale
+        active_findings,
+        suppressed_findings=suppressed_seq,
+        repo_stats=repo_stats,
+        locale=locale,
     )
     resolved_patch = (
-        safe_redact(patch_text) if patch_text is not None else _collect_patch_text(active_findings)
+        safe_redact(patch_text)
+        if patch_text is not None
+        else _collect_patch_text(active_findings, repo_stats=repo_stats)
     )
 
     entries: list[tuple[str, bytes]] = [

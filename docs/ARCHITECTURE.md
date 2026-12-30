@@ -1,8 +1,8 @@
-# ShadowLens v26 系统架构
+# ShadowLens v27 系统架构
 
 > 引擎调度细节见 [AGENT_AUDIT_ARCHITECTURE.md](AGENT_AUDIT_ARCHITECTURE.md)，CLI / 报告格式 / CI 门禁 / 抑制生命周期与告警配置见 [DELIVERABLES_AND_CI_GUIDE.md](DELIVERABLES_AND_CI_GUIDE.md)。历史全景导读保留于 [SHADOWLENS_ARCHITECTURE_OVERVIEW.md](architecture/SHADOWLENS_ARCHITECTURE_OVERVIEW.md)。
 
-**ShadowLens v26** 基于 FastAPI + React + PostgreSQL/Redis 构建统一的多维度代码审计与 DevSecOps 治理平台，同时支持 `security`、`quality`、`performance` 与 `all` 四种审计域。新任务在数据库标记为 `engine_version="v2"`，v24–v26 **零 Alembic 迁移**（单头 `017_system_settings`，共 18 个迁移文件）。
+**ShadowLens v27** 基于 FastAPI + React + PostgreSQL/Redis 构建统一的多维度代码审计与 DevSecOps 治理平台，同时支持 `security`、`quality`、`performance` 与 `all` 四种审计域。新任务在数据库标记为 `engine_version="v2"`，v24–v27 **零 Alembic 迁移**（单头 `017_system_settings`，共 18 个迁移文件）。
 
 ## 总体架构与数据流
 
@@ -69,13 +69,13 @@ flowchart TD
 
 | 组件 | 核心能力 | 实现入口 |
 | :--- | :--- | :--- |
-| Audit Engine v2 | Phase 0 多维度侦察（`security`/`quality`/`performance`/`all`）、AST `quality_analyzer`（11 规则/7 类）与 `performance_analyzer`（11 规则/6 类）、Micro-repo 快速路径、分层 Critic 合审（`max_batch_size=6` + `_packet` 24KB + `_ReadArtifact` 分页）、非安全/低危 Verifier Fast-Path、Phase 4.5 Docker 隔离实境复现与 GraphQL/WebSocket/gRPC/MCP 协议探针 | [pipeline.py](../backend/app/services/audit_engine/pipeline.py)、[agents/orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
+| Audit Engine v2 | Phase 0 多维度侦察（`security`/`quality`/`performance`/`all`）、AST `quality_analyzer`（11 规则/7 类）与 `performance_analyzer`（11 规则/6 类）、Micro-repo 快速路径、自适应 Dual-Critic 与小仓跨切片合审（`should_use_adaptive_dual_critic` + `batch_across_slices`）、非安全/低危 Verifier Fast-Path、共享实境 HTTP 验证会话（`SharedVerifierAppSession` + cURL/Burp 证据升级 `tier_a_live_verified`）、自动 Red+Blue 补丁验证（`allow_script_red_blue=True`）、Phase 4.5 Docker 隔离实境复现与协议探针 | [pipeline.py](../backend/app/services/audit_engine/pipeline.py)、[agents/orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
 | 规则与离线知识库 | `iac_secrets.py` 45 个规则 ID（35 `iac-*` + 10 `secret-*`，v26 新增 16 条 IaC）、`semantic_rules.py` 64 个 `sem-*` ID（含 C#/.NET 10、GraphQL 5、MCP/LLM/Agent/RAG 10、Rust 2 等；v26 新增 36 条）、`store.py` 14 张 `v26-*` 离线知识卡 | [vuln_db/](../backend/app/services/audit_engine/vuln_db/) |
 | Reachable SCA 与 SBOM VEX | 离线优先解析依赖与源码 AST/import/符号调用，划分 `reachable_confirmed`、`imported_only`、`unreachable_dependency`，导出确定性 CycloneDX 1.5 JSON VEX（`exploitable` / `in_triage` / `not_affected` + `code_not_reachable`） | [reachable_sca.py](../backend/app/services/reachable_sca.py)、[sbom_service.py](../backend/app/services/sbom_service.py) |
 | 3 域即时分析 | `POST /api/v1/scan/instant` 接收 `audit_domain`（`security`/`quality`/`performance`/`all`），并行叠加确定性 AST 规则与 LLM 指导，并将 `audit_domain` 透传给即时报告 PDF | [scan.py](../backend/app/api/v1/endpoints/scan.py) |
 | 治理抑制与全局总览 | 原子 JSON 抑制基线（`false_positive`/`accepted_risk`/`wont_fix` + UTC `expires_at`），实时投影到 `findings`、`diff`、SARIF `suppressions`、报告、`health-trend` 与 `GET /api/v1/projects/overview/governance` | [suppression_store.py](../backend/app/services/suppression_store.py)、[governance.py](../backend/app/api/v1/endpoints/governance.py) |
 | 出站告警与 PR 评审 | 5 类渠道（`feishu`/`dingtalk`/`slack`/`wecom`/`generic`），`validate_outbound_webhook_url` + `build_pinned_public_transport`（DNS 单次解析并固定 IP，屏蔽私网/回环/保留/CGNAT `100.64.0.0/10`）；GitHub/GitLab `suggestion` 行内评审默认 `dry_run=True` 与 `only_new=True`，强制校验 `SHADOWLENS_TRUSTED_PR_API_BASES` | [outbound_notify.py](../backend/app/services/outbound_notify.py)、[pr_review_service.py](../backend/app/services/pr_review_service.py) |
-| 出版级多格式报告 | Markdown、JSON、交互式离线 HTML v2（双主题、SVG 矩阵/评分环、Pygments diff、严格 CSP）、WeasyPrint PDF v2（`_PUBLICATION_TEMPLATE`）、16:9 离线管理层幻灯片（5 页，`all` 域双数据 6 页）、UTF-8 BOM 防公式注入 CSV、确定性 Deliverable ZIP（含 SHA-256 `README.txt`） | [html_report_generator.py](../backend/app/services/html_report_generator.py)、[report_generator.py](../backend/app/services/report_generator.py)、[executive_slide_generator.py](../backend/app/services/executive_slide_generator.py)、[deliverable_bundle.py](../backend/app/services/deliverable_bundle.py) |
+| 出版级多格式报告 | Markdown、JSON、交互式离线 HTML v2（双主题、SVG 矩阵/评分环、Pygments diff、补丁验证徽章、严格 CSP）、WeasyPrint PDF v2（`_PUBLICATION_TEMPLATE` + 补丁验证标签）、16:9 离线管理层幻灯片、UTF-8 BOM 防公式注入 CSV（含 `patch_status` 列）、确定性 Deliverable ZIP（`07_fixes.patch` 标注已验证/未验证补丁及 SHA-256 `README.txt`） | [html_report_generator.py](../backend/app/services/html_report_generator.py)、[report_generator.py](../backend/app/services/report_generator.py)、[executive_slide_generator.py](../backend/app/services/executive_slide_generator.py)、[deliverable_bundle.py](../backend/app/services/deliverable_bundle.py) |
 | 对抗式 BenchmarkLab | `corpus_v26_adversarial.py` 跨 5 语言驱动 7 个真实分析器（`tp=51, fn=0, tn=20, fp=0, f1=1.0`），输出 `BenchmarkRunResponse.v26_adversarial` 与 `delta_vs_prior`；含 8 文件 `build_v26_live_redteam_zip` | [benchmark_lab.py](../backend/app/services/audit_engine/benchmark_lab.py)、[observability_lab.py](../backend/app/api/v1/endpoints/observability_lab.py) |
 
 > **报告端点接线说明**：在基线提交 `785bd90` 上，`GET /api/v1/agent-tasks/{task_id}/report` 已暴露 `markdown`、`json`、`pdf`、`html`；`slides`、`csv`、`bundle` 三个生成服务已就绪于 `backend/app/services/`，正由 Wave 2 报告接线任务统一接入该端点。

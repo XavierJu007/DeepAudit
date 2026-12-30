@@ -1,6 +1,6 @@
-# ShadowLens v26 Agent 审计引擎架构
+# ShadowLens v27 Agent 审计引擎架构
 
-`backend/app/services/audit_engine/` 是 **ShadowLens v26** 的生产多维度审计引擎，数据库标识保持 `engine_version="v2"`（v24–v26 **零 Alembic 迁移**，单头 `017_system_settings`，共 18 个迁移文件）。[pipeline.py](../backend/app/services/audit_engine/pipeline.py) 定义输入、覆盖率与结果契约，`run_standalone_audit` 可脱离数据库运行；API worker 在 [persistence.py](../backend/app/services/audit_engine/persistence.py) 中接入 PostgreSQL、SSE 事件流、检查点与实时基线抑制映射。
+`backend/app/services/audit_engine/` 是 **ShadowLens v27** 的生产多维度审计引擎，数据库标识保持 `engine_version="v2"`（v24–v27 **零 Alembic 迁移**，单头 `017_system_settings`，共 18 个迁移文件）。[pipeline.py](../backend/app/services/audit_engine/pipeline.py) 定义输入、覆盖率与结果契约，`run_standalone_audit` 可脱离数据库运行；API worker 在 [persistence.py](../backend/app/services/audit_engine/persistence.py) 中接入 PostgreSQL、SSE 事件流、检查点与实时基线抑制映射。
 
 ## 端到端多维度流水线
 
@@ -15,10 +15,11 @@ flowchart TD
     P3["Phase 3: Parallel Hunt (RiskWeightedSlicer + 并发分诊)"]
     HG["HardGateValidator (词法 / 行号 / 证据锚定)"]
     P4["Phase 4: 分层 Critic (review_batcher.py, max_batch_size=6)"]
-    P4D["Security Critical/High 隔离 (Dual-Critic 共识)"]
-    P4B["Med/Low/Info 与 Quality/Perf 批量合审 (_packet 24KB)"]
+    P4D["Security 自适应 Dual-Critic (should_use_adaptive_dual_critic)"]
+    P4B["小仓跨切片合审 / Med-Low-Info 与 Quality-Perf 批量 (_packet 24KB)"]
     P45["Phase 4.5: Docker 隔离实境复现 (live_stack_deployer / 协议探针)"]
-    P5["Phase 5: Verifier (Non-Security 与 Low/Info Fast-Path)"]
+    P5["Phase 5: Verifier (SharedVerifierAppSession + 输出限额快交守卫)"]
+    P5P["自动补丁验证 (managed_stack / Red+Blue allow_script_red_blue=True)"]
     P6["Phase 6: 抑制投影 + 多格式出版级报告 (HTML v2 / PDF v2 / Slides / CSV / ZIP)"]
 
     P0 --> P1
@@ -35,7 +36,8 @@ flowchart TD
     P4D --> P45
     P4B --> P5
     P45 --> P5
-    P5 --> P6
+    P5 --> P5P
+    P5P --> P6
 ```
 
 ## Phase 0 多维度侦察与确定性分析器
@@ -58,7 +60,9 @@ flowchart TD
 | :--- | :--- | :--- |
 | Micro-repo Fast-Path（切片合并） | 非安全域（`quality` / `performance`）且文件数 `1..6`：若 **`<= 4` 文件且 `<= 1000` LOC**，`_coalesce_micro_repo` 合并为 **1 个切片**；`5–6` 文件按优先级或均分拆为最多 2 个切片 | [slicer.py](../backend/app/services/audit_engine/agents/slicer.py) |
 | Micro-repo Fast-Path（跳过 Architect） | `audit_domain` 属于 `{"quality", "performance"}`、`indexed_files <= 6` 且无外部 Pack 覆盖 Architect 提示词时，直接记录 `architect_fast_path.reason="micro_repo_non_security"` 并跳过 Architect LLM 调用 | [orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
-| 分层 Critic 批量合审 | `group_findings_for_critic(..., max_batch_size=6)`：`security` 的 `critical`/`high`（或缺失切片/文件键）**强制单条隔离**以保障 Dual-Critic 共识与仲裁；`security` 的 `medium`/`low`/`info` 及 `quality`/`performance` 全严重度按 `slice_id`（回退归一化 `file_path`）批量合审，单批最多 **6 条**；同文件批次串行防互相判重 | [review_batcher.py](../backend/app/services/audit_engine/review_batcher.py)、[orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
+| 分层 Critic 批量合审 | `group_findings_for_critic(..., max_batch_size=6)`：`security` 的 `critical`/`high`（或缺失切片/文件键）隔离为单条；`should_use_adaptive_dual_critic` 对具有确定性 Phase-0 锚点的直达污点 Sink 跳过冗余 Skeptic LLM，而对 Authz/IDOR/业务逻辑/加密/竞态及未锚定高危保留 Dual-Critic；小型安全仓库（`indexed_files<=12` 或 `1..2` 切片）启用 `batch_across_slices=True` 跨切片合并 `medium`/`low`/`info`，大仓保持默认切片隔离 | [review_batcher.py](../backend/app/services/audit_engine/review_batcher.py)、[orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
+| 共享实境 Verifier 会话 | 安全任务在 `PersistentSandbox` 启动时通过 `detect_runnable_http_app` 探测一次轻量 HTTP 应用并启动 `SharedVerifierAppSession`（非致命降级，状态写入 `repo_stats["shared_live_app"]`）；通过任务载荷注入 `SHARED_TARGET_URL`、`framework`、`routes_hint` 与输出限额快交提示（`verifier_output_limit_guard`），经 `build_burp_and_curl_evidence` 输出脱敏 cURL/Burp 证据并将真实 HTTP 复现升级为 `tier_a_live_verified`；沙箱释放与 `finally` 确保 `session.stop()` 执行 | [verifier_live_session.py](../backend/app/services/audit_engine/verifier_live_session.py)、[orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
+| 自动 Red+Blue 补丁验证 | 当未手动配置 `managed_stack` 实境栈时，`_run_auto_patch_verification` 自动对最多 3 条同时具备 `fix_diff` 与可执行 Python/Shell `poc_script` 的 `tier_a_live_verified` / `tier_b_script` 安全发现调用 `auto_verify_top_patches(..., allow_script_red_blue=True)`；结果写入 `repo_stats["patch_verification"]` 与 `verification_artifact["patch_status"]`，并透出至 HTML/PDF/CSV/ZIP 报告 | [patch_auto_verifier.py](../backend/app/services/audit_engine/patch_auto_verifier.py)、[orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
 | `_packet` 内联阈值与溢出分页 | Critic 任务通过 `_packet(batch, max_inline_chars=24000)` 序列化：紧凑 JSON `<= 24,000` 字符时直接内联；超限时落盘为 Artifact 并交给 `_ReadArtifact` 分页读取 | [orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |
 | `_ReadArtifact` 截断续读 | 单次读取上限 `max_inline_chars=6000`、`max_inline_lines=120`；超出时附加 `[truncated after 120 lines at char offset <next_offset>; call read_artifact(...)]` 明确续读提示；越过 EOF 返回 `[end of artifact — offset is at or beyond EOF]` | [context.py](../backend/app/services/audit_engine/runtime/context.py) |
 | 非安全 / 低危 Verifier Fast-Path | `_should_fast_path_verifier` 对 Critic 已裁决为 `accepted`/`downgraded` 的 `quality` / `performance` 发现以及 `security` 的 `low`/`info` 发现跳过动态 Verifier 循环，避免无意义的 PoC 执行 | [orchestrator.py](../backend/app/services/audit_engine/agents/orchestrator.py) |

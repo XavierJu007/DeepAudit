@@ -16,6 +16,7 @@ from markupsafe import Markup
 
 from app.services.audit_engine.audit_domain import normalize_audit_domain
 from app.services.html_report_generator import (
+    _build_patch_verification_index,
     build_compliance_matrix,
     build_domain_severity_matrix,
     build_remediation_roadmap,
@@ -24,6 +25,7 @@ from app.services.html_report_generator import (
     extract_domain_metrics,
     extract_hotspots_data,
     extract_issue_domain,
+    extract_patch_status,
     extract_poc_commands,
     extract_reachable_sca_summary,
     extract_score_value,
@@ -878,6 +880,10 @@ body {
 .finding-title { display: table-cell; font-size: 10pt; font-weight: 700; color: #181715; padding-right: 10px; }
 .finding-sev { display: table-cell; text-align: right; white-space: nowrap; font-size: 7.5pt; font-weight: 700; letter-spacing: 0.06em; vertical-align: top; }
 .sev-color-critical { color: #b42318; }
+.patch-badge { display: inline-block; padding: 0 5px; border-radius: 3px; font-weight: 700; font-size: 7pt; border: 1px solid #767067; color: #4d4840; }
+.patch-verified { color: #15803d; border-color: #15803d; }
+.patch-failed { color: #b42318; border-color: #b42318; }
+.patch-inconclusive { color: #4d4840; border-color: #767067; }
 .sev-color-high { color: #c2410c; }
 .sev-color-medium { color: #a16207; }
 .sev-color-low { color: #1d4ed8; }
@@ -1056,7 +1062,7 @@ body {
                 <div class="finding-sev sev-color-{{ issue.severity }}">[{{ issue.severity_label }}] · {{ issue.priority }}</div>
             </div>
             <div class="finding-meta mono">
-                {{ issue.domain_label }}{% if issue.file_path or issue.line_range %} · {{ issue.file_path }}{% if issue.line_range %}:{{ issue.line_range }}{% endif %}{% endif %}{% if issue.cwe_id and issue.issue_domain == 'security' %} · {{ issue.cwe_id }}{% endif %}{% if issue.verification_tier %} · {{ issue.verification_tier }}{% endif %}{% if issue.status %} · {{ issue.status }}{% endif %}
+                {{ issue.domain_label }}{% if issue.file_path or issue.line_range %} · {{ issue.file_path }}{% if issue.line_range %}:{{ issue.line_range }}{% endif %}{% endif %}{% if issue.cwe_id and issue.issue_domain == 'security' %} · {{ issue.cwe_id }}{% endif %}{% if issue.verification_tier %} · {{ issue.verification_tier }}{% endif %}{% if issue.patch_status %} · <span class="patch-badge patch-{% if issue.patch_status == 'patch_verified' %}verified{% elif issue.patch_status in ['patch_failed', 'patch_apply_error', 'tests_failed', 'patch_tests_failed', 'still_vulnerable'] %}failed{% else %}inconclusive{% endif %}">{{ issue.patch_status }}</span>{% endif %}{% if issue.status %} · {{ issue.status }}{% endif %}
             </div>
             {% if issue.domain_metrics_text %}
             <div class="metrics-line mono"><strong>{{ t('维度指标', 'Domain Metrics') }}:</strong> {{ issue.domain_metrics_text }}</div>
@@ -1269,6 +1275,7 @@ body {
         generated_at = resolve_generated_timestamp(task)
         report_title = domain_display_title(norm_domain, locale, format_kind="pdf")
 
+        pv_by_id = _build_patch_verification_index(stats)
         processed_issues = cls._process_issues(findings)
         for item in processed_issues:
             dom = extract_issue_domain(item)
@@ -1276,6 +1283,7 @@ body {
             item["domain_label"] = domain_label(dom, locale)
             item["priority"] = resolve_finding_priority(item)
             item["verification_tier"] = safe_redact(item.get("verification_tier") or "")
+            item["patch_status"] = extract_patch_status(item, pv_by_id=pv_by_id)
             raw_cwe = infer_cwe(item) if dom == "security" else None
             item["cwe_id"] = raw_cwe or ""
             metrics = extract_domain_metrics(item)

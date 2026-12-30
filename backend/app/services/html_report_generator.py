@@ -612,6 +612,80 @@ def _build_dual_proof_index(repo_stats: Mapping[str, Any] | None) -> dict[str, s
     return index
 
 
+def _build_patch_verification_index(repo_stats: Mapping[str, Any] | None) -> dict[str, str]:
+    if not isinstance(repo_stats, Mapping):
+        return {}
+    pv_map = repo_stats.get("patch_verification")
+    if not isinstance(pv_map, Mapping):
+        return {}
+    index: dict[str, str] = {}
+    for fid, entry in pv_map.items():
+        if not isinstance(fid, str) or not fid.strip():
+            continue
+        raw_status = ""
+        if isinstance(entry, Mapping):
+            raw_status = str(entry.get("patch_status") or "").strip().lower()
+        elif isinstance(entry, str):
+            raw_status = entry.strip().lower()
+        if raw_status:
+            index[fid] = safe_redact(raw_status)
+    return index
+
+
+def extract_patch_status(
+    finding: Mapping[str, Any],
+    repo_stats: Mapping[str, Any] | None = None,
+    *,
+    pv_by_id: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve redacted patch verification status from finding metadata or repo_stats."""
+    direct = finding.get("patch_status")
+    if isinstance(direct, str) and direct.strip():
+        return safe_redact(direct.strip().lower())
+    for container_key in ("finding_metadata", "verification_result"):
+        container = finding.get(container_key)
+        if isinstance(container, Mapping):
+            pv = container.get("patch_verification")
+            if isinstance(pv, Mapping):
+                st = pv.get("patch_status")
+                if isinstance(st, str) and st.strip():
+                    return safe_redact(st.strip().lower())
+    va = finding.get("verification_artifact")
+    if isinstance(va, Mapping):
+        pv = va.get("patch_verification")
+        if (
+            isinstance(pv, Mapping)
+            and isinstance(pv.get("patch_status"), str)
+            and pv["patch_status"].strip()
+        ):
+            return safe_redact(pv["patch_status"].strip().lower())
+        st = va.get("patch_status")
+        if isinstance(st, str) and st.strip():
+            return safe_redact(st.strip().lower())
+    lookup = pv_by_id if pv_by_id is not None else _build_patch_verification_index(repo_stats)
+    if lookup:
+        for id_key in ("id", "finding_id", "candidate_id"):
+            fid = finding.get(id_key)
+            if isinstance(fid, str) and fid in lookup:
+                return lookup[fid]
+    return ""
+
+
+def _patch_status_badge_class(patch_status: str) -> str:
+    st = (patch_status or "").strip().lower()
+    if st == "patch_verified":
+        return "patch-verified"
+    if st in {
+        "patch_failed",
+        "patch_apply_error",
+        "tests_failed",
+        "patch_tests_failed",
+        "still_vulnerable",
+    }:
+        return "patch-failed"
+    return "patch-inconclusive"
+
+
 def build_compliance_matrix(
     findings: Sequence[Mapping[str, Any]],
     *,
@@ -1353,6 +1427,7 @@ def _normalize_finding_record(
     idx: int,
     dp_by_id: Mapping[str, str],
     *,
+    pv_by_id: Mapping[str, str] | None = None,
     locale: str = "zh",
 ) -> dict[str, Any]:
     raw = apply_translation_overlay(dict(raw), locale)
@@ -1396,6 +1471,7 @@ def _normalize_finding_record(
     critic_reasoning = safe_redact(raw.get("critic_reasoning") or "")
     critic_verdict = safe_redact(raw.get("critic_verdict") or "")
     verification_tier = safe_redact(raw.get("verification_tier") or "")
+    patch_status = extract_patch_status(raw, pv_by_id=pv_by_id)
     dp_outcome = _extract_dual_proof_outcome(raw, dp_by_id) or ""
     status = safe_redact(raw.get("status") or "")
     domain_metrics = {
@@ -1445,6 +1521,7 @@ def _normalize_finding_record(
         "critic_verdict": critic_verdict,
         "critic_reasoning": critic_reasoning,
         "verification_tier": verification_tier,
+        "patch_status": patch_status,
         "dual_proof_outcome": dp_outcome,
         "status": status,
         "poc_text": poc_raw,
@@ -1477,6 +1554,12 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
         )
     elif item["verification_tier"] and item["verification_tier"] != "unverified":
         meta_tokens.append(f'<span class="meta-tok mono">{_esc(item["verification_tier"])}</span>')
+    if item["patch_status"]:
+        badge_cls = _patch_status_badge_class(item["patch_status"])
+        meta_tokens.append(
+            f'<span class="meta-tok patch-badge {badge_cls} mono">'
+            f'{_esc(item["patch_status"])}</span>'
+        )
     if item["critic_verdict"]:
         meta_tokens.append(f'<span class="meta-tok mono">{_esc(item["critic_verdict"])}</span>')
     if item["status"]:
@@ -1635,10 +1718,12 @@ def generate_interactive_html_report(
     if not isinstance(stats, Mapping):
         stats = {}
     dp_by_id = _build_dual_proof_index(stats)
+    pv_by_id = _build_patch_verification_index(stats)
     matrix = build_compliance_matrix(findings, repo_stats=stats)
 
     normalized = [
-        _normalize_finding_record(f, idx, dp_by_id, locale=locale) for idx, f in enumerate(findings)
+        _normalize_finding_record(f, idx, dp_by_id, pv_by_id=pv_by_id, locale=locale)
+        for idx, f in enumerate(findings)
     ]
     normalized.sort(key=lambda item: (_SEVERITY_RANK.get(item["severity"], 9), item["index"]))
     for new_idx, item in enumerate(normalized):
@@ -2216,6 +2301,10 @@ body {{
 .sev-low {{ color: var(--low); }}
 .sev-info {{ color: var(--info); }}
 .verified-text {{ color: var(--verified); font-weight: 700; }}
+.patch-badge {{ padding: 1px 6px; border-radius: 3px; font-weight: 600; font-size: 11px; }}
+.patch-verified {{ color: var(--verified); border: 1px solid var(--verified); }}
+.patch-failed {{ color: #b42318; border: 1px solid #b42318; }}
+.patch-inconclusive {{ color: var(--ink-secondary); border: 1px solid var(--rule); }}
 .finding-body {{ padding: 6px 0 18px; }}
 .action-bar {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }}
 .detail-block {{ margin-top: 14px; }}
@@ -2573,6 +2662,7 @@ __all__ = [
     "extract_domain_metrics",
     "extract_hotspots_data",
     "extract_issue_domain",
+    "extract_patch_status",
     "extract_poc_commands",
     "extract_reachable_sca_summary",
     "extract_score_value",
