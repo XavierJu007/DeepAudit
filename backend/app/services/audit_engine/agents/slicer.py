@@ -114,10 +114,24 @@ def _small(item: AuditSlice, max_files: int) -> bool:
     return len(item.target_files) <= max_files and len(item.signal_ids) < 12
 
 
-def _merge(left: AuditSlice, right: AuditSlice, directory: PurePosixPath) -> AuditSlice:
+def _domain_slice_label(audit_domain: str) -> str | None:
+    if audit_domain == "quality":
+        return "Code quality review"
+    if audit_domain == "performance":
+        return "Performance review"
+    return None
+
+
+def _merge(
+    left: AuditSlice,
+    right: AuditSlice,
+    directory: PurePosixPath,
+    *,
+    audit_domain: str = "security",
+) -> AuditSlice:
     files = sorted(left.target_files + right.target_files)
     kind = left.slice_type if left.slice_type == right.slice_type else "entrypoint_module"
-    label = {
+    label = _domain_slice_label(audit_domain) or {
         "sast_cluster": "SAST review",
         "sink_family": "Related sinks",
         "entrypoint_module": "Module review",
@@ -133,7 +147,12 @@ def _merge(left: AuditSlice, right: AuditSlice, directory: PurePosixPath) -> Aud
     )
 
 
-def _coalesce(slices: list[AuditSlice], *, mixed: bool = False) -> list[AuditSlice]:
+def _coalesce(
+    slices: list[AuditSlice],
+    *,
+    mixed: bool = False,
+    audit_domain: str = "security",
+) -> list[AuditSlice]:
     """Pack siblings first. Only partially filled groups travel up to the next ancestor."""
     by_directory = defaultdict(list)
     directories = set()
@@ -171,7 +190,7 @@ def _coalesce(slices: list[AuditSlice], *, mixed: bool = False) -> list[AuditSli
                     _, other = buckets[key].popleft()
                     if not buckets[key]:
                         del buckets[key]
-                    item = _merge(other, item, directory)
+                    item = _merge(other, item, directory, audit_domain=audit_domain)
             if (
                 len(item.target_files) >= FILES_PER_SLICE
                 or len(item.signal_ids) > MAX_SIGNALS_PER_SLICE
@@ -776,6 +795,59 @@ class RiskWeightedSlicer:
                 -max((risk[p].risk_score for p in item.target_files if p in risk), default=0),
             )
 
+        domain_label = _domain_slice_label(effective_domain)
+
+        def _coalesce_micro_repo(items: list[AuditSlice]) -> list[AuditSlice]:
+            if not domain_label or not items:
+                return items
+            file_priority: dict[str, str] = {}
+            ordered_files: list[str] = []
+            for item in sorted(items, key=lambda s: (*order(s), s.slice_id)):
+                for path in sorted(item.target_files):
+                    if path not in file_priority:
+                        file_priority[path] = item.priority
+                        ordered_files.append(path)
+                    else:
+                        file_priority[path] = min(file_priority[path], item.priority)
+            if not (1 <= len(ordered_files) <= 6):
+                return items
+            by_priority: dict[str, list[str]] = defaultdict(list)
+            for path in ordered_files:
+                by_priority[file_priority[path]].append(path)
+            chunk_groups: list[tuple[str, list[str]]] = []
+            if len(by_priority) == 1:
+                only_prio, only_files = next(iter(by_priority.items()))
+                if len(only_files) <= 4:
+                    chunk_groups.append((only_prio, sorted(only_files)))
+                else:
+                    mid = (len(only_files) + 1) // 2
+                    chunk_groups.append((only_prio, sorted(only_files[:mid])))
+                    chunk_groups.append((only_prio, sorted(only_files[mid:])))
+            elif len(by_priority) == 2:
+                for prio in sorted(by_priority):
+                    chunk_groups.append((prio, sorted(by_priority[prio])))
+            else:
+                sorted_prios = sorted(by_priority)
+                chunk_groups.append((sorted_prios[0], sorted(by_priority[sorted_prios[0]])))
+                rest_files = [p for prio in sorted_prios[1:] for p in by_priority[prio]]
+                chunk_groups.append((sorted_prios[1], sorted(rest_files)))
+            coalesced: list[AuditSlice] = []
+            for prio, chunk in chunk_groups:
+                dirs = sorted({_module(p) for p in chunk})
+                dir_label = dirs[0] if len(dirs) == 1 else f"{dirs[0]} (+{len(dirs) - 1})"
+                coalesced.append(
+                    AuditSlice(
+                        slice_id=_key("micro", effective_domain, prio, *chunk),
+                        slice_type="entrypoint_module",
+                        title=f"{domain_label}: {dir_label}",
+                        priority=prio,
+                        target_files=chunk,
+                        signal_ids=sorted({s for p in chunk for s in by_file[p]}),
+                        entry_points=sorted({e for p in chunk for e in entries[p]}),
+                    )
+                )
+            return coalesced
+
         # Quick profile packs all in-scope non-test source files into compact <=6-file slices,
         # prioritizing P0/P1 recon files first for fast single-pass line-by-line review.
         if self.audit_profile == "quick" and recon_model is not None:
@@ -827,7 +899,11 @@ class RiskWeightedSlicer:
                         AuditSlice(
                             slice_id=_key("quick", rank, kind, *chunk),
                             slice_type=kind,
-                            title=f"Quick review: {label}",
+                            title=(
+                                f"{domain_label}: {label}"
+                                if domain_label
+                                else f"Quick review: {label}"
+                            ),
                             priority=rank,
                             target_files=sorted(chunk),
                             signal_ids=sigs,
@@ -835,6 +911,8 @@ class RiskWeightedSlicer:
                         )
                     )
 
+            if domain_label and not proposed:
+                quick_slices = _coalesce_micro_repo(quick_slices)
             used_ids = set()
             for item in quick_slices:
                 while item.slice_id in used_ids:
@@ -852,13 +930,22 @@ class RiskWeightedSlicer:
             for chunk in _chunks(
                 sorted(members, key=lambda p: (ranks[p], -severity[p], p)), by_file
             ):
-                add("sast_cluster", f"{family} in {directory}", chunk, min(ranks[p] for p in chunk))
+                add(
+                    "sast_cluster",
+                    f"{domain_label}: {directory}"
+                    if domain_label
+                    else f"{family} in {directory}",
+                    chunk,
+                    min(ranks[p] for p in chunk),
+                )
         for directory, paths in sorted(entry_groups.items()):
             for chunk in _chunks(sorted(paths), by_file):
                 high = any(p in risk and risk[p].risk_score >= 0.48 for p in chunk)
                 add(
                     "entrypoint_module",
-                    f"Entrypoints in {directory}",
+                    f"{domain_label}: {directory}"
+                    if domain_label
+                    else f"Entrypoints in {directory}",
                     chunk,
                     "P0" if high else "P1",
                 )
@@ -878,7 +965,14 @@ class RiskWeightedSlicer:
         for (directory, family), paths in sorted(sinks.items()):
             for chunk in _chunks(sorted(paths, key=lambda p: (-risk[p].risk_score, p)), by_file):
                 high = any(risk[p].risk_score >= 0.24 for p in chunk)
-                add("sink_family", f"{family} in {directory}", chunk, "P1" if high else "P2")
+                add(
+                    "sink_family",
+                    f"{domain_label}: {directory}"
+                    if domain_label
+                    else f"{family} in {directory}",
+                    chunk,
+                    "P1" if high else "P2",
+                )
 
         if recon_model is not None:
             planned = {p for item in candidates for p in item.target_files}
@@ -891,7 +985,12 @@ class RiskWeightedSlicer:
                     grouped[_module(path)].append(path)
                 for directory, paths in sorted(grouped.items()):
                     for chunk in _chunks(paths, by_file):
-                        add("entrypoint_module", f"{label}: {directory}", chunk, rank)
+                        add(
+                            "entrypoint_module",
+                            f"{domain_label or label}: {directory}",
+                            chunk,
+                            rank,
+                        )
                         planned.update(chunk)
 
         if truth_files:
@@ -912,7 +1011,12 @@ class RiskWeightedSlicer:
                 remaining[_module(path)].append(path)
             for directory, paths in remaining.items():
                 for chunk in _chunks(paths, by_file):
-                    add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
+                    add(
+                        "entrypoint_module",
+                        f"{domain_label or 'Module review'}: {directory}",
+                        chunk,
+                        "P2",
+                    )
 
         # In deep/ensemble mode with recon enabled, append P2 slices for every remaining non-test source file.
         if self.audit_profile in {"deep", "ensemble"} and recon_model is not None:
@@ -924,7 +1028,12 @@ class RiskWeightedSlicer:
                 remaining[_module(path)].append(path)
             for directory, paths in sorted(remaining.items()):
                 for chunk in _chunks(paths, by_file):
-                    add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
+                    add(
+                        "entrypoint_module",
+                        f"{domain_label or 'Module review'}: {directory}",
+                        chunk,
+                        "P2",
+                    )
 
         # Reserve architect assignments first, then multi-hop call_chain and Wave 14B slices
         # (kept intact and never coalesced), then deterministic slices for remaining unowned files.
@@ -960,9 +1069,19 @@ class RiskWeightedSlicer:
             call_chain_slices
             + wave14b_slices
             + architect
-            + _coalesce(_coalesce(surface_det), mixed=True)
-            + _coalesce(_coalesce(utility_det), mixed=True)
+            + _coalesce(
+                _coalesce(surface_det, audit_domain=effective_domain),
+                mixed=True,
+                audit_domain=effective_domain,
+            )
+            + _coalesce(
+                _coalesce(utility_det, audit_domain=effective_domain),
+                mixed=True,
+                audit_domain=effective_domain,
+            )
         )
+        if domain_label and not architect:
+            result = _coalesce_micro_repo(result)
         used_ids = set()
         for item in result:
             while item.slice_id in used_ids:
