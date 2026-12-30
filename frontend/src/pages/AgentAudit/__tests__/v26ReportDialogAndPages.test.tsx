@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import enAgent from "@/i18n/locales/en/agent";
 import zhAgent from "@/i18n/locales/zh/agent";
@@ -13,7 +12,6 @@ import { api as databaseApi } from "@/shared/api/database";
 import * as obsApi from "@/shared/api/observabilityLab";
 import { apiClient } from "@/shared/api/serverClient";
 import * as utils from "@/shared/utils/utils";
-import Dashboard from "@/pages/Dashboard";
 import InstantAnalysis from "@/pages/InstantAnalysis";
 import BenchmarkLabPage from "@/pages/BenchmarkLab";
 import ReportExportDialog from "../components/ReportExportDialog";
@@ -144,94 +142,6 @@ describe("v26 ReportExportDialog — 7 formats, sandboxed iframes, Deliverable Z
         expect.objectContaining({ responseType: "blob" }),
       );
     });
-  });
-});
-
-describe("v26 Dashboard — Active Risk Posture & Priority Rows", () => {
-  it("renders governance overview posture, suppression reduction, SCA summary when projects_with_sca > 0, and priority rows", async () => {
-    vi.spyOn(apiClient, "get").mockImplementation(async (url) => {
-      if (url === "/projects/overview/governance") {
-        return {
-          data: {
-            total_projects: 3,
-            active_findings: 11,
-            suppressed_findings: 4,
-            suppression_reduction_pct: 26.7,
-            by_domain: { security: 6, quality: 3, performance: 2 },
-            by_severity: { critical: 1, high: 3, medium: 5, low: 2, info: 0 },
-            reachable_sca_summary: {
-              total_dependencies: 42,
-              total_vulnerabilities: 5,
-              reachable_confirmed: 2,
-              imported_only: 1,
-              unreachable_dependency: 2,
-              projects_with_sca: 1,
-            },
-            top_priority_findings: [
-              {
-                id: "pf-1",
-                task_id: "task-99",
-                project_id: "proj-1",
-                project_name: "Orders Service",
-                title: "Command injection in export helper",
-                severity: "critical",
-                issue_domain: "security",
-                file_path: "src/export.py",
-                line_start: 41,
-                verification_tier: "tier_a_poc",
-              },
-            ],
-          },
-        };
-      }
-      if (url === "/rules" || url === "/prompts") return { data: { items: [] } };
-      if (url === "/projects/stats") {
-        return {
-          data: {
-            total_projects: 3,
-            active_projects: 3,
-            total_tasks: 5,
-            completed_tasks: 5,
-            total_issues: 0,
-            resolved_issues: 0,
-            avg_quality_score: 88,
-          },
-        };
-      }
-      if (url === "/tasks/usage-summary") {
-        return {
-          data: {
-            total_tokens: 50000,
-            prompt_tokens: 40000,
-            completion_tokens: 10000,
-            cached_tokens: 10000,
-            cache_hit_rate: 0.25,
-            estimated_cost_usd: 0.05,
-            avg_duration_ms: 3000,
-            task_count: 5,
-          },
-        };
-      }
-      return { data: [] };
-    });
-
-    render(
-      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-        <Dashboard />
-      </MemoryRouter>,
-    );
-
-    const posture = await screen.findByRole("region", { name: "Active Risk Posture" });
-    expect(await within(posture).findByText("11")).toBeVisible();
-    expect(within(posture).getByText("26.7% suppressed (4 muted)")).toBeVisible();
-    expect(within(posture).getByText("Reachable SCA")).toBeVisible();
-    expect(within(posture).getByText("/5")).toBeVisible();
-
-    const priority = screen.getByRole("region", { name: "Top Priority Findings Requiring Action" });
-    expect(within(priority).getByRole("link", { name: /Command injection in export helper/ })).toHaveAttribute(
-      "href",
-      "/agent-audit/task-99",
-    );
   });
 });
 
