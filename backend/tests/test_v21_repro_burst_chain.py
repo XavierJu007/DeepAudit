@@ -768,3 +768,50 @@ async def test_chat_completion_failover_on_transient_exhaustion_only(
     assert repro.evidence_summary == "Fallback model answered cleanly"
     assert len(primary_exhaust.calls) == 4
     assert len(fallback_verdict.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_blind_http_burst_delegates_to_barrier_burst_transport() -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _BarrierStack(_FakeManagedStack):
+        async def probe_http_burst(
+            self,
+            method: str,
+            path: str,
+            *,
+            concurrency: int = 5,
+            headers: dict[str, str] | None = None,
+            params: dict[str, Any] | None = None,
+            body: Any = None,
+            cookies: dict[str, str] | None = None,
+            timeout: float = 10.0,
+        ) -> list[dict[str, Any]]:
+            calls.append({"method": method, "path": path, "concurrency": concurrency})
+            return [
+                {
+                    "status_code": 200,
+                    "headers": {},
+                    "set_cookies": [],
+                    "body_preview": '{"redeemed": true}',
+                    "duration_ms": 12,
+                    "error": None,
+                }
+                for _ in range(concurrency)
+            ]
+
+    stack = _BarrierStack()
+    transport = ManagedStackHttpTransport(stack)  # type: ignore[arg-type]
+    summary = await execute_blind_http_burst(
+        transport, method="POST", path="/api/coupon/redeem", concurrency=6
+    )
+    assert len(calls) == 1
+    assert calls[0] == {"method": "POST", "path": "/api/coupon/redeem", "concurrency": 6}
+    assert stack.requests == []
+    assert summary["success_count"] == 6
+
+    blocked = await execute_blind_http_burst(
+        transport, method="DELETE", path="/api/coupon/redeem", concurrency=4
+    )
+    assert blocked.get("error")
+    assert len(calls) == 1

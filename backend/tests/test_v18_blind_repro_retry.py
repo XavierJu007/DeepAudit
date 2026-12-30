@@ -197,7 +197,7 @@ async def test_retry_recovers_500_then_502_with_backoff_and_redacted_logs(
     )
     assert result == {"content": "ok"}
     assert len(llm.calls) == 3
-    assert fake_sleep == [1.5, 3.0]
+    assert fake_sleep == [2.0, 4.0]
     assert [c["temperature"] for c in llm.calls] == [0.0, 0.0, 0.0]
     assert "TOP_SECRET_PROMPT_MARKER" not in caplog.text
     assert len(caplog.records) == 2
@@ -248,7 +248,7 @@ async def test_retry_context_poisoning_bumps_temperature(fake_sleep: list[float]
     )
     assert result == {"content": "recovered"}
     assert [c["temperature"] for c in llm.calls] == [0.0, 0.15, 0.3]
-    assert fake_sleep == [1.5, 3.0]
+    assert fake_sleep == [2.0, 4.0]
 
 
 @pytest.mark.asyncio
@@ -263,7 +263,7 @@ async def test_retry_omits_tools_kwarg_when_none(fake_sleep: list[float]) -> Non
     )
     assert result == {"content": "ok"}
     assert len(llm.calls) == 2
-    assert fake_sleep == [1.5]
+    assert fake_sleep == [2.0]
 
 
 @pytest.mark.asyncio
@@ -299,11 +299,12 @@ async def test_run_single_blind_attempt_retries_and_falls_back_to_env_error(
     assert missing == ["exact route"]
     assert transcript == []
     assert len(llm_recover.calls) == 3
-    assert fake_sleep == [1.5, 3.0]
+    assert fake_sleep == [2.0, 4.0]
 
     fake_sleep.clear()
     llm_exhaust = _SequenceLLM(
         [
+            RuntimeError("API服务异常 (502)"),
             RuntimeError("API服务异常 (502)"),
             RuntimeError("API服务异常 (502)"),
             RuntimeError("API服务异常 (502)"),
@@ -322,8 +323,8 @@ async def test_run_single_blind_attempt_retries_and_falls_back_to_env_error(
     assert missing == []
     assert reason is None
     assert transcript == []
-    assert len(llm_exhaust.calls) == 3
-    assert fake_sleep == [1.5, 3.0]
+    assert len(llm_exhaust.calls) == 4
+    assert fake_sleep == [2.0, 4.0, 8.0]
 
 
 @pytest.mark.asyncio
@@ -362,7 +363,7 @@ async def test_enrich_finding_report_retries_transient_502_without_tools(
         "expected_observation": "HTTP 200 with session",
     }
     assert len(llm_ok.calls) == 2
-    assert fake_sleep == [1.5]
+    assert fake_sleep == [2.0]
 
     fake_sleep.clear()
     llm_fail = _StrictNoToolsLLM(
@@ -370,8 +371,9 @@ async def test_enrich_finding_report_retries_transient_502_without_tools(
             RuntimeError("API服务异常 (502)"),
             RuntimeError("API服务异常 (502)"),
             RuntimeError("API服务异常 (502)"),
+            RuntimeError("API服务异常 (502)"),
         ]
     )
     assert await enrich_finding_report_for_repro(finding, tmp_path, llm_fail) == {}
-    assert len(llm_fail.calls) == 3
-    assert fake_sleep == [1.5, 3.0]
+    assert len(llm_fail.calls) == 4
+    assert fake_sleep == [2.0, 4.0, 8.0]

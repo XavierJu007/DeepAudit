@@ -8,6 +8,7 @@ import os
 import posixpath
 import re
 import statistics
+import urllib.parse
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
@@ -20,6 +21,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any, Literal
 
+import httpx
 from docker.errors import DockerException
 
 from app.services.llm import LLMService
@@ -48,6 +50,7 @@ from ..blind_reproducer import (
     ExternalStagingHttpTransport,
     ManagedStackHttpTransport,
     apply_blind_repro_to_candidate,
+    build_direct_pass_repro_result,
     deserialize_live_verification_from_storage,
     run_blind_reproduction_for_finding,
     run_composite_chain_live_verification,
@@ -96,6 +99,7 @@ from ..intelligence.backends import ProjectTaintSpec, TaintBackendResult, create
 from ..intelligence.hybrid_joern import run_hybrid_joern_enrichment
 from ..live_authz_prober import (
     MultiRoleSessionJar,
+    extract_confirmed_authz_direct_pass,
     probe_live_authz_matrix,
     provision_multirole_sessions,
 )
@@ -121,10 +125,17 @@ from ..poc_template_synthesizer import (
     synthesize_static_verification_template,
 )
 from ..project_security_memory import ProjectSecurityMemory
+from ..protocol_probes import (
+    probe_graphql_live,
+    probe_grpc_reflection_live,
+    probe_mcp_sandbox_live,
+    probe_websocket_live,
+)
 from ..reachable_sca import analyze_gadget_reachability
 from ..recon_model import build_recon_model, format_recon_prompt_context
 from ..review_batcher import group_findings_for_critic
 from ..route_matrix import extract_route_matrix
+from ..rule_distiller import distill_repro_failure_lessons, load_repro_lessons
 from ..runtime import (
     AgentConfig,
     AgentRunner,
@@ -178,6 +189,263 @@ _REACHABILITY_RANK = {
     "internal_unproven": 1,
     "external_proven": 2,
 }
+
+
+def _project_repro_lessons_path(project_id: Any) -> Path:
+    configured = (
+        os.getenv("SHADOWLENS_PROJECT_MEMORY_DIR", "").strip()
+        or os.getenv("SHADOWLENS_SEMANTIC_CACHE_DIR", "").strip()
+    )
+    base = Path(configured) if configured else (Path(__file__).resolve().parents[5] / "data")
+    if project_id:
+        safe_key = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(project_id))[:80].strip("._") or "default"
+        return base / "repro_lessons" / f"{safe_key}.json"
+    return base / "repro_lessons.json"
+
+
+def _append_repro_lesson_hints(
+    runtime_notes: str | None,
+    lessons: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = 3,
+) -> str | None:
+    if not lessons:
+        return runtime_notes
+    hints: list[str] = []
+    for item in lessons[: max(1, limit)]:
+        cat = str(item.get("failure_category") or "repro_note")
+        pre = "; ".join(str(x) for x in (item.get("static_prechecks") or ())[:1])
+        poc = "; ".join(str(x) for x in (item.get("poc_template_hints") or ())[:1])
+        part = " | ".join(x for x in (cat, pre, poc) if x)
+        if part:
+            hints.append(redact_secrets(part)[:220])
+    if not hints:
+        return runtime_notes
+    block = "Prior repro failure hints:\n- " + "\n- ".join(hints)
+    return f"{runtime_notes}\n\n{block}" if runtime_notes else block
+
+
+def _llm_endpoint_identity(llm: Any) -> tuple[str, str, str] | None:
+    cfg = getattr(llm, "config", None) or getattr(llm, "_config", None)
+    if cfg is None:
+        return None
+    provider = str(getattr(cfg, "provider", "") or getattr(cfg, "llm_provider", "") or "").lower()
+    model = str(getattr(cfg, "model", "") or getattr(cfg, "llm_model", "") or "").lower()
+    base_url = str(getattr(cfg, "base_url", "") or getattr(cfg, "llm_base_url", "") or "").rstrip(
+        "/"
+    )
+    if not (provider or model or base_url):
+        return None
+    return (provider, model, base_url)
+
+
+def _resolve_fallback_repro_llm(config: Any, gateway: Any, *, primary_llm: Any) -> Any | None:
+    explicit = getattr(config, "fallback_reproducer_llm", None)
+    if explicit is not None and explicit is not primary_llm:
+        return explicit
+    primary_id = _llm_endpoint_identity(primary_llm)
+    if gateway is None or not callable(getattr(gateway, "for_role", None)):
+        return None
+    for role in (ModelRole.CRITIC, ModelRole.HUNTER):
+        try:
+            candidate = gateway.for_role(role)
+        except Exception:
+            continue
+        if candidate is None or candidate is primary_llm:
+            continue
+        cand_id = _llm_endpoint_identity(candidate)
+        if primary_id is None or (cand_id is not None and cand_id != primary_id):
+            return candidate
+    return None
+
+
+def _index_direct_pass_evidence(
+    probe_report: Mapping[str, Any] | None,
+    eligible: Sequence[Any],
+) -> dict[str, Mapping[str, Any]]:
+    records = extract_confirmed_authz_direct_pass(probe_report, findings=eligible)
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for rec in records:
+        for fid in rec.get("matched_finding_ids") or ():
+            fid_str = str(fid)
+            if fid_str and fid_str not in indexed:
+                indexed[fid_str] = rec
+    return indexed
+
+
+class _LoopBoundRepairLLM:
+    """Thread-safe sync adapter bridging async LLMService calls into asyncio.to_thread."""
+
+    def __init__(self, llm_service: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self._llm = llm_service
+        self._loop = loop
+
+    def chat_completion(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+        call_fn = getattr(self._llm, "chat_completion", None) or getattr(
+            self._llm, "chat_completion_raw", None
+        )
+        if not callable(call_fn):
+            raise RuntimeError("Repair LLM does not expose chat_completion")
+        result = call_fn(messages, **kwargs)
+        if inspect.isawaitable(result):
+            return asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=120)
+        return result
+
+
+class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
+    """Bridge ManagedStackHttpTransport.probe_http() into httpx.AsyncBaseTransport."""
+
+    def __init__(self, transport: Any) -> None:
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("ascii", errors="replace") or "/"
+        body: Any = None
+        if request.content:
+            raw = request.content.decode("utf-8", errors="replace")
+            ctype = request.headers.get("content-type", "").lower()
+            if "json" in ctype:
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = raw
+            else:
+                body = raw
+        resp = await self._transport.probe_http(
+            method=request.method,
+            path=path,
+            headers=dict(request.headers),
+            body=body,
+            timeout=10.0,
+        )
+        status = int(resp.get("status_code") or 0)
+        err = resp.get("error")
+        if status <= 0 or (err and status == 0):
+            raise httpx.ConnectError(str(err or "Managed stack probe failed"), request=request)
+        raw_headers = resp.get("headers") or {}
+        headers = {
+            str(k): str(v)
+            for k, v in raw_headers.items()
+            if str(k).lower() not in {"content-length", "content-encoding", "transfer-encoding"}
+        }
+        payload = resp.get("body")
+        if payload is None:
+            payload = resp.get("body_preview") or ""
+        return httpx.Response(
+            status_code=status,
+            headers=headers,
+            content=str(payload).encode("utf-8"),
+            request=request,
+        )
+
+
+async def _run_modern_protocol_live_probes(
+    project_root: Path,
+    raw_route_matrix: Mapping[str, Any] | None,
+    transport: Any,
+    *,
+    mode: str,
+) -> dict[str, Any] | None:
+    mp = (raw_route_matrix or {}).get("modern_protocols")
+    if not isinstance(mp, Mapping):
+        return None
+    gql = mp.get("graphql") if isinstance(mp.get("graphql"), Mapping) else {}
+    ws = mp.get("websocket") if isinstance(mp.get("websocket"), Mapping) else {}
+    grpc = mp.get("grpc") if isinstance(mp.get("grpc"), Mapping) else {}
+    ai_mcp = mp.get("ai_mcp") if isinstance(mp.get("ai_mcp"), Mapping) else {}
+    has_gql = bool(gql.get("schemas") or gql.get("resolvers"))
+    has_ws = bool(ws.get("endpoints"))
+    has_grpc = bool(grpc.get("services") or grpc.get("servers"))
+    has_mcp = bool(ai_mcp.get("mcp_servers"))
+    if not (has_gql or has_ws or has_grpc or has_mcp):
+        return None
+
+    base_url = str(getattr(transport, "base_url", "") or "").strip()
+    parsed = urllib.parse.urlsplit(base_url)
+    host_reachable = mode == "external_staging" or parsed.hostname in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
+    report: dict[str, Any] = {
+        "graphql": [],
+        "websocket": [],
+        "grpc": None,
+        "mcp_sandbox": None,
+    }
+
+    if has_gql and base_url:
+        gql_paths: list[str] = []
+        for route in (raw_route_matrix or {}).get("routes") or ():
+            rpath = str((route or {}).get("path") or "") if isinstance(route, Mapping) else ""
+            if rpath.startswith("/") and "graphql" in rpath.lower() and rpath not in gql_paths:
+                gql_paths.append(rpath)
+        if not gql_paths:
+            gql_paths = ["/graphql"]
+        hx_transport = (
+            _ManagedToHttpxTransport(transport)
+            if isinstance(transport, ManagedStackHttpTransport)
+            else None
+        )
+        for ep in gql_paths[:2]:
+            try:
+                report["graphql"].append(
+                    await probe_graphql_live(
+                        base_url,
+                        endpoint=ep,
+                        transport=hx_transport,
+                        timeout_s=10.0,
+                    )
+                )
+            except Exception as exc:
+                report["graphql"].append(
+                    {"endpoint": ep, "error": redact_secrets(str(exc))[:200]}
+                )
+
+    if has_ws and host_reachable and parsed.hostname:
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        port = parsed.port or (443 if ws_scheme == "wss" else 80)
+        ws_paths: list[str] = []
+        for item in ws.get("endpoints") or ():
+            target = str(item.get("target") or "") if isinstance(item, Mapping) else ""
+            if target.startswith("/") and target not in ws_paths:
+                ws_paths.append(target)
+        if not ws_paths:
+            ws_paths = ["/ws"]
+        for path in ws_paths[:2]:
+            ws_url = f"{ws_scheme}://{parsed.hostname}:{port}{path}"
+            try:
+                report["websocket"].append(await probe_websocket_live(ws_url, timeout_s=8.0))
+            except Exception as exc:
+                report["websocket"].append(
+                    {"ws_url": ws_url, "error": redact_secrets(str(exc))[:200]}
+                )
+
+    if has_grpc and host_reachable and parsed.hostname and parsed.port:
+        try:
+            report["grpc"] = await probe_grpc_reflection_live(
+                parsed.hostname, parsed.port, timeout_s=8.0
+            )
+        except Exception as exc:
+            report["grpc"] = {"error": redact_secrets(str(exc))[:200]}
+
+    if has_mcp and mode == "managed_stack":
+        servers = [s for s in (ai_mcp.get("mcp_servers") or ()) if isinstance(s, Mapping)]
+        if len(servers) == 1:
+            rel_entry = str(servers[0].get("file_path") or "").strip()
+            if rel_entry.endswith(".py") and not rel_entry.startswith("/") and ".." not in rel_entry:
+                try:
+                    report["mcp_sandbox"] = await probe_mcp_sandbox_live(
+                        project_root,
+                        ["python3", rel_entry],
+                        transport_mode="stdio",
+                        image=os.getenv("SHADOWLENS_MCP_PROBE_IMAGE", "python:3.12-slim-bookworm"),
+                        timeout_s=15.0,
+                    )
+                except Exception as exc:
+                    report["mcp_sandbox"] = {"error": redact_secrets(str(exc))[:200]}
+
+    return report
 _STATIC_TIERS = frozenset({"tier_c_static", "unverified"})
 _DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
@@ -6000,11 +6268,13 @@ class AuditOrchestrator:
             "mode": live_cfg.mode,
             "attempted": 0,
             "live_reproduced": 0,
+            "direct_pass_confirmed": 0,
             "unreproducible_likely_fp": 0,
             "report_incomplete": 0,
             "env_error": 0,
             "skipped": 0,
             "enriched_retries": 0,
+            "distilled_lessons": 0,
             "error": None,
         }
         if not eligible:
@@ -6015,6 +6285,16 @@ class AuditOrchestrator:
             ModelRole.VERIFIER
         )
         self._repro_llm = repro_llm
+        fallback_repro_llm = _resolve_fallback_repro_llm(
+            self.config, getattr(self, "gateway", None), primary_llm=repro_llm
+        )
+        lessons_path = _project_repro_lessons_path(getattr(self.config, "project_id", None))
+        prior_lessons: list[dict[str, Any]] = []
+        try:
+            prior_lessons = load_repro_lessons(lessons_path)
+        except Exception as exc:
+            await self._warn(redact_secrets(f"Prior repro lessons load skipped: {exc}"))
+        collected_repro_records: list[dict[str, Any]] = []
 
         async def _persist_candidate(cand: CandidateFinding) -> None:
             async with self.board._lock:
@@ -6045,7 +6325,9 @@ class AuditOrchestrator:
             runtime_credentials: dict[str, str] | None = None,
             runtime_notes: str | None = None,
             sessions: Any = None,
+            direct_pass_by_id: Mapping[str, Mapping[str, Any]] | None = None,
         ) -> None:
+            effective_notes = _append_repro_lesson_hints(runtime_notes, prior_lessons)
             for cand in eligible:
                 if self.cancel.is_set():
                     res = BlindReproResult(
@@ -6060,6 +6342,29 @@ class AuditOrchestrator:
                     summary["skipped"] += 1
                     continue
 
+                direct_ev = (direct_pass_by_id or {}).get(str(cand.finding_id))
+                if direct_ev is not None:
+                    direct_res = build_direct_pass_repro_result(
+                        cand,
+                        direct_ev,
+                        mode=live_cfg.mode,
+                        target_origin=getattr(transport, "base_url", None),
+                    )
+                    if direct_res is not None:
+                        await self._event(
+                            "progress",
+                            f"Direct-pass live authz confirmation · {cand.finding_id}",
+                            finding_id=cand.finding_id,
+                            mode=live_cfg.mode,
+                        )
+                        apply_blind_repro_to_candidate(cand, direct_res)
+                        await _persist_candidate(cand)
+                        summary["attempted"] += 1
+                        summary["direct_pass_confirmed"] += 1
+                        if direct_res.verdict in summary:
+                            summary[direct_res.verdict] += 1
+                        continue
+
                 await self._event(
                     "progress",
                     f"Blind live reproduction ({live_cfg.mode}) · {cand.finding_id}",
@@ -6067,16 +6372,21 @@ class AuditOrchestrator:
                     mode=live_cfg.mode,
                 )
                 try:
+                    repro_call_kwargs: dict[str, Any] = {
+                        "transport": transport,
+                        "llm_service": repro_llm,
+                        "config": live_cfg,
+                        "project_root": self.root,
+                        "runtime_credentials": runtime_credentials,
+                        "runtime_notes": effective_notes,
+                        "output_language": self.config.output_language,
+                        "sessions": sessions,
+                    }
+                    if fallback_repro_llm is not None:
+                        repro_call_kwargs["fallback_llm_service"] = fallback_repro_llm
                     res = await run_blind_reproduction_for_finding(
                         cand,
-                        transport=transport,
-                        llm_service=repro_llm,
-                        config=live_cfg,
-                        project_root=self.root,
-                        runtime_credentials=runtime_credentials,
-                        runtime_notes=runtime_notes,
-                        output_language=self.config.output_language,
-                        sessions=sessions,
+                        **repro_call_kwargs,
                     )
                 except Exception as exc:
                     res = BlindReproResult(
@@ -6086,6 +6396,18 @@ class AuditOrchestrator:
                         previous_verification_tier=cand.verification_tier,
                         resulting_verification_tier=cand.verification_tier,
                     )
+                collected_repro_records.append(
+                    {
+                        "finding_id": cand.finding_id,
+                        "vulnerability_type": getattr(cand, "vulnerability_type", None),
+                        "cwe_id": getattr(cand, "cwe_id", None),
+                        "verdict": res.verdict,
+                        "error": res.error,
+                        "evidence_summary": res.evidence_summary,
+                        "missing_info": list(res.missing_info or ()),
+                        "http_transcript": list(res.http_transcript or ()),
+                    }
+                )
                 apply_blind_repro_to_candidate(cand, res)
                 await _persist_candidate(cand)
                 summary["attempted"] += 1
@@ -6190,6 +6512,7 @@ class AuditOrchestrator:
                 self._live_sessions = sessions
                 if hasattr(sessions, "to_public_dict"):
                     summary["sessions"] = sessions.to_public_dict()
+                direct_pass_by_id: dict[str, Mapping[str, Any]] = {}
                 if raw_route_matrix:
                     try:
                         probe_report = await asyncio.to_thread(
@@ -6200,13 +6523,26 @@ class AuditOrchestrator:
                             allow_mutations=True,
                         )
                         self.repo_stats["live_authz_probe"] = probe_report
+                        direct_pass_by_id = _index_direct_pass_evidence(probe_report, eligible)
                     except Exception as exc:
                         await self._warn(redact_secrets(f"Live authz probe skipped: {exc}"))
+                try:
+                    proto_report = await _run_modern_protocol_live_probes(
+                        self.root,
+                        raw_route_matrix,
+                        transport,
+                        mode=live_cfg.mode,
+                    )
+                    if proto_report is not None:
+                        self.repo_stats["modern_protocol_probes"] = proto_report
+                except Exception as exc:
+                    await self._warn(redact_secrets(f"Modern protocol probes skipped: {exc}"))
                 await _execute_against_transport(
                     transport,
                     runtime_credentials=stack.runtime_credentials,
                     runtime_notes=stack.runtime_notes,
                     sessions=sessions,
+                    direct_pass_by_id=direct_pass_by_id,
                 )
                 if hasattr(sessions, "to_public_dict"):
                     summary["sessions"] = sessions.to_public_dict()
@@ -6256,11 +6592,31 @@ class AuditOrchestrator:
                 self._live_sessions = sessions
                 if hasattr(sessions, "to_public_dict"):
                     summary["sessions"] = sessions.to_public_dict()
+                try:
+                    proto_report = await _run_modern_protocol_live_probes(
+                        self.root,
+                        raw_route_matrix,
+                        transport,
+                        mode=live_cfg.mode,
+                    )
+                    if proto_report is not None:
+                        self.repo_stats["modern_protocol_probes"] = proto_report
+                except Exception as exc:
+                    await self._warn(redact_secrets(f"Modern protocol probes skipped: {exc}"))
                 await _execute_against_transport(transport, sessions=sessions)
                 if hasattr(sessions, "to_public_dict"):
                     summary["sessions"] = sessions.to_public_dict()
                 await _verify_composite_chains_live(transport, sessions=sessions)
 
+        if collected_repro_records:
+            try:
+                distilled = distill_repro_failure_lessons(
+                    collected_repro_records,
+                    storage_path=lessons_path,
+                )
+                summary["distilled_lessons"] = int(distilled.get("total_lessons") or 0)
+            except Exception as exc:
+                await self._warn(redact_secrets(f"Repro lesson distillation skipped: {exc}"))
         self.repo_stats["blind_live_reproduction"] = summary
 
     async def _run_auto_dual_proof(self) -> None:
@@ -6567,6 +6923,10 @@ class AuditOrchestrator:
         }
         if prior_sessions is not None:
             patch_kwargs["sessions"] = prior_sessions
+        if repro_llm is not None:
+            patch_kwargs["llm_service"] = _LoopBoundRepairLLM(
+                repro_llm, asyncio.get_running_loop()
+            )
         try:
             outcomes = await asyncio.to_thread(
                 auto_verify_top_patches,
@@ -6582,6 +6942,25 @@ class AuditOrchestrator:
                 str(fid): (out.to_dict() if hasattr(out, "to_dict") else dict(out))
                 for fid, out in outcomes.items()
             }
+            patch_failures = [
+                {
+                    "finding_id": str(fid),
+                    "verdict": getattr(out, "patch_status", ""),
+                    "error": getattr(out, "summary_excerpt", ""),
+                }
+                for fid, out in outcomes.items()
+                if getattr(out, "patch_status", "") in {"patch_apply_error", "patch_failed"}
+            ]
+            if patch_failures:
+                try:
+                    distill_repro_failure_lessons(
+                        patch_failures,
+                        storage_path=_project_repro_lessons_path(
+                            getattr(self.config, "project_id", None)
+                        ),
+                    )
+                except Exception as exc:
+                    await self._warn(redact_secrets(f"Patch failure distillation skipped: {exc}"))
 
     async def run(self) -> AuditPipelineResult:
         if self.started:

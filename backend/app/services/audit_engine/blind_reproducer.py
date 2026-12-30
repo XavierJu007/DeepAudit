@@ -1477,6 +1477,57 @@ class ManagedStackHttpTransport:
             timeout=timeout,
         )
 
+    async def probe_http_burst(
+        self,
+        *,
+        method: str,
+        path: str,
+        concurrency: int = 5,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        norm_method = str(method or "POST").strip().upper()
+        if norm_method not in _ALLOWED_HTTP_METHODS or norm_method == "DELETE":
+            return [_http_error_result(f"Unsupported burst method: {norm_method!r}")] * max(
+                1, min(int(concurrency), _MAX_BURST_CONCURRENCY)
+            )
+        _, err = _lock_same_origin_url(self.base_url, path)
+        if err is not None:
+            return [_http_error_result(err)] * max(
+                1, min(int(concurrency), _MAX_BURST_CONCURRENCY)
+            )
+        stack_burst = getattr(self._stack, "probe_http_burst", None)
+        if callable(stack_burst):
+            return await stack_burst(
+                norm_method,
+                path,
+                concurrency=concurrency,
+                headers=headers,
+                params=params,
+                body=body,
+                cookies=cookies,
+                timeout=timeout,
+            )
+        return list(
+            await asyncio.gather(
+                *(
+                    self.probe_http(
+                        method=norm_method,
+                        path=path,
+                        headers=headers,
+                        params=params,
+                        body=body,
+                        cookies=cookies,
+                        timeout=timeout,
+                    )
+                    for _ in range(max(1, min(int(concurrency), _MAX_BURST_CONCURRENCY)))
+                )
+            )
+        )
+
 
 class ExternalStagingHttpTransport:
     """Locked same-origin httpx transport for external_staging (follow_redirects=False)."""
@@ -3097,23 +3148,36 @@ async def execute_blind_http_burst(
             "burst_count": 0,
         }
 
-    sem = asyncio.Semaphore(concurrency)
     clamped_timeout = min(max(float(timeout), 0.5), 15.0)
+    burst_fn = getattr(transport, "probe_http_burst", None)
+    if callable(burst_fn):
+        responses = await burst_fn(
+            method=norm_method,
+            path=path,
+            concurrency=concurrency,
+            headers=headers,
+            params=params,
+            body=body,
+            cookies=cookies,
+            timeout=clamped_timeout,
+        )
+    else:
+        sem = asyncio.Semaphore(concurrency)
 
-    async def _one() -> dict[str, Any]:
-        async with sem:
-            return await _dispatch_chain_http(
-                transport,
-                method=norm_method,
-                path=path,
-                headers=headers,
-                params=params,
-                body=body,
-                cookies=cookies,
-                timeout=clamped_timeout,
-            )
+        async def _one() -> dict[str, Any]:
+            async with sem:
+                return await _dispatch_chain_http(
+                    transport,
+                    method=norm_method,
+                    path=path,
+                    headers=headers,
+                    params=params,
+                    body=body,
+                    cookies=cookies,
+                    timeout=clamped_timeout,
+                )
 
-    responses = await asyncio.gather(*(_one() for _ in range(concurrency)))
+        responses = await asyncio.gather(*(_one() for _ in range(concurrency)))
 
     status_histogram: dict[str, int] = {}
     body_hash_counts: dict[str, int] = {}

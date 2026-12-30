@@ -341,42 +341,91 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-opener = urllib.request.build_opener(_NoRedirectHandler())
-request = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-started = time.monotonic()
 timeout_s = min(max(float(req_data.get("timeout", 10.0)), 0.5), 30.0)
-try:
-    with opener.open(request, timeout=timeout_s) as resp:
-        raw = resp.read(16384)
-        out = {
-            "status_code": int(resp.status),
-            "headers": {k: v for k, v in resp.headers.items()},
-            "set_cookies": resp.headers.get_all("Set-Cookie") or [],
+burst_count = max(1, min(int(req_data.get("burst_count", 1) or 1), 20))
+
+
+def _do_one(barrier=None):
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    request = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    if barrier is not None:
+        try:
+            barrier.wait()
+        except Exception as exc:
+            return {
+                "status_code": 0,
+                "headers": {},
+                "set_cookies": [],
+                "body_preview": "",
+                "duration_ms": 0,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+    started = time.monotonic()
+    try:
+        with opener.open(request, timeout=timeout_s) as resp:
+            raw = resp.read(16384)
+            return {
+                "status_code": int(resp.status),
+                "headers": {k: v for k, v in resp.headers.items()},
+                "set_cookies": resp.headers.get_all("Set-Cookie") or [],
+                "body_preview": raw.decode("utf-8", errors="replace")[:3500],
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "error": None,
+            }
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(16384) if exc.fp else b""
+        return {
+            "status_code": int(exc.code),
+            "headers": {k: v for k, v in exc.headers.items()} if exc.headers else {},
+            "set_cookies": (exc.headers.get_all("Set-Cookie") or []) if exc.headers else [],
             "body_preview": raw.decode("utf-8", errors="replace")[:3500],
             "duration_ms": int((time.monotonic() - started) * 1000),
             "error": None,
         }
-except urllib.error.HTTPError as exc:
-    raw = exc.read(16384) if exc.fp else b""
-    out = {
-        "status_code": int(exc.code),
-        "headers": {k: v for k, v in exc.headers.items()} if exc.headers else {},
-        "set_cookies": (exc.headers.get_all("Set-Cookie") or []) if exc.headers else [],
-        "body_preview": raw.decode("utf-8", errors="replace")[:3500],
-        "duration_ms": int((time.monotonic() - started) * 1000),
-        "error": None,
-    }
-except Exception as exc:
-    out = {
-        "status_code": 0,
-        "headers": {},
-        "set_cookies": [],
-        "body_preview": "",
-        "duration_ms": int((time.monotonic() - started) * 1000),
-        "error": f"{type(exc).__name__}: {exc}",
-    }
+    except Exception as exc:
+        return {
+            "status_code": 0,
+            "headers": {},
+            "set_cookies": [],
+            "body_preview": "",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
-print(json.dumps(out))
+
+if burst_count <= 1:
+    print(json.dumps(_do_one()))
+else:
+    import threading
+
+    _barrier = threading.Barrier(burst_count, timeout=min(timeout_s, 5.0))
+    _results = [None] * burst_count
+
+    def _worker(idx):
+        _results[idx] = _do_one(_barrier)
+
+    _threads = [threading.Thread(target=_worker, args=(i,)) for i in range(burst_count)]
+    for _t in _threads:
+        _t.start()
+    for _t in _threads:
+        _t.join(timeout=timeout_s + 5.0)
+    print(
+        json.dumps(
+            [
+                r
+                if r is not None
+                else {
+                    "status_code": 0,
+                    "headers": {},
+                    "set_cookies": [],
+                    "body_preview": "",
+                    "duration_ms": int(timeout_s * 1000),
+                    "error": "TimeoutError: burst thread did not finish",
+                }
+                for r in _results
+            ]
+        )
+    )
 """
 
 _CANARY_SERVER_SCRIPT = r"""
@@ -3233,13 +3282,33 @@ def _validate_and_lock_probe_url(
     return normalized, None
 
 
-def _make_tar_from_bytes(items: dict[str, bytes], *, mode: int = 0o444) -> bytes:
+def _make_tar_from_bytes(
+    items: dict[str, bytes],
+    *,
+    mode: int = 0o444,
+    uid: int | None = None,
+    gid: int | None = None,
+    include_dir_mode: int | None = None,
+) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
+        if include_dir_mode is not None:
+            dir_info = tarfile.TarInfo(name=".")
+            dir_info.type = tarfile.DIRTYPE
+            dir_info.mode = include_dir_mode
+            if uid is not None:
+                dir_info.uid = uid
+            if gid is not None:
+                dir_info.gid = gid
+            tf.addfile(dir_info)
         for name, data in items.items():
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
             info.mode = mode
+            if uid is not None:
+                info.uid = uid
+            if gid is not None:
+                info.gid = gid
             tf.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
@@ -4570,7 +4639,13 @@ class ManagedLiveStack:
                 sc_path = src_db.with_name(src_db.name + sidecar)
                 if sc_path.is_file() and not sc_path.is_symlink():
                     tar_items[sc_path.name] = b""
-            tar_bytes = _make_tar_from_bytes(tar_items, mode=0o666)
+            tar_bytes = _make_tar_from_bytes(
+                tar_items,
+                mode=0o644,
+                uid=65534,
+                gid=65534,
+                include_dir_mode=0o755,
+            )
             if not app.put_archive(target_dir, tar_bytes):
                 return []
             self._preseeded_sessions = preseeded
@@ -5281,6 +5356,84 @@ class ManagedLiveStack:
             duration_ms=int((time.monotonic() - started) * 1000),
         )
 
+    def _probe_http_burst_sync(
+        self,
+        method: str,
+        path: str,
+        *,
+        concurrency: int,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        if self._probe_container is None:
+            raise RuntimeError("ManagedLiveStack has not been started")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Probe timeout must be a positive finite number")
+        count = max(1, min(int(concurrency), 20))
+        norm_method = str(method or "POST").strip().upper()
+        if norm_method not in _ALLOWED_HTTP_METHODS or norm_method == "DELETE":
+            return [_probe_error_dict(f"Burst refuses HTTP method: {norm_method!r}")] * count
+        locked_url, err = _validate_and_lock_probe_url(self.base_url, path)
+        if err is not None or locked_url is None:
+            return [_probe_error_dict(err or "Off-origin URL blocked")] * count
+        safe_headers = _validate_header_or_cookie_map(headers, label="headers")
+        safe_cookies = _validate_header_or_cookie_map(cookies, label="cookies")
+        effective_timeout = min(max(float(timeout), 0.5), 30.0)
+        payload = {
+            "base_url": self.base_url,
+            "method": norm_method,
+            "path": locked_url,
+            "headers": safe_headers,
+            "params": params or {},
+            "body": body,
+            "cookies": safe_cookies,
+            "timeout": effective_timeout,
+            "burst_count": count,
+        }
+        b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        started = time.monotonic()
+        res = self._probe_container.exec_run(
+            ["python3", "-I", "-c", _PROBE_SCRIPT, b64],
+            user="65534:65534",
+            demux=True,
+        )
+        raw_out = res.output if isinstance(res.output, tuple) else (res.output, b"")
+        stdout = (raw_out[0] or b"").decode("utf-8", errors="replace").strip()
+        stderr = (raw_out[1] or b"").decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict) and count == 1:
+                parsed = [parsed]
+            if isinstance(parsed, list):
+                items: list[dict[str, Any]] = []
+                for entry in parsed[:count]:
+                    if isinstance(entry, dict):
+                        items.append(
+                            {
+                                "status_code": int(entry.get("status_code", 0)),
+                                "headers": dict(entry.get("headers") or {}),
+                                "set_cookies": list(entry.get("set_cookies") or []),
+                                "body_preview": str(entry.get("body_preview") or "")[
+                                    :_MAX_BODY_PREVIEW_CHARS
+                                ],
+                                "duration_ms": int(entry.get("duration_ms", 0)),
+                                "error": entry.get("error"),
+                            }
+                        )
+                if len(items) == count:
+                    return items
+        except Exception:
+            pass
+        return [
+            _probe_error_dict(
+                f"Burst probe execution failed (rc={res.exit_code}): {(stderr or stdout)[:300]}",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        ] * count
+
     def _wait_app_ready_sync(self) -> None:
         health_paths = list(self._blueprint.health_paths or ["/"])
         deadline = time.monotonic() + self._startup_timeout
@@ -5423,6 +5576,52 @@ class ManagedLiveStack:
                 f"Probe timed out after {effective_timeout:.1f}s",
                 duration_ms=int(effective_timeout * 1000),
             )
+
+    async def probe_http_burst(
+        self,
+        method: str,
+        path: str,
+        *,
+        concurrency: int = 5,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        """Fire barrier-synchronized concurrent HTTP requests inside the probe container."""
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Probe timeout must be a positive finite number")
+        count = max(1, min(int(concurrency), 20))
+        norm_method = str(method or "POST").strip().upper()
+        if norm_method not in _ALLOWED_HTTP_METHODS or norm_method == "DELETE":
+            return [_probe_error_dict(f"Burst refuses HTTP method: {norm_method!r}")] * count
+        _, err = _validate_and_lock_probe_url(self.base_url, path)
+        if err is not None:
+            return [_probe_error_dict(err)] * count
+        effective_timeout = min(max(float(timeout), 0.5), 30.0)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._probe_http_burst_sync,
+                    norm_method,
+                    path,
+                    concurrency=count,
+                    headers=headers,
+                    params=params,
+                    body=body,
+                    cookies=cookies,
+                    timeout=effective_timeout,
+                ),
+                timeout=effective_timeout + 10.0,
+            )
+        except TimeoutError:
+            return [
+                _probe_error_dict(
+                    f"Burst probe timed out after {effective_timeout:.1f}s",
+                    duration_ms=int(effective_timeout * 1000),
+                )
+            ] * count
 
     def _close_sync(self) -> None:
         containers = list(reversed(self._containers))
