@@ -132,13 +132,22 @@ from app.services.audit_engine.workspace_loader import (
     validate_git_url,
 )
 from app.services.audit_log_service import record_audit_event
-from app.services.finding_diff import compute_task_diff, normalize_agent_finding
+from app.services.finding_diff import (
+    compute_finding_fingerprint,
+    compute_task_diff,
+    normalize_agent_finding,
+)
 from app.services.finding_localization_service import localize_findings_with_llm
 from app.services.fp_memory_service import annotate_findings_with_fp_memory, build_fp_memory_fields
 from app.services.git_ssh_service import GitSSHOperations, run_git_clone
 from app.services.llm import LLMService
 from app.services.llm.types import trusted_model_endpoint, validate_model_name
 from app.services.sarif_export import export_task_sarif
+from app.services.suppression_store import (
+    VALID_SUPPRESSION_STATUSES,
+    get_active_suppression_map,
+    upsert_suppression,
+)
 from app.services.task_steering_service import (
     VALID_CONTROL_ACTIONS,
     consume_pending_steering_events,
@@ -401,6 +410,7 @@ class AgentTaskResponse(BaseModel):
     files_with_findings: int = 0
     total_chunks: int = 0
     findings_count: int = 0
+    suppressed_findings_count: int = 0
     verified_count: int = 0
     false_positive_count: int = 0
     total_iterations: int = 0
@@ -560,6 +570,9 @@ class AgentFindingResponse(BaseModel):
     historical_review: dict[str, Any] | None = None
     needs_reconfirmation: bool = False
     translations: dict[str, dict[str, Any]] | None = None
+    fingerprint: str | None = None
+    suppressed: bool = False
+    suppression_rule: dict[str, Any] | None = None
     finding_metadata: dict[str, Any] | None = None
     created_at: datetime
 
@@ -594,6 +607,9 @@ class FindingUpdateRequest(BaseModel):
     triage_note: str | None = Field(default=None, max_length=2000)
     remember_fp: bool = False
     memory_days: int | None = Field(default=None, ge=1, le=365)
+    apply_to_project_baseline: bool = False
+    suppression_reason: str | None = Field(default=None, max_length=1000)
+    suppression_expires_at: str | None = Field(default=None, max_length=64)
 
 
 class VerifyPatchRequest(BaseModel):
@@ -1019,7 +1035,10 @@ async def _stage_task_workspace(
 
 
 def _serialize_finding(
-    finding: AgentFinding, fp_annotation: dict[str, Any] | None = None
+    finding: AgentFinding,
+    fp_annotation: dict[str, Any] | None = None,
+    *,
+    active_suppression_map: dict[str, dict[str, Any]] | None = None,
 ) -> AgentFindingResponse:
     raw_steps = finding.poc_steps
     if isinstance(raw_steps, str):
@@ -1050,8 +1069,20 @@ def _serialize_finding(
         except Exception:
             raw_dataflow = None
 
-    meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+    raw_meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+    meta = dict(raw_meta)
     vr = finding.verification_result if isinstance(finding.verification_result, dict) else {}
+    fingerprint = compute_finding_fingerprint(finding)
+    suppression_rule: dict[str, Any] | None = None
+    suppressed = False
+    if active_suppression_map is not None:
+        matched_rule = active_suppression_map.get(fingerprint)
+        if matched_rule is not None:
+            suppressed = True
+            suppression_rule = dict(matched_rule)
+            meta["suppression"] = {"active": True, **matched_rule}
+        else:
+            meta.pop("suppression", None)
     raw_translations = meta.get("translations")
     translations = (
         raw_translations if isinstance(raw_translations, dict) and raw_translations else None
@@ -1137,6 +1168,9 @@ def _serialize_finding(
         historical_review=(fp_annotation or {}).get("historical_review"),
         needs_reconfirmation=bool((fp_annotation or {}).get("needs_reconfirmation", False)),
         translations=translations,
+        fingerprint=fingerprint,
+        suppressed=suppressed,
+        suppression_rule=suppression_rule,
         finding_metadata=meta or None,
         created_at=finding.created_at or datetime.now(UTC),
     )
@@ -1379,6 +1413,49 @@ async def _task_responses(db: AsyncSession, tasks: Sequence[AgentTask]) -> list[
         )
         for task_id, duration in durations:
             missing[task_id].active_duration_ms = duration
+
+    task_ids = [r.id for r in responses]
+    if task_ids:
+        project_ids = {r.project_id for r in responses if r.project_id}
+        active_maps = {pid: get_active_suppression_map(pid) for pid in project_ids}
+        if any(active_maps.values()):
+            task_project_map = {r.id: r.project_id for r in responses}
+            finding_rows = (
+                await db.execute(
+                    select(
+                        AgentFinding.task_id,
+                        AgentFinding.file_path,
+                        AgentFinding.vulnerability_type,
+                        AgentFinding.cwe_id,
+                        AgentFinding.code_snippet,
+                        AgentFinding.title,
+                        AgentFinding.description,
+                    ).where(
+                        AgentFinding.task_id.in_(task_ids),
+                        AgentFinding.critic_verdict.is_(None)
+                        | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+                    )
+                )
+            ).all()
+            suppressed_counts: dict[str, int] = {}
+            for row in finding_rows:
+                active_map = active_maps.get(task_project_map[row.task_id])
+                if not active_map:
+                    continue
+                fp = compute_finding_fingerprint(
+                    {
+                        "file_path": row.file_path,
+                        "vulnerability_type": row.vulnerability_type,
+                        "cwe_id": row.cwe_id,
+                        "code_snippet": row.code_snippet,
+                        "title": row.title,
+                        "description": row.description,
+                    }
+                )
+                if fp in active_map:
+                    suppressed_counts[row.task_id] = suppressed_counts.get(row.task_id, 0) + 1
+            for resp in responses:
+                resp.suppressed_findings_count = suppressed_counts.get(resp.id, 0)
     return responses
 
 
@@ -1834,6 +1911,7 @@ async def list_agent_findings(
     vulnerability_type: str | None = None,
     is_verified: bool | None = None,
     include_rejected: bool = False,
+    include_suppressed: bool = True,
     verification_tier: str | None = None,
     critic_verdict: str | None = None,
     skip: int = Query(0, ge=0),
@@ -1842,6 +1920,7 @@ async def list_agent_findings(
     current_user: User = Depends(deps.get_current_user),
 ) -> list[AgentFindingResponse]:
     task, _ = await _get_authorized_task(db, task_id, current_user)
+    active_suppression_map = get_active_suppression_map(task.project_id)
     stmt = select(AgentFinding).where(AgentFinding.task_id == task_id)
     if not include_rejected and critic_verdict != CriticVerdict.REJECTED_FP:
         stmt = stmt.where(
@@ -1866,12 +1945,28 @@ async def list_agent_findings(
         (func.lower(AgentFinding.severity) == "low", 4),
         else_=5,
     )
-    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc()).offset(skip).limit(limit)
-    rows = (await db.execute(stmt)).scalars().all()
+    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc())
+    if not include_suppressed and active_suppression_map:
+        all_rows = (await db.execute(stmt)).scalars().all()
+        filtered = [
+            row
+            for row in all_rows
+            if compute_finding_fingerprint(row) not in active_suppression_map
+        ]
+        rows = filtered[skip : skip + limit]
+    else:
+        rows = (await db.execute(stmt.offset(skip).limit(limit))).scalars().all()
     annotations = await annotate_findings_with_fp_memory(
         db, task.project_id, rows, current_tree_hash=_task_tree_hash(task)
     )
-    return [_serialize_finding(r, annotations.get(r.id)) for r in rows]
+    return [
+        _serialize_finding(
+            r,
+            annotations.get(r.id),
+            active_suppression_map=active_suppression_map,
+        )
+        for r in rows
+    ]
 
 
 @router.post("/{task_id}/findings/localize", response_model=FindingLocalizeResponse)
@@ -1957,7 +2052,11 @@ async def get_agent_finding(
     annotations = await annotate_findings_with_fp_memory(
         db, task.project_id, [finding], current_tree_hash=_task_tree_hash(task)
     )
-    return _serialize_finding(finding, annotations.get(finding.id))
+    return _serialize_finding(
+        finding,
+        annotations.get(finding.id),
+        active_suppression_map=get_active_suppression_map(task.project_id),
+    )
 
 
 @router.patch("/{task_id}/findings/{finding_id}", response_model=AgentFindingResponse)
@@ -2004,6 +2103,33 @@ async def update_agent_finding(
         finding.finding_metadata = meta
 
     project_id = task.project_id
+    applied_rule: dict[str, Any] | None = None
+    if body.apply_to_project_baseline and body.status in VALID_SUPPRESSION_STATUSES:
+        normalized = normalize_agent_finding(finding)
+        reason = (
+            body.suppression_reason
+            if body.suppression_reason is not None
+            else (clean_triage_note or note or clean_triage_reason or "")
+        )
+        try:
+            applied_rule = upsert_suppression(
+                project_id,
+                fingerprint=normalized["fingerprint"],
+                status=body.status,
+                reason=reason,
+                expires_at=body.suppression_expires_at,
+                created_by=current_user.id,
+                finding_title=normalized["title"],
+                file_path=normalized["file_path"],
+                rule_type=str(normalized.get("category") or ""),
+                issue_domain=normalized["issue_domain"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)[:200]) from None
+        meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+        meta["suppression"] = {"active": True, **applied_rule}
+        finding.finding_metadata = meta
+
     tree_hash = _task_tree_hash(task)
     triage_verdict: str | None = None
     if body.status in {FindingStatus.CONFIRMED, FindingStatus.VERIFIED}:
@@ -2062,6 +2188,7 @@ async def update_agent_finding(
                 "to_status": finding.status,
                 "has_note": bool(note),
                 "memory_enabled": fp_fields["memory_enabled"],
+                "applied_to_project_baseline": applied_rule is not None,
             },
             commit=False,
         )
@@ -2086,7 +2213,11 @@ async def update_agent_finding(
     annotations = await annotate_findings_with_fp_memory(
         db, project_id, [finding], current_tree_hash=tree_hash
     )
-    return _serialize_finding(finding, annotations.get(finding.id))
+    return _serialize_finding(
+        finding,
+        annotations.get(finding.id),
+        active_suppression_map=get_active_suppression_map(project_id),
+    )
 
 
 @router.post(
@@ -3146,11 +3277,13 @@ async def get_agent_task_diff(
     )
     current_norm = [normalize_agent_finding(item) for item in current_findings]
     baseline_norm = [normalize_agent_finding(item) for item in baseline_findings]
+    suppressed_fingerprints = set(get_active_suppression_map(task.project_id).keys())
     diff_result = compute_task_diff(
         baseline_norm,
         current_norm,
         baseline_task_id=baseline_task.id if baseline_task is not None else None,
         current_task_id=task.id,
+        suppressed_fingerprints=suppressed_fingerprints,
     )
     from app.services.audit_engine.impact_cone import compare_findings_to_baseline
 
@@ -3198,8 +3331,9 @@ async def export_agent_task_sarif(
         .all()
     )
     filename = f"shadowlens-agent-{task.id}.sarif"
+    suppressed_map = get_active_suppression_map(task.project_id)
     return JSONResponse(
-        content=export_task_sarif(task, findings, kind="agent"),
+        content=export_task_sarif(task, findings, kind="agent", suppressed_map=suppressed_map),
         media_type="application/sarif+json",
         headers={"Content-Disposition": _sarif_content_disposition(filename)},
     )

@@ -31,7 +31,9 @@ from app.models.agent_task import (
     AgentTask,
     AgentTaskStatus,
     AuditProfile,
+    CriticVerdict,
     EngineMode,
+    FindingStatus,
 )
 from app.models.automation import ProjectSchedule, ProjectWebhook
 from app.models.project import Project
@@ -62,6 +64,7 @@ from app.services.schedule_service import (
     create_scheduled_agent_task,
     validate_cron_expr,
 )
+from app.services.suppression_store import get_active_suppression_map
 from app.services.webhook_service import (
     build_webhook_task_audit_plan,
     decrypt_webhook_credential,
@@ -1158,11 +1161,40 @@ async def create_task_pr_review(
             )
         ).all()
         baseline_fps = {compute_finding_fingerprint(item) for item in baseline_findings}
+    elif payload.only_new:
+        baseline_stmt = select(AgentTask).where(
+            AgentTask.project_id == task.project_id,
+            AgentTask.status == AgentTaskStatus.COMPLETED,
+            AgentTask.id != task.id,
+        )
+        if task.created_at is not None:
+            baseline_stmt = baseline_stmt.where(AgentTask.created_at <= task.created_at)
+        baseline_stmt = baseline_stmt.order_by(
+            AgentTask.created_at.desc(), AgentTask.id.desc()
+        ).limit(1)
+        baseline_task = await db.scalar(baseline_stmt)
+        if baseline_task is not None:
+            baseline_findings = (
+                await db.scalars(
+                    select(AgentFinding).where(
+                        AgentFinding.task_id == baseline_task.id,
+                        AgentFinding.critic_verdict.is_(None)
+                        | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+                        AgentFinding.status.is_(None)
+                        | AgentFinding.status.not_in((FindingStatus.FALSE_POSITIVE, "rejected_fp")),
+                    )
+                )
+            ).all()
+            baseline_fps = {compute_finding_fingerprint(item) for item in baseline_findings}
+
+    suppressed_fingerprints = set(payload.suppressed_fingerprints or ()) | set(
+        get_active_suppression_map(task.project_id).keys()
+    )
 
     plan = build_pr_review_plan(
         findings,
         baseline_fingerprints=baseline_fps,
-        suppressed_fingerprints=payload.suppressed_fingerprints,
+        suppressed_fingerprints=suppressed_fingerprints,
         only_new=payload.only_new,
         max_inline_comments=payload.max_inline_comments,
         commit_sha=payload.commit_sha or task.commit_sha,

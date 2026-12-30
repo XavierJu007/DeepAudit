@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
+from app.services.audit_engine.audit_domain import classify_finding_domain
 from app.services.finding_diff import (
     compute_finding_fingerprint,
     get_field,
@@ -144,6 +145,7 @@ def export_task_sarif(
     *,
     kind: Literal["audit", "agent"],
     tool_version: str = "4.0.5",
+    suppressed_map: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Export audit issues or agent findings as a redacted SARIF 2.1.0 document."""
     rules: list[dict[str, Any]] = []
@@ -177,14 +179,21 @@ def export_task_sarif(
             )
 
         rel_path = normalize_rel_path(get_field(item, "file_path"))
+        category = (
+            get_field(item, "vulnerability_type")
+            if kind == "agent"
+            else get_field(item, "issue_type")
+        ) or get_field(item, "category")
+        raw_issue_domain = _extract_meta(item, "issue_domain")
+        issue_domain = classify_finding_domain(
+            {
+                **({"issue_domain": raw_issue_domain} if raw_issue_domain is not None else {}),
+                "vulnerability_type": category or "",
+            }
+        )
         fp_item = {
             "file_path": rel_path,
-            "category": (
-                get_field(item, "vulnerability_type")
-                if kind == "agent"
-                else get_field(item, "issue_type")
-            )
-            or get_field(item, "category"),
+            "category": category,
             "cwe_id": get_field(item, "cwe_id"),
             "code_snippet": get_field(item, "code_snippet"),
             "title": title,
@@ -198,6 +207,7 @@ def export_task_sarif(
             "partialFingerprints": {"primaryLocationLineHash": fingerprint},
             "properties": {
                 "severity": severity,
+                "issue_domain": issue_domain,
                 "grounding_status": _extract_meta(item, "grounding_status"),
                 "critic_verdict": get_field(item, "critic_verdict"),
                 "counter_evidence": get_field(item, "counter_evidence"),
@@ -205,6 +215,18 @@ def export_task_sarif(
                 "verification_tier": get_field(item, "verification_tier"),
             },
         }
+        if suppressed_map and fingerprint in suppressed_map:
+            rule = suppressed_map[fingerprint]
+            justification = str(
+                rule.get("reason") or rule.get("status") or "Suppressed by project rule"
+            ).strip()
+            result["suppressions"] = [
+                {
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": justification,
+                }
+            ]
 
         region = _build_region(item, kind)
         context_region = _parse_context_region(get_field(item, "code_context"))

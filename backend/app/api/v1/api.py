@@ -7,6 +7,7 @@ from app.api.v1.endpoints import (
     automation,
     config,
     database,
+    governance,
     members,
     observability_lab,
     patch_verification,
@@ -31,6 +32,7 @@ api_router.include_router(members.router, prefix="/projects", tags=["members"])
 api_router.include_router(
     patch_verification.router, prefix="/projects", tags=["patch-verification"]
 )
+api_router.include_router(governance.router, prefix="/projects", tags=["governance"])
 api_router.include_router(automation.router, tags=["automation"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(scan.router, prefix="/scan", tags=["scan"])

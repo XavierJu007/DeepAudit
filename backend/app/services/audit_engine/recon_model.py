@@ -7,6 +7,7 @@ entrypoint-to-sink candidate paths without LLM calls.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections import defaultdict, deque
@@ -1402,6 +1403,40 @@ def build_recon_model(
     }
 
     domain = normalize_audit_domain(audit_domain, "security")
+    if domain_includes(domain, "security"):
+        try:
+            from app.services.reachable_sca import analyze_reachable_sca
+
+            sca_result = analyze_reachable_sca(root, online_osv=False)
+            sca_findings = sca_result.get("findings") if isinstance(sca_result, dict) else []
+            priority_findings = [
+                {
+                    "cve_id": item.get("cve_id"),
+                    "ecosystem": item.get("ecosystem"),
+                    "package": item.get("package"),
+                    "installed_version": item.get("installed_version"),
+                    "fixed_version": item.get("fixed_version"),
+                    "severity": item.get("severity"),
+                    "reachability": item.get("reachability"),
+                    "manifest_path": _safe_rel(item.get("manifest_path"), root),
+                    "import_sites": list(item.get("import_sites") or ())[:3],
+                    "call_sites": list(item.get("call_sites") or ())[:3],
+                }
+                for item in (sca_findings or ())
+                if isinstance(item, dict)
+                and item.get("reachability") in {"reachable_confirmed", "imported_only"}
+            ][:15]
+            result["reachable_sca"] = {
+                "summary": dict(sca_result.get("summary") or {})
+                if isinstance(sca_result, dict)
+                else {},
+                "top_reachable_cves": priority_findings,
+            }
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Non-fatal reachable SCA scan failed during recon_model build",
+                exc_info=True,
+            )
     if domain_includes(domain, "quality"):
         result["quality_hotspots"] = _filter_hotspot_payload(
             _run_quality_analyzer(root, max_files=max_files),
