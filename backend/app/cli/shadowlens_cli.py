@@ -506,11 +506,9 @@ def _run_audit(
                 f"{api}/agent-tasks/{urllib.parse.quote(task_id, safe='')}/export/sarif",
                 token,
             )
-            out_path = Path(args.sarif_out)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(
-                json.dumps(sarif_doc, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
+            out_path = _write_output_file(
+                args.sarif_out,
+                (json.dumps(sarif_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
             )
             sarif_written = str(out_path)
 
@@ -559,9 +557,8 @@ def _run_diff(
     passed = True if fail_on is None else len(matched) <= args.max_count
 
     if args.summary_md:
-        summary_path = Path(args.summary_md)
-        summary_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_path.write_text(
+        _write_output_file(
+            args.summary_md,
             _render_gate_markdown(
                 title="ShadowLens Diff Report",
                 passed=passed,
@@ -571,8 +568,7 @@ def _run_diff(
                 findings=findings,
                 matched=matched,
                 diff_summary=diff_summary,
-            ),
-            encoding="utf-8",
+            ).encode("utf-8"),
         )
 
     sanitized = sanitize_mcp_payload(doc)
@@ -607,9 +603,8 @@ def _run_sarif(args: argparse.Namespace) -> int:
     passed = len(matched) <= args.max_count
 
     if args.summary_md:
-        summary_path = Path(args.summary_md)
-        summary_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_path.write_text(
+        _write_output_file(
+            args.summary_md,
             _render_gate_markdown(
                 title="ShadowLens SARIF Gate",
                 passed=passed,
@@ -618,8 +613,7 @@ def _run_sarif(args: argparse.Namespace) -> int:
                 max_count=args.max_count,
                 findings=findings,
                 matched=matched,
-            ),
-            encoding="utf-8",
+            ).encode("utf-8"),
         )
 
     if args.json:

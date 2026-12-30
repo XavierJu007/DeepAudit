@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import Response
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -1172,3 +1173,250 @@ def test_cli_governance_and_patches(tmp_path, capsys):
     assert "finding=f2 status=patch_tests_failed" in diff_text
     assert "f3" not in diff_text
     _ = capsys.readouterr()
+
+
+@pytest.mark.asyncio
+async def test_mcp_export_report_truncates_large_text_and_json_payloads(v27_mcp_env):
+    app, tokens = v27_mcp_env
+    viewer_hdr = {"Authorization": f"Bearer {tokens['viewer']}"}
+
+    tail_marker = "END_TAIL_MARKER_DO_NOT_INLINE"
+    large_md = ("测" * 200_000) + tail_marker
+    large_html = "<html><body>" + ("<p>item</p>" * 60_000) + tail_marker + "</body></html>"
+    large_json = {"summary": "oversized", "findings": ["x" * 1024 for _ in range(600)], "tail": tail_marker}
+    large_json_bytes = json.dumps(large_json, ensure_ascii=False, default=str).encode("utf-8")
+
+    async def fake_generate_report(*, format: str, **_kwargs):
+        if format == "markdown":
+            return Response(
+                content=large_md.encode("utf-8"),
+                media_type="text/markdown; charset=utf-8",
+                headers={"content-disposition": 'attachment; filename="big.md"'},
+            )
+        if format == "html":
+            return Response(
+                content=large_html.encode("utf-8"),
+                media_type="text/html; charset=utf-8",
+                headers={"content-disposition": 'attachment; filename="big.html"'},
+            )
+        if format == "json":
+            return large_json
+        if format == "csv":
+            return Response(
+                content=f"col\n{'a' * 400}{tail_marker}\n".encode(),
+                media_type="text/csv; charset=utf-8",
+                headers={"content-disposition": 'attachment; filename="small.csv"'},
+            )
+        return Response(content=b"%PDF-1.7 tiny", media_type="application/pdf")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        with patch(
+            "app.api.v1.endpoints.agent_tasks.generate_audit_report",
+            side_effect=fake_generate_report,
+        ):
+            for fmt, raw_bytes in (
+                ("markdown", large_md.encode("utf-8")),
+                ("html", large_html.encode("utf-8")),
+                ("json", large_json_bytes),
+            ):
+                resp = await client.post(
+                    "/api/v1/mcp",
+                    json=_rpc(
+                        "tools/call",
+                        {
+                            "name": "shadowlens_export_report",
+                            "arguments": {"task_id": "task-alpha", "format": fmt},
+                        },
+                    ),
+                    headers=viewer_hdr,
+                )
+                envelope_text = resp.text
+                res = resp.json()["result"]["structuredContent"]
+                assert res["truncated"] is True
+                assert "content" not in res
+                assert res["size_bytes"] == len(raw_bytes)
+                assert res["sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+                assert (
+                    res["download_path"]
+                    == f"/api/v1/agent-tasks/task-alpha/export?format={fmt}&locale=zh-CN"
+                )
+                assert len(res["content_preview"]) <= 2000
+                assert "\ufffd" not in res["content_preview"]
+                assert tail_marker not in envelope_text
+                assert len(envelope_text) < 20_000
+
+            # Explicit include_content=False omits full content even below the cap
+            csv_meta = (
+                await client.post(
+                    "/api/v1/mcp",
+                    json=_rpc(
+                        "tools/call",
+                        {
+                            "name": "shadowlens_export_report",
+                            "arguments": {
+                                "task_id": "task-alpha",
+                                "format": "csv",
+                                "include_content": False,
+                            },
+                        },
+                    ),
+                    headers=viewer_hdr,
+                )
+            ).json()["result"]["structuredContent"]
+            assert csv_meta["truncated"] is True
+            assert "content" not in csv_meta
+            assert csv_meta["content_preview"].startswith("col\n")
+
+            # Custom max_bytes bounds inline response and preview without leaking tail
+            csv_capped = (
+                await client.post(
+                    "/api/v1/mcp",
+                    json=_rpc(
+                        "tools/call",
+                        {
+                            "name": "shadowlens_export_report",
+                            "arguments": {
+                                "task_id": "task-alpha",
+                                "format": "csv",
+                                "max_bytes": 100,
+                            },
+                        },
+                    ),
+                    headers=viewer_hdr,
+                )
+            )
+            csv_capped_res = csv_capped.json()["result"]["structuredContent"]
+            assert csv_capped_res["truncated"] is True
+            assert "content" not in csv_capped_res
+            assert len(csv_capped_res["content_preview"]) <= 100
+            assert tail_marker not in csv_capped.text
+
+            # include_content=False also overrides include_base64=True for binary formats
+            pdf_no_content = (
+                await client.post(
+                    "/api/v1/mcp",
+                    json=_rpc(
+                        "tools/call",
+                        {
+                            "name": "shadowlens_export_report",
+                            "arguments": {
+                                "task_id": "task-alpha",
+                                "format": "pdf",
+                                "include_base64": True,
+                                "include_content": False,
+                            },
+                        },
+                    ),
+                    headers=viewer_hdr,
+                )
+            ).json()["result"]["structuredContent"]
+            assert pdf_no_content["truncated"] is True
+            assert "content_base64" not in pdf_no_content
+            assert pdf_no_content["base64_preview"]
+
+            # max_bytes > 2 MiB is rejected with INVALID_PARAMS
+            too_big = (
+                await client.post(
+                    "/api/v1/mcp",
+                    json=_rpc(
+                        "tools/call",
+                        {
+                            "name": "shadowlens_export_report",
+                            "arguments": {
+                                "task_id": "task-alpha",
+                                "format": "markdown",
+                                "max_bytes": 2 * 1024 * 1024 + 1,
+                            },
+                        },
+                    ),
+                    headers=viewer_hdr,
+                )
+            ).json()
+            assert too_big["error"]["code"] == -32602
+
+
+def test_cli_sarif_out_and_summary_md_refuse_symlinks(tmp_path, capsys):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-overwrite", encoding="utf-8")
+
+    # 1. audit --sarif-out
+    sarif_link = tmp_path / "audit.sarif"
+    sarif_link.symlink_to(victim)
+
+    def audit_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/agent-tasks/task-s1":
+            return httpx.Response(200, json={"id": "task-s1", "status": "completed"})
+        if request.url.path == "/api/v1/agent-tasks/task-s1/export/sarif":
+            return httpx.Response(200, json={"version": "2.1.0", "runs": []})
+        return httpx.Response(404, json={"detail": "Not found"})
+
+    assert (
+        shadowlens_cli.main(
+            [
+                "audit",
+                "--task-id",
+                "task-s1",
+                "--sarif-out",
+                str(sarif_link),
+                "--base-url",
+                "https://shadowlens.example.com",
+                "--token",
+                "tok-123",
+            ],
+            transport=httpx.MockTransport(audit_handler),
+        )
+        == 1
+    )
+    assert "symlink" in capsys.readouterr().err.lower()
+    assert victim.read_text(encoding="utf-8") == "do-not-overwrite"
+
+    # 2. diff --summary-md
+    diff_link = tmp_path / "diff.md"
+    diff_link.symlink_to(victim)
+
+    def diff_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/agent-tasks/task-d1/diff"
+        return httpx.Response(200, json={"new_findings": [], "summary": {"new_count": 0}})
+
+    assert (
+        shadowlens_cli.main(
+            [
+                "diff",
+                "--task-id",
+                "task-d1",
+                "--summary-md",
+                str(diff_link),
+                "--base-url",
+                "https://shadowlens.example.com",
+                "--token",
+                "tok-123",
+            ],
+            transport=httpx.MockTransport(diff_handler),
+        )
+        == 1
+    )
+    assert "symlink" in capsys.readouterr().err.lower()
+    assert victim.read_text(encoding="utf-8") == "do-not-overwrite"
+
+    # 3. sarif --summary-md
+    sarif_input = tmp_path / "input.sarif"
+    sarif_input.write_text(json.dumps({"version": "2.1.0", "runs": [{"results": []}]}), encoding="utf-8")
+    sarif_md_link = tmp_path / "sarif.md"
+    sarif_md_link.symlink_to(victim)
+    assert (
+        shadowlens_cli.main(
+            [
+                "sarif",
+                str(sarif_input),
+                "--fail-on",
+                "critical,high",
+                "--summary-md",
+                str(sarif_md_link),
+            ]
+        )
+        == 1
+    )
+    assert "symlink" in capsys.readouterr().err.lower()
+    assert victim.read_text(encoding="utf-8") == "do-not-overwrite"

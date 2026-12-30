@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import difflib
 import hashlib
 import json
@@ -88,6 +89,8 @@ _VALID_EXPORT_LOCALES = ("zh-CN", "en-US")
 _VALID_INSTANT_DOMAINS = ("security", "quality", "performance", "all")
 _MAX_INSTANT_CODE_LEN = 200_000
 _MAX_MCP_INLINE_BASE64_BYTES = 2 * 1024 * 1024
+_MAX_MCP_INLINE_TEXT_BYTES = 512 * 1024
+_TEXT_PREVIEW_CHARS = 2000
 _BINARY_PREVIEW_BYTES = 256
 _CONTENT_DISPOSITION_FILENAME_RE = re.compile(r'filename="?([^";]+)"?', re.I)
 
@@ -342,8 +345,10 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "name": "shadowlens_export_report",
         "description": (
             "Export an authorized Agent audit task report in markdown, json, html, slides, "
-            "csv, pdf, or deliverable bundle format. Binary formats return safe metadata "
-            "and a small preview unless include_base64=true (capped at 2 MiB)."
+            "csv, pdf, or deliverable bundle format. Text and JSON responses default to a "
+            "512 KiB inline cap (set include_content=false for metadata + preview only); "
+            "binary formats return safe metadata and a small preview unless "
+            "include_base64=true. Optional max_bytes is capped at 2 MiB."
         ),
         "inputSchema": {
             "type": "object",
@@ -356,6 +361,16 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "default": "zh-CN",
                 },
                 "include_base64": {"type": "boolean", "default": False},
+                "include_content": {"type": "boolean", "default": True},
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_MCP_INLINE_BASE64_BYTES,
+                    "description": (
+                        "Maximum inline payload size in bytes (<= 2 MiB; defaults to 512 KiB "
+                        "for text/json formats and 2 MiB for binary base64)."
+                    ),
+                },
             },
             "required": ["task_id", "format"],
             "additionalProperties": False,
@@ -2109,10 +2124,21 @@ async def _exec_shadowlens_variant_sweep(
     }
 
 
+def _utf8_preview(raw_bytes: bytes, max_chars: int = _TEXT_PREVIEW_CHARS) -> str:
+    sample = raw_bytes[: max_chars * 4 + 3]
+    if len(raw_bytes) > len(sample):
+        text = codecs.getincrementaldecoder("utf-8")(errors="replace").decode(
+            sample, final=False
+        )
+    else:
+        text = sample.decode("utf-8", errors="replace")
+    return text[:max_chars]
+
+
 async def _exec_shadowlens_export_report(
     args: dict[str, Any], db: AsyncSession, current_user: User
 ) -> dict[str, Any]:
-    from urllib.parse import unquote
+    from urllib.parse import quote, unquote
 
     from app.api.v1.endpoints.agent_tasks import generate_audit_report
 
@@ -2124,6 +2150,19 @@ async def _exec_shadowlens_export_report(
     if locale not in _VALID_EXPORT_LOCALES:
         raise MCPError(INVALID_PARAMS, f"Invalid locale: {locale}")
     include_base64 = _optional_bool(args, "include_base64", default=False)
+    include_content = _optional_bool(args, "include_content", default=True)
+    default_max_bytes = (
+        _MAX_MCP_INLINE_BASE64_BYTES
+        if fmt in _BINARY_EXPORT_FORMATS
+        else _MAX_MCP_INLINE_TEXT_BYTES
+    )
+    max_bytes = _optional_int(
+        args,
+        "max_bytes",
+        default=default_max_bytes,
+        minimum=1,
+        maximum=_MAX_MCP_INLINE_BASE64_BYTES,
+    )
 
     try:
         exported = await generate_audit_report(
@@ -2150,64 +2189,64 @@ async def _exec_shadowlens_export_report(
     }
 
     if fmt == "json":
-        encoded = json.dumps(exported, ensure_ascii=False, default=str).encode("utf-8")
-        return {
-            **base,
-            "content_type": "application/json",
-            "filename": default_filename,
-            "size_bytes": len(encoded),
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-            "is_binary": False,
-            "content": exported,
-        }
-
-    headers = getattr(exported, "headers", {}) or {}
-    content_type = str(
-        getattr(exported, "media_type", None) or headers.get("content-type") or "application/octet-stream"
-    )
-    disposition = str(headers.get("content-disposition") or "")
-    filename = default_filename
-    utf8_marker = "filename*=UTF-8''"
-    if utf8_marker in disposition:
-        filename = unquote(disposition.split(utf8_marker, 1)[1].split(";", 1)[0].strip())
+        raw_bytes = json.dumps(exported, ensure_ascii=False, default=str).encode("utf-8")
+        content_type = "application/json"
+        filename = default_filename
     else:
-        match = _CONTENT_DISPOSITION_FILENAME_RE.search(disposition)
-        if match:
-            filename = match.group(1).strip()
-
-    raw_body = getattr(exported, "body", b"")
-    raw_bytes = raw_body if isinstance(raw_body, bytes) else bytes(raw_body)
-    digest = hashlib.sha256(raw_bytes).hexdigest()
-
-    if fmt in _BINARY_EXPORT_FORMATS:
-        result: dict[str, Any] = {
-            **base,
-            "content_type": content_type,
-            "filename": filename,
-            "size_bytes": len(raw_bytes),
-            "sha256": digest,
-            "is_binary": True,
-            "download_path": f"/api/v1/agent-tasks/{task_id}/export?format={fmt}&locale={locale}",
-        }
-        if include_base64 and len(raw_bytes) <= _MAX_MCP_INLINE_BASE64_BYTES:
-            result["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
-            result["truncated"] = False
+        headers = getattr(exported, "headers", {}) or {}
+        content_type = str(
+            getattr(exported, "media_type", None)
+            or headers.get("content-type")
+            or "application/octet-stream"
+        )
+        disposition = str(headers.get("content-disposition") or "")
+        filename = default_filename
+        utf8_marker = "filename*=UTF-8''"
+        if utf8_marker in disposition:
+            filename = unquote(disposition.split(utf8_marker, 1)[1].split(";", 1)[0].strip())
         else:
-            result["base64_preview"] = base64.b64encode(
-                raw_bytes[:_BINARY_PREVIEW_BYTES]
-            ).decode("ascii")
-            result["truncated"] = True
-        return result
+            match = _CONTENT_DISPOSITION_FILENAME_RE.search(disposition)
+            if match:
+                filename = match.group(1).strip()
+        raw_body = getattr(exported, "body", b"")
+        raw_bytes = raw_body if isinstance(raw_body, bytes) else bytes(raw_body)
 
-    return {
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    download_path = (
+        f"/api/v1/agent-tasks/{quote(task_id, safe='')}/export?format={fmt}&locale={locale}"
+    )
+    meta: dict[str, Any] = {
         **base,
         "content_type": content_type,
         "filename": filename,
         "size_bytes": len(raw_bytes),
         "sha256": digest,
-        "is_binary": False,
-        "content": raw_bytes.decode("utf-8", errors="replace"),
+        "download_path": download_path,
     }
+
+    if fmt in _BINARY_EXPORT_FORMATS:
+        meta["is_binary"] = True
+        if include_content and include_base64 and len(raw_bytes) <= max_bytes:
+            meta["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            meta["truncated"] = False
+        else:
+            meta["base64_preview"] = base64.b64encode(
+                raw_bytes[:_BINARY_PREVIEW_BYTES]
+            ).decode("ascii")
+            meta["truncated"] = True
+        return meta
+
+    meta["is_binary"] = False
+    if not include_content or len(raw_bytes) > max_bytes:
+        meta["content_preview"] = _utf8_preview(
+            raw_bytes, max_chars=min(_TEXT_PREVIEW_CHARS, max_bytes)
+        )
+        meta["truncated"] = True
+        return meta
+
+    meta["content"] = exported if fmt == "json" else raw_bytes.decode("utf-8", errors="replace")
+    meta["truncated"] = False
+    return meta
 
 
 async def _exec_shadowlens_instant_scan(args: dict[str, Any]) -> dict[str, Any]:
