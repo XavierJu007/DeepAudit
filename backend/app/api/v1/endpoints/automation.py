@@ -15,21 +15,55 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.core.config import settings
-from app.core.encryption import encrypt_sensitive_data
-from app.core.permissions import ProjectPermission, require_project_permission
+from app.core.encryption import (
+    SENSITIVE_OTHER_FIELDS,
+    decrypt_config,
+    encrypt_sensitive_data,
+)
+from app.core.permissions import (
+    ProjectPermission,
+    is_system_admin,
+    require_project_permission,
+)
 from app.db.session import get_db
-from app.models.agent_task import AgentTask, AgentTaskStatus, AuditProfile, EngineMode
+from app.models.agent_task import (
+    AgentFinding,
+    AgentTask,
+    AgentTaskStatus,
+    AuditProfile,
+    EngineMode,
+)
 from app.models.automation import ProjectSchedule, ProjectWebhook
 from app.models.project import Project
 from app.models.user import User
+from app.models.user_config import UserConfig
+from app.services.audit_engine.audit_domain import AuditDomain
 from app.services.audit_engine.workspace_loader import _validate_git_ref
 from app.services.audit_log_service import record_audit_event
+from app.services.finding_diff import compute_finding_fingerprint
+from app.services.outbound_notify import (
+    AlertEvent,
+    AlertProvider,
+    AlertSeverity,
+    create_alert_channel,
+    delete_alert_channel,
+    delete_automation_domain,
+    get_alert_channel,
+    get_automation_domain,
+    list_alert_channels,
+    send_alert_channel,
+    serialize_alert_channel,
+    set_automation_domain,
+    update_alert_channel,
+)
+from app.services.pr_review_service import build_pr_review_plan, publish_pr_review
 from app.services.schedule_service import (
     compute_next_run,
     create_scheduled_agent_task,
     validate_cron_expr,
 )
 from app.services.webhook_service import (
+    build_webhook_task_audit_plan,
     decrypt_webhook_credential,
     mask_webhook_credential,
     normalize_commit_sha,
@@ -37,6 +71,7 @@ from app.services.webhook_service import (
     verify_github_signature,
     verify_gitlab_token,
 )
+from app.utils.repo_utils import repository_token
 
 router = APIRouter()
 
@@ -55,6 +90,7 @@ class WebhookCreateRequest(BaseModel):
     auto_comment_pr: bool = False
     enabled: bool = True
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] = AuditProfile.STANDARD
+    audit_domain: AuditDomain = "security"
     target_branch: str | None = Field(default=None, max_length=128)
 
 
@@ -66,6 +102,7 @@ class WebhookUpdateRequest(BaseModel):
     auto_comment_pr: bool | None = None
     enabled: bool | None = None
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] | None = None
+    audit_domain: AuditDomain | None = None
     target_branch: str | None = Field(default=None, max_length=128)
 
 
@@ -81,6 +118,7 @@ class WebhookResponse(BaseModel):
     auto_comment_pr: bool
     enabled: bool
     audit_profile: str
+    audit_domain: AuditDomain = "security"
     target_branch: str | None
     callback_path: str
     last_triggered_at: datetime | None
@@ -96,6 +134,7 @@ class ScheduleCreateRequest(BaseModel):
     cron_expr: str = Field(..., min_length=9, max_length=64)
     branch: str | None = Field(default=None, max_length=128)
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] = AuditProfile.STANDARD
+    audit_domain: AuditDomain = "security"
     enabled: bool = True
 
 
@@ -104,6 +143,7 @@ class ScheduleUpdateRequest(BaseModel):
     cron_expr: str | None = Field(default=None, min_length=9, max_length=64)
     branch: str | None = Field(default=None, max_length=128)
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] | None = None
+    audit_domain: AuditDomain | None = None
     enabled: bool | None = None
 
 
@@ -114,6 +154,7 @@ class ScheduleResponse(BaseModel):
     cron_expr: str
     branch: str | None
     audit_profile: str
+    audit_domain: AuditDomain = "security"
     enabled: bool
     last_run_at: datetime | None
     next_run_at: datetime | None
@@ -122,6 +163,62 @@ class ScheduleResponse(BaseModel):
     created_by: str | None
     created_at: datetime | None
     updated_at: datetime | None
+
+
+class AlertChannelCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    provider: AlertProvider
+    url: str = Field(..., min_length=1, max_length=2048)
+    secret: str | None = Field(default=None, max_length=512)
+    enabled: bool = True
+    events: list[AlertEvent] = Field(default_factory=lambda: ["audit_completed"])
+    domains: list[AuditDomain] = Field(default_factory=lambda: ["all"])
+    min_severity: AlertSeverity = "high"
+    only_if_new_findings: bool = False
+
+
+class AlertChannelUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    provider: AlertProvider | None = None
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
+    secret: str | None = Field(default=None, max_length=512)
+    clear_secret: bool = False
+    enabled: bool | None = None
+    events: list[AlertEvent] | None = None
+    domains: list[AuditDomain] | None = None
+    min_severity: AlertSeverity | None = None
+    only_if_new_findings: bool | None = None
+
+
+class AlertChannelResponse(BaseModel):
+    id: str
+    project_id: str
+    name: str
+    provider: str
+    url_masked: str
+    has_secret: bool
+    secret_preview: str | None
+    enabled: bool
+    events: list[str]
+    domains: list[str]
+    min_severity: str
+    only_if_new_findings: bool
+    created_at: str | None
+    updated_at: str | None
+
+
+class PRReviewRequest(BaseModel):
+    provider: Literal["github", "gitlab"]
+    repo: str = Field(..., min_length=3, max_length=256)
+    pr_number: int = Field(..., gt=0)
+    commit_sha: str | None = Field(default=None, max_length=64)
+    api_base: str | None = Field(default=None, max_length=512)
+    baseline_task_id: str | None = Field(default=None, max_length=64)
+    suppressed_fingerprints: list[str] | None = None
+    dry_run: bool = True
+    only_new: bool = True
+    post_commit_status: bool = False
+    max_inline_comments: int = Field(default=20, ge=0, le=100)
 
 
 class DeleteResponse(BaseModel):
@@ -171,6 +268,7 @@ def _serialize_webhook(wh: ProjectWebhook) -> WebhookResponse:
         auto_comment_pr=bool(wh.auto_comment_pr),
         enabled=bool(wh.enabled),
         audit_profile=wh.audit_profile,
+        audit_domain=get_automation_domain(wh.project_id, "webhooks", wh.id),
         target_branch=wh.target_branch,
         callback_path=f"{settings.API_V1_STR}/webhooks/{wh.provider}/{wh.project_id}",
         last_triggered_at=wh.last_triggered_at,
@@ -190,6 +288,7 @@ def _serialize_schedule(schedule: ProjectSchedule) -> ScheduleResponse:
         cron_expr=schedule.cron_expr,
         branch=schedule.branch,
         audit_profile=schedule.audit_profile,
+        audit_domain=get_automation_domain(schedule.project_id, "schedules", schedule.id),
         enabled=bool(schedule.enabled),
         last_run_at=schedule.last_run_at,
         next_run_at=schedule.next_run_at,
@@ -274,11 +373,13 @@ async def create_project_webhook(
             "auto_comment_pr": webhook.auto_comment_pr,
             "enabled": webhook.enabled,
             "audit_profile": webhook.audit_profile,
+            "audit_domain": payload.audit_domain,
         },
         commit=False,
     )
     await db.commit()
     await db.refresh(webhook)
+    set_automation_domain(project_id, "webhooks", webhook.id, payload.audit_domain)
     return _serialize_webhook(webhook)
 
 
@@ -341,6 +442,8 @@ async def update_project_webhook(
     )
     await db.commit()
     await db.refresh(webhook)
+    if "audit_domain" in fields and payload.audit_domain is not None:
+        set_automation_domain(project_id, "webhooks", webhook.id, payload.audit_domain)
     return _serialize_webhook(webhook)
 
 
@@ -377,6 +480,7 @@ async def delete_project_webhook(
         commit=False,
     )
     await db.commit()
+    delete_automation_domain(project_id, "webhooks", webhook_id)
     return DeleteResponse(deleted=True, id=webhook_id)
 
 
@@ -477,6 +581,7 @@ async def receive_project_webhook(
     profile = (
         matched.audit_profile if matched.audit_profile in _VALID_PROFILES else AuditProfile.STANDARD
     )
+    audit_plan = build_webhook_task_audit_plan(matched)
     task = AgentTask(
         project_id=project.id,
         name=f"[PR #{pr_event.pr_number}] {matched.name}",
@@ -492,6 +597,7 @@ async def receive_project_webhook(
         timeout_seconds=null(),
         security_score=None,
         created_by=creator_id,
+        audit_plan=audit_plan,
         provenance={
             "source": "webhook",
             "provider": normalized_provider,
@@ -501,6 +607,7 @@ async def receive_project_webhook(
             "branch": safe_branch,
             "head_sha": safe_head_sha,
             "repo_full_name": pr_event.repo_full_name,
+            "audit_domain": audit_plan["audit_domain"],
         },
     )
     db.add(task)
@@ -607,11 +714,13 @@ async def create_project_schedule(
             "cron_expr": schedule.cron_expr,
             "enabled": schedule.enabled,
             "audit_profile": schedule.audit_profile,
+            "audit_domain": payload.audit_domain,
         },
         commit=False,
     )
     await db.commit()
     await db.refresh(schedule)
+    set_automation_domain(project_id, "schedules", schedule.id, payload.audit_domain)
     return _serialize_schedule(schedule)
 
 
@@ -678,6 +787,8 @@ async def update_project_schedule(
     )
     await db.commit()
     await db.refresh(schedule)
+    if "audit_domain" in fields and payload.audit_domain is not None:
+        set_automation_domain(project_id, "schedules", schedule.id, payload.audit_domain)
     return _serialize_schedule(schedule)
 
 
@@ -714,6 +825,7 @@ async def delete_project_schedule(
         commit=False,
     )
     await db.commit()
+    delete_automation_domain(project_id, "schedules", schedule_id)
     return DeleteResponse(deleted=True, id=schedule_id)
 
 
@@ -769,3 +881,331 @@ async def run_project_schedule_now(
 
     background_tasks.add_task(_dispatch_task_async, task.id)
     return RunNowResponse(schedule_id=schedule.id, task_id=task.id, status="queued")
+
+
+@router.get(
+    "/projects/{project_id}/alert-channels",
+    response_model=list[AlertChannelResponse],
+)
+async def list_project_alert_channels(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> list[AlertChannelResponse]:
+    await require_project_permission(
+        db, project_id, current_user, ProjectPermission.VIEW, detail="无权查看项目告警渠道"
+    )
+    return [AlertChannelResponse(**serialize_alert_channel(ch)) for ch in list_alert_channels(project_id)]
+
+
+@router.post(
+    "/projects/{project_id}/alert-channels",
+    response_model=AlertChannelResponse,
+    status_code=201,
+)
+async def create_project_alert_channel(
+    project_id: str,
+    payload: AlertChannelCreateRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> AlertChannelResponse:
+    await require_project_permission(
+        db,
+        project_id,
+        current_user,
+        ProjectPermission.EDIT_PROJECT,
+        detail="无权创建项目告警渠道",
+    )
+    try:
+        record = create_alert_channel(
+            project_id,
+            name=_clean_name(payload.name),
+            provider=payload.provider,
+            url=payload.url,
+            secret=payload.secret,
+            enabled=payload.enabled,
+            events=payload.events,
+            domains=payload.domains,
+            min_severity=payload.min_severity,
+            only_if_new_findings=payload.only_if_new_findings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    serialized = serialize_alert_channel(record)
+    await record_audit_event(
+        db,
+        action="alert_channel.create",
+        resource_type="project_alert_channel",
+        resource_id=record["id"],
+        actor=current_user,
+        ip_address=_client_ip(request),
+        summary=f"Created {record['provider']} alert channel '{record['name']}' for project {project_id}",
+        details={
+            "project_id": project_id,
+            "provider": record["provider"],
+            "enabled": record["enabled"],
+            "events": record["events"],
+            "domains": record["domains"],
+            "min_severity": record["min_severity"],
+        },
+        commit=True,
+    )
+    return AlertChannelResponse(**serialized)
+
+
+@router.patch(
+    "/projects/{project_id}/alert-channels/{channel_id}",
+    response_model=AlertChannelResponse,
+)
+async def update_project_alert_channel(
+    project_id: str,
+    channel_id: str,
+    payload: AlertChannelUpdateRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> AlertChannelResponse:
+    await require_project_permission(
+        db,
+        project_id,
+        current_user,
+        ProjectPermission.EDIT_PROJECT,
+        detail="无权修改项目告警渠道",
+    )
+    fields = payload.model_fields_set
+    updates: dict[str, object] = {}
+    for field_name in (
+        "name",
+        "provider",
+        "url",
+        "secret",
+        "enabled",
+        "events",
+        "domains",
+        "min_severity",
+        "only_if_new_findings",
+    ):
+        if field_name in fields:
+            val = getattr(payload, field_name)
+            updates[field_name] = _clean_name(val) if field_name == "name" and val is not None else val
+
+    try:
+        updated = update_alert_channel(
+            project_id,
+            channel_id,
+            updates=updates,
+            clear_secret=payload.clear_secret,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if updated is None:
+        raise HTTPException(status_code=404, detail="告警渠道不存在")
+
+    serialized = serialize_alert_channel(updated)
+    await record_audit_event(
+        db,
+        action="alert_channel.update",
+        resource_type="project_alert_channel",
+        resource_id=channel_id,
+        actor=current_user,
+        ip_address=_client_ip(request),
+        summary=f"Updated alert channel '{updated['name']}' for project {project_id}",
+        details={"project_id": project_id, "fields": sorted(fields)},
+        commit=True,
+    )
+    return AlertChannelResponse(**serialized)
+
+
+@router.delete(
+    "/projects/{project_id}/alert-channels/{channel_id}",
+    response_model=DeleteResponse,
+)
+async def delete_project_alert_channel(
+    project_id: str,
+    channel_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> DeleteResponse:
+    await require_project_permission(
+        db,
+        project_id,
+        current_user,
+        ProjectPermission.EDIT_PROJECT,
+        detail="无权删除项目告警渠道",
+    )
+    if not delete_alert_channel(project_id, channel_id):
+        raise HTTPException(status_code=404, detail="告警渠道不存在")
+    await record_audit_event(
+        db,
+        action="alert_channel.delete",
+        resource_type="project_alert_channel",
+        resource_id=channel_id,
+        actor=current_user,
+        ip_address=_client_ip(request),
+        summary=f"Deleted alert channel {channel_id} from project {project_id}",
+        details={"project_id": project_id, "channel_id": channel_id},
+        commit=True,
+    )
+    return DeleteResponse(deleted=True, id=channel_id)
+
+
+@router.post("/projects/{project_id}/alert-channels/{channel_id}/test")
+async def test_project_alert_channel(
+    project_id: str,
+    channel_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, object]:
+    await require_project_permission(
+        db,
+        project_id,
+        current_user,
+        ProjectPermission.EDIT_PROJECT,
+        detail="无权测试项目告警渠道",
+    )
+    channel = get_alert_channel(project_id, channel_id)
+    if channel is None:
+        raise HTTPException(status_code=404, detail="告警渠道不存在")
+    sample_summary = {
+        "task_id": "test",
+        "task_name": "ShadowLens Alert Channel Test",
+        "status": "completed",
+        "audit_domain": "security",
+        "findings_count": 1,
+        "critical_count": 0,
+        "high_count": 1,
+        "medium_count": 0,
+        "low_count": 0,
+        "new_findings_count": 1,
+    }
+    return await send_alert_channel(
+        channel,
+        sample_summary,
+        event="audit_completed",
+        project_id=project_id,
+    )
+
+
+async def _resolve_pr_review_token(
+    db: AsyncSession,
+    project_id: str,
+    provider: str,
+    current_user: User,
+) -> str | None:
+    webhooks = (
+        await db.scalars(
+            select(ProjectWebhook)
+            .where(
+                ProjectWebhook.project_id == project_id,
+                ProjectWebhook.provider == provider,
+                ProjectWebhook.enabled.is_(True),
+                ProjectWebhook.encrypted_pr_token.is_not(None),
+            )
+            .order_by(ProjectWebhook.updated_at.desc(), ProjectWebhook.created_at.desc())
+        )
+    ).all()
+    for wh in webhooks:
+        token = decrypt_webhook_credential(wh.encrypted_pr_token)
+        if token:
+            return token
+
+    cfg_row = await db.scalar(select(UserConfig).where(UserConfig.user_id == current_user.id))
+    other_cfg: dict[str, object] = {}
+    if cfg_row and cfg_row.other_config:
+        try:
+            loaded = json.loads(cfg_row.other_config)
+            if isinstance(loaded, dict):
+                other_cfg = decrypt_config(loaded, SENSITIVE_OTHER_FIELDS)
+        except ValueError:
+            other_cfg = {}
+    return repository_token(provider, other_cfg, is_superuser=is_system_admin(current_user))
+
+
+@router.post("/agent-tasks/{task_id}/pr-review")
+async def create_task_pr_review(
+    task_id: str,
+    payload: PRReviewRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, object]:
+    task = await db.get(AgentTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="审计任务不存在")
+    required_perm = ProjectPermission.VIEW if payload.dry_run else ProjectPermission.EDIT_PROJECT
+    await require_project_permission(
+        db,
+        task.project_id,
+        current_user,
+        required_perm,
+        detail="无权执行 PR/MR 评审",
+    )
+
+    findings = list(
+        (await db.scalars(select(AgentFinding).where(AgentFinding.task_id == task.id))).all()
+    )
+    baseline_fps: set[str] | None = None
+    if payload.baseline_task_id:
+        baseline_task = await db.get(AgentTask, payload.baseline_task_id)
+        if baseline_task is None or baseline_task.project_id != task.project_id:
+            raise HTTPException(status_code=404, detail="基线任务不存在")
+        baseline_findings = (
+            await db.scalars(
+                select(AgentFinding).where(AgentFinding.task_id == baseline_task.id)
+            )
+        ).all()
+        baseline_fps = {compute_finding_fingerprint(item) for item in baseline_findings}
+
+    plan = build_pr_review_plan(
+        findings,
+        baseline_fingerprints=baseline_fps,
+        suppressed_fingerprints=payload.suppressed_fingerprints,
+        only_new=payload.only_new,
+        max_inline_comments=payload.max_inline_comments,
+        commit_sha=payload.commit_sha or task.commit_sha,
+    )
+
+    token: str | None = None
+    if not payload.dry_run:
+        token = await _resolve_pr_review_token(db, task.project_id, payload.provider, current_user)
+        if not token:
+            raise HTTPException(status_code=400, detail="未配置 PR/MR 访问令牌")
+
+    try:
+        result = await publish_pr_review(
+            plan,
+            provider=payload.provider,
+            repo=payload.repo,
+            pr_number=payload.pr_number,
+            token=token,
+            api_base=payload.api_base,
+            dry_run=payload.dry_run,
+            post_commit_status=payload.post_commit_status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+    if not payload.dry_run:
+        await record_audit_event(
+            db,
+            action="pr_review.publish",
+            resource_type="agent_task",
+            resource_id=task.id,
+            actor=current_user,
+            ip_address=_client_ip(request),
+            summary=f"Published {payload.provider} review for {payload.repo}#{payload.pr_number}",
+            details={
+                "project_id": task.project_id,
+                "provider": payload.provider,
+                "pr_number": payload.pr_number,
+                "inline_comments_count": result["inline_comments_count"],
+                "commit_status": result["commit_status"],
+            },
+            commit=True,
+        )
+    return result

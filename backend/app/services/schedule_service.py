@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.agent_task import AgentTask, AgentTaskStatus, AuditProfile, EngineMode
 from app.models.automation import ProjectSchedule
 from app.models.project import Project
+from app.services.audit_engine.audit_domain import normalize_audit_domain
+from app.services.outbound_notify import get_automation_domain
 
 logger = logging.getLogger(__name__)
 
@@ -213,12 +215,18 @@ def create_scheduled_agent_task(
     creator_id: str,
     now: datetime,
     advance_next_run: bool,
+    audit_domain: str | None = None,
 ) -> AgentTask:
     """Create a pending v2 AgentTask from a schedule and update schedule tracking fields."""
     profile = (
         schedule.audit_profile
         if schedule.audit_profile in _VALID_PROFILES
         else AuditProfile.STANDARD
+    )
+    resolved_domain = (
+        normalize_audit_domain(audit_domain)
+        if audit_domain is not None
+        else get_automation_domain(schedule.project_id, "schedules", schedule.id)
     )
     task = AgentTask(
         project_id=project.id,
@@ -234,10 +242,12 @@ def create_scheduled_agent_task(
         timeout_seconds=null(),
         security_score=None,
         created_by=creator_id,
+        audit_plan={"audit_domain": resolved_domain},
         provenance={
             "source": "schedule",
             "schedule_id": schedule.id,
             "schedule_name": schedule.name,
+            "audit_domain": resolved_domain,
         },
     )
     db.add(task)

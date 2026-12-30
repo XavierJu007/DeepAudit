@@ -1,4 +1,4 @@
-"""ShadowLens developer CLI (audit, diff, sarif, doctor, mcp-serve)."""
+"""ShadowLens developer CLI (audit, diff, sarif, pr-review, doctor, mcp-serve)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
 from app.services.runtime_doctor import collect_runtime_health
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
+VALID_AUDIT_DOMAINS = ("security", "quality", "performance", "all")
+_SUPPRESSED_STATUSES = frozenset({"false_positive", "accepted_risk", "wont_fix"})
 _LEVEL_TO_SEVERITY = {
     "error": "high",
     "warning": "medium",
@@ -111,6 +113,18 @@ def _parse_fail_on(raw: str) -> set[str]:
     return values
 
 
+def _is_sarif_suppressed(result: dict[str, Any]) -> bool:
+    suppressions = result.get("suppressions")
+    if not isinstance(suppressions, list) or not suppressions:
+        return False
+    for entry in suppressions:
+        if isinstance(entry, dict):
+            status = str(entry.get("status") or "accepted").strip().lower()
+            if status == "accepted":
+                return True
+    return False
+
+
 def _extract_sarif_findings(doc: Any) -> list[dict[str, Any]]:
     if not isinstance(doc, dict):
         raise ValueError("SARIF document must be a JSON object.")
@@ -130,6 +144,8 @@ def _extract_sarif_findings(doc: Any) -> list[dict[str, Any]]:
         for res in results:
             if not isinstance(res, dict):
                 raise ValueError("Each SARIF result must be a JSON object.")
+            if _is_sarif_suppressed(res):
+                continue
             props = res.get("properties") if isinstance(res.get("properties"), dict) else {}
             raw_sev = props.get("severity")
             if isinstance(raw_sev, str) and raw_sev.strip().lower() in VALID_SEVERITIES:
@@ -137,6 +153,9 @@ def _extract_sarif_findings(doc: Any) -> list[dict[str, Any]]:
             else:
                 level = str(res.get("level") or "").strip().lower()
                 severity = _LEVEL_TO_SEVERITY.get(level, "info")
+
+            raw_domain = props.get("issue_domain") or props.get("domain") or "security"
+            domain = str(raw_domain).strip().lower() or "security"
 
             file_path = ""
             line_start: int | str = ""
@@ -156,6 +175,7 @@ def _extract_sarif_findings(doc: Any) -> list[dict[str, Any]]:
             findings.append(
                 {
                     "severity": severity,
+                    "domain": domain,
                     "rule": str(res.get("ruleId") or ""),
                     "file_path": file_path,
                     "line_start": line_start,
@@ -172,15 +192,40 @@ def _extract_diff_findings(doc: Any) -> tuple[list[dict[str, Any]], dict[str, An
     if not isinstance(new_findings, list):
         raise ValueError("Diff response must contain a 'new_findings' list.")
 
+    suppressed_keys: set[str] = set()
+    raw_suppressed = doc.get("suppressed")
+    if isinstance(raw_suppressed, list):
+        for entry in raw_suppressed:
+            if isinstance(entry, str) and entry:
+                suppressed_keys.add(entry)
+            elif isinstance(entry, dict):
+                for key_name in ("fingerprint", "id"):
+                    val = entry.get(key_name)
+                    if val:
+                        suppressed_keys.add(str(val))
+
     findings: list[dict[str, Any]] = []
     for item in new_findings:
         if not isinstance(item, dict):
             raise ValueError("Each item in 'new_findings' must be a JSON object.")
+        status = str(item.get("status") or "").strip().lower()
+        fp = str(item.get("fingerprint") or "")
+        item_id = str(item.get("id") or "")
+        if (
+            item.get("suppressed") is True
+            or status in _SUPPRESSED_STATUSES
+            or (fp and fp in suppressed_keys)
+            or (item_id and item_id in suppressed_keys)
+        ):
+            continue
         raw_sev = str(item.get("severity") or "").strip().lower()
         severity = raw_sev if raw_sev in VALID_SEVERITIES else "info"
+        raw_domain = item.get("issue_domain") or item.get("domain") or "security"
+        domain = str(raw_domain).strip().lower() or "security"
         findings.append(
             {
                 "severity": severity,
+                "domain": domain,
                 "rule": str(item.get("category") or item.get("cwe_id") or ""),
                 "file_path": str(item.get("file_path") or ""),
                 "line_start": item.get("line_start") if item.get("line_start") is not None else "",
@@ -233,8 +278,8 @@ def _render_gate_markdown(
         lines.extend(
             [
                 "",
-                "| Severity | Rule | Location | Message |",
-                "| --- | --- | --- | --- |",
+                "| Severity | Domain | Rule | Location | Message |",
+                "| --- | --- | --- | --- | --- |",
             ]
         )
         for item in rows[:20]:
@@ -243,6 +288,7 @@ def _render_gate_markdown(
                 loc = f"{loc}:{item['line_start']}" if loc else str(item["line_start"])
             lines.append(
                 f"| {_escape_md_cell(item['severity'])} "
+                f"| {_escape_md_cell(item.get('domain') or 'security')} "
                 f"| {_escape_md_cell(item['rule'])} "
                 f"| {_escape_md_cell(loc)} "
                 f"| {_escape_md_cell(item['message'])} |"
@@ -334,6 +380,7 @@ def _run_audit(
                 "project_id": args.project_id.strip(),
                 "audit_profile": args.profile,
                 "engine_mode": args.engine_mode,
+                "audit_domain": args.audit_domain,
             }
             if args.name:
                 payload["name"] = args.name
@@ -581,6 +628,54 @@ def _run_doctor(
     return 0
 
 
+def _run_pr_review(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    if args.pr <= 0:
+        raise ValueError("--pr must be a positive integer.")
+    if args.max_comments < 0:
+        raise ValueError("--max-comments must be >= 0.")
+
+    base_url = _resolve_base_url(args.base_url)
+    token = _resolve_token(args.token)
+    api = _api_v1_prefix(base_url)
+    task_id = args.task_id.strip()
+    body: dict[str, Any] = {
+        "provider": args.provider,
+        "repo": args.repo.strip(),
+        "pr_number": args.pr,
+        "dry_run": not args.post,
+        "only_new": not args.all_active,
+        "post_commit_status": bool(args.post_status),
+        "max_inline_comments": args.max_comments,
+    }
+    if args.commit_sha:
+        body["commit_sha"] = args.commit_sha.strip()
+    if args.api_base:
+        body["api_base"] = args.api_base.strip()
+    if args.baseline_task_id:
+        body["baseline_task_id"] = args.baseline_task_id.strip()
+
+    url = f"{api}/agent-tasks/{urllib.parse.quote(task_id, safe='')}/pr-review"
+    with _make_client(transport=transport) as client:
+        result = _request_json(client, "POST", url, token, json_body=body)
+
+    sanitized = sanitize_mcp_payload(result)
+    if args.json:
+        print(json.dumps(sanitized, ensure_ascii=False, indent=2))
+    else:
+        data = sanitized if isinstance(sanitized, dict) else {}
+        mode = "DRY-RUN" if data.get("dry_run", True) else "POSTED"
+        print(
+            f"ShadowLens PR Review ({mode}) {args.provider} {args.repo}#{args.pr}: "
+            f"inline_comments={data.get('inline_comments_count', 0)}, "
+            f"commit_status={data.get('commit_status', 'unknown')}."
+        )
+    return 0
+
+
 def _run_mcp_serve(args: argparse.Namespace) -> int:
     if args.timeout <= 0:
         raise ValueError("--timeout must be > 0.")
@@ -592,7 +687,7 @@ def _run_mcp_serve(args: argparse.Namespace) -> int:
 def _build_parser() -> _CliParser:
     parser = _CliParser(
         prog="shadowlens",
-        description="ShadowLens developer CLI (audit, diff, sarif, doctor, mcp-serve).",
+        description="ShadowLens developer CLI (audit, diff, sarif, pr-review, doctor, mcp-serve).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -614,6 +709,12 @@ def _build_parser() -> _CliParser:
         choices=("standard", "deep_joern", "deep_codeql"),
         default="standard",
         help="Audit engine mode (default: standard).",
+    )
+    p_audit.add_argument(
+        "--audit-domain",
+        choices=VALID_AUDIT_DOMAINS,
+        default="security",
+        help="Audit domain scope (default: security).",
     )
     p_audit.add_argument("--branch", help="Repository branch name.")
     p_audit.add_argument("--diff-base", help="Base git ref for diff-scoped audit.")
@@ -696,6 +797,48 @@ def _build_parser() -> _CliParser:
     p_doctor.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
 
+    # pr-review
+    p_pr = sub.add_parser(
+        "pr-review",
+        help="Preview (dry-run by default) or post PR/MR inline review comments via API.",
+    )
+    p_pr.add_argument("--task-id", required=True, help="Agent task ID.")
+    p_pr.add_argument(
+        "--provider",
+        choices=("github", "gitlab"),
+        required=True,
+        help="Code host provider.",
+    )
+    p_pr.add_argument("--repo", required=True, help="Repository path (owner/repo or group/repo).")
+    p_pr.add_argument("--pr", type=int, required=True, help="Pull/merge request number.")
+    p_pr.add_argument("--commit-sha", help="Head commit SHA for inline reviews and status.")
+    p_pr.add_argument("--api-base", help="Optional HTTPS API base URL override.")
+    p_pr.add_argument("--baseline-task-id", help="Optional baseline task ID for new-only filter.")
+    p_pr.add_argument(
+        "--post",
+        action="store_true",
+        help="Publish comments to the PR/MR instead of returning a dry-run preview.",
+    )
+    p_pr.add_argument(
+        "--all-active",
+        action="store_true",
+        help="Include all active findings instead of only new findings.",
+    )
+    p_pr.add_argument(
+        "--post-status",
+        action="store_true",
+        help="Also post commit status check when --commit-sha is set.",
+    )
+    p_pr.add_argument(
+        "--max-comments",
+        type=int,
+        default=20,
+        help="Maximum inline comments to emit (default: 20).",
+    )
+    p_pr.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_pr.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_pr.add_argument("--json", action="store_true", help="Output JSON.")
+
     # mcp-serve
     p_mcp = sub.add_parser("mcp-serve", help="Run the ShadowLens MCP JSON-RPC 2.0 stdio bridge.")
     p_mcp.add_argument("--base-url", help="ShadowLens API/MCP URL (env: SHADOWLENS_URL).")
@@ -732,6 +875,8 @@ def main(
             return _run_diff(args, transport=transport)
         if args.command == "sarif":
             return _run_sarif(args)
+        if args.command == "pr-review":
+            return _run_pr_review(args, transport=transport)
         if args.command == "doctor":
             return _run_doctor(args, transport=transport)
         if args.command == "mcp-serve":
