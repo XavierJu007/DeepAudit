@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import shutil
@@ -6,7 +7,7 @@ import tempfile
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
@@ -349,6 +350,145 @@ class InstantAnalysisRequest(BaseModel):
     code: str
     language: str
     prompt_template_id: str | None = None
+    audit_domain: Literal["security", "quality", "performance", "all"] = "security"
+
+
+_INSTANT_LANG_SPECS: dict[str, tuple[str, str]] = {
+    "python": ("snippet.py", "python"),
+    "py": ("snippet.py", "python"),
+    "javascript": ("snippet.js", "javascript"),
+    "js": ("snippet.js", "javascript"),
+    "jsx": ("snippet.jsx", "javascript"),
+    "mjs": ("snippet.mjs", "javascript"),
+    "cjs": ("snippet.cjs", "javascript"),
+    "typescript": ("snippet.ts", "typescript"),
+    "ts": ("snippet.ts", "typescript"),
+    "tsx": ("snippet.tsx", "typescript"),
+    "java": ("Snippet.java", "java"),
+    "kotlin": ("Snippet.kt", "kotlin"),
+    "kt": ("Snippet.kt", "kotlin"),
+    "go": ("snippet.go", "go"),
+    "golang": ("snippet.go", "go"),
+    "php": ("snippet.php", "php"),
+}
+
+_INSTANT_DOMAIN_GUIDANCE: dict[str, str] = {
+    "security": "Focus on security vulnerabilities (injection, auth, SSRF, deserialization, secrets, access control).",
+    "quality": "Focus on code quality and maintainability (complexity, nesting, clones, swallowed exceptions, unclosed resources, structure).",
+    "performance": "Focus on performance bottlenecks (N+1 queries, blocking I/O in async, regex/ReDoS, unbounded queries, lock contention, algorithmic complexity).",
+    "all": "Cover security vulnerabilities, code quality/maintainability issues, and performance bottlenecks.",
+}
+
+_MAX_GUIDANCE_FINDINGS = 15
+
+
+def _resolve_instant_language(language: str) -> tuple[str, str]:
+    norm = (language or "").strip().lower()
+    return _INSTANT_LANG_SPECS.get(norm, ("snippet.txt", norm))
+
+
+def _normalize_deterministic_finding(
+    item: dict[str, Any], *, issue_domain: str, engine: str
+) -> dict[str, Any]:
+    line_start = int(item.get("line_start") or item.get("line") or 1)
+    line_end = int(item.get("line_end") or line_start)
+    description = str(item.get("summary") or item.get("description") or "")
+    out: dict[str, Any] = {
+        "rule_id": item.get("rule_id") or item.get("pattern_id") or "",
+        "issue_domain": issue_domain,
+        "category": item.get("category") or "",
+        "severity": str(item.get("severity") or "medium").lower(),
+        "title": item.get("title") or "",
+        "title_zh": item.get("title_zh") or item.get("title") or "",
+        "description": description,
+        "file_path": item.get("file_path") or "",
+        "line": line_start,
+        "line_start": line_start,
+        "line_end": max(line_start, line_end),
+        "remediation": item.get("remediation") or "",
+        "engine": engine,
+    }
+    if item.get("cwe_id"):
+        out["cwe_id"] = item["cwe_id"]
+    if item.get("snippet"):
+        out["code_snippet"] = item["snippet"]
+    if item.get("symbol_name"):
+        out["symbol_name"] = item["symbol_name"]
+    if item.get("vulnerability_type"):
+        out["vulnerability_type"] = item["vulnerability_type"]
+    if item.get("domain_metrics"):
+        out["domain_metrics"] = item["domain_metrics"]
+    return out
+
+
+def _run_deterministic_instant_analysis(
+    code: str, language: str, audit_domain: str
+) -> list[dict[str, Any]]:
+    if not code or not code.strip():
+        return []
+    filename, semantic_lang = _resolve_instant_language(language)
+    findings: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="shadowlens-instant-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        (tmp_root / filename).write_text(code, encoding="utf-8")
+
+        if audit_domain in {"security", "all"}:
+            from app.services.audit_engine.vuln_db.semantic_rules import scan_semantic_rules
+
+            for hit in scan_semantic_rules(filename, code, semantic_lang, skip_tests=False):
+                findings.append(
+                    _normalize_deterministic_finding(
+                        hit, issue_domain="security", engine="semantic"
+                    )
+                )
+
+        if audit_domain in {"quality", "all"}:
+            from app.services.audit_engine.quality_analyzer import analyze_code_quality
+
+            qual = analyze_code_quality(tmp_root, max_files=1)
+            for hit in qual.get("findings") or ():
+                findings.append(
+                    _normalize_deterministic_finding(
+                        hit, issue_domain="quality", engine="quality_ast"
+                    )
+                )
+
+        if audit_domain in {"performance", "all"}:
+            from app.services.audit_engine.performance_analyzer import analyze_performance_hotspots
+
+            perf = analyze_performance_hotspots(tmp_root, max_files=1)
+            for hit in perf.get("findings") or ():
+                findings.append(
+                    _normalize_deterministic_finding(
+                        hit, issue_domain="performance", engine="performance_ast"
+                    )
+                )
+
+    return findings
+
+
+def _build_instant_guidance_context(
+    audit_domain: str, deterministic_findings: list[dict[str, Any]]
+) -> str:
+    lines = [
+        f"Audit Domain: {audit_domain}",
+        _INSTANT_DOMAIN_GUIDANCE.get(audit_domain, _INSTANT_DOMAIN_GUIDANCE["security"]),
+    ]
+    if deterministic_findings:
+        lines.append(
+            f"Deterministic AST/Semantic Pre-Analysis Findings ({len(deterministic_findings)} total):"
+        )
+        for item in deterministic_findings[:_MAX_GUIDANCE_FINDINGS]:
+            summary = item["description"].replace("\n", " ")[:140]
+            lines.append(
+                f"- [{item['issue_domain']}|{item['severity']}|{item['rule_id']}] "
+                f"L{item['line_start']}: {item['title']} — {summary}"
+            )
+        lines.append(
+            "Verify, contextualize, and expand on these findings without dropping valid issues or reporting false positives."
+        )
+    return "\n".join(lines)
 
 
 class InstantAnalysisResponse(BaseModel):
@@ -404,6 +544,11 @@ async def instant_analysis(
 
     start_time = datetime.now(UTC)
 
+    deterministic_findings = await asyncio.to_thread(
+        _run_deterministic_instant_analysis, req.code, req.language, req.audit_domain
+    )
+    guidance_context = _build_instant_guidance_context(req.audit_domain, deterministic_findings)
+
     try:
         # 如果指定了提示词模板，使用自定义分析
         # 统一使用 analyze_code_with_rules，会自动使用默认模板
@@ -413,9 +558,10 @@ async def instant_analysis(
             prompt_template_id=req.prompt_template_id,
             db_session=db,
             use_default_template=True,  # 没有指定模板时使用数据库中的默认模板
+            cross_file_context=guidance_context,
         )
     except Exception as e:
-        # 分析失败，返回错误信息
+        # 分析失败，返回错误信息（保持既有错误契约，不掩盖鉴权/配置/LLM 故障）
         error_msg = str(e)
         print(f"❌ 即时分析失败: {error_msg}")
         raise HTTPException(status_code=500, detail=f"代码分析失败: {error_msg}") from e
@@ -423,12 +569,18 @@ async def instant_analysis(
     end_time = datetime.now(UTC)
     duration = (end_time - start_time).total_seconds()
 
+    enriched_result = {
+        **result,
+        "audit_domain": req.audit_domain,
+        "deterministic_findings": deterministic_findings,
+    }
+
     # Save record
     analysis = InstantAnalysis(
         user_id=current_user.id,
         language=req.language,
         code_content="",  # Do not persist code for privacy
-        analysis_result=json.dumps(result),
+        analysis_result=json.dumps(enriched_result),
         issues_count=len(result.get("issues", [])),
         quality_score=result.get("quality_score", 0),
         analysis_time=duration,
@@ -438,7 +590,7 @@ async def instant_analysis(
     await db.refresh(analysis)
 
     # Return result with analysis ID for export functionality
-    return {**result, "analysis_id": analysis.id, "analysis_time": duration}
+    return {**enriched_result, "analysis_id": analysis.id, "analysis_time": duration}
 
 
 @router.get("/instant/history", response_model=list[InstantAnalysisResponse])
@@ -531,9 +683,12 @@ async def export_instant_report_pdf(
     except json.JSONDecodeError:
         analysis_result = {}
 
-    # 生成 PDF
+    # 生成 PDF（兼容并行分支中尚未合并的 audit_domain 参数）
+    pdf_kwargs: dict[str, Any] = {"locale": locale}
+    if "audit_domain" in inspect.signature(ReportGenerator.generate_instant_report).parameters:
+        pdf_kwargs["audit_domain"] = analysis_result.get("audit_domain") or "security"
     pdf_bytes = ReportGenerator.generate_instant_report(
-        analysis_result, analysis.language, analysis.analysis_time, locale=locale
+        analysis_result, analysis.language, analysis.analysis_time, **pdf_kwargs
     )
 
     # 返回 PDF 文件
