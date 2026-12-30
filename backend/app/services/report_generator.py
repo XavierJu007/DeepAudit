@@ -7,14 +7,41 @@ import html
 import io
 import os
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
+from jinja2 import Template
+from markupsafe import Markup
+
+from app.services.audit_engine.audit_domain import normalize_audit_domain
+from app.services.html_report_generator import (
+    build_compliance_matrix,
+    build_domain_severity_matrix,
+    build_remediation_roadmap,
+    domain_display_title,
+    domain_label,
+    extract_domain_metrics,
+    extract_hotspots_data,
+    extract_issue_domain,
+    extract_poc_commands,
+    extract_reachable_sca_summary,
+    extract_score_value,
+    extract_suppression_info,
+    highlight_diff_pygments,
+    infer_cwe,
+    norm_severity,
+    render_horizontal_bars_svg,
+    render_score_gauge_svg,
+    render_severity_domain_svg,
+    render_shadowlens_emblem_svg,
+    resolve_finding_priority,
+    resolve_generated_timestamp,
+    safe_redact,
+)
 from app.services.report_locale import ReportLocale
 from app.services.task_markdown_report import build_task_markdown_report
 from app.utils.redaction import redact_secrets
-from jinja2 import Template
-from markupsafe import Markup
 
 
 class ReportGenerator:
@@ -665,7 +692,12 @@ class ReportGenerator:
         return processed
 
     @classmethod
-    def _render_pdf(cls, context: dict[str, Any]) -> bytes:
+    def _render_pdf(
+        cls,
+        context: dict[str, Any],
+        *,
+        template_str: str | None = None,
+    ) -> bytes:
         # Load the native renderer only for PDF downloads.
         if sys.platform == "darwin":
             fallback = os.environ.get("DYLD_FALLBACK_LIBRARY_PATH", "")
@@ -693,7 +725,7 @@ class ReportGenerator:
                 return {"string": payload, "mime_type": logo_mime}
             raise ValueError("报告仅支持内嵌的项目 Logo")
 
-        template = Template(cls._TEMPLATE, autoescape=True)
+        template = Template(template_str or cls._TEMPLATE, autoescape=True)
         html_content = template.render(**context)
         font_config = FontConfiguration()
         pdf_file = io.BytesIO()
@@ -702,6 +734,409 @@ class ReportGenerator:
         )
         pdf_file.seek(0)
         return pdf_file.getvalue()
+
+    _PUBLICATION_TEMPLATE = """<!DOCTYPE html>
+<html lang="{{ t.lang }}">
+<head>
+<meta charset="UTF-8">
+<title>{{ title }}</title>
+<style>
+@page {
+    size: A4;
+    margin: 2.2cm 1.9cm 2.1cm 1.9cm;
+    @top-left {
+        content: "SHADOWLENS";
+        font-size: 7.5pt;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        color: #c2410c;
+        font-family: "Inter", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    }
+    @top-right {
+        content: "{{ running_title }}";
+        font-size: 7.5pt;
+        color: #767067;
+        font-family: "Inter", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    }
+    @bottom-left {
+        content: "{{ running_project }} · {{ report_id }}";
+        font-size: 7.5pt;
+        color: #767067;
+        font-family: "Inter", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    }
+    @bottom-right {
+        content: counter(page) " / " counter(pages);
+        font-size: 8pt;
+        color: #4d4840;
+        font-family: "Inter", ui-monospace, monospace;
+    }
+}
+@page cover {
+    size: A4;
+    margin: 0;
+    @top-left { content: none; }
+    @top-right { content: none; }
+    @bottom-left { content: none; }
+    @bottom-right { content: none; }
+}
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    color: #181715;
+    background: #ffffff;
+    font-family: "Inter", "PingFang SC", "WenQuanYi Micro Hei", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif;
+    font-size: 9pt;
+    line-height: 1.5;
+}
+.mono { font-family: "JetBrains Mono", "Menlo", "Consolas", ui-monospace, monospace; }
+.cover-page {
+    page: cover;
+    break-after: page;
+    page-break-after: always;
+    padding: 3.2cm 2.4cm 2.4cm 2.4cm;
+    background: #faf9f7;
+    height: 297mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    border-top: 6px solid #c2410c;
+}
+.cover-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.14em; font-size: 10pt; color: #181715; }
+.cover-eyebrow { font-size: 8.5pt; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; color: #c2410c; margin-bottom: 10px; }
+.cover-page h1.title { font-size: 27pt; font-weight: 800; line-height: 1.12; letter-spacing: -0.02em; margin: 0 0 10px 0; color: #181715; }
+.cover-sub { font-size: 12pt; color: #4d4840; margin: 0 0 28px 0; }
+.cover-hero { display: table; width: 100%; border-top: 1px solid #d9d3c7; border-bottom: 1px solid #d9d3c7; padding: 20px 0; margin-bottom: 24px; }
+.cover-hero-left { display: table-cell; vertical-align: middle; width: 65%; padding-right: 16px; }
+.cover-hero-right { display: table-cell; vertical-align: middle; text-align: right; width: 35%; }
+.cover-kpis { width: 100%; border-collapse: collapse; margin-top: 6px; }
+.cover-kpis td { padding: 8px 10px 8px 0; vertical-align: top; }
+.cover-kpi-lbl { display: block; font-size: 7pt; text-transform: uppercase; letter-spacing: 0.08em; color: #767067; }
+.cover-kpi-val { display: block; font-size: 17pt; font-weight: 700; color: #181715; margin-top: 2px; }
+.cover-meta { width: 100%; border-collapse: collapse; font-size: 8.5pt; color: #4d4840; }
+.cover-meta td { padding: 5px 0; border-bottom: 1px solid #e4e0d8; }
+.cover-meta td.k { width: 30%; color: #767067; text-transform: uppercase; font-size: 7.5pt; letter-spacing: 0.08em; }
+.cover-foot { font-size: 7.5pt; color: #767067; border-top: 1px solid #d9d3c7; padding-top: 10px; }
+
+.page-break { break-after: page; page-break-after: always; }
+.section-h {
+    font-size: 12pt;
+    font-weight: 700;
+    color: #181715;
+    letter-spacing: -0.01em;
+    border-bottom: 1.5px solid #181715;
+    padding-bottom: 5px;
+    margin: 22px 0 12px 0;
+    break-after: avoid;
+}
+.sub-h {
+    font-size: 8pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: #767067;
+    margin: 12px 0 6px 0;
+    break-after: avoid;
+}
+.toc-list { list-style: none; padding: 0; margin: 12px 0 0 0; }
+.toc-item { padding: 6px 0; border-bottom: 1px dotted #c7c0b3; font-size: 9.2pt; }
+.toc-item.sub { padding-left: 16px; font-size: 8.4pt; color: #4d4840; border-bottom-color: #e4e0d8; }
+.toc-item a { text-decoration: none; color: inherit; display: block; }
+.toc-item a::after { content: target-counter(attr(href), page); float: right; font-family: ui-monospace, monospace; color: #4d4840; }
+
+.charts-table { width: 100%; border-collapse: collapse; margin: 8px 0 14px 0; }
+.charts-table td { vertical-align: top; width: 50%; padding-right: 12px; }
+.charts-table td:last-child { padding-right: 0; padding-left: 12px; }
+.chart-box svg { max-width: 100%; height: auto; }
+
+.sca-bar { width: 100%; border-collapse: collapse; margin: 6px 0 12px 0; background: #faf9f7; border-top: 2px solid #c2410c; }
+.sca-bar td { padding: 8px 10px; border-bottom: 1px solid #e4e0d8; font-size: 8.2pt; }
+.clean-tbl { width: 100%; border-collapse: collapse; font-size: 8pt; margin: 8px 0 14px 0; }
+.clean-tbl th { text-align: left; font-size: 7pt; text-transform: uppercase; letter-spacing: 0.06em; color: #767067; padding: 5px 6px 5px 0; border-bottom: 1px solid #c7c0b3; }
+.clean-tbl td { padding: 5px 6px 5px 0; border-bottom: 1px solid #e4e0d8; color: #2d2924; vertical-align: top; }
+
+.roadmap-tbl { width: 100%; border-collapse: collapse; margin: 8px 0 14px 0; }
+.roadmap-tbl td { width: 33.3%; vertical-align: top; padding: 10px 10px 8px 0; border-top: 2.5px solid #c7c0b3; }
+.roadmap-tbl td.p0 { border-top-color: #b42318; }
+.roadmap-tbl td.p1 { border-top-color: #c2410c; }
+.roadmap-tbl td.p2 { border-top-color: #1d4ed8; }
+.rm-title { font-size: 8.5pt; font-weight: 700; color: #181715; margin-bottom: 4px; }
+.rm-item { font-size: 7.8pt; color: #4d4840; padding: 3px 0; border-top: 1px solid #ece8e1; }
+
+.finding-card {
+    border-left: 3px solid #c7c0b3;
+    border-bottom: 1px solid #e4e0d8;
+    padding: 8px 0 12px 12px;
+    margin: 12px 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
+}
+.finding-card.sev-critical { border-left-color: #b42318; }
+.finding-card.sev-high { border-left-color: #c2410c; }
+.finding-card.sev-medium { border-left-color: #a16207; }
+.finding-card.sev-low { border-left-color: #1d4ed8; }
+.finding-head { display: table; width: 100%; margin-bottom: 3px; }
+.finding-title { display: table-cell; font-size: 10pt; font-weight: 700; color: #181715; padding-right: 10px; }
+.finding-sev { display: table-cell; text-align: right; white-space: nowrap; font-size: 7.5pt; font-weight: 700; letter-spacing: 0.06em; vertical-align: top; }
+.sev-color-critical { color: #b42318; }
+.sev-color-high { color: #c2410c; }
+.sev-color-medium { color: #a16207; }
+.sev-color-low { color: #1d4ed8; }
+.sev-color-info { color: #57534e; }
+.finding-meta { font-size: 7.6pt; color: #4d4840; margin-bottom: 6px; }
+.metrics-line { font-size: 7.8pt; color: #181715; background: #f4f2ed; padding: 4px 8px; margin: 4px 0 6px 0; border-radius: 2px; }
+.finding-desc { font-size: 8.6pt; color: #2d2924; margin: 0 0 6px 0; line-height: 1.48; }
+.code-block, .pdf-diff-block {
+    background: #f5f3ee;
+    border: 1px solid #e4e0d8;
+    border-radius: 2px;
+    padding: 6px 8px;
+    font-size: 7.4pt;
+    line-height: 1.38;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: "JetBrains Mono", "Menlo", "Consolas", ui-monospace, monospace;
+    margin: 4px 0 6px 0;
+}
+.diff-line { display: block; padding: 0 3px; }
+.diff-add { background: #ecfdf3; color: #14532d; }
+.diff-del { background: #fef2f2; color: #7f1d1d; }
+.diff-hunk { color: #1e40af; font-weight: 600; }
+.diff-meta { color: #6b655c; font-weight: 600; }
+.note-line { font-size: 8.2pt; color: #2d2924; border-left: 2px solid #767067; padding: 3px 8px; margin: 5px 0; background: #faf9f7; }
+.ev-step { font-size: 7.8pt; color: #2d2924; margin: 3px 0 3px 6px; }
+.empty-state { padding: 18px; text-align: center; border: 1px dashed #c7c0b3; color: #767067; margin: 12px 0; }
+.report-footer { margin-top: 22px; padding-top: 8px; border-top: 1px solid #e4e0d8; font-size: 7.5pt; color: #767067; text-align: center; }
+</style>
+</head>
+<body>
+<!-- Executive Cover Page -->
+<section class="cover-page">
+    <div class="cover-brand">
+        {{ emblem_svg }}
+        <span>SHADOWLENS</span>
+    </div>
+    <div>
+        <div class="cover-eyebrow">SHADOWLENS · {{ audit_domain|upper }}</div>
+        <h1 class="title">{{ title }}</h1>
+        <p class="cover-sub">{{ project_label }}</p>
+        <div class="cover-hero">
+            <div class="cover-hero-left">
+                <table class="cover-kpis">
+                    <tr>
+                        {% for label, value in cover_kpis %}
+                        <td>
+                            <span class="cover-kpi-lbl">{{ label }}</span>
+                            <span class="cover-kpi-val mono">{{ value }}</span>
+                        </td>
+                        {% endfor %}
+                    </tr>
+                </table>
+            </div>
+            <div class="cover-hero-right">{{ score_gauge_svg }}</div>
+        </div>
+        <table class="cover-meta">
+            <tr><td class="k">{{ t('项目', 'Project') }}</td><td class="mono">{{ project_label }}</td></tr>
+            <tr><td class="k">{{ t('报告编号', 'Report ID') }}</td><td class="mono">{{ report_id }}</td></tr>
+            <tr><td class="k">{{ t('审计维度', 'Audit Domain') }}</td><td class="mono">{{ audit_domain }}</td></tr>
+            <tr><td class="k">{{ t('分支 / 提交', 'Branch / Commit') }}</td><td class="mono">{{ branch_label }} / {{ commit_label }}</td></tr>
+            <tr><td class="k">{{ t('引擎', 'Engine') }}</td><td class="mono">{{ engine_label }}</td></tr>
+            <tr><td class="k">{{ t('生成时间', 'Generated') }}</td><td class="mono">{{ generated_at }}</td></tr>
+            {% for label, value in provenance_items or [] %}
+            <tr><td class="k">{{ label }}</td><td class="mono">{{ value }}</td></tr>
+            {% endfor %}
+        </table>
+    </div>
+    <div class="cover-foot">
+        ShadowLens · {{ t('本报告由 AI 自动生成，注意核实鉴别。', 'This report was generated by AI. Verify the findings independently.') }}
+    </div>
+</section>
+
+<!-- Table of Contents -->
+<section class="page-break">
+    <h2 class="section-h">{{ t('目录', 'Table of Contents') }}</h2>
+    <ul class="toc-list">
+        <li class="toc-item"><a href="#exec-summary">{{ t('执行摘要与分布图表', 'Executive Summary & Distribution Charts') }}</a></li>
+        {% if sca_summary %}
+        <li class="toc-item"><a href="#sca-section">{{ t('可达性 SCA 降噪分析', 'Reachable SCA Noise Reduction') }}</a></li>
+        {% endif %}
+        <li class="toc-item"><a href="#roadmap-section">{{ t('分阶段修复路线图 (P0 / P1 / P2)', 'Phased Remediation Roadmap (P0 / P1 / P2)') }}</a></li>
+        <li class="toc-item"><a href="#findings-section">{{ t('审计发现明细', 'Audit Findings') }} ({{ issues|length }})</a></li>
+        {% for issue in issues[:20] %}
+        <li class="toc-item sub"><a href="#pdf-finding-{{ loop.index }}">{{ loop.index }}. [{{ issue.severity|upper }}] {{ issue.title }}</a></li>
+        {% endfor %}
+        {% if suppressed_items %}
+        <li class="toc-item"><a href="#suppressed-section">{{ t('已忽略发现附录', 'Suppressed Findings Appendix') }} ({{ suppressed_items|length }})</a></li>
+        {% endif %}
+    </ul>
+</section>
+
+<!-- Executive Summary & Charts -->
+<section id="exec-summary">
+    <h2 class="section-h">{{ t('执行摘要与分布图表', 'Executive Summary & Distribution Charts') }}</h2>
+    <table class="charts-table">
+        <tr>
+            <td>
+                <div class="sub-h">{{ t('严重度 × 维度矩阵', 'Severity × Domain Matrix') }}</div>
+                <div class="chart-box">{{ matrix_svg }}</div>
+            </td>
+            <td>
+                <div class="sub-h">{{ dist_chart_title }}</div>
+                <div class="chart-box">{{ dist_chart_svg }}</div>
+            </td>
+        </tr>
+    </table>
+    {% if cwe_top25_line %}
+    <div class="note-line"><strong>{{ t('CWE Top 25 命中', 'CWE Top 25 Hits') }}:</strong> <span class="mono">{{ cwe_top25_line }}</span></div>
+    {% endif %}
+</section>
+
+{% if sca_summary %}
+<section id="sca-section">
+    <h2 class="section-h">{{ t('可达性 SCA 降噪分析', 'Reachable SCA Noise Reduction') }}</h2>
+    <table class="sca-bar">
+        <tr>
+            <td><strong>{{ t('噪音削减率', 'Noise Reduction') }}:</strong> <span class="mono">{{ sca_summary.noise_reduction_pct }}%</span></td>
+            <td><strong>{{ t('确认可达', 'Reachable') }}:</strong> <span class="mono">{{ sca_summary.reachable_confirmed }}</span></td>
+            <td><strong>{{ t('仅导入', 'Imported') }}:</strong> <span class="mono">{{ sca_summary.imported_only }}</span></td>
+            <td><strong>{{ t('不可达', 'Unreachable') }}:</strong> <span class="mono">{{ sca_summary.unreachable_dependency }}</span></td>
+            <td><strong>{{ t('CVE 总数', 'Total CVEs') }}:</strong> <span class="mono">{{ sca_summary.total_vulnerabilities }}</span></td>
+        </tr>
+    </table>
+    {% if sca_summary.cves %}
+    <table class="clean-tbl">
+        <thead><tr><th>CVE</th><th>Package</th><th>Severity</th><th>Reachability</th><th>Fixed</th></tr></thead>
+        <tbody>
+            {% for c in sca_summary.cves[:8] %}
+            <tr>
+                <td class="mono">{{ c.cve_id }}</td>
+                <td class="mono">{{ c.package }}@{{ c.installed_version }}</td>
+                <td class="sev-color-{{ c.severity }}">{{ c.severity|upper }}</td>
+                <td class="mono">{{ c.reachability }}</td>
+                <td class="mono">{{ c.fixed_version or '—' }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% endif %}
+</section>
+{% endif %}
+
+<!-- Phased Remediation Roadmap -->
+<section id="roadmap-section">
+    <h2 class="section-h">{{ t('分阶段修复路线图', 'Phased Remediation Roadmap') }}</h2>
+    <table class="roadmap-tbl">
+        <tr>
+            <td class="p0">
+                <div class="rm-title">{{ t('P0 · 立即止血', 'P0 · Immediate Containment') }} ({{ roadmap.P0|length }})</div>
+                {% for it in roadmap.P0[:8] %}<div class="rm-item">{{ it.title }} <span class="mono">({{ it.location }})</span></div>{% endfor %}
+                {% if not roadmap.P0 %}<div class="rm-item">{{ t('无', 'None') }}</div>{% endif %}
+            </td>
+            <td class="p1">
+                <div class="rm-title">{{ t('P1 · 核心加固', 'P1 · Core Hardening') }} ({{ roadmap.P1|length }})</div>
+                {% for it in roadmap.P1[:8] %}<div class="rm-item">{{ it.title }} <span class="mono">({{ it.location }})</span></div>{% endfor %}
+                {% if not roadmap.P1 %}<div class="rm-item">{{ t('无', 'None') }}</div>{% endif %}
+            </td>
+            <td class="p2">
+                <div class="rm-title">{{ t('P2 · 技术债务', 'P2 · Technical Debt') }} ({{ roadmap.P2|length }})</div>
+                {% for it in roadmap.P2[:8] %}<div class="rm-item">{{ it.title }} <span class="mono">({{ it.location }})</span></div>{% endfor %}
+                {% if not roadmap.P2 %}<div class="rm-item">{{ t('无', 'None') }}</div>{% endif %}
+            </td>
+        </tr>
+    </table>
+</section>
+
+<!-- Findings Detail -->
+<section id="findings-section">
+    <h2 class="section-h">{{ t('审计发现明细', 'Audit Findings') }} ({{ issues|length }})</h2>
+    {% if issues %}
+        {% for issue in issues %}
+        <article class="finding-card sev-{{ issue.severity }}" id="pdf-finding-{{ loop.index }}">
+            <div class="finding-head">
+                <div class="finding-title">{{ loop.index }}. {{ issue.title }}</div>
+                <div class="finding-sev sev-color-{{ issue.severity }}">[{{ issue.severity_label }}] · {{ issue.priority }}</div>
+            </div>
+            <div class="finding-meta mono">
+                {{ issue.domain_label }}{% if issue.file_path or issue.line_range %} · {{ issue.file_path }}{% if issue.line_range %}:{{ issue.line_range }}{% endif %}{% endif %}{% if issue.cwe_id and issue.issue_domain == 'security' %} · {{ issue.cwe_id }}{% endif %}{% if issue.verification_tier %} · {{ issue.verification_tier }}{% endif %}{% if issue.status %} · {{ issue.status }}{% endif %}
+            </div>
+            {% if issue.domain_metrics_text %}
+            <div class="metrics-line mono"><strong>{{ t('维度指标', 'Domain Metrics') }}:</strong> {{ issue.domain_metrics_text }}</div>
+            {% endif %}
+            {% if issue.description %}
+            <p class="finding-desc">{{ issue.description }}</p>
+            {% endif %}
+            {% if issue.code_snippet %}
+            <div class="code-block">{{ issue.code_snippet }}</div>
+            {% endif %}
+            {% if issue.critic_reasoning %}
+            <div class="note-line"><strong>{{ t('Critic 审查', 'Critic Review') }}:</strong> [{{ issue.critic_verdict or 'reviewed' }}] {{ issue.critic_reasoning }}</div>
+            {% endif %}
+            {% if issue.evidence_chain %}
+            <div class="sub-h">{{ t('跨文件证据链', 'Cross-File Evidence Chain') }}</div>
+            {% for step in issue.evidence_chain %}
+            <div class="ev-step mono">{{ step.step }}. [{{ step.role }}] {{ step.file_path }}:{{ step.line_start }}{% if step.symbol %} ({{ step.symbol }}){% endif %} — {{ step.explanation }}</div>
+            {% if step.code_snippet %}<div class="code-block">{{ step.code_snippet }}</div>{% endif %}
+            {% endfor %}
+            {% endif %}
+            {% if issue.counter_evidence_list %}
+            <div class="note-line"><strong>{{ t('反证与复核依据', 'Counter-Evidence') }}:</strong> {% for ce in issue.counter_evidence_list %}<div class="mono">- {{ ce }}</div>{% endfor %}</div>
+            {% endif %}
+            {% if issue.issue_domain == 'security' and (issue.poc_curl or issue.poc_burp) %}
+            <div class="sub-h">{{ t('验证摘要 / PoC', 'Verification Summary / PoC') }}</div>
+            {% if issue.poc_curl %}<div class="code-block">{{ issue.poc_curl }}</div>{% endif %}
+            {% if issue.poc_burp %}<div class="code-block">{{ issue.poc_burp }}</div>{% endif %}
+            {% endif %}
+            {% if issue.suggestion %}
+            <div class="note-line"><strong>{{ t('建议', 'Recommendation') }}:</strong> {{ issue.suggestion }}</div>
+            {% endif %}
+            {% if issue.fix_diff_html %}
+            <div class="sub-h">{{ t('修复补丁', 'Suggested Patch') }}</div>
+            {{ issue.fix_diff_html }}
+            {% endif %}
+        </article>
+        {% endfor %}
+    {% else %}
+        <div class="empty-state"><strong>{{ t('未发现代码问题', 'No Code Issues Found') }}</strong></div>
+    {% endif %}
+</section>
+
+{% if suppressed_items %}
+<section id="suppressed-section" style="break-before: page; page-break-before: always;">
+    <h2 class="section-h">{{ t('已忽略发现附录', 'Suppressed Findings Appendix') }} ({{ suppressed_items|length }})</h2>
+    <p style="font-size:8pt;color:#767067;margin:0 0 8px 0;">{{ t('以下项已排除出有效计数、路线图与分布图表。', 'Excluded from active counts, roadmap, and distribution charts.') }}</p>
+    <table class="clean-tbl">
+        <thead>
+            <tr>
+                <th>{{ t('发现项', 'Finding') }}</th>
+                <th>{{ t('维度', 'Domain') }}</th>
+                <th>{{ t('严重度', 'Severity') }}</th>
+                <th>{{ t('位置', 'Location') }}</th>
+                <th>{{ t('状态', 'Status') }}</th>
+                <th>{{ t('原因', 'Reason') }}</th>
+                <th>{{ t('到期时间', 'Expires') }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for s in suppressed_items %}
+            <tr>
+                <td>{{ s.title }}</td>
+                <td>{{ s.domain_label }}</td>
+                <td class="sev-color-{{ s.severity }}">{{ s.severity|upper }}</td>
+                <td class="mono">{{ s.location or '—' }}</td>
+                <td class="mono">{{ s.status }}</td>
+                <td>{{ s.reason or '—' }}</td>
+                <td class="mono">{{ s.expires_at or t('长期有效', 'No expiry') }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endif %}
+
+<div class="report-footer">
+    ShadowLens · {{ t('本报告由 AI 自动生成，注意核实鉴别。', 'This report was generated by AI. Verify the findings independently.') }}
+</div>
+</body>
+</html>"""
 
     @classmethod
     def generate_instant_report(
@@ -784,6 +1219,203 @@ class ReportGenerator:
         return cls._render_pdf(context)
 
     @classmethod
+    def _build_agent_publication_context(
+        cls,
+        task: dict[str, Any],
+        findings: list[dict[str, Any]],
+        project: str | None = None,
+        *,
+        locale: str = "zh",
+        audit_domain: str = "security",
+        suppressed_findings: Sequence[Mapping[str, Any]] | None = None,
+        repo_stats: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        norm_domain = normalize_audit_domain(audit_domain, "security")
+        t = ReportLocale(locale)
+        project_name = safe_redact(project or task.get("project_name") or t("项目", "Project"))
+        stats = repo_stats if isinstance(repo_stats, Mapping) else task.get("repo_stats")
+        if not isinstance(stats, Mapping):
+            stats = {}
+
+        score = extract_score_value(task)
+        engine_label = safe_redact(
+            f"{task.get('engine_version', 'v2')} ({task.get('engine_mode', 'standard')})"
+        )
+        branch_label = safe_redact(task.get("branch_name") or "—")
+        commit_label = safe_redact(str(task.get("commit_sha") or ""))[:12] or "—"
+        generated_at = resolve_generated_timestamp(task)
+        report_title = domain_display_title(norm_domain, locale, format_kind="pdf")
+
+        processed_issues = cls._process_issues(findings)
+        for item in processed_issues:
+            dom = extract_issue_domain(item)
+            item["issue_domain"] = dom
+            item["domain_label"] = domain_label(dom, locale)
+            item["priority"] = resolve_finding_priority(item)
+            item["verification_tier"] = safe_redact(item.get("verification_tier") or "")
+            raw_cwe = infer_cwe(item) if dom == "security" else None
+            item["cwe_id"] = raw_cwe or ""
+            metrics = extract_domain_metrics(item)
+            item["domain_metrics_text"] = (
+                " · ".join(f"{safe_redact(k)}={safe_redact(v)}" for k, v in metrics.items())
+                if metrics
+                else ""
+            )
+            diff_raw = item.get("fix_diff") or item.get("fix_code")
+            if diff_raw:
+                plain_diff = html.unescape(str(diff_raw)) if isinstance(diff_raw, Markup) else str(diff_raw)
+                item["fix_diff_html"] = Markup(highlight_diff_pygments(plain_diff, for_pdf=True))
+            else:
+                item["fix_diff_html"] = None
+            if dom == "security":
+                poc_curl, poc_burp = extract_poc_commands(item)
+                item["poc_curl"] = poc_curl
+                item["poc_burp"] = poc_burp
+            else:
+                item["poc_curl"] = ""
+                item["poc_burp"] = ""
+
+        suppressed_items = [
+            {
+                "title": safe_redact(
+                    s.get("title") or s.get("vulnerability_type") or f"Suppressed #{idx + 1}"
+                ),
+                "severity": norm_severity(s.get("severity")),
+                "domain_label": domain_label(extract_issue_domain(s), locale),
+                "location": safe_redact(
+                    f"{s.get('file_path') or ''}:{s['line_start']}"
+                    if s.get("line_start") is not None
+                    else str(s.get("file_path") or "")
+                ),
+                **extract_suppression_info(s),
+            }
+            for idx, s in enumerate(suppressed_findings or ())
+        ]
+
+        domain_matrix = build_domain_severity_matrix(findings)
+        compliance = build_compliance_matrix(findings, repo_stats=stats)
+        roadmap_raw = build_remediation_roadmap(
+            [
+                {
+                    "index": idx,
+                    "title": it.get("title"),
+                    "severity": it.get("severity"),
+                    "priority": it.get("priority"),
+                    "location": (
+                        f"{html.unescape(str(it['file_path']))}:{it['line_range']}"
+                        if it.get("file_path") and it.get("line_range")
+                        else html.unescape(str(it.get("file_path") or "—"))
+                    ),
+                }
+                for idx, it in enumerate(processed_issues)
+            ]
+        )
+        sca_summary = extract_reachable_sca_summary(stats)
+        if sca_summary is not None:
+            sca_summary = {
+                **sca_summary,
+                "cves": [
+                    {
+                        "cve_id": safe_redact(c.get("cve_id") or ""),
+                        "package": safe_redact(c.get("package") or ""),
+                        "installed_version": safe_redact(c.get("installed_version") or ""),
+                        "severity": norm_severity(c.get("severity")),
+                        "reachability": safe_redact(c.get("reachability") or ""),
+                        "fixed_version": safe_redact(c.get("fixed_version") or ""),
+                    }
+                    for c in sca_summary["cves"]
+                ],
+            }
+
+        if norm_domain in {"security", "all"}:
+            dist_chart_title = t("OWASP Top 10 (2021) 分布", "OWASP Top 10 (2021) Distribution")
+            owasp_items = [
+                (cat_id, float(count)) for cat_id, count in compliance["owasp_counts"].items()
+            ]
+            dist_chart_svg = Markup(
+                render_horizontal_bars_svg(
+                    owasp_items,
+                    width=330,
+                    bar_color="#c2410c",
+                    theme_vars=False,
+                    aria_label=dist_chart_title,
+                )
+            )
+            cwe_top25_line = (
+                ", ".join(
+                    f"#{h['rank']} {h['cwe_id']} ({h['count']})"
+                    for h in compliance["cwe_top25_hits"]
+                )
+                if compliance["cwe_top25_hits"]
+                else ""
+            )
+        else:
+            hs_kind, hs_bars, _ = extract_hotspots_data(stats, findings, norm_domain)
+            dist_chart_title = (
+                t("性能瓶颈热点", "Performance Hotspots")
+                if hs_kind == "performance"
+                else t("代码质量热点", "Quality Hotspots")
+            )
+            dist_chart_svg = Markup(
+                render_horizontal_bars_svg(
+                    hs_bars[:8],
+                    max_value=100.0,
+                    width=330,
+                    bar_color="#c2410c" if hs_kind == "performance" else "#1d4ed8",
+                    theme_vars=False,
+                    aria_label=dist_chart_title,
+                )
+            )
+            cwe_top25_line = ""
+
+        crit_high = (
+            compliance["severity_counts"]["critical"] + compliance["severity_counts"]["high"]
+        )
+        cover_kpis = [
+            (t("有效发现", "Active Findings"), len(findings)),
+            (t("严重 / 高危", "Critical / High"), crit_high),
+            (t("已验证", "Verified"), sum(1 for f in findings if f.get("is_verified"))),
+            (t("分析文件", "Files Analyzed"), task.get("analyzed_files", 0)),
+        ]
+        if suppressed_items:
+            cover_kpis.append((t("已忽略", "Suppressed"), len(suppressed_items)))
+
+        def _css_safe(val: str) -> str:
+            return val.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+        return {
+            "t": t,
+            "title": report_title,
+            "running_title": _css_safe(report_title),
+            "running_project": _css_safe(project_name),
+            "project_label": project_name,
+            "audit_domain": norm_domain,
+            "branch_label": branch_label,
+            "commit_label": commit_label,
+            "engine_label": engine_label,
+            "generated_at": generated_at,
+            "report_id": f"AGENT-{safe_redact(str(task.get('id', ''))[:8])}",
+            "provenance_items": cls._provenance_items(task, t),
+            "cover_kpis": cover_kpis,
+            "emblem_svg": Markup(render_shadowlens_emblem_svg(44)),
+            "score_gauge_svg": Markup(
+                render_score_gauge_svg(
+                    score, size=116, label=t("评分", "SCORE"), theme_vars=False
+                )
+            ),
+            "matrix_svg": Markup(
+                render_severity_domain_svg(domain_matrix, locale=locale, theme_vars=False)
+            ),
+            "dist_chart_title": dist_chart_title,
+            "dist_chart_svg": dist_chart_svg,
+            "cwe_top25_line": cwe_top25_line,
+            "sca_summary": sca_summary,
+            "roadmap": roadmap_raw,
+            "issues": processed_issues,
+            "suppressed_items": suppressed_items,
+        }
+
+    @classmethod
     def generate_agent_report(
         cls,
         task: dict[str, Any],
@@ -791,27 +1423,17 @@ class ReportGenerator:
         project: str | None = None,
         *,
         locale: str = "zh",
+        audit_domain: str = "security",
+        suppressed_findings: Sequence[Mapping[str, Any]] | None = None,
+        repo_stats: Mapping[str, Any] | None = None,
     ) -> bytes:
-        score = task.get("security_score")
-        if score is None:
-            score = task.get("quality_score", 0)
-        engine_label = task.get("engine_version", "v2")
-        mode_label = task.get("engine_mode", "standard")
-        t = ReportLocale(locale)
-        project = project or t("项目", "Project")
-        context = {
-            "t": t,
-            "title": t("Agent 白盒安全审计报告", "Agent White-Box Security Audit Report"),
-            "subtitle": f"{t('项目', 'Project')}: {project} | {t('引擎', 'Engine')}: {engine_label} ({mode_label})",
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "report_id": f"AGENT-{str(task.get('id', ''))[:8]}",
-            "provenance_items": cls._provenance_items(task, t),
-            "score": score or 0,
-            "stats": [
-                (t("有效漏洞", "Active Findings"), len(findings)),
-                (t("已验证", "Verified"), sum(1 for f in findings if f.get("is_verified"))),
-                (t("分析文件", "Files Analyzed"), task.get("analyzed_files", 0)),
-            ],
-            "issues": cls._process_issues(findings),
-        }
-        return cls._render_pdf(context)
+        context = cls._build_agent_publication_context(
+            task,
+            findings,
+            project,
+            locale=locale,
+            audit_domain=audit_domain,
+            suppressed_findings=suppressed_findings,
+            repo_stats=repo_stats,
+        )
+        return cls._render_pdf(context, template_str=cls._PUBLICATION_TEMPLATE)
