@@ -18,7 +18,7 @@ from jinja2 import Template
 from app.services.audit_engine.agents import orchestrator as orch_mod
 from app.services.audit_engine.agents.orchestrator import AuditOrchestrator
 from app.services.audit_engine.agents.prompts import VERIFIER_SYSTEM_PROMPT
-from app.services.audit_engine.blackboard import AuditBlackboard, CandidateFinding
+from app.services.audit_engine.blackboard import AuditBlackboard, AuditSlice, CandidateFinding
 from app.services.audit_engine.pipeline import AuditPipelineConfig
 from app.services.audit_engine.verifier_live_session import RunnableAppSpec
 from app.services.deliverable_bundle import build_deliverable_zip, build_findings_csv
@@ -123,6 +123,89 @@ def test_adaptive_dual_critic_and_small_repo_batching(tmp_path: Path) -> None:
     orch_quality = _make_orch(tmp_path, audit_domain="quality")
     orch_quality.repo_stats = {"indexed_files": 4}
     assert orch_quality._is_small_security_repo() is False
+
+
+def test_adaptive_dual_critic_enriches_from_call_chains_and_offline_hits(tmp_path: Path) -> None:
+    orch = _make_orch(tmp_path, dual_critic_high_severity=True, audit_domain="security")
+    orch.call_chains = [
+        SimpleNamespace(
+            chain_id="cc-sqli-1",
+            sink_file="backend/repositories/user_repo.py",
+            files=["backend/app.py", "backend/repositories/user_repo.py"],
+            cwe_id="CWE-89",
+        ),
+        SimpleNamespace(
+            chain_id="cc-idor-1",
+            sink_file="backend/services/doc_service.py",
+            files=["backend/app.py", "backend/services/doc_service.py"],
+            cwe_id="CWE-639",
+        ),
+    ]
+    orch.recon_model = {
+        "offline_hits": [
+            {"file_path": "backend/utils/http_client.py", "cwe_id": "CWE-918"},
+        ]
+    }
+    assert (
+        orch._should_use_dual_critic(
+            {
+                "severity": "high",
+                "vulnerability_type": "sql_injection",
+                "cwe_id": "CWE-89",
+                "file_path": "backend/repositories/user_repo.py",
+            }
+        )
+        is False
+    )
+    assert (
+        orch._should_use_dual_critic(
+            {
+                "severity": "high",
+                "vulnerability_type": "ssrf",
+                "cwe_id": "CWE-918",
+                "file_path": "backend/utils/http_client.py",
+            }
+        )
+        is False
+    )
+    assert (
+        orch._should_use_dual_critic(
+            {
+                "severity": "high",
+                "vulnerability_type": "idor",
+                "cwe_id": "CWE-639",
+                "file_path": "backend/services/doc_service.py",
+            }
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_hunter_task_attaches_coalesced_coverage_instruction(tmp_path: Path) -> None:
+    orch = _make_orch(tmp_path, audit_domain="security")
+    coalesced = AuditSlice(
+        slice_id="s-coalesced",
+        slice_type="entrypoint_module",
+        title="Security review: backend",
+        priority="P0",
+        target_files=["a.py", "b.py"],
+        entry_points=["Focus (entrypoint_module): Open Redirect check"],
+    )
+    task, _, _ = await orch._build_hunter_task({"signals": {}}, coalesced)
+    assert "coalesced_coverage_instruction" in task
+    assert "Focus (...)" in task["coalesced_coverage_instruction"]
+
+    small = AuditSlice(
+        slice_id="s-small",
+        slice_type="entrypoint_module",
+        title="Single endpoint",
+        priority="P0",
+        target_files=["a.py", "b.py"],
+        entry_points=["a.py:1 GET /items"],
+    )
+    small_task, _, _ = await orch._build_hunter_task({"signals": {}}, small)
+    assert "coalesced_coverage_instruction" not in small_task
 
 
 # ---------------------------------------------------------------------------

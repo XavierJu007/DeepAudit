@@ -2044,6 +2044,27 @@ def _check_patched_syntax(
 
 
 _SANDBOX_UNAVAILABLE_MSG = "Isolated sandbox runner unavailable; skipped host PoC execution"
+_RED_BLUE_SANDBOX_IMAGE = "deepaudit/sandbox-base:latest"
+_RED_BLUE_SANDBOX_PYTHON = "/opt/audit-venv/bin/python3"
+
+
+def _resolve_red_blue_python_runtime(
+    docker_client_factory: Callable[[], Any] | None,
+) -> tuple[str, list[str]]:
+    fallback = (BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"], ["python3"])
+    client: Any = None
+    try:
+        client = (docker_client_factory or create_docker_client)()
+        client.images.get(_RED_BLUE_SANDBOX_IMAGE)
+        return _RED_BLUE_SANDBOX_IMAGE, [_RED_BLUE_SANDBOX_PYTHON]
+    except Exception:
+        return fallback
+    finally:
+        if client is not None and callable(getattr(client, "close", None)):
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def _exec_red_blue_script(
@@ -2058,6 +2079,8 @@ def _exec_red_blue_script(
     poc_dir: Path | None = None,
     container_cmd: list[str] | None = None,
     container_env: dict[str, str] | None = None,
+    container_image: str | None = None,
+    workspace_mount_path: str = "/workspace",
 ) -> tuple[str, int, str, str]:
     """Return ``(status, exit_code, redacted_stdout, redacted_stderr)``.
 
@@ -2078,7 +2101,7 @@ def _exec_red_blue_script(
         except OSError as exc:
             return "error", -1, "", redact_secrets(str(exc))[:240]
 
-    image = BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"]
+    image = container_image or BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"]
     argv = list(container_cmd or cmd)
     c_env = dict(container_env or {})
 
@@ -2142,6 +2165,7 @@ def _exec_red_blue_script(
         purpose="v27-red-blue-poc-verify",
         poc_dir=poc_dir,
         extra_env=c_env,
+        workspace_mount_path=workspace_mount_path,
     )
     if status == "unavailable":
         return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
@@ -2228,11 +2252,17 @@ def verify_finding_patch_script_red_blue(
         poc_file.write_text(script_body + "\n", encoding="utf-8")
         os.chmod(poc_dir, 0o755)
         os.chmod(poc_file, 0o644)
-        container_interpreter = ["python3"] if language == "python" else list(interpreter)
+        if language == "python" and runner is None and sandbox_runner is None:
+            container_image, container_interpreter = _resolve_red_blue_python_runtime(
+                docker_client_factory
+            )
+        else:
+            container_image = BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"]
+            container_interpreter = ["python3"] if language == "python" else list(interpreter)
         container_cmd = [*container_interpreter, f"/shadowlens_poc/{poc_filename}"]
         container_env = {
-            "TARGET_ROOT": "/workspace",
-            "PYTHONPATH": "/workspace",
+            "TARGET_ROOT": "/work",
+            "PYTHONPATH": "/work",
             "PYTHONUNBUFFERED": "1",
             "LANG": "C.UTF-8",
         }
@@ -2250,6 +2280,8 @@ def verify_finding_patch_script_red_blue(
             poc_dir=poc_dir,
             container_cmd=container_cmd,
             container_env=container_env,
+            container_image=container_image,
+            workspace_mount_path="/work",
         )
         red_combined = f"{red_stdout}\n{red_stderr}"
         if red_status == "unavailable":
@@ -2348,6 +2380,8 @@ def verify_finding_patch_script_red_blue(
             poc_dir=poc_dir,
             container_cmd=container_cmd,
             container_env=container_env,
+            container_image=container_image,
+            workspace_mount_path="/work",
         )
         blue_combined = f"{blue_stdout}\n{blue_stderr}"
         if blue_status == "unavailable":

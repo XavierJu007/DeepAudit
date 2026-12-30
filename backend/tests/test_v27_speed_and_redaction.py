@@ -450,6 +450,18 @@ def test_should_use_adaptive_dual_critic_matrix() -> None:
     assert should_use_adaptive_dual_critic(sqli_llm_hops, dual_critic_high_severity=True) is True
 
     assert should_use_adaptive_dual_critic(sqli_anchored_sig, dual_critic_high_severity=True) is False
+    assert (
+        should_use_adaptive_dual_critic(
+            {
+                "severity": "high",
+                "vulnerability_type": "sql_injection",
+                "cwe_id": "CWE-89",
+                "signal_id": "sig-singular-1",
+            },
+            dual_critic_high_severity=True,
+        )
+        is False
+    )
     assert should_use_adaptive_dual_critic(sqli_anchored_chain, dual_critic_high_severity=True) is False
     assert should_use_adaptive_dual_critic(sqli_anchored_hops, dual_critic_high_severity=True) is False
 

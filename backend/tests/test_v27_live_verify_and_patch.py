@@ -583,9 +583,11 @@ def test_red_blue_without_runner_uses_isolated_container_helper(
         calls.append(kwargs)
         poc_dir = kwargs["poc_dir"]
         assert poc_dir is not None and (poc_dir / "poc.py").is_file()
-        assert kwargs["command_argv"] == ["python3", "/shadowlens_poc/poc.py"]
-        assert kwargs["extra_env"]["TARGET_ROOT"] == "/workspace"
-        assert kwargs["extra_env"]["PYTHONPATH"] == "/workspace"
+        assert kwargs["command_argv"][-1] == "/shadowlens_poc/poc.py"
+        assert kwargs["command_argv"][0] in {"python3", "/opt/audit-venv/bin/python3"}
+        assert kwargs["workspace_mount_path"] == "/work"
+        assert kwargs["extra_env"]["TARGET_ROOT"] == "/work"
+        assert kwargs["extra_env"]["PYTHONPATH"] == "/work"
         if len(calls) == 1:
             return "ok", 0, 5, "", "VULN_CONFIRMED\n", ""
         return "ok", 1, 5, "", "", "AssertionError: exploit blocked\n"
@@ -603,6 +605,43 @@ def test_red_blue_without_runner_uses_isolated_container_helper(
     outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
     assert outcome.patch_status == PATCH_VERIFIED
     assert len(calls) == 2
+
+
+def test_resolve_red_blue_python_runtime_prefers_sandbox_base_and_falls_back() -> None:
+    closed: list[bool] = []
+
+    class _ImagesOK:
+        def get(self, name: str) -> object:
+            assert name == "deepaudit/sandbox-base:latest"
+            return object()
+
+    class _ClientOK:
+        images = _ImagesOK()
+
+        def close(self) -> None:
+            closed.append(True)
+
+    assert pav_mod._resolve_red_blue_python_runtime(lambda: _ClientOK()) == (
+        "deepaudit/sandbox-base:latest",
+        ["/opt/audit-venv/bin/python3"],
+    )
+    assert closed == [True]
+
+    class _ImagesMissing:
+        def get(self, _name: str) -> object:
+            raise RuntimeError("image not found")
+
+    class _ClientMissing:
+        images = _ImagesMissing()
+
+        def close(self) -> None:
+            closed.append(True)
+
+    assert pav_mod._resolve_red_blue_python_runtime(lambda: _ClientMissing()) == (
+        "python:3.12-slim-bookworm",
+        ["python3"],
+    )
+    assert closed == [True, True]
 
 
 def test_red_blue_patch_verified_without_mutating_source(tmp_path: Path) -> None:

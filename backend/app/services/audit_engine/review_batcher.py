@@ -129,6 +129,8 @@ def _is_deterministic_origin(raw: Any) -> bool:
 def _has_deterministic_phase0_grounding(finding: Mapping[str, Any]) -> bool:
     if _has_nonempty_anchor(finding.get("sast_signal_ids")):
         return True
+    if _has_nonempty_anchor(finding.get("signal_id")):
+        return True
     if isinstance(finding.get("call_chain_id"), str) and finding["call_chain_id"].strip():
         return True
     chain = finding.get("evidence_chain")

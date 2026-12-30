@@ -4734,6 +4734,16 @@ class AuditOrchestrator:
             "entry_points": await self._packet(slice_.entry_points),
             "signals": await self._packet(signals),
         }
+        if len(slice_.target_files) >= 5 or any(
+            str(ep).startswith("Focus (") for ep in slice_.entry_points
+        ):
+            task["coalesced_coverage_instruction"] = (
+                "This coalesced slice covers multiple files and Architect focus hypotheses. "
+                "Systematically inspect EVERY file in slice.target_files and evaluate EVERY "
+                "'Focus (...)' item in entry_points (including medium-severity "
+                "redirect/parser-differential/validation bypasses and frontend/API helpers) "
+                "before calling slice_complete."
+            )
         if perspective_hint:
             task["ensemble_perspective"] = perspective_hint
         if self.shared_context_prefix:
@@ -4817,8 +4827,57 @@ class AuditOrchestrator:
             or getattr(getattr(self, "config", None), "audit_domain", None)
         )
         default_dom = cur_domain if cur_domain != "all" else "security"
+        enriched = dict(finding)
+        has_anchor = (
+            bool(enriched.get("sast_signal_ids"))
+            or bool(str(enriched.get("signal_id") or "").strip())
+            or bool(str(enriched.get("call_chain_id") or "").strip())
+        )
+        if not has_anchor:
+            finding_file = self._norm_rel_path(enriched.get("file_path"))
+            finding_cwe = str(enriched.get("cwe_id") or "").strip().upper()
+            if finding_file:
+                for call_chain in getattr(self, "call_chains", None) or ():
+                    if isinstance(call_chain, Mapping):
+                        sink_file = self._norm_rel_path(call_chain.get("sink_file"))
+                        chain_files = {
+                            self._norm_rel_path(p) for p in (call_chain.get("files") or ())
+                        }
+                        chain_cwe = str(call_chain.get("cwe_id") or "").strip().upper()
+                        chain_id = call_chain.get("chain_id")
+                    else:
+                        sink_file = self._norm_rel_path(getattr(call_chain, "sink_file", None))
+                        chain_files = {
+                            self._norm_rel_path(p)
+                            for p in (getattr(call_chain, "files", None) or ())
+                        }
+                        chain_cwe = str(getattr(call_chain, "cwe_id", "") or "").strip().upper()
+                        chain_id = getattr(call_chain, "chain_id", None)
+                    if (finding_file == sink_file or finding_file in chain_files) and (
+                        not finding_cwe or chain_cwe == finding_cwe
+                    ):
+                        enriched["call_chain_id"] = str(
+                            chain_id or f"cc:{finding_file}:{finding_cwe}"
+                        )
+                        break
+                if not str(enriched.get("call_chain_id") or "").strip():
+                    offline_hits = (
+                        (getattr(self, "recon_model", None) or {}).get("offline_hits") or ()
+                    )
+                    for hit in offline_hits:
+                        if not isinstance(hit, Mapping):
+                            continue
+                        hit_file = self._norm_rel_path(hit.get("file_path"))
+                        hit_cwe = str(hit.get("cwe_id") or "").strip().upper()
+                        if hit_file == finding_file and (
+                            not finding_cwe or hit_cwe == finding_cwe
+                        ):
+                            enriched["sast_signal_ids"] = [
+                                f"offline:{finding_file}:{finding_cwe}"
+                            ]
+                            break
         return should_use_adaptive_dual_critic(
-            finding,
+            enriched,
             dual_critic_high_severity=bool(
                 getattr(self.config, "dual_critic_high_severity", False)
             ),

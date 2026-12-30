@@ -1098,12 +1098,15 @@ def _run_isolated_container(
     poc_dir: Path | None = None,
     extra_ro_volumes: Mapping[str, str] | None = None,
     extra_env: Mapping[str, str] | None = None,
+    workspace_mount_path: str = "/workspace",
 ) -> tuple[str, int | None, int, str, str, str]:
     """Execute command_argv in a strictly isolated container with networking unconditionally off."""
     started = time.monotonic()
+    if workspace_mount_path not in {"/workspace", "/work"}:
+        raise ValueError(f"Unsupported workspace_mount_path: {workspace_mount_path!r}")
     copy_root = workspace_copy.resolve(strict=True)
     if working_subdir == ".":
-        container_workdir = "/workspace"
+        container_workdir = workspace_mount_path
     else:
         try:
             host_workdir = _safe_resolve_under_root(copy_root, working_subdir)
@@ -1127,9 +1130,11 @@ def _run_isolated_container(
                 "",
                 "",
             )
-        container_workdir = f"/workspace/{working_subdir}"
+        container_workdir = f"{workspace_mount_path}/{working_subdir}"
 
-    volumes: dict[str, dict[str, str]] = {str(copy_root): {"bind": "/workspace", "mode": "rw"}}
+    volumes: dict[str, dict[str, str]] = {
+        str(copy_root): {"bind": workspace_mount_path, "mode": "rw"}
+    }
     if poc_dir is not None:
         volumes[str(poc_dir.resolve(strict=True))] = {"bind": "/shadowlens_poc", "mode": "ro"}
     volumes.update(_validate_extra_ro_volumes(extra_ro_volumes, volumes))
