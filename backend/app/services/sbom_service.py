@@ -171,6 +171,7 @@ def generate_cyclonedx_sbom(
     project_name: str,
     *,
     store: OfflineVulnDbStore | None = None,
+    include_reachability: bool = True,
 ) -> dict[str, Any]:
     """Generate a deterministic CycloneDX 1.5 JSON SBOM with embedded VEX vulnerabilities."""
     root = Path(project_root).resolve(strict=True)
@@ -178,6 +179,24 @@ def generate_cyclonedx_sbom(
         return build_empty_cyclonedx_sbom(project_name)
 
     active_store = store if store is not None else OfflineVulnDbStore()
+    reachability_by_id: dict[str, tuple[str, int, int]] = {}
+    source_files_scanned = 0
+    if include_reachability:
+        from app.services.reachable_sca import analyze_reachable_sca
+
+        sca_result = analyze_reachable_sca(root, online_osv=False, store=active_store)
+        source_files_scanned = int(sca_result["summary"].get("source_files_scanned") or 0)
+        rank = {"reachable_confirmed": 0, "imported_only": 1, "unreachable_dependency": 2}
+        for hit in sca_result.get("findings", ()):
+            vid_key = str(hit["cve_id"]).upper()
+            status = str(hit["reachability"])
+            calls = len(hit.get("call_sites") or ())
+            imports = len(hit.get("import_sites") or ())
+            prev = reachability_by_id.get(vid_key)
+            if prev is None or rank.get(status, 9) < rank.get(prev[0], 9):
+                reachability_by_id[vid_key] = (status, calls, imports)
+            elif rank.get(status, 9) == rank.get(prev[0], 9):
+                reachability_by_id[vid_key] = (prev[0], max(prev[1], calls), max(prev[2], imports))
     cve_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for cve in active_store.all_cves():
         eco = str(cve.get("ecosystem") or "")
@@ -271,7 +290,32 @@ def generate_cyclonedx_sbom(
         detail = f"Matched pinned version in manifest ({manifests_text})."
         if fixed_version:
             detail += f" Fixed in {fixed_version}."
-        entry["analysis"] = {"state": "in_triage", "detail": detail}
+        analysis: dict[str, Any] = {"state": "in_triage", "detail": detail}
+        if include_reachability:
+            reach_status, call_count, import_count = reachability_by_id.get(
+                vid.upper(), ("unreachable_dependency", 0, 0)
+            )
+            props = list(entry.get("properties") or ())
+            props.append({"name": "shadowlens:reachability", "value": reach_status})
+            props.append({"name": "shadowlens:call_sites_count", "value": str(call_count)})
+            entry["properties"] = props
+            if source_files_scanned == 0:
+                analysis["detail"] = f"{detail} No source files available for reachability check."
+            elif reach_status == "reachable_confirmed":
+                analysis["state"] = "exploitable"
+                analysis["detail"] = (
+                    f"{detail} Reachability confirmed ({call_count} call site(s))."
+                )
+            elif reach_status == "imported_only":
+                analysis["state"] = "in_triage"
+                analysis["detail"] = (
+                    f"{detail} Package imported ({import_count} site(s)), no vulnerable symbol call matched."
+                )
+            else:
+                analysis["state"] = "not_affected"
+                analysis["justification"] = "code_not_reachable"
+                analysis["detail"] = f"{detail} Dependency not imported in production source."
+        entry["analysis"] = analysis
         vulnerabilities.append(entry)
 
     slug = safe_sbom_filename(project_name)

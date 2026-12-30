@@ -6,9 +6,16 @@ import hashlib
 import posixpath
 import re
 from collections import defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
+from app.services.audit_engine.audit_domain import (
+    ISSUE_DOMAINS,
+    classify_finding_domain,
+    normalize_audit_domain,
+    normalize_issue_domain,
+)
 from app.utils.redaction import redact_secrets
 
 SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
@@ -124,6 +131,13 @@ def compute_finding_fingerprint(item: Mapping[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
+def _resolve_issue_domain(item: Any, category: str | None) -> str:
+    raw = _extract_metadata_field(item, "issue_domain")
+    if raw is not None and str(raw).strip():
+        return normalize_issue_domain(raw)
+    return classify_finding_domain({"vulnerability_type": category or ""})
+
+
 def normalize_audit_issue(issue: Any) -> dict[str, Any]:
     """Convert an AuditIssue ORM row or dict into the uniform diff summary dict."""
     raw_title = (
@@ -151,6 +165,7 @@ def normalize_audit_issue(issue: Any) -> dict[str, Any]:
         "grounding_status": get_field(issue, "grounding_status"),
         "critic_verdict": get_field(issue, "critic_verdict"),
         "code_snippet": snippet,
+        "issue_domain": _resolve_issue_domain(issue, category),
     }
     summary["fingerprint"] = compute_finding_fingerprint(summary)
     return summary
@@ -183,6 +198,7 @@ def normalize_agent_finding(finding: Any) -> dict[str, Any]:
         "grounding_status": _extract_metadata_field(finding, "grounding_status"),
         "critic_verdict": get_field(finding, "critic_verdict"),
         "code_snippet": snippet,
+        "issue_domain": _resolve_issue_domain(finding, category),
     }
     summary["fingerprint"] = compute_finding_fingerprint(summary)
     return summary
@@ -190,7 +206,12 @@ def normalize_agent_finding(finding: Any) -> dict[str, Any]:
 
 def _coerce_summary(item: Any) -> dict[str, Any]:
     if isinstance(item, Mapping) and "fingerprint" in item:
-        return dict(item)
+        out = dict(item)
+        if not out.get("issue_domain"):
+            out["issue_domain"] = _resolve_issue_domain(out, out.get("category"))
+        else:
+            out["issue_domain"] = normalize_issue_domain(out["issue_domain"])
+        return out
     if isinstance(item, Mapping):
         if "issue_type" in item and "vulnerability_type" not in item:
             return normalize_audit_issue(item)
@@ -204,14 +225,25 @@ def _empty_severity_counts() -> dict[str, int]:
     return dict.fromkeys(SEVERITIES, 0)
 
 
+def _empty_domain_counts() -> dict[str, int]:
+    return dict.fromkeys(ISSUE_DOMAINS, 0)
+
+
 def compute_task_diff(
     baseline_items: Iterable[Any],
     current_items: Iterable[Any],
     *,
     baseline_task_id: str | None = None,
     current_task_id: str | None = None,
+    suppressed_fingerprints: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Diff current findings against baseline using duplicate-safe multiset matching."""
+    suppressed_set = (
+        {str(fp).strip() for fp in suppressed_fingerprints if fp and str(fp).strip()}
+        if suppressed_fingerprints
+        else set()
+    )
+
     baseline_buckets: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
     baseline_total = 0
     for raw in baseline_items:
@@ -221,13 +253,18 @@ def compute_task_diff(
 
     persistent_findings: list[dict[str, Any]] = []
     new_findings: list[dict[str, Any]] = []
+    suppressed_findings: list[dict[str, Any]] = []
     current_total = 0
     for raw in current_items:
         item = _coerce_summary(raw)
         current_total += 1
         bucket = baseline_buckets.get(item["fingerprint"])
-        if bucket:
+        matched_baseline = bool(bucket)
+        if matched_baseline:
             bucket.popleft()
+        if item["fingerprint"] in suppressed_set:
+            suppressed_findings.append(item)
+        elif matched_baseline:
             persistent_findings.append(item)
         else:
             new_findings.append(item)
@@ -242,6 +279,10 @@ def compute_task_diff(
     for item in fixed_findings:
         by_severity_fixed[normalize_severity(item.get("severity"))] += 1
 
+    by_domain = _empty_domain_counts()
+    for item in (*new_findings, *persistent_findings):
+        by_domain[normalize_issue_domain(item.get("issue_domain"))] += 1
+
     return {
         "baseline_task_id": baseline_task_id,
         "current_task_id": current_task_id,
@@ -251,10 +292,112 @@ def compute_task_diff(
             "new_count": len(new_findings),
             "fixed_count": len(fixed_findings),
             "persistent_count": len(persistent_findings),
+            "suppressed_count": len(suppressed_findings),
             "by_severity_new": by_severity_new,
             "by_severity_fixed": by_severity_fixed,
+            "by_domain": by_domain,
         },
         "new_findings": new_findings,
         "fixed_findings": fixed_findings,
         "persistent_findings": persistent_findings,
+        "suppressed": suppressed_findings,
     }
+
+
+def _parse_sort_ts(value: Any) -> tuple[float, str | None]:
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return dt.timestamp(), dt.isoformat().replace("+00:00", "Z")
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return 0.0, text
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        dt = dt.astimezone(UTC)
+        return dt.timestamp(), dt.isoformat().replace("+00:00", "Z")
+    return 0.0, None
+
+
+def compute_project_health_trend(
+    task_records: Iterable[Any],
+    *,
+    suppressed_fingerprints: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build chronological project health trend points across tasks."""
+    global_suppressed = (
+        {str(fp).strip() for fp in suppressed_fingerprints if fp and str(fp).strip()}
+        if suppressed_fingerprints
+        else set()
+    )
+
+    indexed: list[tuple[tuple[float, str], dict[str, Any]]] = []
+    for record in task_records:
+        task_id = str(get_field(record, "task_id") or get_field(record, "id") or "")
+        sort_ts, created_iso = _parse_sort_ts(get_field(record, "created_at"))
+        plan = get_field(record, "audit_plan")
+        raw_domain = get_field(record, "audit_domain") or (
+            plan.get("audit_domain") if isinstance(plan, Mapping) else None
+        )
+        audit_domain = normalize_audit_domain(raw_domain)
+        status = str(get_field(record, "status") or "")
+
+        findings = get_field(record, "findings")
+        if findings is not None:
+            rec_suppressed = get_field(record, "suppressed_fingerprints")
+            active_suppressed = (
+                global_suppressed
+                | {str(fp).strip() for fp in rec_suppressed if fp and str(fp).strip()}
+                if rec_suppressed
+                else global_suppressed
+            )
+            by_severity = _empty_severity_counts()
+            by_domain = _empty_domain_counts()
+            active_count = 0
+            suppressed_count = 0
+            for raw_finding in findings:
+                item = _coerce_summary(raw_finding)
+                if item["fingerprint"] in active_suppressed:
+                    suppressed_count += 1
+                    continue
+                active_count += 1
+                by_severity[normalize_severity(item.get("severity"))] += 1
+                by_domain[normalize_issue_domain(item.get("issue_domain"))] += 1
+        else:
+            raw_sev = get_field(record, "by_severity")
+            by_severity = _empty_severity_counts()
+            if isinstance(raw_sev, Mapping):
+                for key, val in raw_sev.items():
+                    norm_key = normalize_severity(str(key))
+                    by_severity[norm_key] += int(val or 0)
+            raw_dom = get_field(record, "by_domain")
+            by_domain = _empty_domain_counts()
+            if isinstance(raw_dom, Mapping):
+                for key, val in raw_dom.items():
+                    norm_dom = normalize_issue_domain(str(key))
+                    by_domain[norm_dom] += int(val or 0)
+            raw_active = get_field(record, "active_count")
+            active_count = int(raw_active) if raw_active is not None else sum(by_severity.values())
+            suppressed_count = int(get_field(record, "suppressed_count") or 0)
+
+        indexed.append(
+            (
+                (sort_ts, task_id),
+                {
+                    "task_id": task_id,
+                    "created_at": created_iso,
+                    "audit_domain": audit_domain,
+                    "status": status,
+                    "active_count": active_count,
+                    "suppressed_count": suppressed_count,
+                    "by_severity": by_severity,
+                    "by_domain": by_domain,
+                },
+            )
+        )
+
+    indexed.sort(key=lambda pair: pair[0])
+    return [point for _, point in indexed]
