@@ -14,12 +14,13 @@ _TEST_DIR_PARTS: frozenset[str] = frozenset(
     {"test", "tests", "__tests__", "spec", "specs", "fixtures", "mocks", "testdata"}
 )
 _TEST_FILE_RE = re.compile(
-    r"(?:^test_.*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.(?:[cm]?[jt]sx?)$|Tests?\.java$)",
+    r"(?:^test_.*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.(?:[cm]?[jt]sx?)$|Tests?\.(?:java|cs)$)",
     re.IGNORECASE,
 )
 _SEMANTIC_LANGS: frozenset[str] = frozenset(
-    {"python", "javascript", "typescript", "java", "kotlin", "go", "php"}
+    {"python", "javascript", "typescript", "java", "kotlin", "go", "php", "csharp", "rust"}
 )
+_LANG_ALIASES: dict[str, str] = {"cs": "csharp", "c#": "csharp", "dotnet": "csharp", "rs": "rust"}
 
 _SENSITIVE_FIELD_RE = re.compile(
     r"\b(?:role|roles|isAdmin|is_admin|is_staff|isSuperuser|is_superuser|balance|credits|"
@@ -126,9 +127,9 @@ _PATH_ALLOWLIST_GUARD_RE = re.compile(
 )
 _SQL_PARAM_MARKER_RE = re.compile(r"(?:\$\d+|\?|%s|%\([a-zA-Z_]\w*\)s|:[a-zA-Z_]\w*)")
 _FUNC_DECL_RE = re.compile(
-    r"^\s*(?:(?:export|public|private|protected|static|async|override|fun|def|func|function)\s+)*"
-    r"(?:def|async\s+def|function|func|fun)\s+([A-Za-z_]\w*)"
-    r"|^\s*(?:public|private|protected)\s+(?:static\s+)?(?:async\s+)?[\w<>\[\],?\s]+\s+([A-Za-z_]\w*)\s*\("
+    r"^\s*(?:(?:export|public|private|protected|internal|static|async|override|virtual|pub|unsafe|fun|def|func|fn|function)\s+)*"
+    r"(?:def|async\s+def|function|func|fun|fn)\s+([A-Za-z_]\w*)"
+    r"|^\s*(?:public|private|protected|internal)\s+(?:static\s+)?(?:async\s+)?(?:virtual\s+|override\s+)?[\w<>\[\],?\s]+\s+([A-Za-z_]\w*)\s*\("
 )
 _JWT_SECRET_ASSIGN_RE = re.compile(
     r"""
@@ -330,12 +331,24 @@ def _blank_comments(text: str, lang: str) -> str:
     is_python = lang == "python"
     is_php = lang == "php"
     is_go = lang == "go"
+    is_csharp = lang == "csharp"
+    is_rust = lang == "rust"
+    verbatim = False
 
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
 
         if quote is not None:
+            if verbatim:
+                if ch == '"' and nxt == '"':
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    verbatim = False
+                i += 1
+                continue
             if quote != "`" and ch == "\\":
                 i += 2
                 continue
@@ -377,7 +390,24 @@ def _blank_comments(text: str, lang: str) -> str:
                 i = end
                 continue
 
+        if is_csharp and ch == "@" and nxt == '"':
+            quote = '"'
+            verbatim = True
+            triple = False
+            i += 2
+            continue
+
         if ch in {"'", '"'}:
+            if is_rust and ch == "'":
+                # Skip Rust lifetime annotations like 'a / 'static so they don't eat code.
+                if i + 2 < n and text[i + 2] == "'":
+                    i += 3
+                    continue
+                if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                    i += 4
+                    continue
+                i += 1
+                continue
             if is_python and text[i : i + 3] == ch * 3:
                 quote = ch
                 triple = True
@@ -531,6 +561,13 @@ def _is_static_literal_expr(expr: str, lang: str) -> bool:
             if "{" in p:
                 return False
             p = p.lstrip("fFrRbBuU")
+        if lang == "csharp":
+            if p.startswith(('$@"', '@$"', '$"')):
+                if "{" in p:
+                    return False
+                p = p.lstrip("$@")
+            elif p.startswith('@"'):
+                p = p[1:]
         if p[0] == "`" and p[-1] == "`":
             if "${" in p and lang in {"javascript", "typescript"}:
                 return False
@@ -2140,6 +2177,1280 @@ def _scan_deser_and_templates(
                 )
 
 
+_CSHARP_SENSITIVE_ACTION_RE = re.compile(
+    r"(?:admin|delete|remove|role|permission|grant|promote|privilege|billing|auditlog|manageusers)",
+    re.IGNORECASE,
+)
+_CSHARP_PUBLIC_ACTION_RE = re.compile(
+    r"(?:login|signin|signup|register|health|ping|public|token|refresh|logout|callback|forgot|webhook)",
+    re.IGNORECASE,
+)
+_CSHARP_SQL_DYN_RE = re.compile(
+    r"""(?:\$[@]?"|@\$"|string\.Format\s*\(|["'][^"']*["']\s*\+|\+\s*["'])"""
+)
+_CSHARP_SQL_PARAM_RE = re.compile(r"(?:@[A-Za-z_]\w*|\{\d+\})")
+_CSHARP_HTML_SAFE_RE = re.compile(
+    r"\b(?:HtmlEncoder|WebUtility\.HtmlEncode|HttpUtility\.HtmlEncode|Sanitize\w*)\b"
+)
+_CSHARP_CERT_CALLBACK_RE = re.compile(
+    r"\b(?:ServerCertificateCustomValidationCallback|ServerCertificateValidationCallback)\s*=\s*"
+)
+_CSHARP_CERT_ALWAYS_TRUE_RE = re.compile(
+    r"""(?:=>\s*true\b|=>\s*\{\s*return\s+true\s*;?\s*\}|\breturn\s+true\s*;|DangerousAcceptAnyServerCertificateValidator)"""
+)
+_CSHARP_CERT_VALIDATED_RE = re.compile(
+    r"\b(?:SslPolicyErrors\.None|Thumbprint|GetCertHashString|Verify\s*\(|chain\.Build)\b"
+)
+
+_GRAPHQL_CTX_RE = re.compile(
+    r"\b(?:ApolloServer|createYoga|strawberry|graphene|GraphQLHTTP|graphql\.NewSchema|"
+    r"GraphQL|graphiql|MutationMapping|QueryMapping|resolvers|buildSchema|makeExecutableSchema|"
+    r"type\s+Mutation)\b",
+    re.IGNORECASE,
+)
+_GRAPHQL_DEV_GATE_RE = re.compile(
+    r"""(?:\bNODE_ENV\b[^,\n]{0,40}(?:production|prod|development|dev)|\bDEBUG\b|\bisDev\b|\bis_dev\b|\bENVIRONMENT\b|\bAPP_ENV\b|\benv\s*==)""",
+    re.IGNORECASE,
+)
+_GRAPHQL_LIMIT_RE = re.compile(
+    r"\b(?:depthLimit|depth_limit|maxDepth|max_depth|QueryDepthLimiter|complexityLimit|"
+    r"complexity_limit|costLimit|cost_limit|createComplexityLimitRule|QueryComplexity|"
+    r"MaxDepth|query_cost|MaxComplexity|DepthLimit|max_query_depth|validation_rules\s*=.*Depth)\b"
+)
+_GRAPHQL_AUTH_GUARD_RE = re.compile(
+    r"\b(?:isAuthenticated|requireAuth|require_auth|current_user|login_required|"
+    r"PreAuthorize|Authorized|Authorize|AuthenticationError|Unauthorized|PermissionDenied|"
+    r"PermissionError|Forbidden|hasPermission|check_auth|verify_token|get_current_user|"
+    r"if\s+not\s+(?:ctx|context|info\.context|user)\b|if\s*\(\s*!(?:ctx|context|user)\b|"
+    r"context\.user|ctx\.user|info\.context\.get\(\s*[\"']user)\b",
+    re.IGNORECASE,
+)
+_GRAPHQL_MUTATION_WRITE_RE = re.compile(
+    r"\b(?:delete|destroy|remove|update|create|insert|drop|grant|promote|setRole|execute|save|mutate|transfer|refund)\b",
+    re.IGNORECASE,
+)
+
+_MCP_TOOL_CTX_RE = re.compile(
+    r"""(?:\b(?:mcp|server|fastmcp)\.(?:tool|registerTool)\b|@tool\b|\bCallToolRequestSchema\b|\btools/call\b|\bFastMCP\b|\bMcpServer\b)""",
+    re.IGNORECASE,
+)
+_MCP_RESOURCE_CTX_RE = re.compile(
+    r"""(?:\b(?:mcp|server|fastmcp)\.(?:resource|registerResource)\b|\bReadResourceRequestSchema\b|\bresources/read\b|\bread_resource\b)""",
+    re.IGNORECASE,
+)
+_AGENT_FETCH_CTX_RE = re.compile(
+    r"""(?:\b(?:mcp|server|fastmcp)\.tool\b|@tool\b|\b(?:fetch_url|web_fetch|browse_url|scrape_url|agent_fetch|AgentExecutor)\b)""",
+    re.IGNORECASE,
+)
+_SSRF_GUARD_RE = re.compile(
+    r"\b(?:is_private|is_loopback|is_link_local|is_global|is_multicast|is_reserved|"
+    r"ipaddress\.ip_address|ALLOWED_HOSTS|allowed_hosts|ALLOWED_DOMAINS|allowed_domains|"
+    r"validate_url|validateUrl|ssrf_guard|ssrfGuard|is_safe_url|isSafeUrl|169\.254)\b",
+    re.IGNORECASE,
+)
+_LLM_VAR_NAME_RE = re.compile(
+    r"\b(?:llm_output|llm_response|model_output|ai_response|ai_output|generated_code|"
+    r"generated_sql|chat_response|assistant_msg|assistant_message|completion_text|"
+    r"completion|llm_reply|llm_sql|model_reply|llm_html|generated_html|"
+    r"llmOutput|llmResponse|modelOutput|aiResponse|aiOutput|generatedCode|"
+    r"generatedSql|chatResponse|assistantMsg|assistantMessage|completionText|llmHtml)\b",
+    re.IGNORECASE,
+)
+_LLM_SOURCE_EXPR_RE = re.compile(
+    r"(?:choices\[0\]\.message\.content|response\.choices|content\[0\]\.text|"
+    r"chat\.completions\.create|messages\.create|generate_content|"
+    r"llm\.(?:invoke|predict|generate|complete)|model\.generate)\b",
+    re.IGNORECASE,
+)
+_LLM_PROMPT_USER_VAR_RE = re.compile(
+    r"\b(?:user_input|user_message|user_prompt|user_query|user_text|prompt_input|"
+    r"question|query|req\.body|req\.query|request\.json|request\.args|raw_input|"
+    r"userInput|userMessage|userPrompt)\b"
+)
+_LLM_PROMPT_SANITIZE_RE = re.compile(
+    r"\b(?:sanitize_prompt|escape_xml|wrap_untrusted|quote_user_input|neutralize_prompt|"
+    r"strip_control|delimit_untrusted)\b|<user_data>|<untrusted_input>|<user_input>"
+)
+_LLM_HTML_SANITIZE_RE = re.compile(
+    r"\b(?:DOMPurify\.sanitize|bleach\.clean|nh3\.clean|sanitizeHtml|html\.escape|"
+    r"HtmlEncoder|escapeHtml|markupsafe\.escape)\b"
+)
+_RAG_VECTOR_CALL_RE = re.compile(
+    r"\b(?:similarity_search(?:_with_score)?|as_retriever|vector_store\.search|"
+    r"qdrant\.search|collection\.query|index\.query|pinecone\w*\.query|"
+    r"weaviate\w*\.query|milvus\w*\.search)\s*\("
+)
+_RAG_FILTER_RE = re.compile(
+    r"\b(?:filter|where|metadata_filter|namespace|tenant_id|tenantId|org_id|orgId|workspace_id|workspaceId)\s*[:=]"
+)
+_UNSAFE_RAW_PTR_GUARD_RE = re.compile(
+    r"(?:\.is_null\s*\(\s*\)|ptr::null\w*\s*\(\s*\)|NonNull|\.as_ref\s*\(\s*\)|\.as_mut\s*\(\s*\))"
+)
+_PROTO_GUARD_RE = re.compile(
+    r"""(?:\b__proto__\b|\bconstructor\b|\bprototype\b)[\s\S]{0,80}(?:===|==|!==|!=|\bincludes\b|\bhas\b|\bcontinue\b|\breturn\b|\bthrow\b)|\bObject\.create\s*\(\s*null\s*\)"""
+)
+
+
+def _scan_csharp(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    if lang != "csharp":
+        return
+
+    # 1. BinaryFormatter
+    for m in re.finditer(r"\bnew\s+(?:System\.Runtime\.Serialization\.Formatters\.Binary\.)?BinaryFormatter\s*\(", clean):
+        lineno = _line_of_offset(clean, m.start())
+        _emit(
+            out,
+            seen,
+            rule_id="sem-csharp-binary-formatter",
+            title="C# BinaryFormatter unsafe deserialization",
+            title_zh="C# 使用 BinaryFormatter 不安全反序列化可导致 RCE",
+            description="BinaryFormatter can execute arbitrary code when deserializing untrusted input.",
+            cwe_id="CWE-502",
+            severity="critical",
+            category="deserialization",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Replace BinaryFormatter with System.Text.Json.JsonSerializer and explicit DTO types.",
+        )
+
+    # 2. Legacy unsafe .NET serializers
+    for m in re.finditer(
+        r"\bnew\s+(?:LosFormatter|NetDataContractSerializer|SoapFormatter|ObjectStateFormatter)\s*\(",
+        clean,
+    ):
+        lineno = _line_of_offset(clean, m.start())
+        _emit(
+            out,
+            seen,
+            rule_id="sem-csharp-legacy-deserializer",
+            title="C# legacy unsafe polymorphic deserializer used",
+            title_zh="C# 使用 LosFormatter/NetDataContractSerializer 等危险反序列化器",
+            description=f"{m.group(0).strip()} allows arbitrary type instantiation on untrusted payloads.",
+            cwe_id="CWE-502",
+            severity="critical",
+            category="deserialization",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Migrate to System.Text.Json or strongly typed schema-validated serializers.",
+        )
+
+    # 3. Newtonsoft TypeNameHandling.All|Auto|Objects|Arrays
+    for m in re.finditer(r"\bTypeNameHandling\.(?:All|Auto|Objects|Arrays)\b", clean):
+        lineno = _line_of_offset(clean, m.start())
+        ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=6, max_after=6)
+        window = "\n".join(clean_lines[ws:we])
+        if "SerializationBinder" in window and "BindToType" in clean:
+            continue
+        _emit(
+            out,
+            seen,
+            rule_id="sem-csharp-newtonsoft-typename-handling",
+            title="Newtonsoft.Json unsafe TypeNameHandling configuration",
+            title_zh="Newtonsoft.Json 启用 TypeNameHandling.All/Auto 存在反序列化 RCE 风险",
+            description=f"{m.group(0)} enables arbitrary .NET type resolution during JSON deserialization.",
+            cwe_id="CWE-502",
+            severity="critical",
+            category="deserialization",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Set TypeNameHandling = TypeNameHandling.None or enforce a strict allowlisting ISerializationBinder.",
+        )
+
+    # 4. SqlCommand concat / interpolation
+    for m in re.finditer(r"\bnew\s+SqlCommand\s*\(", clean):
+        args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+        args = _split_top_level_args(args_str)
+        if not args or _is_static_literal_expr(args[0], lang):
+            continue
+        if _CSHARP_SQL_DYN_RE.search(args[0]) and _SQL_VERB_RE.search(args[0]):
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-sql-command-injection",
+                title="C# SqlCommand builds SQL via interpolation or concatenation",
+                title_zh="C# SqlCommand 字符串拼接/插值构造 SQL 存在注入风险",
+                description="SqlCommand receives a dynamically formatted SQL string instead of parameterized placeholders.",
+                cwe_id="CWE-89",
+                severity="critical",
+                category="sql_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use static SQL with @param placeholders and cmd.Parameters.Add(\"@param\", ...).",
+            )
+    for m in re.finditer(r"\.CommandText\s*=\s*([^;\n]+);", clean):
+        rhs = m.group(1).strip()
+        if not _is_static_literal_expr(rhs, lang) and _CSHARP_SQL_DYN_RE.search(rhs) and _SQL_VERB_RE.search(rhs):
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-sql-command-injection",
+                title="C# CommandText assigned dynamically constructed SQL",
+                title_zh="C# CommandText 动态拼接 SQL 存在注入风险",
+                description="CommandText uses string interpolation/concatenation instead of bound SQL parameters.",
+                cwe_id="CWE-89",
+                severity="critical",
+                category="sql_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use parameterized SQL commands via SqlParameter.",
+            )
+
+    # 5. EF Core FromSqlRaw / ExecuteSqlRaw concat / interpolation
+    for m in re.finditer(r"\.\s*(?:FromSqlRaw|ExecuteSqlRaw|ExecuteSqlRawAsync)\s*\(", clean):
+        args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+        args = _split_top_level_args(args_str)
+        if not args or _is_static_literal_expr(args[0], lang):
+            continue
+        if _CSHARP_SQL_DYN_RE.search(args[0]):
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-ef-fromsqlraw-injection",
+                title="EF Core FromSqlRaw/ExecuteSqlRaw interpolates untrusted SQL",
+                title_zh="EF Core FromSqlRaw/ExecuteSqlRaw 动态插值存在 SQL 注入风险",
+                description="FromSqlRaw/ExecuteSqlRaw builds SQL dynamically rather than binding parameters via FromSqlInterpolated or {0} placeholders.",
+                cwe_id="CWE-89",
+                severity="critical",
+                category="sql_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use FromSqlInterpolated/FromSql or pass a constant SQL string with positional parameters.",
+            )
+
+    # 6. XmlDocument / XmlTextReader XXE
+    for m in re.finditer(r"\bnew\s+(XmlDocument|XmlTextReader)\s*(?:\(|(?=\{))", clean):
+        cls = m.group(1)
+        lineno = _line_of_offset(clean, m.start())
+        ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=2, max_after=12)
+        window = "\n".join(clean_lines[ws:we])
+        if cls == "XmlDocument":
+            has_null_resolver = bool(re.search(r"\bXmlResolver\s*=\s*null\b", window))
+            has_new_resolver = bool(re.search(r"\bXmlResolver\s*=\s*new\s+XmlUrlResolver\b", window))
+            if has_null_resolver and not has_new_resolver:
+                continue
+        else:
+            has_prohibit = bool(re.search(r"\bDtdProcessing\s*=\s*DtdProcessing\.Prohibit\b", window))
+            has_null_resolver = bool(re.search(r"\bXmlResolver\s*=\s*null\b", window))
+            has_parse = bool(re.search(r"\bDtdProcessing\s*=\s*DtdProcessing\.Parse\b", window))
+            if has_prohibit and has_null_resolver and not has_parse:
+                continue
+        _emit(
+            out,
+            seen,
+            rule_id="sem-csharp-xxe-xml-parser",
+            title=f"C# {cls} lacks explicit XXE hardening",
+            title_zh=f"C# {cls} 未禁用 DTD/外部实体解析 (XXE)",
+            description=f"{cls} is constructed without DtdProcessing.Prohibit and XmlResolver = null.",
+            cwe_id="CWE-611",
+            severity="high",
+            category="xxe",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Set DtdProcessing = DtdProcessing.Prohibit and XmlResolver = null (prefer XmlReader.Create with hardened XmlReaderSettings).",
+        )
+
+    # 7. Process.Start shell injection
+    for m in re.finditer(r"\bProcess\.Start\s*\(", clean):
+        args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+        args = _split_top_level_args(args_str)
+        if not args or _is_static_literal_expr(args_str, lang):
+            continue
+        is_shell = bool(re.search(r"""(?i)["'](?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|bash|sh)["']""", args[0]))
+        has_dynamic_arg = len(args) >= 2 and not _is_static_literal_expr(args[1], lang)
+        if is_shell and has_dynamic_arg:
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-process-shell-injection",
+                title="C# Process.Start invokes shell with dynamic arguments",
+                title_zh="C# Process.Start 调用 shell 并拼接动态参数存在命令注入风险",
+                description="Process.Start launches cmd/powershell/sh with dynamic command arguments.",
+                cwe_id="CWE-78",
+                severity="critical",
+                category="command_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Avoid invoking a shell; set UseShellExecute = false and pass fixed executables with ArgumentList.Add().",
+            )
+    for m in re.finditer(r"\bnew\s+ProcessStartInfo\b", clean):
+        lineno = _line_of_offset(clean, m.start())
+        ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=0, max_after=12)
+        window = "\n".join(clean_lines[ws:we])
+        if re.search(r"\bUseShellExecute\s*=\s*false\b", window) and re.search(r"\.ArgumentList\.Add\s*\(", window):
+            continue
+        is_shell = bool(re.search(r"""(?i)\b(?:FileName\s*=|ProcessStartInfo\s*\()\s*["'](?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|bash|sh)["']""", window))
+        dyn_args = bool(re.search(r"""\bArguments\s*=\s*(?!["'][^"'{}]*["']\s*[;,}])""", window))
+        if is_shell and dyn_args:
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-process-shell-injection",
+                title="C# ProcessStartInfo executes shell with dynamic Arguments",
+                title_zh="C# ProcessStartInfo 调用 shell 并使用动态 Arguments 存在命令注入风险",
+                description="ProcessStartInfo spawns a shell interpreter with dynamically constructed arguments.",
+                cwe_id="CWE-78",
+                severity="critical",
+                category="command_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Set UseShellExecute = false, invoke the target binary directly, and add arguments via ArgumentList.Add().",
+            )
+
+    # 8. Html.Raw XSS
+    for m in re.finditer(r"\bHtml\.Raw\s*\(", clean):
+        args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+        if not args_str.strip() or _is_static_literal_expr(args_str, lang):
+            continue
+        if _CSHARP_HTML_SAFE_RE.search(args_str):
+            continue
+        lineno = _line_of_offset(clean, m.start())
+        _emit(
+            out,
+            seen,
+            rule_id="sem-csharp-html-raw-xss",
+            title="ASP.NET Html.Raw renders unencoded dynamic content (XSS)",
+            title_zh="ASP.NET Html.Raw 输出未编码动态内容存在 XSS 风险",
+            description="Html.Raw bypasses Razor HTML encoding on a dynamic expression.",
+            cwe_id="CWE-79",
+            severity="high",
+            category="xss",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Render values with default Razor encoding (@Model.Value) or sanitize HTML with an allowlist sanitizer.",
+        )
+
+    # 9. ServerCertificateCustomValidationCallback always returning true
+    for m in _CSHARP_CERT_CALLBACK_RE.finditer(clean):
+        lineno = _line_of_offset(clean, m.start())
+        tail = clean[m.end() : min(len(clean), m.end() + 260)]
+        stmt = tail.split(";", 1)[0]
+        if _CSHARP_CERT_ALWAYS_TRUE_RE.search(stmt) and not _CSHARP_CERT_VALIDATED_RE.search(stmt):
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-tls-cert-bypass",
+                title="C# TLS certificate validation callback unconditionally returns true",
+                title_zh="C# TLS 证书校验回调恒返回 true 绕过证书验证",
+                description="Custom certificate validation callback accepts invalid or untrusted TLS certificates.",
+                cwe_id="CWE-295",
+                severity="high",
+                category="tls",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Remove unconditional acceptance and rely on OS trust validation or explicit certificate pinning.",
+            )
+
+    # 10. [AllowAnonymous] on sensitive admin/delete/role handlers
+    for lineno, line_txt in enumerate(clean_lines, start=1):
+        if "[AllowAnonymous]" not in line_txt:
+            continue
+        lookahead = "\n".join(clean_lines[lineno - 1 : min(len(clean_lines), lineno + 6)])
+        m_sig = re.search(
+            r"\b(?:public|internal|private|protected)\s+(?:async\s+)?[\w<>\[\],?\s]+\s+([A-Za-z_]\w*)\s*\(|\bclass\s+([A-Za-z_]\w*)",
+            lookahead,
+        )
+        target_name = (m_sig.group(1) or m_sig.group(2)) if m_sig else ""
+        if not target_name or _CSHARP_PUBLIC_ACTION_RE.search(target_name):
+            continue
+        if _CSHARP_SENSITIVE_ACTION_RE.search(target_name):
+            _emit(
+                out,
+                seen,
+                rule_id="sem-csharp-allow-anonymous-sensitive",
+                title="[AllowAnonymous] applied to sensitive ASP.NET handler",
+                title_zh="ASP.NET 敏感管理/删除/角色接口误标 [AllowAnonymous]",
+                description=f"Handler '{target_name}' performs a sensitive operation yet bypasses authentication via [AllowAnonymous].",
+                cwe_id="CWE-306",
+                severity="high",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Replace [AllowAnonymous] with [Authorize(Roles = ...)] or a strict authorization policy.",
+            )
+
+
+def _scan_graphql(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    if not _GRAPHQL_CTX_RE.search(clean):
+        return
+
+    # 1. Introspection enabled in non-dev config
+    for m in re.finditer(r"""(?i)\bintrospection\s*[:=]\s*(?:true|True)\b|\bEnableIntrospection\s*\(""", clean):
+        lineno = _line_of_offset(clean, m.start())
+        ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=5, max_after=3)
+        window = "\n".join(clean_lines[ws:we])
+        if _GRAPHQL_DEV_GATE_RE.search(window):
+            continue
+        _emit(
+            out,
+            seen,
+            rule_id="sem-graphql-introspection-enabled",
+            title="GraphQL introspection enabled unconditionally",
+            title_zh="GraphQL 生产配置无条件开启 introspection 内省",
+            description="GraphQL schema introspection is enabled without gating on a development environment flag.",
+            cwe_id="CWE-200",
+            severity="medium",
+            category="graphql",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Disable GraphQL introspection in production or gate it strictly behind non-production configuration.",
+        )
+
+    # 2. Playground / GraphiQL enabled in non-dev config
+    for m in re.finditer(
+        r"""(?i)\b(?:playground|graphiql)\s*[:=]\s*(?:true|True)\b|\bApolloServerPluginLandingPageLocalDefault\s*\(""",
+        clean,
+    ):
+        lineno = _line_of_offset(clean, m.start())
+        ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=5, max_after=3)
+        window = "\n".join(clean_lines[ws:we])
+        if _GRAPHQL_DEV_GATE_RE.search(window):
+            continue
+        _emit(
+            out,
+            seen,
+            rule_id="sem-graphql-playground-prod",
+            title="GraphQL Playground/GraphiQL enabled unconditionally",
+            title_zh="GraphQL 生产配置无条件开启 Playground/GraphiQL",
+            description="Interactive GraphQL IDE is enabled without checking development mode.",
+            cwe_id="CWE-200",
+            severity="low",
+            category="graphql",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Disable Playground/GraphiQL in production environments.",
+        )
+
+    # 3. Missing query depth/cost limits on schema/server builder
+    if not _GRAPHQL_LIMIT_RE.search(clean):
+        for m in re.finditer(
+            r"\b(?:new\s+ApolloServer|createYoga|strawberry\.Schema|graphene\.Schema|GraphQLHTTP|graphql\.NewSchema)\s*\(",
+            clean,
+        ):
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-graphql-missing-depth-limit",
+                title="GraphQL server/schema missing query depth or cost limit",
+                title_zh="GraphQL 服务/Schema 缺少查询深度或复杂度限制 (DoS)",
+                description="GraphQL server or schema builder configures no query depth, cost, or complexity limit rule.",
+                cwe_id="CWE-400",
+                severity="medium",
+                category="graphql",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Add query depth limiting (e.g. depthLimit/QueryDepthLimiter) and cost/complexity limits.",
+            )
+
+    # 4. Unauthenticated mutation resolvers
+    for lineno, line_txt in enumerate(clean_lines, start=1):
+        is_py_mut = lang == "python" and "@strawberry.mutation" in line_txt
+        is_java_mut = lang in {"java", "kotlin"} and "@MutationMapping" in line_txt
+        is_js_mut = lang in {"javascript", "typescript"} and bool(
+            re.search(r"^\s*(?:async\s+)?([a-zA-Z_]\w*)\s*(?::\s*(?:async\s*)?\([^)]*\)\s*=>|\([^)]*\)\s*\{)", line_txt)
+        )
+        if is_js_mut:
+            pre = "\n".join(clean_lines[max(0, lineno - 12) : lineno])
+            if not re.search(r"\bMutation\s*:\s*\{", pre):
+                is_js_mut = False
+        if not (is_py_mut or is_java_mut or is_js_mut):
+            continue
+        dec_ctx = "\n".join(clean_lines[max(0, lineno - 3) : min(len(clean_lines), lineno + 14)])
+        if _GRAPHQL_AUTH_GUARD_RE.search(dec_ctx):
+            continue
+        if not _GRAPHQL_MUTATION_WRITE_RE.search(dec_ctx):
+            continue
+        _emit(
+            out,
+            seen,
+            rule_id="sem-graphql-unauthenticated-mutation",
+            title="GraphQL mutation resolver lacks authentication/authorization check",
+            title_zh="GraphQL Mutation 解析器缺少认证或鉴权校验",
+            description="Mutation resolver performs a write/delete operation without verifying authenticated user context.",
+            cwe_id="CWE-306",
+            severity="high",
+            category="graphql",
+            language=lang,
+            confidence="medium",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Enforce authentication and role/ownership checks at the start of every Mutation resolver.",
+        )
+
+    # 5. SQL/ORM interpolation inside GraphQL resolvers
+    has_resolver_ctx = bool(
+        re.search(
+            r"(?:@strawberry\.(?:field|mutation)|@QueryMapping|@MutationMapping|\bdef\s+resolve_\w+|\bresolvers\s*[:=])",
+            clean,
+        )
+    )
+    if has_resolver_ctx:
+        for m in re.finditer(
+            r"\b(?:execute|executemany|query|raw|Query|QueryRow|FromSqlRaw)\s*\(",
+            clean,
+        ):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            args = _split_top_level_args(args_str)
+            if not args or _is_static_literal_expr(args[0], lang):
+                continue
+            if len(args) >= 2 and _SQL_PARAM_MARKER_RE.search(args[0]) and _is_static_literal_expr(args[0], lang):
+                continue
+            if re.search(
+                r"""(?:f["']|`[^`]*\$\{|\$["']|["']\s*\+|\+\s*["']|\.format\s*\(|fmt\.Sprintf)""",
+                args[0],
+            ) and _SQL_VERB_RE.search(args[0]):
+                lineno = _line_of_offset(clean, m.start())
+                _emit(
+                    out,
+                    seen,
+                    rule_id="sem-graphql-resolver-sqli",
+                    title="SQL injection inside GraphQL resolver",
+                    title_zh="GraphQL 解析器内拼接 SQL 存在注入风险",
+                    description="GraphQL resolver interpolates dynamic arguments directly into a SQL query.",
+                    cwe_id="CWE-89",
+                    severity="critical",
+                    category="sql_injection",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=lineno,
+                    orig_lines=orig_lines,
+                    remediation="Use parameterized SQL statements or ORM query builders inside resolvers.",
+                )
+
+
+def _scan_mcp_and_llm(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    is_mcp_tool = bool(_MCP_TOOL_CTX_RE.search(clean))
+    is_mcp_resource = bool(_MCP_RESOURCE_CTX_RE.search(clean))
+    is_agent_fetch = bool(_AGENT_FETCH_CTX_RE.search(clean))
+
+    # 1. MCP tool command injection & code execution
+    if is_mcp_tool:
+        for m in re.finditer(
+            r"\b(?:os\.system|os\.popen|subprocess\.(?:run|Popen|call|check_output|check_call)|"
+            r"child_process\.(?:exec|execSync)|exec\.Command|Process\.Start)\s*\(",
+            clean,
+        ):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not args_str.strip() or _is_static_literal_expr(args_str, lang):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            if "subprocess." in m.group(0) and re.search(r"shell\s*=\s*False", args_str):
+                first_arg = _split_top_level_args(args_str)[0]
+                if first_arg.startswith("[") and _is_static_literal_expr(
+                    first_arg.strip("[] ").split(",", 1)[0], lang
+                ):
+                    continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-mcp-tool-command-injection",
+                title="MCP tool handler executes OS command with dynamic input",
+                title_zh="MCP 工具处理器使用动态参数执行系统命令 (RCE)",
+                description="An MCP tool invokes a shell or subprocess with dynamic tool arguments.",
+                cwe_id="CWE-78",
+                severity="critical",
+                category="ai_mcp",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Avoid invoking shells in MCP tools; allowlist permitted operations and pass argv arrays with shell=False.",
+            )
+
+        for m in re.finditer(r"(?<![.\w])(?:eval|exec)\s*\(|\bnew\s+Function\s*\(|\bvm\.runInNewContext\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not args_str.strip() or _is_static_literal_expr(args_str, lang):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-mcp-tool-code-exec",
+                title="MCP tool handler executes dynamic code via eval/exec/vm",
+                title_zh="MCP 工具处理器动态执行代码 (eval/exec/vm)",
+                description="An MCP tool evaluates dynamic tool input as executable code.",
+                cwe_id="CWE-94",
+                severity="critical",
+                category="ai_mcp",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Never eval/exec MCP tool arguments; parse structured data with json.loads or strict schemas.",
+            )
+
+    # 2. MCP resource URI path traversal without containment guard
+    if is_mcp_resource:
+        for m in re.finditer(
+            r"\b(?:open|os\.path\.join|Path|readFile|readFileSync|path\.join|os\.ReadFile|File\.ReadAllText)\s*\(",
+            clean,
+        ):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not args_str.strip() or _is_static_literal_expr(args_str, lang):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=15, max_after=6)
+            window = "\n".join(clean_lines[ws:we])
+            if _PATH_ALLOWLIST_GUARD_RE.search(window) or re.search(
+                r"\b(?:is_relative_to|commonpath|GetFullPath|ALLOWLIST|ALLOWED_RESOURCES)\b",
+                window,
+                re.IGNORECASE,
+            ):
+                continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-mcp-resource-path-traversal",
+                title="MCP resource handler accesses filesystem path without containment guard",
+                title_zh="MCP 资源处理器缺少路径边界校验存在目录遍历风险",
+                description="MCP resource URI/path reaches a filesystem call without is_relative_to/commonpath/allowlist containment.",
+                cwe_id="CWE-22",
+                severity="critical",
+                category="ai_mcp",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Resolve canonical paths and assert target.is_relative_to(BASE_DIR) or look up URIs in an explicit allowlist.",
+            )
+
+    # 3. LLM prompt injection (user input interpolated directly into system prompt)
+    for lineno, line_txt in enumerate(clean_lines, start=1):
+        is_sys_prompt = bool(
+            re.search(
+                r"""(?i)(?:["']role["']\s*:\s*["']system["']|\bsystem_?prompt\b|\bSYSTEM_PROMPT\b)""",
+                line_txt,
+            )
+        )
+        if not is_sys_prompt:
+            continue
+        ctx = "\n".join(clean_lines[max(0, lineno - 1) : min(len(clean_lines), lineno + 2)])
+        if _LLM_PROMPT_SANITIZE_RE.search(ctx):
+            continue
+        has_interp = bool(
+            re.search(
+                r"""(?:f["']|`[^`]*\$\{|\$["']|["']\s*\+|\+\s*["']|\.format\s*\()""",
+                ctx,
+            )
+        )
+        if has_interp and _LLM_PROMPT_USER_VAR_RE.search(ctx):
+            _emit(
+                out,
+                seen,
+                rule_id="sem-llm-prompt-injection-system",
+                title="LLM system prompt interpolates untrusted user input",
+                title_zh="LLM system prompt 直接拼接不可信用户输入 (Prompt Injection)",
+                description="Untrusted input is interpolated directly into a system/instruction prompt without role separation or delimiters.",
+                cwe_id="CWE-77",
+                severity="high",
+                category="ai_llm",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Keep system prompts static, pass user text strictly in the user role message, and delimit untrusted context explicitly.",
+            )
+
+    # 4. LLM insecure output handling (OWASP LLM02/LLM05)
+    llm_vars: set[str] = set()
+    for m in re.finditer(
+        r"""(?:const|let|var|final)?\s*([A-Za-z_]\w*)\s*(?::=|=)\s*([^\n;]+)""",
+        clean,
+    ):
+        lhs, rhs = m.group(1), m.group(2)
+        if _LLM_SOURCE_EXPR_RE.search(rhs) or _LLM_VAR_NAME_RE.search(lhs):
+            llm_vars.add(lhs)
+
+    def _has_llm_data(expr: str) -> bool:
+        if _LLM_VAR_NAME_RE.search(expr) or _LLM_SOURCE_EXPR_RE.search(expr):
+            return True
+        return any(re.search(rf"\b{re.escape(v)}\b", expr) for v in llm_vars)
+
+    if llm_vars or _LLM_VAR_NAME_RE.search(clean) or _LLM_SOURCE_EXPR_RE.search(clean):
+        for m in re.finditer(
+            r"(?<![.\w])(?:eval|exec)\s*\(|\bnew\s+Function\s*\(|\bvm\.runInNewContext\s*\(",
+            clean,
+        ):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not _has_llm_data(args_str):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-llm-output-code-exec",
+                title="LLM output passed directly to eval/exec/vm (OWASP LLM05)",
+                title_zh="LLM 输出未经校验直接传入 eval/exec/vm 动态执行",
+                description="Untrusted model output flows directly into dynamic code execution.",
+                cwe_id="CWE-94",
+                severity="critical",
+                category="ai_llm",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Never execute raw LLM output; parse structured JSON outputs and validate against strict schemas.",
+            )
+
+        for m in re.finditer(
+            r"\b(?:os\.system|os\.popen|subprocess\.(?:run|Popen|call|check_output)|"
+            r"child_process\.(?:exec|execSync)|Process\.Start)\s*\(",
+            clean,
+        ):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not _has_llm_data(args_str):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-llm-output-shell-injection",
+                title="LLM output passed directly to shell/command execution (OWASP LLM05)",
+                title_zh="LLM 输出未经校验直接传入系统命令执行",
+                description="Untrusted model output flows directly into OS command execution.",
+                cwe_id="CWE-78",
+                severity="critical",
+                category="ai_llm",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Map LLM actions strictly to allowlisted function calls with validated arguments instead of running shell commands.",
+            )
+
+        for m in re.finditer(r"\b(?:execute|executemany|query|raw|FromSqlRaw)\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            args = _split_top_level_args(args_str)
+            if not args or not _has_llm_data(args[0]):
+                continue
+            if _is_static_literal_expr(args[0], lang):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=5, max_after=1)
+            if re.search(r"\b(?:sqlglot|sqlparse|validate_readonly_sql)\b", "\n".join(clean_lines[ws:we])):
+                continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-llm-output-sqli",
+                title="LLM output executed directly as SQL query (OWASP LLM05)",
+                title_zh="LLM 输出未经校验直接作为 SQL 执行",
+                description="Raw model output is passed as the SQL query string without parameterization or AST validation.",
+                cwe_id="CWE-89",
+                severity="critical",
+                category="ai_llm",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Bind LLM output strictly as SQL query parameters or enforce read-only AST validation with least-privilege DB roles.",
+            )
+
+        for m in re.finditer(
+            r"(?:\b(?:Markup|mark_safe|Html\.Raw|document\.write)\s*\(|\bdangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*([^}]+)\}\}|\.(?:innerHTML|outerHTML)\s*=\s*([^;\n]+))",
+            clean,
+        ):
+            expr = m.group(1) or m.group(2)
+            if expr is None:
+                args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+                expr = args_str
+            if not _has_llm_data(expr) or _LLM_HTML_SANITIZE_RE.search(expr):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-llm-output-html-xss",
+                title="LLM output rendered unescaped into HTML (OWASP LLM02/LLM05)",
+                title_zh="LLM 输出未经转义直接渲染为 HTML (XSS)",
+                description="Untrusted model output flows into an unsafe HTML sink without sanitization.",
+                cwe_id="CWE-79",
+                severity="high",
+                category="ai_llm",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="HTML-escape or sanitize LLM output via DOMPurify/bleach/nh3 before rendering.",
+            )
+
+    # 5. Agent web-fetch SSRF without private-IP guard
+    if is_agent_fetch:
+        for m in re.finditer(
+            r"\b(?:requests\.(?:get|post|request)|httpx\.(?:get|post|request)|client\.(?:get|post)|"
+            r"axios\.(?:get|post)|fetch|http\.Get|HttpClient\.GetAsync)\s*\(",
+            clean,
+        ):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            args = _split_top_level_args(args_str)
+            if not args or _is_static_literal_expr(args[0], lang):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=20, max_after=4)
+            window = "\n".join(clean_lines[ws:we])
+            if _SSRF_GUARD_RE.search(window):
+                continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-agent-fetch-ssrf",
+                title="AI agent/tool web-fetch lacks private-IP SSRF guard",
+                title_zh="AI Agent/MCP 网页抓取工具缺少内网 IP 防护 (SSRF)",
+                description="Agent web-fetch tool retrieves a dynamic URL without verifying scheme and blocking private/loopback/metadata IPs.",
+                cwe_id="CWE-918",
+                severity="high",
+                category="ai_mcp",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Resolve DNS, reject private/loopback/link-local/metadata IPs, restrict schemes to http/https, and revalidate redirects.",
+            )
+
+    # 6. RAG cross-tenant retrieval without tenant_id filter
+    if _TENANT_CONTEXT_RE.search(clean):
+        for m in _RAG_VECTOR_CALL_RE.finditer(clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if _RAG_FILTER_RE.search(args_str):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-rag-cross-tenant-retrieval",
+                title="RAG vector retrieval missing tenant/org metadata filter",
+                title_zh="RAG 向量检索缺少租户/组织过滤条件存在跨租户泄露风险",
+                description="Vector store retrieval in a multi-tenant context omits a tenant_id/org_id metadata filter or namespace.",
+                cwe_id="CWE-639",
+                severity="high",
+                category="ai_llm",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Enforce authenticated tenant_id/org_id metadata filters or isolated per-tenant namespaces on every RAG retrieval.",
+            )
+
+
+def _scan_deep_lang_sinks(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    if lang == "go":
+        # 1. Go template.HTML unsanitized cast
+        for m in re.finditer(r"\btemplate\.(?:HTML|JS|URL|CSS)\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not args_str.strip() or _is_static_literal_expr(args_str, lang):
+                continue
+            if re.search(r"\b(?:EscapeString|bluemonday|Sanitize)\b", args_str):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-go-template-html-xss",
+                title="Go template.HTML/JS/URL cast bypasses auto-escaping (XSS)",
+                title_zh="Go template.HTML/JS/URL 强转绕过自动转义存在 XSS 风险",
+                description="Wrapping dynamic content in template.HTML/JS/URL disables Go html/template escaping.",
+                cwe_id="CWE-79",
+                severity="high",
+                category="xss",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Pass plain strings to html/template or sanitize HTML with bluemonday before casting to template.HTML.",
+            )
+
+        # 2. Go filepath.Join traversal without prefix guard
+        for m in re.finditer(r"\bfilepath\.Join\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            args = _split_top_level_args(args_str)
+            if len(args) < 2 or _is_static_literal_expr(args[1], lang):
+                continue
+            if re.search(r"\bfilepath\.Base\s*\(", args_str):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=5, max_after=10)
+            window = "\n".join(clean_lines[ws:we])
+            has_io = bool(re.search(r"\b(?:os\.(?:Open|ReadFile|WriteFile|Create|Remove)|ioutil\.ReadFile|http\.ServeFile)\s*\(", window))
+            if not has_io:
+                continue
+            has_guard = bool(
+                re.search(r"\b(?:strings\.HasPrefix|filepath\.Rel|os\.Root)\b", window)
+                and re.search(r"(?:filepath\.Separator|os\.PathSeparator|[\"']/[\"']|\"\.\.\")", window)
+            )
+            if has_guard:
+                continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-go-filepath-join-traversal",
+                title="Go filepath.Join used in file I/O without directory prefix guard",
+                title_zh="Go filepath.Join 拼接路径缺少目录前缀校验 (Path Traversal)",
+                description="filepath.Join output reaches filesystem I/O without verifying containment inside the base directory.",
+                cwe_id="CWE-22",
+                severity="high",
+                category="path_traversal",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Clean both paths and assert strings.HasPrefix(target, base+string(os.PathSeparator)) or use os.Root.",
+            )
+
+        # 3. Go InsecureSkipVerify: true
+        for m in re.finditer(r"\bInsecureSkipVerify\s*:\s*true\b", clean):
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-go-tls-insecure-skip-verify",
+                title="Go TLS config sets InsecureSkipVerify: true",
+                title_zh="Go TLS 配置设置 InsecureSkipVerify: true 跳过证书校验",
+                description="Disabling TLS certificate verification enables man-in-the-middle attacks.",
+                cwe_id="CWE-295",
+                severity="high",
+                category="tls",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Remove InsecureSkipVerify: true and configure trusted RootCAs instead.",
+            )
+
+    elif lang == "rust":
+        # 1. Rust Command::new("sh").arg("-c") tainted shell
+        for m in re.finditer(
+            r"""\bCommand::new\s*\(\s*["'](?:sh|bash|cmd(?:\.exe)?|powershell|pwsh)["']\s*\)""",
+            clean,
+        ):
+            lineno = _line_of_offset(clean, m.start())
+            stmt_tail = clean[m.end() : min(len(clean), m.end() + 220)].split(";", 1)[0]
+            if not re.search(r"""\.arg\s*\(\s*["'](?:-c|/c|/C|-Command)["']\s*\)""", stmt_tail):
+                continue
+            arg_calls = list(re.finditer(r"\.arg\s*\(", stmt_tail))
+            if len(arg_calls) < 2:
+                continue
+            cmd_arg, _ = _extract_balanced_parens(stmt_tail, arg_calls[1].end() - 1)
+            if _is_static_literal_expr(cmd_arg, lang):
+                continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-rust-command-shell-injection",
+                title="Rust Command spawns shell interpreter with dynamic command string",
+                title_zh="Rust Command 调用 shell 并传入动态命令存在注入风险",
+                description="Command::new(\"sh\").arg(\"-c\").arg(dynamic) passes non-static data to a shell interpreter.",
+                cwe_id="CWE-78",
+                severity="critical",
+                category="command_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Invoke the target binary directly via Command::new(bin).arg(arg) without a shell wrapper.",
+            )
+
+        # 2. Rust unchecked unsafe raw pointer dereference
+        for m in re.finditer(r"\bunsafe\s*\{", clean):
+            brace_open = m.end() - 1
+            depth = 0
+            end_idx = brace_open
+            for idx in range(brace_open, len(clean)):
+                if clean[idx] == "{":
+                    depth += 1
+                elif clean[idx] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            block = clean[brace_open + 1 : end_idx]
+            block_start_line = _line_of_offset(clean, m.start())
+            ws, _ = _find_enclosing_window(clean_lines, block_start_line, lang, max_before=8, max_after=0)
+            pre_ctx = "\n".join(clean_lines[ws : block_start_line])
+            if _UNSAFE_RAW_PTR_GUARD_RE.search(pre_ctx + "\n" + block):
+                continue
+            deref_m = re.search(
+                r"(?:(?:=\s*|return\s+|;\s*|\(\s*|^\s*)\*\s*(?!mut\b|const\b)[a-zA-Z_]\w*|\b(?:ptr::read|ptr::write|ptr::copy_nonoverlapping|slice::from_raw_parts(?:_mut)?)\s*\()",
+                block,
+                re.MULTILINE,
+            )
+            if not deref_m:
+                continue
+            lineno = _line_of_offset(clean, brace_open + 1 + deref_m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-rust-unsafe-raw-ptr-deref",
+                title="Rust unsafe raw pointer dereference without null/bounds guard",
+                title_zh="Rust unsafe 代码块未校验空指针直接解引用裸指针",
+                description="Raw pointer is dereferenced inside an unsafe block without checking .is_null() or using NonNull/as_ref().",
+                cwe_id="CWE-119",
+                severity="high",
+                category="memory_safety",
+                language=lang,
+                confidence="medium",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Verify !ptr.is_null() (and alignment/length invariants) or use NonNull / safe slice APIs before dereferencing.",
+            )
+
+    elif lang == "python":
+        # 1. pickle / _pickle / cPickle / dill / cloudpickle
+        has_restricted = "RestrictedUnpickler" in clean
+        for m in re.finditer(r"\b(?:pickle|_pickle|cPickle|dill|cloudpickle)\.(?:loads|load)\s*\(", clean):
+            if has_restricted:
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-python-pickle-deserialize",
+                title="Python unsafe pickle/dill deserialization",
+                title_zh="Python pickle/dill 不安全反序列化可导致 RCE",
+                description="pickle/dill/cloudpickle deserialization can execute arbitrary code when processing untrusted bytes.",
+                cwe_id="CWE-502",
+                severity="critical",
+                category="deserialization",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Replace pickle with JSON/MessagePack or strictly restrict classes via a custom RestrictedUnpickler.",
+            )
+
+        # 2. marshal / shelve
+        for m in re.finditer(r"\b(?:marshal\.(?:loads|load)|shelve\.open)\s*\(", clean):
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-python-marshal-shelve-deserialize",
+                title="Python unsafe marshal/shelve deserialization",
+                title_zh="Python marshal/shelve 不安全反序列化风险",
+                description="marshal and shelve are not safe against malicious or untrusted serialized data.",
+                cwe_id="CWE-502",
+                severity="high",
+                category="deserialization",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use safe data formats such as JSON, SQLite, or protobuf instead of marshal/shelve.",
+            )
+
+        # 3. torch.load without weights_only=True
+        for m in re.finditer(r"\btorch\.load\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if re.search(r"\bweights_only\s*=\s*True\b", args_str):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-python-torch-load-unsafe",
+                title="PyTorch torch.load() missing weights_only=True",
+                title_zh="PyTorch torch.load() 未设置 weights_only=True 存在反序列化 RCE 风险",
+                description="torch.load() uses pickle by default unless weights_only=True is specified.",
+                cwe_id="CWE-502",
+                severity="high",
+                category="deserialization",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Pass weights_only=True to torch.load() or migrate model weights to safetensors.",
+            )
+
+    elif lang in {"javascript", "typescript"}:
+        # 1. JS/TS prototype pollution recursive merge / __proto__ / constructor.prototype
+        for m in re.finditer(
+            r"(?:(?:\[\s*[\"']__proto__[\"']\s*\]|\.__proto__\b|\.constructor\.prototype\b)\s*(?:\[|=)|\b(?:deepMerge|mergeDeep|recursiveMerge|merge)\s*\([^)]*\)\s*\{)",
+            clean,
+        ):
+            lineno = _line_of_offset(clean, m.start())
+            ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=4, max_after=16)
+            window = "\n".join(clean_lines[ws:we])
+            if re.search(r"\b__proto__\b|\bconstructor\.prototype\b", m.group(0)):
+                if _PROTO_GUARD_RE.search(clean_lines[lineno - 1]) or re.search(r"(?:===|!==|==|!=)\s*[\"']__proto__[\"']", clean_lines[lineno - 1]):
+                    continue
+            else:
+                if not re.search(r"\b[A-Za-z_]\w*\s*\[\s*[A-Za-z_]\w*\s*\]\s*=", window):
+                    continue
+                if _PROTO_GUARD_RE.search(window):
+                    continue
+            _emit(
+                out,
+                seen,
+                rule_id="sem-js-prototype-pollution-merge",
+                title="JS/TS recursive merge or prototype assignment risks prototype pollution",
+                title_zh="JS/TS 递归合并或原型链赋值存在原型污染风险",
+                description="Dynamic object merge assigns keys without blocking __proto__, constructor, or prototype.",
+                cwe_id="CWE-1321",
+                severity="high",
+                category="prototype_pollution",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Reject '__proto__', 'constructor', and 'prototype' keys during merges and prefer Object.create(null) or Map.",
+            )
+
+        # 2. JS/TS vm.runInNewContext / runInThisContext / vm.Script escape
+        for m in re.finditer(r"\b(?:vm\.(?:runInNewContext|runInThisContext|runInContext)|new\s+vm\.Script)\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            args = _split_top_level_args(args_str)
+            if not args or _is_static_literal_expr(args[0], lang):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-js-vm-sandbox-escape",
+                title="Node.js vm module executes dynamic code (sandbox escape risk)",
+                title_zh="Node.js vm 模块执行动态代码存在沙箱逃逸风险",
+                description="Node.js vm contexts are not a security boundary and can be escaped by untrusted code.",
+                cwe_id="CWE-94",
+                severity="critical",
+                category="code_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Do not run untrusted code in node:vm; use isolated-vm, OS sandboxes, or structured expression evaluators.",
+            )
+
+        # 3. JS/TS child_process spawn/execFile with shell: true
+        for m in re.finditer(r"\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(", clean):
+            args_str, _ = _extract_balanced_parens(clean, m.end() - 1)
+            if not re.search(r"\bshell\s*:\s*true\b", args_str):
+                continue
+            args = _split_top_level_args(args_str)
+            if args and _is_static_literal_expr(args[0], lang) and (
+                len(args) < 3 or _is_static_literal_expr(args[1].strip("[] "), lang)
+            ):
+                continue
+            lineno = _line_of_offset(clean, m.start())
+            _emit(
+                out,
+                seen,
+                rule_id="sem-js-child-process-shell-true",
+                title="Node.js child_process enables shell: true with dynamic input",
+                title_zh="Node.js child_process 启用 shell: true 并传入动态参数 (命令注入)",
+                description="Setting shell: true on spawn/execFile exposes dynamic arguments to shell metacharacter injection.",
+                cwe_id="CWE-78",
+                severity="critical",
+                category="command_injection",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Set shell: false (default) and pass arguments strictly as an array.",
+            )
+
+
 def scan_semantic_rules(
     file_path: str,
     text: str,
@@ -2148,7 +3459,12 @@ def scan_semantic_rules(
     skip_tests: bool = True,
 ) -> list[dict[str, Any]]:
     """Run high-precision semantic vulnerability rules against a single source file."""
-    norm_lang = str(lang or "").lower()
+    raw_lang = str(lang or "").lower()
+    norm_lang = _LANG_ALIASES.get(raw_lang, raw_lang)
+    if not norm_lang and file_path.lower().endswith(".cs"):
+        norm_lang = "csharp"
+    if not norm_lang and file_path.lower().endswith(".rs"):
+        norm_lang = "rust"
     if norm_lang not in _SEMANTIC_LANGS or not text:
         return []
     if skip_tests and _is_test_path(file_path):
@@ -2167,5 +3483,9 @@ def scan_semantic_rules(
     _scan_multi_tenant(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
     _scan_mass_assignment(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
     _scan_deser_and_templates(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
+    _scan_csharp(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
+    _scan_graphql(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
+    _scan_mcp_and_llm(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
+    _scan_deep_lang_sinks(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
 
     return out
