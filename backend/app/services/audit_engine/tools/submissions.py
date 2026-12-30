@@ -1,6 +1,7 @@
 """Role-specific submissions and deterministic validation before publishing evidence."""
 
 import asyncio
+import json
 import re
 from typing import Any, Literal
 
@@ -93,6 +94,8 @@ class FindingInput(CandidateFinding):
     finding_id: NonEmpty
     author_agent_id: str = Field("", description="Assigned from the calling agent.")
     evidence_chain: list[EvidenceStep] = Field(min_length=1)
+    issue_domain: Literal["security", "quality", "performance"] | None = None
+    domain_metrics: dict[str, Any] | None = None
 
     @field_validator("evidence_chain")
     @classmethod
@@ -100,6 +103,25 @@ class FindingInput(CandidateFinding):
         if len({s.step for s in steps}) != len(steps):
             raise ValueError("Each evidence step needs a distinct step number")
         return steps
+
+    @field_validator("domain_metrics")
+    @classmethod
+    def _validate_domain_metrics(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_DOMAIN_METRICS_KEYS:
+            raise ValueError(
+                f"domain_metrics must contain at most {_MAX_DOMAIN_METRICS_KEYS} keys"
+            )
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"domain_metrics must be valid finite JSON: {exc}") from exc
+        if len(encoded.encode("utf-8")) > _MAX_DOMAIN_METRICS_BYTES:
+            raise ValueError(
+                f"domain_metrics must not exceed {_MAX_DOMAIN_METRICS_BYTES} bytes"
+            )
+        return value
 
 
 class SliceComplete(ToolArgs):
@@ -192,6 +214,8 @@ _SCHEMAS = {
     "verifier": VerifierSubmission,
 }
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_MAX_DOMAIN_METRICS_KEYS = 32
+_MAX_DOMAIN_METRICS_BYTES = 8192
 _TIER_B_FRAMEWORK_CAVEAT_REASON = (
     "Isolated module/script execution bypassed full-stack framework middleware, "
     "filters, and live DB config."
@@ -216,6 +240,8 @@ _CANDIDATE_FIELDS = {
     "remediation_guide",
     "fix_diff",
     "reachability",
+    "issue_domain",
+    "domain_metrics",
 }
 
 
@@ -384,9 +410,13 @@ class SubmitArtifactTool(AuditTool[Submission]):
             return ToolExecutionResult.failure(
                 "outside_scope", "Choose a primary location in the task's file scope."
             )
-        finding = CandidateFinding(
-            **payload.model_dump(include=_CANDIDATE_FIELDS), author_agent_id=self.ctx.agent_id
-        )
+        candidate_kwargs = {
+            key: value
+            for key, value in payload.model_dump(include=_CANDIDATE_FIELDS).items()
+            if key in CandidateFinding.model_fields
+            and not (key == "issue_domain" and value is None)
+        }
+        finding = CandidateFinding(**candidate_kwargs, author_agent_id=self.ctx.agent_id)
         if not (finding.cwe_id or "").strip():
             extracted_cwe = canonical_cwe(finding.cwe_id, finding.title)
             if extracted_cwe:
@@ -433,12 +463,30 @@ class SubmitArtifactTool(AuditTool[Submission]):
                         or getattr(finding, field_name) is None
                     ):
                         downstream[field_name] = existing_value
+                if (
+                    "issue_domain" in CandidateFinding.model_fields
+                    and payload.issue_domain is None
+                    and getattr(existing, "issue_domain", None)
+                ):
+                    downstream["issue_domain"] = existing.issue_domain
+                if (
+                    "domain_metrics" in CandidateFinding.model_fields
+                    and payload.domain_metrics is None
+                    and getattr(existing, "domain_metrics", None) is not None
+                ):
+                    downstream["domain_metrics"] = existing.domain_metrics
                 finding = finding.model_copy(update=downstream)
             try:
                 stored = await self.board.add_finding(finding)
             except ValueError as exc:
                 return ToolExecutionResult.failure("finding_conflict", str(exc))
             possible_duplicate = await self.board.possible_duplicate_of(stored)
+        resolved_issue_domain = getattr(stored, "issue_domain", None) or payload.issue_domain
+        resolved_domain_metrics = (
+            getattr(stored, "domain_metrics", None)
+            if getattr(stored, "domain_metrics", None) is not None
+            else payload.domain_metrics
+        )
         return _submitted(
             "candidate_finding",
             {
@@ -447,6 +495,16 @@ class SubmitArtifactTool(AuditTool[Submission]):
                 "severity": stored.severity,
                 "slice_id": stored.slice_id,
                 "hard_gate_passed": stored.hard_gate_passed,
+                **(
+                    {"issue_domain": resolved_issue_domain}
+                    if resolved_issue_domain is not None
+                    else {}
+                ),
+                **(
+                    {"domain_metrics": resolved_domain_metrics}
+                    if resolved_domain_metrics is not None
+                    else {}
+                ),
                 **({"possible_duplicate_of": possible_duplicate} if possible_duplicate else {}),
             },
         )

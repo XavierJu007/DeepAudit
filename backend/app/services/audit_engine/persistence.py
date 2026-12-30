@@ -135,6 +135,37 @@ async def worker_presence(db):
 _LIVE_ONLY_EVENTS = {"thinking_delta", "reasoning_delta"}
 _LIVE_CHECKPOINT_TYPES = ("start", "turn", "tool_result", "write_intent")
 _TERMINAL_EVENTS = {"task_complete", "task_cancel", "task_error", "task_end"}
+_VALID_AUDIT_DOMAINS = frozenset({"security", "quality", "performance", "all"})
+_VALID_ISSUE_DOMAINS = frozenset({"security", "quality", "performance"})
+
+
+def normalize_audit_domain(raw: Any) -> Literal["security", "quality", "performance", "all"]:
+    text = str(raw or "").strip().lower()
+    return text if text in _VALID_AUDIT_DOMAINS else "security"  # type: ignore[return-value]
+
+
+def normalize_issue_domain(raw: Any) -> Literal["security", "quality", "performance"]:
+    text = str(raw or "").strip().lower()
+    return text if text in _VALID_ISSUE_DOMAINS else "security"  # type: ignore[return-value]
+
+
+def extract_domain_hotspots(task: AgentTask) -> dict[str, dict[str, Any]]:
+    """Extract quality/performance hotspot summaries from repo_stats, recon_model, or summary."""
+    raw_repo_stats = getattr(task, "repo_stats", None)
+    repo_stats = raw_repo_stats if isinstance(raw_repo_stats, dict) else {}
+    recon_model = (
+        repo_stats.get("recon_model") if isinstance(repo_stats.get("recon_model"), dict) else {}
+    )
+    raw_summary = getattr(task, "attack_surface_summary", None)
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for key in ("quality_hotspots", "performance_hotspots"):
+        for source in (repo_stats, recon_model, summary):
+            val = source.get(key)
+            if isinstance(val, dict) and val:
+                out[key] = val
+                break
+    return out
 
 _STATUS_MAP = {
     "running": AgentTaskStatus.RUNNING,
@@ -1187,6 +1218,16 @@ async def sync_pipeline_state(
                 next_meta["ensemble_meta"] = cand.ensemble_meta
             elif isinstance(prev_meta.get("ensemble_meta"), dict):
                 next_meta["ensemble_meta"] = prev_meta["ensemble_meta"]
+            raw_issue_domain = getattr(cand, "issue_domain", None)
+            if raw_issue_domain is not None:
+                next_meta["issue_domain"] = normalize_issue_domain(raw_issue_domain)
+            else:
+                next_meta["issue_domain"] = normalize_issue_domain(prev_meta.get("issue_domain"))
+            raw_domain_metrics = getattr(cand, "domain_metrics", None)
+            if isinstance(raw_domain_metrics, dict):
+                next_meta["domain_metrics"] = raw_domain_metrics
+            elif isinstance(prev_meta.get("domain_metrics"), dict):
+                next_meta["domain_metrics"] = prev_meta["domain_metrics"]
             pv_entry = patch_verification_map.get(cand.finding_id)
             if pv_entry is None and row.id:
                 pv_entry = patch_verification_map.get(row.id)
@@ -1312,6 +1353,20 @@ async def sync_pipeline_state(
         }
         if interruption_reasons:
             summary_payload["interruption_reasons"] = _clean_pg_value(interruption_reasons)
+        recon_model = (
+            repo_stats_payload.get("recon_model")
+            if isinstance(repo_stats_payload.get("recon_model"), dict)
+            else None
+        )
+        if recon_model is not None:
+            for hotspot_key in ("quality_hotspots", "performance_hotspots"):
+                hotspot_val = recon_model.get(hotspot_key)
+                if (
+                    hotspot_key not in repo_stats_payload
+                    and isinstance(hotspot_val, dict)
+                    and hotspot_val
+                ):
+                    repo_stats_payload[hotspot_key] = hotspot_val
         for mirror_key in (
             "code_stats",
             "framework_truth",
@@ -1321,6 +1376,8 @@ async def sync_pipeline_state(
             "fullstack_gaps",
             "live_authz_probe",
             "live_confirmation_gate",
+            "quality_hotspots",
+            "performance_hotspots",
         ):
             if mirror_key in repo_stats_payload and repo_stats_payload[mirror_key] is not None:
                 summary_payload[mirror_key] = _clean_pg_value(repo_stats_payload[mirror_key])
@@ -1487,6 +1544,10 @@ async def _state_from_tables(db, task: AgentTask) -> dict:
             "verification_artifact": meta.get("verification_artifact"),
             "ensemble_meta": meta.get("ensemble_meta")
             if isinstance(meta.get("ensemble_meta"), dict)
+            else None,
+            "issue_domain": normalize_issue_domain(meta.get("issue_domain")),
+            "domain_metrics": meta.get("domain_metrics")
+            if isinstance(meta.get("domain_metrics"), dict)
             else None,
             "blind_repro": meta.get("blind_repro")
             or (
@@ -2103,6 +2164,7 @@ async def run_v2_task_worker(
             task_meta = {
                 "engine_mode": task.engine_mode or "standard",
                 "audit_profile": task.audit_profile or "deep",
+                "audit_domain": normalize_audit_domain(plan.get("audit_domain")),
                 "max_concurrency": task.max_concurrency or 2,
                 "token_budget": task.token_budget,
                 "max_cost_usd": task.max_cost_usd,
@@ -2338,6 +2400,7 @@ async def run_v2_task_worker(
                     "policy_version": "v1",
                     "engine_mode": task_meta["engine_mode"],
                     "audit_profile": task_meta["audit_profile"],
+                    "audit_domain": task_meta["audit_domain"],
                     "output_language": effective_output_language,
                     **(
                         {"ensemble_config": sanitized_ensemble_cfg}
@@ -2368,6 +2431,7 @@ async def run_v2_task_worker(
                     owned_task.provenance = _clean_pg_value(provenance)
                     updated_plan: dict[str, Any] = {
                         **(owned_task.audit_plan or {}),
+                        "audit_domain": task_meta["audit_domain"],
                         "masking_enabled": bool(masking_policy.enabled),
                         "dual_critic_high_severity": effective_dual_critic,
                         "enable_project_security_memory": effective_enable_memory,
@@ -2385,6 +2449,7 @@ async def run_v2_task_worker(
                     run_id=run_id,
                     project_id=project.id,
                     audit_profile=task_meta["audit_profile"],
+                    audit_domain=task_meta["audit_domain"],
                     engine_mode=task_meta["engine_mode"],
                     verification_level=task_meta["verification_level"],
                     max_concurrency=task_meta["max_concurrency"],
@@ -2807,6 +2872,10 @@ def build_json_report(
     def norm_sev(sev: str | None) -> str:
         return (sev or "").strip().lower()
 
+    raw_plan = getattr(task, "audit_plan", None)
+    plan = raw_plan if isinstance(raw_plan, dict) else {}
+    audit_domain = normalize_audit_domain(plan.get("audit_domain"))
+    domain_hotspots = extract_domain_hotspots(task)
     verification_breakdown = compute_verification_breakdown(active)
     raw_agent_cfg = getattr(task, "agent_config", None)
     safe_live_cfg = (
@@ -2842,6 +2911,7 @@ def build_json_report(
             "engine_version": task.engine_version or "v1",
             "engine_mode": task.engine_mode or "standard",
             "audit_profile": task.audit_profile or "standard",
+            "audit_domain": audit_domain,
             "generated_at": datetime.now(UTC).isoformat(),
             "task_status": task.status,
             "duration_seconds": duration,
@@ -2873,6 +2943,7 @@ def build_json_report(
                 "tokens_cached": task.tokens_cached or 0,
                 "estimated_cost_usd": task.estimated_cost_usd,
             },
+            **domain_hotspots,
         },
         "findings": [
             {
@@ -2900,6 +2971,17 @@ def build_json_report(
                 "attack_preconditions": f.attack_preconditions,
                 "suggestion": f.suggestion,
                 "fix_code": f.fix_code,
+                "issue_domain": normalize_issue_domain(
+                    (f.finding_metadata or {}).get("issue_domain")
+                    if isinstance(f.finding_metadata, dict)
+                    else None
+                ),
+                "domain_metrics": (
+                    f.finding_metadata.get("domain_metrics")
+                    if isinstance(f.finding_metadata, dict)
+                    and isinstance(f.finding_metadata.get("domain_metrics"), dict)
+                    else None
+                ),
             }
             for f in active
         ],
@@ -2927,11 +3009,19 @@ def build_markdown_report(
     commit_sha = getattr(task, "commit_sha", None) or (
         provenance.get("commit_sha") if isinstance(provenance, dict) else None
     )
+    raw_plan = getattr(task, "audit_plan", None)
+    plan = raw_plan if isinstance(raw_plan, dict) else {}
+    audit_domain = normalize_audit_domain(plan.get("audit_domain"))
     lines = [
         f"# ShadowLens {t('安全审计报告', 'Security Audit Report')} — {project_name}",
         "",
         f"- **{t('任务 ID', 'Task ID')}**: `{task.id}`",
         f"- **{t('引擎版本', 'Engine Version')}**: `{task.engine_version or 'v1'}` ({task.engine_mode or 'standard'} / {scope})",
+        *(
+            [f"- **{t('审计维度', 'Audit Domain')}**: `{audit_domain}`"]
+            if audit_domain != "security"
+            else []
+        ),
         f"- **{t('任务状态', 'Task Status')}**: `{task.status}`",
         f"- **{t('安全评分', 'Security Score')}**: `{task.security_score if task.security_score is not None else 'N/A'}`",
         f"- **{t('有效漏洞数', 'Active Findings')}**: `{len(active)}`{review}",
@@ -3003,6 +3093,16 @@ def build_markdown_report(
             ]
         )
         f_meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        f_domain = normalize_issue_domain(f_meta.get("issue_domain"))
+        if f_domain != "security":
+            lines.insert(-1, f"- **{t('问题维度', 'Issue Domain')}**: `{f_domain}`")
+            f_metrics = f_meta.get("domain_metrics")
+            if isinstance(f_metrics, dict) and f_metrics:
+                safe_metrics = redact_log_value(f_metrics)
+                lines.insert(
+                    -1,
+                    f"- **{t('维度指标', 'Domain Metrics')}**: `{json.dumps(safe_metrics, ensure_ascii=False, sort_keys=True)}`",
+                )
         f_vr = f.verification_result if isinstance(f.verification_result, dict) else {}
         raw_blind = (
             f_meta.get("blind_repro")

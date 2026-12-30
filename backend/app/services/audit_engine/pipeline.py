@@ -53,6 +53,7 @@ class AuditPipelineConfig(BaseModel):
         None, description="Optional task-owned directory for retained tool artifacts."
     )
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] = "deep"
+    audit_domain: Literal["security", "quality", "performance", "all"] = "security"
     ensemble_config: dict[str, Any] | None = None
     ensemble_pass_llms: list[dict[str, Any]] | None = None
     engine_mode: Literal["standard", "deep_joern", "deep_codeql"] = "standard"

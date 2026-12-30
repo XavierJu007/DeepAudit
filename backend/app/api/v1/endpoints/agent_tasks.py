@@ -98,9 +98,12 @@ from app.services.audit_engine.persistence import (
     build_json_report,
     build_markdown_report,
     compute_verification_breakdown,
+    extract_domain_hotspots,
     get_task_bus,
     is_task_cancelled,
     locked_run_task,
+    normalize_audit_domain,
+    normalize_issue_domain,
     request_task_cancel,
     run_v2_task_worker,
     runtime_event_to_sse_dict,
@@ -179,6 +182,29 @@ _VALID_FINDING_STATUSES = {
 
 _VALID_REASONING_EFFORTS = frozenset({"", "none", "low", "medium", "high", "xhigh", "max"})
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _infer_audit_domain(
+    name: str | None = None, content: str | None = None
+) -> Literal["security", "quality", "performance", "all"]:
+    try:
+        from app.services.audit_engine.audit_domain import infer_domain_from_prompt_template
+
+        return infer_domain_from_prompt_template(name=name, content=content)
+    except ImportError:
+        pass
+    for text in ((name or "").strip().lower(), (content or "").strip().lower()):
+        if not text:
+            continue
+        if "代码质量审计" in text or "code quality" in text:
+            return "quality"
+        if "性能优化审计" in text or "performance optimization" in text:
+            return "performance"
+        if "安全专项审计" in text or "security audit" in text:
+            return "security"
+        if "默认代码审计" in text:
+            return "all"
+    return "security"
 
 
 def _validate_task_role_models(
@@ -271,6 +297,7 @@ class AgentTaskCreate(BaseModel):
     description: str | None = Field(None, description="任务描述")
     engine_mode: Literal["standard", "deep_joern", "deep_codeql"] = EngineMode.STANDARD
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] | None = AuditProfile.DEEP
+    audit_domain: Literal["security", "quality", "performance", "all"] | None = None
     ensemble_config: EnsembleConfig | None = None
     max_concurrency: int = Field(2, ge=1, le=16)
     audit_scope: dict[str, Any] | None = None
@@ -342,6 +369,10 @@ class AgentTaskResponse(BaseModel):
     engine_version: str = "v2"
     engine_mode: str = EngineMode.STANDARD
     audit_profile: str = AuditProfile.STANDARD
+    audit_domain: Literal["security", "quality", "performance", "all"] = Field(
+        "security",
+        validation_alias=AliasChoices("audit_domain", AliasPath("audit_plan", "audit_domain")),
+    )
     max_concurrency: int = 2
     auto_resume: bool = Field(
         True,
@@ -429,6 +460,11 @@ class AgentTaskResponse(BaseModel):
     )
     error_message: str | None = None
 
+    @field_validator("audit_domain", mode="before")
+    @classmethod
+    def _default_audit_domain(cls, value):
+        return normalize_audit_domain(value)
+
     @field_validator("dual_critic_high_severity", mode="before")
     @classmethod
     def _default_dual_critic(cls, value):
@@ -510,6 +546,8 @@ class AgentFindingResponse(BaseModel):
     verification_status: str | None = None
     blind_repro: dict[str, Any] | None = None
     ensemble_meta: dict[str, Any] | None = None
+    issue_domain: Literal["security", "quality", "performance"] = "security"
+    domain_metrics: dict[str, Any] | None = None
     framework_caveat: bool = False
     poc_output: str | None = None
     poc_steps: list[str] | None = None
@@ -762,6 +800,7 @@ class CheckpointDetailResponse(CheckpointResponse):
 class TaskSummaryResponse(BaseModel):
     task_id: str
     status: str
+    audit_domain: Literal["security", "quality", "performance", "all"] = "security"
     progress_percentage: float
     security_score: float
     quality_score: float
@@ -769,6 +808,8 @@ class TaskSummaryResponse(BaseModel):
     severity_distribution: dict[str, int]
     vulnerability_types: dict[str, dict[str, int]]
     duration_seconds: float | None = None
+    quality_hotspots: dict[str, Any] | None = None
+    performance_hotspots: dict[str, Any] | None = None
 
 
 # ============ Security & Execution Helpers ============
@@ -1043,6 +1084,9 @@ def _serialize_finding(
     verification_status = meta.get("verification_status") or vr.get("verification_status")
     raw_ensemble_meta = meta.get("ensemble_meta")
     ensemble_meta = raw_ensemble_meta if isinstance(raw_ensemble_meta, dict) else None
+    issue_domain = normalize_issue_domain(meta.get("issue_domain"))
+    raw_domain_metrics = meta.get("domain_metrics")
+    domain_metrics = raw_domain_metrics if isinstance(raw_domain_metrics, dict) else None
     return AgentFindingResponse(
         id=finding.id,
         candidate_id=meta.get("candidate_id"),
@@ -1079,6 +1123,8 @@ def _serialize_finding(
         verification_status=verification_status,
         blind_repro=blind_repro,
         ensemble_meta=ensemble_meta,
+        issue_domain=issue_domain,
+        domain_metrics=domain_metrics,
         framework_caveat=framework_caveat,
         poc_output=finding.poc_output,
         poc_steps=steps,
@@ -1229,6 +1275,19 @@ async def create_agent_task(
         audit_plan["prompt_template_id"] = selected_template.id
         audit_plan["prompt_template_name"] = selected_template.name
 
+    if request.audit_domain is not None:
+        resolved_audit_domain = request.audit_domain
+    elif selected_template is not None:
+        tmpl_content = (
+            (selected_template.content_zh or selected_template.content_en)
+            if (not resolved_output_language or resolved_output_language.lower().startswith("zh"))
+            else (selected_template.content_en or selected_template.content_zh)
+        )
+        resolved_audit_domain = _infer_audit_domain(selected_template.name, tmpl_content)
+    else:
+        resolved_audit_domain = "security"
+    audit_plan["audit_domain"] = resolved_audit_domain
+
     agent_config: dict[str, Any] | None = None
     if request.live_verification is not None:
         _require_private_staging_allowed(
@@ -1282,6 +1341,7 @@ async def create_agent_task(
             "project_id": project.id,
             "engine_mode": task.engine_mode,
             "audit_profile": task.audit_profile,
+            "audit_domain": resolved_audit_domain,
             **(
                 {"live_verification_mode": request.live_verification.mode}
                 if request.live_verification is not None
@@ -2921,9 +2981,12 @@ async def get_agent_task_summary(
         if task.completed_at and task.started_at
         else None
     )
+    plan = task.audit_plan if isinstance(task.audit_plan, dict) else {}
+    domain_hotspots = extract_domain_hotspots(task)
     return TaskSummaryResponse(
         task_id=task.id,
         status=task.status,
+        audit_domain=normalize_audit_domain(plan.get("audit_domain")),
         progress_percentage=task.progress_percentage,
         security_score=float(task.security_score or 0.0),
         quality_score=float(task.quality_score or 0.0),
@@ -2945,6 +3008,8 @@ async def get_agent_task_summary(
         },
         vulnerability_types=vuln_types,
         duration_seconds=duration,
+        quality_hotspots=domain_hotspots.get("quality_hotspots"),
+        performance_hotspots=domain_hotspots.get("performance_hotspots"),
     )
 
 
