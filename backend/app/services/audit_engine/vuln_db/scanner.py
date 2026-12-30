@@ -59,6 +59,7 @@ _EXT_TO_LANG: dict[str, str] = {
     ".go": "go",
     ".php": "php",
     ".phtml": "php",
+    ".cs": "csharp",
     ".rs": "rust",
     ".c": "c",
     ".h": "c",
