@@ -1,4 +1,4 @@
-"""ShadowLens developer CLI (audit, diff, sarif, pr-review, doctor, mcp-serve)."""
+"""ShadowLens developer CLI (audit, diff, sarif, pr-review, export, instant, governance, patches, doctor, mcp-serve)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
@@ -22,7 +23,28 @@ from app.services.runtime_doctor import collect_runtime_health
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
 VALID_AUDIT_DOMAINS = ("security", "quality", "performance", "all")
+VALID_EXPORT_FORMATS = ("markdown", "json", "html", "slides", "csv", "pdf", "bundle")
+_BINARY_EXPORT_FORMATS = frozenset({"pdf", "bundle"})
 _SUPPRESSED_STATUSES = frozenset({"false_positive", "accepted_risk", "wont_fix"})
+_EXCLUDED_AGENT_STATUSES = frozenset({"false_positive", "rejected_fp"})
+_EXT_TO_LANGUAGE = {
+    ".py": "python",
+    ".pyw": "python",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".mjs": "mjs",
+    ".cjs": "cjs",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".go": "go",
+    ".php": "php",
+    ".cs": "csharp",
+    ".rb": "ruby",
+    ".rs": "rust",
+}
 _LEVEL_TO_SEVERITY = {
     "error": "high",
     "warning": "medium",
@@ -347,6 +369,67 @@ def _request_json(
         return response.json()
     except ValueError as exc:
         raise ValueError(f"API returned invalid JSON for {safe_url}: {exc}") from None
+
+
+def _request_bytes(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    token: str,
+    *,
+    params: dict[str, Any] | None = None,
+) -> tuple[bytes, dict[str, str]]:
+    safe_url = _safe_url_for_log(url)
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        response = client.request(method, url, headers=headers, params=params)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(
+            f"API request failed for {safe_url}: {_scrub(str(exc), token)}"
+        ) from None
+
+    if response.status_code >= 400:
+        detail = ""
+        try:
+            body = response.json()
+            if isinstance(body, dict) and body.get("detail"):
+                detail = f": {_scrub(str(body['detail']), token)}"
+        except ValueError:
+            pass
+        raise RuntimeError(
+            f"API request failed with HTTP {response.status_code} for {safe_url}{detail}"
+        )
+
+    return response.content, dict(response.headers)
+
+
+def _write_output_file(raw_path: str, data: bytes) -> Path:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("Invalid output file path.")
+    target = Path(raw_path)
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {raw_path}")
+    if target.exists() and target.is_dir():
+        raise ValueError(f"Output path is a directory: {raw_path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".shadowlens-out-", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            tmp_file.write(data)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _infer_language(file_path: Path, raw_language: str | None) -> str:
+    if raw_language and raw_language.strip():
+        return raw_language.strip().lower()
+    return _EXT_TO_LANGUAGE.get(file_path.suffix.lower(), "text")
 
 
 def _run_audit(
@@ -676,6 +759,302 @@ def _run_pr_review(
     return 0
 
 
+def _run_export(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    base_url = _resolve_base_url(args.base_url)
+    token = _resolve_token(args.token)
+    api = _api_v1_prefix(base_url)
+    task_id = args.task_id.strip()
+    url = f"{api}/agent-tasks/{urllib.parse.quote(task_id, safe='')}/export"
+    params = {"format": args.format, "locale": args.locale}
+
+    with _make_client(transport=transport) as client:
+        data, headers = _request_bytes(client, "GET", url, token, params=params)
+
+    content_type = headers.get("content-type", "application/octet-stream")
+    if args.output:
+        out_path = _write_output_file(args.output, data)
+        print(
+            f"ShadowLens Export saved: format={args.format}, bytes={len(data)}, "
+            f"content_type={content_type}, path={out_path}"
+        )
+        return 0
+
+    if args.format in _BINARY_EXPORT_FORMATS:
+        print(
+            f"Error: Binary format '{args.format}' ({len(data)} bytes) requires -o/--output <path>.",
+            file=sys.stderr,
+        )
+        return 1
+
+    text = data.decode("utf-8", errors="replace")
+    if token:
+        text = text.replace(token, "[REDACTED]")
+    print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
+def _run_instant(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    target = Path(args.file)
+    if not target.exists() or not target.is_file():
+        raise ValueError(f"Input file not found: {args.file}")
+    code = target.read_text(encoding="utf-8", errors="replace")
+    language = _infer_language(target, args.language)
+
+    if args.local:
+        from app.api.v1.endpoints.scan import _run_deterministic_instant_analysis
+
+        findings = _run_deterministic_instant_analysis(code, language, args.domain)
+        result: dict[str, Any] = {
+            "language": language,
+            "audit_domain": args.domain,
+            "llm_used": False,
+            "deterministic_findings": findings,
+            "total_findings": len(findings),
+        }
+    else:
+        base_url = _resolve_base_url(args.base_url)
+        token = _resolve_token(args.token)
+        api = _api_v1_prefix(base_url)
+        with _make_client(transport=transport) as client:
+            result = _request_json(
+                client,
+                "POST",
+                f"{api}/scan/instant",
+                token,
+                json_body={
+                    "code": code,
+                    "language": language,
+                    "audit_domain": args.domain,
+                },
+            )
+
+    sanitized = sanitize_mcp_payload(result)
+    if args.json:
+        print(json.dumps(sanitized, ensure_ascii=False, indent=2))
+        return 0
+
+    data = sanitized if isinstance(sanitized, dict) else {}
+    det_findings = data.get("deterministic_findings")
+    det_list = det_findings if isinstance(det_findings, list) else []
+    llm_issues = data.get("issues")
+    issue_list = llm_issues if isinstance(llm_issues, list) else []
+    mode_label = "local" if args.local else "remote"
+    print(
+        f"ShadowLens Instant ({mode_label}) language={language}, domain={args.domain}: "
+        f"deterministic={len(det_list)}, llm_issues={len(issue_list)}"
+    )
+    for item in det_list[:20]:
+        if isinstance(item, dict):
+            print(
+                f"- [{item.get('severity', 'info')}] ({item.get('issue_domain', args.domain)}) "
+                f"L{item.get('line_start', item.get('line', 1))}: {item.get('title', '')}"
+            )
+    for item in issue_list[:20]:
+        if isinstance(item, dict):
+            print(
+                f"- [{item.get('severity', 'info')}] "
+                f"L{item.get('line_number', item.get('line', 1))}: "
+                f"{item.get('title') or item.get('message') or ''}"
+            )
+    return 0
+
+
+def _run_governance(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    base_url = _resolve_base_url(args.base_url)
+    token = _resolve_token(args.token)
+    api = _api_v1_prefix(base_url)
+    with _make_client(transport=transport) as client:
+        overview = _request_json(client, "GET", f"{api}/projects/overview/governance", token)
+
+    sanitized = sanitize_mcp_payload(overview)
+    if args.json:
+        print(json.dumps(sanitized, ensure_ascii=False, indent=2))
+        return 0
+
+    data = sanitized if isinstance(sanitized, dict) else {}
+    by_domain = data.get("by_domain") if isinstance(data.get("by_domain"), dict) else {}
+    by_sev = data.get("by_severity") if isinstance(data.get("by_severity"), dict) else {}
+    sca = (
+        data.get("reachable_sca_summary")
+        if isinstance(data.get("reachable_sca_summary"), dict)
+        else {}
+    )
+    print(
+        f"ShadowLens Governance: projects={data.get('total_projects', 0)}, "
+        f"active={data.get('active_findings', 0)}, "
+        f"suppressed={data.get('suppressed_findings', 0)} "
+        f"({data.get('suppression_reduction_pct', 0.0)}% reduced)"
+    )
+    if by_domain:
+        print("By Domain: " + ", ".join(f"{k}={v}" for k, v in by_domain.items()))
+    if by_sev:
+        print("By Severity: " + ", ".join(f"{k}={v}" for k, v in by_sev.items()))
+    if sca:
+        print(
+            f"Reachable SCA: projects={sca.get('projects_with_sca', 0)}, "
+            f"reachable={sca.get('reachable_confirmed', 0)}, "
+            f"imported_only={sca.get('imported_only', 0)}, "
+            f"unreachable={sca.get('unreachable_dependency', 0)}"
+        )
+    top = data.get("top_priority_findings")
+    if isinstance(top, list):
+        for item in top[:8]:
+            if isinstance(item, dict):
+                print(
+                    f"- [{item.get('severity', 'info')}] {item.get('project_name', '')}: "
+                    f"{item.get('title', '')} ({item.get('file_path', '')}:{item.get('line_start', '')})"
+                )
+    return 0
+
+
+def _run_patches(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    base_url = _resolve_base_url(args.base_url)
+    token = _resolve_token(args.token)
+    api = _api_v1_prefix(base_url)
+    task_id = args.task_id.strip()
+    encoded_task = urllib.parse.quote(task_id, safe="")
+
+    with _make_client(transport=transport) as client:
+        task_data = _request_json(client, "GET", f"{api}/agent-tasks/{encoded_task}", token)
+        findings: list[dict[str, Any]] = []
+        skip = 0
+        page_size = 500
+        while True:
+            batch = _request_json(
+                client,
+                "GET",
+                f"{api}/agent-tasks/{encoded_task}/findings",
+                token,
+                params={"skip": skip, "limit": page_size},
+            )
+            if not isinstance(batch, list):
+                raise ValueError("API returned non-list findings payload.")
+            findings.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < page_size:
+                break
+            skip += page_size
+
+    repo_stats = (
+        task_data.get("repo_stats")
+        if isinstance(task_data, dict) and isinstance(task_data.get("repo_stats"), dict)
+        else {}
+    )
+    pv_map = (
+        repo_stats.get("patch_verification")
+        if isinstance(repo_stats.get("patch_verification"), dict)
+        else {}
+    )
+
+    patches: list[dict[str, Any]] = []
+    status_counts: dict[str, int] = {}
+    verified_count = 0
+
+    for item in findings:
+        verdict = str(item.get("critic_verdict") or "").strip().lower()
+        status = str(item.get("status") or "").strip().lower()
+        if verdict == "rejected_fp" or status in _EXCLUDED_AGENT_STATUSES:
+            continue
+        fid = str(item.get("id") or "")
+        meta = (
+            item.get("finding_metadata") if isinstance(item.get("finding_metadata"), dict) else {}
+        )
+        candidate_id = str(item.get("candidate_id") or meta.get("candidate_id") or "").strip()
+        pv_entry = pv_map.get(fid)
+        if not isinstance(pv_entry, dict) and candidate_id:
+            pv_entry = pv_map.get(candidate_id)
+        if not isinstance(pv_entry, dict):
+            pv_entry = meta.get("patch_verification")
+        if not isinstance(pv_entry, dict):
+            pv_entry = None
+
+        raw_diff = item.get("fix_code")
+        if (not isinstance(raw_diff, str) or not raw_diff.strip()) and pv_entry is not None:
+            raw_diff = pv_entry.get("applied_diff")
+        fix_diff = raw_diff if isinstance(raw_diff, str) and raw_diff.strip() else None
+
+        if fix_diff is None and pv_entry is None:
+            continue
+
+        patch_status = (
+            str(pv_entry.get("patch_status") or "unverified")
+            if pv_entry is not None
+            else "unverified"
+        )
+        status_counts[patch_status] = status_counts.get(patch_status, 0) + 1
+        if patch_status == "patch_verified":
+            verified_count += 1
+
+        patches.append(
+            {
+                "finding_id": fid,
+                "title": item.get("title") or "",
+                "severity": item.get("severity") or "info",
+                "file_path": item.get("file_path") or "",
+                "line_start": item.get("line_start"),
+                "fix_diff": fix_diff,
+                "patch_status": patch_status,
+                "patch_verification": pv_entry,
+            }
+        )
+
+    payload = sanitize_mcp_payload(
+        {
+            "task_id": task_id,
+            "total_patches": len(patches),
+            "verified_count": verified_count,
+            "patch_verification_summary": status_counts,
+            "patches": patches,
+        }
+    )
+
+    if args.output:
+        if args.json:
+            out_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        else:
+            chunks: list[str] = []
+            for p in payload["patches"]:
+                if p.get("fix_diff"):
+                    chunks.append(
+                        f"# finding={p['finding_id']} status={p['patch_status']} "
+                        f"file={p['file_path']}\n{p['fix_diff'].rstrip()}\n"
+                    )
+            out_bytes = "\n".join(chunks).encode("utf-8")
+        _write_output_file(args.output, out_bytes)
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(
+        f"ShadowLens Patches for {task_id}: total={payload['total_patches']}, "
+        f"verified={payload['verified_count']}"
+    )
+    for p in payload["patches"]:
+        print(
+            f"- [{p['patch_status']}] ({p['severity']}) {p['finding_id']} "
+            f"{p['file_path']}: {p['title']}"
+        )
+    if args.output:
+        print(f"Patches written to: {args.output}")
+    return 0
+
+
 def _run_mcp_serve(args: argparse.Namespace) -> int:
     if args.timeout <= 0:
         raise ValueError("--timeout must be > 0.")
@@ -687,7 +1066,10 @@ def _run_mcp_serve(args: argparse.Namespace) -> int:
 def _build_parser() -> _CliParser:
     parser = _CliParser(
         prog="shadowlens",
-        description="ShadowLens developer CLI (audit, diff, sarif, pr-review, doctor, mcp-serve).",
+        description=(
+            "ShadowLens developer CLI (audit, diff, sarif, pr-review, export, instant, "
+            "governance, patches, doctor, mcp-serve)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -839,6 +1221,60 @@ def _build_parser() -> _CliParser:
     p_pr.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
     p_pr.add_argument("--json", action="store_true", help="Output JSON.")
 
+    # export
+    p_export = sub.add_parser("export", help="Export an Agent audit task report via API.")
+    p_export.add_argument("--task-id", required=True, help="Agent task ID.")
+    p_export.add_argument(
+        "--format",
+        required=True,
+        choices=VALID_EXPORT_FORMATS,
+        help="Report export format.",
+    )
+    p_export.add_argument("--locale", default="zh-CN", help="Report locale (default: zh-CN).")
+    p_export.add_argument("-o", "--output", help="Write exported report bytes to path.")
+    p_export.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_export.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+
+    # instant
+    p_instant = sub.add_parser(
+        "instant",
+        help="Analyze a local source file via API or offline deterministic rules (--local).",
+    )
+    p_instant.add_argument("--file", required=True, help="Path to source file.")
+    p_instant.add_argument("--language", help="Language override (auto-detected from extension).")
+    p_instant.add_argument(
+        "--domain",
+        choices=VALID_AUDIT_DOMAINS,
+        default="security",
+        help="Audit domain scope (default: security).",
+    )
+    p_instant.add_argument(
+        "--local",
+        action="store_true",
+        help="Run deterministic AST/semantic analysis locally without calling the API or LLM.",
+    )
+    p_instant.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_instant.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_instant.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # governance
+    p_gov = sub.add_parser(
+        "governance", help="Show global security/quality/performance governance posture."
+    )
+    p_gov.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_gov.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_gov.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # patches
+    p_patches = sub.add_parser(
+        "patches", help="Fetch unified diff patches and verification status for an Agent task."
+    )
+    p_patches.add_argument("--task-id", required=True, help="Agent task ID.")
+    p_patches.add_argument("-o", "--output", help="Write patches (or JSON with --json) to path.")
+    p_patches.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_patches.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_patches.add_argument("--json", action="store_true", help="Output JSON.")
+
     # mcp-serve
     p_mcp = sub.add_parser("mcp-serve", help="Run the ShadowLens MCP JSON-RPC 2.0 stdio bridge.")
     p_mcp.add_argument("--base-url", help="ShadowLens API/MCP URL (env: SHADOWLENS_URL).")
@@ -877,6 +1313,14 @@ def main(
             return _run_sarif(args)
         if args.command == "pr-review":
             return _run_pr_review(args, transport=transport)
+        if args.command == "export":
+            return _run_export(args, transport=transport)
+        if args.command == "instant":
+            return _run_instant(args, transport=transport)
+        if args.command == "governance":
+            return _run_governance(args, transport=transport)
+        if args.command == "patches":
+            return _run_patches(args, transport=transport)
         if args.command == "doctor":
             return _run_doctor(args, transport=transport)
         if args.command == "mcp-serve":
