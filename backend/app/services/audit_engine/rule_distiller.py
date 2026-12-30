@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +66,121 @@ _PRIVATE_REL_DIR = Path("packs") / "private" / "distilled_rules"
 _GITIGNORE_REMINDER = (
     "Add 'packs/private/' to .gitignore before committing to keep distilled rules private."
 )
+_PASSING_OR_SKIPPED_VERDICTS: frozenset[str] = frozenset(
+    {"live_reproduced", "live_confirmed", "verified", "passed", "skipped"}
+)
+_EXTRA_HEADER_TOKEN_RE = re.compile(
+    r"(?im)(\b(?:x-csrf-token|x-xsrf-token|x-auth-token|x-session-token|x-api-key|x-access-token)\s*:\s*)([^\r\n]+)"
+)
+_COOKIE_KV_RE = re.compile(
+    r"(?i)(\b(?:sessionid|phpsessid|jsessionid|connect\.sid|csrftoken|xsrf-token|_csrf|auth_token|session|sid)\s*=\s*)([^;\s\"'&,}]+)"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:token|access_token|refresh_token|api_key|apikey|sig|signature|csrf|csrf_token|auth|session)=)([^&\s\"'<>#]+)"
+)
+_WS_NORM_RE = re.compile(r"\s+")
+_LESSONS_FILENAME = "repro_failure_lessons.json"
+
+_LESSON_TEMPLATES: dict[str, tuple[list[str], list[str]]] = {
+    "env_error_502": (
+        [
+            "Verify target service health and upstream readiness before marking live repro as failed or downgrading finding.",
+            "Confirm reverse proxy upstream port and startup migrations completed cleanly.",
+        ],
+        [
+            "Retry against a healthy endpoint probe (e.g. GET /health) before running the PoC.",
+            "Capture target HTTP status and upstream error shape without claiming unverified FP.",
+        ],
+    ),
+    "missing_session_cookie": (
+        [
+            "Check whether the route requires an authenticated session cookie or Bearer credential before claiming unauthenticated exploitability.",
+            "Map auth middleware/decorators on the endpoint during static review.",
+        ],
+        [
+            "Include Cookie: <SESSION_COOKIE> or Authorization: Bearer <ROLE_TOKEN> placeholder in the PoC template.",
+            "Record the exact login/bootstrap step needed to obtain an isolated test session.",
+        ],
+    ),
+    "csrf_token_required": (
+        [
+            "Check whether state-changing handlers enforce CSRF middleware/token verification before reporting bare cross-origin exploitability.",
+            "Verify SameSite cookie attributes and CSRF exemption decorators.",
+        ],
+        [
+            "Fetch a fresh CSRF token from the form/endpoint and pass header X-CSRF-Token: <CSRF_TOKEN> with the session cookie.",
+            "If form-encoded, include hidden field csrf_token=<CSRF_TOKEN> alongside the payload.",
+        ],
+    ),
+    "payload_waf_or_content_type": (
+        [
+            "Confirm expected request Content-Type and body schema from the handler signature before emitting a PoC.",
+            "Check whether input parsing/schema validation or WAF rules reject malformed payloads.",
+        ],
+        [
+            "Set explicit Content-Type matching the endpoint contract (e.g. application/json) and wrap fields in valid JSON.",
+            "Test minimal benign control payload first to separate schema/Content-Type mismatch from security filtering.",
+        ],
+    ),
+    "route_prefix_mismatch": (
+        [
+            "Reconcile router mount prefixes (e.g. /api/v1, blueprint url_prefix, servlet context path) and HTTP method before reporting live reachability.",
+            "Cross-check static route definitions against the live OpenAPI/route matrix.",
+        ],
+        [
+            "Include full mounted path prefix and exact HTTP method in the PoC request line.",
+            "Probe OPTIONS/405 vs 404 to disambiguate wrong method from wrong route prefix.",
+        ],
+    ),
+    "report_incomplete": (
+        [
+            "Ensure every high/live claim specifies concrete observable effect (response body marker, side effect, or diff), not bare HTTP 200.",
+            "Verify required parameters, IDs, and preconditions are documented in the finding.",
+        ],
+        [
+            "Document exact prerequisite state, parameter names, and expected observable response marker in reproduction steps.",
+            "Include a baseline negative request next to the exploit request for differential verification.",
+        ],
+    ),
+    "guard_blocked_fake_or_real": (
+        [
+            "Inspect the blocking guard with sanitizer_semantics to determine whether it is genuinely strong or bypassable (e.g. single replace, prefix without separator, unanchored regex).",
+            "Do not assume a 403/rejection means fixed without verifying alternate encodings or canonicalization gaps.",
+        ],
+        [
+            "Record the exact rejection status/message and test a clean benign input vs boundary bypass variants (e.g. nested traversal, alternate case, trailing newline).",
+            "Keep PoC parameters properly typed and aligned with upstream schema validation.",
+        ],
+    ),
+    "canary_no_hit": (
+        [
+            "Check outbound network/egress policy in the target sandbox before attributing missed OAST/canary callbacks to a false positive.",
+            "Verify the code path actually invokes the sink with attacker-controlled input.",
+        ],
+        [
+            "Use an in-sandbox/same-origin canary URL shape (http://<CANARY_HOST>/<CANARY_ID>) and verify callback reachability.",
+            "Prefer observable in-band side effects when the runtime environment blocks egress.",
+        ],
+    ),
+    "patch_apply_error": (
+        [
+            "Re-read target file lines and line endings before generating unified diffs so hunk context matches HEAD.",
+            "Confirm patch touches only existing files at repo-relative POSIX paths.",
+        ],
+        [
+            "Anchor patch context with 3 unchanged surrounding lines matching exact repository indentation.",
+            "Verify patch applies cleanly with dry-run check before claiming fix verification.",
+        ],
+    ),
+    "other_repro_failure": (
+        [
+            "Review runtime logs and route preconditions before promoting the finding to live-verified or dismissing as FP.",
+        ],
+        [
+            "Capture sanitized request method, Content-Type, header names, and response status for manual triage.",
+        ],
+    ),
+}
 
 
 def _redact_text(raw: Any, *, max_len: int = _MAX_TEXT_CHARS) -> str:
@@ -390,6 +508,358 @@ def distill_finding_to_private_pack(
     }
 
 
+def _default_repro_lessons_path() -> Path:
+    configured = (
+        os.getenv("SHADOWLENS_PROJECT_MEMORY_DIR", "").strip()
+        or os.getenv("SHADOWLENS_SEMANTIC_CACHE_DIR", "").strip()
+    )
+    base = Path(configured) if configured else (Path(__file__).resolve().parents[4] / "data")
+    return base / _LESSONS_FILENAME
+
+
+def _redact_lesson_text(raw: Any, *, max_len: int = _MAX_TEXT_CHARS) -> str:
+    cleaned = _redact_text(raw, max_len=max_len * 2)
+    cleaned = _EXTRA_HEADER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _COOKIE_KV_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned[:max_len]
+
+
+def _coerce_repro_dict(item: Any) -> dict[str, Any] | None:
+    if isinstance(item, Mapping):
+        return dict(item)
+    if hasattr(item, "to_public_dict") and callable(item.to_public_dict):
+        data = item.to_public_dict()
+        return dict(data) if isinstance(data, Mapping) else None
+    if hasattr(item, "model_dump") and callable(item.model_dump):
+        data = item.model_dump()
+        return dict(data) if isinstance(data, Mapping) else None
+    return None
+
+
+def _extract_status_codes(record: Mapping[str, Any]) -> list[int]:
+    codes: list[int] = []
+    for key in ("status_code", "http_status"):
+        val = record.get(key)
+        if isinstance(val, int):
+            codes.append(val)
+    transcript = record.get("http_transcript")
+    if isinstance(transcript, list):
+        for entry in transcript:
+            if not isinstance(entry, Mapping):
+                continue
+            for key in ("status_code", "status", "response_status"):
+                val = entry.get(key)
+                if isinstance(val, int):
+                    codes.append(val)
+                    break
+            resp = entry.get("response")
+            if isinstance(resp, Mapping):
+                val = resp.get("status_code") or resp.get("status")
+                if isinstance(val, int):
+                    codes.append(val)
+    return codes
+
+
+def _classify_failure_category(record: Mapping[str, Any], combined_text: str, status_codes: list[int]) -> str:
+    verdict = str(record.get("verdict") or "").strip().lower()
+    low = combined_text.lower()
+    last_status = status_codes[-1] if status_codes else None
+
+    if record.get("patch_error") or re.search(
+        r"\b(?:patch\s+apply|git\s+apply|hunk\s*#|failed\s+to\s+apply|patch\s+failed|"
+        r"malformed\s+patch|does\s+not\s+apply|context\s+mismatch)\b",
+        low,
+    ):
+        return "patch_apply_error"
+    if (
+        verdict == "env_error"
+        or any(code in {502, 503, 504} for code in status_codes)
+        or re.search(
+            r"\b(?:502|503|504|bad\s+gateway|service\s+unavailable|gateway\s+timeout|"
+            r"connection\s+refused|connection\s+reset|econnrefused|unreachable|timed\s+out|timeout)\b",
+            low,
+        )
+    ):
+        return "env_error_502"
+    if re.search(r"\b(?:csrf|xsrf|authenticity_token|x-csrf-token|x-xsrf-token)\b", low):
+        return "csrf_token_required"
+    if (
+        last_status == 401
+        or re.search(
+            r"\b(?:missing\s+session|session\s+cookie|no\s+cookie|unauthenticated|"
+            r"login\s+required|unauthorized|missing\s+auth|bearer\s+token|jwt\s+required)\b",
+            low,
+        )
+    ):
+        return "missing_session_cookie"
+    if (
+        last_status in {404, 405}
+        or re.search(
+            r"\b(?:route\s+prefix|path\s+prefix|endpoint\s+not\s+found|no\s+route|"
+            r"method\s+not\s+allowed|404\s+not\s+found|405\s+method)\b",
+            low,
+        )
+    ):
+        return "route_prefix_mismatch"
+    if (
+        last_status in {415, 422, 406, 429}
+        or re.search(
+            r"\b(?:unsupported\s+media\s+type|content[-_ ]type|waf|modsecurity|"
+            r"cloudflare|invalid\s+json|json\s+expected|schema\s+validation|"
+            r"validation\s+error|bad\s+request|415|422)\b",
+            low,
+        )
+    ):
+        return "payload_waf_or_content_type"
+    if re.search(
+        r"\b(?:canary|oast|interactsh|dnslog|no\s+callback|no\s+hit|never\s+triggered|oob)\b",
+        low,
+    ):
+        return "canary_no_hit"
+    if (
+        last_status == 403
+        or re.search(
+            r"\b(?:guard|blocked|forbidden|sanitiz|escaped|allowlist|denylist|"
+            r"traversal\s+detected|invalid\s+character|rejected|filtered)\b",
+            low,
+        )
+    ):
+        return "guard_blocked_fake_or_real"
+    if verdict == "report_incomplete" or re.search(
+        r"\b(?:report_incomplete|incomplete|does\s+not\s+match\s+concrete\s+observable|"
+        r"step\s+budget\s+exhausted|missing\s+steps|insufficient)\b",
+        low,
+    ):
+        return "report_incomplete"
+    return "other_repro_failure"
+
+
+def _extract_transcript_poc_hints(record: Mapping[str, Any]) -> list[str]:
+    hints: list[str] = []
+    transcript = record.get("http_transcript")
+    if not isinstance(transcript, list):
+        return hints
+    content_types: set[str] = set()
+    header_names: set[str] = set()
+    json_keys: set[str] = set()
+    has_cookie = False
+    for entry in transcript:
+        if not isinstance(entry, Mapping):
+            continue
+        req = entry.get("request") if isinstance(entry.get("request"), Mapping) else entry
+        headers = req.get("headers")
+        if isinstance(headers, Mapping):
+            for k, v in headers.items():
+                hk = str(k or "").strip()
+                hk_low = hk.lower()
+                if hk_low == "content-type" and isinstance(v, str) and v.strip():
+                    media_type = v.split(";", 1)[0].strip()[:64]
+                    if media_type:
+                        content_types.add(media_type)
+                elif hk_low == "cookie":
+                    has_cookie = True
+                elif hk_low in {"x-csrf-token", "x-xsrf-token", "authorization", "x-api-key"}:
+                    header_names.add(hk)
+        body = req.get("body") or req.get("json")
+        parsed_body: Any = body if isinstance(body, Mapping) else None
+        if parsed_body is None and isinstance(body, str) and body.lstrip().startswith("{"):
+            try:
+                loaded = json.loads(body)
+            except (TypeError, ValueError):
+                loaded = None
+            if isinstance(loaded, Mapping):
+                parsed_body = loaded
+        if isinstance(parsed_body, Mapping):
+            for key in list(parsed_body.keys())[:8]:
+                safe_key = re.sub(r"[^A-Za-z0-9_.-]", "", str(key))
+                if safe_key:
+                    json_keys.add(safe_key)
+    for ct in sorted(content_types):
+        hints.append(_redact_lesson_text(f"Content-Type: {ct}"))
+    if has_cookie:
+        hints.append("Cookie: <SESSION_COOKIE>")
+    for hk in sorted(header_names):
+        hints.append(f"Header: {hk}: <REDACTED>")
+    if json_keys:
+        hints.append(f"JSON wrapper keys: {', '.join(sorted(json_keys)[:8])}")
+    return hints
+
+
+def _normalize_hint(raw: str) -> str:
+    cleaned = _redact_lesson_text(raw, max_len=200)
+    cleaned = _WS_NORM_RE.sub(" ", cleaned).strip().lower()
+    cleaned = re.sub(r"\b\d{4,}\b", "<id>", cleaned)
+    return cleaned[:160]
+
+
+def _atomic_write_json(target: Path, payload: Any) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to follow symlink target: {target.name}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def load_repro_lessons(storage_path: Path | str | None = None) -> list[dict[str, Any]]:
+    """Load persisted deduplicated live-repro failure lessons from JSON disk storage."""
+    target = Path(storage_path) if storage_path is not None else _default_repro_lessons_path()
+    if target.is_symlink():
+        raise ValueError(f"Refusing to follow symlink lessons file: {target.name}")
+    if not target.is_file():
+        return []
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, Mapping) and isinstance(data.get("lessons"), list):
+        return [dict(item) for item in data["lessons"] if isinstance(item, Mapping)]
+    if isinstance(data, list):
+        return [dict(item) for item in data if isinstance(item, Mapping)]
+    return []
+
+
+def distill_repro_failure_lessons(
+    repro_results: Sequence[Any],
+    *,
+    storage_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Distill failed live-repro records into deduplicated static pre-checks and PoC hints."""
+    target = Path(storage_path) if storage_path is not None else _default_repro_lessons_path()
+    existing = load_repro_lessons(target)
+    index: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for lesson in existing:
+        key = (
+            str(lesson.get("vuln_class") or "generic"),
+            str(lesson.get("failure_category") or "other_repro_failure"),
+            str(lesson.get("normalized_hint") or ""),
+        )
+        index[key] = lesson
+
+    now_iso = datetime.now(UTC).isoformat()
+    processed = 0
+    added = 0
+    updated = 0
+
+    for item in repro_results or ():
+        record = _coerce_repro_dict(item)
+        if record is None:
+            continue
+        verdict = str(record.get("verdict") or "").strip().lower()
+        if verdict in _PASSING_OR_SKIPPED_VERDICTS:
+            continue
+        has_failure_signal = bool(
+            verdict
+            or record.get("error")
+            or record.get("patch_error")
+            or record.get("downgrade_reason")
+            or record.get("missing_info")
+        )
+        if not has_failure_signal:
+            continue
+
+        processed += 1
+        raw_vuln = (
+            record.get("vuln_class")
+            or record.get("vulnerability_type")
+            or _canonical_cwe_or_type(record)
+            or "generic"
+        )
+        vuln_class = _slugify(str(raw_vuln), fallback="generic", max_len=48)
+        missing_info = record.get("missing_info")
+        missing_text = (
+            " ".join(str(x) for x in missing_info)
+            if isinstance(missing_info, list)
+            else str(missing_info or "")
+        )
+        combined = " | ".join(
+            part
+            for part in (
+                str(record.get("patch_error") or ""),
+                str(record.get("error") or ""),
+                str(record.get("downgrade_reason") or ""),
+                str(record.get("evidence_summary") or ""),
+                missing_text,
+            )
+            if part.strip()
+        )
+        status_codes = _extract_status_codes(record)
+        category = _classify_failure_category(record, combined, status_codes)
+        base_prechecks, base_poc_hints = _LESSON_TEMPLATES[category]
+        transcript_hints = _extract_transcript_poc_hints(record)
+        poc_hints = list(dict.fromkeys([*base_poc_hints, *transcript_hints]))
+        raw_hint = combined or f"{category}:{verdict or 'failure'}"
+        redacted_hint = _redact_lesson_text(raw_hint, max_len=240)
+        norm_hint = _normalize_hint(raw_hint)
+        dedup_key = (vuln_class, category, norm_hint)
+
+        if dedup_key in index:
+            entry = index[dedup_key]
+            entry["hit_count"] = int(entry.get("hit_count") or 1) + 1
+            entry["last_seen_at"] = now_iso
+            entry["static_prechecks"] = list(
+                dict.fromkeys([*(entry.get("static_prechecks") or []), *base_prechecks])
+            )
+            entry["poc_template_hints"] = list(
+                dict.fromkeys([*(entry.get("poc_template_hints") or []), *poc_hints])
+            )
+            if verdict and verdict not in (entry.get("source_verdicts") or []):
+                entry.setdefault("source_verdicts", []).append(verdict)
+            updated += 1
+        else:
+            entry = {
+                "vuln_class": vuln_class,
+                "failure_category": category,
+                "normalized_hint": norm_hint,
+                "summary": redacted_hint,
+                "hit_count": 1,
+                "static_prechecks": list(base_prechecks),
+                "poc_template_hints": poc_hints,
+                "source_verdicts": [verdict] if verdict else [],
+                "first_seen_at": now_iso,
+                "last_seen_at": now_iso,
+            }
+            index[dedup_key] = entry
+            added += 1
+
+    lessons = sorted(
+        index.values(),
+        key=lambda row: (
+            -int(row.get("hit_count") or 1),
+            str(row.get("vuln_class") or ""),
+            str(row.get("failure_category") or ""),
+            str(row.get("normalized_hint") or ""),
+        ),
+    )
+    if processed > 0 or not target.exists():
+        _atomic_write_json(target, {"version": 1, "lessons": lessons})
+
+    return {
+        "storage_path": str(target),
+        "processed_failures": processed,
+        "added": added,
+        "updated": updated,
+        "total_lessons": len(lessons),
+        "lessons": lessons,
+    }
+
+
 __all__ = [
     "distill_finding_to_private_pack",
+    "distill_repro_failure_lessons",
+    "load_repro_lessons",
 ]

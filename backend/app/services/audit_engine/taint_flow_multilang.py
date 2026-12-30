@@ -26,6 +26,8 @@ from typing import Any
 from tree_sitter import Node, Parser
 from tree_sitter_language_pack import get_parser
 
+from .sanitizer_semantics import SanitizerAssessment, assess_sanitizer
+
 _THREAD_LOCAL = threading.local()
 
 _LANG_MAP: dict[str, str] = {
@@ -449,6 +451,24 @@ _SQL_METHOD_NAMES = frozenset(
 )
 
 
+_WEAK_TRANSFORM_CALL_NAMES = frozenset(
+    {
+        "replace",
+        "replaceAll",
+        "replace_all",
+        "sub",
+        "str_replace",
+        "str_ireplace",
+        "preg_replace",
+        "Replace",
+        "ReplaceAll",
+        "addslashes",
+        "mysql_escape_string",
+    }
+)
+_NON_CONTAINING_PATH_SAN_LABELS = frozenset({"realpath", "filepath.Clean", "path_normalize"})
+
+
 @dataclass(slots=True)
 class MultiLangTaintResult:
     """Intra-procedural taint flow summary for a single function or method."""
@@ -456,6 +476,7 @@ class MultiLangTaintResult:
     tainted_params_to_sink: dict[str, list[str]] = field(default_factory=dict)
     tainted_params_to_return: list[str] = field(default_factory=list)
     sanitizers: list[str] = field(default_factory=list)
+    bypassable_guards: list[dict[str, Any]] = field(default_factory=list)
     unsafe_constructs: list[str] = field(default_factory=list)
     sinks_reached: list[str] = field(default_factory=list)
     auth_checks: list[str] = field(default_factory=list)
@@ -917,6 +938,7 @@ class _TaintAnalyzer:
         self.to_sink: dict[str, set[str]] = {}
         self.to_return: set[str] = set()
         self.sanitizers: list[str] = []
+        self.bypassable_guards: list[dict[str, Any]] = []
         self.unsafe_constructs: list[str] = []
         self.sinks_reached: list[str] = []
         self.auth_checks: list[str] = []
@@ -927,6 +949,24 @@ class _TaintAnalyzer:
     def _add_unique(self, target: list[str], value: str) -> None:
         if value and value not in target:
             target.append(value)
+
+    def _record_bypassable_guard(
+        self, line: int, assessment: SanitizerAssessment, snippet: str
+    ) -> None:
+        if any(
+            g["line"] == line and g["matched_pattern"] == assessment.matched_pattern
+            for g in self.bypassable_guards
+        ):
+            return
+        self.bypassable_guards.append(
+            {
+                "line": line,
+                "matched_pattern": assessment.matched_pattern,
+                "bypass_reason": assessment.bypass_reason,
+                "recommended_fix": assessment.recommended_fix,
+                "snippet": snippet.strip()[:160],
+            }
+        )
 
     def _record_sink(self, line: int, label: str, origins: set[str]) -> None:
         sink_ref = f"{line}:{label}"
@@ -990,7 +1030,12 @@ class _TaintAnalyzer:
             return _SANITIZER_METHOD_SUFFIXES[bare]
         if self.lang in {"java", "kotlin"} and bare == "normalize":
             recv_txt = _node_text(receiver)
-            if "Path" in recv_txt or "Paths" in recv_txt or "path" in recv_txt.lower():
+            if (
+                "Path" in recv_txt
+                or "Paths" in recv_txt
+                or "path" in recv_txt.lower()
+                or ".resolve(" in recv_txt
+            ):
                 return "path_normalize"
         if self.lang == "python" and bare in {"quote", "split"} and "shlex" in callee:
             return f"shlex.{bare}"
@@ -1017,12 +1062,40 @@ class _TaintAnalyzer:
         """Inspect an ``if`` condition for sanitizer/allowlist/path/bounds checks."""
         found_sanitizers: list[str] = []
         checked_vars: set[str] = set()
+        line = self._line(cond_node) if cond_node is not None else 0
         self._check_auth_text(cond_text)
-        if _PATH_CHECK_RE.search(cond_text):
-            found_sanitizers.append("realpath/commonpath")
-        if re.search(r"\b(?:ALLOWED|ALLOWLIST|WHITELIST|VALID_)\w*\b", cond_text, re.I) or (
-            self.lang == "python" and re.search(r"\b(?:in|not\s+in)\s*[\(\[\{]", cond_text)
-        ):
+        semantic = assess_sanitizer(cond_text, lang=self.lang)
+        java_normalized_path = (
+            self.lang in {"java", "kotlin"}
+            and "path_normalize" in self.sanitizers
+            and ".startsWith(" in cond_text
+        )
+        if semantic.classification == "weak_bypassable":
+            if java_normalized_path and semantic.matched_pattern == "prefix_check_no_trailing_sep":
+                found_sanitizers.append("realpath/commonpath")
+            else:
+                self._record_bypassable_guard(line, semantic, cond_text)
+        elif _PATH_CHECK_RE.search(cond_text):
+            path_eval = assess_sanitizer(cond_text, sink_kind="path", lang=self.lang)
+            if path_eval.classification == "weak_bypassable" and not java_normalized_path:
+                self._record_bypassable_guard(line, path_eval, cond_text)
+            else:
+                found_sanitizers.append("realpath/commonpath")
+        elif semantic.classification == "strong":
+            if semantic.matched_pattern in {"commonpath/is_relative_to", "basename"}:
+                found_sanitizers.append("realpath/commonpath")
+            elif semantic.matched_pattern in {
+                "re.fullmatch_allowlist",
+                "regex_strict_anchored_allowlist",
+                "regex_anchored_allowlist",
+            }:
+                found_sanitizers.append("allowlist")
+            elif semantic.matched_pattern == "constant_time_compare":
+                found_sanitizers.append("constant_time_compare")
+        allowlist_match = re.search(
+            r"\b(?:ALLOWED|ALLOWLIST|WHITELIST|VALID_)\w*\b", cond_text, re.I
+        ) or (self.lang == "python" and re.search(r"\b(?:in|not\s+in)\s*[\(\[\{]", cond_text))
+        if allowlist_match and (semantic.classification != "weak_bypassable" or java_normalized_path):
             found_sanitizers.append("allowlist")
         if self.lang == "python" and re.search(r"\bisinstance\s*\(", cond_text):
             found_sanitizers.append("isinstance")
@@ -1078,10 +1151,13 @@ class _TaintAnalyzer:
         return False
 
     def _is_negative_guard(self, cond_text: str) -> bool:
+        norm = cond_text.strip()
+        while norm.startswith("(") and norm.endswith(")"):
+            norm = norm[1:-1].strip()
         return bool(
             re.search(
                 r"(?:^\s*(?:not\b|!)|\bnot\s+in\b|!=|>=|>|==\s*(?:NULL|null|None))",
-                cond_text.strip(),
+                norm,
             )
         )
 
@@ -1180,11 +1256,25 @@ class _TaintAnalyzer:
                     self._record_sink(line, bare, origins)
                 return origins
 
-        # Sanitizer call check (kills taint immediately).
+        # Sanitizer call check: strong defenses kill taint; bypassable or
+        # non-containing transforms record context and keep taint alive.
         san_label = self._match_sanitizer(callee, receiver)
         if san_label is not None:
-            self._add_unique(self.sanitizers, san_label)
-            return set()
+            call_text = _node_text(node)
+            if san_label in _NON_CONTAINING_PATH_SAN_LABELS:
+                self._add_unique(self.sanitizers, san_label)
+            else:
+                eval_res = assess_sanitizer(call_text, lang=self.lang)
+                if eval_res.classification == "weak_bypassable":
+                    self._record_bypassable_guard(line, eval_res, call_text)
+                else:
+                    self._add_unique(self.sanitizers, san_label)
+                    return set()
+        elif bare in _WEAK_TRANSFORM_CALL_NAMES:
+            call_text = _node_text(node)
+            eval_res = assess_sanitizer(call_text, lang=self.lang)
+            if eval_res.classification == "weak_bypassable":
+                self._record_bypassable_guard(line, eval_res, call_text)
 
         # Prepared statement creation (Java / PHP).
         if bare in {"prepareStatement", "prepare"} and args:
@@ -1833,6 +1923,7 @@ class _TaintAnalyzer:
             tainted_params_to_sink={k: sorted(v) for k, v in sorted(self.to_sink.items()) if v},
             tainted_params_to_return=sorted(self.to_return),
             sanitizers=self.sanitizers[:16],
+            bypassable_guards=self.bypassable_guards[:16],
             unsafe_constructs=self.unsafe_constructs[:16],
             sinks_reached=self.sinks_reached[:24],
             auth_checks=self.auth_checks[:12],
