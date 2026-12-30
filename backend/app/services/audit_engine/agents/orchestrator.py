@@ -104,7 +104,11 @@ from ..live_authz_prober import (
     probe_live_authz_matrix,
     provision_multirole_sessions,
 )
-from ..patch_auto_verifier import _resolve_unified_fix_diff, auto_verify_top_patches
+from ..patch_auto_verifier import (
+    _prepare_poc_script,
+    _resolve_unified_fix_diff,
+    auto_verify_top_patches,
+)
 from ..pipeline import (
     AgentTreeNodeRecord,
     AuditCoverage,
@@ -134,7 +138,11 @@ from ..protocol_probes import (
 )
 from ..reachable_sca import analyze_gadget_reachability
 from ..recon_model import build_recon_model, format_recon_prompt_context
-from ..review_batcher import effective_finding_domain, group_findings_for_critic
+from ..review_batcher import (
+    effective_finding_domain,
+    group_findings_for_critic,
+    should_use_adaptive_dual_critic,
+)
 from ..route_matrix import extract_route_matrix
 from ..rule_distiller import distill_repro_failure_lessons, load_repro_lessons
 from ..runtime import (
@@ -162,6 +170,11 @@ from ..semantic_cache import SemanticCache
 from ..tools import AuditToolContext
 from ..tools._base import NonEmpty, ToolArgs
 from ..tools.source import CodeSearchTool, ReadCodeTool, SymbolNavTool, TraceCallChainTool
+from ..verifier_live_session import (
+    SharedVerifierAppSession,
+    build_burp_and_curl_evidence,
+    detect_runnable_http_app,
+)
 from ..vuln_db.iac_secrets import redact_secret_text
 from ..workspace_loader import DiffScope, resolve_git_diff_scope
 from .assignments import _AssignedSubmission, assignment_tools
@@ -291,6 +304,47 @@ class _LoopBoundRepairLLM:
         if inspect.isawaitable(result):
             return asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=120)
         return result
+
+
+class _LoopBoundSandboxProxy:
+    """Thread-safe sync adapter bridging async sandbox.exec calls into asyncio.to_thread."""
+
+    def __init__(self, sandbox: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self._sandbox = sandbox
+        self._loop = loop
+
+    def exec(self, cmd: str, timeout: float = 15.0, **kwargs: Any) -> Any:
+        result = self._sandbox.exec(cmd, timeout=timeout, **kwargs)
+        if inspect.isawaitable(result):
+            return asyncio.run_coroutine_threadsafe(result, self._loop).result(
+                timeout=max(5.0, float(timeout) + 5.0)
+            )
+        return result
+
+
+_SHARED_HTTP_STATUS_RE = re.compile(r"\bHTTP/1\.[01]\s+([1-5]\d{2})\b")
+_SHARED_JSON_STATUS_RE = re.compile(r'"status(?:_code)?"\s*:\s*([1-5]\d{2})\b')
+_SHARED_CURL_METHOD_RE = re.compile(
+    r"(?:-X|--request)\s+['\"]?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]?",
+    re.IGNORECASE,
+)
+_SHARED_CURL_HEADER_RE = re.compile(r"(?:-H|--header)\s+(?:'([^']*)'|\"([^\"]*)\")")
+_SHARED_CURL_DATA_RE = re.compile(
+    r"(?:--data-raw|--data-binary|--data|-d)\s+(?:'([^']*)'|\"([^\"]*)\")"
+)
+_SHARED_RAW_HTTP_REQ_RE = re.compile(
+    r"(?m)^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+HTTP/1\.[01]\r?$"
+)
+_VERIFIER_OUTPUT_LIMIT_GUARD = (
+    "Once a sandbox_exec or sandbox_http call has already observed a live proof "
+    "(e.g. HTTP status code or PoC output), stop investigating minor formatting "
+    "or redaction quirks and call submit_artifact immediately."
+)
+_VERIFIER_OUTPUT_LIMIT_GUARD_ZH = (
+    "一旦 sandbox_exec 或 sandbox_http 已观察到真实证据（如 HTTP 状态码或 PoC 输出），"
+    "请立即停止深究次要格式化/脱敏细节并调用 submit_artifact 提交结果。"
+)
+_SCRIPT_RED_BLUE_TIERS = frozenset({"tier_a_live_verified", "tier_b_script"})
 
 
 class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
@@ -1234,6 +1288,9 @@ class AuditOrchestrator:
         self._sandbox_languages: list[str] = []
         self._baseline_had_sandbox: bool = False
         self._sandbox_lock = asyncio.Lock()
+        self._shared_live_app: SharedVerifierAppSession | None = None
+        self._shared_live_app_attempted: bool = False
+        self._shared_live_app_lock = asyncio.Lock()
         self._resources: AsyncExitStack | None = None
         self.custom_rules = None
         self.taint_backend = None
@@ -2269,71 +2326,155 @@ class AuditOrchestrator:
         if hasattr(intelligence, "lsp") and intelligence.lsp is not None:
             intelligence.lsp.sandbox = sandbox
 
+    async def _stop_shared_live_app(self) -> None:
+        session = self._shared_live_app
+        if session is None:
+            return
+        self._shared_live_app = None
+        try:
+            await asyncio.to_thread(session.stop)
+        except Exception as exc:
+            await self._warn(redact_secrets(f"Failed to stop shared verifier app: {exc}")[:200])
+
+    async def _ensure_shared_live_app(self, sandbox: Any) -> SharedVerifierAppSession | None:
+        if sandbox is None or self._shared_live_app_attempted:
+            return self._shared_live_app
+        if self.config.verification_level != "sandbox":
+            return None
+        cur_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_domain in {"quality", "performance"}:
+            return None
+        if not callable(getattr(sandbox, "exec", None)):
+            return None
+        async with self._shared_live_app_lock:
+            if self._shared_live_app_attempted:
+                return self._shared_live_app
+            self._shared_live_app_attempted = True
+            try:
+                spec = await asyncio.to_thread(detect_runnable_http_app, self.root)
+            except Exception as exc:
+                self.repo_stats["shared_live_app"] = {
+                    "status": "unavailable",
+                    "error": redact_secrets(str(exc))[:200],
+                }
+                await self._warn(
+                    redact_secrets(f"Shared verifier app detection failed: {exc}")[:200]
+                )
+                return None
+            if spec is None:
+                self.repo_stats["shared_live_app"] = {"status": "not_detected"}
+                return None
+            proxy = _LoopBoundSandboxProxy(sandbox, asyncio.get_running_loop())
+            session = SharedVerifierAppSession(proxy, spec)
+            ready = False
+            try:
+                ready = bool(await asyncio.to_thread(session.start))
+            except Exception as exc:
+                session.error = redact_secrets(str(exc))[:240]
+                ready = False
+            if not ready:
+                try:
+                    await asyncio.to_thread(session.stop)
+                except Exception:
+                    pass
+                err = redact_secrets(str(session.error or "startup failed"))[:240]
+                self.repo_stats["shared_live_app"] = {
+                    "status": "unavailable",
+                    "framework": spec.framework,
+                    "entrypoint": spec.entrypoint,
+                    "error": err,
+                }
+                await self._warn(
+                    f"Shared verifier app ({spec.framework}) unavailable; continuing without shared target. {err}"
+                )
+                return None
+            self._shared_live_app = session
+            if self._resources is not None:
+                self._resources.push_async_callback(self._stop_shared_live_app)
+            self.repo_stats["shared_live_app"] = {
+                "status": "ready",
+                "base_url": session.base_url,
+                "framework": session.framework,
+                "entrypoint": spec.entrypoint,
+                "routes_hint": list(session.routes_hint[:20]),
+            }
+            return session
+
     async def _release_owned_sandbox(self) -> None:
         async with self._sandbox_lock:
             if not self._owns_sandbox or self.sandbox is None:
+                await self._stop_shared_live_app()
                 return
             sandbox = self.sandbox
             self.sandbox = None
             self.custom_rules = None
             self._sync_intelligence_sandbox(None)
             try:
-                await sandbox.close()
-            except Exception as exc:
-                await self._warn(f"Failed to close owned sandbox: {exc}")
+                await self._stop_shared_live_app()
+            finally:
+                try:
+                    await sandbox.close()
+                except Exception as exc:
+                    await self._warn(f"Failed to close owned sandbox: {exc}")
 
     async def _ensure_verification_sandbox(self):
         if self.sandbox is not None:
+            await self._ensure_shared_live_app(self.sandbox)
             return self.sandbox
         if not self.config.use_sandbox or self.config.verification_level != "sandbox":
             return None
         async with self._sandbox_lock:
             if self.sandbox is not None:
-                return self.sandbox
-            sandbox = self._owned_sandbox
-            if sandbox is None:
-                languages = list(self._sandbox_languages)
-                if not languages and isinstance(self.repo_stats.get("languages"), dict):
-                    langs_map = self.repo_stats["languages"]
-                    languages = sorted(langs_map, key=lambda lang: (-langs_map[lang], lang))
-                try:
-                    selection = await asyncio.to_thread(
-                        SandboxImageRouter().route, languages, self.config.engine_mode
-                    )
-                    sandbox = PersistentSandbox(
-                        SandboxSpec(
-                            task_id=self.config.task_id,
-                            profile=selection.profile,
-                            image=selection.image,
-                            labels={"deepaudit.run_id": self.config.run_id}
-                            if self.config.run_id
-                            else {},
-                            exclude_patterns=self.config.exclude_patterns,
+                sandbox = self.sandbox
+            else:
+                sandbox = self._owned_sandbox
+                if sandbox is None:
+                    languages = list(self._sandbox_languages)
+                    if not languages and isinstance(self.repo_stats.get("languages"), dict):
+                        langs_map = self.repo_stats["languages"]
+                        languages = sorted(langs_map, key=lambda lang: (-langs_map[lang], lang))
+                    try:
+                        selection = await asyncio.to_thread(
+                            SandboxImageRouter().route, languages, self.config.engine_mode
                         )
-                    )
-                    if self._resources is not None:
-                        self._resources.push_async_callback(sandbox.close)
-                    self._owned_sandbox = sandbox
+                        sandbox = PersistentSandbox(
+                            SandboxSpec(
+                                task_id=self.config.task_id,
+                                profile=selection.profile,
+                                image=selection.image,
+                                labels={"deepaudit.run_id": self.config.run_id}
+                                if self.config.run_id
+                                else {},
+                                exclude_patterns=self.config.exclude_patterns,
+                            )
+                        )
+                        if self._resources is not None:
+                            self._resources.push_async_callback(sandbox.close)
+                        self._owned_sandbox = sandbox
+                    except (DockerException, OSError, RuntimeError) as exc:
+                        await self._warn(
+                            f"Verification sandbox unavailable; continuing with static verification. {exc}"
+                        )
+                        return None
+                try:
+                    await sandbox.start(self.root)
                 except (DockerException, OSError, RuntimeError) as exc:
+                    try:
+                        await sandbox.close()
+                    except Exception:
+                        pass
                     await self._warn(
-                        f"Verification sandbox unavailable; continuing with static verification. {exc}"
+                        f"Verification sandbox failed to start; continuing with static verification. {exc}"
                     )
                     return None
-            try:
-                await sandbox.start(self.root)
-            except (DockerException, OSError, RuntimeError) as exc:
-                try:
-                    await sandbox.close()
-                except Exception:
-                    pass
-                await self._warn(
-                    f"Verification sandbox failed to start; continuing with static verification. {exc}"
-                )
-                return None
-            self.sandbox = sandbox
-            self._owns_sandbox = True
-            self._sync_intelligence_sandbox(sandbox)
-            return sandbox
+                self.sandbox = sandbox
+                self._owns_sandbox = True
+                self._sync_intelligence_sandbox(sandbox)
+        await self._ensure_shared_live_app(sandbox)
+        return sandbox
 
     async def _baseline(self, stack: AsyncExitStack, scratch: Path):
         self._resources = stack
@@ -3720,6 +3861,9 @@ class AuditOrchestrator:
                 )
                 if "auth_bootstrap" in task:
                     assignment["auth_bootstrap"] = task["auth_bootstrap"]
+                for key in ("SHARED_TARGET_URL", "shared_live_app", "verifier_output_limit_guard"):
+                    if key in task:
+                        assignment[key] = task[key]
                 initial = {**initial, "content": json.dumps(assignment, ensure_ascii=False)}
             checkpoint = {
                 **checkpoint,
@@ -3765,6 +3909,12 @@ class AuditOrchestrator:
                 "Inspect only essential evidence lines, keep reasoning brief without repetition, "
                 "and submit your terminal artifact promptly."
             )
+            if role == ModelRole.VERIFIER:
+                recovery_notice = (
+                    f"{recovery_notice} {_VERIFIER_OUTPUT_LIMIT_GUARD_ZH}"
+                    if is_chinese_output(self.config.output_language)
+                    else f"{recovery_notice} {_VERIFIER_OUTPUT_LIMIT_GUARD}"
+                )
             fresh_context.messages.append({"role": "user", "content": recovery_notice})
             fresh_tools = assignment_tools(
                 ctx,
@@ -4658,17 +4808,120 @@ class AuditOrchestrator:
         return task, iterations, ext_iterations
 
     def _should_use_dual_critic(self, finding: dict) -> bool:
-        if not (
-            bool(getattr(self.config, "dual_critic_high_severity", False))
-            and str(finding.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
-        ):
-            return False
         cur_domain = normalize_audit_domain(
             getattr(self, "audit_domain", None)
             or getattr(getattr(self, "config", None), "audit_domain", None)
         )
         default_dom = cur_domain if cur_domain != "all" else "security"
-        return classify_finding_domain(finding, default_domain=default_dom) == "security"
+        return should_use_adaptive_dual_critic(
+            finding,
+            dual_critic_high_severity=bool(
+                getattr(self.config, "dual_critic_high_severity", False)
+            ),
+            audit_domain=default_dom,
+        )
+
+    def _is_small_security_repo(self) -> bool:
+        cur_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_domain != "security":
+            return False
+        repo_stats = getattr(self, "repo_stats", None) or {}
+        for key in ("indexed_files", "total_files"):
+            raw = repo_stats.get(key)
+            if raw is not None:
+                try:
+                    return int(raw) <= 12
+                except (TypeError, ValueError):
+                    pass
+        slices = getattr(self, "slices", None) or ()
+        return 0 < len(slices) <= 2
+
+    async def _promote_shared_live_http_finding(
+        self,
+        finding_id: str,
+        shared_app: SharedVerifierAppSession,
+    ) -> dict | None:
+        if not shared_app.ready:
+            return None
+        cand = await self.board.get_finding(finding_id)
+        if cand is None:
+            return None
+        if cand.verification_tier != "tier_a_poc" or cand.verification_status != "confirmed":
+            return None
+        poc_output = (cand.poc_output or "").strip()
+        if not poc_output:
+            return None
+        poc_script = (cand.poc_script or "").strip()
+        combined = f"{poc_script}\n{poc_output}"
+        port = shared_app.spec.port
+        allowed_bases = (
+            shared_app.base_url,
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        )
+        if not any(prefix in combined for prefix in (*allowed_bases, f"127.0.0.1:{port}", f"localhost:{port}")):
+            return None
+        status_match = _SHARED_HTTP_STATUS_RE.search(poc_output) or _SHARED_JSON_STATUS_RE.search(
+            poc_output
+        )
+        if status_match is None:
+            return None
+        status_code = int(status_match.group(1))
+        url_re = re.compile(
+            rf"https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*"
+        )
+        method = "GET"
+        url: str | None = None
+        headers: dict[str, str] = {}
+        body: str | None = None
+        url_match = url_re.search(poc_script) or url_re.search(poc_output)
+        if url_match is not None:
+            url = url_match.group(0).rstrip(".,;]")
+            method_match = _SHARED_CURL_METHOD_RE.search(poc_script)
+            if method_match is not None:
+                method = method_match.group(1).upper()
+            for h_match in _SHARED_CURL_HEADER_RE.finditer(poc_script):
+                raw_hdr = h_match.group(1) or h_match.group(2) or ""
+                if ":" in raw_hdr:
+                    hk, hv = raw_hdr.split(":", 1)
+                    if hk.strip():
+                        headers[hk.strip()] = hv.strip()
+            data_match = _SHARED_CURL_DATA_RE.search(poc_script)
+            if data_match is not None:
+                body = data_match.group(1) if data_match.group(1) is not None else data_match.group(2)
+        else:
+            req_match = _SHARED_RAW_HTTP_REQ_RE.search(poc_script) or _SHARED_RAW_HTTP_REQ_RE.search(
+                poc_output
+            )
+            if req_match is not None:
+                method = req_match.group(1).upper()
+                target = req_match.group(2)
+                url = target if target.startswith("http") else f"{shared_app.base_url}{target if target.startswith('/') else '/' + target}"
+        if not url:
+            return None
+        evidence = build_burp_and_curl_evidence(
+            method,
+            url,
+            headers=headers or None,
+            body=body,
+            status_code=status_code,
+            response_excerpt=poc_output[:1200],
+        )
+        artifact = dict(cand.verification_artifact) if isinstance(cand.verification_artifact, dict) else {}
+        artifact.update(evidence)
+        artifact["shared_target_url"] = shared_app.base_url
+        artifact["shared_live_verified"] = True
+        cand.verification_artifact = artifact
+        cand.verification_tier = "tier_a_live_verified"
+        cand.verification_status = "live_confirmed"
+        async with self.board._lock:
+            if finding_id in self.board._state.findings:
+                cand.fingerprint = self.board._state.findings[finding_id].fingerprint
+                self.board._state.findings[finding_id] = cand
+        return cand.model_dump()
 
     def _verifier_iteration_budget(self, finding: Mapping[str, Any]) -> tuple[int, int]:
         severity = str(finding.get("severity") or "").strip().lower()
@@ -5144,6 +5397,25 @@ class AuditOrchestrator:
             auth_bootstrap = await self._detect_auth_bootstrap(finding)
             if auth_bootstrap is not None:
                 task["auth_bootstrap"] = auth_bootstrap
+            shared_app = self._shared_live_app
+            if shared_app is not None and shared_app.ready:
+                task["SHARED_TARGET_URL"] = shared_app.base_url
+                task["shared_live_app"] = {
+                    "SHARED_TARGET_URL": shared_app.base_url,
+                    "framework": shared_app.framework,
+                    "routes_hint": list(shared_app.routes_hint[:20]),
+                    "instruction": (
+                        f"A live {shared_app.framework} target is already running at "
+                        f"{shared_app.base_url}. Issue real HTTP requests against "
+                        "SHARED_TARGET_URL (do not launch duplicate servers) and record "
+                        "method, URL, headers/body, HTTP status, and response excerpt."
+                    ),
+                }
+            task["verifier_output_limit_guard"] = (
+                _VERIFIER_OUTPUT_LIMIT_GUARD_ZH
+                if is_chinese_output(self.config.output_language)
+                else _VERIFIER_OUTPUT_LIMIT_GUARD
+            )
             verifier_iters, verifier_ext_iters = self._verifier_iteration_budget(finding)
             resolved = self.external_pack.resolve_prompt("verifier", VERIFIER_SYSTEM_PROMPT)
             await self._agent(
@@ -5157,6 +5429,10 @@ class AuditOrchestrator:
                 resume_checkpoint=checkpoint,
                 is_external_prompt=resolved.is_external,
             )
+            if shared_app is not None and shared_app.ready:
+                promoted = await self._promote_shared_live_http_finding(ids[0], shared_app)
+                if promoted is not None:
+                    return promoted
         else:
             live_board = await self.board.to_snapshot()
             live_candidates = sorted(
@@ -5439,6 +5715,7 @@ class AuditOrchestrator:
                 ),
                 max_batch_size=6,
                 audit_domain=self.audit_domain,
+                batch_across_slices=self._is_small_security_repo(),
             ):
                 if not batch:
                     continue
@@ -5623,6 +5900,8 @@ class AuditOrchestrator:
             self._streaming_active = False
             if streaming and self._owns_sandbox and not self.taint_ready:
                 await self._release_owned_sandbox()
+            elif streaming:
+                await self._stop_shared_live_app()
 
     async def _run_ensemble_hunters(self) -> None:
         """Run 3–5 strictly memory-isolated Hunter passes, then merge before Critic/Verifier."""
@@ -5988,6 +6267,8 @@ class AuditOrchestrator:
             finally:
                 if self._owns_sandbox:
                     await self._release_owned_sandbox()
+                else:
+                    await self._stop_shared_live_app()
         else:
             # Batch same-file Medium/Low/Info findings while isolating High/Critical for
             # Dual-Critic consensus, and serialize same-file batches to prevent mutual FP rejection.
@@ -5998,6 +6279,7 @@ class AuditOrchestrator:
                 ),
                 max_batch_size=6,
                 audit_domain=self.audit_domain,
+                batch_across_slices=self._is_small_security_repo(),
             )
             batches_by_file: dict[str, list[list[dict]]] = defaultdict(list)
             for batch in batches:
@@ -6956,37 +7238,99 @@ class AuditOrchestrator:
             "results": results,
         }
 
+    async def _record_patch_verification_outcomes(self, outcomes: Mapping[str, Any]) -> None:
+        if not outcomes:
+            return
+        serialized = {
+            str(fid): (out.to_dict() if hasattr(out, "to_dict") else dict(out))
+            for fid, out in outcomes.items()
+        }
+        self.repo_stats["patch_verification"] = serialized
+        repaired_verified = {
+            str(fid): out.applied_diff
+            for fid, out in outcomes.items()
+            if getattr(out, "patch_status", "") == "patch_verified"
+            and getattr(out, "repaired", False)
+            and getattr(out, "applied_diff", None)
+        }
+        async with self.board._lock:
+            for fid, entry in serialized.items():
+                cand = self.board._state.findings.get(fid)
+                if cand is None:
+                    continue
+                if fid in repaired_verified:
+                    cand.fix_diff = repaired_verified[fid]
+                artifact = (
+                    dict(cand.verification_artifact)
+                    if isinstance(cand.verification_artifact, dict)
+                    else {}
+                )
+                patch_status = str(entry.get("patch_status") or "").strip()
+                if patch_status:
+                    artifact["patch_status"] = patch_status
+                artifact["patch_verification"] = entry
+                cand.verification_artifact = artifact
+                self.board._state.findings[fid] = cand
+        patch_failures = [
+            {
+                "finding_id": str(fid),
+                "verdict": getattr(out, "patch_status", ""),
+                "error": getattr(out, "summary_excerpt", ""),
+            }
+            for fid, out in outcomes.items()
+            if getattr(out, "patch_status", "") in {"patch_apply_error", "patch_failed"}
+        ]
+        if patch_failures:
+            try:
+                distill_repro_failure_lessons(
+                    patch_failures,
+                    storage_path=_project_repro_lessons_path(
+                        getattr(self.config, "project_id", None)
+                    ),
+                )
+            except Exception as exc:
+                await self._warn(redact_secrets(f"Patch failure distillation skipped: {exc}"))
+
+    async def _run_script_red_blue_patch_verification(
+        self,
+        raw_findings: Mapping[str, Any],
+        cur_audit_domain: str,
+    ) -> None:
+        script_eligible = [
+            raw
+            for raw in raw_findings.values()
+            if isinstance(raw, Mapping)
+            and raw.get("critic_verdict") != "rejected_fp"
+            and (
+                cur_audit_domain != "all"
+                or classify_finding_domain(raw, default_domain="security") == "security"
+            )
+            and str(raw.get("severity") or "").strip().lower() in _AUTO_PATCH_SEVERITIES
+            and str(raw.get("verification_tier") or "").strip().lower() in _SCRIPT_RED_BLUE_TIERS
+            and _resolve_unified_fix_diff(raw) is not None
+            and _prepare_poc_script(raw.get("poc_script")) is not None
+        ]
+        if not script_eligible:
+            return
+        try:
+            outcomes = await asyncio.to_thread(
+                auto_verify_top_patches,
+                script_eligible,
+                self.root,
+                max_auto=3,
+                allow_script_red_blue=True,
+            )
+        except Exception as exc:
+            await self._warn(redact_secrets(f"Red+Blue patch verification skipped: {exc}"))
+            return
+        await self._record_patch_verification_outcomes(outcomes)
+
     async def _run_auto_patch_verification(self) -> None:
         if (
             self.cancel.is_set()
             or self.status in {"cancelled", "failed", "timed_out"}
             or not hasattr(self, "board")
         ):
-            return
-        blind_summary = self.repo_stats.get("blind_live_reproduction")
-        if not isinstance(blind_summary, Mapping):
-            return
-        if blind_summary.get("mode") in (None, "", "disabled"):
-            return
-        if (
-            int(blind_summary.get("attempted") or 0) <= 0
-            and int(blind_summary.get("live_reproduced") or 0) <= 0
-        ):
-            return
-        sandbox_available = self.sandbox is not None or bool(
-            getattr(self, "_baseline_had_sandbox", False)
-        )
-        if not sandbox_available:
-            return
-        live_cfg = getattr(self, "_live_cfg_last", None)
-        if live_cfg is None:
-            raw_live = getattr(self.config, "live_verification", None)
-            if raw_live:
-                try:
-                    live_cfg = deserialize_live_verification_from_storage(raw_live)
-                except Exception:
-                    live_cfg = None
-        if live_cfg is None or live_cfg.mode != "managed_stack":
             return
         cur_audit_domain = normalize_audit_domain(
             getattr(self, "audit_domain", None)
@@ -6995,6 +7339,36 @@ class AuditOrchestrator:
         if cur_audit_domain in {"quality", "performance"}:
             return
         raw_findings = (await self.board.to_snapshot()).get("findings") or {}
+        if not raw_findings:
+            return
+
+        blind_summary = self.repo_stats.get("blind_live_reproduction")
+        live_cfg = getattr(self, "_live_cfg_last", None)
+        if live_cfg is None:
+            raw_live = getattr(self.config, "live_verification", None)
+            if raw_live:
+                try:
+                    live_cfg = deserialize_live_verification_from_storage(raw_live)
+                except Exception:
+                    live_cfg = None
+        sandbox_available = self.sandbox is not None or bool(
+            getattr(self, "_baseline_had_sandbox", False)
+        )
+        can_run_managed_stack = (
+            isinstance(blind_summary, Mapping)
+            and blind_summary.get("mode") not in (None, "", "disabled")
+            and (
+                int(blind_summary.get("attempted") or 0) > 0
+                or int(blind_summary.get("live_reproduced") or 0) > 0
+            )
+            and sandbox_available
+            and live_cfg is not None
+            and live_cfg.mode == "managed_stack"
+        )
+        if not can_run_managed_stack:
+            await self._run_script_red_blue_patch_verification(raw_findings, cur_audit_domain)
+            return
+
         eligible_dicts = [
             raw
             for raw in raw_findings.values()
@@ -7009,6 +7383,7 @@ class AuditOrchestrator:
             and _resolve_unified_fix_diff(raw) is not None
         ]
         if not eligible_dicts:
+            await self._run_script_red_blue_patch_verification(raw_findings, cur_audit_domain)
             return
 
         framework_truth = getattr(self, "framework_truth", None)
@@ -7198,44 +7573,7 @@ class AuditOrchestrator:
         except Exception as exc:
             await self._warn(redact_secrets(f"Auto patch verification skipped: {exc}"))
             return
-        if outcomes:
-            self.repo_stats["patch_verification"] = {
-                str(fid): (out.to_dict() if hasattr(out, "to_dict") else dict(out))
-                for fid, out in outcomes.items()
-            }
-            repaired_verified = {
-                str(fid): out.applied_diff
-                for fid, out in outcomes.items()
-                if getattr(out, "patch_status", "") == "patch_verified"
-                and getattr(out, "repaired", False)
-                and getattr(out, "applied_diff", None)
-            }
-            if repaired_verified:
-                async with self.board._lock:
-                    for fid, new_diff in repaired_verified.items():
-                        cand = self.board._state.findings.get(fid)
-                        if cand is not None:
-                            cand.fix_diff = new_diff
-                            self.board._state.findings[fid] = cand
-            patch_failures = [
-                {
-                    "finding_id": str(fid),
-                    "verdict": getattr(out, "patch_status", ""),
-                    "error": getattr(out, "summary_excerpt", ""),
-                }
-                for fid, out in outcomes.items()
-                if getattr(out, "patch_status", "") in {"patch_apply_error", "patch_failed"}
-            ]
-            if patch_failures:
-                try:
-                    distill_repro_failure_lessons(
-                        patch_failures,
-                        storage_path=_project_repro_lessons_path(
-                            getattr(self.config, "project_id", None)
-                        ),
-                    )
-                except Exception as exc:
-                    await self._warn(redact_secrets(f"Patch failure distillation skipped: {exc}"))
+        await self._record_patch_verification_outcomes(outcomes)
 
     async def run(self) -> AuditPipelineResult:
         if self.started:
