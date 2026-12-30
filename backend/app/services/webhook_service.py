@@ -10,8 +10,10 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+
 from app.core.config import settings
 from app.core.encryption import decrypt_sensitive_data, encryption_service
+from app.services.outbound_notify import get_automation_domain
 from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import parse_repository_url, trusted_repository_origin
 
@@ -258,6 +260,11 @@ def _build_summary_markdown(findings: list[dict[str, Any]], token: str, summary_
             bullets.append(f"- **[{severity}]** {title}{location}")
         parts.append("\n".join(bullets))
     return redact_secrets("\n\n".join(parts), token)
+
+
+def build_webhook_task_audit_plan(webhook: Any) -> dict[str, str]:
+    """Return the AgentTask.audit_plan dict carrying the webhook's audit_domain."""
+    return {"audit_domain": get_automation_domain(webhook.project_id, "webhooks", webhook.id)}
 
 
 async def post_pr_review_comments(
