@@ -53,6 +53,8 @@ import { ProjectMembersTab } from "@/pages/project-detail/components/ProjectMemb
 import { ProjectIssuesTab } from "@/pages/project-detail/components/ProjectIssuesTab";
 import { RouteMatrixTab } from "@/pages/project-detail/components/RouteMatrixTab";
 import { AutomationTab } from "@/pages/project-detail/components/AutomationTab";
+import { GovernancePanel } from "@/pages/project-detail/components/GovernancePanel";
+import { ReachableScaPanel } from "@/pages/project-detail/components/ReachableScaPanel";
 import { TestProfilesSection } from "@/pages/project-detail/components/TestProfilesSection";
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
 import type { ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
@@ -700,6 +702,8 @@ export default function ProjectDetail() {
               ["tasks", "common:auditTasks"],
               ["issues", "projects:issueManagement"],
               ["route-matrix", "projects:routeMatrix"],
+              ["governance", "projects:governanceTab"],
+              ["reachable-sca", "projects:reachableScaTab"],
               ["automation", "projects:automationTab"],
               ["members", "projects:members"],
               ...(caps.can_edit ? [["settings", "projects:projectSettings"]] : []),
@@ -1102,6 +1106,14 @@ export default function ProjectDetail() {
 
         <TabsContent value="route-matrix" className="data-[state=active]:flex flex-col gap-6 mt-6">
           <RouteMatrixTab projectId={project.id} />
+        </TabsContent>
+
+        <TabsContent value="governance" className="data-[state=active]:flex flex-col gap-6 mt-6">
+          <GovernancePanel projectId={project.id} canTriage={caps.can_triage} />
+        </TabsContent>
+
+        <TabsContent value="reachable-sca" className="data-[state=active]:flex flex-col gap-6 mt-6">
+          <ReachableScaPanel projectId={project.id} />
         </TabsContent>
 
         <TabsContent value="automation" className="data-[state=active]:flex flex-col gap-6 mt-6">

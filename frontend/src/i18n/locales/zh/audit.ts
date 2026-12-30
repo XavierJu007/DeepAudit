@@ -377,5 +377,12 @@ export default {
   "dualProofStatusSkipped": "已跳过",
   "dualProofBeforeExcerpt": "修复前 PoC 输出摘要",
   "dualProofAfterExcerpt": "修复后 PoC 输出摘要",
-  "legacyReconNotice": "扫描本地工作区时，逐文件审查提示词同样会注入 Phase 0 侦察建模上下文（入口点、危险 Sink、鉴权异常与离线漏洞库 / CVE 匹配）。"
+  "legacyReconNotice": "扫描本地工作区时，逐文件审查提示词同样会注入 Phase 0 侦察建模上下文（入口点、危险 Sink、鉴权异常与离线漏洞库 / CVE 匹配）。",
+  "domainFilterLabel": "审计维度筛选",
+  "domainAll": "全部",
+  "domainSecurity": "安全",
+  "domainQuality": "质量",
+  "domainPerformance": "效率",
+  "domainFullStack": "全维度",
+  "suppressedCountLabel": "已豁免"
 };

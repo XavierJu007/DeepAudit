@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { formatTitle } from "../utils";
-import { compactMarkdown, DEFAULT_EXPORT_OPTIONS, exportAgentSarif, filteredReportMarkdown, serializeReportJson, type ExportOptions } from "../reportExport";
+import { compactMarkdown, DEFAULT_EXPORT_OPTIONS, exportAgentSarif, filteredReportMarkdown, reportDomainTitle, resolveReportDomain, serializeReportJson, type ExportOptions } from "../reportExport";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -225,11 +225,12 @@ const EnhancedStatsPanel = memo(function EnhancedStatsPanel({
   const criticalAndHigh = (task.critical_count || 0) + (task.high_count || 0);
   const verified = task.verified_count || 0;
   const score = task.security_score;
+  const domain = resolveReportDomain(task.audit_domain);
 
   const stats = [
     {
       icon: <Bug className="w-4 h-4" />,
-      label: translate("agent:totalVulnerabilities"),
+      label: translate(domain === "security" ? "agent:totalVulnerabilities" : "agent:reportTotalFindings"),
       value: totalFindings,
       color: "text-foreground",
       iconColor: "text-severity-critical",
@@ -814,7 +815,8 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     const mediumCount = task.medium_count || 0;
     const lowCount = task.low_count || 0;
     const verifiedCount = task.verified_count || 0;
-    const reportTitle = escapeHtml(translate("agent:securityAuditReport"));
+    const reportDomain = resolveReportDomain(task.audit_domain);
+    const reportTitle = escapeHtml(reportDomainTitle(reportDomain));
     const taskName = exportOptions.includeMetadata
       ? escapeHtml(formatTitle(task.name || "") || `Task ${task.id.slice(0, 8)}`)
       : "";
@@ -845,8 +847,14 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     const clampedScore = Math.max(0, Math.min(100, score ?? 0));
     const strokeDashoffset = circumference - (clampedScore / 100) * circumference;
 
-    const scoreLabel = escapeHtml(translate("common:securityScore"));
-    const totalLabel = escapeHtml(translate("agent:total"));
+    const scoreLabel = escapeHtml(
+      reportDomain === "security" || reportDomain === "all"
+        ? translate("common:securityScore")
+        : reportDomainTitle(reportDomain),
+    );
+    const totalLabel = escapeHtml(
+      reportDomain === "security" ? translate("agent:total") : translate("agent:reportTotalFindings"),
+    );
     const criticalLabel = escapeHtml(translate("common:critical"));
     const highLabel = escapeHtml(translate("agent:highSeverity"));
     const mediumLabel = escapeHtml(translate("agent:medium"));
@@ -1557,7 +1565,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
       <div class="footer-content">
         <div class="footer-brand">
           ${SHADOWLENS_REPORT_MARK_SVG(16)}
-          <span>ShadowLens Security Audit Report</span>
+          <span>ShadowLens ${reportTitle}</span>
         </div>
         ${exportOptions.includeMetadata ? `<span class="footer-meta">${generateDate}</span>` : ""}
       </div>
@@ -1583,7 +1591,12 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     setPreview({ key: cacheKey, content: "", loading: true, error: null });
     try {
       const filtered = !exportOptions.includeCodeSnippets || !exportOptions.includeMetadata || !exportOptions.includeRemediation;
-      const format = activeFormat === "json" || filtered ? "json" : "markdown";
+      const reportDomain = resolveReportDomain(task.audit_domain);
+      const needsStructuredMarkdown =
+        filtered ||
+        reportDomain !== "security" ||
+        findings.some((item) => item.suppressed === true);
+      const format = activeFormat === "json" || needsStructuredMarkdown ? "json" : "markdown";
       const sourceKey = JSON.stringify([task.id, format, uiLocale()]);
       let data = reportSources.current.get(sourceKey);
       if (data === undefined) {
@@ -1598,7 +1611,9 @@ export const ReportExportDialog = memo(function ReportExportDialog({
       if (typeof source !== "string") throw new Error("Invalid report content");
       let content = source;
       if (activeFormat !== "json") {
-        if (filtered) content = filteredReportMarkdown(content);
+        if (needsStructuredMarkdown) {
+          content = filteredReportMarkdown(content, { auditDomain: reportDomain });
+        }
         if (exportOptions.compactMode) content = compactMarkdown(content);
         if (activeFormat === "html") content = await generateHtmlReport(content, task);
       }
@@ -1610,7 +1625,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
         setPreview({ key: cacheKey, content: "", loading: false, error: translate("agent:couldNotLoadPreviewTryAgain") });
       }
     }
-  }, [task, activeFormat, exportOptions, cacheKey, translate, generateHtmlReport]);
+  }, [task, activeFormat, exportOptions, cacheKey, translate, generateHtmlReport, findings]);
 
   // Load preview when format changes or dialog opens
   useEffect(() => {

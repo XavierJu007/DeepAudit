@@ -1,7 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { Check, ChevronDown, Download, FileCode2, GitCompare, GitPullRequest, Languages, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { isAxiosError } from "axios";
+import { Ban, Check, ChevronDown, Download, Eye, FileCode2, GitCompare, GitPullRequest, Languages, Loader2, RotateCcw, Send, ShieldAlert, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
 import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
@@ -9,7 +10,19 @@ import { FindingReviewTimeline } from "@/components/audit/FindingReviewTimeline"
 import { FixDiffBlock } from "@/components/audit/FixDiffBlock";
 import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
+import { ChoiceIndicator } from "@/components/ui/ChoiceIndicator";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import { uiLocale } from "@/i18n";
 import {
   distillFindingRule,
@@ -22,6 +35,15 @@ import {
   type EvidenceStep,
   type IssueDomain,
 } from "@/shared/api/agentTasks";
+import {
+  runTaskPrReview,
+  type PRReviewResponse,
+  type WebhookProvider,
+} from "@/shared/api/automation";
+import {
+  deleteProjectSuppression,
+  type SuppressionStatus,
+} from "@/shared/api/governance";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
 import { cn, downloadBlob } from "@/shared/utils/utils";
@@ -56,6 +78,77 @@ const agentReviewStatuses = [
   "wont_fix",
   "closed",
 ] as const;
+
+type FindingsTabGroup = FindingGroup | "suppressed";
+
+interface ExtractedInlineComment {
+  path: string;
+  line: number | null;
+  body: string;
+}
+
+function extractInlineComments(preview: PRReviewResponse | null): ExtractedInlineComment[] {
+  if (!preview?.requests) return [];
+  const comments: ExtractedInlineComment[] = [];
+  for (const req of preview.requests) {
+    if (req.kind === "review" && Array.isArray(req.json.comments)) {
+      for (const raw of req.json.comments) {
+        if (!raw || typeof raw !== "object") continue;
+        const entry = raw as Record<string, unknown>;
+        if (typeof entry.body === "string") {
+          comments.push({
+            path: typeof entry.path === "string" ? entry.path : "",
+            line: typeof entry.line === "number" ? entry.line : null,
+            body: entry.body,
+          });
+        }
+      }
+    } else if (req.kind === "inline_discussion" && typeof req.json.body === "string") {
+      const pos = (req.json.position && typeof req.json.position === "object"
+        ? req.json.position
+        : {}) as Record<string, unknown>;
+      comments.push({
+        path: typeof pos.new_path === "string" ? pos.new_path : "",
+        line: typeof pos.new_line === "number" ? pos.new_line : null,
+        body: req.json.body,
+      });
+    }
+  }
+  return comments;
+}
+
+function formatSuppressionStatus(status: string | undefined, translate: (key: string) => string): string {
+  switch (status) {
+    case "false_positive":
+      return translate("agent:suppressionStatusFalsePositive");
+    case "accepted_risk":
+      return translate("agent:suppressionStatusAcceptedRisk");
+    case "wont_fix":
+      return translate("agent:suppressionStatusWontFix");
+    default:
+      return status || "—";
+  }
+}
+
+async function extractErrorDetail(err: unknown, fallback: string): Promise<string> {
+  if (isAxiosError(err)) {
+    const data = err.response?.data;
+    if (data instanceof Blob) {
+      try {
+        const text = await data.text();
+        const parsed = JSON.parse(text) as { detail?: unknown };
+        if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail;
+      } catch {
+        // Ignore unparseable blob error body and fall back cleanly.
+      }
+    } else if (data && typeof data === "object" && "detail" in data) {
+      const detail = (data as { detail?: unknown }).detail;
+      if (typeof detail === "string" && detail.trim()) return detail;
+    }
+  }
+  if (err instanceof Error && err.message.trim()) return err.message;
+  return fallback;
+}
 
 const emptyFilters = { search: "", severity: "", vulnerabilityType: "", status: "" };
 
@@ -460,6 +553,39 @@ function VerificationCard({
   const [distilling, setDistilling] = useState(false);
   const [distilled, setDistilled] = useState<DistillRuleResponse | null>(null);
   const [distillError, setDistillError] = useState("");
+  const [suppressOpen, setSuppressOpen] = useState(false);
+  const [suppressStatus, setSuppressStatus] = useState<SuppressionStatus>("false_positive");
+  const [suppressReason, setSuppressReason] = useState("");
+  const [suppressExpiry, setSuppressExpiry] = useState("");
+  const [suppressSaving, setSuppressSaving] = useState(false);
+  const [suppressError, setSuppressError] = useState("");
+
+  async function handleSaveBaselineSuppress() {
+    if (suppressSaving || legacy || !canTriage) return;
+    setSuppressSaving(true);
+    setSuppressError("");
+    const reason = suppressReason.trim();
+    const expiresAt = suppressExpiry ? `${suppressExpiry}T23:59:59Z` : null;
+    try {
+      await updateAgentFinding(finding.task_id, finding.id, {
+        status: suppressStatus,
+        apply_to_project_baseline: true,
+        ...(reason ? { suppression_reason: reason } : {}),
+        ...(expiresAt ? { suppression_expires_at: expiresAt } : {}),
+      });
+      toast.success(translate("agent:baselineSuppressSaved"));
+      setSuppressOpen(false);
+      setSuppressReason("");
+      setSuppressExpiry("");
+      refresh();
+    } catch (err) {
+      const msg = await extractErrorDetail(err, translate("agent:baselineSuppressFailed"));
+      setSuppressError(msg);
+      toast.error(msg);
+    } finally {
+      setSuppressSaving(false);
+    }
+  }
 
   async function triage(status: string, note?: string, options?: ReviewSubmitOptions) {
     if (saving || legacy || !canTriage) return;
@@ -550,7 +676,93 @@ function VerificationCard({
           <Button key={status} size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={saving || finding.status === status} onClick={() => void triage(status)}>
             {finding.status === status && <Check size={12} />}{translate(label)}
           </Button>)}
+        {!legacy && canTriage && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => {
+              setSuppressError("");
+              setSuppressOpen(true);
+            }}
+          >
+            <Ban className="size-3" />
+            {translate("agent:baselineSuppressAction")}
+          </Button>
+        )}
       </div>
+      <Dialog open={suppressOpen} onOpenChange={setSuppressOpen}>
+        <DialogContent className="sm:max-w-md bg-card border-border">
+          <DialogHeader>
+            <DialogTitle className="text-base">{translate("agent:baselineSuppressTitle")}</DialogTitle>
+            <DialogDescription className="text-xs">{translate("agent:baselineSuppressDesc")}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div className="space-y-1.5">
+              <Label htmlFor={`suppress-status-${finding.id}`} className="text-xs text-muted-foreground">
+                {translate("agent:baselineSuppressStatusLabel")}
+              </Label>
+              <ThemedSelect
+                id={`suppress-status-${finding.id}`}
+                ariaLabel={translate("agent:baselineSuppressStatusLabel")}
+                value={suppressStatus}
+                onValueChange={(value) => setSuppressStatus(value as SuppressionStatus)}
+                options={[
+                  { value: "false_positive", label: translate("agent:suppressionStatusFalsePositive") },
+                  { value: "accepted_risk", label: translate("agent:suppressionStatusAcceptedRisk") },
+                  { value: "wont_fix", label: translate("agent:suppressionStatusWontFix") },
+                ]}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`suppress-reason-${finding.id}`} className="text-xs text-muted-foreground">
+                {translate("agent:suppressionReasonLabel")}
+              </Label>
+              <Textarea
+                id={`suppress-reason-${finding.id}`}
+                value={suppressReason}
+                onChange={(e) => setSuppressReason(e.target.value)}
+                placeholder={translate("agent:baselineSuppressReasonPlaceholder")}
+                rows={3}
+                className="text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`suppress-expiry-${finding.id}`} className="text-xs text-muted-foreground">
+                {translate("agent:baselineSuppressExpiryLabel")}
+              </Label>
+              <Input
+                id={`suppress-expiry-${finding.id}`}
+                type="date"
+                value={suppressExpiry}
+                onChange={(e) => setSuppressExpiry(e.target.value)}
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+            {suppressError && (
+              <p role="alert" className="text-xs text-destructive">
+                {suppressError}
+              </p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setSuppressOpen(false)}>
+              {translate("common:cancel")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={suppressSaving}
+              onClick={() => void handleSaveBaselineSuppress()}
+              className="gap-1.5"
+            >
+              {suppressSaving && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
+              {suppressSaving ? translate("agent:baselineSuppressSaving") : translate("agent:baselineSuppressSubmit")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {!legacy && canTriage && (
         <div className="flex flex-wrap items-center gap-2">
           <label className="sr-only" htmlFor={`triage-reason-${finding.id}`}>
@@ -672,30 +884,108 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const focused = focusId ? mergedFindings.find(item => item.id === focusId || item.candidate_id === focusId) : undefined;
   const linked = useRef<HTMLElement>(null);
   useEffect(() => { linked.current?.scrollIntoView?.({ block: "nearest" }); }, [focused?.id]);
-  const [chosenGroup, setGroup] = useState<FindingGroup | null>(null);
+  const [chosenGroup, setGroup] = useState<FindingsTabGroup | null>(null);
   const [domainFilter, setDomainFilter] = useState<"all" | IssueDomain>("all");
   const [filters, setFilters] = useState(emptyFilters);
   const [openId, setOpenId] = useState<string | null>();
   const [diffOpen, setDiffOpen] = useState(false);
   const [exportingPatch, setExportingPatch] = useState(false);
+  const [revokingRuleId, setRevokingRuleId] = useState<string | null>(null);
+  const [prModalOpen, setPrModalOpen] = useState(false);
+  const [prProvider, setPrProvider] = useState<WebhookProvider>("github");
+  const [prRepo, setPrRepo] = useState("");
+  const [prNumber, setPrNumber] = useState("");
+  const [prCommitSha, setPrCommitSha] = useState("");
+  const [prOnlyNew, setPrOnlyNew] = useState(true);
+  const [prPostStatus, setPrPostStatus] = useState(false);
+  const [prPreview, setPrPreview] = useState<PRReviewResponse | null>(null);
+  const [prError, setPrError] = useState("");
+  const [prLoading, setPrLoading] = useState(false);
+  const [prPublishing, setPrPublishing] = useState(false);
+  const activeCount = useMemo(
+    () => mergedFindings.filter(item => item.suppressed !== true).length,
+    [mergedFindings],
+  );
   const domainCounts = useMemo(() => {
-    const counts = { all: mergedFindings.length, security: 0, quality: 0, performance: 0 };
+    const counts = { all: activeCount, security: 0, quality: 0, performance: 0 };
     for (const item of mergedFindings) {
+      if (item.suppressed === true) continue;
       counts[resolveIssueDomain(item)] += 1;
     }
     return counts;
-  }, [mergedFindings]);
+  }, [mergedFindings, activeCount]);
   const showDomainUI =
     domainCounts.quality > 0 ||
     domainCounts.performance > 0 ||
     (auditDomain != null && auditDomain !== "security");
-  const hasPatches = useMemo(() => mergedFindings.some(item => Boolean(item.fix_code?.trim())), [mergedFindings]);
+  const inlineComments = useMemo(() => extractInlineComments(prPreview), [prPreview]);
   const { search, severity, vulnerabilityType, status } = filters;
   const keyword = search.trim().toLowerCase();
   const hasFilters = Boolean(keyword || severity || vulnerabilityType || status || chosenGroup || domainFilter !== "all");
   const vulnerabilityTypes = useMemo(() => (
     [...new Set(mergedFindings.map(finding => finding.vulnerability_type).filter(Boolean))].sort((a, b) => a.localeCompare(b))
   ), [mergedFindings]);
+  function resetPrPreview() {
+    setPrPreview(null);
+    setPrError("");
+  }
+  async function handleRevokeSuppression(ruleId: string) {
+    if (!projectId || !canTriage || revokingRuleId) return;
+    setRevokingRuleId(ruleId);
+    try {
+      await deleteProjectSuppression(projectId, ruleId);
+      toast.success(translate("agent:suppressionRevoked"));
+      refresh();
+    } catch (err) {
+      toast.error(await extractErrorDetail(err, translate("agent:suppressionRevokeFailed")));
+    } finally {
+      setRevokingRuleId(null);
+    }
+  }
+  async function handlePrReview(dryRun: boolean) {
+    if (!resolvedTaskId || prLoading || prPublishing) return;
+    const trimmedRepo = prRepo.trim();
+    const parsedNum = Number(prNumber.trim());
+    if (!trimmedRepo || !Number.isInteger(parsedNum) || parsedNum <= 0) {
+      setPrError(translate("agent:prReviewValidationError"));
+      return;
+    }
+    if (dryRun) {
+      setPrLoading(true);
+    } else {
+      if (!canTriage || !prPreview?.dry_run) return;
+      setPrPublishing(true);
+    }
+    setPrError("");
+    const trimmedSha = prCommitSha.trim();
+    try {
+      const response = await runTaskPrReview(resolvedTaskId, {
+        provider: prProvider,
+        repo: trimmedRepo,
+        pr_number: parsedNum,
+        ...(trimmedSha ? { commit_sha: trimmedSha } : {}),
+        only_new: prOnlyNew,
+        post_commit_status: prPostStatus,
+        dry_run: dryRun,
+      });
+      if (dryRun) {
+        setPrPreview(response);
+      } else {
+        toast.success(
+          translate("agent:prReviewPublishedSuccess", { count: response.inline_comments_count }),
+        );
+        setPrModalOpen(false);
+        setPrPreview(null);
+      }
+    } catch (err) {
+      const msg = await extractErrorDetail(err, translate("agent:prReviewFailed"));
+      setPrError(msg);
+      toast.error(msg);
+    } finally {
+      setPrLoading(false);
+      setPrPublishing(false);
+    }
+  }
   function changeFilter(key: keyof typeof filters, value: string) {
     setFilters(previous => ({ ...previous, [key]: value }));
     setOpenId(undefined);
@@ -716,10 +1006,18 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     setExportingPatch(true);
     try {
       const { blob, filename } = await exportTaskPatch(projectId, resolvedTaskId);
+      if (blob.size === 0) {
+        toast.error(translate("agent:patchExportNoDiff"));
+        return;
+      }
       downloadBlob(blob, filename);
       toast.success(translate("audit:patchExported", { defaultValue: "Patch bundle exported" }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : translate("audit:patchExportFailed", { defaultValue: "Could not export patch bundle" }));
+      const fallback =
+        isAxiosError(err) && err.response?.status === 404
+          ? translate("agent:patchExportNoDiff")
+          : translate("audit:patchExportFailed", { defaultValue: "Could not export patch bundle" });
+      toast.error(await extractErrorDetail(err, fallback));
     } finally {
       setExportingPatch(false);
     }
@@ -747,7 +1045,12 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     }
   }
   const groups = useMemo(() => {
-    const result: Record<FindingGroup, AgentFinding[]> = { confirmed: [], review: [], rejected: [] };
+    const result: Record<FindingsTabGroup, AgentFinding[]> = {
+      confirmed: [],
+      review: [],
+      rejected: [],
+      suppressed: [],
+    };
     for (const finding of mergedFindings) {
       if (domainFilter !== "all" && resolveIssueDomain(finding) !== domainFilter) continue;
       if (severity && severity !== finding.severity) continue;
@@ -755,12 +1058,23 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       if (status && status !== (finding.status === "open" ? "new" : finding.status)) continue;
       if (keyword && ![finding.title, finding.file_path, finding.cwe_id, finding.vulnerability_type, finding.description]
         .some(field => field?.toLowerCase().includes(keyword))) continue;
-      result[findingGroup(finding, legacy)].push(finding);
+      if (finding.suppressed === true) {
+        result.suppressed.push(finding);
+      } else {
+        result[findingGroup(finding, legacy)].push(finding);
+      }
     }
     return result;
   }, [mergedFindings, legacy, domainFilter, severity, vulnerabilityType, status, keyword]);
-  const available: FindingGroup[] = legacy ? ["confirmed", "review"] : ["confirmed", "review", "rejected"];
-  const group = chosenGroup ?? (focused && available.find(key => groups[key].includes(focused))) ?? available.find(key => groups[key].length) ?? "confirmed";
+  const available: FindingsTabGroup[] = legacy
+    ? ["confirmed", "review", ...(groups.suppressed.length > 0 ? ["suppressed" as const] : [])]
+    : ["confirmed", "review", "rejected", "suppressed"];
+  const activeTabCandidates: FindingsTabGroup[] = legacy ? ["confirmed", "review"] : ["confirmed", "review", "rejected"];
+  const group: FindingsTabGroup =
+    chosenGroup ??
+    (focused && available.find(key => groups[key].includes(focused))) ??
+    activeTabCandidates.find(key => groups[key].length) ??
+    "confirmed";
   const items = groups[group];
   const initial = focusId && !focused && !chosenGroup ? undefined : items.find(item => item.id === focused?.id) ?? items[0];
   const expanded = openId === undefined ? initial?.id : openId;
@@ -804,10 +1118,14 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     )}
     <div className="flex flex-wrap items-center gap-2">
       <div aria-label={translate("agent:findingGroups")} role="group" className="flex flex-wrap items-center gap-1 border-b border-border">
-        {available.map(key => <button key={key} type="button" aria-pressed={group === key}
+        {available.map(key => <button key={key} type="button" data-finding-group={key} aria-pressed={group === key}
           className={cn("-mb-px border-b-2 border-transparent px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground", group === key && "border-primary font-semibold text-foreground")}
           onClick={() => { setGroup(key); setOpenId(undefined); }}>
-          {legacy && key === "confirmed" ? translate("common:verified") : groupLabels[key]} <span className="ml-1 font-mono tabular-nums">{groups[key].length}</span>
+          {key === "suppressed"
+            ? translate("agent:findingsGroupSuppressed")
+            : legacy && key === "confirmed"
+              ? translate("common:verified")
+              : groupLabels[key]} <span className="ml-1 font-mono tabular-nums">{groups[key].length}</span>
         </button>)}
       </div>
       <Input type="search" aria-label={translate("agent:searchFindings")} placeholder={translate("agent:searchFindings")}
@@ -858,7 +1176,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
             : translate(activeLang === "zh" ? "agent:translateFindingsToZh" : "agent:translateFindingsToEn")}
         </Button>
       )}
-      {projectId && resolvedTaskId && hasPatches && (
+      {projectId && resolvedTaskId && !legacy && (
         <Button
           type="button"
           size="sm"
@@ -871,6 +1189,21 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
           {exportingPatch
             ? translate("audit:exportingPatch", { defaultValue: "Exporting .patch…" })
             : translate("audit:exportPatch", { defaultValue: "Export .patch" })}
+        </Button>
+      )}
+      {resolvedTaskId && !legacy && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            resetPrPreview();
+            setPrModalOpen(true);
+          }}
+          className="h-9 gap-1.5 border-border bg-transparent px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+        >
+          <GitPullRequest className="size-3.5" />
+          {translate("agent:prReviewButton")}
         </Button>
       )}
       {resolvedTaskId && (
@@ -898,7 +1231,15 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         className="border-t border-border/60 pt-4"
       />
     )}
-    {items.length === 0 && <Empty>{mergedFindings.length ? translate("agent:noFindingsMatchTheseFilters") : translate("agent:noFindingsYet")}</Empty>}
+    {items.length === 0 && (
+      <Empty>
+        {group === "suppressed"
+          ? translate("agent:noSuppressedFindings")
+          : mergedFindings.length
+            ? translate("agent:noFindingsMatchTheseFilters")
+            : translate("agent:noFindingsYet")}
+      </Empty>
+    )}
     <div className="space-y-2">
       {items.map(item => {
         const open = expanded === item.id;
@@ -1011,7 +1352,45 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
               {!isSecurityDomain && (
                 <DomainMetricsSummary domain={itemDomain} metrics={item.domain_metrics} />
               )}
+              {item.suppressed === true && item.suppression_rule && (
+                <div
+                  data-suppression-meta={item.suppression_rule.id}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border/50 pt-1.5 text-xs text-muted-foreground"
+                >
+                  <span className="font-medium text-foreground">
+                    {formatSuppressionStatus(item.suppression_rule.status, translate)}
+                  </span>
+                  {item.suppression_rule.reason && (
+                    <span className="break-words">{item.suppression_rule.reason}</span>
+                  )}
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {translate("agent:suppressionExpiryLabel")}:{" "}
+                    {item.suppression_rule.expires_at
+                      ? new Date(item.suppression_rule.expires_at).toLocaleDateString(uiLocale())
+                      : translate("agent:suppressionNoExpiry")}
+                  </span>
+                </div>
+              )}
             </div>
+            {item.suppressed === true && canTriage && projectId && item.suppression_rule?.id && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={revokingRuleId === item.suppression_rule.id}
+                onClick={() => void handleRevokeSuppression(item.suppression_rule!.id)}
+                className="h-7 shrink-0 gap-1 border-border bg-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                {revokingRuleId === item.suppression_rule.id ? (
+                  <Loader2 className="size-3 motion-safe:animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3" />
+                )}
+                {revokingRuleId === item.suppression_rule.id
+                  ? translate("agent:suppressionRevoking")
+                  : translate("agent:suppressionRevoke")}
+              </Button>
+            )}
             <button
               type="button"
               aria-label={open ? translate("agent:collapse") : translate("common:expand")}
@@ -1054,5 +1433,196 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         </article>;
       })}
     </div>
+    <Dialog open={prModalOpen} onOpenChange={setPrModalOpen}>
+      <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-card border-border">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 text-base">
+            <GitPullRequest className="size-4 text-primary" />
+            {translate("agent:prReviewModalTitle")}
+          </DialogTitle>
+          <DialogDescription className="text-xs">
+            {translate("agent:prReviewModalDesc")}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4 py-1">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="pr-review-provider" className="text-xs text-muted-foreground">
+                {translate("agent:prReviewProviderLabel")}
+              </Label>
+              <ThemedSelect
+                id="pr-review-provider"
+                ariaLabel={translate("agent:prReviewProviderLabel")}
+                value={prProvider}
+                onValueChange={(value) => {
+                  setPrProvider(value as WebhookProvider);
+                  resetPrPreview();
+                }}
+                options={[
+                  { value: "github", label: "GitHub" },
+                  { value: "gitlab", label: "GitLab" },
+                ]}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pr-review-number" className="text-xs text-muted-foreground">
+                {translate("agent:prReviewNumberLabel")}
+              </Label>
+              <Input
+                id="pr-review-number"
+                type="number"
+                min={1}
+                step={1}
+                value={prNumber}
+                onChange={(e) => {
+                  setPrNumber(e.target.value);
+                  resetPrPreview();
+                }}
+                placeholder="42"
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="pr-review-repo" className="text-xs text-muted-foreground">
+                {translate("agent:prReviewRepoLabel")}
+              </Label>
+              <Input
+                id="pr-review-repo"
+                value={prRepo}
+                onChange={(e) => {
+                  setPrRepo(e.target.value);
+                  resetPrPreview();
+                }}
+                placeholder={translate("agent:prReviewRepoPlaceholder")}
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pr-review-sha" className="text-xs text-muted-foreground">
+                {translate("agent:prReviewCommitShaLabel")}
+              </Label>
+              <Input
+                id="pr-review-sha"
+                value={prCommitSha}
+                onChange={(e) => {
+                  setPrCommitSha(e.target.value);
+                  resetPrPreview();
+                }}
+                placeholder="HEAD"
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-6 text-xs">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-foreground">
+              <ChoiceIndicator
+                id="pr-review-only-new"
+                type="checkbox"
+                checked={prOnlyNew}
+                onChange={(e) => {
+                  setPrOnlyNew(e.target.checked);
+                  resetPrPreview();
+                }}
+              />
+              <span>{translate("agent:prReviewOnlyNewLabel")}</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-foreground">
+              <ChoiceIndicator
+                id="pr-review-post-status"
+                type="checkbox"
+                checked={prPostStatus}
+                onChange={(e) => {
+                  setPrPostStatus(e.target.checked);
+                  resetPrPreview();
+                }}
+              />
+              <span>{translate("agent:prReviewPostStatusLabel")}</span>
+            </label>
+          </div>
+          {prError && (
+            <p role="alert" className="border-l-2 border-destructive/70 pl-2.5 text-xs text-destructive">
+              {prError}
+            </p>
+          )}
+          {prPreview && (
+            <div data-pr-review-preview="" className="space-y-3 border-t border-border/70 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono text-foreground">
+                  {translate("agent:prReviewPreviewSummary", {
+                    count: prPreview.inline_comments_count,
+                    status: prPreview.commit_status,
+                  })}
+                </span>
+                <span className="text-muted-foreground">
+                  {prPreview.repo}#{prPreview.pr_number}
+                </span>
+              </div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap border-l-2 border-primary/40 bg-surface-sunken px-3 py-2 font-mono text-[11px] text-foreground">
+                {prPreview.summary_markdown}
+              </pre>
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold text-foreground">
+                  {translate("agent:prReviewInlineCommentsTitle", { count: inlineComments.length })}
+                </h4>
+                {inlineComments.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {translate("agent:prReviewNoInlineComments")}
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-border/50 border-y border-border/60">
+                    {inlineComments.map((comment, idx) => (
+                      <li key={`${comment.path}-${comment.line ?? idx}-${idx}`} className="py-2.5 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
+                          <span className="text-foreground">
+                            {comment.line ? `${comment.path}:${comment.line}` : comment.path}
+                          </span>
+                          {comment.body.includes("suggestion") && (
+                            <span className="text-primary">{translate("agent:prReviewSuggestionTag")}</span>
+                          )}
+                        </div>
+                        <pre className="max-h-40 overflow-auto whitespace-pre-wrap bg-surface-sunken px-2.5 py-2 font-mono text-[11px] text-foreground">
+                          {comment.body}
+                        </pre>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {translate("agent:prReviewConfirmHint")}
+              </p>
+            </div>
+          )}
+        </div>
+        <DialogFooter className="gap-2">
+          <Button type="button" variant="ghost" size="sm" onClick={() => setPrModalOpen(false)}>
+            {translate("common:cancel")}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={prLoading || prPublishing}
+            onClick={() => void handlePrReview(true)}
+            className="gap-1.5"
+          >
+            {prLoading ? <Loader2 className="size-3.5 motion-safe:animate-spin" /> : <Eye className="size-3.5" />}
+            {prLoading ? translate("agent:prReviewPreviewing") : translate("agent:prReviewPreviewBtn")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={!canTriage || !prPreview?.dry_run || prLoading || prPublishing}
+            onClick={() => void handlePrReview(false)}
+            className="gap-1.5"
+          >
+            {prPublishing ? <Loader2 className="size-3.5 motion-safe:animate-spin" /> : <Send className="size-3.5" />}
+            {prPublishing ? translate("agent:prReviewPublishing") : translate("agent:prReviewPublishBtn")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>;
 }

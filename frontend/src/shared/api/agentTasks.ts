@@ -641,6 +641,7 @@ export interface AgentTask {
   engine_mode: EngineMode;
   audit_profile: AuditProfile;
   audit_domain?: AuditDomain;
+  suppressed_findings_count?: number;
   max_concurrency: number;
   auto_resume?: boolean;
   dual_critic_high_severity?: boolean;
@@ -824,6 +825,23 @@ export interface AgentFinding {
   fix_description: string | null;
   finding_metadata?: FindingMetadata | null;
   confirmation_state?: "confirmed" | "needs_review" | "rejected_fp" | string | null;
+  fingerprint?: string | null;
+  suppressed?: boolean;
+  suppression_rule?: {
+    id: string;
+    project_id?: string;
+    fingerprint?: string;
+    status: "false_positive" | "accepted_risk" | "wont_fix" | string;
+    reason?: string;
+    expires_at?: string | null;
+    created_by?: string | null;
+    created_at?: string;
+    updated_at?: string;
+    finding_title?: string;
+    file_path?: string;
+    rule_type?: string;
+    issue_domain?: IssueDomain | string;
+  } | null;
   translations?: Record<string, FindingTranslation> | null;
 
   created_at: string;
@@ -1074,6 +1092,7 @@ export async function getAgentFindings(
     vulnerability_type?: string;
     is_verified?: boolean;
     include_rejected?: boolean;
+    include_suppressed?: boolean;
     verification_tier?: string;
     critic_verdict?: string;
     skip?: number;
@@ -1128,6 +1147,9 @@ export async function updateAgentFinding(
     memory_days?: number;
     triage_reason?: string;
     triage_note?: string;
+    apply_to_project_baseline?: boolean;
+    suppression_reason?: string;
+    suppression_expires_at?: string | null;
   }
 ): Promise<AgentFinding | { finding_id: string; status: string; message?: string }> {
   const url = `/agent-tasks/${taskId}/findings/${findingId}`;
