@@ -9,15 +9,18 @@ and bounded timeouts).
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import hashlib
 import inspect
 import os
+import py_compile
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -54,12 +57,24 @@ PATCH_FAILED = "patch_failed"
 PATCH_APPLY_ERROR = "patch_apply_error"
 PATCH_TESTS_FAILED = "tests_failed"
 PATCH_STILL_VULNERABLE = "still_vulnerable"
+PATCH_INCONCLUSIVE = "inconclusive"
 PATCH_SKIPPED = "skipped"
 
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
+_SCRIPT_FALLBACK_TIERS = frozenset({"tier_b_script", "tier_a_live_verified"})
 _TARGET_SEVERITIES = frozenset({"critical", "high", "medium"})
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
-_TIER_RANK = {"tier_a_live_verified": 2, "tier_a_poc": 1}
+_TIER_RANK = {"tier_a_live_verified": 2, "tier_a_poc": 1, "tier_b_script": 0}
+_SCRIPT_FENCE_RE = re.compile(
+    r"^\s*```(?P<lang>[a-zA-Z0-9_+-]*)\s*\r?\n(?P<body>.*?)\r?\n```\s*$",
+    re.DOTALL,
+)
+_SCRIPT_SYNTAX_ERROR_RE = re.compile(
+    r"(?:SyntaxError:|IndentationError:|TabError:|syntax error near unexpected token|line \d+: .*syntax error)",
+    re.IGNORECASE,
+)
+_SHELL_START_RE = re.compile(r"^\s*(?:set\s+-|export\s+\w+=|curl\s+|wget\s+|bash\s+|sh\s+|echo\s+)", re.MULTILINE)
+_PY_MARKER_RE = re.compile(r"(?:^\s*(?:import|from|def|class|assert|raise)\b|\bprint\s*\(|\bsys\.)", re.MULTILINE)
 
 _COPY_EXCLUDED_DIRS = frozenset(
     {
@@ -1923,21 +1938,405 @@ def verify_single_finding_patch(
         )
 
 
+def _prepare_poc_script(raw_script: Any) -> tuple[str, str, list[str]] | None:
+    """Return ``(script_body, suffix, interpreter_argv_prefix)`` for Python/shell PoCs, or None."""
+    if not isinstance(raw_script, str) or not raw_script.strip():
+        return None
+    text = raw_script.strip()
+    fence_lang = ""
+    match = _SCRIPT_FENCE_RE.match(text)
+    if match:
+        fence_lang = match.group("lang").strip().lower()
+        text = match.group("body").strip()
+    if not text:
+        return None
+
+    first_line = text.splitlines()[0].strip().lower()
+    if first_line.startswith("#!") and ("bash" in first_line):
+        return text, ".sh", ["bash"]
+    if first_line.startswith("#!") and ("sh" in first_line):
+        return text, ".sh", ["sh"]
+    if first_line.startswith("#!") and ("python" in first_line):
+        return text, ".py", [sys.executable]
+    if fence_lang in {"bash", "sh", "shell"}:
+        return text, ".sh", ["bash" if fence_lang == "bash" else "sh"]
+    if fence_lang in {"py", "python", "python3"}:
+        return text, ".py", [sys.executable]
+
+    try:
+        ast.parse(text)
+    except SyntaxError:
+        if _SHELL_START_RE.search(text) and not _PY_MARKER_RE.search(text):
+            return text, ".sh", ["sh"]
+        return text, ".py", [sys.executable]
+    if _SHELL_START_RE.search(text) and not _PY_MARKER_RE.search(text):
+        return text, ".sh", ["sh"]
+    return text, ".py", [sys.executable]
+
+
+def _scrubbed_script_env(copy_root: Path, tmp_home: Path) -> dict[str, str]:
+    """Minimal environment for isolated PoC execution (no host tokens or credentials)."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_home),
+        "TMPDIR": str(tmp_home),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+        "LANG": "C.UTF-8",
+        "TARGET_ROOT": str(copy_root),
+        "PYTHONPATH": str(copy_root),
+    }
+
+
+def _collect_modified_rel_paths(fix_diff: str) -> list[str]:
+    paths: list[str] = []
+    for raw_ln in fix_diff.replace("\r\n", "\n").splitlines():
+        if not raw_ln.startswith("+++ "):
+            continue
+        try:
+            rel = _validate_patch_rel_path(raw_ln[4:], strip_prefix="b/")
+        except ValueError:
+            continue
+        if rel is not None and rel not in paths:
+            paths.append(rel)
+    return paths
+
+
+def _check_patched_syntax(
+    copy_root: Path,
+    rel_paths: Sequence[str],
+    *,
+    env: dict[str, str],
+    timeout_seconds: int,
+) -> tuple[bool, str]:
+    node_bin = shutil.which("node")
+    for rel in rel_paths:
+        try:
+            target = _safe_resolve_under_root(copy_root, rel)
+        except ValueError as exc:
+            return False, redact_secrets(str(exc))[:240]
+        if not target.is_file():
+            continue
+        suffix = target.suffix.lower()
+        if suffix == ".py":
+            try:
+                py_compile.compile(str(target), doraise=True)
+            except (py_compile.PyCompileError, SyntaxError, OSError) as exc:
+                return False, f"Python syntax check failed for {rel}: {redact_secrets(str(exc))[:220]}"
+        elif suffix in {".js", ".mjs", ".cjs"} and node_bin:
+            try:
+                proc = subprocess.run(
+                    [node_bin, "--check", str(target)],
+                    cwd=str(copy_root),
+                    env=env,
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(5, min(15, timeout_seconds)),
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return False, f"JS syntax check failed for {rel}: {redact_secrets(str(exc))[:220]}"
+            if proc.returncode != 0:
+                detail = _truncate_and_redact_log(proc.stderr or proc.stdout).strip()[:220]
+                return False, f"JS syntax check failed for {rel}: {detail or f'exit {proc.returncode}'}"
+    return True, ""
+
+
+def _exec_red_blue_script(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    runner: Callable[..., tuple[int, str, str]] | None,
+) -> tuple[bool, int, str, str]:
+    """Return ``(timed_out, exit_code, redacted_stdout, redacted_stderr)``."""
+    try:
+        if runner is not None:
+            exit_code, stdout, stderr = runner(cmd, cwd=cwd, env=env, timeout=timeout_seconds)
+            return False, int(exit_code), _truncate_and_redact_log(stdout), _truncate_and_redact_log(stderr)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        return (
+            False,
+            proc.returncode,
+            _truncate_and_redact_log(proc.stdout),
+            _truncate_and_redact_log(proc.stderr),
+        )
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return True, -1, "", f"Script timed out after {timeout_seconds}s"
+    except OSError as exc:
+        return False, -1, "", redact_secrets(str(exc))[:240]
+
+
+def verify_finding_patch_script_red_blue(
+    finding: Mapping[str, Any],
+    project_root: Path,
+    *,
+    timeout_seconds: int = 30,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> PatchVerificationOutcome:
+    """Verify a finding's ``fix_diff`` via isolated Red (pre-patch) + Blue (post-patch) PoC execution."""
+    started = time.monotonic()
+    finding_id = str(finding.get("finding_id") or finding.get("id") or "unknown")
+    fix_diff = _resolve_unified_fix_diff(finding)
+    if not fix_diff:
+        return PatchVerificationOutcome(
+            finding_id=finding_id,
+            patch_status=PATCH_SKIPPED,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary_excerpt="No unified diff available in fix_diff or fix_code for red+blue verification",
+        )
+
+    prepared = _prepare_poc_script(finding.get("poc_script"))
+    if prepared is None:
+        return PatchVerificationOutcome(
+            finding_id=finding_id,
+            patch_status=PATCH_SKIPPED,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary_excerpt="No runnable Python or shell poc_script available for red+blue verification",
+        )
+    script_body, script_suffix, interpreter = prepared
+    language = "python" if script_suffix == ".py" else "shell"
+
+    source_root = Path(project_root)
+    if not source_root.is_dir():
+        return PatchVerificationOutcome(
+            finding_id=finding_id,
+            patch_status=PATCH_SKIPPED,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary_excerpt="Project root directory does not exist",
+            language=language,
+        )
+
+    clamped_timeout = max(1, min(MAX_TIMEOUT_SECONDS, int(timeout_seconds)))
+    with tempfile.TemporaryDirectory(prefix="shadowlens-v27-rb-") as tmp_root:
+        tmp_path = Path(tmp_root).resolve()
+        red_copy = tmp_path / "red"
+        blue_copy = tmp_path / "blue"
+        try:
+            _copy_repo_bounded(source_root, red_copy)
+            _copy_repo_bounded(source_root, blue_copy)
+        except (OSError, ValueError) as exc:
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_SKIPPED,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=f"Workspace copy skipped: {redact_secrets(str(exc))[:240]}",
+                language=language,
+            )
+
+        red_script = tmp_path / f"red_poc{script_suffix}"
+        blue_script = tmp_path / f"blue_poc{script_suffix}"
+        red_script.write_text(script_body + "\n", encoding="utf-8")
+        blue_script.write_text(script_body + "\n", encoding="utf-8")
+
+        # (a) Red phase: unpatched reproduction must succeed cleanly.
+        red_env = _scrubbed_script_env(red_copy, tmp_path)
+        red_timed_out, red_exit, red_stdout, red_stderr = _exec_red_blue_script(
+            [*interpreter, str(red_script)],
+            cwd=red_copy,
+            env=red_env,
+            timeout_seconds=clamped_timeout,
+            runner=runner,
+        )
+        red_combined = f"{red_stdout}\n{red_stderr}"
+        if red_timed_out:
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=f"Red phase timed out after {clamped_timeout}s",
+                language=language,
+            )
+        if red_exit != 0 or _SCRIPT_SYNTAX_ERROR_RE.search(red_combined):
+            excerpt = redact_secrets((red_stderr or red_stdout).strip())[:220]
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=False,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=(
+                    f"Red phase did not reproduce vulnerability (exit={red_exit})"
+                    + (f": {excerpt}" if excerpt else "")
+                )[:320],
+                language=language,
+            )
+        red_had_confirmed = "VULN_CONFIRMED" in red_combined
+        if "VULN_MITIGATED" in red_combined and not red_had_confirmed:
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=False,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt="Red phase reported VULN_MITIGATED before patch was applied",
+                language=language,
+            )
+
+        # (b) Apply unified diff cleanly on isolated blue copy + syntax check.
+        patch_file = tmp_path / "fix.patch"
+        applied, apply_msg = _validate_and_apply_git_patch(
+            blue_copy,
+            patch_file,
+            fix_diff,
+            timeout_seconds=clamped_timeout,
+            tmp_home=tmp_path,
+        )
+        if not applied:
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_APPLY_ERROR,
+                before_exploit_succeeded=True,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=redact_secrets(apply_msg)[:240],
+                language=language,
+            )
+
+        was_repaired = "(fuzzy:" in apply_msg or "(ignore-space-change)" in apply_msg
+        applied_diff_sha256 = hashlib.sha256(fix_diff.encode("utf-8")).hexdigest()
+        blue_env = _scrubbed_script_env(blue_copy, tmp_path)
+        syntax_ok, syntax_err = _check_patched_syntax(
+            blue_copy,
+            _collect_modified_rel_paths(fix_diff),
+            env=blue_env,
+            timeout_seconds=clamped_timeout,
+        )
+        if not syntax_ok:
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_FAILED,
+                before_exploit_succeeded=True,
+                after_exploit_blocked=None,
+                tests_passed=False,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=redact_secrets(syntax_err)[:320],
+                language=language,
+                applied_diff_sha256=applied_diff_sha256,
+                repaired=was_repaired,
+            )
+
+        # (c) Blue phase: re-run PoC script against patched copy.
+        blue_timed_out, blue_exit, blue_stdout, blue_stderr = _exec_red_blue_script(
+            [*interpreter, str(blue_script)],
+            cwd=blue_copy,
+            env=blue_env,
+            timeout_seconds=clamped_timeout,
+            runner=runner,
+        )
+        blue_combined = f"{blue_stdout}\n{blue_stderr}"
+        if blue_timed_out:
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=True,
+                after_exploit_blocked=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=f"Blue phase timed out after {clamped_timeout}s",
+                language=language,
+                applied_diff_sha256=applied_diff_sha256,
+                repaired=was_repaired,
+            )
+
+        explicit_mitigated = "VULN_MITIGATED" in blue_combined
+        marker_cleared = red_had_confirmed and ("VULN_CONFIRMED" not in blue_combined)
+        if blue_exit != 0 or explicit_mitigated or marker_cleared:
+            if (
+                blue_exit != 0
+                and not explicit_mitigated
+                and not marker_cleared
+                and _SCRIPT_SYNTAX_ERROR_RE.search(blue_combined)
+            ):
+                excerpt = redact_secrets((blue_stderr or blue_stdout).strip())[:220]
+                return PatchVerificationOutcome(
+                    finding_id=finding_id,
+                    patch_status=PATCH_FAILED,
+                    before_exploit_succeeded=True,
+                    after_exploit_blocked=None,
+                    tests_passed=False,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary_excerpt=f"Patched code hit syntax error during Blue phase: {excerpt}"[:320],
+                    language=language,
+                    applied_diff_sha256=applied_diff_sha256,
+                    repaired=was_repaired,
+                )
+            reason = (
+                f"Blue phase blocked exploit (exit={blue_exit})"
+                if blue_exit != 0
+                else (
+                    "Blue phase emitted VULN_MITIGATED"
+                    if explicit_mitigated
+                    else "Blue phase cleared VULN_CONFIRMED marker"
+                )
+            )
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_VERIFIED,
+                before_exploit_succeeded=True,
+                after_exploit_blocked=True,
+                tests_passed=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=f"{apply_msg}; syntax check passed; {reason}"[:320],
+                language=language,
+                applied_diff_sha256=applied_diff_sha256,
+                repaired=was_repaired,
+            )
+
+        excerpt = redact_secrets((blue_stdout or blue_stderr).strip())[:200]
+        return PatchVerificationOutcome(
+            finding_id=finding_id,
+            patch_status=PATCH_FAILED,
+            before_exploit_succeeded=True,
+            after_exploit_blocked=False,
+            tests_passed=None,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary_excerpt=(
+                f"{apply_msg}; PoC still reproduced vulnerability after patch"
+                + (f": {excerpt}" if excerpt else "")
+            )[:320],
+            language=language,
+            applied_diff_sha256=applied_diff_sha256,
+            repaired=was_repaired,
+        )
+
+
 def auto_verify_top_patches(
     findings: Sequence[Mapping[str, Any]],
     repo_root: Path,
     *,
     max_auto: int = 5,
     poc_runner_factory: Callable[[Mapping[str, Any]], Callable[..., bool]] | None = None,
+    allow_script_red_blue: bool = False,
     **kwargs: Any,
 ) -> dict[str, PatchVerificationOutcome]:
     """Verify patches for the top ``max_auto`` live-confirmed Critical/High/Medium findings with unified diffs.
 
     When ``poc_runner_factory`` is supplied (and no explicit ``poc_runner`` is passed in
     ``kwargs``), a per-finding runner is constructed via ``poc_runner_factory(finding)``.
+    When ``allow_script_red_blue=True`` and no HTTP ``poc_runner`` / ``poc_runner_factory``
+    is supplied, ``tier_b_script`` and ``tier_a_live_verified`` findings with both
+    ``fix_diff`` and a runnable Python/shell ``poc_script`` fall back to
+    :func:`verify_finding_patch_script_red_blue`.
     """
     if max_auto <= 0:
         return {}
+
+    has_http_transport = poc_runner_factory is not None or kwargs.get("poc_runner") is not None
+    use_script_fallback = bool(allow_script_red_blue and not has_http_transport)
+    eligible_tiers = (
+        _LIVE_CONFIRMED_TIERS | _SCRIPT_FALLBACK_TIERS
+        if use_script_fallback
+        else _LIVE_CONFIRMED_TIERS
+    )
 
     eligible: list[Mapping[str, Any]] = []
     for finding in findings:
@@ -1945,12 +2344,15 @@ def auto_verify_top_patches(
         sev = str(finding.get("severity") or "").strip().lower()
         critic_verdict = str(finding.get("critic_verdict") or "").strip().lower()
         if (
-            tier in _LIVE_CONFIRMED_TIERS
-            and sev in _TARGET_SEVERITIES
-            and critic_verdict != "rejected_fp"
-            and _resolve_unified_fix_diff(finding) is not None
+            tier not in eligible_tiers
+            or sev not in _TARGET_SEVERITIES
+            or critic_verdict == "rejected_fp"
+            or _resolve_unified_fix_diff(finding) is None
         ):
-            eligible.append(finding)
+            continue
+        if tier == "tier_b_script" and _prepare_poc_script(finding.get("poc_script")) is None:
+            continue
+        eligible.append(finding)
 
     eligible.sort(
         key=lambda f: (
@@ -1967,6 +2369,19 @@ def auto_verify_top_patches(
         fid = str(finding.get("finding_id") or finding.get("id") or "unknown")
         if fid in outcomes:
             continue
+        tier = str(finding.get("verification_tier") or "").strip().lower()
+        if (
+            use_script_fallback
+            and tier in _SCRIPT_FALLBACK_TIERS
+            and _prepare_poc_script(finding.get("poc_script")) is not None
+        ):
+            outcomes[fid] = verify_finding_patch_script_red_blue(
+                finding,
+                repo_root,
+                timeout_seconds=int(kwargs.get("timeout_seconds", 30)),
+                runner=kwargs.get("runner"),
+            )
+            continue
         call_kwargs = dict(kwargs)
         if poc_runner_factory is not None and call_kwargs.get("poc_runner") is None:
             call_kwargs["poc_runner"] = poc_runner_factory(finding)
@@ -1977,6 +2392,7 @@ def auto_verify_top_patches(
 __all__ = [
     "PATCH_APPLY_ERROR",
     "PATCH_FAILED",
+    "PATCH_INCONCLUSIVE",
     "PATCH_SKIPPED",
     "PATCH_STILL_VULNERABLE",
     "PATCH_TESTS_FAILED",
@@ -1984,5 +2400,6 @@ __all__ = [
     "PatchVerificationOutcome",
     "auto_verify_top_patches",
     "repair_patch_diff_once",
+    "verify_finding_patch_script_red_blue",
     "verify_single_finding_patch",
 ]
