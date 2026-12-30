@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import re
+import subprocess
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,6 +140,12 @@ async def test_shared_verifier_session_injects_context_promotes_and_cleans_up(
     class _FakeSandbox:
         async def exec(self, cmd: str, timeout: float = 15.0, **_kw: Any) -> dict[str, Any]:
             events.append(f"exec:{cmd[:20]}")
+            if "curl" in cmd and "127.0.0.1:18080/api/items" in cmd:
+                return {
+                    "exit_code": 0,
+                    "stdout": 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{"id":1}]',
+                    "stderr": "",
+                }
             return {"exit_code": 0, "stdout": "ok", "stderr": ""}
 
         async def close(self) -> None:
@@ -149,6 +156,7 @@ async def test_shared_verifier_session_injects_context_promotes_and_cleans_up(
         def __init__(self, sandbox: Any, spec: RunnableAppSpec) -> None:
             self.sandbox = sandbox
             self.spec = spec
+            self.session_id = "sess-v27-test01"
             self.ready = False
             self.error: str | None = None
             self.base_url = f"http://127.0.0.1:{spec.port}"
@@ -256,6 +264,14 @@ async def test_shared_verifier_session_injects_context_promotes_and_cleans_up(
     assert updated["verification_status"] == "live_confirmed"
     art = updated["verification_artifact"]
     assert art["shared_live_verified"] is True
+    assert art["shared_live_proof"] == {
+        "method": "GET",
+        "url": "http://127.0.0.1:18080/api/items",
+        "status_code": 200,
+        "response_excerpt": 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{"id":1}]',
+        "session_id": "sess-v27-test01",
+        "port": 18080,
+    }
     assert "curl" in art["curl_command"]
     assert "GET /api/items HTTP/1.1" in art["burp_request"]
     assert "HTTP/1.1 200" in art["burp_response"]
@@ -271,6 +287,84 @@ async def test_shared_verifier_session_injects_context_promotes_and_cleans_up(
 
 async def _async_none() -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_promote_shared_live_http_rejects_spoofed_output_without_matching_probe(
+    tmp_path: Path,
+) -> None:
+    orch = _make_orch(tmp_path, audit_domain="security")
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="app.py",
+        start_command="uvicorn app:app --host 127.0.0.1 --port 18080",
+        port=18080,
+    )
+    probe_calls: list[str] = []
+
+    class _ProbeSandbox:
+        def exec(self, cmd: str, timeout: float = 15.0, **_kw: Any) -> dict[str, Any]:
+            probe_calls.append(cmd)
+            return {
+                "exit_code": 0,
+                "stdout": "HTTP/1.1 404 Not Found\r\n\r\nnot found",
+                "stderr": "",
+            }
+
+    fake_app = SimpleNamespace(
+        sandbox=_ProbeSandbox(),
+        spec=spec,
+        session_id="sess-spoof-check",
+        base_url="http://127.0.0.1:18080",
+        ready=True,
+    )
+
+    spoof_wrong_port = CandidateFinding(
+        finding_id="f-spoof-port",
+        author_agent_id="h1",
+        title="Spoofed port prose",
+        vulnerability_type="broken_access_control",
+        cwe_id="CWE-862",
+        severity="high",
+        file_path="app.py",
+        line_start=1,
+        line_end=2,
+        critic_verdict="accepted",
+        verification_tier="tier_a_poc",
+        verification_status="confirmed",
+        poc_output="http://127.0.0.1:8000/x HTTP 200",
+    )
+    spoof_wrong_status = CandidateFinding(
+        finding_id="f-spoof-status",
+        author_agent_id="h1",
+        title="Spoofed status prose",
+        vulnerability_type="sql_injection",
+        cwe_id="CWE-89",
+        severity="high",
+        file_path="other.py",
+        line_start=20,
+        line_end=22,
+        critic_verdict="accepted",
+        verification_tier="tier_a_poc",
+        verification_status="confirmed",
+        poc_script="curl -sS 'http://127.0.0.1:18080/x'",
+        poc_output="HTTP/1.1 200 OK\r\n\r\nfake body",
+    )
+    await orch.board.add_finding(spoof_wrong_port)
+    await orch.board.add_finding(spoof_wrong_status)
+
+    assert await orch._promote_shared_live_http_finding("f-spoof-port", fake_app) is None  # type: ignore[arg-type]
+    assert probe_calls == []
+    stored_port = await orch.board.get_finding("f-spoof-port")
+    assert stored_port is not None and stored_port.verification_tier == "tier_a_poc"
+
+    assert await orch._promote_shared_live_http_finding("f-spoof-status", fake_app) is None  # type: ignore[arg-type]
+    assert len(probe_calls) == 1
+    assert "--noproxy" in probe_calls[0] and "--max-redirs" in probe_calls[0]
+    stored_status = await orch.board.get_finding("f-spoof-status")
+    assert stored_status is not None and stored_status.verification_tier == "tier_a_poc"
+    assert stored_status.verification_status == "confirmed"
 
 
 @pytest.mark.asyncio
@@ -328,8 +422,36 @@ async def test_shared_verifier_session_startup_failure_is_non_fatal_and_skipped_
 
 
 @pytest.mark.asyncio
-async def test_auto_red_blue_patch_verification_surfaces_in_all_reports(tmp_path: Path) -> None:
-    orch = _make_orch(tmp_path, audit_domain="security", use_sandbox=False)
+async def test_auto_red_blue_patch_verification_surfaces_in_all_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orch = _make_orch(tmp_path, audit_domain="security", use_sandbox=True)
+    real_auto_verify = orch_mod.auto_verify_top_patches
+
+    def _local_test_runner(
+        cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int
+    ) -> tuple[int, str, str]:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    captured_factory: dict[str, Any] = {}
+
+    def _auto_verify_with_runner(*args: Any, **kwargs: Any) -> Any:
+        captured_factory["docker_client_factory"] = kwargs.get("docker_client_factory")
+        kwargs["runner"] = _local_test_runner
+        return real_auto_verify(*args, **kwargs)
+
+    monkeypatch.setattr(orch_mod, "auto_verify_top_patches", _auto_verify_with_runner)
     repo = orch.root
     (repo / "calc.py").write_text(
         "def is_admin(token: str) -> bool:\n"
@@ -404,8 +526,9 @@ async def test_auto_red_blue_patch_verification_surfaces_in_all_reports(tmp_path
     await orch.board.add_finding(f_verified)
     await orch.board.add_finding(f_failed)
 
-    # No live_verification staging configured; Red+Blue fallback runs automatically.
+    # No live_verification staging configured; Red+Blue fallback runs via isolated runner factory.
     await orch._run_auto_patch_verification()
+    assert captured_factory["docker_client_factory"] is orch_mod.create_docker_client
     pv = orch.repo_stats["patch_verification"]
     assert pv["f-rb-ok"]["patch_status"] == "patch_verified"
     assert pv["f-rb-fail"]["patch_status"] == "patch_failed"
@@ -510,3 +633,37 @@ async def test_auto_red_blue_patch_verification_surfaces_in_all_reports(tmp_path
         assert "# Verified patches: 1 | Unverified patches: 1" in patch_in_zip
         assert "# Finding: f-rb-ok | Patch Status: verified (patch_verified)" in patch_in_zip
         assert "# Finding: f-rb-fail | Patch Status: unverified (patch_failed)" in patch_in_zip
+
+
+@pytest.mark.asyncio
+async def test_auto_red_blue_skipped_without_host_exec_when_sandbox_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orch = _make_orch(tmp_path, audit_domain="security", use_sandbox=False)
+    (orch.root / "calc.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+    cand = CandidateFinding(
+        finding_id="f-no-sb",
+        author_agent_id="h1",
+        title="Needs sandbox",
+        vulnerability_type="broken_access_control",
+        cwe_id="CWE-287",
+        severity="high",
+        file_path="calc.py",
+        line_start=1,
+        line_end=2,
+        critic_verdict="accepted",
+        verification_tier="tier_b_script",
+        fix_diff=(
+            "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def ok():\n-    return True\n+    return False\n"
+        ),
+        poc_script="print('VULN_CONFIRMED')\n",
+    )
+    await orch.board.add_finding(cand)
+
+    def _forbid_call(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("auto_verify_top_patches must not run when sandbox is disabled")
+
+    monkeypatch.setattr(orch_mod, "auto_verify_top_patches", _forbid_call)
+    await orch._run_auto_patch_verification()
+    assert "patch_verification" not in orch.repo_stats

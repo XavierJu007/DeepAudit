@@ -7,6 +7,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import statistics
 import urllib.parse
 from collections import defaultdict
@@ -163,6 +164,7 @@ from ..sandbox import (
     SandboxSpec,
     detect_stack_blueprint,
 )
+from ..sandbox.client import create_docker_client
 from ..sast import BaselineSastRunner, CustomRuleRunner
 from ..sast.local_fallback import is_host_sast_fallback_enabled, run_host_static_fallback
 from ..second_order_bridge import build_second_order_bridges
@@ -322,7 +324,9 @@ class _LoopBoundSandboxProxy:
         return result
 
 
-_SHARED_HTTP_STATUS_RE = re.compile(r"\bHTTP/1\.[01]\s+([1-5]\d{2})\b")
+_SHARED_HTTP_STATUS_RE = re.compile(r"\bHTTP/(?:1\.[01]|2(?:\.0)?)\s+([1-5]\d{2})\b")
+_SHARED_RESPONSE_STATUS_LINE_RE = re.compile(r"^HTTP/(?:1\.[01]|2(?:\.0)?)\s+([1-5]\d{2})\b")
+_SHARED_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 _SHARED_JSON_STATUS_RE = re.compile(r'"status(?:_code)?"\s*:\s*([1-5]\d{2})\b')
 _SHARED_CURL_METHOD_RE = re.compile(
     r"(?:-X|--request)\s+['\"]?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]?",
@@ -4846,6 +4850,12 @@ class AuditOrchestrator:
     ) -> dict | None:
         if not shared_app.ready:
             return None
+        sandbox = getattr(shared_app, "sandbox", None) or getattr(shared_app, "_sandbox", None)
+        if isinstance(sandbox, _LoopBoundSandboxProxy):
+            sandbox = sandbox._sandbox
+        exec_fn = getattr(sandbox, "exec", None)
+        if not callable(exec_fn):
+            return None
         cand = await self.board.get_finding(finding_id)
         if cand is None:
             return None
@@ -4856,23 +4866,24 @@ class AuditOrchestrator:
             return None
         poc_script = (cand.poc_script or "").strip()
         combined = f"{poc_script}\n{poc_output}"
-        port = shared_app.spec.port
+        port = int(shared_app.spec.port)
+        parsed_base = urllib.parse.urlsplit(shared_app.base_url)
         allowed_bases = (
             shared_app.base_url,
             f"http://127.0.0.1:{port}",
             f"http://localhost:{port}",
         )
-        if not any(prefix in combined for prefix in (*allowed_bases, f"127.0.0.1:{port}", f"localhost:{port}")):
+        if not any(
+            prefix in combined for prefix in (*allowed_bases, f"127.0.0.1:{port}", f"localhost:{port}")
+        ):
             return None
         status_match = _SHARED_HTTP_STATUS_RE.search(poc_output) or _SHARED_JSON_STATUS_RE.search(
             poc_output
         )
         if status_match is None:
             return None
-        status_code = int(status_match.group(1))
-        url_re = re.compile(
-            rf"https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*"
-        )
+        expected_status = int(status_match.group(1))
+        url_re = re.compile(rf"https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*")
         method = "GET"
         url: str | None = None
         headers: dict[str, str] = {}
@@ -4899,21 +4910,98 @@ class AuditOrchestrator:
             if req_match is not None:
                 method = req_match.group(1).upper()
                 target = req_match.group(2)
-                url = target if target.startswith("http") else f"{shared_app.base_url}{target if target.startswith('/') else '/' + target}"
-        if not url:
+                url = (
+                    target
+                    if target.startswith("http")
+                    else f"{shared_app.base_url}{target if target.startswith('/') else '/' + target}"
+                )
+        if not url or method not in _SHARED_ALLOWED_METHODS:
             return None
+
+        parsed_url = urllib.parse.urlsplit(url)
+        if (
+            parsed_url.scheme != parsed_base.scheme
+            or (parsed_url.hostname or "").lower() not in {"127.0.0.1", "localhost"}
+            or parsed_url.port != port
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+        ):
+            return None
+        request_target = (parsed_url.path or "/") + (
+            f"?{parsed_url.query}" if parsed_url.query else ""
+        )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in request_target):
+            return None
+        probe_url = f"http://127.0.0.1:{port}{request_target}"
+
+        probe_parts = [
+            "curl",
+            "-sS",
+            "-i",
+            "--max-time",
+            "5",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=http",
+            "--max-redirs",
+            "0",
+            "-X",
+            method,
+        ]
+        for hk, hv in headers.items():
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in f"{hk}{hv}"):
+                continue
+            probe_parts.extend(["-H", f"{hk}: {hv}"])
+        if body is not None:
+            probe_parts.extend(["--data-raw", body])
+        probe_parts.append(probe_url)
+        probe_cmd = " ".join(shlex.quote(part) for part in probe_parts)
+        try:
+            raw_probe = exec_fn(probe_cmd, timeout=8.0)
+            if inspect.isawaitable(raw_probe):
+                raw_probe = await raw_probe
+        except Exception:
+            return None
+        if isinstance(raw_probe, Mapping):
+            probe_exit = int(raw_probe.get("exit_code", -1))
+            probe_stdout = str(raw_probe.get("stdout") or "")
+        elif isinstance(raw_probe, tuple) and len(raw_probe) == 3:
+            probe_exit = int(raw_probe[0])
+            probe_stdout = str(raw_probe[1] or "")
+        else:
+            probe_exit = int(getattr(raw_probe, "exit_code", -1))
+            probe_stdout = str(getattr(raw_probe, "stdout", "") or "")
+        if probe_exit != 0 or not probe_stdout.strip():
+            return None
+        observed_match = _SHARED_RESPONSE_STATUS_LINE_RE.match(probe_stdout.lstrip())
+        if observed_match is None:
+            return None
+        observed_status = int(observed_match.group(1))
+        if observed_status != expected_status:
+            return None
+
+        response_excerpt = redact_secrets(probe_stdout)[:1200]
         evidence = build_burp_and_curl_evidence(
             method,
-            url,
+            probe_url,
             headers=headers or None,
             body=body,
-            status_code=status_code,
-            response_excerpt=poc_output[:1200],
+            status_code=observed_status,
+            response_excerpt=response_excerpt,
         )
         artifact = dict(cand.verification_artifact) if isinstance(cand.verification_artifact, dict) else {}
         artifact.update(evidence)
         artifact["shared_target_url"] = shared_app.base_url
         artifact["shared_live_verified"] = True
+        artifact["shared_live_proof"] = {
+            "method": method,
+            "url": redact_secrets(probe_url),
+            "status_code": observed_status,
+            "response_excerpt": response_excerpt,
+            "session_id": getattr(shared_app, "session_id", None),
+            "port": port,
+        }
         cand.verification_artifact = artifact
         cand.verification_tier = "tier_a_live_verified"
         cand.verification_status = "live_confirmed"
@@ -7312,6 +7400,11 @@ class AuditOrchestrator:
         ]
         if not script_eligible:
             return
+        if not (
+            getattr(self.config, "use_sandbox", False)
+            and getattr(self.config, "verification_level", "") == "sandbox"
+        ):
+            return
         try:
             outcomes = await asyncio.to_thread(
                 auto_verify_top_patches,
@@ -7319,6 +7412,7 @@ class AuditOrchestrator:
                 self.root,
                 max_auto=3,
                 allow_script_red_blue=True,
+                docker_client_factory=create_docker_client,
             )
         except Exception as exc:
             await self._warn(redact_secrets(f"Red+Blue patch verification skipped: {exc}"))

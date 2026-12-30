@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import logging
 import os
 import re
+import secrets
 import shlex
 import time
 import urllib.parse
@@ -16,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from app.utils.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LIVE_APP_PORT = 18080
 DEFAULT_LOG_PATH = "/tmp/sl_live_app.log"
@@ -490,6 +494,40 @@ def _unpack_exec_result(raw: Any) -> tuple[int, str, str]:
     )
 
 
+def _pid_cmdline_tokens(spec: RunnableAppSpec) -> tuple[str, str]:
+    """Return ``(port_marker, target_marker)`` for verifying PID ownership."""
+    port_marker = str(int(spec.port))
+    try:
+        tokens = shlex.split(spec.start_command)
+    except ValueError:
+        tokens = spec.start_command.split()
+    skip_next = False
+    candidates: list[str] = []
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in {"--host", "--port", "--app-dir"}:
+            skip_next = True
+            continue
+        if tok.startswith("-") or "=" in tok:
+            continue
+        candidates.append(tok)
+    target = ""
+    if len(candidates) >= 2:
+        if candidates[0] == "flask" and candidates[-1] == "run":
+            target = candidates[1]
+        elif candidates[0] == "go" and candidates[1] == "run":
+            target = "go run"
+        else:
+            target = candidates[-1]
+    elif candidates:
+        target = candidates[0]
+    if not target:
+        target = spec.entrypoint or spec.framework
+    return port_marker, target
+
+
 class SharedVerifierAppSession:
     """Launch and health-check a single shared loopback HTTP app instance inside a sandbox."""
 
@@ -501,17 +539,18 @@ class SharedVerifierAppSession:
         max_poll_attempts: int = 20,
         poll_interval_seconds: float = 0.25,
         exec_timeout_seconds: float = 15.0,
-        log_path: str = DEFAULT_LOG_PATH,
-        pid_path: str = DEFAULT_PID_PATH,
+        log_path: str | None = None,
+        pid_path: str | None = None,
         workdir: str | None = None,
     ) -> None:
         self._sandbox = sandbox
         self.spec = spec
+        self.session_id: str = secrets.token_hex(8)
         self._max_poll_attempts = max(1, int(max_poll_attempts))
         self._poll_interval_seconds = max(0.0, float(poll_interval_seconds))
         self._exec_timeout_seconds = max(1.0, float(exec_timeout_seconds))
-        self._log_path = log_path
-        self._pid_path = pid_path
+        self._log_path = log_path if log_path is not None else f"/tmp/sl_live_app_{self.session_id}.log"
+        self._pid_path = pid_path if pid_path is not None else f"/tmp/sl_live_app_{self.session_id}.pid"
         self._workdir = workdir
 
         self.pid: int | None = None
@@ -539,7 +578,7 @@ class SharedVerifierAppSession:
         q_log = shlex.quote(self._log_path)
         try:
             exit_code, stdout, stderr = self._exec(
-                f"if [ -f {q_log} ]; then tail -n 40 {q_log}; fi",
+                f"if [ -L {q_log} ]; then exit 2; fi; if [ -f {q_log} ]; then tail -n 40 {q_log}; fi",
                 timeout=min(5.0, self._exec_timeout_seconds),
             )
             if exit_code == 0:
@@ -598,11 +637,15 @@ class SharedVerifierAppSession:
         q_log = shlex.quote(self._log_path)
         q_pid = shlex.quote(self._pid_path)
         q_start = shlex.quote(self.spec.start_command)
+        q_token = shlex.quote(self.session_id)
         cd_prefix = f"cd {shlex.quote(self._workdir)} || exit 1; " if self._workdir else ""
         launch_cmd = (
-            f"{cd_prefix}rm -f {q_pid} {q_log}; "
-            f"HOST=127.0.0.1 PORT={int(self.spec.port)} "
-            f"nohup sh -c {q_start} > {q_log} 2>&1 < /dev/null & "
+            f"{cd_prefix}"
+            f"if [ -L {q_pid} ] || [ -L {q_log} ]; then echo __SL_SYMLINK__ >&2; exit 2; fi; "
+            f"rm -f {q_pid} {q_log}; "
+            f"(umask 077; set -C; : > {q_log}; : > {q_pid}) || exit 2; "
+            f"HOST=127.0.0.1 PORT={int(self.spec.port)} SL_SESSION_TOKEN={q_token} "
+            f"nohup sh -c {q_start} >> {q_log} 2>&1 < /dev/null & "
             f"echo $! > {q_pid}; cat {q_pid}"
         )
 
@@ -613,6 +656,10 @@ class SharedVerifierAppSession:
             return False
 
         if exit_code != 0:
+            if "__SL_SYMLINK__" in stderr:
+                self.error = "Refused symlink at session PID/log path"
+                logger.warning("SharedVerifierAppSession[%s]: refused symlink on start", self.session_id)
+                return False
             self.startup_log_tail = self._read_log_tail()
             detail = redact_secrets((stderr or stdout).strip())[:200]
             self.error = f"App launch exited with {exit_code}: {detail or 'unknown error'}"
@@ -664,21 +711,46 @@ class SharedVerifierAppSession:
         return False
 
     def stop(self) -> None:
-        """Stop the background app PID and remove its PID file (idempotent, never raises)."""
+        """Verify session PID ownership and stop the app safely (idempotent, never raises)."""
         q_pid = shlex.quote(self._pid_path)
-        fallback_pid = str(self.pid) if self.pid is not None else ""
+        q_fallback_pid = shlex.quote(str(self.pid) if self.pid is not None else "")
+        q_token_env = shlex.quote(f"SL_SESSION_TOKEN={self.session_id}")
+        port_marker, target_marker = _pid_cmdline_tokens(self.spec)
+        q_port_marker = shlex.quote(port_marker)
+        q_target_marker = shlex.quote(target_marker)
         kill_cmd = (
-            f"if [ -f {q_pid} ]; then "
-            f'pid=$(cat {q_pid} 2>/dev/null); '
-            f'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; '
-            f'sleep 0.1; kill -KILL "$pid" 2>/dev/null || true; fi; '
-            f"rm -f {q_pid}; "
-            f"elif [ -n {shlex.quote(fallback_pid)} ]; then "
-            f"kill -TERM {shlex.quote(fallback_pid)} 2>/dev/null || true; "
-            f"fi"
+            f"if [ -L {q_pid} ]; then echo __SL_SYMLINK__ >&2; exit 0; fi; "
+            f'pid=""; '
+            f"if [ -f {q_pid} ]; then pid=$(cat {q_pid} 2>/dev/null || true); "
+            f"elif [ -n {q_fallback_pid} ]; then pid={q_fallback_pid}; fi; "
+            f'case "$pid" in ""|*[!0-9]*) if [ ! -L {q_pid} ]; then rm -f {q_pid}; fi; exit 0 ;; esac; '
+            f"owner_ok=0; "
+            f'if [ -r "/proc/$pid/environ" ] && tr \'\\0\' \'\\n\' < "/proc/$pid/environ" 2>/dev/null '
+            f"| grep -Fqx -- {q_token_env}; then owner_ok=1; fi; "
+            f'if [ "$owner_ok" -eq 0 ]; then '
+            f'cmdline=""; '
+            f'if [ -r "/proc/$pid/cmdline" ]; then cmdline=$(tr \'\\0\' \' \' < "/proc/$pid/cmdline" 2>/dev/null || true); '
+            f"elif command -v ps >/dev/null 2>&1; then cmdline=$(ps -p \"$pid\" -o args= 2>/dev/null || true); fi; "
+            f'if [ -n "$cmdline" ] && printf \'%s\\n\' "$cmdline" | grep -Fq -- {q_port_marker} '
+            f'&& printf \'%s\\n\' "$cmdline" | grep -Fq -- {q_target_marker}; then owner_ok=1; fi; '
+            f"fi; "
+            f'if [ "$owner_ok" -eq 1 ]; then '
+            f'kill -TERM "$pid" 2>/dev/null || true; sleep 0.1; kill -KILL "$pid" 2>/dev/null || true; '
+            f'else echo "__SL_PID_MISMATCH__:$pid" >&2; fi; '
+            f"if [ ! -L {q_pid} ]; then rm -f {q_pid}; fi"
         )
         try:
-            self._exec(kill_cmd, timeout=min(5.0, self._exec_timeout_seconds))
+            _exit_code, _stdout, stderr = self._exec(
+                kill_cmd, timeout=min(5.0, self._exec_timeout_seconds)
+            )
+            if "__SL_SYMLINK__" in stderr:
+                logger.warning("SharedVerifierAppSession[%s]: refused symlink on stop", self.session_id)
+            elif "__SL_PID_MISMATCH__" in stderr:
+                logger.warning(
+                    "SharedVerifierAppSession[%s]: skipped kill due to PID ownership mismatch (%s)",
+                    self.session_id,
+                    redact_secrets(stderr.strip())[:160],
+                )
         except Exception:
             pass
         finally:
