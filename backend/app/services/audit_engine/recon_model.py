@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from .audit_domain import domain_includes, normalize_audit_domain
 from .business_logic_analyzer import analyze_business_logic_anomalies
 from .grounding import RepoSymbolIndex, _is_test_or_dead_path, _line_is_entrypoint
 from .intelligence._detection import TEST_PATH
@@ -1003,6 +1004,63 @@ def _build_baseline_project_map(
     }
 
 
+def _filter_hotspot_payload(
+    payload: dict[str, Any],
+    root: Path,
+    target_set: set[str] | None,
+    exclude_tuple: tuple[str, ...],
+) -> dict[str, Any]:
+    if not payload or (target_set is None and not exclude_tuple):
+        return payload
+    out = dict(payload)
+    raw_hotspots = payload.get("hotspots")
+    if isinstance(raw_hotspots, dict):
+        filtered_hotspots: dict[str, float] = {}
+        for raw_path, score in raw_hotspots.items():
+            rel = _safe_rel(raw_path, root)
+            if rel and _in_scope(rel, target_set, exclude_tuple):
+                filtered_hotspots[rel] = score
+        out["hotspots"] = dict(
+            sorted(filtered_hotspots.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+        )
+    raw_findings = payload.get("findings")
+    if isinstance(raw_findings, list):
+        out["findings"] = [
+            item
+            for item in raw_findings
+            if isinstance(item, dict)
+            and (rel := _safe_rel(item.get("file_path"), root))
+            and _in_scope(rel, target_set, exclude_tuple)
+        ]
+    return out
+
+
+def _run_quality_analyzer(root: Path, *, max_files: int) -> dict[str, Any]:
+    try:
+        from .quality_analyzer import analyze_code_quality
+    except ModuleNotFoundError as exc:
+        expected = f"{__package__}.quality_analyzer" if __package__ else "quality_analyzer"
+        if exc.name not in {expected, "quality_analyzer"}:
+            raise
+        return {}
+    result = analyze_code_quality(root, max_files=max_files)
+    return result if isinstance(result, dict) else {}
+
+
+def _run_performance_analyzer(root: Path, *, max_files: int) -> dict[str, Any]:
+    try:
+        from .performance_analyzer import analyze_performance_hotspots
+    except ModuleNotFoundError as exc:
+        expected = (
+            f"{__package__}.performance_analyzer" if __package__ else "performance_analyzer"
+        )
+        if exc.name not in {expected, "performance_analyzer"}:
+            raise
+        return {}
+    result = analyze_performance_hotspots(root, max_files=max_files)
+    return result if isinstance(result, dict) else {}
+
+
 def build_recon_model(
     project_root: Path,
     *,
@@ -1013,6 +1071,7 @@ def build_recon_model(
     route_matrix: dict[str, Any] | None = None,
     store: Any | None = None,
     max_files: int = 500,
+    audit_domain: str = "security",
 ) -> dict[str, Any]:
     """Build a bounded, host-path-free Phase 0 reconnaissance model."""
     from .vuln_db import (
@@ -1306,7 +1365,7 @@ def build_recon_model(
         root=root,
     )
 
-    return {
+    result: dict[str, Any] = {
         "generated_at": datetime.now(UTC).isoformat(),
         "languages": languages,
         "frameworks": frameworks,
@@ -1341,6 +1400,23 @@ def build_recon_model(
         "scan_breakdown": scan_breakdown,
         "baseline_project_map": baseline_project_map,
     }
+
+    domain = normalize_audit_domain(audit_domain, "security")
+    if domain_includes(domain, "quality"):
+        result["quality_hotspots"] = _filter_hotspot_payload(
+            _run_quality_analyzer(root, max_files=max_files),
+            root,
+            target_set,
+            exclude_tuple,
+        )
+    if domain_includes(domain, "performance"):
+        result["performance_hotspots"] = _filter_hotspot_payload(
+            _run_performance_analyzer(root, max_files=max_files),
+            root,
+            target_set,
+            exclude_tuple,
+        )
+    return result
 
 
 def _prioritize_for_targets(
@@ -1525,6 +1601,63 @@ def format_recon_prompt_context(
                 f"- [{str(item.get('severity', '')).upper()}] {item.get('file_path')}:{item.get('line')} "
                 f"{item.get('kind')}"
             )
+
+    def _append_hotspot_section(
+        heading: str,
+        payload: Any,
+        metric_keys: tuple[tuple[str, str], ...],
+    ) -> None:
+        if not isinstance(payload, dict) or not payload:
+            return
+        hotspots_raw = payload.get("hotspots")
+        metrics = payload.get("metrics_summary") if isinstance(payload.get("metrics_summary"), dict) else {}
+        hotspots_list = [
+            (str(path), float(score))
+            for path, score in (hotspots_raw.items() if isinstance(hotspots_raw, dict) else ())
+        ]
+        if not hotspots_list and not metrics:
+            return
+        hotspots_list.sort(key=lambda kv: (-kv[1], kv[0]))
+        if targets:
+            matched = [pair for pair in hotspots_list if pair[0] in targets]
+            selected = matched[:10] if matched else hotspots_list[:3]
+        else:
+            selected = hotspots_list[:10]
+        lines.append(f"\n### {heading}")
+        metric_parts = [
+            f"{label}: {metrics[key]}"
+            for key, label in metric_keys
+            if key in metrics and metrics[key] is not None
+        ]
+        if metric_parts:
+            lines.append(", ".join(metric_parts))
+        for path, score in selected:
+            lines.append(f"- {path} (score {score:.1f})")
+
+    _append_hotspot_section(
+        "Code Quality Hotspots",
+        recon_model.get("quality_hotspots"),
+        (
+            ("files_scanned", "Files"),
+            ("total_findings", "Findings"),
+            ("max_cyclomatic_complexity", "Max CC"),
+            ("max_cognitive_complexity", "Max CogC"),
+            ("clone_cluster_count", "Clones"),
+            ("circular_dependency_count", "Cycles"),
+        ),
+    )
+    _append_hotspot_section(
+        "Performance Hotspots",
+        recon_model.get("performance_hotspots"),
+        (
+            ("files_scanned", "Files"),
+            ("total_findings", "Findings"),
+            ("n_plus_one_count", "N+1"),
+            ("blocking_async_count", "Blocking async"),
+            ("redos_count", "ReDoS"),
+            ("quadratic_count", "O(N^2)"),
+        ),
+    )
 
     text = "\n".join(lines).strip()
     if len(text) <= max_chars:

@@ -238,6 +238,7 @@ class HardGateValidator:
     ) -> tuple[bool, list[str], dict[int, _Match]]:
         from ..grounding import anchor_finding_to_disk
 
+        is_non_security = finding.issue_domain in {"quality", "performance"}
         errors: list[str] = []
         repairs: dict[int, _Match] = {}
         files: dict[Path, _Source] = {}
@@ -259,12 +260,28 @@ class HardGateValidator:
                 raise ValueError(f"line range {start}..{end} is outside 1..{total} in {name}")
             return resolved
 
+        effective_end = (
+            finding.line_start
+            if is_non_security and finding.line_end is None
+            else finding.line_end
+        )
         primary = None
         try:
-            primary = location(finding.file_path, finding.line_start, finding.line_end)
+            primary = location(finding.file_path, finding.line_start, effective_end)
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(f"Primary location: {exc}")
-        if not finding.evidence_chain:
+        if is_non_security:
+            if not (finding.summary or "").strip():
+                errors.append(
+                    f"Summary/diagnosis is required for {finding.issue_domain} findings"
+                )
+            if not (
+                (finding.remediation_guide or "").strip() or (finding.fix_diff or "").strip()
+            ):
+                errors.append(
+                    f"Concrete remediation_guide or fix_diff is required for {finding.issue_domain} findings"
+                )
+        elif not finding.evidence_chain:
             errors.append("Evidence chain is empty")
         primary_covered = False
         for step in finding.evidence_chain:
@@ -288,7 +305,9 @@ class HardGateValidator:
                 continue
             if (
                 path == primary
-                and matched.line_start <= finding.line_end
+                and effective_end is not None
+                and finding.line_start is not None
+                and matched.line_start <= effective_end
                 and matched.line_end >= finding.line_start
             ):
                 primary_covered = True
@@ -304,7 +323,7 @@ class HardGateValidator:
                 errors.append(
                     f"{label}: symbol {step.symbol!r} does not match the located evidence"
                 )
-        if primary and finding.evidence_chain and not primary_covered:
+        if not is_non_security and primary and finding.evidence_chain and not primary_covered:
             errors.append("Primary location is not covered by an evidence step")
         if primary is not None:
             rel_primary = primary.relative_to(self.project_root).as_posix()
@@ -312,7 +331,7 @@ class HardGateValidator:
                 self.project_root,
                 rel_primary,
                 finding.line_start,
-                finding.line_end,
+                effective_end,
                 code_snippet=None,
                 symbol_name=finding.symbol_name,
                 context_lines=5,
@@ -326,7 +345,7 @@ class HardGateValidator:
         else:
             finding.code_context = None
             finding.grounding_status = "ungrounded"
-        if self.framework_truth is not None:
+        if not is_non_security and self.framework_truth is not None:
             expected_mod = (
                 f"{__package__.rsplit('.', 1)[0]}.framework_truth"
                 if __package__ and "." in __package__

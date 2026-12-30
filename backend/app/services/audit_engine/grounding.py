@@ -1729,6 +1729,7 @@ def evaluate_balanced_fp_gate(
     sev = (severity or "medium").strip().lower()
     kind = (issue_type or "security").strip().lower()
     is_security = kind == "security"
+    is_domain_non_security = kind in {"quality", "performance"}
     evidence = [item.strip() for item in (counter_evidence or []) if item and item.strip()]
     notes: list[str] = []
 
@@ -1774,11 +1775,8 @@ def evaluate_balanced_fp_gate(
                     evidence.append(formatted)
 
     is_test_or_dead = bool(is_security and cross_file_ctx and cross_file_ctx.is_test_or_dead_file)
-    if (
-        reachability == "unreachable_or_guarded"
-        or critic_verdict == "rejected_fp"
-        or is_test_or_dead
-    ):
+    unreachable_blocks = not is_domain_non_security and reachability == "unreachable_or_guarded"
+    if unreachable_blocks or critic_verdict == "rejected_fp" or is_test_or_dead:
         if is_test_or_dead:
             notes.append(
                 f"安全发现位于测试/死代码/fixture 路径 ({file_path})"
@@ -1792,7 +1790,7 @@ def evaluate_balanced_fp_gate(
             )
             if not any(file_path in item for item in evidence):
                 evidence.append(marker)
-        if reachability == "unreachable_or_guarded":
+        if unreachable_blocks:
             notes.append(
                 "可达性标记为 unreachable_or_guarded"
                 if zh
@@ -1818,6 +1816,18 @@ def evaluate_balanced_fp_gate(
         )
 
     if not is_security:
+        if is_domain_non_security and grounding_status == "ungrounded":
+            notes.append(
+                "无法将该发现锚定到磁盘源码行"
+                if zh
+                else "finding could not be grounded to disk source lines"
+            )
+            return FPDecision(
+                verdict="needs_review",
+                severity=sev,
+                counter_evidence=evidence,
+                notes=notes,
+            )
         return FPDecision(
             verdict="accepted",
             severity=sev,

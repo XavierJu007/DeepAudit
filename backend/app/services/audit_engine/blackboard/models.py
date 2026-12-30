@@ -2,6 +2,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..audit_domain import IssueDomain
+
 
 class EvidenceStep(BaseModel):
     step: int
@@ -101,6 +103,8 @@ class CandidateFinding(BaseModel):
     author_agent_id: str
     title: str
     vulnerability_type: str
+    issue_domain: IssueDomain = "security"
+    domain_metrics: dict[str, Any] | None = None
     cwe_id: str | None = None
     severity: str
     original_severity: str | None = None

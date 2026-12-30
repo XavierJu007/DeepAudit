@@ -8,6 +8,7 @@ from posixpath import commonpath
 from sys import maxsize
 from uuid import NAMESPACE_URL, uuid5
 
+from ..audit_domain import domain_includes, normalize_audit_domain
 from ..blackboard import AuditSlice, SastSignal
 from ..intelligence import CodeIndex
 from ..intelligence._detection import TEST_PATH
@@ -192,9 +193,46 @@ def _coalesce(slices: list[AuditSlice], *, mixed: bool = False) -> list[AuditSli
     return result
 
 
+_HOTSPOT_P0_THRESHOLD = 60.0
+_MAX_HOTSPOT_P0_PER_DOMAIN = 10
+
+
+def _add_hotspot_priorities(
+    section: object,
+    p0_files: set[str],
+    p1_files: set[str],
+    norm,
+) -> None:
+    if not isinstance(section, dict):
+        return
+    raw_hotspots = section.get("hotspots")
+    if not isinstance(raw_hotspots, dict):
+        return
+    ranked: list[tuple[float, str]] = []
+    for raw_path, raw_score in raw_hotspots.items():
+        try:
+            score = float(raw_score)
+        except (TypeError, ValueError):
+            continue
+        if score <= 0:
+            continue
+        if path := norm(raw_path):
+            ranked.append((score, path))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    p0_added = 0
+    for score, path in ranked:
+        if score >= _HOTSPOT_P0_THRESHOLD and p0_added < _MAX_HOTSPOT_P0_PER_DOMAIN:
+            p0_files.add(path)
+            p0_added += 1
+        else:
+            p1_files.add(path)
+
+
 def _recon_priorities(
     recon_model: dict | None,
     valid_files: set[str],
+    *,
+    audit_domain: str = "security",
 ) -> tuple[set[str], set[str], dict[str, list[str]]]:
     """Extract P0/P1 file sets and entrypoint hints from a Phase 0 recon model."""
     p0_files: set[str] = set()
@@ -234,6 +272,10 @@ def _recon_priorities(
             line = int(item.get("line") or 1)
             symbol = str(item.get("symbol") or "").strip()
             ep_hints[path].append(f"{path}:{line} {symbol}".strip())
+    if domain_includes(audit_domain, "quality"):
+        _add_hotspot_priorities(recon_model.get("quality_hotspots"), p0_files, p1_files, _norm)
+    if domain_includes(audit_domain, "performance"):
+        _add_hotspot_priorities(recon_model.get("performance_hotspots"), p0_files, p1_files, _norm)
     p1_files.difference_update(p0_files)
     return p0_files, p1_files, ep_hints
 
@@ -256,7 +298,13 @@ def _boost_rank(rank: str, files: Iterable[str], p0_files: set[str], p1_files: s
 
 
 class RiskWeightedSlicer:
-    def __init__(self, audit_profile: str = "deep", *, max_slices: int | None = None):
+    def __init__(
+        self,
+        audit_profile: str = "deep",
+        *,
+        max_slices: int | None = None,
+        audit_domain: str = "security",
+    ):
         if max_slices is not None and max_slices < 0:
             raise ValueError("max_slices must be non-negative")
         self.audit_profile = (
@@ -265,6 +313,7 @@ class RiskWeightedSlicer:
             else "deep"
         )
         self.cap = max_slices
+        self.audit_domain = normalize_audit_domain(audit_domain, "security")
 
     def plan(
         self,
@@ -281,6 +330,7 @@ class RiskWeightedSlicer:
         second_order_seeds: Iterable[dict] = (),
         business_logic_seeds: Iterable[dict] = (),
         fullstack_seeds: Iterable[dict] = (),
+        audit_domain: str | None = None,
     ) -> list[AuditSlice]:
         second_order_seed_list = list(second_order_seeds or ())
         business_logic_seed_list = list(business_logic_seeds or ())
@@ -419,8 +469,15 @@ class RiskWeightedSlicer:
                     continue
                 if resolved.is_relative_to(root_resolved) and resolved.is_file():
                     valid_recon_files.add(norm)
+        effective_domain = (
+            normalize_audit_domain(audit_domain, self.audit_domain)
+            if audit_domain is not None
+            else self.audit_domain
+        )
         recon_p0, recon_p1, recon_hints = _recon_priorities(
-            recon_model, valid_recon_files if recon_model is not None else indexed
+            recon_model,
+            valid_recon_files if recon_model is not None else indexed,
+            audit_domain=effective_domain,
         )
         p0_boost_files = recon_p0 | truth_files | truth_signal_p0_files
         p1_boost_files = recon_p1 | truth_signal_p1_files
