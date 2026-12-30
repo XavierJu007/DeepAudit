@@ -1066,6 +1066,206 @@ def _detect_horizontal_idor(
     return False, None
 
 
+_CONFIRMED_AUTHZ_VERDICTS: frozenset[str] = frozenset(
+    {
+        "confirmed_unauth_exposure",
+        "confirmed_vertical_privesc",
+        "confirmed_horizontal_idor",
+        "confirmed_bypass",
+        "confirmed_idor",
+        "unauth_leak",
+    }
+)
+_ROUTE_TOKEN_RE = re.compile(r"/[A-Za-z0-9._~:/{}-]+")
+
+
+def _body_sha256(body_preview: str) -> str:
+    if not body_preview:
+        return ""
+    return hashlib.sha256(body_preview.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _build_direct_pass_evidence(
+    *,
+    verdict: str,
+    method: str,
+    route_path: str,
+    probed_path: str,
+    evidence_step: Mapping[str, Any],
+    counter_steps: Sequence[Mapping[str, Any]],
+    reason: str,
+) -> dict[str, Any]:
+    baseline_step = counter_steps[0] if counter_steps else None
+    req_obj = evidence_step.get("request") if isinstance(evidence_step.get("request"), Mapping) else {}
+    resp_body = str(evidence_step.get("body_preview") or "")
+    baseline_body = str(baseline_step.get("body_preview") or "") if baseline_step else ""
+    comparisons = [
+        {
+            "role": str(step.get("role") or ""),
+            "status_code": int(step.get("status_code", 0) or 0),
+            "body_sha256": _body_sha256(str(step.get("body_preview") or "")),
+            "guard_reason": step.get("guard_reason"),
+        }
+        for step in counter_steps
+        if isinstance(step, Mapping)
+    ]
+    return {
+        "verdict": verdict,
+        "method": str(method or req_obj.get("method") or "GET").upper(),
+        "route_path": route_path,
+        "path": str(req_obj.get("path") or probed_path or route_path),
+        "role": str(evidence_step.get("role") or ""),
+        "status_code": int(evidence_step.get("status_code", 0) or 0),
+        "body_sha256": _body_sha256(resp_body),
+        "response_snippet": resp_body[:500],
+        "baseline_role": str(baseline_step.get("role") or "") if baseline_step else None,
+        "baseline_status_code": int(baseline_step.get("status_code", 0) or 0)
+        if baseline_step
+        else None,
+        "baseline_body_sha256": _body_sha256(baseline_body) if baseline_step else None,
+        "baseline_guard_reason": baseline_step.get("guard_reason") if baseline_step else None,
+        "comparisons": comparisons,
+        "reason": reason,
+    }
+
+
+def _finding_attr(item: Any, key: str) -> Any:
+    if isinstance(item, Mapping):
+        return item.get(key)
+    return getattr(item, key, None)
+
+
+def _norm_route_for_match(raw: str) -> str:
+    cleaned = str(raw or "").strip().split("?", 1)[0].split("#", 1)[0]
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        cleaned = urllib.parse.urlsplit(cleaned).path
+    if not cleaned.startswith("/"):
+        return ""
+    norm = "/" + cleaned.strip("/") if cleaned.strip("/") else "/"
+    return norm.lower()
+
+
+def _extract_finding_route_paths(finding: Any) -> set[str]:
+    found: set[str] = set()
+    for key in ("endpoint", "route_path", "path", "url"):
+        val = _finding_attr(finding, key)
+        if isinstance(val, str) and (norm := _norm_route_for_match(val)):
+            found.add(norm)
+    for key in ("title", "summary"):
+        text = _finding_attr(finding, key)
+        if isinstance(text, str):
+            for tok in _ROUTE_TOKEN_RE.findall(text):
+                if len(tok) >= 2 and (norm := _norm_route_for_match(tok)):
+                    found.add(norm)
+    return found
+
+
+def _route_path_matches(candidate: str, probe_route: str, probe_path: str) -> bool:
+    if not candidate:
+        return False
+    if candidate in {probe_route, probe_path}:
+        return True
+    if probe_route and probe_route != "/":
+        cand_segs = [s for s in candidate.strip("/").split("/") if s]
+        route_segs = [s for s in probe_route.strip("/").split("/") if s]
+        if len(cand_segs) == len(route_segs) and len(route_segs) >= 2:
+            if all(
+                c == r or _DYNAMIC_SEG_RE.match(r) or _DYNAMIC_SEG_RE.match(c)
+                for c, r in zip(cand_segs, route_segs, strict=True)
+            ):
+                return True
+    return False
+
+
+def extract_confirmed_authz_direct_pass(
+    probe_result: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    findings: Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract deterministic, redacted direct-pass evidence dicts for confirmed authz findings."""
+    if probe_result is None:
+        return []
+    if isinstance(probe_result, Mapping):
+        raw_records = probe_result.get("findings") or []
+    elif isinstance(probe_result, Sequence) and not isinstance(probe_result, (str, bytes)):
+        raw_records = probe_result
+    else:
+        return []
+
+    extracted: list[dict[str, Any]] = []
+    for rec in raw_records:
+        if not isinstance(rec, Mapping):
+            continue
+        verdict = str(rec.get("verdict") or "").strip()
+        if verdict not in _CONFIRMED_AUTHZ_VERDICTS:
+            continue
+        existing = rec.get("direct_pass_evidence")
+        if isinstance(existing, Mapping):
+            dp = {
+                **dict(existing),
+                "response_snippet": _redact_body_preview(
+                    str(existing.get("response_snippet") or "")
+                )[:500],
+                "comparisons": [
+                    dict(c) for c in (existing.get("comparisons") or []) if isinstance(c, Mapping)
+                ],
+            }
+        else:
+            ev_list = rec.get("evidence") or []
+            ev_step = ev_list[0] if isinstance(ev_list, Sequence) and ev_list else {}
+            if not isinstance(ev_step, Mapping):
+                ev_step = {}
+            counter_raw = rec.get("counter_evidence") or []
+            sanitized_ev = {
+                **dict(ev_step),
+                "body_preview": _redact_body_preview(str(ev_step.get("body_preview") or "")),
+            }
+            sanitized_counters = [
+                {
+                    **dict(c),
+                    "body_preview": _redact_body_preview(str(c.get("body_preview") or "")),
+                }
+                for c in (counter_raw if isinstance(counter_raw, Sequence) else [])
+                if isinstance(c, Mapping)
+            ]
+            dp = _build_direct_pass_evidence(
+                verdict=verdict,
+                method=str(rec.get("method") or "GET").upper(),
+                route_path=str(rec.get("path") or ""),
+                probed_path=str(rec.get("probed_path") or rec.get("path") or ""),
+                evidence_step=sanitized_ev,
+                counter_steps=sanitized_counters,
+                reason=_redact_text(str(rec.get("reason") or "")),
+            )
+            if not dp["role"] and rec.get("role"):
+                dp["role"] = str(rec["role"])
+            if not dp["status_code"] and rec.get("status_code"):
+                dp["status_code"] = int(rec["status_code"] or 0)
+
+        if findings is not None:
+            norm_route = _norm_route_for_match(str(dp.get("route_path") or ""))
+            norm_probed = _norm_route_for_match(str(dp.get("path") or ""))
+            dp_method = str(dp.get("method") or "").upper()
+            matched_ids: list[str] = []
+            for finding in findings:
+                fid = _finding_attr(finding, "finding_id") or _finding_attr(finding, "id")
+                if not fid:
+                    continue
+                f_method = str(_finding_attr(finding, "method") or "").strip().upper()
+                if f_method and dp_method and dp_method != "ANY" and f_method != dp_method:
+                    continue
+                f_paths = _extract_finding_route_paths(finding)
+                if any(_route_path_matches(fp, norm_route, norm_probed) for fp in f_paths):
+                    fid_str = str(fid)
+                    if fid_str not in matched_ids:
+                        matched_ids.append(fid_str)
+            dp["matched_finding_ids"] = matched_ids
+
+        extracted.append(dp)
+    return extracted
+
+
 def _build_evidence_step(
     *,
     role: str,
@@ -1505,6 +1705,16 @@ def probe_live_authz_matrix(
             "confirmed_vertical_privesc",
             "confirmed_horizontal_idor",
         }:
+            if evidence:
+                record["direct_pass_evidence"] = _build_direct_pass_evidence(
+                    verdict=verdict,
+                    method=probe_method,
+                    route_path=path,
+                    probed_path=probed_path,
+                    evidence_step=evidence[0],
+                    counter_steps=counter_evidence,
+                    reason=record["reason"],
+                )
             findings.append(record)
         elif verdict == "confirmed_guarded":
             guarded_routes.append(record)
@@ -3942,6 +4152,7 @@ def provision_multirole_sessions(
     seed_accounts: bool = True,
     project_root: Path | str | None = None,
     role_credentials: Mapping[str, Any] | None = None,
+    preseeded_sessions: Mapping[str, Any] | None = None,
 ) -> MultiRoleSessionJar:
     """Bootstrap ``admin``, ``user_a``, and ``user_b`` sessions for an isolated or staging stack.
 
@@ -4117,7 +4328,11 @@ def provision_multirole_sessions(
                 )
 
         if seed_accounts:
-            preseeded = getattr(stack, "preseeded_sessions", None)
+            preseeded = (
+                preseeded_sessions
+                if isinstance(preseeded_sessions, Mapping) and preseeded_sessions
+                else getattr(stack, "preseeded_sessions", None)
+            )
             if isinstance(preseeded, Mapping) and preseeded:
                 _apply_preseeded_sessions(preseeded)
 
@@ -4342,6 +4557,7 @@ __all__ = [
     "STANDARD_ROLES",
     "LoopBoundStackAdapter",
     "MultiRoleSessionJar",
+    "extract_confirmed_authz_direct_pass",
     "probe_live_authz_matrix",
     "provision_multirole_sessions",
 ]

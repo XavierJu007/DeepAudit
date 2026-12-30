@@ -38,8 +38,11 @@ import math
 import os
 import re
 import secrets
+import shutil
+import sqlite3
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
@@ -791,6 +794,551 @@ _SQL_HAS_DEFAULT_RE = re.compile(
     r"\b(?:DEFAULT|AUTO_INCREMENT|IDENTITY|GENERATED|SERIAL|BIGSERIAL|SMALLSERIAL)\b", re.I
 )
 _SESSION_SQL_MAX_FILES = 8
+_SQLITE_DB_SUFFIXES: tuple[str, ...] = (".db", ".sqlite", ".sqlite3")
+_SQLITE_MAX_DB_BYTES = 32 * 1024 * 1024
+_SQLITE_MAX_DB_FILES = 6
+_SQLITE_EPOCH_2099 = 4102444799
+_SQLITE_TRANSPORT_SCAN_EXTS: tuple[str, ...] = (".py", ".go", ".js", ".ts", ".mjs", ".cjs")
+_SQLITE_HDR_LOOKUP_RE = re.compile(
+    r"""(?:\bheaders(?:\.get)?\s*[\[(]\s*|\.getHeader\s*\(\s*|\bHeader\.Get\s*\(\s*|\breq\.get\s*\(\s*)["']([A-Za-z0-9_-]{2,64})["']""",
+    re.IGNORECASE,
+)
+_SQLITE_COOKIE_LOOKUP_RE = re.compile(
+    r"""(?:\bcookies(?:\.get)?\s*[\[(]\s*|\bCookie\s*\(\s*|\bgetCookie\s*\(\s*)["']([A-Za-z0-9_-]{2,64})["']""",
+    re.IGNORECASE,
+)
+_SQLITE_IGNORED_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "content-type",
+        "content-length",
+        "accept",
+        "user-agent",
+        "host",
+        "origin",
+        "referer",
+        "x-forwarded-for",
+        "x-real-ip",
+        "cookie",
+        "set-cookie",
+        "cache-control",
+        "connection",
+        "x-request-id",
+        "x-requested-with",
+    }
+)
+_SQLITE_SESSION_NAME_HINT_RE = re.compile(
+    r"(?:session|sess|sid|token|auth)", re.IGNORECASE
+)
+_SQLITE_DDL_HINT_RE = re.compile(
+    r"(?:jdbc:sqlite:|\bAUTOINCREMENT\b|\bINTEGER\s+PRIMARY\s+KEY\b)", re.IGNORECASE
+)
+_SQLITE_INT_TYPE_RE = re.compile(r"\b(?:int|integer|bigint|smallint|numeric)\b", re.IGNORECASE)
+
+
+def _detect_sqlite_db_files(root: Path) -> list[Path]:
+    """Locate bounded non-symlink SQLite database files under root, data/, db/, sql/, instance/."""
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError:
+        return []
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for subdir in (resolved_root, resolved_root / "data", resolved_root / "db", resolved_root / "sql", resolved_root / "instance"):
+        if subdir.is_symlink() or not subdir.is_dir():
+            continue
+        for entry in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.suffix.lower() not in _SQLITE_DB_SUFFIXES:
+                continue
+            try:
+                resolved = entry.resolve(strict=True)
+                if not resolved.is_relative_to(resolved_root) or resolved in seen:
+                    continue
+                if resolved.stat().st_size > _SQLITE_MAX_DB_BYTES or resolved.stat().st_size == 0:
+                    continue
+            except OSError:
+                continue
+            seen.add(resolved)
+            found.append(resolved)
+            if len(found) >= _SQLITE_MAX_DB_FILES:
+                return found
+    return found
+
+
+def _detect_generic_session_transport_names(root: Path) -> tuple[str | None, str | None]:
+    """Scan bounded non-symlink source files for explicit session header/cookie lookups."""
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError:
+        return None, None
+    header_name: str | None = None
+    cookie_name: str | None = None
+    scanned = 0
+    for folder, dirs, files in os.walk(resolved_root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_SCAN_DIRS and not d.startswith("."))
+        if len(Path(folder).relative_to(resolved_root).parts) > 4:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            low = fname.lower()
+            if not low.endswith(_SQLITE_TRANSPORT_SCAN_EXTS) or low.startswith("test_") or low.endswith(("_test.go", "_test.py")):
+                continue
+            fpath = Path(folder) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            text = _safe_read_text(fpath, max_bytes=64 * 1024)
+            if not text:
+                continue
+            scanned += 1
+            if header_name is None:
+                for m in _SQLITE_HDR_LOOKUP_RE.finditer(text):
+                    cand = m.group(1).strip()
+                    if (
+                        cand.lower() not in _SQLITE_IGNORED_HEADERS
+                        and _SQLITE_SESSION_NAME_HINT_RE.search(cand)
+                    ):
+                        header_name = cand
+                        break
+            if cookie_name is None:
+                for m in _SQLITE_COOKIE_LOOKUP_RE.finditer(text):
+                    cand = m.group(1).strip()
+                    if _SQLITE_SESSION_NAME_HINT_RE.search(cand):
+                        cookie_name = cand
+                        break
+            if (header_name and cookie_name) or scanned >= 24:
+                return header_name, cookie_name
+    return header_name, cookie_name
+
+
+def _select_session_seed_users(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    fk_dtype: str,
+) -> list[tuple[str, str, str, str]]:
+    admin_row: tuple[str, str, str] | None = None
+    non_admin_rows: list[tuple[str, str, str]] = []
+    seen_users: set[tuple[str, str]] = set()
+    for row_map in rows:
+        raw_uid = row_map.get("id")
+        if raw_uid is None:
+            raw_uid = row_map.get("user_id")
+        if raw_uid is None:
+            continue
+        raw_uid_str = str(raw_uid).strip()
+        uid_sql = _format_sql_user_fk_literal(raw_uid_str, fk_dtype)
+        if not uid_sql:
+            continue
+        uname = str(
+            row_map.get("username")
+            or row_map.get("user_name")
+            or row_map.get("login")
+            or row_map.get("login_name")
+            or row_map.get("email")
+            or ""
+        ).strip()
+        rval = str(
+            row_map.get("role")
+            or row_map.get("roles")
+            or row_map.get("role_name")
+            or row_map.get("role_key")
+            or row_map.get("user_role")
+            or ""
+        ).strip()
+        flag_val = str(
+            row_map.get("is_admin")
+            or row_map.get("is_superuser")
+            or row_map.get("admin")
+            or ""
+        ).strip().lower()
+        dedupe_key = (raw_uid_str, uname.lower())
+        if dedupe_key in seen_users:
+            continue
+        seen_users.add(dedupe_key)
+        is_admin = (
+            bool(rval and _SQL_ADMIN_ROLE_RE.search(rval))
+            or flag_val in {"1", "true", "yes"}
+            or uname.lower() == "admin"
+        )
+        if is_admin and admin_row is None:
+            admin_row = (raw_uid_str, uid_sql, uname)
+        elif not is_admin and len(non_admin_rows) < 2:
+            non_admin_rows.append((raw_uid_str, uid_sql, uname))
+
+    selected: list[tuple[str, str, str, str]] = []
+    if admin_row is not None:
+        selected.append(("admin", *admin_row))
+    for role_name, row in zip(("user_a", "user_b"), non_admin_rows, strict=False):
+        selected.append((role_name, *row))
+    return selected
+
+
+def _pick_session_table_spec(
+    tables: Mapping[str, Mapping[str, dict[str, Any]]],
+) -> tuple[str, dict[str, dict[str, Any]], str, dict[str, Any]] | None:
+    user_table_name: str | None = None
+    user_cols: dict[str, dict[str, Any]] = {}
+    session_table_name: str | None = None
+    session_spec: dict[str, Any] = {}
+
+    for tlow, raw_cols in tables.items():
+        cols = {k: v for k, v in raw_cols.items() if k != "_table_name"}
+        orig_name = raw_cols["_table_name"]["name"]
+        if not _SQL_IDENT_RE.match(orig_name):
+            continue
+        if user_table_name is None and _SQL_USER_TABLE_RE.search(tlow):
+            has_pk = "id" in cols or "user_id" in cols
+            has_ident = any(k in cols for k in ("username", "email", "role"))
+            if has_pk and has_ident:
+                user_table_name = orig_name
+                user_cols = cols
+        if session_table_name is None and _SQL_SESSION_TABLE_RE.search(tlow):
+            token_col = next((cols[c]["name"] for c in _SQL_SESSION_TOKEN_COLS if c in cols), None)
+            user_fk_col = next(
+                (cols[c]["name"] for c in _SQL_SESSION_USER_FK_COLS if c in cols), None
+            )
+            expires_col = next(
+                (cols[c]["name"] for c in _SQL_SESSION_EXPIRES_COLS if c in cols), None
+            )
+            created_col = next(
+                (cols[c]["name"] for c in _SQL_SESSION_CREATED_COLS if c in cols), None
+            )
+            if not token_col or not user_fk_col:
+                continue
+            managed = {c.lower() for c in (token_col, user_fk_col, expires_col, created_col) if c}
+            unsupported = any(
+                meta["not_null"] and not meta["has_default"]
+                for cname_low, meta in cols.items()
+                if cname_low not in managed
+            )
+            if unsupported:
+                continue
+            session_table_name = orig_name
+            session_spec = {
+                "token_col": token_col,
+                "user_fk_col": user_fk_col,
+                "fk_data_type": cols[user_fk_col.lower()]["data_type"],
+                "expires_col": expires_col,
+                "expires_data_type": cols[expires_col.lower()]["data_type"] if expires_col else "",
+                "created_col": created_col,
+                "created_data_type": cols[created_col.lower()]["data_type"] if created_col else "",
+                "created_required": bool(
+                    created_col
+                    and cols[created_col.lower()]["not_null"]
+                    and not cols[created_col.lower()]["has_default"]
+                ),
+            }
+
+    if not user_table_name or not session_table_name:
+        return None
+    return user_table_name, user_cols, session_table_name, session_spec
+
+
+def _inspect_sqlite_db_tables_and_users(
+    db_path: Path,
+) -> tuple[dict[str, dict[str, dict[str, Any]]], list[tuple[str, list[dict[str, Any]]]]] | None:
+    """Safely inspect a SQLite DB file read-only with trusted_schema=OFF."""
+    if db_path.is_symlink() or not db_path.is_file():
+        return None
+    try:
+        if db_path.stat().st_size > _SQLITE_MAX_DB_BYTES or db_path.stat().st_size == 0:
+            return None
+        uri = f"file:{urllib.parse.quote(str(db_path.resolve(strict=True)))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except (OSError, sqlite3.Error):
+        return None
+
+    try:
+        conn.execute("PRAGMA trusted_schema = OFF;")
+        raw_tables = conn.execute(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
+        ).fetchall()
+        tables: dict[str, dict[str, dict[str, Any]]] = {}
+        for tname, ddl in raw_tables:
+            if not isinstance(tname, str) or not _SQL_IDENT_RE.match(tname):
+                continue
+            if "virtual table" in str(ddl).lower():
+                continue
+            col_rows = conn.execute(f'PRAGMA table_info("{tname}");').fetchall()
+            col_map: dict[str, dict[str, Any]] = {}
+            for _cid, cname, ctype, notnull, dflt_value, pk in col_rows:
+                if not isinstance(cname, str) or not _SQL_IDENT_RE.match(cname):
+                    continue
+                ctype_low = str(ctype or "").lower()
+                is_int_pk = bool(pk) and ctype_low == "integer"
+                col_map[cname.lower()] = {
+                    "name": cname,
+                    "data_type": ctype_low,
+                    "not_null": bool(notnull),
+                    "has_default": (dflt_value is not None) or is_int_pk,
+                    "auto_id": is_int_pk,
+                }
+            if col_map:
+                tables[tname.lower()] = {"_table_name": {"name": tname}, **col_map}
+
+        picked = _pick_session_table_spec(tables)
+        if picked is None:
+            return None
+        user_table_name, user_cols, _session_table_name, _session_spec = picked
+        if not _SQL_IDENT_RE.match(user_table_name):
+            return None
+        user_col_names = [meta["name"] for meta in user_cols.values() if _SQL_IDENT_RE.match(meta["name"])]
+        if not user_col_names:
+            return None
+        select_cols = ", ".join(f'"{c}"' for c in user_col_names)
+        raw_users = conn.execute(
+            f'SELECT {select_cols} FROM "{user_table_name}" LIMIT 50;'
+        ).fetchall()
+        user_rows = [
+            {c.lower(): val for c, val in zip(user_col_names, row, strict=True)}
+            for row in raw_users
+        ]
+        return tables, [(user_table_name, user_rows)]
+    except sqlite3.Error:
+        return None
+    finally:
+        with suppress(Exception):
+            conn.close()
+
+
+def _plan_sqlite_session_seed(
+    root: Path,
+    *,
+    db_path: Path | None = None,
+    header_name: str | None = None,
+    cookie_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Plan isolated SQLite session-table seeding from a .db/.sqlite/.sqlite3 file or init SQL DDL."""
+    try:
+        resolved_root = Path(root).resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved_root.is_dir():
+        return None
+
+    configs = _collect_spring_configs(resolved_root)
+    det_hdr, det_ck, data_locations = _detect_session_transport_names(
+        resolved_root, spring_configs=configs
+    )
+    if header_name is None and cookie_name is None:
+        header_name, cookie_name = det_hdr, det_ck
+    if not header_name and not cookie_name:
+        g_hdr, g_ck = _detect_generic_session_transport_names(resolved_root)
+        header_name = header_name or g_hdr
+        cookie_name = cookie_name or g_ck
+    if not header_name and not cookie_name:
+        return None
+
+    candidates: list[Path] = []
+    if db_path is not None:
+        cand = Path(db_path)
+        if not cand.is_symlink() and cand.is_file():
+            try:
+                resolved_cand = cand.resolve(strict=True)
+                if resolved_cand.is_relative_to(resolved_root):
+                    candidates.append(resolved_cand)
+            except OSError:
+                pass
+    else:
+        candidates = _detect_sqlite_db_files(resolved_root)
+
+    for cand in candidates:
+        inspected = _inspect_sqlite_db_tables_and_users(cand)
+        if inspected is None:
+            continue
+        tables, user_sources = inspected
+        picked = _pick_session_table_spec(tables)
+        if picked is None:
+            continue
+        _user_table_name, _user_cols, session_table_name, session_spec = picked
+        user_rows = user_sources[0][1] if user_sources else []
+        selected = _select_session_seed_users(user_rows, fk_dtype=session_spec["fk_data_type"])
+        if not selected:
+            continue
+        rel_db = _safe_rel_posix(resolved_root, cand)
+        return {
+            "dialect": "sqlite",
+            "db_path": rel_db,
+            "session_table": session_table_name,
+            **session_spec,
+            "header_name": header_name,
+            "cookie_name": cookie_name,
+            "data_locations": data_locations,
+            "users": selected,
+        }
+
+    # Fallback: SQLite init/schema SQL files (also check root-level schema/init/data/seed.sql).
+    sql_files = _collect_bounded_sql_seed_files(resolved_root)
+    seen_rels = {rel for rel, _ in sql_files}
+    for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name.lower()):
+        if len(sql_files) >= _SESSION_SQL_MAX_FILES:
+            break
+        if entry.is_symlink() or not entry.is_file() or not _SESSION_SQL_FILE_RE.match(entry.name):
+            continue
+        rel = _safe_rel_posix(resolved_root, entry)
+        if rel and rel not in seen_rels:
+            text = _safe_read_text(entry, max_bytes=_MAX_MANIFEST_BYTES)
+            if text:
+                seen_rels.add(rel)
+                sql_files.append((rel, text))
+    if not sql_files:
+        return None
+    tables = _parse_create_tables([text for _, text in sql_files])
+    picked = _pick_session_table_spec(tables)
+    if picked is None:
+        return None
+    user_table_name, _user_cols, session_table_name, session_spec = picked
+    data_files = [
+        (rel, text) for rel, text in sql_files if _SESSION_SEED_DATA_FILE_RE.match(Path(rel).name)
+    ] or sql_files
+    parsed_rows: list[dict[str, Any]] = []
+    for _rel, text in data_files:
+        cleaned = _strip_sql_comments(text)
+        for match in _SQL_INSERT_INTO_RE.finditer(cleaned):
+            if _unquote_sql_ident(match.group(1)).lower() != user_table_name.lower():
+                continue
+            ins_cols = [_unquote_sql_ident(c).lower() for c in match.group(2).split(",")]
+            for row in _parse_sql_tuples(cleaned, match.end()):
+                if len(row) == len(ins_cols):
+                    parsed_rows.append(
+                        {col: val for col, (val, _quoted) in zip(ins_cols, row, strict=True)}
+                    )
+    selected = _select_session_seed_users(parsed_rows, fk_dtype=session_spec["fk_data_type"])
+    if not selected:
+        return None
+    return {
+        "dialect": "sqlite",
+        "db_path": None,
+        "session_table": session_table_name,
+        **session_spec,
+        "header_name": header_name,
+        "cookie_name": cookie_name,
+        "data_locations": data_locations,
+        "users": selected,
+    }
+
+
+def _materialize_sqlite_session_seed(
+    plan: Mapping[str, Any],
+    *,
+    target_db_path: Path | None = None,
+) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """Generate SQLite-safe session seed SQL and optionally insert rows into an isolated DB copy."""
+    session_table = str(plan["session_table"])
+    token_col = str(plan["token_col"])
+    user_fk_col = str(plan["user_fk_col"])
+    expires_col = plan.get("expires_col")
+    expires_dtype = str(plan.get("expires_data_type") or "")
+    created_col = plan.get("created_col")
+    created_dtype = str(plan.get("created_data_type") or "")
+    created_required = bool(plan.get("created_required"))
+    header_name = plan.get("header_name")
+    cookie_name = plan.get("cookie_name")
+
+    for ident in (session_table, token_col, user_fk_col, expires_col, created_col):
+        if ident is not None and not _SQL_IDENT_RE.match(str(ident)):
+            raise ValueError(f"Unsafe SQL identifier in SQLite session seed plan: {ident!r}")
+
+    expires_is_int = bool(_SQLITE_INT_TYPE_RE.search(expires_dtype))
+    created_is_int = bool(_SQLITE_INT_TYPE_RE.search(created_dtype))
+    now_epoch = int(time.time())
+
+    lines: list[str] = []
+    param_rows: list[tuple[list[str], list[Any]]] = []
+    sessions: dict[str, dict[str, Any]] = {}
+    for role, raw_uid, uid_sql, uname in plan["users"]:
+        tok = f"sl_sess_{role}_{secrets.token_hex(16)}"
+        cols = [token_col, user_fk_col]
+        sql_vals = [f"'{tok}'", str(uid_sql)]
+        fk_param: Any = (
+            int(str(raw_uid).strip())
+            if _SQLITE_INT_TYPE_RE.search(str(plan.get("fk_data_type") or ""))
+            and str(raw_uid).strip().isdigit()
+            else (
+                int(str(uid_sql).strip())
+                if str(uid_sql).strip().isdigit()
+                else str(raw_uid).strip()
+            )
+        )
+        params: list[Any] = [tok, fk_param]
+        if expires_col:
+            cols.append(str(expires_col))
+            if expires_is_int:
+                sql_vals.append(str(_SQLITE_EPOCH_2099))
+                params.append(_SQLITE_EPOCH_2099)
+            else:
+                sql_vals.append("'2099-12-31 23:59:59'")
+                params.append("2099-12-31 23:59:59")
+        if created_required and created_col:
+            cols.append(str(created_col))
+            if created_is_int:
+                sql_vals.append(str(now_epoch))
+                params.append(now_epoch)
+            else:
+                sql_vals.append("CURRENT_TIMESTAMP")
+                params.append(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_epoch)))
+        lines.append(
+            f'INSERT INTO "{session_table}" ({", ".join(f"{c}" for c in cols)}) VALUES ({", ".join(sql_vals)});'
+        )
+        param_rows.append((cols, params))
+        sessions[str(role)] = {
+            "headers": {str(header_name): tok} if header_name else {},
+            "cookies": {str(cookie_name): tok} if cookie_name else {},
+            "user_id": int(raw_uid) if str(raw_uid).isdigit() else str(raw_uid),
+            "username": str(uname) or None,
+            "secrets": [tok],
+        }
+
+    if target_db_path is not None:
+        dest = Path(target_db_path)
+        if dest.is_symlink() or not dest.is_file():
+            raise ValueError(f"Unsafe or missing SQLite seed target DB: {target_db_path}")
+        conn = sqlite3.connect(str(dest), timeout=5.0)
+        try:
+            conn.execute("PRAGMA trusted_schema = OFF;")
+            with conn:
+                for cols, params in param_rows:
+                    col_sql = ", ".join(f'"{c}"' for c in cols)
+                    placeholders = ", ".join("?" for _ in params)
+                    conn.execute(
+                        f'INSERT INTO "{session_table}" ({col_sql}) VALUES ({placeholders})',
+                        params,
+                    )
+            jmode = conn.execute("PRAGMA journal_mode;").fetchone()
+            if jmode and str(jmode[0]).lower() == "wal":
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        finally:
+            conn.close()
+
+    sql = "\n".join(lines) + "\n"
+    sql_b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
+    return sql, sql_b64, sessions
+
+
+def _seed_sqlite_db_copy(
+    source_db: Path,
+    dest_db: Path,
+    plan: Mapping[str, Any],
+) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """Copy a regular non-symlink SQLite DB (plus optional WAL/SHM) and seed session rows in dest_db."""
+    src = Path(source_db)
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"Refusing to copy symlink or non-file SQLite DB: {source_db}")
+    size = src.stat().st_size
+    if size == 0 or size > _SQLITE_MAX_DB_BYTES:
+        raise ValueError(f"SQLite DB size out of bounds ({size} bytes)")
+    dst = Path(dest_db)
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to write to symlink destination: {dest_db}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    for sidecar in ("-wal", "-shm"):
+        sc_src = src.with_name(src.name + sidecar)
+        if sc_src.is_file() and not sc_src.is_symlink() and sc_src.stat().st_size <= _SQLITE_MAX_DB_BYTES:
+            shutil.copyfile(sc_src, dst.with_name(dst.name + sidecar))
+    return _materialize_sqlite_session_seed(plan, target_db_path=dst)
 
 
 def _collect_bounded_sql_seed_files(root: Path) -> list[tuple[str, str]]:
@@ -1206,9 +1754,19 @@ def _plan_sql_session_seed(root: Path) -> dict[str, Any] | None:
         if default_data.is_file() and not default_data.is_symlink():
             data_locations = ["classpath:data.sql"]
 
+    corpus_hint = "\n".join([*(text for _, text in configs), *(text for _, text in sql_files)])
+    dialect = "sqlite" if _SQLITE_DDL_HINT_RE.search(corpus_hint) else "ansi"
+
     return {
+        "dialect": dialect,
         "session_table": session_table_name,
         **session_spec,
+        "expires_data_type": session_cols[session_spec["expires_col"].lower()]["data_type"]
+        if session_spec.get("expires_col")
+        else "",
+        "created_data_type": session_cols[session_spec["created_col"].lower()]["data_type"]
+        if session_spec.get("created_col")
+        else "",
         "header_name": header_name,
         "cookie_name": cookie_name,
         "data_locations": data_locations,
@@ -1220,6 +1778,8 @@ def _materialize_sql_session_seed(
     plan: Mapping[str, Any],
 ) -> tuple[str, str, dict[str, dict[str, Any]]]:
     """Generate random tokens, compatible INSERT SQL, base64 payload, and session specs."""
+    if str(plan.get("dialect") or "").lower() == "sqlite":
+        return _materialize_sqlite_session_seed(plan)
     session_table = str(plan["session_table"])
     token_col = str(plan["token_col"])
     user_fk_col = str(plan["user_fk_col"])
@@ -3986,6 +4546,41 @@ class ManagedLiveStack:
             if src_vol in self._ephemeral_volumes:
                 self._ephemeral_volumes.remove(src_vol)
 
+    def _apply_sqlite_db_seed_to_container(self, app: Any) -> list[str]:
+        """Seed a temp copy of a repo SQLite DB and upload it into the isolated container volume."""
+        if self._blueprint.needs_mysql or self._blueprint.needs_postgres:
+            return []
+        plan = _plan_sqlite_session_seed(self._project_root)
+        if not plan or not plan.get("db_path"):
+            return []
+        rel_db = str(plan["db_path"])
+        try:
+            root_resolved = self._project_root.resolve(strict=True)
+            src_db = (root_resolved / rel_db).resolve(strict=True)
+            if not src_db.is_relative_to(root_resolved) or src_db.is_symlink():
+                return []
+            with tempfile.TemporaryDirectory(prefix="shadowlens-sqlite-seed-") as tmp_dir:
+                dst_db = Path(tmp_dir) / src_db.name
+                _sql, _sql_b64, preseeded = _seed_sqlite_db_copy(src_db, dst_db, plan)
+                db_bytes = dst_db.read_bytes()
+            rel_parent = Path(rel_db).parent.as_posix()
+            target_dir = "/workspace" if rel_parent in {"", "."} else f"/workspace/{rel_parent}"
+            tar_items: dict[str, bytes] = {src_db.name: db_bytes}
+            for sidecar in ("-wal", "-shm"):
+                sc_path = src_db.with_name(src_db.name + sidecar)
+                if sc_path.is_file() and not sc_path.is_symlink():
+                    tar_items[sc_path.name] = b""
+            tar_bytes = _make_tar_from_bytes(tar_items, mode=0o666)
+            if not app.put_archive(target_dir, tar_bytes):
+                return []
+            self._preseeded_sessions = preseeded
+            return [
+                f"Preseeded {len(preseeded)} ephemeral SQLite session(s) for roles {sorted(preseeded)}."
+            ]
+        except Exception as exc:
+            logger.warning("SQLite session DB bootstrap skipped: %s", exc)
+            return []
+
     def _start_python_app(self, client: docker.DockerClient) -> Any:
         image = self._blueprint.image or DEFAULT_BASE_SANDBOX_IMAGE
         run_cmd = list(self._blueprint.run_cmd)
@@ -4084,10 +4679,12 @@ class ManagedLiveStack:
             },
         )
         self._upload_project_source(app, "/workspace")
+        sqlite_notes = self._apply_sqlite_db_seed_to_container(app)
         app.start()
         notes = [f"Isolated Python ({self._blueprint.framework}) service at {self.base_url}."]
         if deps_vol is not None:
             notes.append("Mounted task-scoped Python dependencies at /deps:ro.")
+        notes.extend(sqlite_notes)
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
@@ -4374,10 +4971,12 @@ class ManagedLiveStack:
             },
         )
         self._upload_project_source(app, "/workspace")
+        sqlite_notes = self._apply_sqlite_db_seed_to_container(app)
         app.start()
         notes = [f"Isolated Go ({self._blueprint.framework}) service at {self.base_url}."]
         if bin_vol is not None:
             notes.append("Built in isolated Go builder stage; zero-egress runtime.")
+        notes.extend(sqlite_notes)
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
@@ -4610,10 +5209,12 @@ class ManagedLiveStack:
             },
         )
         self._upload_project_source(app, "/workspace")
+        sqlite_notes = self._apply_sqlite_db_seed_to_container(app)
         app.start()
         notes = [f"Isolated Node ({self._blueprint.framework}) service at {self.base_url}."]
         if deps_vol is not None:
             notes.append("Mounted task-scoped Node dependencies at /deps:ro via NODE_PATH.")
+        notes.extend(sqlite_notes)
         notes.extend(self._runtime_override_notes)
         self._runtime_notes = " ".join(notes)
         return app
