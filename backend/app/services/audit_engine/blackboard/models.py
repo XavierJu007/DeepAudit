@@ -142,4 +142,5 @@ class CandidateFinding(BaseModel):
     expected_observation: str | None = None
     verification_artifact: dict[str, Any] | None = None
     blind_repro: dict[str, Any] | None = None
+    ensemble_meta: dict[str, Any] | None = None
     fingerprint: str | None = None

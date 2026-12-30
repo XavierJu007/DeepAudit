@@ -77,6 +77,13 @@ from app.services.audit_engine.blind_reproducer import (
     sanitize_live_verification_for_response,
     serialize_live_verification_for_storage,
 )
+from app.services.audit_engine.ensemble import (
+    EnsembleConfig,
+    default_ensemble_config,
+    encrypt_ensemble_config,
+    sanitize_ensemble_config,
+    validate_ensemble_config,
+)
 from app.services.audit_engine.live_authz_prober import (
     LoopBoundStackAdapter,
     provision_multirole_sessions,
@@ -263,7 +270,8 @@ class AgentTaskCreate(BaseModel):
     name: str | None = Field(None, description="任务名称")
     description: str | None = Field(None, description="任务描述")
     engine_mode: Literal["standard", "deep_joern", "deep_codeql"] = EngineMode.STANDARD
-    audit_profile: Literal["quick", "standard", "deep"] | None = AuditProfile.DEEP
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] | None = AuditProfile.DEEP
+    ensemble_config: EnsembleConfig | None = None
     max_concurrency: int = Field(2, ge=1, le=16)
     audit_scope: dict[str, Any] | None = None
     target_vulnerabilities: list[str] | None = None
@@ -294,6 +302,11 @@ class AgentTaskCreate(BaseModel):
     @classmethod
     def check_role_models(cls, value):
         return _validate_task_role_models(value)
+
+    @field_validator("ensemble_config", mode="before")
+    @classmethod
+    def check_ensemble_config(cls, value):
+        return validate_ensemble_config(value)
 
 
 class AgentTaskResumeRequest(BaseModel):
@@ -404,6 +417,10 @@ class AgentTaskResponse(BaseModel):
         None,
         validation_alias=AliasChoices("role_models", AliasPath("audit_plan", "role_models")),
     )
+    ensemble_config: dict[str, Any] | None = Field(
+        None,
+        validation_alias=AliasChoices("ensemble_config", AliasPath("audit_plan", "ensemble_config")),
+    )
     live_verification: dict[str, Any] | None = Field(
         None,
         validation_alias=AliasChoices(
@@ -426,6 +443,11 @@ class AgentTaskResponse(BaseModel):
     @classmethod
     def _strip_role_model_secrets(cls, value):
         return sanitize_role_models(value)
+
+    @field_validator("ensemble_config", mode="after")
+    @classmethod
+    def _strip_ensemble_config_secrets(cls, value):
+        return sanitize_ensemble_config(value)
 
     @field_validator("live_verification", mode="after")
     @classmethod
@@ -487,6 +509,7 @@ class AgentFindingResponse(BaseModel):
     verification_tier: str = VerificationTier.UNVERIFIED
     verification_status: str | None = None
     blind_repro: dict[str, Any] | None = None
+    ensemble_meta: dict[str, Any] | None = None
     framework_caveat: bool = False
     poc_output: str | None = None
     poc_steps: list[str] | None = None
@@ -1018,6 +1041,8 @@ def _serialize_finding(
     else:
         framework_caveat = finding.verification_tier == VerificationTier.TIER_B_SCRIPT
     verification_status = meta.get("verification_status") or vr.get("verification_status")
+    raw_ensemble_meta = meta.get("ensemble_meta")
+    ensemble_meta = raw_ensemble_meta if isinstance(raw_ensemble_meta, dict) else None
     return AgentFindingResponse(
         id=finding.id,
         candidate_id=meta.get("candidate_id"),
@@ -1053,6 +1078,7 @@ def _serialize_finding(
         verification_tier=finding.verification_tier or VerificationTier.UNVERIFIED,
         verification_status=verification_status,
         blind_repro=blind_repro,
+        ensemble_meta=ensemble_meta,
         framework_caveat=framework_caveat,
         poc_output=finding.poc_output,
         poc_steps=steps,
@@ -1170,6 +1196,21 @@ async def create_agent_task(
         audit_plan["output_language"] = resolved_output_language
     if request.role_models:
         audit_plan["role_models"] = _encrypt_task_role_models(request.role_models)
+    if request.audit_profile == AuditProfile.ENSEMBLE:
+        raw_ens = (
+            request.ensemble_config.model_dump(exclude_none=True)
+            if request.ensemble_config is not None
+            else default_ensemble_config()
+        )
+        validated_ens = validate_ensemble_config(raw_ens)
+        if validated_ens is not None:
+            audit_plan["ensemble_config"] = encrypt_ensemble_config(validated_ens)
+    elif request.ensemble_config is not None:
+        validated_ens = validate_ensemble_config(
+            request.ensemble_config.model_dump(exclude_none=True)
+        )
+        if validated_ens is not None:
+            audit_plan["ensemble_config"] = encrypt_ensemble_config(validated_ens)
     if "dual_critic_high_severity" in request.model_fields_set:
         audit_plan["dual_critic_high_severity"] = request.dual_critic_high_severity
     if request.force_full_reaudit:

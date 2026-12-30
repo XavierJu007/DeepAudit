@@ -71,6 +71,7 @@ class AuditProfile:
     QUICK = "quick"
     STANDARD = "standard"
     DEEP = "deep"
+    ENSEMBLE = "ensemble"
 
 
 class VerificationTier:

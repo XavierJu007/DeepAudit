@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from app.services.llm import LLMService
 from pydantic import BaseModel, ConfigDict, DirectoryPath, Field, field_validator
+
+from app.services.llm import LLMService
 
 from .agents.prompts import normalize_output_language
 from .blackboard import AuditSlice, CandidateFinding, SastSignal
@@ -51,7 +52,9 @@ class AuditPipelineConfig(BaseModel):
     task_dir: Path | None = Field(
         None, description="Optional task-owned directory for retained tool artifacts."
     )
-    audit_profile: Literal["quick", "standard", "deep"] = "deep"
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = "deep"
+    ensemble_config: dict[str, Any] | None = None
+    ensemble_pass_llms: list[dict[str, Any]] | None = None
     engine_mode: Literal["standard", "deep_joern", "deep_codeql"] = "standard"
     exclude_patterns: list[str] = Field(default_factory=list)
     target_files: list[str] | None = None
@@ -402,6 +405,56 @@ def select_adaptive_role_llm(
     return default_llm
 
 
+def build_ensemble_pass_llms(
+    llm_service: LLMService,
+    ensemble_config: dict[str, Any] | None = None,
+    *,
+    role_models: dict[str, dict[str, str]] | None = None,
+    base_temperature: float = 0.0,
+    output_language: str | None = None,
+) -> list[dict[str, Any]]:
+    """Construct runtime pass descriptors (with LLMService instances) for Ensemble mode."""
+    from .ensemble import resolve_ensemble_pass_plan
+
+    try:
+        default_provider = llm_service.config.provider.value
+    except Exception:
+        default_provider = "default"
+    try:
+        default_model = llm_service.config.model or "default"
+    except Exception:
+        default_model = "default"
+
+    plan = resolve_ensemble_pass_plan(
+        ensemble_config,
+        default_provider=default_provider,
+        default_model=default_model,
+        base_temperature=base_temperature,
+        role_models=role_models,
+        output_language=output_language,
+    )
+    entries: list[dict[str, Any]] = []
+    for item in plan:
+        pass_llm = (
+            _construct_role_llm_service(llm_service, item.model_spec)
+            if (_has_llm_override(item.model_spec) or bool(item.model_spec.get("apiKey")))
+            else llm_service
+        )
+        entries.append(
+            {
+                "pass_index": item.pass_index,
+                "label": item.label,
+                "provider": item.provider,
+                "model": item.model,
+                "temperature": item.temperature,
+                "slice_order_strategy": item.slice_order_strategy,
+                "perspective_hint": item.perspective_hint,
+                "llm_service": pass_llm,
+            }
+        )
+    return entries
+
+
 def build_role_llm_service(
     llm_service: LLMService,
     role_name: str,
@@ -458,8 +511,27 @@ async def run_standalone_audit(
             )
             if repro is not None:
                 updates["reproducer_llm"] = repro
+        if config.audit_profile == "ensemble" and not config.ensemble_pass_llms:
+            updates["ensemble_pass_llms"] = build_ensemble_pass_llms(
+                llm_service,
+                config.ensemble_config,
+                role_models=config.role_models,
+                base_temperature=config.audit_temperature,
+                output_language=config.output_language,
+            )
         if updates:
             effective_config = config.model_copy(update=updates)
+    elif config.audit_profile == "ensemble" and not config.ensemble_pass_llms:
+        effective_config = config.model_copy(
+            update={
+                "ensemble_pass_llms": build_ensemble_pass_llms(
+                    llm_service,
+                    config.ensemble_config,
+                    base_temperature=config.audit_temperature,
+                    output_language=config.output_language,
+                )
+            }
+        )
 
     orchestrator = AuditOrchestrator(
         effective_config,

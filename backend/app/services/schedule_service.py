@@ -10,18 +10,21 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import func, null, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.agent_task import AgentTask, AgentTaskStatus, AuditProfile, EngineMode
 from app.models.automation import ProjectSchedule
 from app.models.project import Project
-from sqlalchemy import func, null, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
 _SCHEDULER_LOCK_ID = 0x534C534348454431
 _sqlite_scheduler_lock = asyncio.Lock()
 _background_tasks: set[asyncio.Task[Any]] = set()
-_VALID_PROFILES = frozenset({AuditProfile.QUICK, AuditProfile.STANDARD, AuditProfile.DEEP})
+_VALID_PROFILES = frozenset(
+    {AuditProfile.QUICK, AuditProfile.STANDARD, AuditProfile.DEEP, AuditProfile.ENSEMBLE}
+)
 _MAX_LOOKAHEAD_YEARS = 8
 
 

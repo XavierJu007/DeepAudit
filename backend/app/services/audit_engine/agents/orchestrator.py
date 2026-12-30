@@ -63,6 +63,11 @@ from ..call_chain_engine import (
     _merge_llm_summary,
 )
 from ..coverage_ledger import build_coverage_ledger
+from ..ensemble import (
+    EnsemblePassOutcome,
+    merge_ensemble_pass_findings,
+    order_slices_for_pass,
+)
 from ..evidence_prefetch import ToolResultMemo, build_slice_prefetch_packet
 from ..extensions.pack_loader import (
     ExternalPack,
@@ -107,6 +112,7 @@ from ..pipeline import (
     _compact_agent_checkpoint,
     _steering_callback_var,
     build_adaptive_tier_llms,
+    build_ensemble_pass_llms,
     build_role_llm_overrides,
     select_adaptive_role_llm,
 )
@@ -962,6 +968,7 @@ class AuditOrchestrator:
         self._streaming_critic_locks: dict[str, asyncio.Lock] = {}
         self._streaming_active = False
         self._used_streaming = False
+        self._ensemble_state: dict[str, Any] = {}
         self._last_progress_signature: tuple | None = None
         self._last_progress_at: str = datetime.now(UTC).isoformat()
 
@@ -1826,6 +1833,11 @@ class AuditOrchestrator:
                 },
                 "architect_completed": self.architect_completed,
                 "baseline_completed": self.baseline_completed,
+                **(
+                    {"ensemble_state": deepcopy(self._ensemble_state)}
+                    if self._ensemble_state
+                    else {}
+                ),
             }
             await self.on_checkpoint(
                 {
@@ -1901,6 +1913,8 @@ class AuditOrchestrator:
         self.root_node.status, self.root_node.result_summary = "running", ""
         self.baseline_completed = bool(state.get("baseline_completed"))
         self.architect_completed = bool(state.get("architect_completed"))
+        raw_ens_state = state.get("ensemble_state")
+        self._ensemble_state = deepcopy(raw_ens_state) if isinstance(raw_ens_state, dict) else {}
         if state.get("budget"):
             self.budget.restore(state["budget"], allow_cap_increase=True)
         self.slice_checkpoints = {
@@ -2543,6 +2557,8 @@ class AuditOrchestrator:
         return slice_memory, slice_fp
 
     async def _try_reuse_slice_from_memory(self, slice_: AuditSlice) -> bool:
+        if self.config.audit_profile == "ensemble":
+            return False
         project_id = getattr(self.config, "project_id", None)
         if (
             not getattr(self.config, "enable_project_security_memory", True)
@@ -2620,6 +2636,8 @@ class AuditOrchestrator:
         return True
 
     async def _record_slice_to_memory(self, slice_: AuditSlice) -> None:
+        if self.config.audit_profile == "ensemble":
+            return
         project_id = getattr(self.config, "project_id", None)
         if (
             slice_.status != "completed"
@@ -2798,7 +2816,7 @@ class AuditOrchestrator:
             6
             if self.config.audit_profile == "quick"
             else 10
-            if self.config.audit_profile == "deep"
+            if self.config.audit_profile in {"deep", "ensemble"}
             else 8
         )
         entrypoints = list((self.recon_model or {}).get("entrypoints") or ())
@@ -3079,8 +3097,21 @@ class AuditOrchestrator:
         resume_checkpoint: dict | None = None,
         is_external_prompt: bool = False,
         gateway_override: AuditGateway | None = None,
+        board_override: AuditBlackboard | None = None,
+        temperature_override: float | None = None,
+        tool_memo_override: ToolResultMemo | None = None,
+        agent_id_prefix: str | None = None,
+        track_slice_checkpoint: bool = True,
     ):
         active_gateway = gateway_override if gateway_override is not None else self.gateway
+        active_board = board_override if board_override is not None else self.board
+        active_memo = tool_memo_override if tool_memo_override is not None else self.tool_memo
+        active_temp = (
+            temperature_override
+            if temperature_override is not None
+            else self.config.audit_temperature
+        )
+        is_isolated_board = board_override is not None
         if self.gateway.fatal_error is not None:
             raise self.gateway.fatal_error
         if active_gateway.fatal_error is not None:
@@ -3091,10 +3122,11 @@ class AuditOrchestrator:
         if resume_checkpoint:
             agent_id = resume_checkpoint["agent_id"]
         else:
+            prefix = agent_id_prefix or role.value
             serial = len(self.nodes)
-            while f"{role.value}-{serial}" in self.nodes:
+            while f"{prefix}-{serial}" in self.nodes:
                 serial += 1
-            agent_id = f"{role.value}-{serial}"
+            agent_id = f"{prefix}-{serial}"
         previous = self.nodes.get(agent_id)
         if previous and previous.parent_agent_id in self.nodes:
             parent = previous.parent_agent_id
@@ -3159,7 +3191,7 @@ class AuditOrchestrator:
             role=role.value,
             project_root=self.root,
             intelligence=self.intelligence,
-            blackboard=self.board,
+            blackboard=active_board,
             hard_gate=self.hard_gate,
             sandbox=self.sandbox,
             custom_rule_runner=self.custom_rules,
@@ -3168,7 +3200,7 @@ class AuditOrchestrator:
             event_bus=self.bus,
             in_scope_files=self.in_scope_files,
             call_supergraph=self.call_supergraph,
-            tool_memo=self.tool_memo,
+            tool_memo=active_memo,
         )
         context = ContextManager(
             system_prompt,
@@ -3235,17 +3267,17 @@ class AuditOrchestrator:
                 node.checkpoint_state = ckpt
                 if status == "completed":
                     self.agent_checkpoints.pop(agent_id, None)
-                    if slice_:
+                    if slice_ and track_slice_checkpoint:
                         self.slice_checkpoints.pop(slice_.slice_id, None)
                     for fid in finding_ids:
                         self.finding_checkpoints.pop((role.value, fid), None)
                 else:
                     self.agent_checkpoints[agent_id] = ckpt
-                    if slice_:
+                    if slice_ and track_slice_checkpoint:
                         self.slice_checkpoints[slice_.slice_id] = ckpt
                     for fid in finding_ids:
                         self.finding_checkpoints[role.value, fid] = ckpt
-                if self.on_checkpoint:
+                if self.on_checkpoint and not is_isolated_board:
                     if last_point is None and status == "running":
                         kind = "start"
                     elif status in {"failed", "max_iterations"}:
@@ -3313,8 +3345,8 @@ class AuditOrchestrator:
                 max_extension_iterations=max_extension_iterations,
                 timeout_seconds=self.config.agent_timeout_seconds,
                 require_terminal_tool=True,
-                temperature=self.config.audit_temperature,
-                tool_memo=self.tool_memo,
+                temperature=active_temp,
+                tool_memo=active_memo,
             ),
             active_gateway,
             self.bus,
@@ -3346,11 +3378,7 @@ class AuditOrchestrator:
                 else None
             )
             if "stalled" in str(saved.get("error") or "").lower():
-                base_temp = (
-                    self.config.audit_temperature
-                    if self.config.audit_temperature is not None
-                    else 0.1
-                )
+                base_temp = active_temp if active_temp is not None else 0.1
                 runner.config.temperature = round(min(0.6, base_temp + 0.15), 2)
             # Keep the saved evidence and tool-call history, using this worker's
             # role instructions and the test inventory of the restored workspace.
@@ -3418,9 +3446,7 @@ class AuditOrchestrator:
                 self.config.verification_level == "sandbox",
                 fresh_context,
             )
-            base_temp = (
-                self.config.audit_temperature if self.config.audit_temperature is not None else 0.1
-            )
+            base_temp = active_temp if active_temp is not None else 0.1
             retry_temp = round(min(0.7, base_temp + 0.15 * max(1, retry_step)), 2)
             runner = AgentRunner(
                 AgentConfig(
@@ -3435,7 +3461,7 @@ class AuditOrchestrator:
                     require_terminal_tool=True,
                     temperature=retry_temp,
                     reasoning_effort="low",
-                    tool_memo=self.tool_memo,
+                    tool_memo=active_memo,
                 ),
                 active_gateway,
                 self.bus,
@@ -3450,8 +3476,9 @@ class AuditOrchestrator:
         try:
             if slice_:
                 slice_.status, slice_.assigned_agent_id = "running", agent_id
-                await self.board.add_slice(slice_)
-                await self._event("slice_update", name, **slice_.model_dump())
+                await active_board.add_slice(slice_)
+                if not is_isolated_board:
+                    await self._event("slice_update", name, **slice_.model_dump())
             resume_state = (resume_checkpoint or {}).get("state") or {}
             resume_error = str(resume_state.get("error") or "")
             if (
@@ -3590,7 +3617,7 @@ class AuditOrchestrator:
                 if completed is None:
                     # Cancellation can land after the board write but before AgentRunner journals
                     # the tool result. Preserve committed work and its real finding count.
-                    snapshot = await self.board.to_snapshot()
+                    snapshot = await active_board.to_snapshot()
                     stored = snapshot["slices"][slice_.slice_id]
                     if stored["status"] == "completed":
                         completed = stored
@@ -3605,8 +3632,9 @@ class AuditOrchestrator:
                         "cancelled": "pending",
                     }.get(node.status, "failed")
                 slice_.duration_ms = node.duration_ms
-                await self.board.add_slice(slice_)
-                await self._event("slice_update", name, **slice_.model_dump())
+                await active_board.add_slice(slice_)
+                if not is_isolated_board:
+                    await self._event("slice_update", name, **slice_.model_dump())
 
     async def _restore_resume_slices(self, snapshot: dict) -> None:
         self.slices = sorted(
@@ -4163,9 +4191,17 @@ class AuditOrchestrator:
             return updated.model_dump()
         return finding
 
-    async def _build_hunter_task(self, snapshot: dict, slice_: AuditSlice) -> tuple[dict, int, int]:
+    async def _build_hunter_task(
+        self,
+        snapshot: dict,
+        slice_: AuditSlice,
+        *,
+        board_override: AuditBlackboard | None = None,
+        perspective_hint: str | None = None,
+    ) -> tuple[dict, int, int]:
         is_quick = self.config.audit_profile == "quick"
-        digest = await self.board.render_prompt_digest(relevant_files=slice_.target_files)
+        target_board = board_override if board_override is not None else self.board
+        digest = await target_board.render_prompt_digest(relevant_files=slice_.target_files)
         signals = [snapshot["signals"][s] for s in slice_.signal_ids if s in snapshot["signals"]]
         task = {
             "blackboard_digest": digest,
@@ -4175,6 +4211,8 @@ class AuditOrchestrator:
             "entry_points": await self._packet(slice_.entry_points),
             "signals": await self._packet(signals),
         }
+        if perspective_hint:
+            task["ensemble_perspective"] = perspective_hint
         if self.shared_context_prefix:
             task["shared_context_prefix"] = self.shared_context_prefix
         if self.recon_model:
@@ -4757,6 +4795,14 @@ class AuditOrchestrator:
                 task["triage_memory_digest"] = triage_digest
             if guarded_routes := self._live_guarded_routes_for_prompt(files):
                 task["live_guarded_routes"] = guarded_routes
+            if isinstance(finding.get("ensemble_meta"), dict):
+                task["ensemble_consensus"] = finding["ensemble_meta"]
+                task["ensemble_review_note"] = (
+                    "This finding was consolidated from multiple memory-isolated blind passes. "
+                    "Do NOT dismiss single_pass (1/N) findings as false positives solely for low vote count — "
+                    "they often represent rare/deep chains caught by one model lens; "
+                    "likewise, unanimous (N/N) findings still require strict code-grounded guard/sanitizer verification."
+                )
             resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
             if self._should_use_dual_critic(finding):
                 return await self._run_dual_critic(
@@ -4864,6 +4910,18 @@ class AuditOrchestrator:
             task["triage_memory_digest"] = triage_digest
         if guarded_routes := self._live_guarded_routes_for_prompt(files):
             task["live_guarded_routes"] = guarded_routes
+        batch_consensus = {
+            f["finding_id"]: f["ensemble_meta"]
+            for f in batch
+            if isinstance(f.get("ensemble_meta"), dict)
+        }
+        if batch_consensus:
+            task["ensemble_consensus_by_finding"] = batch_consensus
+            task["ensemble_review_note"] = (
+                "Findings were consolidated from multiple memory-isolated blind passes. "
+                "Do NOT dismiss single_pass (1/N) findings solely for low vote count, "
+                "and still verify guards/sanitizers in code for unanimous (N/N) findings."
+            )
         top_sev = max(
             (str(f.get("severity") or "").strip().lower() for f in batch),
             key=lambda s: _SEVERITY_RANK.get(s, -1),
@@ -5089,13 +5147,306 @@ class AuditOrchestrator:
             if streaming and self._owns_sandbox and not self.taint_ready:
                 await self._release_owned_sandbox()
 
+    async def _run_ensemble_hunters(self) -> None:
+        """Run 3–5 strictly memory-isolated Hunter passes, then merge before Critic/Verifier."""
+        ens_state = self._ensemble_state if isinstance(self._ensemble_state, dict) else {}
+        if ens_state.get("merged"):
+            return
+        completed_map: dict[str, dict[str, Any]] = dict(ens_state.get("completed_passes") or {})
+        self._ensemble_state = {"completed_passes": completed_map, "merged": False}
+
+        base_snapshot = await self.board.to_snapshot()
+        # Guarantee zero cross-pass finding leakage in the frozen pass baseline snapshot.
+        base_snapshot["findings"] = {}
+        base_slices = [s.model_copy(deep=True) for s in self.slices]
+
+        pass_entries = list(self.config.ensemble_pass_llms or ())
+        if not pass_entries:
+            pass_entries = build_ensemble_pass_llms(
+                self.gateway.llm_service,
+                self.config.ensemble_config,
+                role_models=self.config.role_models,
+                base_temperature=self.config.audit_temperature,
+                output_language=self.config.output_language,
+            )
+        execution_mode = str(
+            (self.config.ensemble_config or {}).get("execution_mode") or "sequential"
+        ).strip().lower()
+        if execution_mode not in {"sequential", "parallel"}:
+            execution_mode = "sequential"
+
+        total_passes = len(pass_entries)
+        lock = asyncio.Lock()
+
+        async def _run_single_pass(entry: dict[str, Any]) -> None:
+            p_idx = int(entry["pass_index"])
+            p_key = str(p_idx)
+            prior_rec = completed_map.get(p_key)
+            if isinstance(prior_rec, dict) and prior_rec.get("status") == "completed":
+                return
+            p_label = str(entry.get("label") or entry.get("model") or f"pass-{p_idx}")
+            p_provider = str(entry.get("provider") or "default")
+            p_model = str(entry.get("model") or "default")
+            p_temp = float(entry.get("temperature") or 0.0)
+            p_hint = str(entry.get("perspective_hint") or "")
+            p_llm = entry.get("llm_service") or self.gateway.llm_service
+
+            await self._event(
+                "progress",
+                f"Ensemble Pass {p_idx}/{total_passes} · {p_label}",
+                pass_index=p_idx,
+                total_passes=total_passes,
+                model=p_model,
+                provider=p_provider,
+                temperature=p_temp,
+            )
+
+            pass_board = await AuditBlackboard.from_snapshot(
+                deepcopy(base_snapshot), self.task_dir
+            )
+            pass_board.artifacts = self.board.artifacts
+            pass_memo = ToolResultMemo()
+            pass_gateway = AuditGateway(p_llm, self.budget, cancel_event=self.cancel)
+            pass_slices = order_slices_for_pass(base_slices, p_idx)
+            for s in pass_slices:
+                await pass_board.add_slice(s)
+
+            started = monotonic()
+            pass_agent_prefix = f"hunter-p{p_idx}-"
+            pass_slice_statuses: dict[str, str] = {}
+
+            async def _hunt_pass_slice(item: tuple[str, AuditSlice]) -> None:
+                parent, slice_ = item
+                if self.cancel.is_set() or self.budget_limited:
+                    return
+                task, hunter_iters, ext_iters = await self._build_hunter_task(
+                    base_snapshot,
+                    slice_,
+                    board_override=pass_board,
+                    perspective_hint=p_hint,
+                )
+                resolved = self._resolve_hunter_prompt(
+                    slice_.slice_type, HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
+                )
+                await self._agent(
+                    ModelRole.HUNTER,
+                    f"[P{p_idx}/{total_passes} · {p_label}] {slice_.title}",
+                    self._localize_prompt(resolved.content),
+                    task,
+                    parent=parent,
+                    slice_=slice_,
+                    iterations=hunter_iters,
+                    max_extension_iterations=ext_iters,
+                    is_external_prompt=resolved.is_external,
+                    gateway_override=pass_gateway,
+                    board_override=pass_board,
+                    temperature_override=p_temp,
+                    tool_memo_override=pass_memo,
+                    agent_id_prefix=f"hunter-p{p_idx}",
+                    track_slice_checkpoint=False,
+                )
+                pass_slice_statuses[slice_.slice_id] = slice_.status
+
+            await self._pool([("orchestrator", s) for s in pass_slices], _hunt_pass_slice)
+            if not self.cancel.is_set() and not self.budget_limited:
+                pass_snap = await pass_board.to_snapshot()
+                variants = await asyncio.to_thread(
+                    self.slicer.variants, pass_snap, pass_slices
+                )
+                for _, v_slice in variants:
+                    await pass_board.add_slice(v_slice)
+                if variants:
+                    await self._pool(
+                        [(parent, s) for parent, s in variants if s.status == "pending"],
+                        _hunt_pass_slice,
+                    )
+
+            pass_snap = await pass_board.to_snapshot()
+            raw_findings = list((pass_snap.get("findings") or {}).values())
+            slices_completed = sum(1 for st in pass_slice_statuses.values() if st == "completed")
+            pass_failed = any(
+                st not in {"completed", "skipped_budget", "cancelled"}
+                for st in pass_slice_statuses.values()
+            )
+            if pass_failed:
+                async with lock:
+                    self.partial = True
+            pass_status = (
+                "cancelled"
+                if self.cancel.is_set()
+                else "budget_exhausted"
+                if self.budget_limited
+                else "partial"
+                if pass_failed
+                else "completed"
+            )
+            duration_ms = round((monotonic() - started) * 1000)
+            tokens_used = sum(
+                self.budget.usage_for(aid).total_tokens
+                for aid in list(self.nodes)
+                if aid.startswith(pass_agent_prefix)
+            )
+            merged_raw_findings = raw_findings
+            if (
+                not merged_raw_findings
+                and isinstance(prior_rec, dict)
+                and isinstance(prior_rec.get("findings"), list)
+                and pass_status != "completed"
+            ):
+                merged_raw_findings = list(prior_rec["findings"])
+            record = {
+                "pass_index": p_idx,
+                "model_label": p_label,
+                "provider": p_provider,
+                "model": p_model,
+                "temperature": p_temp,
+                "status": pass_status,
+                "slices_completed": slices_completed,
+                "duration_ms": duration_ms,
+                "tokens_used": tokens_used,
+                "raw_findings_count": len(merged_raw_findings),
+                "slice_statuses": pass_slice_statuses,
+                "findings": merged_raw_findings,
+            }
+            async with lock:
+                if pass_status == "completed" or merged_raw_findings:
+                    completed_map[p_key] = record
+                self._ensemble_state = {"completed_passes": completed_map, "merged": False}
+                self.repo_stats["ensemble_summary"] = {
+                    "pass_count": total_passes,
+                    "completed_passes": sum(
+                        1 for rec in completed_map.values() if rec.get("status") == "completed"
+                    ),
+                    "execution_mode": execution_mode,
+                    "passes": [
+                        {
+                            "pass_index": rec["pass_index"],
+                            "label": rec["model_label"],
+                            "provider": rec["provider"],
+                            "model": rec["model"],
+                            "temperature": rec["temperature"],
+                            "status": rec["status"],
+                            "slices_completed": rec["slices_completed"],
+                            "raw_findings": rec["raw_findings_count"],
+                            "duration_ms": rec["duration_ms"],
+                            "tokens_used": rec["tokens_used"],
+                        }
+                        for rec in sorted(completed_map.values(), key=lambda r: r["pass_index"])
+                    ],
+                }
+                if self.on_checkpoint and not self.cancel.is_set():
+                    await self._save_orchestrator_checkpoint("phase", f"ensemble_pass_{p_idx}")
+
+        if execution_mode == "parallel" and total_passes > 1:
+            pass_tasks = [asyncio.create_task(_run_single_pass(entry)) for entry in pass_entries]
+            try:
+                await asyncio.gather(*pass_tasks)
+            except BaseException:
+                for task in pass_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pass_tasks, return_exceptions=True)
+                raise
+        else:
+            for entry in pass_entries:
+                if self.cancel.is_set() or self.budget_limited:
+                    break
+                await _run_single_pass(entry)
+
+        if self.cancel.is_set():
+            self.status = "cancelled"
+            return
+
+        # Strict barrier: merge ALL completed passes into the main blackboard only AFTER hunting finishes.
+        outcomes: list[EnsemblePassOutcome] = []
+        for rec in sorted(completed_map.values(), key=lambda r: int(r["pass_index"])):
+            parsed_findings: list[CandidateFinding] = []
+            for raw in rec.get("findings") or ():
+                try:
+                    parsed_findings.append(CandidateFinding.model_validate(raw))
+                except Exception:
+                    continue
+            outcomes.append(
+                EnsemblePassOutcome(
+                    pass_index=int(rec["pass_index"]),
+                    model_label=str(rec["model_label"]),
+                    provider=str(rec["provider"]),
+                    model=str(rec["model"]),
+                    temperature=float(rec["temperature"]),
+                    status=str(rec["status"]),
+                    slices_completed=int(rec["slices_completed"]),
+                    duration_ms=int(rec["duration_ms"]),
+                    tokens_used=int(rec["tokens_used"]),
+                    findings=parsed_findings,
+                    raw_findings_count=int(rec.get("raw_findings_count") or len(parsed_findings)),
+                )
+            )
+
+        merged_findings, ensemble_summary = merge_ensemble_pass_findings(
+            outcomes,
+            total_passes=total_passes,
+            execution_mode=execution_mode,
+        )
+        findings_per_slice: dict[str, int] = defaultdict(int)
+        for cand in merged_findings:
+            stored = await self.board.add_finding(cand)
+            if stored.slice_id:
+                findings_per_slice[stored.slice_id] += 1
+
+        for s in self.slices:
+            per_pass_statuses = [
+                str((rec.get("slice_statuses") or {}).get(s.slice_id) or "")
+                for rec in completed_map.values()
+            ]
+            if any(st == "completed" for st in per_pass_statuses):
+                s.status = "completed"
+                if self.coverage_ledger is not None:
+                    for rel_path in s.target_files:
+                        self.coverage_ledger.mark_analyzed(rel_path)
+            elif per_pass_statuses and all(st == "skipped_budget" for st in per_pass_statuses):
+                s.status = "skipped_budget"
+            elif per_pass_statuses:
+                s.status = "failed"
+            s.findings_count = findings_per_slice.get(s.slice_id, 0)
+            await self.board.add_slice(s)
+
+        self.repo_stats["ensemble_summary"] = ensemble_summary
+        all_passes_completed = (
+            len(completed_map) >= total_passes
+            and all(
+                (completed_map.get(str(int(e["pass_index"]))) or {}).get("status") == "completed"
+                for e in pass_entries
+            )
+        )
+        self._ensemble_state = {
+            "completed_passes": completed_map,
+            "merged": all_passes_completed,
+        }
+        await self._event(
+            "progress",
+            (
+                f"Ensemble merge complete: {ensemble_summary['raw_candidates_total']} raw -> "
+                f"{ensemble_summary['merged_candidates_total']} unique "
+                f"(unanimous={ensemble_summary['unanimous_count']}, "
+                f"majority={ensemble_summary['majority_count']}, "
+                f"single_pass={ensemble_summary['single_pass_count']})"
+            ),
+            **ensemble_summary,
+        )
+        if self.on_checkpoint:
+            await self._save_orchestrator_checkpoint("phase", "ensemble_merged")
+
     async def _review(self, *, verify: bool):
         if verify and not self.config.enable_verifier:
             return
         snapshot = await self.board.to_snapshot()
         findings = sorted(
             (f for f in snapshot["findings"].values() if f["hard_gate_passed"]),
-            key=lambda f: f["finding_id"],
+            key=lambda f: (
+                -int((f.get("ensemble_meta") or {}).get("votes") or 0),
+                -_SEVERITY_RANK.get(str(f.get("severity") or "").strip().lower(), 0),
+                f["finding_id"],
+            ),
         )
         size = 1
         if verify:
@@ -5276,14 +5627,19 @@ class AuditOrchestrator:
                     else:
                         await self._plan_slices(snapshot)
                 pending_count = sum(s.status == "pending" for s in self.slices)
-                use_streaming = (
-                    self.config.streaming_pipeline
-                    and self.config.audit_profile != "quick"
-                    and pending_count >= 2
-                )
-                self._streaming_active = use_streaming
-                self._used_streaming = use_streaming
-                await self._hunters()
+                if self.config.audit_profile == "ensemble":
+                    self._streaming_active = False
+                    self._used_streaming = False
+                    await self._run_ensemble_hunters()
+                else:
+                    use_streaming = (
+                        self.config.streaming_pipeline
+                        and self.config.audit_profile != "quick"
+                        and pending_count >= 2
+                    )
+                    self._streaming_active = use_streaming
+                    self._used_streaming = use_streaming
+                    await self._hunters()
             else:
                 await self._review(verify=phase == "verification")
                 if self.on_state_sync and self._used_streaming:
@@ -5292,7 +5648,11 @@ class AuditOrchestrator:
                 await self._save_orchestrator_checkpoint("phase", f"{phase}_complete")
         if self.partial and not self.budget_limited and not self.cancel.is_set():
             final_board = await self.board.to_snapshot()
-            if not self._has_unrecovered_partial_work(final_board):
+            ensemble_incomplete = (
+                self.config.audit_profile == "ensemble"
+                and not bool((self._ensemble_state or {}).get("merged"))
+            )
+            if not ensemble_incomplete and not self._has_unrecovered_partial_work(final_board):
                 self.partial = False
         self.status = (
             "budget_exhausted"

@@ -38,6 +38,11 @@ export default function AuditDepthSelector({
       title: translate("agent:auditDepthDeepTitle"),
       description: translate("agent:auditDepthDeepDesc"),
     },
+    {
+      id: "ensemble",
+      title: translate("agent:auditDepthEnsembleTitle"),
+      description: translate("agent:auditDepthEnsembleDesc"),
+    },
   ];
 
   return (

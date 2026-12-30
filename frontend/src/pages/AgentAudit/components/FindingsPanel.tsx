@@ -765,6 +765,28 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                   )
                 )}
                 <span>{tierLabel(item.verification_tier, legacy)}</span>
+                {item.ensemble_meta && (
+                  <span
+                    title={item.ensemble_meta.models?.join(", ") || undefined}
+                    className={cn(
+                      "font-mono text-[11px]",
+                      item.ensemble_meta.consensus_level === "unanimous"
+                        ? "font-semibold text-emerald-600 dark:text-emerald-400"
+                        : item.ensemble_meta.consensus_level === "majority"
+                          ? "font-medium text-amber-600 dark:text-amber-400"
+                          : "text-muted-foreground"
+                    )}
+                  >
+                    {translate(
+                      item.ensemble_meta.consensus_level === "unanimous"
+                        ? "agent:ensembleConsensusUnanimous"
+                        : item.ensemble_meta.consensus_level === "majority"
+                          ? "agent:ensembleConsensusMajority"
+                          : "agent:ensembleConsensusSingle",
+                      { votes: item.ensemble_meta.votes, total: item.ensemble_meta.total_passes }
+                    )}
+                  </span>
+                )}
               </div>
             </div>
             <button

@@ -66,12 +66,17 @@ from .blind_reproducer import (
     sanitize_live_verification_for_response,
     strip_live_verification_secrets,
 )
+from .ensemble import (
+    decrypt_ensemble_config,
+    sanitize_ensemble_config,
+)
 from .extensions import get_audit_engine_provider
 from .pipeline import (
     AgentTreeNodeRecord,
     AuditPipelineConfig,
     AuditPipelineResult,
     _compact_agent_checkpoint,
+    build_ensemble_pass_llms,
     build_role_llm_overrides,
     build_role_llm_service,
     merge_role_models,
@@ -1178,6 +1183,10 @@ async def sync_pipeline_state(
                 next_meta["expected_observation"] = cand.expected_observation
             if safe_blind_repro is not None:
                 next_meta["blind_repro"] = safe_blind_repro
+            if isinstance(cand.ensemble_meta, dict):
+                next_meta["ensemble_meta"] = cand.ensemble_meta
+            elif isinstance(prev_meta.get("ensemble_meta"), dict):
+                next_meta["ensemble_meta"] = prev_meta["ensemble_meta"]
             pv_entry = patch_verification_map.get(cand.finding_id)
             if pv_entry is None and row.id:
                 pv_entry = patch_verification_map.get(row.id)
@@ -1476,6 +1485,9 @@ async def _state_from_tables(db, task: AgentTask) -> dict:
             "reproduction_steps": f.poc_steps or [],
             "expected_observation": meta.get("expected_observation"),
             "verification_artifact": meta.get("verification_artifact"),
+            "ensemble_meta": meta.get("ensemble_meta")
+            if isinstance(meta.get("ensemble_meta"), dict)
+            else None,
             "blind_repro": meta.get("blind_repro")
             or (
                 f.verification_result.get("blind_repro")
@@ -2110,6 +2122,9 @@ async def run_v2_task_worker(
                 "role_models": plan.get("role_models")
                 if isinstance(plan.get("role_models"), dict)
                 else None,
+                "ensemble_config": plan.get("ensemble_config")
+                if isinstance(plan.get("ensemble_config"), dict)
+                else None,
                 "dual_critic_high_severity": plan.get("dual_critic_high_severity"),
                 "enable_project_security_memory": plan.get("enable_project_security_memory"),
                 "force_full_reaudit": bool(plan.get("force_full_reaudit", False)),
@@ -2195,6 +2210,23 @@ async def run_v2_task_worker(
         sanitized_role_models = sanitize_role_models(merged_role_models)
         persisted_role_models = (
             _encrypt_role_models(merged_role_models) if merged_role_models else None
+        )
+        decrypted_ensemble_cfg = (
+            decrypt_ensemble_config(task_meta["ensemble_config"])
+            if isinstance(task_meta["ensemble_config"], dict)
+            else None
+        )
+        sanitized_ensemble_cfg = sanitize_ensemble_config(decrypted_ensemble_cfg)
+        ensemble_pass_llms = (
+            build_ensemble_pass_llms(
+                llm_service,
+                decrypted_ensemble_cfg,
+                role_models=merged_role_models or None,
+                base_temperature=0.0,
+                output_language=effective_output_language,
+            )
+            if task_meta["audit_profile"] == "ensemble"
+            else None
         )
         effective_dual_critic = (
             bool(task_meta["dual_critic_high_severity"])
@@ -2308,6 +2340,12 @@ async def run_v2_task_worker(
                     "audit_profile": task_meta["audit_profile"],
                     "output_language": effective_output_language,
                     **(
+                        {"ensemble_config": sanitized_ensemble_cfg}
+                        if task_meta["audit_profile"] == "ensemble"
+                        and sanitized_ensemble_cfg is not None
+                        else {}
+                    ),
+                    **(
                         {
                             "prompt_template_id": prompt_template_id,
                             "prompt_template_name": prompt_template_name,
@@ -2356,6 +2394,8 @@ async def run_v2_task_worker(
                     commit_sha=commit_sha,
                     role_routing=role_routing,
                     role_models=sanitized_role_models,
+                    ensemble_config=sanitized_ensemble_cfg,
+                    ensemble_pass_llms=ensemble_pass_llms,
                     role_overrides=role_overrides or None,
                     dual_critic_high_severity=effective_dual_critic,
                     enable_project_security_memory=effective_enable_memory,

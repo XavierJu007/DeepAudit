@@ -14,7 +14,59 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 // ============ Types ============
 
 export type EngineMode = "standard" | "deep_joern" | "deep_codeql";
-export type AuditProfile = "quick" | "standard" | "deep";
+export type AuditProfile = "quick" | "standard" | "deep" | "ensemble";
+
+export interface EnsembleModelSpec {
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  reasoningEffort?: string;
+  label?: string;
+  hasApiKey?: boolean;
+}
+
+export interface EnsembleConfig {
+  pass_count: number;
+  execution_mode: "sequential" | "parallel";
+  models: EnsembleModelSpec[];
+}
+
+export interface EnsembleFindingMeta {
+  votes: number;
+  total_passes: number;
+  consensus_ratio?: number;
+  consensus_level: "unanimous" | "majority" | "single_pass";
+  passes: number[];
+  models: string[];
+  alternate_summaries?: string[];
+  representative_pass?: number;
+}
+
+export interface EnsemblePassSummary {
+  pass_index: number;
+  label: string;
+  provider: string;
+  model: string;
+  temperature: number;
+  status: string;
+  slices_completed: number;
+  raw_findings: number;
+  duration_ms: number;
+  tokens_used: number;
+}
+
+export interface EnsembleSummary {
+  pass_count: number;
+  completed_passes: number;
+  execution_mode: "sequential" | "parallel" | string;
+  passes: EnsemblePassSummary[];
+  raw_candidates_total?: number;
+  merged_candidates_total?: number;
+  unanimous_count?: number;
+  majority_count?: number;
+  single_pass_count?: number;
+}
 export type VerificationTier =
   | "tier_a_live_verified"
   | "tier_a_poc"
@@ -469,6 +521,7 @@ export interface AttackSurfaceSummary {
   gadget_reachability?: GadgetReachabilitySummary | null;
   fullstack_gaps?: FullstackGapsSummary | null;
   live_confirmation_gate?: LiveConfirmationGateSummary | null;
+  ensemble_summary?: EnsembleSummary | null;
   [key: string]: unknown;
 }
 
@@ -565,6 +618,7 @@ export interface AgentTaskRepoStats {
   gadget_reachability?: GadgetReachabilitySummary | null;
   fullstack_gaps?: FullstackGapsSummary | null;
   live_confirmation_gate?: LiveConfirmationGateSummary | null;
+  ensemble_summary?: EnsembleSummary | null;
   [key: string]: unknown;
 }
 
@@ -585,6 +639,7 @@ export interface AgentTask {
   dual_critic_high_severity?: boolean;
   force_full_reaudit?: boolean;
   role_models?: Record<string, Record<string, string>> | null;
+  ensemble_config?: EnsembleConfig | null;
   live_verification?: LiveVerificationConfig | null;
   token_budget?: number | null;
   max_cost_usd?: number | null;
@@ -749,6 +804,7 @@ export interface AgentFinding {
   verification_status?: string | null;
   framework_caveat?: boolean;
   blind_repro?: BlindReproResult | null;
+  ensemble_meta?: EnsembleFindingMeta | null;
   poc_output: string | null;
   poc_steps: string[] | null;
   verification_artifact?: VerificationArtifact | null;
@@ -817,6 +873,7 @@ export interface CreateAgentTaskRequest {
   dual_critic_high_severity?: boolean;
   force_full_reaudit?: boolean;
   role_models?: Record<string, Record<string, string>> | null;
+  ensemble_config?: EnsembleConfig | null;
   live_verification?: LiveVerificationConfig | null;
   output_language?: string;
   prompt_template_id?: string;

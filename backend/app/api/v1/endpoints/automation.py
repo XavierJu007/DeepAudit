@@ -41,7 +41,9 @@ from app.services.webhook_service import (
 router = APIRouter()
 
 _SUPPORTED_PROVIDERS = frozenset({"github", "gitlab"})
-_VALID_PROFILES = frozenset({AuditProfile.QUICK, AuditProfile.STANDARD, AuditProfile.DEEP})
+_VALID_PROFILES = frozenset(
+    {AuditProfile.QUICK, AuditProfile.STANDARD, AuditProfile.DEEP, AuditProfile.ENSEMBLE}
+)
 _MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024
 
 
@@ -52,7 +54,7 @@ class WebhookCreateRequest(BaseModel):
     pr_token: str | None = Field(default=None, max_length=512)
     auto_comment_pr: bool = False
     enabled: bool = True
-    audit_profile: Literal["quick", "standard", "deep"] = AuditProfile.STANDARD
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = AuditProfile.STANDARD
     target_branch: str | None = Field(default=None, max_length=128)
 
 
@@ -63,7 +65,7 @@ class WebhookUpdateRequest(BaseModel):
     clear_pr_token: bool = False
     auto_comment_pr: bool | None = None
     enabled: bool | None = None
-    audit_profile: Literal["quick", "standard", "deep"] | None = None
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] | None = None
     target_branch: str | None = Field(default=None, max_length=128)
 
 
@@ -93,7 +95,7 @@ class ScheduleCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     cron_expr: str = Field(..., min_length=9, max_length=64)
     branch: str | None = Field(default=None, max_length=128)
-    audit_profile: Literal["quick", "standard", "deep"] = AuditProfile.STANDARD
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = AuditProfile.STANDARD
     enabled: bool = True
 
 
@@ -101,7 +103,7 @@ class ScheduleUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     cron_expr: str | None = Field(default=None, min_length=9, max_length=64)
     branch: str | None = Field(default=None, max_length=128)
-    audit_profile: Literal["quick", "standard", "deep"] | None = None
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] | None = None
     enabled: bool | None = None
 
 

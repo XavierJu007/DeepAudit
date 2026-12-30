@@ -6,10 +6,11 @@ from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from app.core.config import settings as app_settings
-from app.utils.redaction import redact_log_value, redact_secrets
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.config import settings as app_settings
+from app.utils.redaction import redact_log_value, redact_secrets
 
 from ..blackboard.models import AuditSlice, CandidateFinding, SastSignal
 from ..pipeline import (
@@ -135,7 +136,7 @@ class RemoteAuditSubmitRequest(BaseModel):
     task_id: str = Field(min_length=1)
     run_id: str | None = None
     workspace_path: str = Field(min_length=1)
-    audit_profile: Literal["quick", "standard", "deep"] = "deep"
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = "deep"
     engine_mode: Literal["standard", "deep_joern", "deep_codeql"] = "standard"
     exclude_patterns: list[str] = Field(default_factory=list)
     target_files: list[str] | None = None

@@ -260,7 +260,9 @@ class RiskWeightedSlicer:
         if max_slices is not None and max_slices < 0:
             raise ValueError("max_slices must be non-negative")
         self.audit_profile = (
-            audit_profile if audit_profile in {"quick", "standard", "deep"} else "deep"
+            audit_profile
+            if audit_profile in {"quick", "standard", "deep", "ensemble"}
+            else "deep"
         )
         self.cap = max_slices
 
@@ -855,8 +857,8 @@ class RiskWeightedSlicer:
                 for chunk in _chunks(paths, by_file):
                     add("entrypoint_module", f"Module review: {directory}", chunk, "P2")
 
-        # In deep mode with recon enabled, append P2 slices for every remaining non-test source file.
-        if self.audit_profile == "deep" and recon_model is not None:
+        # In deep/ensemble mode with recon enabled, append P2 slices for every remaining non-test source file.
+        if self.audit_profile in {"deep", "ensemble"} and recon_model is not None:
             uncovered = non_test_sources.difference(
                 p for item in candidates for p in item.target_files
             )

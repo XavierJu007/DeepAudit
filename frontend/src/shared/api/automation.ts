@@ -2,7 +2,7 @@ import { apiClient } from "./serverClient";
 import { downloadBlob } from "@/shared/utils/utils";
 
 export type WebhookProvider = "github" | "gitlab";
-export type AutomationAuditProfile = "quick" | "standard" | "deep";
+export type AutomationAuditProfile = "quick" | "standard" | "deep" | "ensemble";
 
 export interface ProjectWebhook {
   id: string;

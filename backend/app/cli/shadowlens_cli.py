@@ -605,7 +605,7 @@ def _build_parser() -> _CliParser:
     p_audit.add_argument("--name", help="Optional task name.")
     p_audit.add_argument(
         "--profile",
-        choices=("quick", "standard", "deep"),
+        choices=("quick", "standard", "deep", "ensemble"),
         default="standard",
         help="Audit depth profile (default: standard).",
     )

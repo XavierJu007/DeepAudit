@@ -219,6 +219,8 @@ def _preserve_verified_state(target: CandidateFinding, existing: CandidateFindin
                     getattr(target, attr)
                 ):
                     setattr(target, attr, val)
+    if existing.ensemble_meta is not None and target.ensemble_meta is None:
+        target.ensemble_meta = dict(existing.ensemble_meta)
 
 
 def _snapshot_priority(finding: CandidateFinding) -> tuple:
