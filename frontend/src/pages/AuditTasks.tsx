@@ -37,7 +37,7 @@ import CreateTaskDialog from "@/components/audit/CreateTaskDialog";
 import TerminalProgressDialog, { getTerminalTaskType } from "@/components/audit/TerminalProgressDialog";
 import ExportReportDialog from "@/components/reports/ExportReportDialog";
 import { calculateTaskProgress } from "@/shared/utils/utils";
-import { getAgentTasks, cancelAgentTask, getAgentFindings, type AgentTask, type AgentFinding } from "@/shared/api/agentTasks";
+import { getAgentTasks, cancelAgentTask, getAgentFindings, type AgentTask, type AgentFinding, type AuditDomain } from "@/shared/api/agentTasks";
 import ReportExportDialog from "@/pages/AgentAudit/components/LazyReportExportDialog";
 
 // Zombie task detection config
@@ -65,6 +65,7 @@ export default function AuditTasks() {
   // Agent任务状态
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
   const [agentLoading, setAgentLoading] = useState(true);
+  const [domainFilter, setDomainFilter] = useState<"any" | AuditDomain>("any");
   const [cancellingAgentTaskId, setCancellingAgentTaskId] = useState<string | null>(null);
   const [exportingTaskId, setExportingTaskId] = useState<string | null>(null);
   const [showExportDialog, setShowExportDialog] = useState(false);
@@ -343,11 +344,40 @@ export default function AuditTasks() {
     return matchesSearch && matchesStatus;
   });
 
+  const resolveTaskDomain = (task: AgentTask): AuditDomain => {
+    const raw = task.audit_domain;
+    if (raw === "quality" || raw === "performance" || raw === "all" || raw === "security") {
+      return raw;
+    }
+    return "security";
+  };
+
+  const renderDomainLabel = (domain: AuditDomain) => {
+    const meta =
+      domain === "quality"
+        ? { dot: "bg-primary", text: "text-primary", label: translate("audit:domainQuality") }
+        : domain === "performance"
+          ? { dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400", label: translate("audit:domainPerformance") }
+          : domain === "all"
+            ? { dot: "bg-sky-500", text: "text-sky-700 dark:text-sky-400", label: translate("audit:domainFullStack") }
+            : { dot: "bg-muted-foreground/60", text: "text-muted-foreground", label: translate("audit:domainSecurity") };
+    return (
+      <span
+        data-task-domain={domain}
+        className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${meta.text}`}
+      >
+        <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+        {meta.label}
+      </span>
+    );
+  };
+
   const filteredAgentTasks = agentTasks.filter(task => {
     const matchesSearch = (task.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
       task.task_type.toLowerCase().includes(searchTerm.toLowerCase());
     const matchesStatus = statusFilter === "all" || task.status === statusFilter;
-    return matchesSearch && matchesStatus;
+    const matchesDomain = domainFilter === "any" || resolveTaskDomain(task) === domainFilter;
+    return matchesSearch && matchesStatus && matchesDomain;
   });
 
   // 统计数据
@@ -512,6 +542,39 @@ export default function AuditTasks() {
       {/* Agent Task List */}
       {activeTab === "agent" && (
         <>
+          <div
+            role="group"
+            aria-label={translate("audit:domainFilterLabel")}
+            className="flex flex-wrap items-center gap-5 border-b border-border/50 text-xs relative z-10"
+          >
+            {(
+              [
+                { key: "any", label: translate("audit:domainAll") },
+                { key: "security", label: translate("audit:domainSecurity") },
+                { key: "quality", label: translate("audit:domainQuality") },
+                { key: "performance", label: translate("audit:domainPerformance") },
+                { key: "all", label: translate("audit:domainFullStack") },
+              ] as const
+            ).map(({ key, label }) => {
+              const active = domainFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  data-task-domain-filter={key}
+                  aria-pressed={active}
+                  onClick={() => setDomainFilter(key)}
+                  className={`-mb-px whitespace-nowrap border-b-2 pb-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    active
+                      ? "border-primary font-medium text-foreground"
+                      : "border-transparent text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
           {filteredAgentTasks.length > 0 ? (
             <div className="divide-y divide-border/60 relative z-10">
               {filteredAgentTasks.map((task) => (
@@ -540,6 +603,7 @@ export default function AuditTasks() {
                       </div>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
+                      {renderDomainLabel(resolveTaskDomain(task))}
                       {getStatusBadge(task.status)}
                     </div>
                   </div>
@@ -558,6 +622,12 @@ export default function AuditTasks() {
                       <span className="text-muted-foreground uppercase">{translate("common:issuesFound")}</span>
                       <span className="text-sm font-semibold text-amber-700 dark:text-amber-400">{task.findings_count}</span>
                     </div>
+                    {(task.suppressed_findings_count ?? 0) > 0 && (
+                      <div className="inline-flex items-baseline gap-1.5" data-suppressed-count={task.suppressed_findings_count}>
+                        <span className="text-muted-foreground uppercase">{translate("audit:suppressedCountLabel")}</span>
+                        <span className="text-sm font-semibold text-muted-foreground">{task.suppressed_findings_count}</span>
+                      </div>
+                    )}
                     <div className="inline-flex items-baseline gap-1.5">
                       <span className="text-muted-foreground uppercase">{translate("common:toolCalls")}</span>
                       <span className="text-sm font-semibold text-sky-700 dark:text-sky-400">{task.tool_calls_count || 0}</span>
@@ -676,12 +746,12 @@ export default function AuditTasks() {
             <div className="py-16 text-center relative z-10">
               <Bot className="w-12 h-12 text-muted-foreground/70 mx-auto mb-4" />
               <h3 className="text-lg font-semibold text-foreground mb-2">
-                {searchTerm || statusFilter !== "all" ? translate("audit:noMatchingAgentTasks") : translate("audit:noAgentAuditsYet")}
+                {searchTerm || statusFilter !== "all" || domainFilter !== "any" ? translate("audit:noMatchingAgentTasks") : translate("audit:noAgentAuditsYet")}
               </h3>
               <p className="text-sm text-muted-foreground mb-6">
-                {searchTerm || statusFilter !== "all" ? translate("audit:tryChangingYourSearchOrFilters") : translate("audit:createYourFirstAgentAuditToBeginASecurity")}
+                {searchTerm || statusFilter !== "all" || domainFilter !== "any" ? translate("audit:tryChangingYourSearchOrFilters") : translate("audit:createYourFirstAgentAuditToBeginASecurity")}
               </p>
-              {!searchTerm && statusFilter === "all" && (
+              {!searchTerm && statusFilter === "all" && domainFilter === "any" && (
                 <Button className="cyber-btn-primary" onClick={() => navigate("/")}>
                   <Bot className="w-4 h-4 mr-2" />
                   {translate("audit:createAgentAudit")}

@@ -1,6 +1,6 @@
 import i18n from "@/i18n";
 import { marked } from "marked";
-import type { AgentFinding, ComposedAttackChain } from "@/shared/api/agentTasks";
+import type { AgentFinding, AuditDomain, ComposedAttackChain, IssueDomain } from "@/shared/api/agentTasks";
 import { downloadTaskSarif } from "@/shared/api/diffAndSarif";
 import {
   extractVerificationTemplates,
@@ -11,6 +11,122 @@ import { locationLabel } from "./workbench";
 
 export async function exportAgentSarif(taskId: string): Promise<void> {
   await downloadTaskSarif("agent", taskId);
+}
+
+export function resolveReportDomain(raw?: string | null): AuditDomain {
+  if (raw === "quality" || raw === "performance" || raw === "all" || raw === "security") {
+    return raw;
+  }
+  return "security";
+}
+
+function resolveFindingDomain(finding: Partial<AgentFinding>): IssueDomain {
+  if (finding.issue_domain === "quality" || finding.issue_domain === "performance") {
+    return finding.issue_domain;
+  }
+  return "security";
+}
+
+export function reportDomainTitle(domain: AuditDomain): string {
+  switch (domain) {
+    case "quality":
+      return i18n.t("agent:qualityAuditReport");
+    case "performance":
+      return i18n.t("agent:performanceAuditReport");
+    case "all":
+      return i18n.t("agent:fullStackAuditReport");
+    default:
+      return i18n.t("agent:securityAuditReport");
+  }
+}
+
+export function reportDomainSummary(domain: AuditDomain): string {
+  switch (domain) {
+    case "quality":
+      return i18n.t("agent:reportSummaryQuality");
+    case "performance":
+      return i18n.t("agent:reportSummaryPerformance");
+    case "all":
+      return i18n.t("agent:reportSummaryAll");
+    default:
+      return i18n.t("agent:reportSummarySecurity");
+  }
+}
+
+function issueDomainLabel(domain: IssueDomain): string {
+  switch (domain) {
+    case "quality":
+      return i18n.t("agent:findingsDomainQuality");
+    case "performance":
+      return i18n.t("agent:findingsDomainPerformance");
+    default:
+      return i18n.t("agent:findingsDomainSecurity");
+  }
+}
+
+function suppressionStatusLabel(status?: string | null): string {
+  switch (status) {
+    case "false_positive":
+      return i18n.t("agent:suppressionStatusFalsePositive");
+    case "accepted_risk":
+      return i18n.t("agent:suppressionStatusAcceptedRisk");
+    case "wont_fix":
+      return i18n.t("agent:suppressionStatusWontFix");
+    default:
+      return status || "—";
+  }
+}
+
+function formatDomainMetricsLine(
+  domain: IssueDomain,
+  metrics: Record<string, unknown> | null | undefined,
+): string | null {
+  if (domain === "security" || !metrics || typeof metrics !== "object") return null;
+  const parts: string[] = [];
+  const num = (key: string) =>
+    typeof metrics[key] === "number" && Number.isFinite(metrics[key]) ? (metrics[key] as number) : null;
+  const str = (key: string) =>
+    typeof metrics[key] === "string" && (metrics[key] as string).trim()
+      ? (metrics[key] as string).trim()
+      : null;
+
+  if (domain === "quality") {
+    const cc = num("cyclomatic_complexity");
+    const cog = num("cognitive_complexity");
+    const depth = num("nesting_depth");
+    const loc = num("loc");
+    const params = num("param_count");
+    const cloneLines = num("clone_lines");
+    if (cc != null) parts.push(i18n.t("agent:metricCyclomatic", { value: cc }));
+    if (cog != null) parts.push(i18n.t("agent:metricCognitive", { value: cog }));
+    if (depth != null) parts.push(i18n.t("agent:metricNestingDepth", { value: depth }));
+    if (loc != null) parts.push(i18n.t("agent:metricLoc", { value: loc }));
+    if (params != null) parts.push(i18n.t("agent:metricParams", { value: params }));
+    if (cloneLines != null) parts.push(i18n.t("agent:metricCloneLines", { value: cloneLines }));
+    if (Array.isArray(metrics.peer_locations) && metrics.peer_locations.length > 0) {
+      parts.push(i18n.t("agent:metricClonePeers", { value: metrics.peer_locations.length }));
+    }
+    if (Array.isArray(metrics.cycle_path) && metrics.cycle_path.length > 0) {
+      parts.push(i18n.t("agent:metricCyclePath", { path: metrics.cycle_path.join(" → ") }));
+    } else {
+      const cycle = str("cycle_path");
+      if (cycle) parts.push(i18n.t("agent:metricCyclePath", { path: cycle }));
+    }
+  } else if (domain === "performance") {
+    const kind = str("bottleneck_kind");
+    const before = str("complexity_before");
+    const after = str("complexity_after");
+    const gain = str("expected_gain");
+    if (kind) parts.push(i18n.t("agent:metricBottleneckKind", { kind }));
+    if (before && after) {
+      parts.push(i18n.t("agent:metricComplexityTransition", { before, after }));
+    } else if (before) {
+      parts.push(before);
+    }
+    if (gain) parts.push(i18n.t("agent:metricExpectedGain", { gain }));
+  }
+
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 export interface ExportOptions {
@@ -91,11 +207,34 @@ export function serializeReportJson(data: unknown, options: ExportOptions): stri
   if (!report || typeof report !== "object" || Array.isArray(report)) throw new Error("Invalid report");
   const composedChains = extractComposedAttackChains(report as Record<string, unknown>);
   if (!options.includeMetadata) {
-    const { security_score, total_findings, verified_findings, findings_rejected_fp, severity_distribution } = report.summary ?? {};
+    const {
+      security_score,
+      total_findings,
+      active_findings_count,
+      verified_findings,
+      findings_rejected_fp,
+      suppressed_findings,
+      suppressed_count,
+      by_domain,
+      severity_distribution,
+    } = report.summary ?? {};
+    const auditDomain = report.report_metadata?.audit_domain;
+    const resolvedSuppressed = suppressed_count ?? suppressed_findings;
     report = {
-      summary: { security_score, total_findings, verified_findings, findings_rejected_fp, severity_distribution },
+      ...(auditDomain ? { report_metadata: { audit_domain: auditDomain } } : {}),
+      summary: {
+        security_score,
+        total_findings,
+        ...(active_findings_count != null ? { active_findings_count } : {}),
+        verified_findings,
+        findings_rejected_fp,
+        ...(resolvedSuppressed != null ? { suppressed_count: resolvedSuppressed } : {}),
+        ...(by_domain ? { by_domain } : {}),
+        severity_distribution,
+      },
       ...(composedChains.length > 0 ? { composed_attack_chains: composedChains } : {}),
       findings: report.findings,
+      ...(Array.isArray(report.suppressed_findings) ? { suppressed_findings: report.suppressed_findings } : {}),
     };
   } else if (composedChains.length > 0 && !Array.isArray((report as Record<string, unknown>).composed_attack_chains)) {
     report = { ...report, composed_attack_chains: composedChains };
@@ -119,12 +258,17 @@ interface FilteredReport {
     engine_version?: string;
     engine_mode?: string;
     task_status?: string;
+    audit_domain?: AuditDomain | string;
   };
   summary?: {
     security_score?: number;
     total_findings?: number;
+    active_findings_count?: number;
     verified_findings?: number;
     findings_rejected_fp?: number;
+    suppressed_findings?: number;
+    suppressed_count?: number;
+    by_domain?: Record<string, number>;
     slices_completed?: number;
     slices_total?: number;
   };
@@ -134,6 +278,7 @@ interface FilteredReport {
   } | null;
   composed_attack_chains?: ComposedAttackChain[];
   findings: Partial<AgentFinding>[];
+  suppressed_findings?: Partial<AgentFinding>[];
 }
 
 function fenced(code: string, language = "") {
@@ -145,29 +290,58 @@ function fenced(code: string, language = "") {
 
 export function filteredReportMarkdown(
   json: string,
-  options?: { composedAttackChains?: ComposedAttackChain[] },
+  options?: { composedAttackChains?: ComposedAttackChain[]; auditDomain?: AuditDomain },
 ): string {
   const parsed: FilteredReport = JSON.parse(json);
   const { report_metadata: meta, summary, findings } = parsed;
   if (!Array.isArray(findings)) throw new Error("Missing report findings");
+
+  const auditDomain = resolveReportDomain(meta?.audit_domain ?? options?.auditDomain);
+  const activeFindings = findings.filter(item => item.suppressed !== true);
+  const inlineSuppressed = findings.filter(item => item.suppressed === true);
+  const extraSuppressed = Array.isArray(parsed.suppressed_findings)
+    ? parsed.suppressed_findings.filter(item => item && typeof item === "object")
+    : [];
+  const suppressedFindings = [...inlineSuppressed, ...extraSuppressed];
+
   const composedChains =
     options?.composedAttackChains?.length
       ? options.composedAttackChains
       : extractComposedAttackChains(parsed as unknown as Record<string, unknown>);
-  const blocks = [`# ShadowLens — ${i18n.t("agent:securityAuditReport")}${meta?.project_name ? " — " + meta.project_name : ""}`];
+  const blocks = [`# ShadowLens — ${reportDomainTitle(auditDomain)}${meta?.project_name ? " — " + meta.project_name : ""}`];
+  blocks.push(reportDomainSummary(auditDomain));
+
   function field(label: string, value: unknown) {
     if (value != null && value !== "") blocks.push(`**${label}**: ${value}`);
   }
   field("ID", meta?.task_id);
+  field(i18n.t("agent:reportDomainLabel"), reportDomainTitle(auditDomain));
   field(i18n.t("agent:analysisEngine"), [meta?.engine_version, meta?.engine_mode].filter(Boolean).join(" / "));
   field(i18n.t("common:uiStatus"), meta?.task_status);
-  field(i18n.t("common:securityScore"), summary?.security_score);
-  field(i18n.t("agent:findings"), summary?.total_findings ?? findings.length);
-  field(i18n.t("common:verified"), summary?.verified_findings);
+  if (auditDomain === "security" || auditDomain === "all") {
+    field(i18n.t("common:securityScore"), summary?.security_score);
+  }
+  const totalSuppressedCount = Math.max(
+    suppressedFindings.length,
+    summary?.suppressed_count ?? summary?.suppressed_findings ?? 0,
+  );
+  const displayActiveCount = summary?.active_findings_count ?? activeFindings.length;
+  field(
+    auditDomain === "security" ? i18n.t("agent:findings") : i18n.t("agent:reportTotalFindings"),
+    totalSuppressedCount > 0
+      ? i18n.t("agent:reportActiveVsSuppressed", {
+          active: displayActiveCount,
+          suppressed: totalSuppressedCount,
+        })
+      : (summary?.total_findings ?? activeFindings.length),
+  );
+  if (auditDomain === "security" || auditDomain === "all") {
+    field(i18n.t("common:verified"), summary?.verified_findings);
+  }
   field(i18n.t("agent:criticRejectedFalsePositives"), summary?.findings_rejected_fp);
   if (summary?.slices_total != null) field(i18n.t("agent:sliceCoverage"), `${summary.slices_completed ?? 0}/${summary.slices_total}`);
 
-  if (composedChains.length > 0) {
+  if (composedChains.length > 0 && (auditDomain === "security" || auditDomain === "all")) {
     blocks.push(`## ${i18n.t("agent:composedChainsTitle")}`);
     for (const [chainIndex, chain] of composedChains.entries()) {
       const confText = confidenceLabel(chain.chain_confidence);
@@ -201,17 +375,28 @@ export function filteredReportMarkdown(
   }
 
   blocks.push(`## ${i18n.t("agent:vulnerabilityFindings")}`);
-  for (const [index, finding] of findings.entries()) {
+  for (const [index, finding] of activeFindings.entries()) {
+    const issueDomain = resolveFindingDomain(finding);
+    const isSecurity = issueDomain === "security";
     blocks.push(`### ${index + 1}. [${(finding.severity ?? "").toUpperCase()}] ${finding.title ?? ""}`);
-    field("CWE", [finding.vulnerability_type, finding.cwe_id].filter(Boolean).join(" / "));
+    field(i18n.t("agent:reportIssueDomainLabel"), issueDomainLabel(issueDomain));
+    if (isSecurity) {
+      field("CWE", [finding.vulnerability_type, finding.cwe_id].filter(Boolean).join(" / "));
+    } else if (finding.vulnerability_type) {
+      field(i18n.t("agent:vulnerabilityType"), finding.vulnerability_type);
+    }
+    const metricsLine = formatDomainMetricsLine(issueDomain, finding.domain_metrics);
+    field(i18n.t("agent:metricDomainSummaryTitle"), metricsLine);
     field(i18n.t("agent:sourceLocation"), locationLabel(finding.file_path ?? null, finding.line_start, finding.line_end));
-    field(i18n.t("agent:verification"), finding.verification_tier);
-    const provenance = isStaticVerificationTemplate(finding)
-      ? i18n.t("agent:verificationProvenanceStatic")
-      : isSandboxExecutedFinding(finding)
-        ? i18n.t("agent:verificationProvenanceSandbox")
-        : undefined;
-    field(i18n.t("agent:verificationProvenanceLabel"), provenance);
+    if (isSecurity) {
+      field(i18n.t("agent:verification"), finding.verification_tier);
+      const provenance = isStaticVerificationTemplate(finding)
+        ? i18n.t("agent:verificationProvenanceStatic")
+        : isSandboxExecutedFinding(finding)
+          ? i18n.t("agent:verificationProvenanceSandbox")
+          : undefined;
+      field(i18n.t("agent:verificationProvenanceLabel"), provenance);
+    }
     field(i18n.t("agent:criticReview"), finding.critic_verdict);
     if (finding.description) blocks.push(finding.description);
     field(i18n.t("agent:verdictRationale"), finding.critic_reasoning);
@@ -223,34 +408,56 @@ export function filteredReportMarkdown(
       }
     } else if (finding.code_snippet) blocks.push(fenced(finding.code_snippet));
 
-    const { curlCommand, httpRaw, rawScript, steps, expectedObservation, sandboxOutput } =
-      extractVerificationTemplates(finding);
-    if (curlCommand) {
-      blocks.push(`**${i18n.t("agent:verificationTabCurl")}**`);
-      blocks.push(fenced(curlCommand, "bash"));
-    }
-    if (httpRaw) {
-      blocks.push(`**${i18n.t("agent:verificationTabBurp")}**`);
-      blocks.push(fenced(httpRaw, "http"));
-    }
-    if (rawScript) {
-      blocks.push(`**${i18n.t("agent:verificationScriptPoc")}**`);
-      blocks.push(fenced(rawScript));
-    }
-    if (steps.length > 0) {
-      blocks.push(`**${i18n.t("agent:verificationSteps")}**`);
-      blocks.push(steps.map((step, stepIdx) => `${stepIdx + 1}. ${step}`).join("\n"));
-    }
-    if (expectedObservation) {
-      field(i18n.t("agent:expectedObservationHeading"), expectedObservation);
-    }
-    if (sandboxOutput) {
-      blocks.push(`**${i18n.t("agent:sandboxExecutedOutputHeading")}**`);
-      blocks.push(fenced(sandboxOutput));
+    if (isSecurity) {
+      const { curlCommand, httpRaw, rawScript, steps, expectedObservation, sandboxOutput } =
+        extractVerificationTemplates(finding);
+      if (curlCommand) {
+        blocks.push(`**${i18n.t("agent:verificationTabCurl")}**`);
+        blocks.push(fenced(curlCommand, "bash"));
+      }
+      if (httpRaw) {
+        blocks.push(`**${i18n.t("agent:verificationTabBurp")}**`);
+        blocks.push(fenced(httpRaw, "http"));
+      }
+      if (rawScript) {
+        blocks.push(`**${i18n.t("agent:verificationScriptPoc")}**`);
+        blocks.push(fenced(rawScript));
+      }
+      if (steps.length > 0) {
+        blocks.push(`**${i18n.t("agent:verificationSteps")}**`);
+        blocks.push(steps.map((step, stepIdx) => `${stepIdx + 1}. ${step}`).join("\n"));
+      }
+      if (expectedObservation) {
+        field(i18n.t("agent:expectedObservationHeading"), expectedObservation);
+      }
+      if (sandboxOutput) {
+        blocks.push(`**${i18n.t("agent:sandboxExecutedOutputHeading")}**`);
+        blocks.push(fenced(sandboxOutput));
+      }
     }
 
     field(i18n.t("common:remediation"), finding.suggestion);
     if (finding.fix_code) blocks.push(fenced(finding.fix_code, "diff"));
+  }
+
+  if (suppressedFindings.length > 0) {
+    const appendixHeading = i18n.t("agent:reportSuppressedAppendix", { count: suppressedFindings.length });
+    blocks.push(`## ${appendixHeading}`);
+    blocks.push(`<details>\n<summary>${appendixHeading}</summary>`);
+    for (const [index, finding] of suppressedFindings.entries()) {
+      const rule = finding.suppression_rule;
+      const issueDomain = resolveFindingDomain(finding);
+      blocks.push(`### ${index + 1}. [${(finding.severity ?? "").toUpperCase()}] ${finding.title ?? ""}`);
+      field(i18n.t("agent:reportIssueDomainLabel"), issueDomainLabel(issueDomain));
+      field(i18n.t("agent:sourceLocation"), locationLabel(finding.file_path ?? null, finding.line_start, finding.line_end));
+      field(i18n.t("agent:reportSuppressionStatus"), suppressionStatusLabel(rule?.status ?? finding.status));
+      if (rule?.reason) field(i18n.t("agent:reportSuppressionReason"), rule.reason);
+      field(
+        i18n.t("agent:reportSuppressionExpires"),
+        rule?.expires_at ? rule.expires_at : i18n.t("agent:reportNoExpiry"),
+      );
+    }
+    blocks.push(`</details>`);
   }
   return blocks.join("\n\n") + "\n";
 }

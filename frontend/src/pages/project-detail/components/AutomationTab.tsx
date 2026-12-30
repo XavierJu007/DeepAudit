@@ -24,6 +24,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import { copyToClipboard } from "@/shared/utils/utils";
+import type { AuditDomain } from "@/shared/api/agentTasks";
+import { AlertChannelsPanel } from "./AlertChannelsPanel";
 import {
   buildWebhookCallbackUrl,
   createProjectSchedule,
@@ -134,6 +136,7 @@ export function AutomationTab({
   const [webhookName, setWebhookName] = useState("");
   const [webhookProvider, setWebhookProvider] = useState<WebhookProvider>("github");
   const [webhookDepth, setWebhookDepth] = useState<AutomationAuditProfile>("standard");
+  const [webhookDomain, setWebhookDomain] = useState<AuditDomain>("security");
   const [webhookBranch, setWebhookBranch] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
   const [webhookPrToken, setWebhookPrToken] = useState("");
@@ -145,6 +148,7 @@ export function AutomationTab({
   const [scheduleCron, setScheduleCron] = useState<string>(CRON_PRESETS.daily);
   const [scheduleBranch, setScheduleBranch] = useState(defaultBranch || "main");
   const [scheduleDepth, setScheduleDepth] = useState<AutomationAuditProfile>("standard");
+  const [scheduleDomain, setScheduleDomain] = useState<AuditDomain>("security");
 
   const requestIdRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
@@ -211,6 +215,26 @@ export function AutomationTab({
     { value: "deep", label: translate("projects:automationWebhookDepthDeep") },
   ];
 
+  const domainOptions = [
+    { value: "security", label: translate("projects:automationDomainSecurity") },
+    { value: "quality", label: translate("projects:automationDomainQuality") },
+    { value: "performance", label: translate("projects:automationDomainPerformance") },
+    { value: "all", label: translate("projects:automationDomainAll") },
+  ];
+
+  function formatAuditDomain(domain?: AuditDomain): string {
+    switch (domain) {
+      case "quality":
+        return translate("projects:automationDomainQuality");
+      case "performance":
+        return translate("projects:automationDomainPerformance");
+      case "all":
+        return translate("projects:automationDomainAll");
+      default:
+        return translate("projects:automationDomainSecurity");
+    }
+  }
+
   const providerOptions = [
     { value: "github", label: translate("projects:automationWebhookProviderGithub") },
     { value: "gitlab", label: translate("projects:automationWebhookProviderGitlab") },
@@ -264,12 +288,14 @@ export function AutomationTab({
         auto_comment_pr: autoCommentPr,
         enabled: true,
         audit_profile: webhookDepth,
+        ...(webhookDomain !== "security" ? { audit_domain: webhookDomain } : {}),
         ...(trimmedBranch ? { target_branch: trimmedBranch } : {}),
       });
       setWebhooks((prev) => [created, ...prev]);
       setWebhookName("");
       setWebhookProvider("github");
       setWebhookDepth("standard");
+      setWebhookDomain("security");
       setWebhookBranch("");
       setWebhookSecret("");
       setWebhookPrToken("");
@@ -363,6 +389,7 @@ export function AutomationTab({
         cron_expr: trimmedCron,
         ...(trimmedBranch ? { branch: trimmedBranch } : {}),
         audit_profile: scheduleDepth,
+        ...(scheduleDomain !== "security" ? { audit_domain: scheduleDomain } : {}),
         enabled: true,
       });
       setSchedules((prev) => [created, ...prev]);
@@ -371,6 +398,7 @@ export function AutomationTab({
       setScheduleCron(CRON_PRESETS.daily);
       setScheduleBranch(defaultBranch || "main");
       setScheduleDepth("standard");
+      setScheduleDomain("security");
       toast.success(translate("projects:automationScheduleCreated"));
     } catch (error) {
       const message = extractErrorMessage(error, translate("projects:automationScheduleCreateFailed"));
@@ -606,6 +634,11 @@ export function AutomationTab({
                       <span className="font-mono text-xs text-muted-foreground">
                         {webhook.audit_profile}
                       </span>
+                      {webhook.audit_domain && webhook.audit_domain !== "security" && (
+                        <span className="font-mono text-xs text-primary">
+                          {formatAuditDomain(webhook.audit_domain)}
+                        </span>
+                      )}
                       {webhook.target_branch && (
                         <span className="font-mono text-xs text-muted-foreground">
                           {webhook.target_branch}
@@ -722,7 +755,7 @@ export function AutomationTab({
           <h5 className="font-mono text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             {translate("projects:automationWebhookAddTitle")}
           </h5>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div className="space-y-1">
               <Label htmlFor="webhook-name" className="text-xs text-muted-foreground">
                 {translate("projects:automationWebhookNameLabel")}
@@ -764,6 +797,21 @@ export function AutomationTab({
                 disabled={!canManage || savingWebhook}
                 triggerClassName="h-8 w-full px-2.5 text-xs font-mono"
                 options={depthOptions}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="webhook-domain" className="text-xs text-muted-foreground">
+                {translate("projects:automationDomainLabel")}
+              </Label>
+              <ThemedSelect
+                id="webhook-domain"
+                ariaLabel={translate("projects:automationDomainLabel")}
+                value={webhookDomain}
+                onValueChange={(value) => setWebhookDomain(value as AuditDomain)}
+                disabled={!canManage || savingWebhook}
+                triggerClassName="h-8 w-full px-2.5 text-xs font-mono"
+                options={domainOptions}
               />
             </div>
 
@@ -926,6 +974,11 @@ export function AutomationTab({
                       <span className="font-mono text-xs text-muted-foreground">
                         {schedule.audit_profile}
                       </span>
+                      {schedule.audit_domain && schedule.audit_domain !== "security" && (
+                        <span className="font-mono text-xs text-primary">
+                          {formatAuditDomain(schedule.audit_domain)}
+                        </span>
+                      )}
                       <span className="text-xs text-muted-foreground">
                         {schedule.enabled
                           ? translate("projects:automationStatusEnabled")
@@ -1025,7 +1078,7 @@ export function AutomationTab({
           <h5 className="font-mono text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             {translate("projects:automationScheduleAddTitle")}
           </h5>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div className="space-y-1">
               <Label htmlFor="schedule-name" className="text-xs text-muted-foreground">
                 {translate("projects:automationScheduleNameLabel")}
@@ -1095,6 +1148,20 @@ export function AutomationTab({
                 disabled={!canManage || savingSchedule}
                 triggerClassName="h-8 w-full px-2.5 text-xs font-mono"
                 options={depthOptions}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="schedule-domain" className="text-xs text-muted-foreground">
+                {translate("projects:automationDomainLabel")}
+              </Label>
+              <ThemedSelect
+                id="schedule-domain"
+                ariaLabel={translate("projects:automationDomainLabel")}
+                value={scheduleDomain}
+                onValueChange={(value) => setScheduleDomain(value as AuditDomain)}
+                disabled={!canManage || savingSchedule}
+                triggerClassName="h-8 w-full px-2.5 text-xs font-mono"
+                options={domainOptions}
               />
             </div>
           </div>
@@ -1189,6 +1256,9 @@ export function AutomationTab({
           </div>
         )}
       </section>
+
+      {/* Section 4: Outbound Alert Channels */}
+      <AlertChannelsPanel projectId={projectId} canManage={canManage} />
     </div>
   );
 }

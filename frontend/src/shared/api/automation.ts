@@ -1,8 +1,16 @@
 import { apiClient } from "./serverClient";
 import { downloadBlob } from "@/shared/utils/utils";
+import type { AuditDomain } from "./agentTasks";
 
 export type WebhookProvider = "github" | "gitlab";
 export type AutomationAuditProfile = "quick" | "standard" | "deep" | "ensemble";
+export type AlertProvider = "feishu" | "dingtalk" | "slack" | "wecom" | "generic";
+export type AlertEvent =
+  | "audit_completed"
+  | "audit_failed"
+  | "new_critical_high"
+  | "pr_review_posted";
+export type AlertSeverity = "critical" | "high" | "medium" | "low" | "info";
 
 export interface ProjectWebhook {
   id: string;
@@ -11,9 +19,12 @@ export interface ProjectWebhook {
   name: string;
   has_secret: boolean;
   has_pr_token: boolean;
+  secret_preview?: string | null;
+  pr_token_preview?: string | null;
   auto_comment_pr: boolean;
   enabled: boolean;
   audit_profile: AutomationAuditProfile | string;
+  audit_domain?: AuditDomain;
   target_branch: string | null;
   callback_path: string;
   last_triggered_at: string | null;
@@ -31,6 +42,7 @@ export interface CreateWebhookPayload {
   auto_comment_pr?: boolean;
   enabled?: boolean;
   audit_profile?: AutomationAuditProfile;
+  audit_domain?: AuditDomain;
   target_branch?: string;
 }
 
@@ -39,9 +51,11 @@ export interface UpdateWebhookPayload {
   name?: string;
   secret?: string;
   pr_token?: string;
+  clear_pr_token?: boolean;
   auto_comment_pr?: boolean;
   enabled?: boolean;
   audit_profile?: AutomationAuditProfile;
+  audit_domain?: AuditDomain;
   target_branch?: string | null;
 }
 
@@ -52,6 +66,7 @@ export interface ProjectSchedule {
   cron_expr: string;
   branch: string | null;
   audit_profile: AutomationAuditProfile | string;
+  audit_domain?: AuditDomain;
   enabled: boolean;
   last_run_at: string | null;
   next_run_at: string | null;
@@ -66,6 +81,7 @@ export interface CreateSchedulePayload {
   cron_expr: string;
   branch?: string;
   audit_profile?: AutomationAuditProfile;
+  audit_domain?: AuditDomain;
   enabled?: boolean;
 }
 
@@ -74,7 +90,94 @@ export interface UpdateSchedulePayload {
   cron_expr?: string;
   branch?: string | null;
   audit_profile?: AutomationAuditProfile;
+  audit_domain?: AuditDomain;
   enabled?: boolean;
+}
+
+export interface AlertChannel {
+  id: string;
+  project_id: string;
+  name: string;
+  provider: AlertProvider;
+  url_masked: string;
+  has_secret: boolean;
+  secret_preview: string | null;
+  enabled: boolean;
+  events: AlertEvent[];
+  domains: AuditDomain[];
+  min_severity: AlertSeverity;
+  only_if_new_findings: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface CreateAlertChannelPayload {
+  name: string;
+  provider: AlertProvider;
+  url: string;
+  secret?: string;
+  enabled?: boolean;
+  events?: AlertEvent[];
+  domains?: AuditDomain[];
+  min_severity?: AlertSeverity;
+  only_if_new_findings?: boolean;
+}
+
+export interface UpdateAlertChannelPayload {
+  name?: string;
+  provider?: AlertProvider;
+  url?: string;
+  secret?: string;
+  clear_secret?: boolean;
+  enabled?: boolean;
+  events?: AlertEvent[];
+  domains?: AuditDomain[];
+  min_severity?: AlertSeverity;
+  only_if_new_findings?: boolean;
+}
+
+export interface TestAlertChannelResponse {
+  channel_id: string;
+  provider: string;
+  sent: boolean;
+  status_code: number | null;
+  url_masked: string;
+  error: string | null;
+}
+
+export interface PRReviewRequest {
+  provider: WebhookProvider;
+  repo: string;
+  pr_number: number;
+  commit_sha?: string;
+  api_base?: string;
+  baseline_task_id?: string;
+  suppressed_fingerprints?: string[];
+  dry_run?: boolean;
+  only_new?: boolean;
+  post_commit_status?: boolean;
+  max_inline_comments?: number;
+}
+
+export interface PRReviewPlannedRequest {
+  kind: string;
+  method: string;
+  url: string;
+  json: Record<string, unknown>;
+}
+
+export interface PRReviewResponse {
+  dry_run: boolean;
+  posted: boolean;
+  provider: WebhookProvider;
+  repo: string;
+  pr_number: number;
+  api_base: string;
+  commit_status: string;
+  inline_comments_count: number;
+  summary_markdown: string;
+  requests?: PRReviewPlannedRequest[];
+  responses?: Array<{ kind: string; url: string; status_code: number }>;
 }
 
 export interface RunScheduleResponse {
@@ -236,4 +339,68 @@ export async function exportProjectSbom(projectId: string): Promise<SbomExportRe
     componentsCount: parseHeaderCount(response.headers, "X-SBOM-Components"),
     vulnerabilitiesCount: parseHeaderCount(response.headers, "X-SBOM-Vulnerabilities"),
   };
+}
+
+export async function getProjectAlertChannels(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<AlertChannel[]> {
+  const res = await apiClient.get<AlertChannel[]>(
+    `/projects/${encodeURIComponent(projectId)}/alert-channels`,
+    { signal },
+  );
+  return Array.isArray(res.data) ? res.data : [];
+}
+
+export async function createProjectAlertChannel(
+  projectId: string,
+  payload: CreateAlertChannelPayload,
+): Promise<AlertChannel> {
+  const res = await apiClient.post<AlertChannel>(
+    `/projects/${encodeURIComponent(projectId)}/alert-channels`,
+    payload,
+  );
+  return res.data;
+}
+
+export async function updateProjectAlertChannel(
+  projectId: string,
+  channelId: string,
+  payload: UpdateAlertChannelPayload,
+): Promise<AlertChannel> {
+  const res = await apiClient.patch<AlertChannel>(
+    `/projects/${encodeURIComponent(projectId)}/alert-channels/${encodeURIComponent(channelId)}`,
+    payload,
+  );
+  return res.data;
+}
+
+export async function deleteProjectAlertChannel(
+  projectId: string,
+  channelId: string,
+): Promise<void> {
+  await apiClient.delete(
+    `/projects/${encodeURIComponent(projectId)}/alert-channels/${encodeURIComponent(channelId)}`,
+  );
+}
+
+export async function testProjectAlertChannel(
+  projectId: string,
+  channelId: string,
+): Promise<TestAlertChannelResponse> {
+  const res = await apiClient.post<TestAlertChannelResponse>(
+    `/projects/${encodeURIComponent(projectId)}/alert-channels/${encodeURIComponent(channelId)}/test`,
+  );
+  return res.data;
+}
+
+export async function runTaskPrReview(
+  taskId: string,
+  payload: PRReviewRequest,
+): Promise<PRReviewResponse> {
+  const res = await apiClient.post<PRReviewResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/pr-review`,
+    payload,
+  );
+  return res.data;
 }

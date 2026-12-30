@@ -377,5 +377,12 @@ export default {
   "dualProofStatusSkipped": "Skipped",
   "dualProofBeforeExcerpt": "Before PoC excerpt",
   "dualProofAfterExcerpt": "After PoC excerpt",
-  "legacyReconNotice": "Phase 0 Recon Modeling (entrypoints, dangerous sinks, authz anomalies, and offline vuln DB / CVE matching) is also injected into file-by-file review prompts when scanning a local workspace."
+  "legacyReconNotice": "Phase 0 Recon Modeling (entrypoints, dangerous sinks, authz anomalies, and offline vuln DB / CVE matching) is also injected into file-by-file review prompts when scanning a local workspace.",
+  "domainFilterLabel": "Domain filter",
+  "domainAll": "All",
+  "domainSecurity": "Security",
+  "domainQuality": "Quality",
+  "domainPerformance": "Performance",
+  "domainFullStack": "Full-Stack",
+  "suppressedCountLabel": "Suppressed"
 };
