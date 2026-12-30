@@ -16,6 +16,7 @@ from defusedxml import ElementTree as SafeET
 
 from .ast_rules import scan_file_with_ast_rules
 from .iac_secrets import redact_secret_text
+from .semantic_rules import scan_semantic_rules
 from .store import OfflineVulnDbStore
 
 _SKIP_DIRS: frozenset[str] = frozenset(
@@ -571,8 +572,20 @@ def scan_code_with_offline_db(
             ]
             hits.append(ast_hit)
 
+        # 2. High-precision semantic protocol/authz/deser rules run before raw regexes.
+        for sem_hit in scan_semantic_rules(rel_posix, text, lang, skip_tests=True):
+            dedup_key = (
+                sem_hit["file_path"],
+                int(sem_hit["line"]),
+                str(sem_hit.get("cwe_id") or sem_hit["pattern_id"]),
+            )
+            if dedup_key in seen_cwe:
+                continue
+            seen_cwe.add(dedup_key)
+            hits.append(sem_hit)
+
         lines = text.splitlines()
-        # 2. Pre-compiled YAML regex patterns fill coverage gaps across all sinks.
+        # 3. Pre-compiled YAML regex patterns fill coverage gaps across all sinks.
         patterns = compiled_by_lang.get(lang)
         if patterns:
             for lineno, line in enumerate(lines, start=1):
