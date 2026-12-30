@@ -25,6 +25,7 @@ Security & Checkpoint #5 invariants:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -59,6 +60,31 @@ logger = logging.getLogger(__name__)
 
 _ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+_BURST_ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "HEAD", "OPTIONS"}
+)
+_MAX_BURST_CONCURRENCY = 20
+_BURST_FORBIDDEN_PATH_RE = re.compile(
+    r"(?:^|/)(?:logout|log[-_]?out|sign[-_]?out|revoke[-_]?token|revoke|"
+    r"invalidate|change[-_]?password|reset[-_]?password|"
+    r"password[-_]?reset|forgot[-_]?password|"
+    r"delete[-_]?account|deactivate)(?:/|$)",
+    re.IGNORECASE,
+)
+_RACE_VULN_TYPE_RE = re.compile(
+    r"(?:race|toctou|double[-_ ]?spend|coupon|concurrency|state[-_ ]?machine)",
+    re.IGNORECASE,
+)
+_DIRECT_PASS_AUTHZ_VERDICTS: frozenset[str] = frozenset(
+    {
+        "confirmed_unauth_exposure",
+        "confirmed_vertical_privesc",
+        "confirmed_horizontal_idor",
+        "confirmed_bypass",
+        "confirmed_idor",
+        "unauth_leak",
+    }
 )
 _METADATA_HOSTS: frozenset[str] = frozenset(
     {
@@ -367,6 +393,90 @@ _BLIND_TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
 ]
+
+_BLIND_BURST_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "blind_http_burst",
+        "description": (
+            "Send 1..20 bounded concurrent same-origin HTTP requests to test TOCTOU, "
+            "double-spend, coupon reuse, or state-machine race conditions. "
+            "Refuses DELETE and session-destroying routes (logout/password-reset/revoke)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "HEAD", "OPTIONS"],
+                    "default": "POST",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Relative target path or same-origin URL.",
+                },
+                "concurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_BURST_CONCURRENCY,
+                    "default": 5,
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
+                "params": {"type": "object"},
+                "body": {
+                    "description": "Optional request body (string or JSON object/array).",
+                },
+                "cookies": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+_BLIND_JWT_FORGE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "blind_jwt_forge",
+        "description": (
+            "Build offline test JWT variants (decode, alg:none, HS256/RS256->HS256, kid injection, "
+            "or labeled probe variants) strictly for the isolated managed target stack."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["decode", "alg_none", "hs256", "variants"],
+                    "default": "variants",
+                },
+                "sample_token": {"type": "string"},
+                "claims": {"type": "object"},
+                "alg": {
+                    "type": "string",
+                    "enum": ["none", "None", "NONE"],
+                    "default": "none",
+                },
+                "secret": {
+                    "type": "string",
+                    "description": "Test HS256 secret or PEM public key string for alg confusion.",
+                },
+                "header_extra": {"type": "object"},
+                "public_key_pem": {"type": "string"},
+                "weak_secrets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+            "required": ["mode"],
+        },
+    },
+}
 
 
 # ============ URL / SSRF Validation & Fernet Storage ============
@@ -1046,6 +1156,8 @@ def redact_transcript_entry(
         copied["error"] = _redact_text_secrets(copied["error"], extra_secrets)
     if isinstance(copied.get("canary_hits"), list):
         copied["canary_hits"] = _redact_canary_hits(copied["canary_hits"], extra_secrets)
+    if isinstance(copied.get("burst_summary"), dict):
+        copied["burst_summary"] = _scrub_chain_evidence(copied["burst_summary"], extra_secrets)
     return copied
 
 
@@ -1790,6 +1902,156 @@ class BlindReproResult(BaseModel):
         return redact_blind_repro_payload(data) or data
 
 
+def build_direct_pass_repro_result(
+    finding: CandidateFinding | dict[str, Any] | Any,
+    authz_evidence: Mapping[str, Any] | None,
+    *,
+    mode: Literal["disabled", "managed_stack", "external_staging"] = "managed_stack",
+    target_origin: str | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> BlindReproResult | None:
+    """Build a deterministic ``live_reproduced`` BlindReproResult from live authz evidence.
+
+    Returns ``None`` unless ``authz_evidence`` carries a confirmed authz verdict backed by
+    at least one real non-error 2xx/3xx HTTP response, ensuring LLM outages (e.g. 502)
+    cannot drop already-confirmed authz findings without faking unverified results.
+    """
+    if not isinstance(authz_evidence, Mapping):
+        return None
+    verdict = str(authz_evidence.get("verdict") or "").strip().lower()
+    if verdict not in _DIRECT_PASS_AUTHZ_VERDICTS:
+        return None
+
+    prev_tier = str(
+        _extract_attr(finding, "verification_tier", default=VerificationTier.UNVERIFIED)
+    )
+    raw_steps: list[dict[str, Any]] = []
+    ev_list = authz_evidence.get("evidence")
+    if isinstance(ev_list, list):
+        raw_steps.extend(dict(item) for item in ev_list if isinstance(item, Mapping))
+    counter_list = authz_evidence.get("counter_evidence")
+    if isinstance(counter_list, list):
+        raw_steps.extend(dict(item) for item in counter_list if isinstance(item, Mapping))
+
+    method_default = str(authz_evidence.get("method") or "GET").strip().upper()
+    path_default = str(
+        authz_evidence.get("probed_path") or authz_evidence.get("path") or ""
+    ).strip()
+
+    if not raw_steps and authz_evidence.get("status_code") is not None:
+        raw_steps.append(
+            {
+                "role": authz_evidence.get("role"),
+                "method": method_default,
+                "path": path_default,
+                "status_code": authz_evidence.get("status_code"),
+                "headers": dict(authz_evidence.get("headers") or {})
+                if isinstance(authz_evidence.get("headers"), Mapping)
+                else {},
+                "set_cookies": list(authz_evidence.get("set_cookies") or []),
+                "body_preview": str(
+                    authz_evidence.get("body_preview")
+                    or authz_evidence.get("response_snippet")
+                    or ""
+                ),
+                "duration_ms": int(authz_evidence.get("duration_ms") or 0),
+                "error": authz_evidence.get("error"),
+            }
+        )
+
+    transcript: list[dict[str, Any]] = []
+    for idx, step in enumerate(raw_steps, 1):
+        status_code = int(step.get("status_code") or 0)
+        req_obj = step.get("request") if isinstance(step.get("request"), Mapping) else {}
+        step_method = str(req_obj.get("method") or step.get("method") or method_default).upper()
+        step_path = str(
+            req_obj.get("path") or step.get("probed_path") or step.get("path") or path_default
+        ).strip()
+        step_role = req_obj.get("role") or step.get("role")
+        req_record: dict[str, Any] = {
+            "method": step_method,
+            "path": step_path,
+            "headers": dict(req_obj.get("headers") or {}),
+            "params": dict(req_obj.get("params") or {}),
+            "body": req_obj.get("body"),
+            "cookies": dict(req_obj.get("cookies") or {}),
+        }
+        if step_role:
+            req_record["role"] = str(step_role)
+        transcript.append(
+            {
+                "step": idx,
+                "request": req_record,
+                "status_code": status_code,
+                "headers": dict(step.get("headers") or {})
+                if isinstance(step.get("headers"), Mapping)
+                else {},
+                "set_cookies": list(step.get("set_cookies") or []),
+                "body_preview": str(
+                    step.get("body_preview") or step.get("response_snippet") or ""
+                )[:_MAX_BODY_PREVIEW_CHARS],
+                "duration_ms": int(step.get("duration_ms") or 0),
+                "error": step.get("error"),
+            }
+        )
+
+    valid_success_steps = [
+        step
+        for step in transcript
+        if not step.get("error") and 200 <= int(step.get("status_code") or 0) < 400
+    ]
+    if not valid_success_steps:
+        return None
+
+    primary = valid_success_steps[0]
+    primary_body = str(primary.get("body_preview") or "").strip()
+    baseline_status = (
+        authz_evidence.get("baseline_status_code")
+        if authz_evidence.get("baseline_status_code") is not None
+        else authz_evidence.get("baseline_status")
+    )
+    has_status_diff = baseline_status is not None and int(baseline_status) != int(
+        primary["status_code"]
+    )
+    if (
+        not primary_body
+        and not primary.get("set_cookies")
+        and not has_status_diff
+        and not any(str(k).lower() == "location" for k in (primary.get("headers") or {}))
+    ):
+        return None
+
+    reason = str(authz_evidence.get("reason") or "").strip()
+    role_label = primary["request"].get("role") or "unknown"
+    summary_parts = [
+        f"Direct-pass live authz proof ({verdict}): "
+        f"{primary['request']['method']} {primary['request']['path']} "
+        f"as {role_label} returned HTTP {primary['status_code']}"
+    ]
+    if baseline_status is not None:
+        summary_parts.append(f"(baseline HTTP {baseline_status})")
+    if reason:
+        summary_parts.append(reason)
+    if primary_body:
+        summary_parts.append(f"excerpt: {primary_body[:160]}")
+    safe_summary = _redact_text_secrets("; ".join(summary_parts), extra_secrets)
+    redacted_transcript = [
+        redact_transcript_entry(entry, extra_secrets=extra_secrets) for entry in transcript
+    ]
+
+    return BlindReproResult(
+        verdict="live_reproduced",
+        mode=mode,
+        target_origin=target_origin or authz_evidence.get("target_origin"),
+        attempts=0,
+        enrichment_used=False,
+        evidence_summary=safe_summary,
+        http_transcript=redacted_transcript,
+        duration_ms=sum(int(step.get("duration_ms") or 0) for step in transcript),
+        previous_verification_tier=prev_tier,
+    )
+
+
 def resolve_blind_repro_transition(
     previous_tier: str | None,
     previous_status: str | None,
@@ -2156,7 +2418,7 @@ def _is_transient_blind_llm_error(exc: BaseException) -> bool:
     return False
 
 
-async def _chat_completion_with_retry(
+async def _invoke_llm_with_retry(
     llm_service: Any,
     *,
     messages: list[dict[str, Any]],
@@ -2166,7 +2428,6 @@ async def _chat_completion_with_retry(
     max_attempts: int = 4,
     base_delay: float = 2.0,
 ) -> Any:
-    """Invoke llm_service.chat_completion with bounded exponential backoff on transient errors."""
     attempts = max(1, int(max_attempts))
     cur_temperature = temperature
     attempt = 1
@@ -2205,6 +2466,53 @@ async def _chat_completion_with_retry(
             attempt += 1
 
 
+async def _chat_completion_with_retry(
+    llm_service: Any,
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    tools: list[dict[str, Any]] | None = None,
+    max_attempts: int = 4,
+    base_delay: float = 2.0,
+    fallback_llm_service: Any = None,
+) -> Any:
+    """Invoke llm_service.chat_completion with bounded backoff and optional transient failover."""
+    try:
+        return await _invoke_llm_with_retry(
+            llm_service,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
+    except Exception as exc:
+        if (
+            fallback_llm_service is None
+            or fallback_llm_service is llm_service
+            or not _is_transient_blind_llm_error(exc)
+        ):
+            raise
+        status_code = _extract_llm_error_status(exc)
+        status_note = f", status={status_code}" if status_code is not None else ""
+        logger.warning(
+            "Primary blind reproducer LLM exhausted retries (%s%s); failing over to secondary model",
+            type(exc).__name__,
+            status_note,
+        )
+        return await _invoke_llm_with_retry(
+            fallback_llm_service,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
+
+
 async def enrich_finding_report_for_repro(
     finding: Any,
     project_root: Path,
@@ -2213,6 +2521,7 @@ async def enrich_finding_report_for_repro(
     missing_info: Sequence[str] = (),
     attempt1_summary: str = "",
     output_language: str | None = None,
+    fallback_llm_service: Any = None,
 ) -> dict[str, Any]:
     """Run 1 focused source-aware LLM call (with prompt_defense fences) to fill missing repro details.
 
@@ -2268,6 +2577,7 @@ async def enrich_finding_report_for_repro(
             ],
             temperature=0.0,
             max_tokens=1800,
+            fallback_llm_service=fallback_llm_service,
         )
     except Exception as exc:
         logger.warning("Report enrichment LLM call failed: %s", exc)
@@ -2412,13 +2722,23 @@ def _infer_suggested_role(finding: Any, available_roles: Sequence[str]) -> str |
     return None
 
 
-def _build_blind_tools_schema(available_roles: Sequence[str]) -> list[dict[str, Any]]:
-    if not available_roles:
-        return _BLIND_TOOLS_SCHEMA
+def _is_managed_stack_transport(transport: Any) -> bool:
+    return isinstance(transport, ManagedStackHttpTransport)
+
+
+def _is_race_vuln_type(vulnerability_type: str | None) -> bool:
+    return bool(vulnerability_type and _RACE_VULN_TYPE_RE.search(str(vulnerability_type)))
+
+
+def _build_blind_tools_schema(
+    available_roles: Sequence[str],
+    *,
+    allow_burst: bool = False,
+    allow_jwt_forge: bool = False,
+) -> list[dict[str, Any]]:
     schema = deepcopy(_BLIND_TOOLS_SCHEMA)
-    props = schema[0]["function"]["parameters"]["properties"]
-    role_choices = list(dict.fromkeys([*available_roles, "unauth"]))
-    props["role"] = {
+    role_choices = list(dict.fromkeys([*available_roles, "unauth"])) if available_roles else []
+    role_prop = {
         "type": "string",
         "enum": role_choices,
         "description": (
@@ -2426,6 +2746,15 @@ def _build_blind_tools_schema(available_roles: Sequence[str]) -> list[dict[str, 
             "(session credentials are never exposed in responses or transcripts)."
         ),
     }
+    if role_choices:
+        schema[0]["function"]["parameters"]["properties"]["role"] = role_prop
+    if allow_burst:
+        burst_tool = deepcopy(_BLIND_BURST_TOOL_SCHEMA)
+        if role_choices:
+            burst_tool["function"]["parameters"]["properties"]["role"] = deepcopy(role_prop)
+        schema.append(burst_tool)
+    if allow_jwt_forge:
+        schema.append(deepcopy(_BLIND_JWT_FORGE_TOOL_SCHEMA))
     return schema
 
 
@@ -2481,6 +2810,10 @@ def _extract_action_from_llm_turn(turn: dict[str, Any]) -> tuple[str, dict[str, 
                 args = {}
             if name in {"blind_http_request", "http"}:
                 return "http", args
+            if name in {"blind_http_burst", "burst"}:
+                return "burst", args
+            if name in {"blind_jwt_forge", "jwt_forge"}:
+                return "jwt_forge", args
             if name in {"submit_blind_verdict", "verdict"}:
                 return "verdict", args
 
@@ -2490,6 +2823,10 @@ def _extract_action_from_llm_turn(turn: dict[str, Any]) -> tuple[str, dict[str, 
         action = str(parsed.get("action") or parsed.get("tool") or "").strip().lower()
         if action in {"http", "blind_http_request"}:
             return "http", parsed
+        if action in {"burst", "blind_http_burst"}:
+            return "burst", parsed
+        if action in {"jwt_forge", "blind_jwt_forge"}:
+            return "jwt_forge", parsed
         if action in {"verdict", "submit_blind_verdict"} or "verdict" in parsed:
             return "verdict", parsed
     return None
@@ -2711,6 +3048,213 @@ _PATCH_VERIFY_MODE_RULE = (
 )
 
 
+async def execute_blind_http_burst(
+    transport: Any,
+    *,
+    method: str,
+    path: str,
+    concurrency: int = 5,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    body: Any = None,
+    cookies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+    extra_secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Send bounded concurrent same-origin HTTP requests and summarize race signals."""
+    norm_method = str(method or "POST").strip().upper()
+    if norm_method not in _BURST_ALLOWED_HTTP_METHODS:
+        return {
+            "error": (
+                f"blind_http_burst refuses HTTP method {norm_method!r} "
+                "(DELETE and unsupported methods are blocked)"
+            ),
+            "burst_count": 0,
+        }
+
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int):
+        return {
+            "error": f"concurrency must be an integer between 1 and {_MAX_BURST_CONCURRENCY}",
+            "burst_count": 0,
+        }
+    if concurrency < 1 or concurrency > _MAX_BURST_CONCURRENCY:
+        return {
+            "error": f"concurrency must be between 1 and {_MAX_BURST_CONCURRENCY}, got {concurrency}",
+            "burst_count": 0,
+        }
+
+    base_url = getattr(transport, "base_url", None)
+    if not isinstance(base_url, str) or not base_url.strip():
+        return {"error": "Invalid target base_url", "burst_count": 0}
+    locked_url, err = _lock_same_origin_url(base_url, path)
+    if err is not None or locked_url is None:
+        return {"error": err or "Off-origin URL blocked", "burst_count": 0}
+
+    norm_path = posixpath.normpath(urllib.parse.urlsplit(locked_url).path or "/")
+    if _BURST_FORBIDDEN_PATH_RE.search(norm_path):
+        return {
+            "error": f"blind_http_burst refuses session-destroying or reset path: {norm_path!r}",
+            "burst_count": 0,
+        }
+
+    sem = asyncio.Semaphore(concurrency)
+    clamped_timeout = min(max(float(timeout), 0.5), 15.0)
+
+    async def _one() -> dict[str, Any]:
+        async with sem:
+            return await _dispatch_chain_http(
+                transport,
+                method=norm_method,
+                path=path,
+                headers=headers,
+                params=params,
+                body=body,
+                cookies=cookies,
+                timeout=clamped_timeout,
+            )
+
+    responses = await asyncio.gather(*(_one() for _ in range(concurrency)))
+
+    status_histogram: dict[str, int] = {}
+    body_hash_counts: dict[str, int] = {}
+    success_body_hashes: set[str] = set()
+    latencies: list[int] = []
+    success_count = 0
+    error_count = 0
+    samples: list[dict[str, Any]] = []
+    seen_sample_keys: set[tuple[int, str]] = set()
+
+    for resp in responses:
+        code = int(resp.get("status_code") or 0)
+        status_histogram[str(code)] = status_histogram.get(str(code), 0) + 1
+        raw_body = str(resp.get("body_preview") or "")
+        body_hash = hashlib.sha256(raw_body.encode("utf-8", errors="replace")).hexdigest()[:12]
+        body_hash_counts[body_hash] = body_hash_counts.get(body_hash, 0) + 1
+        dur = int(resp.get("duration_ms") or 0)
+        latencies.append(dur)
+        resp_error = resp.get("error")
+        if resp_error or code <= 0:
+            error_count += 1
+        elif 200 <= code < 300:
+            success_count += 1
+            success_body_hashes.add(body_hash)
+
+        sample_key = (code, body_hash)
+        if sample_key not in seen_sample_keys and len(samples) < 3:
+            seen_sample_keys.add(sample_key)
+            samples.append(
+                {
+                    "status_code": code,
+                    "body_hash": body_hash,
+                    "headers": _redact_mapping(dict(resp.get("headers") or {}), extra_secrets),
+                    "body_preview": _redact_text_secrets(raw_body[:400], extra_secrets),
+                    "duration_ms": dur,
+                    "error": _redact_text_secrets(str(resp_error), extra_secrets)
+                    if resp_error
+                    else None,
+                }
+            )
+
+    sorted_lat = sorted(latencies)
+    mid = len(sorted_lat) // 2
+    median_ms = (
+        sorted_lat[mid]
+        if len(sorted_lat) % 2 == 1
+        else int((sorted_lat[mid - 1] + sorted_lat[mid]) / 2)
+    )
+    return {
+        "burst_count": concurrency,
+        "status_histogram": dict(sorted(status_histogram.items())),
+        "body_hash_counts": dict(sorted(body_hash_counts.items())),
+        "distinct_body_count": len(body_hash_counts),
+        "success_count": success_count,
+        "distinct_success_count": len(success_body_hashes),
+        "error_count": error_count,
+        "latency_ms": {
+            "min": sorted_lat[0],
+            "max": sorted_lat[-1],
+            "median": median_ms,
+            "spread_ms": sorted_lat[-1] - sorted_lat[0],
+        },
+        "samples": samples,
+        "error": None,
+    }
+
+
+def _handle_blind_jwt_forge_tool(
+    transport: Any,
+    args: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Handle offline ``blind_jwt_forge`` strictly for ManagedStackHttpTransport."""
+    if not _is_managed_stack_transport(transport):
+        return {
+            "error": "blind_jwt_forge is allowed strictly on ManagedStackHttpTransport (refused on external targets)"
+        }
+    from .jwt_forge import (
+        DEFAULT_WEAK_JWT_SECRETS,
+        build_jwt_probe_variants,
+        decode_jwt_unverified,
+        forge_alg_none_jwt,
+        forge_hs256_jwt,
+        require_managed_target_context,
+    )
+
+    require_managed_target_context(True)
+    mode = str(args.get("mode") or "variants").strip().lower()
+    sample_token = str(args.get("sample_token") or "").strip()
+    claims = dict(args.get("claims") or {}) if isinstance(args.get("claims"), Mapping) else {}
+    header_extra = (
+        dict(args.get("header_extra") or {})
+        if isinstance(args.get("header_extra"), Mapping)
+        else None
+    )
+
+    try:
+        if mode == "decode":
+            if not sample_token:
+                return {"error": "sample_token is required for mode='decode'"}
+            return {"mode": "decode", "decoded": decode_jwt_unverified(sample_token)}
+        if mode == "alg_none":
+            if not claims and sample_token:
+                claims = dict(decode_jwt_unverified(sample_token)["payload"])
+            alg = str(args.get("alg") or "none")
+            return {
+                "mode": "alg_none",
+                "alg": alg,
+                "token": forge_alg_none_jwt(claims, header_extra=header_extra, alg=alg),
+            }
+        if mode == "hs256":
+            if not claims and sample_token:
+                claims = dict(decode_jwt_unverified(sample_token)["payload"])
+            secret = args.get("secret")
+            if secret is None:
+                return {"error": "secret is required for mode='hs256'"}
+            return {
+                "mode": "hs256",
+                "token": forge_hs256_jwt(claims, str(secret), header_extra=header_extra),
+            }
+        if mode == "variants":
+            if not sample_token:
+                return {"error": "sample_token is required for mode='variants'"}
+            raw_weak = args.get("weak_secrets")
+            weak_secrets = (
+                tuple(str(s) for s in raw_weak if s is not None)
+                if isinstance(raw_weak, list) and raw_weak
+                else DEFAULT_WEAK_JWT_SECRETS
+            )
+            pub_pem = args.get("public_key_pem")
+            variants = build_jwt_probe_variants(
+                sample_token,
+                public_key_pem=str(pub_pem) if pub_pem is not None else None,
+                weak_secrets=weak_secrets,
+                claim_overrides=claims or None,
+            )
+            return {"mode": "variants", "variants": variants}
+        return {"error": f"Unsupported blind_jwt_forge mode: {mode!r}"}
+    except (ValueError, TypeError, PermissionError) as exc:
+        return {"error": f"blind_jwt_forge failed: {exc}"}
+
+
 async def _run_single_blind_attempt(
     *,
     blind_brief: dict[str, Any],
@@ -2726,17 +3270,30 @@ async def _run_single_blind_attempt(
     suggested_role: str | None = None,
     finding_hint_text: str = "",
     patch_verify_mode: bool = False,
+    fallback_llm_service: Any = None,
 ) -> tuple[str, str, list[str], str | None, list[dict[str, Any]]]:
-    """Execute one zero-source blind reproduction attempt (strictly 2 actions: http + verdict)."""
+    """Execute one zero-source blind reproduction attempt with locked HTTP & verdict actions."""
     session_nonce = generate_fence_nonce()
     available_roles = _resolve_session_roles(sessions)
-    active_tools_schema = _build_blind_tools_schema(available_roles)
+    allow_jwt_forge = _is_managed_stack_transport(transport)
+    allow_burst = allow_jwt_forge or _is_race_vuln_type(vulnerability_type)
+    active_tools_schema = _build_blind_tools_schema(
+        available_roles,
+        allow_burst=allow_burst,
+        allow_jwt_forge=allow_jwt_forge,
+    )
+    verdict_only_tools = [
+        tool
+        for tool in active_tools_schema
+        if tool.get("function", {}).get("name") == "submit_blind_verdict"
+    ]
     role_choices = set(available_roles) | {"unauth"} if available_roles else set()
+    allowed_tool_names = [t["function"]["name"] for t in active_tools_schema]
     system_prompt = (
         "You are ShadowLens Blind Reproducer Oracle.\n"
         "STRICT RULES:\n"
-        "1. You have ZERO access to source code, filesystem, or shell. You may ONLY use "
-        "`blind_http_request` (same-origin HTTP against the target) and `submit_blind_verdict`.\n"
+        f"1. You have ZERO access to source code, filesystem, or shell. You may ONLY use "
+        f"{', '.join(f'`{name}`' for name in allowed_tool_names)}.\n"
         "2. Reproduce the reported vulnerability strictly against the live target using the report brief.\n"
         f"3. Per-attempt canary token: `{canary_token}`. When testing command injection, SSTI, "
         "expression evaluation, or reflection/XSS, include this canary in your probe payload so "
@@ -2814,13 +3371,12 @@ async def _run_single_blind_attempt(
     missing_info: list[str] = []
     harvested_session_secrets: list[str] = []
 
-    max_turns = max_steps + 2
+    max_turns = max_steps + 2 + (2 if allow_jwt_forge else 0)
     http_steps_used = 0
+    forge_calls_used = 0
 
     for _turn_idx in range(max_turns):
-        tools_for_turn = (
-            active_tools_schema if http_steps_used < max_steps else [active_tools_schema[1]]
-        )
+        tools_for_turn = active_tools_schema if http_steps_used < max_steps else verdict_only_tools
         try:
             turn = await _chat_completion_with_retry(
                 llm_service,
@@ -2828,6 +3384,7 @@ async def _run_single_blind_attempt(
                 temperature=0.0,
                 max_tokens=1400,
                 tools=tools_for_turn,
+                fallback_llm_service=fallback_llm_service,
             )
         except Exception as exc:
             return (
@@ -2863,6 +3420,42 @@ async def _run_single_blind_attempt(
                 missing_info = [str(m).strip() for m in raw_missing if str(m).strip()]
             break
 
+        if action_kind == "jwt_forge":
+            if forge_calls_used >= 2:
+                tool_observation: dict[str, Any] = {
+                    "error": "blind_jwt_forge budget exhausted (max 2 calls per attempt)"
+                }
+            else:
+                forge_calls_used += 1
+                tool_observation = _handle_blind_jwt_forge_tool(transport, args)
+            raw_tool_calls = (turn or {}).get("tool_calls") if isinstance(turn, dict) else None
+            if isinstance(raw_tool_calls, list) and raw_tool_calls and raw_tool_calls[0].get("id"):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": (turn or {}).get("content") or "",
+                        "tool_calls": [raw_tool_calls[0]],
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": raw_tool_calls[0]["id"],
+                        "content": json.dumps(tool_observation, ensure_ascii=False),
+                    }
+                )
+            else:
+                messages.append(
+                    {"role": "assistant", "content": str((turn or {}).get("content") or "")}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"JWT forge result:\n{json.dumps(tool_observation, ensure_ascii=False)}",
+                    }
+                )
+            continue
+
         if http_steps_used >= max_steps:
             messages.append(
                 {
@@ -2876,6 +3469,131 @@ async def _run_single_blind_attempt(
             continue
 
         http_steps_used += 1
+        if action_kind == "burst":
+            method = str(args.get("method") or "POST").strip().upper()
+            path = str(args.get("path") or "/").strip() or "/"
+            req_headers = args.get("headers") if isinstance(args.get("headers"), dict) else None
+            req_params = args.get("params") if isinstance(args.get("params"), dict) else None
+            req_body = args.get("body")
+            req_cookies = args.get("cookies") if isinstance(args.get("cookies"), dict) else None
+            raw_role = args.get("role")
+            requested_role = (
+                str(raw_role).strip() if isinstance(raw_role, str) and raw_role.strip() else None
+            )
+            has_explicit_auth = bool(req_cookies) or any(
+                str(k).lower() in {"authorization", "cookie", "x-auth-token", "x-access-token"}
+                for k in (req_headers or {})
+            )
+            effective_role = requested_role
+            if (
+                effective_role is None
+                and not has_explicit_auth
+                and suggested_role
+                and suggested_role != "unauth"
+                and suggested_role in available_roles
+            ):
+                effective_role = suggested_role
+            effective_secrets = list(dict.fromkeys([*session_secrets, *harvested_session_secrets]))
+            if effective_role and sessions is not None and effective_role not in role_choices:
+                burst_result: dict[str, Any] = {
+                    "error": f"Unknown session role requested: {effective_role!r}",
+                    "burst_count": 0,
+                }
+            else:
+                dispatch_headers, dispatch_cookies = _apply_session_to_request(
+                    sessions, effective_role, req_headers, req_cookies
+                )
+                burst_result = await execute_blind_http_burst(
+                    transport,
+                    method=method,
+                    path=path,
+                    concurrency=args.get("concurrency", 5),
+                    headers=dispatch_headers,
+                    params=req_params,
+                    body=req_body,
+                    cookies=dispatch_cookies,
+                    timeout=10.0,
+                    extra_secrets=effective_secrets,
+                )
+            req_record = {
+                "method": method,
+                "path": path,
+                "headers": dict(req_headers or {}),
+                "params": dict(req_params or {}),
+                "body": req_body,
+                "cookies": dict(req_cookies or {}),
+                "concurrency": args.get("concurrency", 5),
+            }
+            if effective_role:
+                req_record["role"] = effective_role
+            burst_status = 0
+            if not burst_result.get("error"):
+                hist = burst_result.get("status_histogram") or {}
+                success_codes = sorted(int(k) for k in hist if k.isdigit() and 200 <= int(k) < 300)
+                nonzero_codes = sorted(int(k) for k in hist if k.isdigit() and int(k) > 0)
+                burst_status = (
+                    success_codes[0]
+                    if success_codes
+                    else (nonzero_codes[0] if nonzero_codes else 0)
+                )
+            burst_preview = json.dumps(
+                {
+                    "status_histogram": burst_result.get("status_histogram", {}),
+                    "body_hash_counts": burst_result.get("body_hash_counts", {}),
+                    "success_count": burst_result.get("success_count", 0),
+                    "distinct_success_count": burst_result.get("distinct_success_count", 0),
+                    "latency_ms": burst_result.get("latency_ms", {}),
+                    "samples": burst_result.get("samples", []),
+                },
+                ensure_ascii=False,
+            )[:_MAX_BODY_PREVIEW_CHARS]
+            step_record = {
+                "step": http_steps_used,
+                "tool": "blind_http_burst",
+                "request": req_record,
+                "status_code": burst_status,
+                "headers": {},
+                "set_cookies": [],
+                "body_preview": burst_preview,
+                "duration_ms": int((burst_result.get("latency_ms") or {}).get("max") or 0),
+                "error": burst_result.get("error"),
+                "burst_summary": burst_result,
+            }
+            raw_transcript.append(step_record)
+            tool_observation = {
+                "step": http_steps_used,
+                "tool": "blind_http_burst",
+                "burst_summary": burst_result,
+                "remaining_steps": max(0, max_steps - http_steps_used),
+            }
+            raw_tool_calls = (turn or {}).get("tool_calls") if isinstance(turn, dict) else None
+            if isinstance(raw_tool_calls, list) and raw_tool_calls and raw_tool_calls[0].get("id"):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": (turn or {}).get("content") or "",
+                        "tool_calls": [raw_tool_calls[0]],
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": raw_tool_calls[0]["id"],
+                        "content": json.dumps(tool_observation, ensure_ascii=False),
+                    }
+                )
+            else:
+                messages.append(
+                    {"role": "assistant", "content": str((turn or {}).get("content") or "")}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"HTTP burst observation:\n{json.dumps(tool_observation, ensure_ascii=False)}",
+                    }
+                )
+            continue
+
         method = str(args.get("method") or "GET").strip().upper()
         path = str(args.get("path") or "/").strip() or "/"
         req_headers = args.get("headers") if isinstance(args.get("headers"), dict) else None
@@ -3081,6 +3799,7 @@ async def run_blind_reproduction_for_finding(
     output_language: str | None = None,
     sessions: Any = None,
     patch_verify_mode: bool = False,
+    fallback_llm_service: Any = None,
 ) -> BlindReproResult:
     """Run zero-source blind reproduction for one finding with optional 1-shot enrichment retry."""
     started = time.monotonic()
@@ -3127,6 +3846,7 @@ async def run_blind_reproduction_for_finding(
         suggested_role=suggested_role,
         finding_hint_text=hint_1,
         patch_verify_mode=patch_verify_mode,
+        fallback_llm_service=fallback_llm_service,
     )
     # Refresh secrets in case Attempt #1 harvested a new session token/cookie/password.
     session_secrets = _collect_session_secrets(sessions)
@@ -3150,6 +3870,7 @@ async def run_blind_reproduction_for_finding(
             missing_info=missing_info,
             attempt1_summary=downgrade_reason or evidence_summary,
             output_language=output_language,
+            fallback_llm_service=fallback_llm_service,
         )
         if enriched_fields:
             enrichment_used = True
@@ -3204,6 +3925,7 @@ async def run_blind_reproduction_for_finding(
                 suggested_role=suggested_role,
                 finding_hint_text=hint_2,
                 patch_verify_mode=patch_verify_mode,
+                fallback_llm_service=fallback_llm_service,
             )
             raw_transcript = raw_transcript_2
             session_secrets = _collect_session_secrets(sessions)
@@ -3364,23 +4086,40 @@ def _extract_runtime_state(
     resp: Mapping[str, Any],
     *,
     extract_spec: Mapping[str, str] | None = None,
+    extract_regex: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[str]]:
-    """Extract runtime cookies, CSRF/auth headers, and JSON IDs/tokens in memory only."""
+    """Extract runtime cookies, CSRF/auth headers, JSON dot-paths, and regex captures."""
     cookies: dict[str, str] = {}
     headers: dict[str, str] = {}
     values: dict[str, str] = {}
     secrets_found: list[str] = []
 
     raw_set_cookies = list(resp.get("set_cookies") or [])
+    header_lines: list[str] = []
     for k, v in (resp.get("headers") or {}).items():
         kl = str(k).lower()
+        vs = str(v).strip()
+        header_lines.append(f"{k}: {vs}")
         if kl == "set-cookie" and not raw_set_cookies:
             raw_set_cookies.extend(v if isinstance(v, list) else [str(v)])
-        elif kl in {"x-csrf-token", "x-xsrf-token"} and str(v).strip():
-            csrf_val = str(v).strip()
-            headers["X-CSRF-Token"] = csrf_val
-            values["csrf_token"] = csrf_val
-            secrets_found.append(csrf_val)
+        elif kl in {"x-csrf-token", "x-xsrf-token"} and vs:
+            headers["X-CSRF-Token"] = vs
+            values["csrf_token"] = vs
+            secrets_found.append(vs)
+        elif kl == "authorization" and vs:
+            headers["Authorization"] = vs
+            secrets_found.append(vs)
+            scheme_match = _AUTH_SCHEME_RE.match(vs)
+            raw_tok = scheme_match.group(2).strip() if scheme_match else vs
+            if raw_tok:
+                values["auth_token"] = raw_tok
+                values["token"] = raw_tok
+                secrets_found.append(raw_tok)
+        elif kl in {"x-auth-token", "x-access-token", "x-session-token"} and vs:
+            headers[str(k)] = vs
+            values[kl.replace("-", "_")] = vs
+            values["token"] = vs
+            secrets_found.append(vs)
 
     for sc in raw_set_cookies:
         first_pair = str(sc or "").split(";", 1)[0].strip()
@@ -3445,6 +4184,24 @@ def _extract_runtime_state(
                     if _SENSITIVE_KEY_RE.search(key_s):
                         secrets_found.append(vs)
 
+    if isinstance(extract_regex, Mapping):
+        raw_hdr_text = "\n".join(header_lines)
+        for var_name, pattern in extract_regex.items():
+            try:
+                match = re.search(str(pattern), body_text) or re.search(str(pattern), raw_hdr_text)
+            except re.error as exc:
+                logger.warning("Skipping invalid chain extract_regex for %r: %s", var_name, exc)
+                continue
+            if not match:
+                continue
+            captured = match.group(1) if match.groups() else match.group(0)
+            vs = str(captured or "").strip()
+            if vs:
+                key_s = str(var_name).strip()
+                values[key_s] = vs
+                if _SENSITIVE_KEY_RE.search(key_s):
+                    secrets_found.append(vs)
+
     return cookies, headers, values, list(dict.fromkeys(secrets_found))
 
 
@@ -3502,9 +4259,10 @@ def _update_chain_state(
     extra_secrets: list[str],
     *,
     extract_spec: Mapping[str, str] | None = None,
+    extract_regex: Mapping[str, str] | None = None,
 ) -> list[str]:
     new_cookies, new_headers, new_values, new_secrets = _extract_runtime_state(
-        resp, extract_spec=extract_spec
+        resp, extract_spec=extract_spec, extract_regex=extract_regex
     )
     chain_state["cookies"].update(new_cookies)
     chain_state["headers"].update(new_headers)
@@ -3622,11 +4380,13 @@ class _ChainStateTransport:
         extra_secrets: list[str],
         *,
         extract_spec: Mapping[str, str] | None = None,
+        extract_regex: Mapping[str, str] | None = None,
     ) -> None:
         self._inner = inner
         self._chain_state = chain_state
         self._extra_secrets = extra_secrets
         self._extract_spec = extract_spec
+        self._extract_regex = extract_regex
         self.extracted_keys: list[str] = []
 
     @property
@@ -3667,6 +4427,7 @@ class _ChainStateTransport:
                 resp,
                 self._extra_secrets,
                 extract_spec=self._extract_spec,
+                extract_regex=self._extract_regex,
             )
             self.extracted_keys = sorted(set(self.extracted_keys) | set(keys))
         return resp
@@ -3708,6 +4469,7 @@ async def run_composite_chain_live_verification(
     propagated_keys: set[str] = set()
     step_results: list[dict[str, Any]] = []
     saw_unreproducible = False
+    http_steps_verified = 0
     all_required_verified = bool(raw_steps) and len(raw_steps) <= effective_max_steps
 
     if not raw_steps or len(raw_steps) > effective_max_steps:
@@ -3746,6 +4508,138 @@ async def run_composite_chain_live_verification(
             and isinstance(finding.get("chain_extract"), Mapping)
         ):
             extract_spec = finding["chain_extract"]
+        extract_regex = (
+            step_dict.get("extract_regex")
+            if isinstance(step_dict.get("extract_regex"), Mapping)
+            else None
+        )
+        if (
+            extract_regex is None
+            and isinstance(finding, Mapping)
+            and isinstance(finding.get("chain_extract_regex"), Mapping)
+        ):
+            extract_regex = finding["chain_extract_regex"]
+
+        # Optional offline JWT forging step strictly for ManagedStackHttpTransport.
+        forge_spec = (
+            step_dict.get("forge_jwt")
+            if isinstance(step_dict.get("forge_jwt"), Mapping)
+            else (step_dict if str(step_dict.get("action") or "").strip() == "forge_jwt" else None)
+        )
+        if forge_spec is not None:
+            if not _is_managed_stack_transport(transport):
+                step_results.append(
+                    {
+                        "step": idx,
+                        "finding_id": fid,
+                        "role": step_dict.get("role"),
+                        "verified": False,
+                        "verdict": "env_error",
+                        "evidence_summary": "forge_jwt step refused outside ManagedStackHttpTransport",
+                        "downgrade_reason": None,
+                        "extracted_keys": [],
+                        "http_transcript": [],
+                    }
+                )
+                if is_required:
+                    all_required_verified = False
+                    break
+                continue
+            from .jwt_forge import (
+                decode_jwt_unverified,
+                forge_alg_none_jwt,
+                forge_hs256_jwt,
+                require_managed_target_context,
+            )
+
+            require_managed_target_context(True)
+            vals = chain_state["values"]
+            sub_spec = _substitute_chain_state(dict(forge_spec), vals)
+            variant = str(sub_spec.get("variant") or "alg_none").strip().lower()
+            claims = dict(sub_spec.get("claims") or {}) if isinstance(sub_spec.get("claims"), Mapping) else {}
+            sample_tok = str(sub_spec.get("sample_token") or "").strip()
+            if not claims and sample_tok:
+                try:
+                    claims = dict(decode_jwt_unverified(sample_tok)["payload"])
+                except ValueError as exc:
+                    step_results.append(
+                        {
+                            "step": idx,
+                            "finding_id": fid,
+                            "role": step_dict.get("role"),
+                            "verified": False,
+                            "verdict": "report_incomplete",
+                            "evidence_summary": f"forge_jwt could not decode sample_token: {exc}",
+                            "downgrade_reason": None,
+                            "extracted_keys": [],
+                            "http_transcript": [],
+                        }
+                    )
+                    if is_required:
+                        all_required_verified = False
+                        break
+                    continue
+            header_extra = (
+                dict(sub_spec.get("header_extra") or {})
+                if isinstance(sub_spec.get("header_extra"), Mapping)
+                else None
+            )
+            try:
+                if variant == "alg_none":
+                    forged = forge_alg_none_jwt(
+                        claims,
+                        header_extra=header_extra,
+                        alg=str(sub_spec.get("alg") or "none"),
+                    )
+                elif variant in {"hs256", "rs256_to_hs256"}:
+                    if sub_spec.get("secret") is None:
+                        raise ValueError("secret is required for hs256/rs256_to_hs256 variant")
+                    forged = forge_hs256_jwt(
+                        claims,
+                        str(sub_spec["secret"]),
+                        header_extra=header_extra,
+                    )
+                else:
+                    raise ValueError(f"Unsupported forge_jwt variant: {variant!r}")
+            except (ValueError, TypeError) as exc:
+                step_results.append(
+                    {
+                        "step": idx,
+                        "finding_id": fid,
+                        "role": step_dict.get("role"),
+                        "verified": False,
+                        "verdict": "report_incomplete",
+                        "evidence_summary": f"forge_jwt failed: {exc}",
+                        "downgrade_reason": None,
+                        "extracted_keys": [],
+                        "http_transcript": [],
+                    }
+                )
+                if is_required:
+                    all_required_verified = False
+                    break
+                continue
+            output_var = str(sub_spec.get("output_var") or "forged_jwt").strip() or "forged_jwt"
+            chain_state["values"][output_var] = forged
+            if sub_spec.get("set_auth_header", True):
+                chain_state["headers"]["Authorization"] = f"Bearer {forged}"
+            if forged not in extra_secrets:
+                extra_secrets.append(forged)
+            propagated_keys.add(output_var)
+            step_results.append(
+                {
+                    "step": idx,
+                    "finding_id": fid,
+                    "role": step_dict.get("role"),
+                    "verified": True,
+                    "verdict": "offline_prepared",
+                    "evidence_summary": f"Forged test JWT ({variant}) into chain state key {output_var!r}",
+                    "downgrade_reason": None,
+                    "extracted_keys": [output_var],
+                    "http_transcript": [],
+                }
+            )
+            continue
 
         if finding is None:
             step_results.append(
@@ -3780,6 +4674,7 @@ async def run_composite_chain_live_verification(
                 chain_state,
                 extra_secrets,
                 extract_spec=extract_spec,
+                extract_regex=extract_regex,
             )
             prior_keys = sorted(
                 set(chain_state["cookies"])
@@ -3890,7 +4785,13 @@ async def run_composite_chain_live_verification(
             )
             status_code = int(resp.get("status_code") or 0)
             extracted_keys = (
-                _update_chain_state(chain_state, resp, extra_secrets, extract_spec=extract_spec)
+                _update_chain_state(
+                    chain_state,
+                    resp,
+                    extra_secrets,
+                    extract_spec=extract_spec,
+                    extract_regex=extract_regex,
+                )
                 if status_code > 0 and not resp.get("error")
                 else []
             )
@@ -3944,6 +4845,8 @@ async def run_composite_chain_live_verification(
                 ev_summary = candidate_summary or f"HTTP {status_code} lacked positive proof"
             verified = verdict == "live_reproduced"
 
+        if verified:
+            http_steps_verified += 1
         propagated_keys.update(extracted_keys)
         redacted_transcript = [
             redact_transcript_entry(entry, extra_secrets=extra_secrets) for entry in transcript
@@ -3968,9 +4871,10 @@ async def run_composite_chain_live_verification(
             break
 
     steps_verified = sum(1 for sr in step_results if sr["verified"])
-    if all_required_verified and steps_verified >= sum(
+    required_count = sum(
         1 for s in raw_steps if not isinstance(s, Mapping) or s.get("required", True) is not False
-    ):
+    )
+    if all_required_verified and http_steps_verified >= 1 and steps_verified >= required_count:
         result["verification_status"] = "confirmed"
         result["live_verified"] = True
         result["confidence"] = "confirmed"
@@ -4005,6 +4909,7 @@ async def run_single_finding_blind_reproduction(
     output_language: str | None = None,
     resolver: Callable[..., list[Any]] | None = None,
     sessions: Any = None,
+    fallback_llm_service: Any = None,
 ) -> BlindReproResult:
     """High-level entry point managing stack/transport lifecycle for one finding."""
     prev_tier = str(
@@ -4075,6 +4980,7 @@ async def run_single_finding_blind_reproduction(
                 project_root=project_root,
                 output_language=output_language,
                 sessions=active_sessions,
+                fallback_llm_service=fallback_llm_service,
             )
 
     # managed_stack mode
@@ -4142,6 +5048,7 @@ async def run_single_finding_blind_reproduction(
             runtime_notes=stack.runtime_notes,
             output_language=output_language,
             sessions=active_sessions,
+            fallback_llm_service=fallback_llm_service,
         )
     except Exception as exc:
         return BlindReproResult(
@@ -4169,8 +5076,10 @@ __all__ = [
     "apply_blind_repro_to_candidate",
     "apply_blind_repro_to_finding_row",
     "build_blind_finding_brief",
+    "build_direct_pass_repro_result",
     "deserialize_live_verification_from_storage",
     "enrich_finding_report_for_repro",
+    "execute_blind_http_burst",
     "is_private_staging_env_allowed",
     "redact_blind_repro_payload",
     "redact_secret_value",
