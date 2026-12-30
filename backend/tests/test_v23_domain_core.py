@@ -474,7 +474,8 @@ class TestSlicerHotspotBoosting:
         assert all_p1 == {"b.py", "d.py"}
 
     def test_risk_weighted_slicer_boosts_hotspot_slices(self, tmp_path: Path) -> None:
-        for name in ("hot_q.py", "warm_p.py", "cold.py"):
+        # Use 5 files so non-security micro-repo single-slice coalescing (<=4 files) doesn't merge priorities.
+        for name in ("hot_q.py", "warm_p.py", "cold.py", "extra_1.py", "extra_2.py"):
             (tmp_path / name).write_text(f"def {name[:-3]}():\n    return 1\n", encoding="utf-8")
 
         with CodeIndex(tmp_path) as index:

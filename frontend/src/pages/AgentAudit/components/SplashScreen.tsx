@@ -244,7 +244,7 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
 
             <ShadowLensWordmark className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl" />
 
-            <p className="mt-3 max-w-[460px] text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
+            <p className="mt-3 max-w-[520px] text-sm leading-relaxed text-muted-foreground [text-wrap:balance] sm:text-[15px]">
               {subtitle}
             </p>
 

@@ -86,10 +86,14 @@ export async function exportInstantToPDF(analysisId: string, language: string) {
 
 // 导出即时分析 JSON
 export function exportInstantToJSON(
-    analysisResult: CodeAnalysisResult,
+    analysisResult: CodeAnalysisResult & {
+        audit_domain?: string;
+        deterministic_findings?: Array<Record<string, unknown>>;
+    },
     language: string,
     analysisTime: number
 ) {
+    const deterministicFindings = analysisResult.deterministic_findings ?? [];
     const report = {
         metadata: {
             exportDate: new Date().toISOString(),
@@ -99,9 +103,12 @@ export function exportInstantToJSON(
         },
         analysis: {
             language,
+            auditDomain: analysisResult.audit_domain,
             analysisTime,
             qualityScore: analysisResult.quality_score,
-            issuesCount: analysisResult.issues.length
+            issuesCount: analysisResult.issues.length + deterministicFindings.length,
+            llmIssuesCount: analysisResult.issues.length,
+            deterministicFindingsCount: deterministicFindings.length
         },
         issues: analysisResult.issues.map(issue => ({
             title: issue.title,
@@ -115,6 +122,7 @@ export function exportInstantToJSON(
             aiExplanation: issue.ai_explanation,
             xai: issue.xai
         })),
+        deterministicFindings,
         summary: analysisResult.summary,
         metrics: analysisResult.metrics
     };

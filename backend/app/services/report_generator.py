@@ -1143,21 +1143,44 @@ body {
         cls, result: dict[str, Any], language: str, time: float, *, locale: str = "zh"
     ) -> bytes:
         score = result.get("quality_score", 0)
-        issues = result.get("issues", [])
+        issues = list(result.get("issues") or [])
+        det_findings = list(result.get("deterministic_findings") or [])
+        combined_issues = issues + [
+            {
+                **df,
+                "title": (df.get("title_zh") if locale.startswith("zh") else df.get("title"))
+                or df.get("title")
+                or df.get("rule_id")
+                or "Deterministic finding",
+                "type": df.get("issue_domain") or df.get("category") or df.get("engine") or "deterministic",
+                "suggestion": df.get("remediation") or df.get("suggestion") or "",
+                "status": df.get("engine") or "deterministic",
+            }
+            for df in det_findings
+            if isinstance(df, dict)
+        ]
 
         t = ReportLocale(locale)
+        audit_domain = result.get("audit_domain")
+        subtitle_parts = [
+            t("即时分析", "Instant Analysis"),
+            f"{t('语言', 'Language')}: {language.capitalize()}",
+        ]
+        if audit_domain:
+            subtitle_parts.append(f"{t('维度', 'Domain')}: {audit_domain}")
         context = {
             "t": t,
             "title": t("代码审计报告", "Code Audit Report"),
-            "subtitle": f"{t('即时分析', 'Instant Analysis')} | {t('语言', 'Language')}: {language.capitalize()}",
+            "subtitle": " | ".join(subtitle_parts),
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "report_id": f"INST-{int(datetime.now().timestamp())}",
             "score": score,
             "stats": [
-                (t("问题总数", "Total Issues"), len(issues)),
+                (t("问题总数", "Total Issues"), len(combined_issues)),
+                (t("确定性发现", "Deterministic Hits"), len(det_findings)),
                 (t("耗时", "Duration"), f"{time:.2f}s"),
             ],
-            "issues": cls._process_issues(issues),
+            "issues": cls._process_issues(combined_issues),
         }
         return cls._render_pdf(context)
 

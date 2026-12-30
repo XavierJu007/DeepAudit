@@ -2453,9 +2453,12 @@ def _scan_csharp(
         ws, we = _find_enclosing_window(clean_lines, lineno, lang, max_before=2, max_after=12)
         window = "\n".join(clean_lines[ws:we])
         if cls == "XmlDocument":
-            has_null_resolver = bool(re.search(r"\bXmlResolver\s*=\s*null\b", window))
-            has_new_resolver = bool(re.search(r"\bXmlResolver\s*=\s*new\s+XmlUrlResolver\b", window))
-            if has_null_resolver and not has_new_resolver:
+            # In modern .NET (4.5.2+ / .NET Core / .NET 5+), XmlDocument.XmlResolver defaults to null.
+            # Require explicit non-null resolver assignment rather than flagging unconfigured constructors.
+            has_unsafe_resolver = bool(
+                re.search(r"\bXmlResolver\s*=\s*(?!null\b)\S", window)
+            )
+            if not has_unsafe_resolver:
                 continue
         else:
             has_prohibit = bool(re.search(r"\bDtdProcessing\s*=\s*DtdProcessing\.Prohibit\b", window))
@@ -2932,10 +2935,18 @@ def _scan_mcp_and_llm(
 
     # 4. LLM insecure output handling (OWASP LLM02/LLM05)
     llm_vars: set[str] = set()
-    for m in re.finditer(
-        r"""(?:const|let|var|final)?\s*([A-Za-z_]\w*)\s*(?::=|=)\s*([^\n;]+)""",
-        clean,
-    ):
+    # Anchor each statement start after stripping leading whitespace to avoid O(n^2)
+    # backtracking over long blank-comment stretches produced by _blank_comments().
+    for raw_stmt in re.split(r"[\n;{]", clean):
+        stmt = raw_stmt.lstrip()
+        if not stmt:
+            continue
+        m = re.match(
+            r"""(?:(?:const|let|var|final)[ \t]+)?([A-Za-z_]\w*)[ \t]*(?::=|=)(?!=)[ \t]*([^\n;]+)""",
+            stmt,
+        )
+        if not m:
+            continue
         lhs, rhs = m.group(1), m.group(2)
         if _LLM_SOURCE_EXPR_RE.search(rhs) or _LLM_VAR_NAME_RE.search(lhs):
             llm_vars.add(lhs)

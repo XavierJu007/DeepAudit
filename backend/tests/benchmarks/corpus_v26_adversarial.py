@@ -684,6 +684,7 @@ def _eval_iac_cases() -> list[_CaseOutcome]:
                 "apiVersion: v1\n"
                 "kind: Pod\n"
                 "spec:\n"
+                "  automountServiceAccountToken: false\n"
                 "  containers:\n"
                 "    - name: api\n"
                 "      securityContext:\n"
@@ -691,6 +692,7 @@ def _eval_iac_cases() -> list[_CaseOutcome]:
                 "        runAsNonRoot: true\n"
                 "        runAsUser: 1000\n"
                 "        allowPrivilegeEscalation: false\n"
+                "        readOnlyRootFilesystem: true\n"
             ),
             "main.tf": (
                 'resource "aws_security_group" "sg" {\n'

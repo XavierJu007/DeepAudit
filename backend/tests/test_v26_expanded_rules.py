@@ -812,3 +812,68 @@ def test_v26_knowledge_cards_schema_lookup_and_no_fp_regex_noise(tmp_path: Path)
     )
     hits = scan_code_with_offline_db(proj, store=store)
     assert hits == []
+
+
+def test_v26_gpt61_review_regressions(tmp_path: Path):
+    """Regressions for v26 GPT-6.1-sol P2 findings #1, #2, and #3."""
+    import time
+
+    # P2 #1: Long blanked comment must not trigger O(n^2) backtracking in LLM assignment scan.
+    big_comment_js = ("// " + ("x" * 120) + "\n") * 1200 + "const reply = 'ok';\n"
+    t0 = time.perf_counter()
+    assert scan_semantic_rules("src/long_comment.ts", big_comment_js, "typescript") == []
+    assert (time.perf_counter() - t0) < 1.5
+
+    # P2 #2: v26 knowledge cards stay retrievable but do not bypass semantic negative controls.
+    store = OfflineVulnDbStore()
+    proj = tmp_path / "neg_controls"
+    proj.mkdir()
+    (proj / "rag_single_tenant.py").write_text(
+        "def search_docs(q: str, vs):\n    return vs.similarity_search(q, k=4)\n",
+        encoding="utf-8",
+    )
+    (proj / "SafeView.cs").write_text(
+        "public class SafeView {\n"
+        "  public string Render(string value) => Html.Raw(HttpUtility.HtmlEncode(value));\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (proj / "gql_dev.ts").write_text(
+        'import { ApolloServer } from "@apollo/server";\n'
+        "export const server = new ApolloServer({\n"
+        "  typeDefs,\n"
+        "  resolvers,\n"
+        "  validationRules: [depthLimit(5)],\n"
+        '  introspection: process.env.NODE_ENV !== "production",\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    neg_hits = scan_code_with_offline_db(proj, store=store)
+    assert not [h for h in neg_hits if h["pattern_id"].startswith("v26-")]
+    assert not [h for h in neg_hits if h["file_path"] in {"rag_single_tenant.py", "SafeView.cs"}]
+    assert not [
+        h
+        for h in neg_hits
+        if h["pattern_id"] == "sem-graphql-introspection-enabled"
+    ]
+
+    # P2 #3: Modern .NET XmlDocument defaults to XmlResolver = null; only explicit resolver triggers XXE.
+    bare_xmldoc = (
+        "using System.Xml;\n"
+        "public class SafeXml {\n"
+        "  public void Load(Stream s) { var doc = new XmlDocument(); doc.Load(s); }\n"
+        "}\n"
+    )
+    assert scan_semantic_rules("SafeXml.cs", bare_xmldoc, "csharp") == []
+
+    unsafe_xmldoc = (
+        "using System.Xml;\n"
+        "public class UnsafeXml {\n"
+        "  public void Load(Stream s) {\n"
+        "    var doc = new XmlDocument { XmlResolver = new XmlUrlResolver() };\n"
+        "    doc.Load(s);\n"
+        "  }\n"
+        "}\n"
+    )
+    unsafe_hits = scan_semantic_rules("UnsafeXml.cs", unsafe_xmldoc, "csharp")
+    assert "sem-csharp-xxe-xml-parser" in _rules(unsafe_hits)

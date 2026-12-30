@@ -581,7 +581,7 @@ async def instant_analysis(
         language=req.language,
         code_content="",  # Do not persist code for privacy
         analysis_result=json.dumps(enriched_result),
-        issues_count=len(result.get("issues", [])),
+        issues_count=len(result.get("issues", [])) + len(deterministic_findings),
         quality_score=result.get("quality_score", 0),
         analysis_time=duration,
     )

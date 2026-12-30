@@ -307,7 +307,17 @@ def test_pdf_v2_publication_template_context_and_redaction():
     except OSError as exc:
         pytest.skip(f"WeasyPrint native libraries unavailable on host: {exc}")
     assert pdf_bytes.startswith(b"%PDF")
-    assert len(re.findall(rb"/Type\s*/Page\b", pdf_bytes)) >= 3
+    assert len(pdf_bytes) > 10_000
+    # WeasyPrint 70 compresses object streams (/ObjStm); decompress streams to count real pages.
+    import zlib
+
+    chunks = [pdf_bytes]
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S):
+        try:
+            chunks.append(zlib.decompress(m.group(1)))
+        except zlib.error:
+            pass
+    assert len(re.findall(rb"/Type\s*/Page\b", b"".join(chunks))) >= 3
 
 
 def test_executive_slides_structure_controls_and_csp():

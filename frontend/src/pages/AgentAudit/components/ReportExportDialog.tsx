@@ -922,7 +922,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex flex-col max-w-6xl h-[92vh] bg-background border-border p-0 gap-0 overflow-hidden shadow-2xl">
         {/* Compact Header: Title + Quiet Metric Line + Primary Deliverable ZIP */}
-        <div className="shrink-0 px-6 py-4 border-b border-border bg-card flex flex-wrap items-center justify-between gap-4">
+        <div className="shrink-0 pl-6 pr-12 py-4 border-b border-border bg-card flex flex-wrap items-center justify-between gap-4">
           <DialogHeader className="min-w-0 flex-1 space-y-1">
             <DialogTitle className="text-base font-semibold tracking-tight text-foreground truncate">
               {translate("common:exportAuditReport")}
@@ -1200,15 +1200,27 @@ export const ReportExportDialog = memo(function ReportExportDialog({
 
         {/* Footer Actions */}
         <div className="shrink-0 px-6 py-3 border-t border-border bg-card flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => void handleExportInteractiveHtml()}
-            disabled={exportingInteractiveHtml}
-            className="text-xs text-muted-foreground hover:text-primary underline-offset-4 hover:underline transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
-          >
-            {exportingInteractiveHtml && <Loader2 className="w-3 h-3 animate-spin" />}
-            {translate("agent:interactiveHtmlFormatLabel")}
-          </button>
+          {activeFormat === "html" || activeFormat === "slides" || activeFormat === "pdf" || activeFormat === "csv" ? (
+            <span className="text-xs font-mono text-muted-foreground">
+              {activeFormat === "html"
+                ? "CSP-isolated · Light / Dark · SVG"
+                : activeFormat === "slides"
+                  ? "16:9 · Arrow / G keys · Print PDF"
+                  : activeFormat === "pdf"
+                    ? "WeasyPrint · Auto TOC · Diff"
+                    : "UTF-8 BOM · Formula-safe"}
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleExportInteractiveHtml()}
+              disabled={exportingInteractiveHtml}
+              className="text-xs text-muted-foreground hover:text-primary underline-offset-4 hover:underline transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {exportingInteractiveHtml && <Loader2 className="w-3 h-3 animate-spin" />}
+              {translate("agent:interactiveHtmlFormatLabel")}
+            </button>
+          )}
 
           <div className="flex items-center gap-2.5 ml-auto">
             <Button

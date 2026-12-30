@@ -472,3 +472,64 @@ describe("v26 i18n EN/ZH parity", () => {
     }
   });
 });
+
+describe("v26 instant JSON export preserves deterministic findings", () => {
+  it("includes auditDomain, deterministicFindings, and combined issuesCount", async () => {
+    const { exportInstantToJSON } = await import("@/features/reports/services/reportExport");
+    let capturedBlob: Blob | null = null;
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      capturedBlob = blob as Blob;
+      return "blob:test-json";
+    });
+    URL.revokeObjectURL = vi.fn();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      exportInstantToJSON(
+        {
+          quality_score: 70,
+          issues: [],
+          summary: {
+            total_issues: 0,
+            critical_issues: 0,
+            high_issues: 0,
+            medium_issues: 0,
+            low_issues: 0,
+          },
+          metrics: {
+            complexity: 1,
+            maintainability: 80,
+            security: 70,
+            performance: 90,
+            reliability: 80,
+          },
+          audit_domain: "quality",
+          deterministic_findings: [
+            {
+              rule_id: "qual-deep-nesting",
+              issue_domain: "quality",
+              severity: "medium",
+              title: "Deep nesting",
+              line_start: 12,
+            },
+          ],
+        },
+        "python",
+        0.25,
+      );
+      expect(capturedBlob).not.toBeNull();
+      const parsed = JSON.parse(await capturedBlob!.text());
+      expect(parsed.analysis.auditDomain).toBe("quality");
+      expect(parsed.analysis.issuesCount).toBe(1);
+      expect(parsed.analysis.llmIssuesCount).toBe(0);
+      expect(parsed.analysis.deterministicFindingsCount).toBe(1);
+      expect(parsed.deterministicFindings).toHaveLength(1);
+      expect(parsed.deterministicFindings[0].rule_id).toBe("qual-deep-nesting");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      clickSpy.mockRestore();
+    }
+  });
+});

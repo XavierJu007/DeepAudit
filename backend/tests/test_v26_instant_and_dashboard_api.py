@@ -231,7 +231,7 @@ class TestInstantAnalysisThreeDomain:
                         "quality",
                         "performance",
                     }
-                    assert row.issues_count == 1
+                    assert row.issues_count == 1 + len(all_data["deterministic_findings"])
                     assert row.code_content == ""
 
                 # PDF export succeeds on current ReportGenerator signature (stubbing only
@@ -251,7 +251,8 @@ class TestInstantAnalysisThreeDomain:
                 assert pdf_resp.content.startswith(b"%PDF")
                 assert len(rendered_contexts) == 1
                 assert rendered_contexts[0]["score"] == 68
-                assert len(rendered_contexts[0]["issues"]) == 1
+                assert len(rendered_contexts[0]["issues"]) == 1 + len(all_data["deterministic_findings"])
+                assert "all" in rendered_contexts[0]["subtitle"]
 
                 # PDF export forwards audit_domain when ReportGenerator supports it.
                 pdf_kwargs_seen: dict[str, Any] = {}
@@ -694,5 +695,46 @@ class TestGlobalGovernanceOverview:
                 admin_data = (await client.get("/api/v1/projects/overview/governance")).json()
                 assert admin_data["total_projects"] == 3
                 assert admin_data["active_findings"] == 13
+
+                # Manual false_positive / rejected_fp status (without project suppression or
+                # Critic verdict) must also be excluded from governance overview counts & top list.
+                async with factory() as db:
+                    db.add_all(
+                        [
+                            AgentFinding(
+                                id="f-manual-fp",
+                                task_id=t1_latest.id,
+                                vulnerability_type="ssrf",
+                                severity="critical",
+                                status=FindingStatus.FALSE_POSITIVE,
+                                critic_verdict=None,
+                                title="Manual FP",
+                                file_path="app/manual_fp.py",
+                                line_start=3,
+                                created_at=base_ts,
+                            ),
+                            AgentFinding(
+                                id="f-manual-rfp",
+                                task_id=t1_latest.id,
+                                vulnerability_type="rce",
+                                severity="high",
+                                status="rejected_fp",
+                                critic_verdict=None,
+                                title="Manual rejected FP",
+                                file_path="app/manual_rfp.py",
+                                line_start=4,
+                                created_at=base_ts,
+                            ),
+                        ]
+                    )
+                    await db.commit()
+                app.dependency_overrides[deps.get_current_user] = lambda: owner
+                after_fp = (await client.get("/api/v1/projects/overview/governance")).json()
+                assert after_fp["active_findings"] == 12
+                assert after_fp["suppressed_findings"] == 1
+                assert all(
+                    item["id"] not in {"f-manual-fp", "f-manual-rfp"}
+                    for item in after_fp["top_priority_findings"]
+                )
         finally:
             await engine.dispose()

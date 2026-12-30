@@ -814,8 +814,11 @@ class OfflineVulnDbStore:
                 logger.warning("Failed to load built-in code patterns: %s", type(exc).__name__)
 
         # 1b. Built-in v26 offline knowledge cards (IaC, GraphQL, MCP/LLM, C#/.NET)
+        # Kept in store.all_patterns() / match_knowledge_cards() for retrieval only;
+        # executable detection lives in semantic_rules.py and iac_secrets.py.
         if self.builtin_dir.resolve(strict=False) == DEFAULT_BUILTIN_DIR.resolve(strict=False):
             for rec in _load_pattern_list(list(_V26_KNOWLEDGE_CARDS), source="builtin"):
+                rec["knowledge_only"] = True
                 patterns_by_id[rec["id"]] = rec
 
         # 2. Built-in CVE seed JSON (accepts list or {"advisories": [...]})

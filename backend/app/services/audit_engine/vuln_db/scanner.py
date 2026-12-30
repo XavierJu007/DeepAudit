@@ -439,7 +439,7 @@ def _iter_source_files(
 
 
 _COMPILED_PATTERNS_CACHE: dict[
-    tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...],
+    tuple[tuple[str, bool, tuple[str, ...], tuple[str, ...]], ...],
     dict[str, list[tuple[dict[str, Any], list[re.Pattern[str]]]]],
 ] = {}
 _MAX_COMPILED_CACHE_ENTRIES = 8
@@ -451,6 +451,7 @@ def _get_compiled_patterns_by_lang(
     cache_key = tuple(
         (
             str(p.get("id") or ""),
+            bool(p.get("knowledge_only")),
             tuple(str(s) for s in (p.get("sinks") or ())),
             tuple(str(lang).lower() for lang in (p.get("languages") or ())),
         )
@@ -462,6 +463,8 @@ def _get_compiled_patterns_by_lang(
 
     compiled_by_lang: dict[str, list[tuple[dict[str, Any], list[re.Pattern[str]]]]] = {}
     for pattern in patterns:
+        if pattern.get("knowledge_only"):
+            continue
         compiled_sinks: list[re.Pattern[str]] = []
         for raw_regex in pattern.get("sinks", []):
             try:

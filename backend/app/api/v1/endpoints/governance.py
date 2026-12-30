@@ -202,6 +202,10 @@ async def get_global_governance_overview(
                     AgentFinding.critic_verdict.is_(None),
                     AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP,
                 ),
+                or_(
+                    AgentFinding.status.is_(None),
+                    not_(AgentFinding.status.in_((FindingStatus.FALSE_POSITIVE, "rejected_fp"))),
+                ),
             )
         )
     ).all()
