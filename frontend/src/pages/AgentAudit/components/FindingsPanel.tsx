@@ -17,8 +17,10 @@ import {
   localizeAgentFindings,
   updateAgentFinding,
   type AgentFinding,
+  type AuditDomain,
   type DistillRuleResponse,
   type EvidenceStep,
+  type IssueDomain,
 } from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
@@ -56,6 +58,150 @@ const agentReviewStatuses = [
 ] as const;
 
 const emptyFilters = { search: "", severity: "", vulnerabilityType: "", status: "" };
+
+function resolveIssueDomain(finding: Pick<AgentFinding, "issue_domain">): IssueDomain {
+  if (finding.issue_domain === "quality" || finding.issue_domain === "performance") {
+    return finding.issue_domain;
+  }
+  return "security";
+}
+
+function domainIndicatorMeta(domain: IssueDomain): { labelKey: string; dotClass: string; textClass: string } {
+  switch (domain) {
+    case "quality":
+      return {
+        labelKey: "agent:findingsDomainQuality",
+        dotClass: "bg-primary",
+        textClass: "text-primary",
+      };
+    case "performance":
+      return {
+        labelKey: "agent:findingsDomainPerformance",
+        dotClass: "bg-amber-500",
+        textClass: "text-amber-700 dark:text-amber-300",
+      };
+    default:
+      return {
+        labelKey: "agent:findingsDomainSecurity",
+        dotClass: "bg-muted-foreground/70",
+        textClass: "text-muted-foreground",
+      };
+  }
+}
+
+function readMetricNumber(metrics: Record<string, unknown>, key: string): number | null {
+  const raw = metrics[key];
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+function readMetricString(metrics: Record<string, unknown>, key: string): string | null {
+  const raw = metrics[key];
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function DomainMetricsSummary({
+  domain,
+  metrics,
+  expanded = false,
+}: {
+  domain: IssueDomain;
+  metrics: Record<string, unknown> | null | undefined;
+  expanded?: boolean;
+}) {
+  const { t: translate } = useTranslation();
+  if (domain === "security" || !metrics || typeof metrics !== "object") return null;
+
+  const items: string[] = [];
+  let peerLocations: string[] = [];
+  let cyclePathText: string | null = null;
+
+  if (domain === "quality") {
+    const cc = readMetricNumber(metrics, "cyclomatic_complexity");
+    const cog = readMetricNumber(metrics, "cognitive_complexity");
+    const depth = readMetricNumber(metrics, "nesting_depth");
+    const loc = readMetricNumber(metrics, "loc");
+    const params = readMetricNumber(metrics, "param_count");
+    const cloneLines = readMetricNumber(metrics, "clone_lines");
+    if (cc != null) items.push(translate("agent:metricCyclomatic", { value: cc }));
+    if (cog != null) items.push(translate("agent:metricCognitive", { value: cog }));
+    if (depth != null) items.push(translate("agent:metricNestingDepth", { value: depth }));
+    if (loc != null) items.push(translate("agent:metricLoc", { value: loc }));
+    if (params != null) items.push(translate("agent:metricParams", { value: params }));
+    if (cloneLines != null) items.push(translate("agent:metricCloneLines", { value: cloneLines }));
+    if (Array.isArray(metrics.peer_locations)) {
+      peerLocations = metrics.peer_locations.filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+      if (peerLocations.length > 0) {
+        items.push(translate("agent:metricClonePeers", { value: peerLocations.length }));
+      }
+    }
+    if (Array.isArray(metrics.cycle_path)) {
+      const nodes = metrics.cycle_path.filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+      if (nodes.length > 0) cyclePathText = nodes.join(" → ");
+    } else {
+      cyclePathText = readMetricString(metrics, "cycle_path");
+    }
+  } else if (domain === "performance") {
+    const kind = readMetricString(metrics, "bottleneck_kind");
+    const before = readMetricString(metrics, "complexity_before");
+    const after = readMetricString(metrics, "complexity_after");
+    const gain = readMetricString(metrics, "expected_gain");
+    if (kind) items.push(translate("agent:metricBottleneckKind", { kind }));
+    if (before && after) {
+      items.push(translate("agent:metricComplexityTransition", { before, after }));
+    } else if (before) {
+      items.push(before);
+    }
+    if (gain) items.push(translate("agent:metricExpectedGain", { gain }));
+  }
+
+  if (items.length === 0 && !cyclePathText && peerLocations.length === 0) return null;
+
+  if (!expanded) {
+    return (
+      <div
+        data-domain-metrics={domain}
+        className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground"
+      >
+        {items.map((text, idx) => (
+          <span key={idx}>{text}</span>
+        ))}
+        {cyclePathText && (
+          <span className="truncate max-w-md">
+            {translate("agent:metricCyclePath", { path: cyclePathText })}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-domain-metrics-detail={domain}
+      className="space-y-1.5 border-l-2 border-primary/40 pl-3 text-xs"
+    >
+      <h4 className="text-[11px] font-semibold text-muted-foreground">
+        {translate("agent:metricDomainSummaryTitle")}
+      </h4>
+      {items.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-foreground">
+          {items.map((text, idx) => (
+            <span key={idx}>{text}</span>
+          ))}
+        </div>
+      )}
+      {cyclePathText && (
+        <p className="break-all font-mono text-[11px] text-foreground/90">
+          {translate("agent:metricCyclePath", { path: cyclePathText })}
+        </p>
+      )}
+      {peerLocations.length > 0 && (
+        <p className="break-all font-mono text-[11px] text-muted-foreground">
+          {peerLocations.join(" · ")}
+        </p>
+      )}
+    </div>
+  );
+}
 
 function formatCounterEvidence(entry: Record<string, unknown> | string): {
   loc: string;
@@ -292,6 +438,7 @@ function VerificationCard({
   taskId,
   projectId,
   canVerify,
+  issueDomain = "security",
   onOpenSource,
   refresh,
 }: {
@@ -301,6 +448,7 @@ function VerificationCard({
   taskId?: string;
   projectId?: string;
   canVerify?: boolean;
+  issueDomain?: IssueDomain;
   onOpenSource?: (loc: SourceLocationTarget) => void;
   refresh: () => void;
 }) {
@@ -362,20 +510,27 @@ function VerificationCard({
       setDistilling(false);
     }
   }
+  const isSecurityDomain = issueDomain === "security";
   const normalizedStatus = finding.status === "open" ? "new" : finding.status;
   const formatStatus = (value: string) => statusLabels[value] ?? issueStatusLabel(value);
   return <section className="space-y-3 rounded-lg border border-border bg-surface-sunken p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="flex items-center gap-2 text-sm font-semibold"><FileCode2 size={16} />{translate("agent:verificationAndRemediation")}</h3>
-      <Tag>{tierLabel(finding.verification_tier, legacy)}</Tag>
+      {isSecurityDomain ? (
+        <Tag>{tierLabel(finding.verification_tier, legacy)}</Tag>
+      ) : (
+        <span className="text-xs text-muted-foreground">{translate("agent:findingsStaticAnalysisOnly")}</span>
+      )}
     </div>
-    <VerificationPacketCard
-      finding={finding}
-      taskId={taskId ?? finding.task_id}
-      legacy={legacy}
-      onOpenSource={onOpenSource}
-      onSlicesExpanded={refresh}
-    />
+    {isSecurityDomain && (
+      <VerificationPacketCard
+        finding={finding}
+        taskId={taskId ?? finding.task_id}
+        legacy={legacy}
+        onOpenSource={onOpenSource}
+        onSlicesExpanded={refresh}
+      />
+    )}
     <FixDiffBlock
       remediation={finding.fix_description || finding.suggestion}
       fixDiff={finding.fix_code}
@@ -384,8 +539,8 @@ function VerificationCard({
       findingKind="agent_finding"
       findingId={finding.id}
       taskId={finding.task_id}
-      canVerify={canVerify}
-      pocScript={isStaticVerificationTemplate(finding) ? undefined : (finding.poc_script ?? finding.poc_code)}
+      canVerify={isSecurityDomain ? canVerify : false}
+      pocScript={!isSecurityDomain || isStaticVerificationTemplate(finding) ? undefined : (finding.poc_script ?? finding.poc_code)}
       defaultExpanded
     />
     <div className="space-y-2.5 border-t border-border pt-3">
@@ -486,7 +641,7 @@ function VerificationCard({
   </section>;
 }
 
-export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, projectId, canVerify, baselineCandidates, onOpenSource }: {
+export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, taskId, projectId, canVerify, baselineCandidates, auditDomain, onOpenSource }: {
   findings: AgentFinding[];
   legacy: boolean;
   canTriage: boolean;
@@ -496,6 +651,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   projectId?: string;
   canVerify?: boolean;
   baselineCandidates?: BaselineTaskCandidate[];
+  auditDomain?: AuditDomain;
   onOpenSource?: (loc: { filePath: string; lineStart?: number; lineEnd?: number }) => void;
 }) {
   const { t: translate, i18n } = useTranslation();
@@ -517,14 +673,26 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const linked = useRef<HTMLElement>(null);
   useEffect(() => { linked.current?.scrollIntoView?.({ block: "nearest" }); }, [focused?.id]);
   const [chosenGroup, setGroup] = useState<FindingGroup | null>(null);
+  const [domainFilter, setDomainFilter] = useState<"all" | IssueDomain>("all");
   const [filters, setFilters] = useState(emptyFilters);
   const [openId, setOpenId] = useState<string | null>();
   const [diffOpen, setDiffOpen] = useState(false);
   const [exportingPatch, setExportingPatch] = useState(false);
+  const domainCounts = useMemo(() => {
+    const counts = { all: mergedFindings.length, security: 0, quality: 0, performance: 0 };
+    for (const item of mergedFindings) {
+      counts[resolveIssueDomain(item)] += 1;
+    }
+    return counts;
+  }, [mergedFindings]);
+  const showDomainUI =
+    domainCounts.quality > 0 ||
+    domainCounts.performance > 0 ||
+    (auditDomain != null && auditDomain !== "security");
   const hasPatches = useMemo(() => mergedFindings.some(item => Boolean(item.fix_code?.trim())), [mergedFindings]);
   const { search, severity, vulnerabilityType, status } = filters;
   const keyword = search.trim().toLowerCase();
-  const hasFilters = Boolean(keyword || severity || vulnerabilityType || status || chosenGroup);
+  const hasFilters = Boolean(keyword || severity || vulnerabilityType || status || chosenGroup || domainFilter !== "all");
   const vulnerabilityTypes = useMemo(() => (
     [...new Set(mergedFindings.map(finding => finding.vulnerability_type).filter(Boolean))].sort((a, b) => a.localeCompare(b))
   ), [mergedFindings]);
@@ -532,8 +700,14 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     setFilters(previous => ({ ...previous, [key]: value }));
     setOpenId(undefined);
   }
+  function changeDomainFilter(next: "all" | IssueDomain) {
+    setDomainFilter(next);
+    setGroup(null);
+    setOpenId(undefined);
+  }
   function clearFilters() {
     setFilters(emptyFilters);
+    setDomainFilter("all");
     setGroup(null);
     setOpenId(undefined);
   }
@@ -575,6 +749,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const groups = useMemo(() => {
     const result: Record<FindingGroup, AgentFinding[]> = { confirmed: [], review: [], rejected: [] };
     for (const finding of mergedFindings) {
+      if (domainFilter !== "all" && resolveIssueDomain(finding) !== domainFilter) continue;
       if (severity && severity !== finding.severity) continue;
       if (vulnerabilityType && vulnerabilityType !== finding.vulnerability_type) continue;
       if (status && status !== (finding.status === "open" ? "new" : finding.status)) continue;
@@ -583,7 +758,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       result[findingGroup(finding, legacy)].push(finding);
     }
     return result;
-  }, [mergedFindings, legacy, severity, vulnerabilityType, status, keyword]);
+  }, [mergedFindings, legacy, domainFilter, severity, vulnerabilityType, status, keyword]);
   const available: FindingGroup[] = legacy ? ["confirmed", "review"] : ["confirmed", "review", "rejected"];
   const group = chosenGroup ?? (focused && available.find(key => groups[key].includes(focused))) ?? available.find(key => groups[key].length) ?? "confirmed";
   const items = groups[group];
@@ -594,6 +769,39 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     {focusId && !focused && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
       {translate("agent:linkedFindingHasNotLoaded")}<button type="button" onClick={refresh} className="rounded px-1 text-primary hover:underline">{translate("agent:refreshFindings")}</button>
     </div>}
+    {showDomainUI && (
+      <div
+        role="group"
+        aria-label={translate("agent:findingsDomainFilterLabel")}
+        data-domain-filter-tabs=""
+        className="flex flex-wrap items-center gap-4 border-b border-border/70 text-xs"
+      >
+        {(
+          [
+            { key: "all", label: translate("agent:findingsDomainAll"), count: domainCounts.all },
+            { key: "security", label: translate("agent:findingsDomainSecurity"), count: domainCounts.security },
+            { key: "quality", label: translate("agent:findingsDomainQuality"), count: domainCounts.quality },
+            { key: "performance", label: translate("agent:findingsDomainPerformance"), count: domainCounts.performance },
+          ] as const
+        ).map(tab => (
+          <button
+            key={tab.key}
+            type="button"
+            data-domain-tab={tab.key}
+            aria-pressed={domainFilter === tab.key}
+            onClick={() => changeDomainFilter(tab.key)}
+            className={cn(
+              "-mb-px border-b-2 border-transparent pb-2 transition-colors hover:text-foreground",
+              domainFilter === tab.key
+                ? "border-primary font-semibold text-foreground"
+                : "text-muted-foreground",
+            )}
+          >
+            {tab.label} <span className="ml-1 font-mono tabular-nums">{tab.count}</span>
+          </button>
+        ))}
+      </div>
+    )}
     <div className="flex flex-wrap items-center gap-2">
       <div aria-label={translate("agent:findingGroups")} role="group" className="flex flex-wrap items-center gap-1 border-b border-border">
         {available.map(key => <button key={key} type="button" aria-pressed={group === key}
@@ -698,6 +906,9 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
           !!item.counter_evidence?.length &&
           (item.critic_verdict === "rejected_fp" || item.critic_verdict === "downgraded" || item.status === "needs_review");
         const findingLoc = locationLabel(item.file_path, item.line_start, item.line_end);
+        const itemDomain = resolveIssueDomain(item);
+        const isSecurityDomain = itemDomain === "security";
+        const domainMeta = domainIndicatorMeta(itemDomain);
         const confState = legacy ? "rejected_fp" : resolveConfirmationState(item);
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
           <div className="flex w-full items-start gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
@@ -710,8 +921,17 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                 onClick={() => setOpenId(open ? null : item.id)}
               >
                 <Severity value={item.severity} />
+                {showDomainUI && (
+                  <span
+                    data-issue-domain={itemDomain}
+                    className={cn("inline-flex items-center gap-1 text-[11px] font-medium", domainMeta.textClass)}
+                  >
+                    <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", domainMeta.dotClass)} />
+                    {translate(domainMeta.labelKey)}
+                  </span>
+                )}
                 <strong className="break-words text-sm">{formatTitle(item.title) || translate("agent:vulnerabilityFindings")}</strong>
-                {!legacy && confState !== "rejected_fp" && (
+                {isSecurityDomain && !legacy && confState !== "rejected_fp" && (
                   <span
                     data-confirmation-state={confState}
                     className={cn(
@@ -764,7 +984,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                     <span className="break-all font-mono">{findingLoc}</span>
                   )
                 )}
-                <span>{tierLabel(item.verification_tier, legacy)}</span>
+                {isSecurityDomain && <span>{tierLabel(item.verification_tier, legacy)}</span>}
                 {item.ensemble_meta && (
                   <span
                     title={item.ensemble_meta.models?.join(", ") || undefined}
@@ -788,6 +1008,9 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                   </span>
                 )}
               </div>
+              {!isSecurityDomain && (
+                <DomainMetricsSummary domain={itemDomain} metrics={item.domain_metrics} />
+              )}
             </div>
             <button
               type="button"
@@ -808,6 +1031,9 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
               />
             )}
             {item.description && <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.description}</p>}
+            {!isSecurityDomain && (
+              <DomainMetricsSummary domain={itemDomain} metrics={item.domain_metrics} expanded />
+            )}
             {prominentCounterEvidence && item.counter_evidence && <CounterEvidencePills items={item.counter_evidence} onOpenSource={onOpenSource} />}
             {(item.code_context || item.code_snippet) && (
               <AnchoredCodeBlock
@@ -823,7 +1049,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
             )}
             {!!item.evidence_chain?.length && <EvidenceChainViewer steps={item.evidence_chain} onOpenSource={onOpenSource} />}
             {!legacy && <CriticReviewCard finding={item} hideCounterEvidence={prominentCounterEvidence} onOpenSource={onOpenSource} />}
-            <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} taskId={resolvedTaskId} projectId={projectId} canVerify={canVerify} onOpenSource={onOpenSource} refresh={refresh} />
+            <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} taskId={resolvedTaskId} projectId={projectId} canVerify={canVerify} issueDomain={itemDomain} onOpenSource={onOpenSource} refresh={refresh} />
           </div>}
         </article>;
       })}

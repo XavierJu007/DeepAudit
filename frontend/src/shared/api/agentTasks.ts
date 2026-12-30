@@ -15,6 +15,8 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 
 export type EngineMode = "standard" | "deep_joern" | "deep_codeql";
 export type AuditProfile = "quick" | "standard" | "deep" | "ensemble";
+export type AuditDomain = "security" | "quality" | "performance" | "all";
+export type IssueDomain = "security" | "quality" | "performance";
 
 export interface EnsembleModelSpec {
   provider?: string;
@@ -522,6 +524,8 @@ export interface AttackSurfaceSummary {
   fullstack_gaps?: FullstackGapsSummary | null;
   live_confirmation_gate?: LiveConfirmationGateSummary | null;
   ensemble_summary?: EnsembleSummary | null;
+  quality_hotspots?: Record<string, unknown> | null;
+  performance_hotspots?: Record<string, unknown> | null;
   [key: string]: unknown;
 }
 
@@ -619,6 +623,8 @@ export interface AgentTaskRepoStats {
   fullstack_gaps?: FullstackGapsSummary | null;
   live_confirmation_gate?: LiveConfirmationGateSummary | null;
   ensemble_summary?: EnsembleSummary | null;
+  quality_hotspots?: Record<string, unknown> | null;
+  performance_hotspots?: Record<string, unknown> | null;
   [key: string]: unknown;
 }
 
@@ -634,6 +640,7 @@ export interface AgentTask {
   engine_version: "v1" | "v2";
   engine_mode: EngineMode;
   audit_profile: AuditProfile;
+  audit_domain?: AuditDomain;
   max_concurrency: number;
   auto_resume?: boolean;
   dual_critic_high_severity?: boolean;
@@ -767,6 +774,8 @@ export interface AgentFinding {
   candidate_id?: string | null;
   task_id: string;
   vulnerability_type: string;
+  issue_domain?: IssueDomain;
+  domain_metrics?: Record<string, unknown> | null;
   severity: string;
   title: string;
   description: string | null;
@@ -854,6 +863,7 @@ export interface CreateAgentTaskRequest {
   project_id: string;
   engine_mode?: EngineMode;
   audit_profile?: AuditProfile;
+  audit_domain?: AuditDomain;
   max_concurrency?: number;
   name?: string;
   description?: string;
@@ -905,9 +915,12 @@ export interface BlindReproduceResponse {
 export interface AgentTaskSummary {
   task_id: string;
   status: string;
+  audit_domain?: AuditDomain;
   progress_percentage: number;
   security_score: number;
   quality_score: number;
+  quality_hotspots?: Record<string, unknown> | null;
+  performance_hotspots?: Record<string, unknown> | null;
   statistics: {
     total_files: number;
     indexed_files: number;

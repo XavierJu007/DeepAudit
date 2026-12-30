@@ -16,6 +16,7 @@ import FileSelectionDialog from "@/components/audit/FileSelectionDialog";
 import { useProjects } from "@/components/audit/hooks/useTaskForm";
 import { AgentEngineOptions, AgentMetadataFields } from "@/components/agent/AgentEngineOptions";
 import AuditDepthSelector from "@/components/agent/AuditDepthSelector";
+import AuditDomainSelector, { inferAuditDomainFromTemplate } from "@/components/agent/AuditDomainSelector";
 import PromptTemplateSelector, { BUILTIN_PROMPT_TEMPLATE_VALUE } from "@/components/agent/PromptTemplateSelector";
 import { getPromptTemplates, type PromptTemplate } from "@/shared/api/prompts";
 import { api } from "@/shared/config/database";
@@ -24,6 +25,7 @@ import { validateZipFile } from "@/features/projects/services/repoZipScan";
 import { getZipFileInfo, type ZipFileMeta } from "@/shared/utils/zipStorage";
 import {
   createAgentTask,
+  type AuditDomain,
   type AuditProfile,
   type CreateAgentTaskRequest,
   type EngineMode,
@@ -148,9 +150,44 @@ function Configuration({
   const credSeqRef = useRef(0);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
   const [promptTemplateId, setPromptTemplateId] = useState("");
+  const [auditDomain, setAuditDomain] = useState<AuditDomain>("security");
+  const [domainManuallyOverridden, setDomainManuallyOverridden] = useState(false);
+  const domainOverriddenRef = useRef(false);
   const [filePicker, setFilePicker] = useState(false);
   const [saving, setSaving] = useState(false);
   const prevProjectIdRef = useRef<string | undefined>(initialProjectId);
+
+  const isStaticOnlyDomain = auditDomain === "quality" || auditDomain === "performance";
+
+  function applyAuditDomain(next: AuditDomain) {
+    setAuditDomain(next);
+    if (next === "quality" || next === "performance") {
+      setLiveMode("disabled");
+      setStagingUrlError("");
+      setRoleCreds(emptyRoleCredentialInputs());
+      setRoleCredsError("");
+    }
+  }
+
+  function handleAuditDomainChange(next: AuditDomain) {
+    domainOverriddenRef.current = true;
+    setDomainManuallyOverridden(true);
+    applyAuditDomain(next);
+  }
+
+  function handlePromptTemplateChange(nextId: string) {
+    setPromptTemplateId(nextId);
+    if (domainOverriddenRef.current) return;
+    if (nextId === BUILTIN_PROMPT_TEMPLATE_VALUE) {
+      applyAuditDomain("security");
+      return;
+    }
+    const matched = promptTemplates.find(pt => pt.id === nextId);
+    const inferred = inferAuditDomainFromTemplate(matched?.name, matched?.description);
+    if (inferred) {
+      applyAuditDomain(inferred);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -162,6 +199,10 @@ function Configuration({
         if (items.length > 0) {
           const preferred = items.find(pt => pt.is_default) ?? items[0];
           setPromptTemplateId(prev => prev || preferred.id);
+          if (!domainOverriddenRef.current) {
+            const inferred = inferAuditDomainFromTemplate(preferred.name, preferred.description);
+            if (inferred) applyAuditDomain(inferred);
+          }
         }
       })
       .catch(() => {
@@ -208,7 +249,7 @@ function Configuration({
     event.preventDefault();
     if (!createStaticTask || !project || !sourceReady || saving) return;
     let liveVerificationPayload: LiveVerificationConfig | undefined;
-    if (liveMode !== "disabled") {
+    if (!isStaticOnlyDomain && liveMode !== "disabled") {
       const triggerSeverities: LiveVerificationConfig["trigger_severities"] =
         liveTriggerScope === "all_active"
           ? ["critical", "high", "medium", "low"]
@@ -286,6 +327,9 @@ function Configuration({
         description: description.trim() || undefined,
         engine_mode: engine,
         audit_profile: auditProfile,
+        ...(auditDomain !== "security" || domainManuallyOverridden || promptTemplateId
+          ? { audit_domain: auditDomain }
+          : {}),
         ...(ensemblePayload ? { ensemble_config: ensemblePayload } : {}),
         max_concurrency: Number(concurrency),
         token_budget: Number(budget),
@@ -299,7 +343,7 @@ function Configuration({
         ...(promptTemplateId && promptTemplateId !== BUILTIN_PROMPT_TEMPLATE_VALUE
           ? { prompt_template_id: promptTemplateId }
           : {}),
-        ...(autoDualProof ? { auto_dual_proof: true } : {}),
+        ...(autoDualProof && !isStaticOnlyDomain ? { auto_dual_proof: true } : {}),
         ...(dualCriticTouched ? { dual_critic_high_severity: dualCriticHighSeverity } : {}),
         ...(forceFullReaudit ? { force_full_reaudit: true } : {}),
         ...(liveVerificationPayload ? { live_verification: liveVerificationPayload } : {}),
@@ -475,11 +519,17 @@ function Configuration({
           </div>
         )}
 
+        <AuditDomainSelector
+          value={auditDomain}
+          onChange={handleAuditDomainChange}
+          disabled={saving}
+        />
+
         {promptTemplates.length > 0 && (
           <PromptTemplateSelector
             templates={promptTemplates}
             value={promptTemplateId}
-            onChange={setPromptTemplateId}
+            onChange={handlePromptTemplateChange}
             disabled={saving}
             allowBuiltinDefault
           />
@@ -555,6 +605,14 @@ function Configuration({
           </div>
         </details>
 
+        {isStaticOnlyDomain ? (
+          <p
+            data-static-only-domain-note=""
+            className="border-l-2 border-border-strong pl-2.5 text-xs leading-relaxed text-muted-foreground"
+          >
+            {translate("agent:auditDomainStaticOnlyNote")}
+          </p>
+        ) : (
         <details
           data-live-verification-section=""
           className="rounded-lg border border-border bg-muted/30 p-3"
@@ -867,6 +925,7 @@ function Configuration({
             )}
           </div>
         </details>
+        )}
       </div>
 
       <DialogFooter className="cyber-dialog-footer items-center bg-muted px-5 py-3">
