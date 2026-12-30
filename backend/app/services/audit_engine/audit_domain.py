@@ -43,7 +43,7 @@ _SECURITY_TEMPLATE_CONTENT_RE = re.compile(
 _CONTENT_HAS_SECURITY_RE = re.compile(r"安全漏洞|security\s+vulnerabilities", re.I)
 _CONTENT_HAS_PERF_RE = re.compile(r"性能问题|performance\s+issues", re.I)
 _CONTENT_HAS_QUALITY_RE = re.compile(
-    r"代码质量|可维护性|编码规范|maintainability|coding\s+standards",
+    r"代码质量|可维护性|编码规范|code\s+quality|maintainability|coding\s+standards",
     re.I,
 )
 
@@ -125,12 +125,15 @@ def infer_domain_from_prompt_template(
             return "performance"
         if _SECURITY_TEMPLATE_CONTENT_RE.search(content_text):
             return "security"
-        if (
-            _CONTENT_HAS_SECURITY_RE.search(content_text)
-            and _CONTENT_HAS_PERF_RE.search(content_text)
-            and _CONTENT_HAS_QUALITY_RE.search(content_text)
-        ):
+        has_sec = bool(_CONTENT_HAS_SECURITY_RE.search(content_text))
+        has_perf = bool(_CONTENT_HAS_PERF_RE.search(content_text))
+        has_qual = bool(_CONTENT_HAS_QUALITY_RE.search(content_text))
+        if has_sec and has_perf and has_qual:
             return "all"
+        if has_qual and not has_sec and not has_perf:
+            return "quality"
+        if has_perf and not has_sec and not has_qual:
+            return "performance"
 
     return "security"
 

@@ -32,6 +32,7 @@ from app.utils.async_utils import prepare_in_thread
 from app.utils.redaction import redact_secrets
 
 from ..attack_chain_composer import compose_attack_chains, is_chain_live_confirmed
+from ..audit_domain import classify_finding_domain, normalize_audit_domain
 from ..blackboard import (
     AuditBlackboard,
     AuditSlice,
@@ -168,13 +169,13 @@ from .budget import AuditGateway, AuditTokenBudget
 from .prompts import (
     ARCHITECT_SYSTEM_PROMPT,
     CRITIC_SKEPTIC_ADDENDUM,
-    CRITIC_SYSTEM_PROMPT,
-    HUNTER_SYSTEM_PROMPTS,
     QUICK_REVIEW_SYSTEM_PROMPT,
     VERIFIER_SYSTEM_PROMPT,
     apply_output_language_directive,
     apply_prompt_template_guidance,
     is_chinese_output,
+    select_critic_prompt,
+    select_hunter_prompt,
 )
 from .slicer import MAX_VARIANT_SLICES, RiskWeightedSlicer
 
@@ -1182,7 +1183,8 @@ class AuditOrchestrator:
             cancel_event=self.cancel,
         )
         self.slots = asyncio.Semaphore(config.max_concurrency)
-        self.slicer = RiskWeightedSlicer(config.audit_profile)
+        self.audit_domain = normalize_audit_domain(getattr(config, "audit_domain", None))
+        self.slicer = RiskWeightedSlicer(config.audit_profile, audit_domain=self.audit_domain)
         self.framework_truth: FrameworkTruthTable | None = None
         self.hard_gate = HardGateValidator(self.root, framework_truth=self.framework_truth)
         self._second_order_seeds: list[dict[str, Any]] = []
@@ -1254,6 +1256,7 @@ class AuditOrchestrator:
                 prompt,
                 self.config.prompt_template_content,
                 self.config.prompt_template_name,
+                audit_domain=getattr(self, "audit_domain", "security"),
             )
             if include_template
             else prompt
@@ -2459,7 +2462,9 @@ class AuditOrchestrator:
         self.call_supergraph = await self.index.read_in_thread(CallSupergraph.from_code_index)
         raw_route_matrix = await asyncio.to_thread(extract_route_matrix, self.root)
         self._raw_route_matrix = raw_route_matrix
-        if self.config.use_offline_vuln_db and self.recon_model is None:
+        if (
+            self.config.use_offline_vuln_db or self.audit_domain != "security"
+        ) and self.recon_model is None:
 
             def _run_recon(index):
                 return build_recon_model(
@@ -2469,10 +2474,14 @@ class AuditOrchestrator:
                     code_index=index,
                     call_supergraph=self.call_supergraph,
                     route_matrix=raw_route_matrix,
+                    audit_domain=self.audit_domain,
                 )
 
             self.recon_model = await self.index.read_in_thread(_run_recon)
             self.repo_stats["recon_model"] = self.recon_model
+            for hk in ("quality_hotspots", "performance_hotspots"):
+                if isinstance(self.recon_model, Mapping) and self.recon_model.get(hk):
+                    self.repo_stats[hk] = self.recon_model[hk]
         self._sync_phase0_ux_stats()
         self.framework_truth = await asyncio.to_thread(extract_framework_truth, self.root)
         self.repo_stats["framework_truth"] = self.framework_truth.to_public_dict()
@@ -3957,6 +3966,7 @@ class AuditOrchestrator:
             second_order_seeds=getattr(self, "_second_order_seeds", ()),
             business_logic_seeds=getattr(self, "_business_logic_seeds", ()),
             fullstack_seeds=getattr(self, "_fullstack_seeds", ()),
+            audit_domain=self.audit_domain,
         )
         if self.budget_limited:
             for item in self.slices:
@@ -5079,7 +5089,9 @@ class AuditOrchestrator:
                     "they often represent rare/deep chains caught by one model lens; "
                     "likewise, unanimous (N/N) findings still require strict code-grounded guard/sanitizer verification."
                 )
-            resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
+            resolved = self.external_pack.resolve_prompt(
+            "critic", select_critic_prompt(getattr(self, "audit_domain", "security"))
+        )
             if self._should_use_dual_critic(finding):
                 return await self._run_dual_critic(
                     finding,
@@ -5207,7 +5219,9 @@ class AuditOrchestrator:
             ModelRole.CRITIC,
             severity=top_sev,
         )
-        resolved = self.external_pack.resolve_prompt("critic", CRITIC_SYSTEM_PROMPT)
+        resolved = self.external_pack.resolve_prompt(
+            "critic", select_critic_prompt(getattr(self, "audit_domain", "security"))
+        )
         await self._agent(
             ModelRole.CRITIC,
             "Review " + ", ".join(ids),
@@ -5331,8 +5345,11 @@ class AuditOrchestrator:
             if await self._try_reuse_slice_from_memory(slice_):
                 return
             task, hunter_iters, ext_iters = await self._build_hunter_task(snapshot, slice_)
+            cur_domain = getattr(self, "audit_domain", "security")
             base_prompt = (
-                QUICK_REVIEW_SYSTEM_PROMPT if is_quick else HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
+                QUICK_REVIEW_SYSTEM_PROMPT
+                if is_quick and cur_domain == "security"
+                else select_hunter_prompt(cur_domain, slice_.slice_type)
             )
             resolved = self._resolve_hunter_prompt(slice_.slice_type, base_prompt)
             slice_targets = set(slice_.target_files)
@@ -5502,7 +5519,10 @@ class AuditOrchestrator:
                     perspective_hint=p_hint,
                 )
                 resolved = self._resolve_hunter_prompt(
-                    slice_.slice_type, HUNTER_SYSTEM_PROMPTS[slice_.slice_type]
+                    slice_.slice_type,
+                    select_hunter_prompt(
+                        getattr(self, "audit_domain", "security"), slice_.slice_type
+                    ),
                 )
                 await self._agent(
                     ModelRole.HUNTER,
@@ -6101,6 +6121,16 @@ class AuditOrchestrator:
                             cand.reachability = "external_proven"
                             break
 
+                cur_audit_domain = normalize_audit_domain(
+                    getattr(self, "audit_domain", None)
+                    or getattr(getattr(self, "config", None), "audit_domain", None)
+                )
+                default_issue_domain = (
+                    cur_audit_domain if cur_audit_domain != "all" else "security"
+                )
+                cand.issue_domain = classify_finding_domain(
+                    cand, default_domain=default_issue_domain
+                )
                 existing_evidence_strs = _format_counter_evidence(list(cand.counter_evidence))
                 decision = evaluate_balanced_fp_gate(
                     file_path=cand.file_path or target_path,
@@ -6112,7 +6142,7 @@ class AuditOrchestrator:
                     critic_verdict=cand.critic_verdict,
                     caller_checked=cand.caller_checked,
                     defense_checked=cand.defense_checked,
-                    issue_type="security",
+                    issue_type=cand.issue_domain,
                     output_language=self.config.output_language,
                 )
                 if decision.verdict == "rejected_fp":
@@ -6224,6 +6254,20 @@ class AuditOrchestrator:
         ):
             return
 
+        cur_audit_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_audit_domain in {"quality", "performance"}:
+            self.repo_stats["blind_live_reproduction"] = {
+                "mode": "skipped",
+                "attempted": 0,
+                "live_reproduced": 0,
+                "skipped": 0,
+                "reason": f"Pure static deep analysis for {cur_audit_domain} domain",
+            }
+            return
+
         raw_live = getattr(self.config, "live_verification", None)
         if not raw_live:
             return
@@ -6250,6 +6294,10 @@ class AuditOrchestrator:
         medium_candidates: list[CandidateFinding] = []
         for raw in raw_findings.values():
             cand = CandidateFinding.model_validate(raw)
+            if cur_audit_domain == "all":
+                resolved_dom = classify_finding_domain(cand, default_domain="security")
+                if resolved_dom != "security":
+                    continue
             sev = (cand.severity or "").lower()
             if (
                 cand.critic_verdict != "rejected_fp"
@@ -6633,11 +6681,21 @@ class AuditOrchestrator:
         )
         if not self.config.auto_dual_proof or not sandbox_available or not hasattr(self, "board"):
             return
+        cur_audit_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_audit_domain in {"quality", "performance"}:
+            return
         snapshot = await self.board.to_snapshot()
         raw_findings = snapshot.get("findings") or {}
         eligible: list[CandidateFinding] = []
         for raw in raw_findings.values():
             cand = CandidateFinding.model_validate(raw)
+            if cur_audit_domain == "all" and (
+                classify_finding_domain(cand, default_domain="security") != "security"
+            ):
+                continue
             artifact = cand.verification_artifact or {}
             if (
                 cand.critic_verdict != "rejected_fp"
@@ -6745,12 +6803,22 @@ class AuditOrchestrator:
                     live_cfg = None
         if live_cfg is None or live_cfg.mode != "managed_stack":
             return
+        cur_audit_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_audit_domain in {"quality", "performance"}:
+            return
         raw_findings = (await self.board.to_snapshot()).get("findings") or {}
         eligible_dicts = [
             raw
             for raw in raw_findings.values()
             if isinstance(raw, Mapping)
             and raw.get("critic_verdict") != "rejected_fp"
+            and (
+                cur_audit_domain != "all"
+                or classify_finding_domain(raw, default_domain="security") == "security"
+            )
             and str(raw.get("severity") or "").strip().lower() in _AUTO_PATCH_SEVERITIES
             and str(raw.get("verification_tier") or "").strip().lower() in _LIVE_CONFIRMED_TIERS
             and _resolve_unified_fix_diff(raw) is not None
