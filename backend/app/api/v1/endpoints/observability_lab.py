@@ -202,6 +202,51 @@ class BenchmarkV14CorpusMetrics(BaseModel):
     duration_ms: int = 0
 
 
+class BenchmarkV26BucketMetrics(BaseModel):
+    tp: int = 0
+    fp: int = 0
+    fn: int = 0
+    tn: int = 0
+    total_tps: int = 0
+    decoy_count: int = 0
+    decoy_rejected: int = 0
+    recall: float = 0.0
+    precision: float = 0.0
+    f1: float = 0.0
+    fp_decoy_rejection_rate: float = 0.0
+
+
+class BenchmarkV26OverallMetrics(BenchmarkV26BucketMetrics):
+    duration_ms: int = 0
+
+
+class BenchmarkV26FailedCase(BaseModel):
+    case_id: str
+    domain: str
+    language: str
+    analyzer: str = ""
+    kind: str = ""
+    detail: str = ""
+
+
+class BenchmarkV26Delta(BaseModel):
+    recall_delta: float = 0.0
+    precision_delta: float = 0.0
+    f1_delta: float = 0.0
+    fp_rejection_delta: float = 0.0
+    prior_run_id: str = ""
+
+
+class BenchmarkV26AdversarialMetrics(BaseModel):
+    per_domain: dict[str, BenchmarkV26BucketMetrics] = Field(default_factory=dict)
+    per_language: dict[str, BenchmarkV26BucketMetrics] = Field(default_factory=dict)
+    per_analyzer: dict[str, BenchmarkV26BucketMetrics] = Field(default_factory=dict)
+    overall: BenchmarkV26OverallMetrics = Field(default_factory=BenchmarkV26OverallMetrics)
+    failed_cases: list[BenchmarkV26FailedCase] = Field(default_factory=list)
+    passed: bool = False
+    delta_vs_prior: BenchmarkV26Delta | None = None
+
+
 class BenchmarkRunResponse(BaseModel):
     run_id: str
     created_at: str
@@ -211,6 +256,7 @@ class BenchmarkRunResponse(BaseModel):
     call_chain: BenchmarkCallChainMetrics = Field(default_factory=BenchmarkCallChainMetrics)
     smoke_checks: list[BenchmarkSmokeCheckItem] = Field(default_factory=list)
     v14_corpus: BenchmarkV14CorpusMetrics | None = None
+    v26_adversarial: BenchmarkV26AdversarialMetrics | None = None
     summary: BenchmarkRunSummary
 
 

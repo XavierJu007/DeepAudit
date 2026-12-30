@@ -29,6 +29,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.permissions import (
     ProjectPermission,
     accessible_projects_filter,
@@ -45,8 +48,6 @@ from app.models.agent_task import (
 )
 from app.models.project import Project
 from app.models.user import User
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from .telemetry_analytics import sanitize_telemetry_text
 
@@ -58,6 +59,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[3]
 _BENCHMARK_SCRIPT = (
     _BACKEND_DIR / "tests" / "benchmarks" / "test_v10_enterprise_multilang_benchmark.py"
 )
+_V26_BENCHMARK_SCRIPT = _BACKEND_DIR / "tests" / "benchmarks" / "corpus_v26_adversarial.py"
 _V14_CORPUS_DIR = _BACKEND_DIR / "tests" / "fixtures" / "v14_cve_corpus"
 _PROTECTED_ROUTE_STATUSES = frozenset({"explicit_authz", "authenticated_only", "router_inherited"})
 _STRONG_GUARD_STATUSES = frozenset({"explicit_authz", "router_inherited"})
@@ -636,6 +638,64 @@ def _smoke_prompt_poisoning_defense() -> dict[str, Any]:
     }
 
 
+def _execute_v26_adversarial_benchmark() -> dict[str, Any]:
+    if not _V26_BENCHMARK_SCRIPT.is_file():
+        raise FileNotFoundError("v26 adversarial benchmark script is unavailable")
+    if str(_BACKEND_DIR) not in sys.path:
+        sys.path.insert(0, str(_BACKEND_DIR))
+    mod_name = "tests.benchmarks.corpus_v26_adversarial"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(mod_name, _V26_BENCHMARK_SCRIPT)
+        if spec is None or spec.loader is None:
+            raise ImportError("Unable to load v26 adversarial benchmark module spec")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+    runner = getattr(mod, "run_v26_adversarial_benchmark", None)
+    if not callable(runner):
+        raise AttributeError("run_v26_adversarial_benchmark callable not found")
+    return _sanitize_nested(runner())
+
+
+def _compute_v26_delta_vs_prior(
+    current_v26: dict[str, Any], existing_runs: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    cur_overall = current_v26.get("overall")
+    if not isinstance(cur_overall, dict):
+        return None
+    for prior_run in existing_runs:
+        prior_v26 = prior_run.get("v26_adversarial")
+        if not isinstance(prior_v26, dict):
+            continue
+        prior_overall = prior_v26.get("overall")
+        if not isinstance(prior_overall, dict):
+            continue
+        return {
+            "recall_delta": round(
+                float(cur_overall.get("recall") or 0.0)
+                - float(prior_overall.get("recall") or 0.0),
+                4,
+            ),
+            "precision_delta": round(
+                float(cur_overall.get("precision") or 0.0)
+                - float(prior_overall.get("precision") or 0.0),
+                4,
+            ),
+            "f1_delta": round(
+                float(cur_overall.get("f1") or 0.0) - float(prior_overall.get("f1") or 0.0),
+                4,
+            ),
+            "fp_rejection_delta": round(
+                float(cur_overall.get("fp_decoy_rejection_rate") or 0.0)
+                - float(prior_overall.get("fp_decoy_rejection_rate") or 0.0),
+                4,
+            ),
+            "prior_run_id": sanitize_telemetry_text(prior_run.get("run_id"), max_len=120),
+        }
+    return None
+
+
 def _run_offline_suite_sync(store_path: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
     call_chain = _execute_v10_call_chain_benchmark()
@@ -645,7 +705,11 @@ def _run_offline_suite_sync(store_path: Path) -> dict[str, Any]:
         _smoke_cross_service_bridges(),
         _smoke_prompt_poisoning_defense(),
     ]
+    v26_adversarial = _execute_v26_adversarial_benchmark()
     total_duration_ms = int(round((time.perf_counter() - t0) * 1000))
+
+    existing = _load_runs_sync(store_path)
+    v26_adversarial["delta_vs_prior"] = _compute_v26_delta_vs_prior(v26_adversarial, existing)
 
     cc_passed_cases = int(call_chain["tp"]) + int(call_chain["tn"])
     cc_total_cases = int(call_chain["total_cases"])
@@ -656,7 +720,13 @@ def _run_offline_suite_sync(store_path: Path) -> dict[str, Any]:
     )
     smoke_passed = sum(1 for item in smoke_checks if item["passed"])
     smoke_total = len(smoke_checks)
-    all_passed = cc_threshold_ok and smoke_passed == smoke_total
+    v26_overall = v26_adversarial.get("overall") or {}
+    v26_passed_checks = int(v26_overall.get("tp") or 0) + int(v26_overall.get("tn") or 0)
+    v26_total_checks = int(v26_overall.get("total_tps") or 0) + int(
+        v26_overall.get("decoy_count") or 0
+    )
+    v26_ok = bool(v26_adversarial.get("passed"))
+    all_passed = cc_threshold_ok and smoke_passed == smoke_total and v26_ok
 
     run_record: dict[str, Any] = _sanitize_nested(
         {
@@ -667,9 +737,10 @@ def _run_offline_suite_sync(store_path: Path) -> dict[str, Any]:
             "duration_ms": total_duration_ms,
             "call_chain": call_chain,
             "smoke_checks": smoke_checks,
+            "v26_adversarial": v26_adversarial,
             "summary": {
-                "passed_checks": cc_passed_cases + smoke_passed,
-                "total_checks": cc_total_cases + smoke_total,
+                "passed_checks": cc_passed_cases + smoke_passed + v26_passed_checks,
+                "total_checks": cc_total_cases + smoke_total + v26_total_checks,
                 "smoke_passed": smoke_passed,
                 "smoke_total": smoke_total,
                 "all_passed": all_passed,
@@ -677,7 +748,6 @@ def _run_offline_suite_sync(store_path: Path) -> dict[str, Any]:
         }
     )
 
-    existing = _load_runs_sync(store_path)
     updated = [run_record, *existing][:MAX_BENCHMARK_HISTORY]
     _save_runs_atomic_sync(store_path, updated)
     return run_record
@@ -1120,7 +1190,11 @@ def _run_combined_suite_sync(store_path: Path) -> dict[str, Any]:
         _smoke_prompt_poisoning_defense(),
     ]
     v14_metrics = _evaluate_v14_corpus_metrics()
+    v26_adversarial = _execute_v26_adversarial_benchmark()
     total_duration_ms = int(round((time.perf_counter() - t0) * 1000))
+
+    existing = _load_runs_sync(store_path)
+    v26_adversarial["delta_vs_prior"] = _compute_v26_delta_vs_prior(v26_adversarial, existing)
 
     cc_passed_cases = int(call_chain["tp"]) + int(call_chain["tn"])
     cc_total_cases = int(call_chain["total_cases"])
@@ -1137,7 +1211,13 @@ def _run_combined_suite_sync(store_path: Path) -> dict[str, Any]:
             float(v14_metrics["truth_conflict_catch_rate"]) * int(v14_metrics["total_truth_probes"])
         )
     )
-    all_passed = cc_threshold_ok and smoke_passed == smoke_total and v14_ok
+    v26_overall = v26_adversarial.get("overall") or {}
+    v26_passed_checks = int(v26_overall.get("tp") or 0) + int(v26_overall.get("tn") or 0)
+    v26_total_checks = int(v26_overall.get("total_tps") or 0) + int(
+        v26_overall.get("decoy_count") or 0
+    )
+    v26_ok = bool(v26_adversarial.get("passed"))
+    all_passed = cc_threshold_ok and smoke_passed == smoke_total and v14_ok and v26_ok
 
     run_record: dict[str, Any] = _sanitize_nested(
         {
@@ -1149,6 +1229,7 @@ def _run_combined_suite_sync(store_path: Path) -> dict[str, Any]:
             "call_chain": call_chain,
             "smoke_checks": smoke_checks,
             "v14_corpus": v14_metrics,
+            "v26_adversarial": v26_adversarial,
             "summary": {
                 "passed_checks": (
                     cc_passed_cases
@@ -1156,6 +1237,7 @@ def _run_combined_suite_sync(store_path: Path) -> dict[str, Any]:
                     + int(v14_metrics["tp"])
                     + int(v14_metrics["tn"])
                     + v14_truth_caught
+                    + v26_passed_checks
                 ),
                 "total_checks": (
                     cc_total_cases
@@ -1163,6 +1245,7 @@ def _run_combined_suite_sync(store_path: Path) -> dict[str, Any]:
                     + int(v14_metrics["total_true_positives"])
                     + int(v14_metrics["total_negative_controls"])
                     + int(v14_metrics["total_truth_probes"])
+                    + v26_total_checks
                 ),
                 "smoke_passed": smoke_passed,
                 "smoke_total": smoke_total,
@@ -1171,7 +1254,6 @@ def _run_combined_suite_sync(store_path: Path) -> dict[str, Any]:
         }
     )
 
-    existing = _load_runs_sync(store_path)
     updated = [run_record, *existing][:MAX_BENCHMARK_HISTORY]
     _save_runs_atomic_sync(store_path, updated)
     return run_record
