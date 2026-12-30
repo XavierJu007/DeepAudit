@@ -1076,7 +1076,7 @@ async def sync_pipeline_state(
         )
         persisted_verified_count = 0
         suppressed_candidate_ids: set[str] = set()
-        active_candidate_fps: list[str] = []
+        active_candidate_entries: list[tuple[str, str]] = []
         existing_findings = {
             (row.finding_metadata or {}).get("candidate_id", row.id): row
             for row in (
@@ -1291,7 +1291,7 @@ async def sync_pipeline_state(
                 if cand.critic_verdict != CriticVerdict.REJECTED_FP:
                     suppressed_candidate_ids.add(cand.finding_id)
             elif cand.critic_verdict != CriticVerdict.REJECTED_FP:
-                active_candidate_fps.append(cand_fp)
+                active_candidate_entries.append((cand_fp, str(row.severity or "").lower()))
             row.finding_metadata = _clean_pg_value(next_meta)
 
             prev_vr = (
@@ -1561,9 +1561,15 @@ async def sync_pipeline_state(
                     )
                     for pr in prior_rows
                 }
-                new_findings_count = sum(1 for fp in active_candidate_fps if fp not in prior_fps)
+                new_entries = [
+                    (fp, sev) for fp, sev in active_candidate_entries if fp not in prior_fps
+                ]
             else:
-                new_findings_count = len(active_findings)
+                new_entries = list(active_candidate_entries)
+            new_findings_count = len(new_entries)
+            new_critical_high_count = sum(
+                1 for _, sev in new_entries if sev in {"critical", "high"}
+            )
             alert_event = (
                 "audit_failed" if task.status == AgentTaskStatus.FAILED else "audit_completed"
             )
@@ -1585,6 +1591,7 @@ async def sync_pipeline_state(
                     "medium_count": task.medium_count,
                     "low_count": task.low_count,
                     "new_findings_count": new_findings_count,
+                    "new_critical_high_count": new_critical_high_count,
                     "error_message": task.error_message,
                 },
             )
@@ -1595,6 +1602,11 @@ async def sync_pipeline_state(
     if alert_dispatch_info is not None:
         proj_id, alert_event, alert_summary = alert_dispatch_info
         await _dispatch_task_alerts_safely(proj_id, alert_summary, event=alert_event)
+        if (
+            alert_event == "audit_completed"
+            and int(alert_summary.get("new_critical_high_count") or 0) > 0
+        ):
+            await _dispatch_task_alerts_safely(proj_id, alert_summary, event="new_critical_high")
 
 
 async def _last_write_budget(db, agent_id: str, scope) -> dict | None:

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -18,7 +19,11 @@ from app.services.finding_diff import (
     normalize_rel_path,
     normalize_severity,
 )
-from app.services.outbound_notify import ResolverFn, validate_outbound_webhook_url
+from app.services.outbound_notify import (
+    ResolverFn,
+    build_pinned_public_transport,
+    validate_outbound_webhook_url,
+)
 from app.services.webhook_service import _validate_repo_segments, normalize_commit_sha
 from app.utils.redaction import redact_secrets
 
@@ -148,6 +153,30 @@ def _extract_issue_domain(finding: Any) -> str:
     )
 
 
+def is_trusted_pr_api_base(api_base: str, provider: str) -> bool:
+    """Return True when ``api_base`` matches the provider default or operator allowlist."""
+    norm_provider = str(provider).strip().lower()
+    default_base = _DEFAULT_API_BASES.get(norm_provider)
+    if not default_base:
+        return False
+    raw = str(api_base or "").strip().rstrip("/")
+    if not raw:
+        return True
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    origin = f"https://{parsed.hostname.lower()}{f':{parsed.port}' if parsed.port else ''}"
+    allowed = {default_base.rstrip("/")}
+    extra_raw = os.getenv("SHADOWLENS_TRUSTED_PR_API_BASES", "")
+    for entry in extra_raw.split(","):
+        cleaned = entry.strip().rstrip("/")
+        if cleaned:
+            allowed.add(cleaned.lower())
+    return raw.lower() in allowed or origin in allowed
+
+
 def _is_finding_suppressed(
     finding: Any,
     fingerprint: str,
@@ -156,11 +185,10 @@ def _is_finding_suppressed(
     status = str(get_field(finding, "status") or "").strip().lower()
     if status in _SUPPRESSED_STATUSES:
         return True
-    meta = get_field(finding, "finding_metadata")
-    if isinstance(meta, Mapping):
-        suppression = meta.get("suppression")
-        if isinstance(suppression, Mapping) and suppression.get("active") is True:
-            return True
+    raw_verdict = get_field(finding, "critic_verdict")
+    verdict = str(getattr(raw_verdict, "value", raw_verdict) or "").strip().lower()
+    if verdict == "rejected_fp":
+        return True
     finding_id = get_field(finding, "id")
     if fingerprint and fingerprint in suppressed_set:
         return True
@@ -260,8 +288,7 @@ def build_pr_review_plan(
     active_findings: list[dict[str, Any]] = []
 
     for finding in all_findings:
-        existing_fp = get_field(finding, "fingerprint")
-        fp = str(existing_fp) if existing_fp else compute_finding_fingerprint(finding)
+        fp = compute_finding_fingerprint(finding)
         if _is_finding_suppressed(finding, fp, suppressed_set):
             suppressed_count += 1
             continue
@@ -551,6 +578,7 @@ async def publish_pr_review(
     resolved_api_base = validate_outbound_webhook_url(
         (api_base or _DEFAULT_API_BASES[norm_provider]).strip(),
         resolver=resolver,
+        resolve_dns=not dry_run,
     ).rstrip("/")
 
     clean_token = token.strip() if isinstance(token, str) and token.strip() else None
@@ -593,15 +621,47 @@ async def publish_pr_review(
         headers = {"PRIVATE-TOKEN": clean_token}
 
     responses: list[dict[str, Any]] = []
+    active_transport = (
+        transport if transport is not None else build_pinned_public_transport(resolver=resolver)
+    )
     async with httpx.AsyncClient(
         timeout=_REVIEW_TIMEOUT_SECONDS,
         follow_redirects=False,
         trust_env=False,
-        transport=transport,
+        transport=active_transport,
     ) as client:
-        for req in requests:
+        gitlab_diff_refs: dict[str, str] | None = None
+        if norm_provider == "gitlab" and any(r["kind"] == "inline_discussion" for r in requests):
+            encoded_repo = quote("/".join(repo_parts), safe="")
+            mr_url = f"{resolved_api_base}/projects/{encoded_repo}/merge_requests/{pr_number}"
             try:
-                resp = await client.post(req["url"], headers=headers, json=req["json"])
+                mr_resp = await client.get(mr_url, headers=headers)
+                if mr_resp.status_code < 400:
+                    raw_refs = (mr_resp.json() or {}).get("diff_refs") or {}
+                    base_sha = str(raw_refs.get("base_sha") or "").strip()
+                    start_sha = str(raw_refs.get("start_sha") or "").strip()
+                    head_sha = str(raw_refs.get("head_sha") or "").strip()
+                    if base_sha and start_sha and head_sha:
+                        gitlab_diff_refs = {
+                            "base_sha": base_sha,
+                            "start_sha": start_sha,
+                            "head_sha": head_sha,
+                        }
+            except (httpx.HTTPError, ValueError):
+                gitlab_diff_refs = None
+        for req in requests:
+            payload_json = req["json"]
+            if norm_provider == "gitlab" and req["kind"] == "inline_discussion":
+                if gitlab_diff_refs is not None:
+                    pos = dict(payload_json.get("position") or {})
+                    pos.update(gitlab_diff_refs)
+                    pos.setdefault("old_path", pos.get("new_path"))
+                    payload_json = {**payload_json, "position": pos}
+                else:
+                    # Gracefully downgrade to regular MR discussion when diff_refs are unavailable.
+                    payload_json = {"body": payload_json.get("body", "")}
+            try:
+                resp = await client.post(req["url"], headers=headers, json=payload_json)
             except httpx.HTTPError as exc:
                 safe_msg = redact_secrets(str(exc), clean_token)
                 raise RuntimeError(
@@ -637,6 +697,7 @@ async def publish_pr_review(
 __all__ = [
     "PRProvider",
     "build_pr_review_plan",
+    "is_trusted_pr_api_base",
     "publish_pr_review",
     "unified_diff_to_suggestion",
 ]

@@ -50,6 +50,7 @@ from app.services.outbound_notify import (
     create_alert_channel,
     delete_alert_channel,
     delete_automation_domain,
+    dispatch_task_alerts,
     get_alert_channel,
     get_automation_domain,
     list_alert_channels,
@@ -58,7 +59,11 @@ from app.services.outbound_notify import (
     set_automation_domain,
     update_alert_channel,
 )
-from app.services.pr_review_service import build_pr_review_plan, publish_pr_review
+from app.services.pr_review_service import (
+    build_pr_review_plan,
+    is_trusted_pr_api_base,
+    publish_pr_review,
+)
 from app.services.schedule_service import (
     compute_next_run,
     create_scheduled_agent_task,
@@ -1202,6 +1207,11 @@ async def create_task_pr_review(
 
     token: str | None = None
     if not payload.dry_run:
+        if payload.api_base and not is_trusted_pr_api_base(payload.api_base, payload.provider):
+            raise HTTPException(
+                status_code=400,
+                detail="自定义 PR API 地址不在可信白名单中，拒绝发送已保存的访问令牌",
+            )
         token = await _resolve_pr_review_token(db, task.project_id, payload.provider, current_user)
         if not token:
             raise HTTPException(status_code=400, detail="未配置 PR/MR 访问令牌")
@@ -1240,4 +1250,33 @@ async def create_task_pr_review(
             },
             commit=True,
         )
+        try:
+            await dispatch_task_alerts(
+                task.project_id,
+                {
+                    "task_id": task.id,
+                    "task_name": task.name or task.id,
+                    "status": "completed",
+                    "audit_domain": (task.audit_plan or {}).get("audit_domain") or "security",
+                    "findings_count": len(plan.get("active_findings") or []),
+                    "critical_count": sum(
+                        1
+                        for f in (plan.get("active_findings") or [])
+                        if str(f.get("severity") or "").lower() == "critical"
+                    ),
+                    "high_count": sum(
+                        1
+                        for f in (plan.get("active_findings") or [])
+                        if str(f.get("severity") or "").lower() == "high"
+                    ),
+                    "new_findings_count": len(plan.get("active_findings") or []),
+                    "pr_number": payload.pr_number,
+                    "repo": payload.repo,
+                    "inline_comments_count": result["inline_comments_count"],
+                    "commit_status": result["commit_status"],
+                },
+                event="pr_review_posted",
+            )
+        except Exception:
+            pass
     return result

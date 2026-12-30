@@ -7,7 +7,7 @@ import json
 import logging
 import posixpath
 import re
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
@@ -1418,44 +1418,72 @@ async def _task_responses(db: AsyncSession, tasks: Sequence[AgentTask]) -> list[
     if task_ids:
         project_ids = {r.project_id for r in responses if r.project_id}
         active_maps = {pid: get_active_suppression_map(pid) for pid in project_ids}
-        if any(active_maps.values()):
-            task_project_map = {r.id: r.project_id for r in responses}
-            finding_rows = (
-                await db.execute(
-                    select(
-                        AgentFinding.task_id,
-                        AgentFinding.file_path,
-                        AgentFinding.vulnerability_type,
-                        AgentFinding.cwe_id,
-                        AgentFinding.code_snippet,
-                        AgentFinding.title,
-                        AgentFinding.description,
-                    ).where(
-                        AgentFinding.task_id.in_(task_ids),
-                        AgentFinding.critic_verdict.is_(None)
-                        | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
-                    )
+        task_project_map = {r.id: r.project_id for r in responses}
+        finding_rows = (
+            await db.execute(
+                select(
+                    AgentFinding.task_id,
+                    AgentFinding.file_path,
+                    AgentFinding.vulnerability_type,
+                    AgentFinding.cwe_id,
+                    AgentFinding.code_snippet,
+                    AgentFinding.title,
+                    AgentFinding.description,
+                    AgentFinding.severity,
+                    AgentFinding.is_verified,
+                    AgentFinding.status,
+                ).where(
+                    AgentFinding.task_id.in_(task_ids),
+                    AgentFinding.critic_verdict.is_(None)
+                    | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
                 )
-            ).all()
-            suppressed_counts: dict[str, int] = {}
-            for row in finding_rows:
-                active_map = active_maps.get(task_project_map[row.task_id])
-                if not active_map:
-                    continue
-                fp = compute_finding_fingerprint(
-                    {
-                        "file_path": row.file_path,
-                        "vulnerability_type": row.vulnerability_type,
-                        "cwe_id": row.cwe_id,
-                        "code_snippet": row.code_snippet,
-                        "title": row.title,
-                        "description": row.description,
-                    }
-                )
-                if fp in active_map:
-                    suppressed_counts[row.task_id] = suppressed_counts.get(row.task_id, 0) + 1
-            for resp in responses:
-                resp.suppressed_findings_count = suppressed_counts.get(resp.id, 0)
+            )
+        ).all()
+        proj: dict[str, dict[str, int]] = {}
+        for row in finding_rows:
+            bucket = proj.setdefault(
+                row.task_id,
+                {
+                    "active": 0,
+                    "suppressed": 0,
+                    "verified": 0,
+                    "critical": 0,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                },
+            )
+            active_map = active_maps.get(task_project_map[row.task_id]) or {}
+            fp = compute_finding_fingerprint(
+                {
+                    "file_path": row.file_path,
+                    "vulnerability_type": row.vulnerability_type,
+                    "cwe_id": row.cwe_id,
+                    "code_snippet": row.code_snippet,
+                    "title": row.title,
+                    "description": row.description,
+                }
+            )
+            if fp in active_map:
+                bucket["suppressed"] += 1
+                continue
+            bucket["active"] += 1
+            if row.is_verified:
+                bucket["verified"] += 1
+            sev = str(row.severity or "").strip().lower()
+            if sev in {"critical", "high", "medium", "low"}:
+                bucket[sev] += 1
+        for resp in responses:
+            bucket = proj.get(resp.id)
+            if bucket is None:
+                continue
+            resp.suppressed_findings_count = bucket["suppressed"]
+            resp.findings_count = bucket["active"]
+            resp.verified_count = bucket["verified"]
+            resp.critical_count = bucket["critical"]
+            resp.high_count = bucket["high"]
+            resp.medium_count = bucket["medium"]
+            resp.low_count = bucket["low"]
     return responses
 
 
@@ -3242,6 +3270,30 @@ def _sarif_content_disposition(filename: str) -> str:
     return f"attachment; filename*=UTF-8''{encoded_filename}"
 
 
+def _filter_findings_preserving_suppressed(
+    findings: Sequence[AgentFinding],
+    suppressed_map: Mapping[str, Mapping[str, Any]],
+) -> list[AgentFinding]:
+    kept: list[AgentFinding] = []
+    for item in findings:
+        status = str(item.status or "").strip().lower()
+        if status not in _EXCLUDED_AGENT_STATUSES:
+            kept.append(item)
+            continue
+        if suppressed_map and compute_finding_fingerprint(item) in suppressed_map:
+            kept.append(item)
+    return kept
+
+
+def _non_rejected_agent_findings_stmt(task_id: str) -> Select[tuple[AgentFinding]]:
+    """Fetch non-Critic-rejected findings so active suppressions remain traceable."""
+    return select(AgentFinding).where(
+        AgentFinding.task_id == task_id,
+        AgentFinding.critic_verdict.is_(None)
+        | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+    )
+
+
 @router.get("/{task_id}/diff")
 async def get_agent_task_diff(
     task_id: str,
@@ -3269,7 +3321,11 @@ async def get_agent_task_diff(
         ).limit(1)
         baseline_task = (await db.execute(baseline_stmt)).scalars().first()
 
-    current_findings = (await db.execute(_active_agent_findings_stmt(task.id))).scalars().all()
+    suppressed_map = get_active_suppression_map(task.project_id)
+    current_findings = _filter_findings_preserving_suppressed(
+        (await db.execute(_non_rejected_agent_findings_stmt(task.id))).scalars().all(),
+        suppressed_map,
+    )
     baseline_findings = (
         (await db.execute(_active_agent_findings_stmt(baseline_task.id))).scalars().all()
         if baseline_task is not None
@@ -3277,7 +3333,7 @@ async def get_agent_task_diff(
     )
     current_norm = [normalize_agent_finding(item) for item in current_findings]
     baseline_norm = [normalize_agent_finding(item) for item in baseline_findings]
-    suppressed_fingerprints = set(get_active_suppression_map(task.project_id).keys())
+    suppressed_fingerprints = set(suppressed_map.keys())
     diff_result = compute_task_diff(
         baseline_norm,
         current_norm,
@@ -3319,19 +3375,20 @@ async def export_agent_task_sarif(
         (func.lower(AgentFinding.severity) == "low", 4),
         else_=5,
     )
-    findings = (
+    suppressed_map = get_active_suppression_map(task.project_id)
+    findings = _filter_findings_preserving_suppressed(
         (
             await db.execute(
-                _active_agent_findings_stmt(task.id).order_by(
+                _non_rejected_agent_findings_stmt(task.id).order_by(
                     sev_rank, AgentFinding.created_at.desc()
                 )
             )
         )
         .scalars()
-        .all()
+        .all(),
+        suppressed_map,
     )
     filename = f"shadowlens-agent-{task.id}.sarif"
-    suppressed_map = get_active_suppression_map(task.project_id)
     return JSONResponse(
         content=export_task_sarif(task, findings, kind="agent", suppressed_map=suppressed_map),
         media_type="application/sarif+json",

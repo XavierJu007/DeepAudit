@@ -815,7 +815,10 @@ class RiskWeightedSlicer:
             for path in ordered_files:
                 by_priority[file_priority[path]].append(path)
             chunk_groups: list[tuple[str, list[str]]] = []
-            if len(by_priority) == 1:
+            total_lines = sum(risk[p].line_count for p in ordered_files if p in risk)
+            if len(ordered_files) <= 4 and total_lines <= 1000:
+                chunk_groups.append((min(by_priority), sorted(ordered_files)))
+            elif len(by_priority) == 1:
                 only_prio, only_files = next(iter(by_priority.items()))
                 if len(only_files) <= 4:
                     chunk_groups.append((only_prio, sorted(only_files)))

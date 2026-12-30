@@ -157,7 +157,46 @@ def _extract_resolved_ip(entry: Any) -> str | None:
     return None
 
 
-def validate_outbound_webhook_url(url: str, *, resolver: ResolverFn | None = None) -> str:
+def _resolve_public_ips(
+    host: str,
+    port: int,
+    *,
+    resolver: ResolverFn | None = None,
+) -> list[str]:
+    try:
+        records = (
+            list(resolver(host, port))
+            if resolver is not None
+            else socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        )
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve webhook host {host}: {exc}") from None
+
+    resolved_ips: list[str] = []
+    for record in records:
+        ip_str = _extract_resolved_ip(record)
+        if ip_str:
+            resolved_ips.append(ip_str)
+
+    if not resolved_ips:
+        raise ValueError(f"Webhook host resolved to no addresses: {host}")
+
+    for ip_str in resolved_ips:
+        try:
+            blocked = _is_blocked_ip(ip_str)
+        except ValueError:
+            raise ValueError(f"Invalid resolved IP address for host {host}") from None
+        if blocked:
+            raise ValueError(f"Webhook host {host} resolves to a disallowed IP address")
+    return resolved_ips
+
+
+def validate_outbound_webhook_url(
+    url: str,
+    *,
+    resolver: ResolverFn | None = None,
+    resolve_dns: bool = True,
+) -> str:
     """Validate an outbound HTTPS webhook URL against SSRF targets.
 
     Rejects non-HTTPS schemes, embedded credentials, localhost/internal hosts,
@@ -198,33 +237,63 @@ def validate_outbound_webhook_url(url: str, *, resolver: ResolverFn | None = Non
             raise ValueError(f"Webhook IP address is not allowed: {host}")
         return cleaned
 
-    try:
-        records = (
-            list(resolver(host, port))
-            if resolver is not None
-            else socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        )
-    except OSError as exc:
-        raise ValueError(f"Failed to resolve webhook host {host}: {exc}") from None
+    if not resolve_dns:
+        return cleaned
 
-    resolved_ips: list[str] = []
-    for record in records:
-        ip_str = _extract_resolved_ip(record)
-        if ip_str:
-            resolved_ips.append(ip_str)
-
-    if not resolved_ips:
-        raise ValueError(f"Webhook host resolved to no addresses: {host}")
-
-    for ip_str in resolved_ips:
-        try:
-            blocked = _is_blocked_ip(ip_str)
-        except ValueError:
-            raise ValueError(f"Invalid resolved IP address for host {host}") from None
-        if blocked:
-            raise ValueError(f"Webhook host {host} resolves to a disallowed IP address")
-
+    _resolve_public_ips(host, port, resolver=resolver)
     return cleaned
+
+
+def build_pinned_public_transport(
+    *,
+    resolver: ResolverFn | None = None,
+) -> httpx.AsyncHTTPTransport:
+    """Build an httpx transport that validates DNS once per TCP connect and pins the IP."""
+    import httpcore
+    from httpcore._backends.anyio import AnyIOBackend
+
+    class _PinnedPublicNetworkBackend(AnyIOBackend):
+        async def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            clean_host = host.strip().lower().rstrip(".")
+            if clean_host in {"localhost", "localhost.localdomain"} or clean_host.endswith(
+                _BLOCKED_HOST_SUFFIXES
+            ):
+                raise ValueError(f"Webhook host is not allowed: {clean_host}")
+            try:
+                ip_literal = ipaddress.ip_address(clean_host.split("%", 1)[0])
+            except ValueError:
+                ip_literal = None
+            if ip_literal is not None:
+                if _is_blocked_ip(str(ip_literal)):
+                    raise ValueError(f"Webhook IP address is not allowed: {clean_host}")
+                pinned_ip = str(ip_literal)
+            else:
+                pinned_ip = (
+                    await asyncio.to_thread(
+                        _resolve_public_ips, clean_host, port, resolver=resolver
+                    )
+                )[0]
+            return await super().connect_tcp(
+                pinned_ip,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+        network_backend=_PinnedPublicNetworkBackend(),
+    )
+    return transport
 
 
 def _extract_url_query_secrets(url: str) -> list[str]:
@@ -816,11 +885,14 @@ async def send_alert_channel(
             color=color,
             redacted_summary=redacted_summary,
         )
+        active_transport = (
+            transport if transport is not None else build_pinned_public_transport(resolver=resolver)
+        )
         async with httpx.AsyncClient(
             timeout=_OUTBOUND_TIMEOUT_SECONDS,
             follow_redirects=False,
             trust_env=False,
-            transport=transport,
+            transport=active_transport,
         ) as client:
             response = await client.post(request_url, content=raw_body, headers=headers)
         ok = 200 <= response.status_code < 300
@@ -944,6 +1016,7 @@ __all__ = [
     "AutomationKind",
     "VALID_ALERT_EVENTS",
     "VALID_ALERT_SEVERITIES",
+    "build_pinned_public_transport",
     "create_alert_channel",
     "delete_alert_channel",
     "delete_automation_domain",

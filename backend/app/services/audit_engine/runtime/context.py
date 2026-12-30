@@ -64,8 +64,20 @@ class _ReadArtifact(BaseAuditTool[ArtifactPage]):
     async def execute(self, args: ArtifactPage) -> ToolExecutionResult:
         limit = min(args.limit, self.context.max_inline_chars)
         text = await self.context.read_artifact(args.artifact_id, args.offset, limit)
+        if not text and args.offset > 0:
+            return ToolExecutionResult(content="[end of artifact — offset is at or beyond EOF]")
         lines = text[:limit].splitlines(keepends=True)
-        return ToolExecutionResult(content="".join(lines[:self.context.max_inline_lines]))
+        if len(lines) > self.context.max_inline_lines:
+            shown = "".join(lines[: self.context.max_inline_lines])
+            next_offset = args.offset + len(shown)
+            return ToolExecutionResult(
+                content=(
+                    f"{shown}\n"
+                    f"[truncated after {self.context.max_inline_lines} lines at char offset {next_offset}; "
+                    f"call read_artifact(artifact_id={args.artifact_id!r}, offset={next_offset}) to continue]"
+                )
+            )
+        return ToolExecutionResult(content="".join(lines))
 
 
 class ContextManager:

@@ -560,6 +560,7 @@ def test_build_pr_review_plan_filtering_grouping_and_cap():
     plan = build_pr_review_plan(
         findings,
         baseline_fingerprints={baseline_fp},
+        suppressed_fingerprints={compute_finding_fingerprint(findings[-1])},
         only_new=True,
         max_inline_comments=2,
         commit_sha="a" * 40,
@@ -585,7 +586,10 @@ def test_build_pr_review_plan_filtering_grouping_and_cap():
     clean_plan = build_pr_review_plan(
         findings,
         baseline_fingerprints={baseline_fp},
-        suppressed_fingerprints={plan["active_findings"][0]["fingerprint"]},
+        suppressed_fingerprints={
+            plan["active_findings"][0]["fingerprint"],
+            compute_finding_fingerprint(findings[-1]),
+        },
         only_new=True,
     )
     assert clean_plan["commit_status"] == "success"
@@ -660,6 +664,17 @@ async def test_publish_pr_review_dry_run_ssrf_github_and_gitlab():
     gh_tok = "ghp_superSecretLiveToken999"
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "diff_refs": {
+                        "base_sha": "0" * 40,
+                        "start_sha": "0" * 40,
+                        "head_sha": "1" * 40,
+                    }
+                },
+            )
         captured.append((str(request.url), json.loads(request.content.decode("utf-8"))))
         return httpx.Response(201, json={"id": 1})
 

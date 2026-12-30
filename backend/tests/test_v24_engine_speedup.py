@@ -355,6 +355,28 @@ def test_slicer_coalesces_micro_repos_with_domain_titles(tmp_path: Path) -> None
                 seen.extend(sl.target_files)
             assert len(seen) == len(set(seen)) == 5
 
+    # Mixed-priority <=4 files and <=1000 LOC coalesce into 1 unified slice.
+    tiny = tmp_path / "tiny"
+    (tiny / "app").mkdir(parents=True)
+    (tiny / "web").mkdir(parents=True)
+    (tiny / "app" / "svc.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+    (tiny / "app" / "rep.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+    (tiny / "web" / "cli.ts").write_text("export const c = 3;\n", encoding="utf-8")
+    tiny_db = tmp_path / "tiny.sqlite"
+    with CodeIndex(tiny, tiny_db) as tiny_idx:
+        tiny_idx.build()
+        tiny_recon = {
+            "quality_hotspots": {"hotspots": {"app/svc.py": 80.0, "web/cli.ts": 10.0}},
+            "performance_hotspots": {"hotspots": {"app/svc.py": 80.0, "web/cli.ts": 10.0}},
+        }
+        for domain in ("quality", "performance"):
+            tiny_slices = RiskWeightedSlicer("deep", audit_domain=domain).plan(
+                tiny_idx, [], recon_model=tiny_recon
+            )
+            assert len(tiny_slices) == 1
+            assert tiny_slices[0].priority == "P0"
+            assert tiny_slices[0].target_files == ["app/rep.py", "app/svc.py", "web/cli.ts"]
+
 
 # ---------------------------------------------------------------------------
 # 4. Verifier fast-path across all 3 sites

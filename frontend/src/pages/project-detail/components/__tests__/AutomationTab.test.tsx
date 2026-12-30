@@ -60,6 +60,7 @@ beforeEach(async () => {
   await i18n.changeLanguage("en-US");
   vi.spyOn(automationApi, "getProjectWebhooks").mockResolvedValue([makeWebhook()]);
   vi.spyOn(automationApi, "getProjectSchedules").mockResolvedValue([makeSchedule()]);
+  vi.spyOn(automationApi, "getProjectAlertChannels").mockResolvedValue([]);
 });
 
 afterEach(() => {

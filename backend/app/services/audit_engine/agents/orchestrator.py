@@ -4315,8 +4315,12 @@ class AuditOrchestrator:
                 raise self.gateway.fatal_error from None
             raise
 
-    async def _packet(self, items):
+    async def _packet(self, items, *, max_inline_chars: int = 0):
         """Keep large assignments accessible through the existing paginated artifact tool."""
+        if max_inline_chars > 0:
+            compact = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+            if len(compact) <= max_inline_chars:
+                return items
         saved = await self.board.artifacts.store_output(
             json.dumps(items, ensure_ascii=False, indent=2)
         )
@@ -5258,7 +5262,7 @@ class AuditOrchestrator:
         task: dict[str, Any] = {
             "finding_ids": ids,
             "blackboard_digest": digest,
-            "findings": await self._packet(batch),
+            "findings": await self._packet(batch, max_inline_chars=24000),
         }
         if self.shared_context_prefix:
             task["shared_context_prefix"] = self.shared_context_prefix

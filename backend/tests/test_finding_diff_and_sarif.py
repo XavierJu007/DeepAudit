@@ -148,6 +148,7 @@ class TestFindingFingerprintAndDiff:
             "grounding_status",
             "critic_verdict",
             "code_snippet",
+            "issue_domain",
         }
         assert set(norm_audit.keys()) == expected_keys
         assert norm_audit["file_path"] == "api/views.py"
@@ -269,8 +270,10 @@ class TestFindingFingerprintAndDiff:
             "new_count": 2,
             "fixed_count": 1,
             "persistent_count": 2,
+            "suppressed_count": 0,
             "by_severity_new": {"critical": 1, "high": 1, "medium": 0, "low": 0, "info": 0},
             "by_severity_fixed": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
+            "by_domain": {"security": 4, "quality": 0, "performance": 0},
         }
         assert [f["id"] for f in diff["persistent_findings"]] == ["c1", "c2"]
         assert [f["id"] for f in diff["new_findings"]] == ["c3", "c4"]
