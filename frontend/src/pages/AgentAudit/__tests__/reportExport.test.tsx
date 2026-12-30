@@ -110,7 +110,7 @@ it("revokes stale previews and uses the selected options for copy, downloads and
     expect(await downloaded).toBe(content);
     expect(filename).toBe("shadowlens-report." + (format === "Markdown" ? "md" : format.toLowerCase()));
     if (format === "HTML") {
-      await user.click(screen.getByRole("button", { name: /PDF/ }));
+      await user.click(screen.getByRole("button", { name: /打印.*PDF|Print.*PDF/ }));
       const frame = document.querySelector("iframe");
       expect(frame?.srcdoc).toBe(content);
       expect(frame?.srcdoc).not.toContain('<div class="header-meta">');

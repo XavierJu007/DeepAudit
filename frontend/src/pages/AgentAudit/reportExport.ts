@@ -1,6 +1,8 @@
 import i18n from "@/i18n";
 import { marked } from "marked";
 import type { AgentFinding, AuditDomain, ComposedAttackChain, IssueDomain } from "@/shared/api/agentTasks";
+import { apiClient } from "@/shared/api/serverClient";
+import { downloadBlob } from "@/shared/utils/utils";
 import { downloadTaskSarif } from "@/shared/api/diffAndSarif";
 import {
   extractVerificationTemplates,
@@ -11,6 +13,45 @@ import { locationLabel } from "./workbench";
 
 export async function exportAgentSarif(taskId: string): Promise<void> {
   await downloadTaskSarif("agent", taskId);
+}
+
+export type BackendReportDownloadFormat = "html" | "slides" | "pdf" | "csv" | "bundle";
+
+const BACKEND_REPORT_META: Record<
+  BackendReportDownloadFormat,
+  { mime: string; prefix: string; ext: string }
+> = {
+  html: { mime: "text/html; charset=utf-8", prefix: "shadowlens-report-", ext: ".html" },
+  slides: { mime: "text/html; charset=utf-8", prefix: "shadowlens-slides-", ext: ".html" },
+  pdf: { mime: "application/pdf", prefix: "shadowlens-report-", ext: ".pdf" },
+  csv: { mime: "text/csv; charset=utf-8", prefix: "shadowlens-findings-", ext: ".csv" },
+  bundle: { mime: "application/zip", prefix: "shadowlens-deliverable-", ext: ".zip" },
+};
+
+export function isHtmlDocument(content: string): boolean {
+  const trimmed = content.trimStart().toLowerCase();
+  return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html");
+}
+
+export async function downloadAgentReportFormat(
+  taskId: string,
+  format: BackendReportDownloadFormat,
+  locale: string = i18n.language || "zh",
+): Promise<void> {
+  const meta = BACKEND_REPORT_META[format];
+  const response = await apiClient.get<Blob>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/report`,
+    {
+      params: { format, locale },
+      responseType: "blob",
+    },
+  );
+  const blob =
+    response.data instanceof Blob && response.data.type
+      ? response.data
+      : new Blob([response.data], { type: meta.mime });
+  const safeId = taskId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 8) || "task";
+  downloadBlob(blob, `${meta.prefix}${safeId}${meta.ext}`);
 }
 
 export function resolveReportDomain(raw?: string | null): AuditDomain {

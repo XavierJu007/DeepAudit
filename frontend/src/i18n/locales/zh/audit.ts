@@ -384,5 +384,16 @@ export default {
   "domainQuality": "质量",
   "domainPerformance": "效率",
   "domainFullStack": "全维度",
-  "suppressedCountLabel": "已豁免"
+  "suppressedCountLabel": "已豁免",
+  "instantDomainLabel": "分析维度",
+  "instantDeterministicHeading": "AST / 语义规则即时命中",
+  "instantLlmHeading": "LLM 深度分析发现",
+  "instantEngineSemantic": "语义规则",
+  "instantEngineQualityAst": "质量 AST",
+  "instantEnginePerfAst": "性能 AST",
+  "instantEngineDeterministic": "AST / 语义",
+  "instantEngineLlm": "LLM",
+  "instantResultsSummary": "质量分 {{score}} · {{total}} 项发现 · {{time}}s",
+  "instantSourceAll": "全部来源",
+  "instantSourceDeterministic": "AST / 语义 ({{count}})"
 };

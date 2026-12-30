@@ -103,6 +103,49 @@ export interface ReachableScaResponse {
   findings: ReachableScaFinding[];
 }
 
+export interface GlobalReachableScaSummary {
+  total_dependencies: number;
+  total_vulnerabilities: number;
+  reachable_confirmed: number;
+  imported_only: number;
+  unreachable_dependency: number;
+  projects_with_sca: number;
+}
+
+export interface GlobalPriorityFinding {
+  id: string;
+  task_id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  severity: string;
+  issue_domain: IssueDomain;
+  file_path: string;
+  line_start: number | null;
+  verification_tier: string;
+}
+
+export interface GovernanceOverviewResponse {
+  total_projects: number;
+  active_findings: number;
+  suppressed_findings: number;
+  suppression_reduction_pct: number;
+  by_domain: Record<IssueDomain, number>;
+  by_severity: Record<string, number>;
+  reachable_sca_summary: GlobalReachableScaSummary;
+  top_priority_findings: GlobalPriorityFinding[];
+}
+
+export async function getGovernanceOverview(
+  signal?: AbortSignal,
+): Promise<GovernanceOverviewResponse> {
+  const res = await apiClient.get<GovernanceOverviewResponse>(
+    "/projects/overview/governance",
+    { signal },
+  );
+  return res.data;
+}
+
 export async function getProjectSuppressions(
   projectId: string,
   activeOnly = false,
