@@ -2043,6 +2043,9 @@ def _check_patched_syntax(
     return True, ""
 
 
+_SANDBOX_UNAVAILABLE_MSG = "Isolated sandbox runner unavailable; skipped host PoC execution"
+
+
 def _exec_red_blue_script(
     cmd: list[str],
     *,
@@ -2050,32 +2053,113 @@ def _exec_red_blue_script(
     env: dict[str, str],
     timeout_seconds: int,
     runner: Callable[..., tuple[int, str, str]] | None,
-) -> tuple[bool, int, str, str]:
-    """Return ``(timed_out, exit_code, redacted_stdout, redacted_stderr)``."""
-    try:
-        if runner is not None:
+    sandbox_runner: Callable[..., Any] | None = None,
+    docker_client_factory: Callable[[], Any] | None = None,
+    poc_dir: Path | None = None,
+    container_cmd: list[str] | None = None,
+    container_env: dict[str, str] | None = None,
+) -> tuple[str, int, str, str]:
+    """Return ``(status, exit_code, redacted_stdout, redacted_stderr)``.
+
+    ``status`` is one of ``"ok"``, ``"timed_out"``, ``"unavailable"``, or ``"error"``.
+    Never executes untrusted PoC scripts directly via host ``subprocess.run``.
+    """
+    if runner is not None:
+        try:
             exit_code, stdout, stderr = runner(cmd, cwd=cwd, env=env, timeout=timeout_seconds)
-            return False, int(exit_code), _truncate_and_redact_log(stdout), _truncate_and_redact_log(stderr)
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
+            return (
+                "ok",
+                int(exit_code),
+                _truncate_and_redact_log(stdout),
+                _truncate_and_redact_log(stderr),
+            )
+        except (subprocess.TimeoutExpired, TimeoutError):
+            return "timed_out", -1, "", f"Script timed out after {timeout_seconds}s"
+        except OSError as exc:
+            return "error", -1, "", redact_secrets(str(exc))[:240]
+
+    image = BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"]
+    argv = list(container_cmd or cmd)
+    c_env = dict(container_env or {})
+
+    if sandbox_runner is not None:
+        try:
+            raw = sandbox_runner(
+                cwd,
+                argv,
+                image=image,
+                timeout_seconds=timeout_seconds,
+                poc_dir=poc_dir,
+                env=c_env,
+            )
+        except TimeoutError:
+            return "timed_out", -1, "", f"Script timed out after {timeout_seconds}s"
+        except Exception:
+            return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
+        if isinstance(raw, Mapping):
+            raw_status = str(raw.get("status") or "ok")
+            if raw_status == "unavailable":
+                return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
+            if raw_status == "timed_out":
+                return (
+                    "timed_out",
+                    -1,
+                    _truncate_and_redact_log(raw.get("stdout")),
+                    f"Script timed out after {timeout_seconds}s",
+                )
+            if raw_status != "ok":
+                return (
+                    "error",
+                    -1,
+                    _truncate_and_redact_log(raw.get("stdout")),
+                    redact_secrets(str(raw.get("stderr") or raw.get("message") or ""))[:240],
+                )
+            exit_code = int(raw.get("exit_code", -1))
+            stdout = _truncate_and_redact_log(raw.get("stdout"))
+            stderr = _truncate_and_redact_log(raw.get("stderr"))
+            return "ok", exit_code, stdout, stderr
+        if isinstance(raw, tuple) and len(raw) == 3:
+            return (
+                "ok",
+                int(raw[0]),
+                _truncate_and_redact_log(raw[1]),
+                _truncate_and_redact_log(raw[2]),
+            )
+        return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
+
+    try:
+        _chmod_workspace_copy(cwd)
+    except (OSError, ValueError):
+        return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
+
+    status, exit_code, _dur_ms, msg, stdout, stderr = _run_isolated_container(
+        image=image,
+        command_argv=argv,
+        workspace_copy=cwd,
+        working_subdir=".",
+        timeout_seconds=timeout_seconds,
+        docker_client_factory=docker_client_factory or create_docker_client,
+        purpose="v27-red-blue-poc-verify",
+        poc_dir=poc_dir,
+        extra_env=c_env,
+    )
+    if status == "unavailable":
+        return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
+    if status == "timed_out":
         return (
-            False,
-            proc.returncode,
-            _truncate_and_redact_log(proc.stdout),
-            _truncate_and_redact_log(proc.stderr),
+            "timed_out",
+            -1,
+            _truncate_and_redact_log(stdout),
+            f"Script timed out after {timeout_seconds}s",
         )
-    except (subprocess.TimeoutExpired, TimeoutError):
-        return True, -1, "", f"Script timed out after {timeout_seconds}s"
-    except OSError as exc:
-        return False, -1, "", redact_secrets(str(exc))[:240]
+    if status == "ok":
+        return (
+            "ok",
+            int(exit_code if exit_code is not None else -1),
+            _truncate_and_redact_log(stdout),
+            _truncate_and_redact_log(stderr),
+        )
+    return "error", -1, _truncate_and_redact_log(stdout), redact_secrets(msg or stderr)[:240]
 
 
 def verify_finding_patch_script_red_blue(
@@ -2084,6 +2168,8 @@ def verify_finding_patch_script_red_blue(
     *,
     timeout_seconds: int = 30,
     runner: Callable[..., tuple[int, str, str]] | None = None,
+    sandbox_runner: Callable[..., Any] | None = None,
+    docker_client_factory: Callable[[], Any] | None = None,
 ) -> PatchVerificationOutcome:
     """Verify a finding's ``fix_diff`` via isolated Red (pre-patch) + Blue (post-patch) PoC execution."""
     started = time.monotonic()
@@ -2135,22 +2221,47 @@ def verify_finding_patch_script_red_blue(
                 language=language,
             )
 
-        red_script = tmp_path / f"red_poc{script_suffix}"
-        blue_script = tmp_path / f"blue_poc{script_suffix}"
-        red_script.write_text(script_body + "\n", encoding="utf-8")
-        blue_script.write_text(script_body + "\n", encoding="utf-8")
+        poc_dir = tmp_path / "poc"
+        poc_dir.mkdir(mode=0o755)
+        poc_filename = f"poc{script_suffix}"
+        poc_file = poc_dir / poc_filename
+        poc_file.write_text(script_body + "\n", encoding="utf-8")
+        os.chmod(poc_dir, 0o755)
+        os.chmod(poc_file, 0o644)
+        container_interpreter = ["python3"] if language == "python" else list(interpreter)
+        container_cmd = [*container_interpreter, f"/shadowlens_poc/{poc_filename}"]
+        container_env = {
+            "TARGET_ROOT": "/workspace",
+            "PYTHONPATH": "/workspace",
+            "PYTHONUNBUFFERED": "1",
+            "LANG": "C.UTF-8",
+        }
 
         # (a) Red phase: unpatched reproduction must succeed cleanly.
         red_env = _scrubbed_script_env(red_copy, tmp_path)
-        red_timed_out, red_exit, red_stdout, red_stderr = _exec_red_blue_script(
-            [*interpreter, str(red_script)],
+        red_status, red_exit, red_stdout, red_stderr = _exec_red_blue_script(
+            [*interpreter, str(poc_file)],
             cwd=red_copy,
             env=red_env,
             timeout_seconds=clamped_timeout,
             runner=runner,
+            sandbox_runner=sandbox_runner,
+            docker_client_factory=docker_client_factory,
+            poc_dir=poc_dir,
+            container_cmd=container_cmd,
+            container_env=container_env,
         )
         red_combined = f"{red_stdout}\n{red_stderr}"
-        if red_timed_out:
+        if red_status == "unavailable":
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=_SANDBOX_UNAVAILABLE_MSG,
+                language=language,
+            )
+        if red_status == "timed_out":
             return PatchVerificationOutcome(
                 finding_id=finding_id,
                 patch_status=PATCH_INCONCLUSIVE,
@@ -2159,7 +2270,7 @@ def verify_finding_patch_script_red_blue(
                 summary_excerpt=f"Red phase timed out after {clamped_timeout}s",
                 language=language,
             )
-        if red_exit != 0 or _SCRIPT_SYNTAX_ERROR_RE.search(red_combined):
+        if red_status != "ok" or red_exit != 0 or _SCRIPT_SYNTAX_ERROR_RE.search(red_combined):
             excerpt = redact_secrets((red_stderr or red_stdout).strip())[:220]
             return PatchVerificationOutcome(
                 finding_id=finding_id,
@@ -2226,15 +2337,32 @@ def verify_finding_patch_script_red_blue(
             )
 
         # (c) Blue phase: re-run PoC script against patched copy.
-        blue_timed_out, blue_exit, blue_stdout, blue_stderr = _exec_red_blue_script(
-            [*interpreter, str(blue_script)],
+        blue_status, blue_exit, blue_stdout, blue_stderr = _exec_red_blue_script(
+            [*interpreter, str(poc_file)],
             cwd=blue_copy,
             env=blue_env,
             timeout_seconds=clamped_timeout,
             runner=runner,
+            sandbox_runner=sandbox_runner,
+            docker_client_factory=docker_client_factory,
+            poc_dir=poc_dir,
+            container_cmd=container_cmd,
+            container_env=container_env,
         )
         blue_combined = f"{blue_stdout}\n{blue_stderr}"
-        if blue_timed_out:
+        if blue_status == "unavailable":
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=True,
+                after_exploit_blocked=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=_SANDBOX_UNAVAILABLE_MSG,
+                language=language,
+                applied_diff_sha256=applied_diff_sha256,
+                repaired=was_repaired,
+            )
+        if blue_status == "timed_out":
             return PatchVerificationOutcome(
                 finding_id=finding_id,
                 patch_status=PATCH_INCONCLUSIVE,
@@ -2242,6 +2370,18 @@ def verify_finding_patch_script_red_blue(
                 after_exploit_blocked=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 summary_excerpt=f"Blue phase timed out after {clamped_timeout}s",
+                language=language,
+                applied_diff_sha256=applied_diff_sha256,
+                repaired=was_repaired,
+            )
+        if blue_status != "ok":
+            return PatchVerificationOutcome(
+                finding_id=finding_id,
+                patch_status=PATCH_INCONCLUSIVE,
+                before_exploit_succeeded=True,
+                after_exploit_blocked=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary_excerpt=redact_secrets(blue_stderr)[:320] or "Blue phase execution error",
                 language=language,
                 applied_diff_sha256=applied_diff_sha256,
                 repaired=was_repaired,
@@ -2380,6 +2520,8 @@ def auto_verify_top_patches(
                 repo_root,
                 timeout_seconds=int(kwargs.get("timeout_seconds", 30)),
                 runner=kwargs.get("runner"),
+                sandbox_runner=kwargs.get("sandbox_runner"),
+                docker_client_factory=kwargs.get("docker_client_factory"),
             )
             continue
         call_kwargs = dict(kwargs)

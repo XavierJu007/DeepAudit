@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import docker.errors
+import pytest
+
+from app.services.audit_engine import patch_auto_verifier as pav_mod
 from app.services.audit_engine.patch_auto_verifier import (
     PATCH_APPLY_ERROR,
     PATCH_FAILED,
@@ -203,18 +209,26 @@ def test_detect_returns_none_for_library_repo(tmp_path: Path) -> None:
 
 def test_shared_session_start_ready_and_idempotent_stop() -> None:
     polls = {"count": 0}
+    seen_session: dict[str, str] = {}
 
     def _handler(cmd: str, _timeout: float | None) -> Any:
         if "nohup sh -c" in cmd:
             assert "127.0.0.1" in cmd
-            assert DEFAULT_LOG_PATH in cmd
-            assert DEFAULT_PID_PATH in cmd
+            assert f"SL_SESSION_TOKEN={seen_session['id']}" in cmd
+            assert "umask 077" in cmd
+            assert "[ -L " in cmd
+            assert seen_session["log"] in cmd
+            assert seen_session["pid"] in cmd
             return SimpleNamespace(exit_code=0, stdout="4321\n", stderr="")
         if "curl -sS" in cmd:
             polls["count"] += 1
             return SimpleNamespace(exit_code=0, stdout="200" if polls["count"] >= 2 else "000", stderr="")
         if "kill -TERM" in cmd:
-            assert DEFAULT_PID_PATH in cmd
+            assert seen_session["pid"] in cmd
+            assert "[ -L " in cmd
+            assert f"SL_SESSION_TOKEN={seen_session['id']}" in cmd
+            assert "ps -p" in cmd
+            assert cmd.index("owner_ok") < cmd.index("kill -TERM")
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
         raise AssertionError(f"Unexpected cmd: {cmd}")
 
@@ -229,6 +243,9 @@ def test_shared_session_start_ready_and_idempotent_stop() -> None:
         routes_hint=("/health", "/api/items"),
     )
     session = SharedVerifierAppSession(sandbox, spec, max_poll_attempts=5, poll_interval_seconds=0.0)
+    seen_session["id"] = session.session_id
+    seen_session["log"] = session._log_path
+    seen_session["pid"] = session._pid_path
 
     assert session.start() is True
     assert session.ready is True
@@ -243,6 +260,121 @@ def test_shared_session_start_ready_and_idempotent_stop() -> None:
     assert session.pid is None
     # Idempotent stop must never raise even if called repeatedly.
     session.stop()
+
+
+def test_shared_session_unique_per_instance_paths() -> None:
+    sandbox = _FakeSandbox(lambda _cmd, _t: SimpleNamespace(exit_code=0, stdout="", stderr=""))
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="app.py",
+        start_command="uvicorn app:app --host 127.0.0.1 --port 18080",
+        port=18080,
+    )
+    s1 = SharedVerifierAppSession(sandbox, spec)
+    s2 = SharedVerifierAppSession(sandbox, spec)
+
+    assert s1.session_id != s2.session_id
+    assert s1._pid_path == f"/tmp/sl_live_app_{s1.session_id}.pid"
+    assert s1._log_path == f"/tmp/sl_live_app_{s1.session_id}.log"
+    assert s1._pid_path != s2._pid_path
+    assert s1._log_path != s2._log_path
+    assert s1._pid_path != DEFAULT_PID_PATH
+    assert s1._log_path != DEFAULT_LOG_PATH
+
+
+def test_shared_session_refuses_symlinks_on_start_and_stop(tmp_path: Path) -> None:
+    sh_bin = shutil.which("sh") or "/bin/sh"
+
+    def _sh_exec(cmd: str, timeout: float | None) -> Any:
+        proc = subprocess.run(
+            [sh_bin, "-c", cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout or 5.0,
+            check=False,
+        )
+        return SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    canary = tmp_path / "canary.txt"
+    canary.write_text("do-not-touch", encoding="utf-8")
+    pid_link = tmp_path / "app.pid"
+    log_link = tmp_path / "app.log"
+    pid_link.symlink_to(canary)
+    log_link.symlink_to(canary)
+
+    sandbox = _FakeSandbox(_sh_exec)
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="app.py",
+        start_command="uvicorn app:app --host 127.0.0.1 --port 18085",
+        port=18085,
+    )
+    session = SharedVerifierAppSession(
+        sandbox,
+        spec,
+        pid_path=str(pid_link),
+        log_path=str(log_link),
+        max_poll_attempts=1,
+        poll_interval_seconds=0.0,
+    )
+
+    assert session.start() is False
+    assert session.error is not None and "symlink" in session.error.lower()
+    assert canary.read_text(encoding="utf-8") == "do-not-touch"
+    assert pid_link.is_symlink()
+    assert log_link.is_symlink()
+
+    session.stop()
+    assert canary.read_text(encoding="utf-8") == "do-not-touch"
+    assert pid_link.is_symlink()
+
+
+def test_shared_session_verifies_pid_ownership_before_kill(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sh_bin = shutil.which("sh") or "/bin/sh"
+
+    def _sh_exec(cmd: str, timeout: float | None) -> Any:
+        proc = subprocess.run(
+            [sh_bin, "-c", cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout or 5.0,
+            check=False,
+        )
+        return SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    sandbox = _FakeSandbox(_sh_exec)
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="app.py",
+        start_command="uvicorn app:app --host 127.0.0.1 --port 18086",
+        port=18086,
+    )
+    pid_file = tmp_path / "tampered.pid"
+    log_file = tmp_path / "app.log"
+    unrelated = subprocess.Popen(["sleep", "60"])
+    try:
+        pid_file.write_text(str(unrelated.pid), encoding="utf-8")
+        session = SharedVerifierAppSession(
+            sandbox,
+            spec,
+            pid_path=str(pid_file),
+            log_path=str(log_file),
+        )
+        with caplog.at_level("WARNING"):
+            session.stop()
+        # Unrelated process must NOT be killed when PID ownership check fails.
+        assert unrelated.poll() is None
+        assert any("PID ownership mismatch" in rec.message for rec in caplog.records)
+        assert not pid_file.exists()
+    finally:
+        unrelated.kill()
+        unrelated.wait(timeout=5)
 
 
 def test_shared_session_boot_failure_is_non_fatal_and_redacts_logs() -> None:
@@ -389,6 +521,90 @@ _POC_SCRIPT = (
 )
 
 
+def _local_test_runner(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int
+) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def test_red_blue_without_runner_or_docker_never_runs_host_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+
+    def _forbid_subprocess(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Host subprocess.run must never be invoked when runner is None")
+
+    def _no_docker(*_args: Any, **_kwargs: Any) -> Any:
+        raise docker.errors.DockerException("docker daemon unavailable")
+
+    monkeypatch.setattr(pav_mod.subprocess, "run", _forbid_subprocess)
+    monkeypatch.setattr(pav_mod, "create_docker_client", _no_docker)
+
+    finding = {
+        "finding_id": "F-NO-SANDBOX",
+        "severity": "high",
+        "verification_tier": "tier_b_script",
+        "fix_diff": _FIX_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    assert outcome.patch_status == PATCH_INCONCLUSIVE
+    assert outcome.before_exploit_succeeded is None
+    assert "Isolated sandbox runner unavailable" in outcome.summary_excerpt
+
+
+def test_red_blue_without_runner_uses_isolated_container_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    calls: list[dict[str, Any]] = []
+
+    real_subprocess_run = subprocess.run
+
+    def _forbid_poc_subprocess(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and cmd and os.path.basename(str(cmd[0])) == "git":
+            return real_subprocess_run(cmd, *args, **kwargs)
+        raise AssertionError(f"Host subprocess.run must never execute PoC scripts: {cmd!r}")
+
+    def _fake_container(**kwargs: Any) -> tuple[str, int, int, str, str, str]:
+        calls.append(kwargs)
+        poc_dir = kwargs["poc_dir"]
+        assert poc_dir is not None and (poc_dir / "poc.py").is_file()
+        assert kwargs["command_argv"] == ["python3", "/shadowlens_poc/poc.py"]
+        assert kwargs["extra_env"]["TARGET_ROOT"] == "/workspace"
+        assert kwargs["extra_env"]["PYTHONPATH"] == "/workspace"
+        if len(calls) == 1:
+            return "ok", 0, 5, "", "VULN_CONFIRMED\n", ""
+        return "ok", 1, 5, "", "", "AssertionError: exploit blocked\n"
+
+    monkeypatch.setattr(pav_mod.subprocess, "run", _forbid_poc_subprocess)
+    monkeypatch.setattr(pav_mod, "_run_isolated_container", _fake_container)
+
+    finding = {
+        "finding_id": "F-DOCKER-ISO",
+        "severity": "high",
+        "verification_tier": "tier_b_script",
+        "fix_diff": _FIX_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    assert outcome.patch_status == PATCH_VERIFIED
+    assert len(calls) == 2
+
+
 def test_red_blue_patch_verified_without_mutating_source(tmp_path: Path) -> None:
     vuln_file = tmp_path / "vuln.py"
     vuln_file.write_text(_VULN_PY, encoding="utf-8")
@@ -400,7 +616,9 @@ def test_red_blue_patch_verified_without_mutating_source(tmp_path: Path) -> None
         "poc_script": _POC_SCRIPT,
     }
 
-    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    outcome = verify_finding_patch_script_red_blue(
+        finding, tmp_path, timeout_seconds=15, runner=_local_test_runner
+    )
     assert outcome.patch_status == PATCH_VERIFIED
     assert outcome.before_exploit_succeeded is True
     assert outcome.after_exploit_blocked is True
@@ -418,7 +636,9 @@ def test_red_blue_broken_patch_returns_patch_apply_error(tmp_path: Path) -> None
         "poc_script": _POC_SCRIPT,
     }
 
-    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    outcome = verify_finding_patch_script_red_blue(
+        finding, tmp_path, timeout_seconds=15, runner=_local_test_runner
+    )
     assert outcome.patch_status == PATCH_APPLY_ERROR
     assert outcome.before_exploit_succeeded is True
 
@@ -431,7 +651,9 @@ def test_red_blue_ineffective_patch_returns_patch_failed(tmp_path: Path) -> None
         "poc_script": _POC_SCRIPT,
     }
 
-    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    outcome = verify_finding_patch_script_red_blue(
+        finding, tmp_path, timeout_seconds=15, runner=_local_test_runner
+    )
     assert outcome.patch_status == PATCH_FAILED
     assert outcome.before_exploit_succeeded is True
     assert outcome.after_exploit_blocked is False
@@ -445,7 +667,9 @@ def test_red_blue_syntax_error_patch_caught_before_blue(tmp_path: Path) -> None:
         "poc_script": _POC_SCRIPT,
     }
 
-    outcome = verify_finding_patch_script_red_blue(finding, tmp_path, timeout_seconds=15)
+    outcome = verify_finding_patch_script_red_blue(
+        finding, tmp_path, timeout_seconds=15, runner=_local_test_runner
+    )
     assert outcome.patch_status == PATCH_FAILED
     assert outcome.tests_passed is False
     assert "syntax check failed" in outcome.summary_excerpt.lower()
@@ -521,6 +745,7 @@ def test_auto_verify_top_patches_allow_script_red_blue(tmp_path: Path) -> None:
         max_auto=5,
         allow_script_red_blue=True,
         timeout_seconds=15,
+        runner=_local_test_runner,
     )
     assert set(rb_outcomes.keys()) == {"F-TIER-A-LIVE", "F-TIER-B"}
     assert rb_outcomes["F-TIER-A-LIVE"].patch_status == PATCH_VERIFIED
