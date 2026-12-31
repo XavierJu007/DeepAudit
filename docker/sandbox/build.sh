@@ -150,7 +150,7 @@ build_profile() {
             if [[ -n $python_base ]]; then
                 args+=(--build-arg "PYTHON_BASE_IMAGE=$python_base")
             fi
-            check='python3 -c "import pathlib, py_compile; py_compile.compile(\"/opt/shadowlens/browser_probe.py\", doraise=True); from playwright.sync_api import sync_playwright; pw = sync_playwright().start(); exe = pathlib.Path(pw.chromium.executable_path); pw.stop(); assert exe.is_file(), exe"'
+            check='python3 -c "import ast, pathlib; ast.parse(pathlib.Path(\"/opt/shadowlens/browser_probe.py\").read_text(encoding=\"utf-8\")); from playwright.sync_api import sync_playwright; pw = sync_playwright().start(); exe = pathlib.Path(pw.chromium.executable_path); pw.stop(); assert exe.is_file(), exe"'
             ;;
     esac
     DOCKER_BUILDKIT=1 docker build "${args[@]}" -f "$SCRIPT_DIR/$dockerfile" -t "$image" "$SCRIPT_DIR"
