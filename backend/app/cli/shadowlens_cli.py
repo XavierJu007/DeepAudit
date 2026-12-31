@@ -21,13 +21,15 @@ import httpx
 from app.mcp.protocol import sanitize_mcp_payload, sanitize_mcp_text
 from app.mcp.stdio_server import DEFAULT_API_URL, run_stdio_server
 from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
+from app.services.ide_diagnostics_exporter import export_ide_diagnostics
 from app.services.pr_audit_renderer import (
     build_pr_annotations,
     evaluate_pr_gate,
     render_pr_markdown,
 )
-from app.services.runtime_doctor import collect_runtime_health
 from app.services.sarif_export import export_task_sarif
+
+collect_runtime_health: Callable[[], dict[str, Any]] | None = None
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
 VALID_AUDIT_DOMAINS = ("security", "quality", "performance", "all")
@@ -686,7 +688,10 @@ def _run_doctor(
         return 0
 
     if args.local:
-        health = collect_runtime_health()
+        collector = collect_runtime_health
+        if collector is None:
+            from app.services.runtime_doctor import collect_runtime_health as collector
+        health = collector()
     else:
         base_url = _resolve_base_url(args.base_url)
         token = _resolve_token(args.token)
@@ -1078,36 +1083,76 @@ def _run_governance(
     return 0
 
 
+def _fetch_task_and_findings(
+    client: httpx.Client,
+    api: str,
+    task_id: str,
+    token: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    encoded_task = urllib.parse.quote(task_id, safe="")
+    task_data = _request_json(client, "GET", f"{api}/agent-tasks/{encoded_task}", token)
+    findings: list[dict[str, Any]] = []
+    skip = 0
+    page_size = 500
+    while True:
+        batch = _request_json(
+            client,
+            "GET",
+            f"{api}/agent-tasks/{encoded_task}/findings",
+            token,
+            params={"skip": skip, "limit": page_size},
+        )
+        if not isinstance(batch, list):
+            raise ValueError("API returned non-list findings payload.")
+        findings.extend(item for item in batch if isinstance(item, dict))
+        if len(batch) < page_size:
+            break
+        skip += page_size
+    return (task_data if isinstance(task_data, dict) else {}), findings
+
+
+def _attach_patch_verification(
+    findings: list[dict[str, Any]],
+    pv_map: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if not isinstance(pv_map, dict) or not pv_map:
+        return findings
+    enriched: list[dict[str, Any]] = []
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        meta = dict(item["finding_metadata"]) if isinstance(item.get("finding_metadata"), dict) else {}
+        if not isinstance(item.get("patch_verification"), dict) and not isinstance(
+            meta.get("patch_verification"), dict
+        ):
+            fid = str(item.get("id") or item.get("finding_id") or "").strip()
+            candidate_id = str(item.get("candidate_id") or meta.get("candidate_id") or "").strip()
+            pv_entry = pv_map.get(fid)
+            if not isinstance(pv_entry, dict) and candidate_id:
+                pv_entry = pv_map.get(candidate_id)
+            if isinstance(pv_entry, dict):
+                copy = dict(item)
+                meta["patch_verification"] = pv_entry
+                copy["finding_metadata"] = meta
+                enriched.append(copy)
+                continue
+        enriched.append(item)
+    return enriched
+
+
 def _run_patches(
     args: argparse.Namespace,
     *,
     transport: httpx.BaseTransport | None = None,
+    verified_only: bool = False,
 ) -> int:
     base_url = _resolve_base_url(args.base_url)
     token = _resolve_token(args.token)
     api = _api_v1_prefix(base_url)
     task_id = args.task_id.strip()
-    encoded_task = urllib.parse.quote(task_id, safe="")
 
     with _make_client(transport=transport) as client:
-        task_data = _request_json(client, "GET", f"{api}/agent-tasks/{encoded_task}", token)
-        findings: list[dict[str, Any]] = []
-        skip = 0
-        page_size = 500
-        while True:
-            batch = _request_json(
-                client,
-                "GET",
-                f"{api}/agent-tasks/{encoded_task}/findings",
-                token,
-                params={"skip": skip, "limit": page_size},
-            )
-            if not isinstance(batch, list):
-                raise ValueError("API returned non-list findings payload.")
-            findings.extend(item for item in batch if isinstance(item, dict))
-            if len(batch) < page_size:
-                break
-            skip += page_size
+        task_data, findings = _fetch_task_and_findings(client, api, task_id, token)
 
     repo_stats = (
         task_data.get("repo_stats")
@@ -1155,6 +1200,8 @@ def _run_patches(
             if pv_entry is not None
             else "unverified"
         )
+        if verified_only and patch_status != "patch_verified":
+            continue
         status_counts[patch_status] = status_counts.get(patch_status, 0) + 1
         if patch_status == "patch_verified":
             verified_count += 1
@@ -1214,6 +1261,261 @@ def _run_patches(
     return 0
 
 
+def _run_scan(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    has_file = bool(args.file)
+    has_remote = bool(args.project_id or args.task_id)
+    if has_file == has_remote:
+        raise ValueError("Specify either --file for single-file scan or --project-id/--task-id for an audit scan.")
+    if has_file:
+        return _run_instant(args, transport=transport)
+    return _run_audit(args, transport=transport, sleep_fn=sleep_fn)
+
+
+def _extract_compare_findings(doc: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if not isinstance(doc, dict):
+        raise ValueError("Compare response must be a JSON object.")
+    combined: list[dict[str, Any]] = []
+    for bucket in ("new", "reopened"):
+        raw_items = doc.get(bucket)
+        if raw_items is None:
+            continue
+        if not isinstance(raw_items, list):
+            raise ValueError(f"Compare response field '{bucket}' must be a list.")
+        for item in raw_items:
+            if not isinstance(item, dict):
+                raise ValueError(f"Each item in '{bucket}' must be a JSON object.")
+            raw_sev = str(item.get("severity") or "").strip().lower()
+            severity = raw_sev if raw_sev in VALID_SEVERITIES else "info"
+            raw_domain = item.get("issue_domain") or item.get("domain") or "security"
+            domain = str(raw_domain).strip().lower() or "security"
+            combined.append(
+                {
+                    "severity": severity,
+                    "domain": domain,
+                    "rule": str(item.get("cwe_id") or item.get("vulnerability_type") or item.get("category") or ""),
+                    "file_path": str(item.get("file_path") or ""),
+                    "line_start": item.get("line_start") if item.get("line_start") is not None else "",
+                    "message": str(item.get("title") or ""),
+                }
+            )
+    summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+    return combined, summary
+
+
+def _run_compare(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    if args.max_count < 0:
+        raise ValueError("--max-count must be >= 0.")
+    fail_on = _parse_fail_on(args.fail_on) if args.fail_on else None
+
+    base_url = _resolve_base_url(args.base_url)
+    token = _resolve_token(args.token)
+    api = _api_v1_prefix(base_url)
+    head_id = urllib.parse.quote(args.task_id.strip(), safe="")
+    base_id = urllib.parse.quote(args.baseline_task_id.strip(), safe="")
+    url = f"{api}/agent-tasks/{head_id}/compare/{base_id}"
+    params = {"persist": "false" if args.no_persist else "true"}
+
+    with _make_client(transport=transport) as client:
+        doc = _request_json(client, "GET", url, token, params=params)
+
+    findings, summary = _extract_compare_findings(doc)
+    matched = [item for item in findings if item["severity"] in fail_on] if fail_on else []
+    passed = True if fail_on is None else len(matched) <= args.max_count
+
+    if args.summary_md:
+        diff_summary = {
+            "new_count": summary.get("new_count", len(findings)),
+            "fixed_count": summary.get("fixed_count", 0),
+            "persistent_count": summary.get("persisted_count", 0),
+        }
+        _write_output_file(
+            args.summary_md,
+            _render_gate_markdown(
+                title="ShadowLens Regression Compare",
+                passed=passed,
+                mode="compare",
+                fail_on=fail_on,
+                max_count=args.max_count,
+                findings=findings,
+                matched=matched,
+                diff_summary=diff_summary,
+            ).encode("utf-8"),
+        )
+
+    sanitized = sanitize_mcp_payload(doc)
+    if args.json:
+        print(json.dumps(sanitized, ensure_ascii=False, indent=2))
+    else:
+        verdict = "PASS" if passed else "FAIL"
+        print(
+            f"ShadowLens Compare {verdict}: new={summary.get('new_count', 0)}, "
+            f"reopened={summary.get('reopened_count', 0)}, "
+            f"fixed={summary.get('fixed_count', 0)}, "
+            f"persisted={summary.get('persisted_count', 0)}"
+            + (f", matched={len(matched)} (max_count={args.max_count})" if fail_on else "")
+            + "."
+        )
+    return 0 if passed else 2
+
+
+def _run_benchmark(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    if args.limit is not None and args.limit <= 0:
+        raise ValueError("--limit must be > 0.")
+
+    base_url = _resolve_base_url(args.base_url)
+    token = _resolve_token(args.token)
+    api = _api_v1_prefix(base_url)
+
+    with _make_client(transport=transport) as client:
+        if args.action == "runs":
+            params = {"suite": args.suite} if args.suite else None
+            payload = _request_json(client, "GET", f"{api}/benchmark-lab/runs", token, params=params)
+        elif args.action == "run":
+            params = {"suite": args.suite or "offline"}
+            payload = _request_json(
+                client, "POST", f"{api}/benchmark-lab/run-offline", token, params=params
+            )
+        else:
+            params = {}
+            if args.project_id:
+                params["project_id"] = args.project_id.strip()
+            if args.limit is not None:
+                params["limit"] = args.limit
+            payload = _request_json(
+                client, "GET", f"{api}/benchmark-lab/compare", token, params=params or None
+            )
+
+    sanitized = sanitize_mcp_payload(payload)
+    if args.json:
+        print(json.dumps(sanitized, ensure_ascii=False, indent=2))
+        return 0
+
+    data = sanitized if isinstance(sanitized, dict) else {}
+    if args.action == "runs":
+        runs = data.get("runs") if isinstance(data.get("runs"), list) else []
+        print(f"ShadowLens Benchmark Runs: count={len(runs)}")
+    elif args.action == "run":
+        print(
+            f"ShadowLens Benchmark Run ({data.get('suite', args.suite or 'offline')}): "
+            f"run_id={data.get('run_id', data.get('id', 'n/a'))}, "
+            f"status={data.get('status', 'completed')}"
+        )
+    else:
+        groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+        print(f"ShadowLens Benchmark Compare: groups={len(groups)}")
+    return 0
+
+
+def _run_export_sarif(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    has_task = bool(args.task_id)
+    has_file = bool(args.findings_json)
+    if has_task == has_file:
+        raise ValueError("Specify either --task-id or --findings-json.")
+
+    if has_file:
+        findings, _ = _load_pr_findings_json(args.findings_json)
+        sarif_doc = export_task_sarif({"id": "local-export"}, findings, kind="agent")
+    else:
+        base_url = _resolve_base_url(args.base_url)
+        token = _resolve_token(args.token)
+        api = _api_v1_prefix(base_url)
+        task_id = urllib.parse.quote(args.task_id.strip(), safe="")
+        with _make_client(transport=transport) as client:
+            sarif_doc = _request_json(
+                client, "GET", f"{api}/agent-tasks/{task_id}/export/sarif", token
+            )
+
+    sanitized = sanitize_mcp_payload(sarif_doc)
+    rendered = json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n"
+    if args.output:
+        out_path = _write_output_file(args.output, rendered.encode("utf-8"))
+        print(f"SARIF written to: {out_path}")
+    else:
+        print(rendered, end="")
+    return 0
+
+
+def _run_export_patch(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    return _run_patches(args, transport=transport, verified_only=bool(args.verified_only))
+
+
+def _run_export_ide_diagnostics(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    has_task = bool(args.task_id)
+    has_file = bool(args.findings_json)
+    if has_task == has_file:
+        raise ValueError("Specify either --task-id or --findings-json.")
+
+    task_id: str | None = args.task_id.strip() if args.task_id else None
+    if has_file:
+        findings, pv_map = _load_pr_findings_json(args.findings_json)
+        findings = _attach_patch_verification(findings, pv_map)
+    else:
+        assert task_id is not None
+        base_url = _resolve_base_url(args.base_url)
+        token = _resolve_token(args.token)
+        api = _api_v1_prefix(base_url)
+        with _make_client(transport=transport) as client:
+            task_data, findings = _fetch_task_and_findings(client, api, task_id, token)
+        repo_stats = task_data.get("repo_stats") if isinstance(task_data.get("repo_stats"), dict) else {}
+        pv_map = repo_stats.get("patch_verification") if isinstance(repo_stats.get("patch_verification"), dict) else None
+        findings = _attach_patch_verification(findings, pv_map)
+
+    payload = export_ide_diagnostics(
+        findings,
+        format=args.format,
+        task_id=task_id,
+        source_name=args.source,
+    )
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if args.output:
+        out_path = _write_output_file(args.output, rendered.encode("utf-8"))
+        if args.json:
+            print(rendered, end="")
+        else:
+            count_key = "total_findings" if args.format == "lsp" else "total_entries"
+            print(
+                f"ShadowLens IDE Diagnostics ({args.format}) written to: {out_path} "
+                f"(items={payload.get(count_key, 0)})"
+            )
+        return 0
+
+    if args.format == "vscode_matcher" and not args.json:
+        for entry in payload.get("entries", []):
+            print(
+                f"{entry['file']}:{entry['line']}:{entry['col']}: "
+                f"{entry['severity']} [{entry['code']}] {entry['message']}"
+            )
+        return 0
+
+    print(rendered, end="")
+    return 0
+
+
 def _run_mcp_serve(args: argparse.Namespace) -> int:
     if args.timeout <= 0:
         raise ValueError("--timeout must be > 0.")
@@ -1226,8 +1528,9 @@ def _build_parser() -> _CliParser:
     parser = _CliParser(
         prog="shadowlens",
         description=(
-            "ShadowLens developer CLI (audit, diff, sarif, pr-review, pr-audit, export, instant, "
-            "governance, patches, doctor, mcp-serve)."
+            "ShadowLens developer CLI (scan, audit, diff, compare, benchmark, sarif, "
+            "pr-review, pr-audit, export, export-sarif, export-patch, export-ide-diagnostics, "
+            "instant, governance, patches, doctor, mcp-serve)."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1471,6 +1774,151 @@ def _build_parser() -> _CliParser:
     p_patches.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
     p_patches.add_argument("--json", action="store_true", help="Output JSON.")
 
+    # scan
+    p_scan = sub.add_parser(
+        "scan",
+        help="Scan a local file (--file) or start and poll an Agent v2 audit (--project-id/--task-id).",
+    )
+    p_scan.add_argument("--file", help="Path to local source file to scan.")
+    p_scan.add_argument("--language", help="Language override for --file.")
+    p_scan.add_argument(
+        "--domain",
+        choices=VALID_AUDIT_DOMAINS,
+        default="security",
+        help="Audit domain scope for --file (default: security).",
+    )
+    p_scan.add_argument(
+        "--local",
+        action="store_true",
+        help="Run deterministic analysis locally without calling the API (with --file).",
+    )
+    p_scan.add_argument("--project-id", help="Project ID to start a new Agent v2 audit.")
+    p_scan.add_argument("--task-id", help="Existing Agent task ID to poll.")
+    p_scan.add_argument("--name", help="Optional task name.")
+    p_scan.add_argument(
+        "--profile",
+        choices=("quick", "standard", "deep", "ensemble"),
+        default="standard",
+        help="Audit depth profile (default: standard).",
+    )
+    p_scan.add_argument(
+        "--engine-mode",
+        choices=("standard", "deep_joern", "deep_codeql"),
+        default="standard",
+        help="Audit engine mode (default: standard).",
+    )
+    p_scan.add_argument(
+        "--audit-domain",
+        choices=VALID_AUDIT_DOMAINS,
+        default="security",
+        help="Audit domain scope for project audits (default: security).",
+    )
+    p_scan.add_argument("--branch", help="Repository branch name.")
+    p_scan.add_argument("--diff-base", help="Base git ref for diff-scoped audit.")
+    p_scan.add_argument("--no-wait", action="store_true", help="Return immediately after starting audit.")
+    p_scan.add_argument("--poll-interval", type=float, default=2.0, help="Polling interval in seconds.")
+    p_scan.add_argument("--timeout", type=float, default=1800.0, help="Maximum polling timeout in seconds.")
+    p_scan.add_argument("--sarif-out", help="Write exported SARIF 2.1.0 report to path.")
+    p_scan.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_scan.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_scan.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # compare
+    p_compare = sub.add_parser(
+        "compare",
+        help="Compare target vs baseline Agent task findings via regression snapshot API.",
+    )
+    p_compare.add_argument("--task-id", required=True, help="Target/head Agent task ID.")
+    p_compare.add_argument("--baseline-task-id", required=True, help="Baseline Agent task ID.")
+    p_compare.add_argument(
+        "--no-persist",
+        action="store_true",
+        help="Do not persist a regression snapshot on the server.",
+    )
+    p_compare.add_argument(
+        "--fail-on",
+        help="Optional comma-separated severities failing the gate on new/reopened findings.",
+    )
+    p_compare.add_argument(
+        "--max-count",
+        type=int,
+        default=0,
+        help="Maximum allowed matching new/reopened findings when --fail-on is set (default: 0).",
+    )
+    p_compare.add_argument("--summary-md", help="Write Markdown comparison summary to path.")
+    p_compare.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_compare.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_compare.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # benchmark
+    p_bench = sub.add_parser(
+        "benchmark",
+        help="Inspect offline benchmark runs, trigger offline suite, or compare model/prompt configs.",
+    )
+    p_bench.add_argument(
+        "--action",
+        choices=("runs", "run", "compare"),
+        default="runs",
+        help="Benchmark action (default: runs).",
+    )
+    p_bench.add_argument(
+        "--suite",
+        choices=("offline", "v14_cve_corpus", "all"),
+        help="Benchmark suite for runs/run actions.",
+    )
+    p_bench.add_argument("--project-id", help="Optional project ID filter for compare action.")
+    p_bench.add_argument("--limit", type=int, help="Optional max runs to include for compare action.")
+    p_bench.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_bench.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_bench.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # export-sarif
+    p_exp_sarif = sub.add_parser(
+        "export-sarif",
+        help="Export redacted SARIF 2.1.0 from an Agent task or local findings JSON.",
+    )
+    p_exp_sarif.add_argument("--task-id", help="Agent task ID (remote API mode).")
+    p_exp_sarif.add_argument("--findings-json", help="Path to local findings JSON (offline mode).")
+    p_exp_sarif.add_argument("-o", "--output", help="Write SARIF JSON to path.")
+    p_exp_sarif.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_exp_sarif.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_exp_sarif.add_argument("--json", action="store_true", help="Output SARIF JSON.")
+
+    # export-patch
+    p_exp_patch = sub.add_parser(
+        "export-patch",
+        help="Export unified diff patches (optionally restricted to verified fixes).",
+    )
+    p_exp_patch.add_argument("--task-id", required=True, help="Agent task ID.")
+    p_exp_patch.add_argument(
+        "--verified-only",
+        action="store_true",
+        help="Only export patches with patch_status == 'patch_verified'.",
+    )
+    p_exp_patch.add_argument("-o", "--output", help="Write patches (or JSON with --json) to path.")
+    p_exp_patch.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_exp_patch.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_exp_patch.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # export-ide-diagnostics
+    p_ide = sub.add_parser(
+        "export-ide-diagnostics",
+        help="Export LSP Diagnostics/CodeActions or VS Code Problem Matcher entries.",
+    )
+    p_ide.add_argument("--task-id", help="Agent task ID (remote API mode).")
+    p_ide.add_argument("--findings-json", help="Path to local findings JSON (offline mode).")
+    p_ide.add_argument(
+        "--format",
+        choices=("lsp", "vscode_matcher"),
+        default="lsp",
+        help="Diagnostics output format (default: lsp).",
+    )
+    p_ide.add_argument("--source", default="ShadowLens", help="Diagnostic source name.")
+    p_ide.add_argument("-o", "--output", help="Write diagnostics JSON to path.")
+    p_ide.add_argument("--base-url", help="ShadowLens base URL (env: SHADOWLENS_URL).")
+    p_ide.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
+    p_ide.add_argument("--json", action="store_true", help="Output JSON.")
+
     # mcp-serve
     p_mcp = sub.add_parser("mcp-serve", help="Run the ShadowLens MCP JSON-RPC 2.0 stdio bridge.")
     p_mcp.add_argument("--base-url", help="ShadowLens API/MCP URL (env: SHADOWLENS_URL).")
@@ -1501,10 +1949,16 @@ def main(
     )
 
     try:
+        if args.command == "scan":
+            return _run_scan(args, transport=transport, sleep_fn=sleep_fn)
         if args.command == "audit":
             return _run_audit(args, transport=transport, sleep_fn=sleep_fn)
         if args.command == "diff":
             return _run_diff(args, transport=transport)
+        if args.command == "compare":
+            return _run_compare(args, transport=transport)
+        if args.command == "benchmark":
+            return _run_benchmark(args, transport=transport)
         if args.command == "sarif":
             return _run_sarif(args)
         if args.command == "pr-review":
@@ -1513,6 +1967,12 @@ def main(
             return _run_pr_audit(args)
         if args.command == "export":
             return _run_export(args, transport=transport)
+        if args.command == "export-sarif":
+            return _run_export_sarif(args, transport=transport)
+        if args.command == "export-patch":
+            return _run_export_patch(args, transport=transport)
+        if args.command == "export-ide-diagnostics":
+            return _run_export_ide_diagnostics(args, transport=transport)
         if args.command == "instant":
             return _run_instant(args, transport=transport)
         if args.command == "governance":

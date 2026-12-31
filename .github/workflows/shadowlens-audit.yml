@@ -1,0 +1,189 @@
+name: ShadowLens Security Audit
+
+# Opt-in workflow template:
+#   - Manual runs work anytime via workflow_dispatch.
+#   - pull_request runs stay skipped until repository variable
+#     SHADOWLENS_ENABLED is explicitly set to "true".
+# Required repository configuration when enabled:
+#   - vars.SHADOWLENS_URL         (e.g. https://shadowlens.example.com)
+#   - vars.SHADOWLENS_PROJECT_ID  (default ShadowLens project ID)
+#   - secrets.SHADOWLENS_TOKEN    (Bearer API token; never hardcoded or echoed)
+"on":
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: ShadowLens project ID to scan (defaults to vars.SHADOWLENS_PROJECT_ID)
+        required: false
+        type: string
+        default: ""
+      baseline_task_id:
+        description: Optional baseline Agent task ID for regression comparison
+        required: false
+        type: string
+        default: ""
+      audit_profile:
+        description: Audit profile (quick, standard, deep, ensemble)
+        required: false
+        type: string
+        default: "standard"
+      audit_domain:
+        description: Audit domain (security, quality, performance, all)
+        required: false
+        type: string
+        default: "security"
+      fail_on:
+        description: Comma-separated severities that fail the gate
+        required: false
+        type: string
+        default: "critical,high"
+      max_count:
+        description: Maximum allowed matching findings before failing
+        required: false
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  shadowlens-audit:
+    name: ShadowLens Scan, IDE Export & SARIF Upload
+    if: github.event_name == 'workflow_dispatch' || vars.SHADOWLENS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    env:
+      SHADOWLENS_URL: ${{ vars.SHADOWLENS_URL }}
+      SHADOWLENS_TOKEN: ${{ secrets.SHADOWLENS_TOKEN }}
+      PROJECT_ID: ${{ inputs.project_id || vars.SHADOWLENS_PROJECT_ID }}
+      BASELINE_TASK_ID: ${{ inputs.baseline_task_id || '' }}
+      AUDIT_PROFILE: ${{ inputs.audit_profile || 'standard' }}
+      AUDIT_DOMAIN: ${{ inputs.audit_domain || 'security' }}
+      FAIL_ON: ${{ inputs.fail_on || 'critical,high' }}
+      MAX_COUNT: ${{ inputs.max_count || '0' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ShadowLens CLI runtime
+        working-directory: backend
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -e .
+
+      - name: Validate opt-in CI configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SHADOWLENS_URL:-}" ] || [ -z "${SHADOWLENS_TOKEN:-}" ] || [ -z "${PROJECT_ID:-}" ]; then
+            echo "Set vars.SHADOWLENS_URL, vars.SHADOWLENS_PROJECT_ID (or workflow input project_id), and secrets.SHADOWLENS_TOKEN." >&2
+            exit 1
+          fi
+
+      - name: Run ShadowLens Scan & Export SARIF
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          DIFF_BASE="${GITHUB_BASE_REF:-main}"
+          python3 scripts/shadowlens_cli.py scan \
+            --project-id "$PROJECT_ID" \
+            --profile "$AUDIT_PROFILE" \
+            --audit-domain "$AUDIT_DOMAIN" \
+            --branch "$BRANCH" \
+            --diff-base "$DIFF_BASE" \
+            --sarif-out shadowlens.sarif \
+            --json > shadowlens-task.json
+          TASK_ID="$(python3 -c 'import json; print(json.load(open("shadowlens-task.json"))["id"])')"
+          echo "task_id=${TASK_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Export IDE Diagnostics & Verified Patches
+        if: always() && steps.scan.outputs.task_id != ''
+        env:
+          TASK_ID: ${{ steps.scan.outputs.task_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/shadowlens_cli.py export-ide-diagnostics \
+            --task-id "$TASK_ID" \
+            --format lsp \
+            -o shadowlens-diagnostics.lsp.json
+          python3 scripts/shadowlens_cli.py export-ide-diagnostics \
+            --task-id "$TASK_ID" \
+            --format vscode_matcher \
+            -o shadowlens-vscode.json
+          python3 scripts/shadowlens_cli.py export-patch \
+            --task-id "$TASK_ID" \
+            --verified-only \
+            -o shadowlens-verified.patch
+
+      - name: Compare Regression Against Baseline Task
+        id: compare
+        if: always() && steps.scan.outputs.task_id != '' && env.BASELINE_TASK_ID != ''
+        env:
+          TASK_ID: ${{ steps.scan.outputs.task_id }}
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/shadowlens_cli.py compare \
+            --task-id "$TASK_ID" \
+            --baseline-task-id "$BASELINE_TASK_ID" \
+            --fail-on "$FAIL_ON" \
+            --max-count "$MAX_COUNT" \
+            --summary-md shadowlens-compare.md \
+            --json > shadowlens-compare.json
+          echo "compare_exit=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Enforce Offline SARIF Severity Gate
+        id: gate
+        if: always() && hashFiles('shadowlens.sarif') != ''
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/shadowlens_cli.py sarif shadowlens.sarif \
+            --fail-on "$FAIL_ON" \
+            --max-count "$MAX_COUNT" \
+            --summary-md shadowlens-sarif-summary.md \
+            --json > shadowlens-sarif-gate.json
+          echo "sarif_exit=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('shadowlens.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: shadowlens.sarif
+          category: shadowlens-audit
+
+      - name: Upload Diagnostics & Verified Patch Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadowlens-audit-artifacts
+          if-no-files-found: ignore
+          path: |
+            shadowlens-diagnostics.lsp.json
+            shadowlens-vscode.json
+            shadowlens-verified.patch
+            shadowlens-compare.md
+            shadowlens-sarif-summary.md
+
+      - name: Fail Job on Gate Violation
+        env:
+          SARIF_EXIT: ${{ steps.gate.outputs.sarif_exit || '0' }}
+          COMPARE_EXIT: ${{ steps.compare.outputs.compare_exit || '0' }}
+        shell: bash
+        run: |
+          if [ "$SARIF_EXIT" != "0" ] || [ "$COMPARE_EXIT" != "0" ]; then
+            echo "ShadowLens gate failed (sarif=${SARIF_EXIT}, compare=${COMPARE_EXIT})." >&2
+            exit 2
+          fi
