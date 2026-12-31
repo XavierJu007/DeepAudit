@@ -19,6 +19,7 @@ from typing import Any, Literal
 from app.utils.redaction import redact_secrets
 
 from .sanitizer_semantics import assess_sanitizer
+from .symbolic_constraint_prover import prove_code_path_constraints
 
 Verdict = Literal["bypassable", "sound", "inconclusive"]
 
@@ -802,6 +803,7 @@ class SanitizerProof:
     tested_payloads_count: int
     confidence: float
     reasoning: str
+    symbolic_proof: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -815,6 +817,7 @@ class SanitizerProof:
             "tested_payloads_count": self.tested_payloads_count,
             "confidence": self.confidence,
             "reasoning": self.reasoning,
+            "symbolic_proof": dict(self.symbolic_proof) if self.symbolic_proof is not None else None,
         }
 
 
@@ -1581,6 +1584,27 @@ def prove_sanitizer_strength(
         rejection_reason=rejection_reason,
     )
 
+    symbolic_proof: dict[str, Any] | None = None
+    if raw_snippet.strip():
+        try:
+            sym_lang = (lang or "").strip() or ("python" if _is_python_candidate(raw_snippet, lang) else "generic")
+            sym_res = prove_code_path_constraints(
+                raw_snippet,
+                norm_sink,
+                language=sym_lang,
+                timeout_ms=500,
+            )
+            raw_sym = sym_res.to_dict()
+            witness = raw_sym.get("witness_input")
+            if isinstance(witness, str):
+                raw_sym["witness_input"] = _redact_and_cap(witness)
+            raw_sym["unsat_core"] = [_redact_and_cap(str(item), 120) for item in raw_sym.get("unsat_core", [])]
+            raw_sym["notes"] = [_redact_and_cap(str(item)) for item in raw_sym.get("notes", [])]
+            raw_sym["reason"] = _redact_and_cap(str(raw_sym.get("reason", "")), _MAX_REASONING_CHARS)
+            symbolic_proof = raw_sym
+        except Exception:
+            symbolic_proof = None
+
     return SanitizerProof(
         verdict=verdict,
         sink_kind=norm_sink,
@@ -1592,6 +1616,7 @@ def prove_sanitizer_strength(
         tested_payloads_count=tested_count,
         confidence=confidence,
         reasoning=_redact_and_cap(reasoning, _MAX_REASONING_CHARS),
+        symbolic_proof=symbolic_proof,
     )
 
 
