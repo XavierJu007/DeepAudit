@@ -639,37 +639,110 @@ class SharedVerifierAppSession:
         q_start = shlex.quote(self.spec.start_command)
         q_token = shlex.quote(self.session_id)
         cd_prefix = f"cd {shlex.quote(self._workdir)} || exit 1; " if self._workdir else ""
-        launch_cmd = (
-            f"{cd_prefix}"
-            f"if [ -L {q_pid} ] || [ -L {q_log} ]; then echo __SL_SYMLINK__ >&2; exit 2; fi; "
-            f"rm -f {q_pid} {q_log}; "
-            f"(umask 077; set -C; : > {q_log}; : > {q_pid}) || exit 2; "
-            f"HOST=127.0.0.1 PORT={int(self.spec.port)} SL_SESSION_TOKEN={q_token} "
-            f"nohup sh -c {q_start} >> {q_log} 2>&1 < /dev/null & "
-            f"echo $! > {q_pid}; cat {q_pid}"
-        )
+        exec_detached = getattr(self._sandbox, "exec_detached", None)
 
-        try:
-            exit_code, stdout, stderr = self._exec(launch_cmd, timeout=self._exec_timeout_seconds)
-        except Exception as exc:
-            self.error = f"Failed to launch live app: {redact_secrets(str(exc))[:240]}"
-            return False
-
-        if exit_code != 0:
-            if "__SL_SYMLINK__" in stderr:
-                self.error = "Refused symlink at session PID/log path"
-                logger.warning("SharedVerifierAppSession[%s]: refused symlink on start", self.session_id)
+        if callable(exec_detached):
+            setup_cmd = (
+                f"{cd_prefix}"
+                f"if [ -L {q_pid} ] || [ -L {q_log} ]; then echo __SL_SYMLINK__ >&2; exit 2; fi; "
+                f"rm -f {q_pid} {q_log}; "
+                f"(umask 077; set -C; : > {q_log}; : > {q_pid}) || exit 2"
+            )
+            try:
+                exit_code, stdout, stderr = self._exec(setup_cmd, timeout=self._exec_timeout_seconds)
+            except Exception as exc:
+                self.error = f"Failed to launch live app: {redact_secrets(str(exc))[:240]}"
                 return False
-            self.startup_log_tail = self._read_log_tail()
-            detail = redact_secrets((stderr or stdout).strip())[:200]
-            self.error = f"App launch exited with {exit_code}: {detail or 'unknown error'}"
-            return False
 
-        for line in reversed(stdout.splitlines()):
-            tok = line.strip()
-            if tok.isdigit():
-                self.pid = int(tok)
-                break
+            if exit_code != 0:
+                if "__SL_SYMLINK__" in stderr:
+                    self.error = "Refused symlink at session PID/log path"
+                    logger.warning(
+                        "SharedVerifierAppSession[%s]: refused symlink on start",
+                        self.session_id,
+                    )
+                    return False
+                self.startup_log_tail = self._read_log_tail()
+                detail = redact_secrets((stderr or stdout).strip())[:200]
+                self.error = f"App launch exited with {exit_code}: {detail or 'unknown error'}"
+                return False
+
+            target_wd = self._workdir or "/workspace"
+            # SL_SESSION_TOKEN ends with _TOKEN, which PersistentSandbox._validate_exec_env blocks.
+            detached_cmd = (
+                f"echo $$ > {q_pid}; "
+                f"export SL_SESSION_TOKEN={q_token}; "
+                f"exec sh -c {q_start} >> {q_log} 2>&1 < /dev/null"
+            )
+            try:
+                _run_awaitable_if_needed(
+                    exec_detached(
+                        detached_cmd,
+                        workdir=target_wd,
+                        env={
+                            "HOST": "127.0.0.1",
+                            "PORT": str(int(self.spec.port)),
+                            "PYTHONPATH": target_wd,
+                        },
+                    )
+                )
+            except Exception as exc:
+                self.error = f"Failed to launch live app: {redact_secrets(str(exc))[:240]}"
+                return False
+
+            for pid_attempt in range(15):
+                try:
+                    p_exit, p_out, _p_err = self._exec(
+                        f"cat {q_pid} 2>/dev/null || true",
+                        timeout=min(5.0, self._exec_timeout_seconds),
+                    )
+                except Exception:
+                    break
+                if p_exit == 0:
+                    for line in reversed(p_out.splitlines()):
+                        tok = line.strip()
+                        if tok.isdigit():
+                            self.pid = int(tok)
+                            break
+                if self.pid is not None:
+                    break
+                if pid_attempt < 14:
+                    time.sleep(0.1)
+        else:
+            launch_cmd = (
+                f"{cd_prefix}"
+                f"if [ -L {q_pid} ] || [ -L {q_log} ]; then echo __SL_SYMLINK__ >&2; exit 2; fi; "
+                f"rm -f {q_pid} {q_log}; "
+                f"(umask 077; set -C; : > {q_log}; : > {q_pid}) || exit 2; "
+                f"HOST=127.0.0.1 PORT={int(self.spec.port)} SL_SESSION_TOKEN={q_token} "
+                f"nohup sh -c {q_start} >> {q_log} 2>&1 < /dev/null & "
+                f"echo $! > {q_pid}; cat {q_pid}"
+            )
+
+            try:
+                exit_code, stdout, stderr = self._exec(launch_cmd, timeout=self._exec_timeout_seconds)
+            except Exception as exc:
+                self.error = f"Failed to launch live app: {redact_secrets(str(exc))[:240]}"
+                return False
+
+            if exit_code != 0:
+                if "__SL_SYMLINK__" in stderr:
+                    self.error = "Refused symlink at session PID/log path"
+                    logger.warning(
+                        "SharedVerifierAppSession[%s]: refused symlink on start",
+                        self.session_id,
+                    )
+                    return False
+                self.startup_log_tail = self._read_log_tail()
+                detail = redact_secrets((stderr or stdout).strip())[:200]
+                self.error = f"App launch exited with {exit_code}: {detail or 'unknown error'}"
+                return False
+
+            for line in reversed(stdout.splitlines()):
+                tok = line.strip()
+                if tok.isdigit():
+                    self.pid = int(tok)
+                    break
 
         health_paths = self.spec.health_paths or ("/health", "/")
         last_status: int | None = None

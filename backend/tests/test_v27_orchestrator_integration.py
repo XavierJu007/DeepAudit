@@ -750,3 +750,88 @@ async def test_auto_red_blue_skipped_without_host_exec_when_sandbox_disabled(
     monkeypatch.setattr(orch_mod, "auto_verify_top_patches", _forbid_call)
     await orch._run_auto_patch_verification()
     assert "patch_verification" not in orch.repo_stats
+
+
+@pytest.mark.asyncio
+async def test_tier_a_poc_enters_script_red_blue_and_proxy_exec_detached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    # _LoopBoundSandboxProxy exposes exec_detached iff underlying sandbox defines it.
+    loop = asyncio.get_running_loop()
+
+    class _SyncOnlySandbox:
+        async def exec(self, cmd: str, timeout: float = 15.0) -> dict[str, Any]:
+            return {"exit_code": 0, "stdout": cmd, "stderr": ""}
+
+    class _DetachedAsyncSandbox(_SyncOnlySandbox):
+        async def exec_detached(
+            self,
+            cmd: list[str] | str,
+            workdir: str = "/workspace",
+            env: dict[str, str] | None = None,
+        ) -> str:
+            return f"id:{workdir}:{env}"
+
+    proxy_legacy = orch_mod._LoopBoundSandboxProxy(_SyncOnlySandbox(), loop)
+    assert not hasattr(proxy_legacy, "exec_detached")
+    proxy_det = orch_mod._LoopBoundSandboxProxy(_DetachedAsyncSandbox(), loop)
+    assert callable(getattr(proxy_det, "exec_detached", None))
+    assert (
+        await asyncio.to_thread(
+            proxy_det.exec_detached, "echo hi", workdir="/workspace", env={"PORT": "18080"}
+        )
+        == "id:/workspace:{'PORT': '18080'}"
+    )
+
+    # tier_a_poc findings must enter script Red+Blue patch verification end-to-end.
+    orch = _make_orch(tmp_path, audit_domain="security", use_sandbox=True)
+    real_auto_verify = orch_mod.auto_verify_top_patches
+
+    def _local_test_runner(
+        cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int
+    ) -> tuple[int, str, str]:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    monkeypatch.setattr(
+        orch_mod,
+        "auto_verify_top_patches",
+        lambda *args, **kwargs: real_auto_verify(*args, runner=_local_test_runner, **kwargs),
+    )
+    (orch.root / "vuln.py").write_text("def check(x):\n    return True\n", encoding="utf-8")
+    cand = CandidateFinding(
+        finding_id="f-tier-a-poc",
+        author_agent_id="h1",
+        title="Tier A PoC finding",
+        vulnerability_type="broken_access_control",
+        cwe_id="CWE-287",
+        severity="high",
+        file_path="vuln.py",
+        line_start=1,
+        line_end=2,
+        critic_verdict="accepted",
+        verification_tier="tier_a_poc",
+        fix_diff=(
+            "--- a/vuln.py\n+++ b/vuln.py\n@@ -1,2 +1,2 @@\n"
+            " def check(x):\n-    return True\n+    return x == 'ok'\n"
+        ),
+        poc_script=(
+            "import vuln\n"
+            "print('VULN_CONFIRMED' if vuln.check('bad') else 'VULN_MITIGATED')\n"
+        ),
+    )
+    await orch.board.add_finding(cand)
+    await orch._run_auto_patch_verification()
+    assert orch.repo_stats["patch_verification"]["f-tier-a-poc"]["patch_status"] == "patch_verified"

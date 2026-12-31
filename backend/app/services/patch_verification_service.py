@@ -1099,6 +1099,7 @@ def _run_isolated_container(
     extra_ro_volumes: Mapping[str, str] | None = None,
     extra_env: Mapping[str, str] | None = None,
     workspace_mount_path: str = "/workspace",
+    mount_work_tmpfs: bool = False,
 ) -> tuple[str, int | None, int, str, str, str]:
     """Execute command_argv in a strictly isolated container with networking unconditionally off."""
     started = time.monotonic()
@@ -1160,6 +1161,10 @@ def _run_isolated_container(
     if project_id:
         labels["shadowlens.project_id"] = project_id
 
+    tmpfs = {"/tmp": "size=512m,rw,nosuid,nodev,mode=1777"}
+    if mount_work_tmpfs and workspace_mount_path == "/workspace":
+        tmpfs["/work"] = "size=256m,rw,nosuid,nodev,mode=1777"
+
     container_name = f"shadowlens-dual-proof-{uuid.uuid4().hex[:16]}"
     run_kwargs: dict[str, Any] = {
         "image": image,
@@ -1182,7 +1187,7 @@ def _run_isolated_container(
         "ulimits": _verification_ulimits(),
         "working_dir": container_workdir,
         "volumes": volumes,
-        "tmpfs": {"/tmp": "size=512m,rw,nosuid,nodev,mode=1777"},
+        "tmpfs": tmpfs,
         "environment": environment,
         "labels": labels,
     }

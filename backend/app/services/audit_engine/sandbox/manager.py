@@ -20,13 +20,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, Self, runtime_checkable
 
+import docker
 from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
 from docker.types import Mount, Ulimit
 from docker.utils import socket as docker_socket
 from docker.utils.socket import STDERR, frames_iter
-
-import docker
 
 from . import _exec_supervisor, _work_files
 from ._workspace import project_archive
@@ -579,6 +578,32 @@ class PersistentSandbox:
                 raise
             return output.result(124, True)
         return output.result(status, False)
+
+    async def exec_detached(
+        self,
+        cmd: list[str] | str,
+        workdir: str = "/workspace",
+        env: dict[str, str] | None = None,
+    ) -> str:
+        """Start a command without _exec_supervisor.py so descendants survive return."""
+        argv = _argv(cmd, 10.0, 0)
+        sanitized_env = _validate_exec_env(env)
+        container = await self._running()
+
+        def _start() -> str:
+            api = container.client.api
+            exec_id = api.exec_create(
+                container.id,
+                argv,
+                user="1000:1000",
+                stdin=False,
+                workdir=workdir,
+                environment=sanitized_env,
+            )["Id"]
+            api.exec_start(exec_id, detach=True)
+            return str(exec_id)
+
+        return await asyncio.to_thread(_start)
 
     @staticmethod
     def _work_io(container: Container, path: str, content: bytes | None) -> bytes:

@@ -413,6 +413,196 @@ def test_shared_session_boot_failure_is_non_fatal_and_redacts_logs() -> None:
     session.stop()
 
 
+@pytest.mark.asyncio
+async def test_shared_session_uses_exec_detached_and_survives_blocked_token_env(
+    tmp_path: Path,
+) -> None:
+    from app.services.audit_engine.sandbox.manager import (
+        PersistentSandbox,
+        _validate_exec_env,
+    )
+    from app.services.audit_engine.sandbox.models import SandboxSpec
+
+    events: list[tuple[str, Any]] = []
+
+    class _FakeDockerAPI:
+        def __init__(self) -> None:
+            self.created: list[dict[str, Any]] = []
+            self.started: list[tuple[str, bool]] = []
+
+        def exec_create(self, cid: str, cmd: list[str], **kwargs: Any) -> dict[str, str]:
+            self.created.append({"cid": cid, "cmd": cmd, **kwargs})
+            return {"Id": "exec-det-1"}
+
+        def exec_start(self, exec_id: str, detach: bool = False) -> bytes:
+            self.started.append((exec_id, detach))
+            return b""
+
+    api = _FakeDockerAPI()
+    fake_container = SimpleNamespace(id="cid-123", client=SimpleNamespace(api=api))
+    psb = PersistentSandbox(SandboxSpec(task_id="v28-det"), tmp_path)
+    psb._container = fake_container
+    psb._owns_client = False
+
+    exec_id = await psb.exec_detached(
+        "echo detached",
+        workdir="/workspace",
+        env={"HOST": "127.0.0.1", "PORT": "18080", "PYTHONPATH": "/workspace"},
+    )
+    assert exec_id == "exec-det-1"
+    assert len(api.created) == 1
+    assert "_exec_supervisor" not in " ".join(api.created[0]["cmd"])
+    assert api.created[0]["user"] == "1000:1000"
+    assert api.created[0]["stdin"] is False
+    assert api.created[0]["workdir"] == "/workspace"
+    assert api.started == [("exec-det-1", True)]
+
+    with pytest.raises(ValueError, match="SL_SESSION_TOKEN"):
+        await psb.exec_detached("echo bad", env={"SL_SESSION_TOKEN": "tok"})
+
+    sh_bin = shutil.which("sh") or "/bin/sh"
+    pid_file = tmp_path / "det.pid"
+    log_file = tmp_path / "det.log"
+
+    class _DetachedSandbox:
+        def exec(self, cmd: str, timeout: float | None = None) -> Any:
+            events.append(("exec", cmd))
+            if "curl -sS" in cmd:
+                return SimpleNamespace(exit_code=0, stdout="200", stderr="")
+            if "cat " in cmd and str(pid_file) in cmd and "kill -TERM" not in cmd:
+                return SimpleNamespace(exit_code=0, stdout="5678\n", stderr="")
+            if "kill -TERM" in cmd:
+                return SimpleNamespace(exit_code=0, stdout="", stderr="")
+            proc = subprocess.run(
+                [sh_bin, "-c", cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout or 5.0,
+                check=False,
+            )
+            return SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        def exec_detached(
+            self,
+            cmd: str,
+            *,
+            workdir: str = "/workspace",
+            env: dict[str, str] | None = None,
+        ) -> str:
+            _validate_exec_env(env)
+            events.append(("exec_detached", cmd, workdir, env))
+            return "det-id-99"
+
+    spec = RunnableAppSpec(
+        framework="fastapi",
+        language="python",
+        entrypoint="app.py",
+        start_command="uvicorn app:app --host 127.0.0.1 --port 18089",
+        port=18089,
+    )
+    session = SharedVerifierAppSession(
+        _DetachedSandbox(),
+        spec,
+        pid_path=str(pid_file),
+        log_path=str(log_file),
+        workdir=str(tmp_path),
+        max_poll_attempts=2,
+        poll_interval_seconds=0.0,
+    )
+    assert session.start() is True
+    assert session.ready is True
+    assert session.pid == 5678
+    assert events[0][0] == "exec"
+    assert "umask 077" in events[0][1]
+    assert events[1][0] == "exec_detached"
+    assert f"export SL_SESSION_TOKEN={session.session_id}" in events[1][1]
+    assert "exec sh -c" in events[1][1]
+    assert events[1][2] == str(tmp_path)
+    assert "SL_SESSION_TOKEN" not in events[1][3]
+    assert events[1][3] == {
+        "HOST": "127.0.0.1",
+        "PORT": "18089",
+        "PYTHONPATH": str(tmp_path),
+    }
+    session.stop()
+
+    # Symlink refusal must fail before calling exec_detached.
+    canary = tmp_path / "canary_det.txt"
+    canary.write_text("safe", encoding="utf-8")
+    link_pid = tmp_path / "link_det.pid"
+    link_pid.symlink_to(canary)
+    events.clear()
+    sym_session = SharedVerifierAppSession(
+        _DetachedSandbox(),
+        spec,
+        pid_path=str(link_pid),
+        log_path=str(tmp_path / "link_det.log"),
+    )
+    assert sym_session.start() is False
+    assert sym_session.error is not None and "symlink" in sym_session.error.lower()
+    assert not any(ev[0] == "exec_detached" for ev in events)
+
+
+def test_run_isolated_container_mount_work_tmpfs_preserves_hardening(tmp_path: Path) -> None:
+    from app.services.patch_verification_service import _run_isolated_container
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeContainer:
+        def wait(self, timeout: int = 30) -> dict[str, int]:
+            return {"StatusCode": 0}
+
+        def logs(self, stdout: bool = True, stderr: bool = False) -> bytes:
+            return b"ok"
+
+        def remove(self, force: bool = True, v: bool = True) -> None:
+            return None
+
+    class _FakeContainers:
+        def run(self, **kwargs: Any) -> _FakeContainer:
+            captured.append(kwargs)
+            return _FakeContainer()
+
+    class _FakeClient:
+        containers = _FakeContainers()
+
+        def close(self) -> None:
+            return None
+
+    _run_isolated_container(
+        image="python:3.12-slim-bookworm",
+        command_argv=["python3", "-c", "print(1)"],
+        workspace_copy=tmp_path,
+        working_subdir=".",
+        timeout_seconds=10,
+        docker_client_factory=lambda: _FakeClient(),
+        purpose="test-tmpfs",
+        workspace_mount_path="/workspace",
+        mount_work_tmpfs=True,
+    )
+    assert captured[0]["tmpfs"]["/work"] == "size=256m,rw,nosuid,nodev,mode=1777"
+    assert captured[0]["tmpfs"]["/tmp"] == "size=512m,rw,nosuid,nodev,mode=1777"
+    assert captured[0]["read_only"] is True
+    assert captured[0]["network_mode"] == "none"
+    assert captured[0]["user"] == "65534:65534"
+    assert captured[0]["cap_drop"] == ["ALL"]
+    assert captured[0]["security_opt"] == ["no-new-privileges:true"]
+
+    # Must not inject /work tmpfs when disabled or when repo itself is mounted at /work.
+    _run_isolated_container(
+        image="python:3.12-slim-bookworm",
+        command_argv=["python3", "-c", "print(1)"],
+        workspace_copy=tmp_path,
+        working_subdir=".",
+        timeout_seconds=10,
+        docker_client_factory=lambda: _FakeClient(),
+        purpose="test-tmpfs-off",
+        workspace_mount_path="/work",
+        mount_work_tmpfs=True,
+    )
+    assert "/work" not in captured[1]["tmpfs"]
+
+
 # ---------------------------------------------------------------------------
 # build_burp_and_curl_evidence
 # ---------------------------------------------------------------------------
@@ -585,9 +775,10 @@ def test_red_blue_without_runner_uses_isolated_container_helper(
         assert poc_dir is not None and (poc_dir / "poc.py").is_file()
         assert kwargs["command_argv"][-1] == "/shadowlens_poc/poc.py"
         assert kwargs["command_argv"][0] in {"python3", "/opt/audit-venv/bin/python3"}
-        assert kwargs["workspace_mount_path"] == "/work"
-        assert kwargs["extra_env"]["TARGET_ROOT"] == "/work"
-        assert kwargs["extra_env"]["PYTHONPATH"] == "/work"
+        assert kwargs["workspace_mount_path"] == "/workspace"
+        assert kwargs["mount_work_tmpfs"] is True
+        assert kwargs["extra_env"]["TARGET_ROOT"] == "/workspace"
+        assert kwargs["extra_env"]["PYTHONPATH"] == "/workspace:/work"
         if len(calls) == 1:
             return "ok", 0, 5, "", "VULN_CONFIRMED\n", ""
         return "ok", 1, 5, "", "", "AssertionError: exploit blocked\n"
@@ -770,14 +961,22 @@ def test_auto_verify_top_patches_allow_script_red_blue(tmp_path: Path) -> None:
             "fix_diff": _FIX_DIFF,
             "poc_script": _POC_SCRIPT,
         },
+        {
+            "finding_id": "F-TIER-A-POC",
+            "severity": "high",
+            "verification_tier": "tier_a_poc",
+            "fix_diff": _FIX_DIFF,
+            "poc_script": _POC_SCRIPT,
+        },
     ]
 
     # Default behavior stays backward compatible (ignores tier_b_script, skips tier_a without poc_runner).
     default_outcomes = auto_verify_top_patches(findings, tmp_path, max_auto=5)
-    assert set(default_outcomes.keys()) == {"F-TIER-A-LIVE"}
+    assert set(default_outcomes.keys()) == {"F-TIER-A-LIVE", "F-TIER-A-POC"}
     assert default_outcomes["F-TIER-A-LIVE"].patch_status == PATCH_SKIPPED
+    assert default_outcomes["F-TIER-A-POC"].patch_status == PATCH_SKIPPED
 
-    # Opt-in fallback verifies both tier_a_live_verified and tier_b_script with runnable scripts.
+    # Opt-in fallback verifies tier_a_live_verified, tier_a_poc, and tier_b_script with runnable scripts.
     rb_outcomes = auto_verify_top_patches(
         findings,
         tmp_path,
@@ -786,6 +985,7 @@ def test_auto_verify_top_patches_allow_script_red_blue(tmp_path: Path) -> None:
         timeout_seconds=15,
         runner=_local_test_runner,
     )
-    assert set(rb_outcomes.keys()) == {"F-TIER-A-LIVE", "F-TIER-B"}
+    assert set(rb_outcomes.keys()) == {"F-TIER-A-LIVE", "F-TIER-A-POC", "F-TIER-B"}
     assert rb_outcomes["F-TIER-A-LIVE"].patch_status == PATCH_VERIFIED
+    assert rb_outcomes["F-TIER-A-POC"].patch_status == PATCH_VERIFIED
     assert rb_outcomes["F-TIER-B"].patch_status == PATCH_VERIFIED

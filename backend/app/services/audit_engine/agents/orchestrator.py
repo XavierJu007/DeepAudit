@@ -314,6 +314,8 @@ class _LoopBoundSandboxProxy:
     def __init__(self, sandbox: Any, loop: asyncio.AbstractEventLoop) -> None:
         self._sandbox = sandbox
         self._loop = loop
+        if callable(getattr(sandbox, "exec_detached", None)):
+            self.exec_detached = self._exec_detached
 
     def exec(self, cmd: str, timeout: float = 15.0, **kwargs: Any) -> Any:
         result = self._sandbox.exec(cmd, timeout=timeout, **kwargs)
@@ -321,6 +323,18 @@ class _LoopBoundSandboxProxy:
             return asyncio.run_coroutine_threadsafe(result, self._loop).result(
                 timeout=max(5.0, float(timeout) + 5.0)
             )
+        return result
+
+    def _exec_detached(
+        self,
+        cmd: list[str] | str,
+        *,
+        workdir: str = "/workspace",
+        env: dict[str, str] | None = None,
+    ) -> Any:
+        result = self._sandbox.exec_detached(cmd, workdir=workdir, env=env)
+        if inspect.isawaitable(result):
+            return asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=15.0)
         return result
 
 
@@ -348,7 +362,7 @@ _VERIFIER_OUTPUT_LIMIT_GUARD_ZH = (
     "一旦 sandbox_exec 或 sandbox_http 已观察到真实证据（如 HTTP 状态码或 PoC 输出），"
     "请立即停止深究次要格式化/脱敏细节并调用 submit_artifact 提交结果。"
 )
-_SCRIPT_RED_BLUE_TIERS = frozenset({"tier_a_live_verified", "tier_b_script"})
+_SCRIPT_RED_BLUE_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 
 
 class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):

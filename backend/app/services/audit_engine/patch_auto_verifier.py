@@ -62,7 +62,7 @@ PATCH_INCONCLUSIVE = "inconclusive"
 PATCH_SKIPPED = "skipped"
 
 _LIVE_CONFIRMED_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc"})
-_SCRIPT_FALLBACK_TIERS = frozenset({"tier_b_script", "tier_a_live_verified"})
+_SCRIPT_FALLBACK_TIERS = frozenset({"tier_b_script", "tier_a_poc", "tier_a_live_verified"})
 _TARGET_SEVERITIES = frozenset({"critical", "high", "medium"})
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _TIER_RANK = {"tier_a_live_verified": 2, "tier_a_poc": 1, "tier_b_script": 0}
@@ -2296,6 +2296,7 @@ def _exec_red_blue_script(
     container_env: dict[str, str] | None = None,
     container_image: str | None = None,
     workspace_mount_path: str = "/workspace",
+    mount_work_tmpfs: bool = False,
 ) -> tuple[str, int, str, str]:
     """Return ``(status, exit_code, redacted_stdout, redacted_stderr)``.
 
@@ -2381,6 +2382,7 @@ def _exec_red_blue_script(
         poc_dir=poc_dir,
         extra_env=c_env,
         workspace_mount_path=workspace_mount_path,
+        mount_work_tmpfs=mount_work_tmpfs,
     )
     if status == "unavailable":
         return "unavailable", -1, "", _SANDBOX_UNAVAILABLE_MSG
@@ -2486,8 +2488,8 @@ def verify_finding_patch_script_red_blue(
             container_interpreter = ["python3"] if language == "python" else list(interpreter)
         container_cmd = [*container_interpreter, f"/shadowlens_poc/{poc_filename}"]
         container_env = {
-            "TARGET_ROOT": "/work",
-            "PYTHONPATH": "/work",
+            "TARGET_ROOT": "/workspace",
+            "PYTHONPATH": "/workspace:/work",
             "PYTHONUNBUFFERED": "1",
             "LANG": "C.UTF-8",
         }
@@ -2506,7 +2508,8 @@ def verify_finding_patch_script_red_blue(
             container_cmd=container_cmd,
             container_env=container_env,
             container_image=container_image,
-            workspace_mount_path="/work",
+            workspace_mount_path="/workspace",
+            mount_work_tmpfs=True,
         )
         red_combined = f"{red_stdout}\n{red_stderr}"
         if red_status == "unavailable":
@@ -2623,7 +2626,8 @@ def verify_finding_patch_script_red_blue(
                 container_cmd=container_cmd,
                 container_env=container_env,
                 container_image=container_image,
-                workspace_mount_path="/work",
+                workspace_mount_path="/workspace",
+                mount_work_tmpfs=True,
             )
             blue_combined = f"{blue_stdout}\n{blue_stderr}"
             if blue_status == "unavailable":
@@ -2821,8 +2825,8 @@ def auto_verify_top_patches(
     When ``poc_runner_factory`` is supplied (and no explicit ``poc_runner`` is passed in
     ``kwargs``), a per-finding runner is constructed via ``poc_runner_factory(finding)``.
     When ``allow_script_red_blue=True`` and no HTTP ``poc_runner`` / ``poc_runner_factory``
-    is supplied, ``tier_b_script`` and ``tier_a_live_verified`` findings with both
-    ``fix_diff`` and a runnable Python/shell ``poc_script`` fall back to
+    is supplied, ``tier_b_script``, ``tier_a_poc``, and ``tier_a_live_verified`` findings
+    with both ``fix_diff`` and a runnable Python/shell ``poc_script`` fall back to
     :func:`verify_finding_patch_script_red_blue`.
     """
     if max_auto <= 0:
