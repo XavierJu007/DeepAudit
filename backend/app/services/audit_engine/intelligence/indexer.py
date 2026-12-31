@@ -342,7 +342,9 @@ class CodeIndex:
             self._db.execute("BEGIN IMMEDIATE")
             cached_hashes = {
                 row[0]: (int(row[1]), int(row[2]), str(row[3]))
-                for row in self._db.execute("SELECT rel_path, size, mtime_ns, sha256 FROM file_hashes")
+                for row in self._db.execute(
+                    "SELECT rel_path, size, mtime_ns, sha256 FROM file_hashes"
+                )
             }
             existing_files = {row[0] for row in self._db.execute("SELECT file_path FROM files")}
             is_cold = not existing_files
@@ -426,9 +428,16 @@ class CodeIndex:
                             "UPDATE call_edges SET resolved_callee_id=NULL, resolved_callee_file=NULL, confidence=0.0 WHERE resolved_callee_file=?",
                             (del_path,),
                         )
-                del_rows = [(p,) for p in delete_paths]
+                del_ordered = sorted(delete_paths)
+                for i in range(0, len(del_ordered), 400):
+                    chunk = del_ordered[i : i + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    self._db.execute(
+                        f"DELETE FROM symbol_fts WHERE file_path IN ({placeholders})",
+                        chunk,
+                    )
+                del_rows = [(p,) for p in del_ordered]
                 for sql in (
-                    "DELETE FROM symbol_fts WHERE file_path=?",
                     "DELETE FROM call_edges WHERE caller_file=?",
                     "DELETE FROM imports WHERE file_path=?",
                     "DELETE FROM symbols WHERE file_path=?",
