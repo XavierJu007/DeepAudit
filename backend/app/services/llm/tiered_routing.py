@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 _LOW_RISK_PRIORITIES: frozenset[str] = frozenset({"P2", "P3", "LOW", "INFO"})
+_DEFAULT_FUNNEL_LARGE_REPO_THRESHOLD = 100
 _HIGH_SEVERITIES: frozenset[str] = frozenset({"high", "critical"})
 _DEEP_ONLY_SLICE_TYPES: frozenset[str] = frozenset(
     {"call_chain", "second_order", "business_logic", "fullstack"}
@@ -58,6 +59,55 @@ def _has_high_or_critical_signal(signals: Any) -> bool:
     return False
 
 
+def _is_low_risk_slice(slice_obj: Any) -> bool:
+    """Return True only when a slice has no risk, escalation, or high-severity indicators."""
+    if slice_obj is None:
+        return False
+
+    if bool(_get_field(slice_obj, "screen_flagged", False)):
+        return False
+
+    priority = str(_get_field(slice_obj, "priority", "") or "").strip().upper()
+    if priority not in _LOW_RISK_PRIORITIES:
+        return False
+
+    slice_type = str(_get_field(slice_obj, "slice_type", "") or "").strip().lower()
+    if slice_type in _DEEP_ONLY_SLICE_TYPES:
+        return False
+
+    status = str(_get_field(slice_obj, "status", "") or "").strip().lower()
+    if status in _ESCALATED_STATUSES:
+        return False
+
+    if any(bool(_get_field(slice_obj, name, False)) for name in _RISK_BOOL_FIELDS):
+        return False
+
+    if any(int(_get_field(slice_obj, name, 0) or 0) > 0 for name in _RISK_COUNT_FIELDS):
+        return False
+
+    if any(bool(_get_field(slice_obj, name, None)) for name in _RISK_LIST_FIELDS):
+        return False
+
+    max_sev_raw = _get_field(slice_obj, "max_signal_severity", None)
+    max_sev = str(max_sev_raw or "").strip().lower()
+    if max_sev in _HIGH_SEVERITIES:
+        return False
+
+    raw_signals = _get_field(slice_obj, "signals", None)
+    if raw_signals is None:
+        raw_signals = _get_field(slice_obj, "sast_signals", None)
+    if raw_signals is not None:
+        if _has_high_or_critical_signal(raw_signals):
+            return False
+    else:
+        signal_ids = _get_field(slice_obj, "signal_ids", None)
+        # If signal IDs are attached without severity metadata, fail safe to deep tier.
+        if signal_ids and not max_sev:
+            return False
+
+    return True
+
+
 def select_hunter_tier(
     slice_obj: Any,
     *,
@@ -70,46 +120,22 @@ def select_hunter_tier(
         return ("deep", default_gateway)
     if isinstance(role_models, Mapping) and "hunter_fast" in role_models and not role_models.get("hunter_fast"):
         return ("deep", default_gateway)
+    return ("fast", fast_gateway) if _is_low_risk_slice(slice_obj) else ("deep", default_gateway)
 
-    priority = str(_get_field(slice_obj, "priority", "") or "").strip().upper()
-    if priority not in _LOW_RISK_PRIORITIES:
-        return ("deep", default_gateway)
 
-    slice_type = str(_get_field(slice_obj, "slice_type", "") or "").strip().lower()
-    if slice_type in _DEEP_ONLY_SLICE_TYPES:
-        return ("deep", default_gateway)
-
-    status = str(_get_field(slice_obj, "status", "") or "").strip().lower()
-    if status in _ESCALATED_STATUSES:
-        return ("deep", default_gateway)
-
-    if any(bool(_get_field(slice_obj, name, False)) for name in _RISK_BOOL_FIELDS):
-        return ("deep", default_gateway)
-
-    if any(int(_get_field(slice_obj, name, 0) or 0) > 0 for name in _RISK_COUNT_FIELDS):
-        return ("deep", default_gateway)
-
-    if any(bool(_get_field(slice_obj, name, None)) for name in _RISK_LIST_FIELDS):
-        return ("deep", default_gateway)
-
-    max_sev_raw = _get_field(slice_obj, "max_signal_severity", None)
-    max_sev = str(max_sev_raw or "").strip().lower()
-    if max_sev in _HIGH_SEVERITIES:
-        return ("deep", default_gateway)
-
-    raw_signals = _get_field(slice_obj, "signals", None)
-    if raw_signals is None:
-        raw_signals = _get_field(slice_obj, "sast_signals", None)
-    if raw_signals is not None:
-        if _has_high_or_critical_signal(raw_signals):
-            return ("deep", default_gateway)
-    else:
-        signal_ids = _get_field(slice_obj, "signal_ids", None)
-        # If signal IDs are attached without severity metadata, fail safe to deep tier.
-        if signal_ids and not max_sev:
-            return ("deep", default_gateway)
-
-    return ("fast", fast_gateway)
+def select_funnel_stage(
+    slice_obj: Any,
+    *,
+    total_indexed_files: int = 0,
+    large_repo_threshold: int = _DEFAULT_FUNNEL_LARGE_REPO_THRESHOLD,
+    has_fast_model: bool = False,
+) -> Literal["screen_fast", "deep_audit"]:
+    """Route low-risk slices in large repos through fast screening before optional deep escalation."""
+    if not has_fast_model or slice_obj is None:
+        return "deep_audit"
+    if int(total_indexed_files or 0) < max(1, int(large_repo_threshold)):
+        return "deep_audit"
+    return "screen_fast" if _is_low_risk_slice(slice_obj) else "deep_audit"
 
 
 class KVCacheSavingsTracker:
@@ -186,4 +212,4 @@ class KVCacheSavingsTracker:
             }
 
 
-__all__ = ["KVCacheSavingsTracker", "select_hunter_tier"]
+__all__ = ["KVCacheSavingsTracker", "select_funnel_stage", "select_hunter_tier"]

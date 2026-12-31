@@ -430,6 +430,337 @@ _VERIFIER_HIGH_MULTIHOP_ITERATIONS = 18
 
 _VERIFIER_EXTENSION_ITERATIONS = 4
 
+_C_CPP_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"})
+_REDOS_HINT_RE = re.compile(
+    r"(?:redos|catastrophic\s+backtrack|exponential\s+backtrack|evil\s+regex|cwe-1333)",
+    re.IGNORECASE,
+)
+_GO_RACE_HINT_RE = re.compile(r"(?:data\s*race|race\s+condition|concurrent\s+map|cwe-362)", re.I)
+_RUST_SAFETY_HINT_RE = re.compile(
+    r"(?:panic|overflow|unsafe|out[- ]of[- ]bounds|use[- ]after[- ]free|unwrap|cwe-(?:119|120|125|190|416|787))",
+    re.IGNORECASE,
+)
+_CCPP_MEM_HINT_RE = re.compile(
+    r"(?:buffer\s+overflow|heap|stack|use[- ]after[- ]free|\buaf\b|double[- ]free|"
+    r"out[- ]of[- ]bounds|\boob\b|null\s+deref|asan|ubsan|"
+    r"cwe-(?:119|120|121|122|125|190|415|416|476|787))",
+    re.IGNORECASE,
+)
+_REGEX_LITERAL_RE = re.compile(
+    r"""(?:re\.compile|re\.match|re\.search|re\.fullmatch|new\s+RegExp)\(\s*r?(['"])(.+?)\1""",
+    re.DOTALL,
+)
+_MAX_NATIVE_HARNESS_BYTES = 64 * 1024
+
+
+def _finding_text_blob(finding: Any) -> str:
+    parts: list[str] = []
+    for attr in ("vulnerability_type", "cwe_id", "title", "summary"):
+        val = finding.get(attr) if isinstance(finding, Mapping) else getattr(finding, attr, None)
+        if val:
+            parts.append(str(val))
+    return " ".join(parts).lower()
+
+
+def _finding_file_path(finding: Any) -> str:
+    val = finding.get("file_path") if isinstance(finding, Mapping) else getattr(finding, "file_path", None)
+    return str(val or "").replace("\\", "/").strip()
+
+
+def _classify_blind_oast_vuln_kind(finding: Any) -> str | None:
+    """Classify a finding into a supported OAST blind vulnerability kind, or None."""
+    blob = _finding_text_blob(finding)
+    if not blob:
+        return None
+    is_blind = any(tok in blob for tok in ("blind", "oob", "out-of-band", "out of band"))
+    if "jndi" in blob or "log4j" in blob or "log4shell" in blob:
+        return "blind_jndi"
+    if "rmi" in blob and (is_blind or "jndi" in blob or "deserial" in blob):
+        return "blind_rmi"
+    if "ldap" in blob and (is_blind or "jndi" in blob or "cwe-90" in blob):
+        return "blind_ldap"
+    if "smtp" in blob and is_blind:
+        return "blind_smtp"
+    if ("xxe" in blob or "cwe-611" in blob) and (
+        is_blind or "dtd" in blob or "external entity" in blob
+    ):
+        return "blind_xxe"
+    if "ssrf" in blob or "cwe-918" in blob:
+        return "blind_ssrf"
+    if is_blind and ("rce" in blob or "command" in blob or "cmdi" in blob or "cwe-78" in blob):
+        return "blind_rce"
+    return None
+
+
+def _classify_native_verifier_kind(finding: Any) -> str | None:
+    """Classify a finding for ReDoS, Go -race, Rust panic/overflow, or C/C++ ASan/UBSan."""
+    blob = _finding_text_blob(finding)
+    suffix = PurePosixPath(_finding_file_path(finding)).suffix.lower()
+    if _REDOS_HINT_RE.search(blob):
+        return "redos"
+    if suffix == ".go" and _GO_RACE_HINT_RE.search(blob):
+        return "go_race"
+    if suffix == ".rs" and _RUST_SAFETY_HINT_RE.search(blob):
+        return "rust_safety"
+    if suffix in _C_CPP_SUFFIXES and _CCPP_MEM_HINT_RE.search(blob):
+        return "c_cpp_asan"
+    return None
+
+
+def _extract_redos_pattern(finding: Any) -> str | None:
+    for container_name in ("verification_artifact", "finding_metadata"):
+        container = (
+            finding.get(container_name)
+            if isinstance(finding, Mapping)
+            else getattr(finding, container_name, None)
+        )
+        if isinstance(container, Mapping):
+            raw = container.get("redos_pattern") or container.get("regex_pattern")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    sources: list[str] = []
+    for attr in ("code_context", "poc_script", "summary"):
+        val = finding.get(attr) if isinstance(finding, Mapping) else getattr(finding, attr, None)
+        if isinstance(val, str) and val.strip():
+            sources.append(val)
+    chain = (
+        finding.get("evidence_chain")
+        if isinstance(finding, Mapping)
+        else getattr(finding, "evidence_chain", None)
+    )
+    for step in chain or ():
+        if isinstance(step, Mapping) and step.get("code_snippet"):
+            sources.append(str(step["code_snippet"]))
+        elif getattr(step, "code_snippet", None):
+            sources.append(str(step.code_snippet))
+    for text in sources:
+        match = _REGEX_LITERAL_RE.search(text)
+        if match is not None and match.group(2).strip():
+            return match.group(2).strip()
+    return None
+
+
+def _extract_native_source_harness(finding: Any, project_root: Path | None) -> str | None:
+    art = (
+        finding.get("verification_artifact")
+        if isinstance(finding, Mapping)
+        else getattr(finding, "verification_artifact", None)
+    )
+    if isinstance(art, Mapping):
+        harness = art.get("native_harness") or art.get("go_test_source")
+        if isinstance(harness, str) and harness.strip():
+            return harness
+    poc_script = (
+        finding.get("poc_script")
+        if isinstance(finding, Mapping)
+        else getattr(finding, "poc_script", None)
+    )
+    suffix = PurePosixPath(_finding_file_path(finding)).suffix.lower()
+    if isinstance(poc_script, str) and poc_script.strip():
+        if suffix in _C_CPP_SUFFIXES and ("#include" in poc_script or "int main" in poc_script):
+            return poc_script
+        if suffix == ".rs" and "fn main" in poc_script:
+            return poc_script
+        if suffix == ".go" and "package " in poc_script and "func Test" in poc_script:
+            return poc_script
+    if project_root is not None:
+        rel = _finding_file_path(finding)
+        if rel and not rel.startswith("/") and ".." not in PurePosixPath(rel).parts:
+            root_res = Path(project_root).resolve()
+            candidate = (root_res / rel).resolve()
+            if candidate.is_relative_to(root_res) and candidate.is_file():
+                try:
+                    if candidate.stat().st_size <= _MAX_NATIVE_HARNESS_BYTES:
+                        return candidate.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    return None
+    return None
+
+
+async def run_oast_live_verification_for_finding(
+    finding: CandidateFinding,
+    *,
+    trigger_fn: Any = None,
+    session: Any = None,
+    timeout_s: float = 5.0,
+    docker_client_factory: Any = None,
+    project_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Verify a blind finding via OAST canary callbacks and promote verified hits to Tier A."""
+    vuln_kind = _classify_blind_oast_vuln_kind(finding)
+    if vuln_kind is None or not callable(trigger_fn):
+        return None
+    try:
+        from ...oast_canary_server import verify_blind_finding_with_oast
+    except ImportError:
+        return None
+    try:
+        proof = await asyncio.to_thread(
+            verify_blind_finding_with_oast,
+            vuln_kind,
+            trigger_fn,
+            session=session,
+            timeout_s=timeout_s,
+            docker_client_factory=docker_client_factory,
+        )
+    except Exception as exc:
+        logger.debug(
+            "OAST live verification failed for %s: %s",
+            finding.finding_id,
+            redact_secrets(str(exc))[:200],
+        )
+        return None
+    raw_proof = proof.to_dict() if hasattr(proof, "to_dict") else dict(proof)
+    safe_proof = _sanitize_ux_value(dict(raw_proof), project_root)
+    artifact = (
+        dict(finding.verification_artifact)
+        if isinstance(finding.verification_artifact, dict)
+        else {}
+    )
+    artifact["oast_proof"] = safe_proof
+    if bool(safe_proof.get("verified")):
+        artifact["verification_mode"] = "oast_proof"
+        artifact["is_verified"] = True
+        finding.verification_tier = "tier_a_live_verified"
+        finding.verification_status = "live_confirmed"
+    finding.verification_artifact = artifact
+    return safe_proof
+
+
+async def run_native_live_verification_for_finding(
+    finding: CandidateFinding,
+    *,
+    project_root: Path | None = None,
+    use_docker: bool = True,
+    timeout_s: float = 20.0,
+    docker_client_factory: Any = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Run C/C++ ASan, Rust panic, Go -race, or ReDoS live verifier when harness/pattern exists."""
+    kind = _classify_native_verifier_kind(finding)
+    if kind is None:
+        return None
+    try:
+        from ...native_live_verifier import (
+            verify_c_cpp_memory_safety,
+            verify_go_data_race,
+            verify_redos_backtracking,
+            verify_rust_safety,
+        )
+    except ImportError:
+        return None
+
+    proof_key = "native_crash_proof"
+    try:
+        if kind == "redos":
+            pattern = _extract_redos_pattern(finding)
+            if not pattern:
+                return None
+            proof_key = "redos_proof"
+            proof = await asyncio.to_thread(
+                verify_redos_backtracking,
+                pattern,
+                total_timeout_s=min(float(timeout_s), 12.0),
+                use_docker=use_docker,
+                docker_client_factory=docker_client_factory,
+            )
+        else:
+            if not use_docker:
+                return None
+            source = _extract_native_source_harness(finding, project_root)
+            if not source:
+                return None
+            if kind == "c_cpp_asan":
+                suffix = PurePosixPath(_finding_file_path(finding)).suffix.lower()
+                lang = "cpp" if suffix in {".cc", ".cpp", ".cxx", ".hpp"} else "c"
+                proof = await asyncio.to_thread(
+                    verify_c_cpp_memory_safety,
+                    source,
+                    language=lang,
+                    timeout_s=timeout_s,
+                    docker_client_factory=docker_client_factory,
+                )
+            elif kind == "rust_safety":
+                proof = await asyncio.to_thread(
+                    verify_rust_safety,
+                    source,
+                    timeout_s=timeout_s,
+                    docker_client_factory=docker_client_factory,
+                )
+            elif kind == "go_race":
+                proof = await asyncio.to_thread(
+                    verify_go_data_race,
+                    source,
+                    timeout_s=timeout_s,
+                    docker_client_factory=docker_client_factory,
+                )
+            else:
+                return None
+    except Exception as exc:
+        logger.debug(
+            "Native live verification (%s) failed for %s: %s",
+            kind,
+            finding.finding_id,
+            redact_secrets(str(exc))[:200],
+        )
+        return None
+
+    raw_proof = proof.to_dict() if hasattr(proof, "to_dict") else dict(proof)
+    safe_proof = _sanitize_ux_value(dict(raw_proof), project_root)
+    artifact = (
+        dict(finding.verification_artifact)
+        if isinstance(finding.verification_artifact, dict)
+        else {}
+    )
+    artifact[proof_key] = safe_proof
+    if bool(safe_proof.get("verified")):
+        artifact["verification_mode"] = proof_key
+        artifact["is_verified"] = True
+        finding.verification_tier = "tier_a_live_verified"
+        finding.verification_status = "live_confirmed"
+    finding.verification_artifact = artifact
+    return proof_key, safe_proof
+
+
+def _build_oast_http_trigger(
+    cand: CandidateFinding,
+    transport: Any,
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> Any | None:
+    """Build an HTTP OAST trigger callable only when a finding cites an explicit callback route."""
+    text = "\n".join(
+        str(getattr(cand, attr, "") or "") for attr in ("poc_script", "summary")
+    )
+    route_match = _HTTP_ROUTE_HINT_RE.search(text)
+    if route_match is None or not callable(getattr(transport, "probe_http", None)):
+        return None
+    parts = route_match.group(0).split(None, 1)
+    if len(parts) != 2:
+        return None
+    method, path = parts[0].upper(), parts[1]
+    if not any(marker in path.lower() for marker in ("oast", "url=", "callback=", "webhook=", "target=")):
+        return None
+
+    def _trigger(urls: dict[str, Any]) -> None:
+        callback_url = str(urls.get("http") or urls.get("dns") or "")
+        if not callback_url:
+            return
+        if "{{OAST_URL}}" in path:
+            target = path.replace("{{OAST_URL}}", urllib.parse.quote(callback_url, safe=""))
+        elif "{oast_url}" in path:
+            target = path.replace("{oast_url}", urllib.parse.quote(callback_url, safe=""))
+        else:
+            sep = "&" if "?" in path else "?"
+            target = f"{path}{sep}url={urllib.parse.quote(callback_url, safe='')}"
+        coro = transport.probe_http(method=method, path=target, timeout=5.0)
+        if inspect.isawaitable(coro):
+            if loop is not None:
+                asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=8.0)
+            else:
+                asyncio.run(coro)
+
+    return _trigger
+
 
 class LiveVerifyStageMixin:
     """Sandbox and live-app session lifecycle, blind reproduction, protocol probes, and dual-proof."""
@@ -1295,6 +1626,90 @@ class LiveVerifyStageMixin:
                 await _persist_candidate(cand)
             return confirmed_any
 
+        async def _run_oast_live_verification_for_stack(
+            stack: Any,
+            transport: Any,
+        ) -> bool:
+            if os.getenv("SHADOWLENS_ENABLE_OAST", "1") == "0":
+                return False
+            network_name = getattr(stack, "network_name", None)
+            injected_trigger = getattr(self, "_oast_trigger_fn", None)
+            if not network_name and not callable(injected_trigger):
+                return False
+            confirmed_any = False
+            for cand in eligible:
+                if self.cancel.is_set() or cand.verification_tier == "tier_a_live_verified":
+                    continue
+                if _classify_blind_oast_vuln_kind(cand) is None:
+                    continue
+                running_loop = asyncio.get_running_loop()
+                trigger_fn = (
+                    (lambda urls, _c=cand: injected_trigger(_c, urls))
+                    if callable(injected_trigger)
+                    else _build_oast_http_trigger(cand, transport, loop=running_loop)
+                )
+                if trigger_fn is None:
+                    continue
+                proof = await run_oast_live_verification_for_finding(
+                    cand,
+                    trigger_fn=trigger_fn,
+                    timeout_s=5.0,
+                    project_root=self.root,
+                )
+                if proof is None:
+                    continue
+                summary["oast_live_attempted"] = int(summary.get("oast_live_attempted") or 0) + 1
+                if proof.get("verified"):
+                    confirmed_any = True
+                    summary["oast_live_confirmed"] = (
+                        int(summary.get("oast_live_confirmed") or 0) + 1
+                    )
+                    summary["live_reproduced"] += 1
+                await _persist_candidate(cand)
+            return confirmed_any
+
+        async def _run_native_live_verification_for_candidates(*, docker_enabled: bool) -> bool:
+            if os.getenv("SHADOWLENS_ENABLE_NATIVE_VERIFY", "1") == "0":
+                return False
+            confirmed_any = False
+            for cand in eligible:
+                if self.cancel.is_set() or cand.verification_tier == "tier_a_live_verified":
+                    continue
+                kind = _classify_native_verifier_kind(cand)
+                if kind is None:
+                    continue
+                use_docker = bool(docker_enabled)
+                if kind == "redos" and not use_docker and os.getenv("SHADOWLENS_NATIVE_REDOS_LOCAL", "0") != "1":
+                    continue
+                if kind != "redos" and not use_docker:
+                    continue
+                outcome = await run_native_live_verification_for_finding(
+                    cand,
+                    project_root=self.root,
+                    use_docker=use_docker,
+                )
+                if outcome is None:
+                    continue
+                proof_key, proof = outcome
+                if proof_key == "redos_proof":
+                    summary["redos_live_attempted"] = int(summary.get("redos_live_attempted") or 0) + 1
+                    if proof.get("verified"):
+                        confirmed_any = True
+                        summary["redos_live_confirmed"] = (
+                            int(summary.get("redos_live_confirmed") or 0) + 1
+                        )
+                        summary["live_reproduced"] += 1
+                else:
+                    summary["native_live_attempted"] = int(summary.get("native_live_attempted") or 0) + 1
+                    if proof.get("verified"):
+                        confirmed_any = True
+                        summary["native_live_confirmed"] = (
+                            int(summary.get("native_live_confirmed") or 0) + 1
+                        )
+                        summary["live_reproduced"] += 1
+                await _persist_candidate(cand)
+            return confirmed_any
+
         async def _verify_composite_chains_live(
             transport: Any,
             *,
@@ -1428,6 +1843,12 @@ class LiveVerifyStageMixin:
                     direct_pass_by_id=direct_pass_by_id,
                 )
                 if await _run_browser_live_verification_for_stack(stack):
+                    refreshed_findings = (await self.board.to_snapshot()).get("findings") or {}
+                    self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
+                if await _run_oast_live_verification_for_stack(stack, transport):
+                    refreshed_findings = (await self.board.to_snapshot()).get("findings") or {}
+                    self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
+                if await _run_native_live_verification_for_candidates(docker_enabled=True):
                     refreshed_findings = (await self.board.to_snapshot()).get("findings") or {}
                     self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
                 if hasattr(sessions, "to_public_dict"):

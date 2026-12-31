@@ -1327,51 +1327,107 @@ class CriticStageMixin:
             return cand.model_dump()
 
     async def _apply_sanitizer_proof(self, finding: dict[str, Any]) -> dict[str, Any]:
-        """Run deterministic sanitizer bypass proof when Critic cites a sanitizer/guard."""
+        """Run deterministic sanitizer bypass and Z3/fallback symbolic path-constraint proofs."""
         fid = str(finding.get("finding_id") or "")
-        if not fid or not _references_sanitizer_claim(finding):
+        if not fid:
             return finding
         existing_art = finding.get("verification_artifact")
-        if isinstance(existing_art, Mapping) and isinstance(
+        has_sanitizer_proof = isinstance(existing_art, Mapping) and isinstance(
             existing_art.get("sanitizer_proof"), Mapping
-        ):
+        )
+        has_symbolic_proof = isinstance(existing_art, Mapping) and isinstance(
+            existing_art.get("symbolic_proof"), Mapping
+        )
+        if has_sanitizer_proof and has_symbolic_proof:
             return finding
+
         extracted = _extract_sanitizer_proof_inputs(finding)
         if extracted is None:
             return finding
         snippet, sink_kind, lang, function_name, file_path, line = extracted
-        try:
-            from ...sanitizer_bypass_prover import prove_sanitizer_strength
-        except ImportError as exc:
-            await self._warn(f"Sanitizer bypass prover unavailable: {exc}")
-            return finding
-        try:
-            proof = await asyncio.wait_for(
-                asyncio.to_thread(
-                    prove_sanitizer_strength,
-                    snippet,
-                    sink_kind=sink_kind,
-                    lang=lang,
-                    function_name=function_name,
-                    file_path=file_path,
-                    line=line,
-                    allow_concrete_exec=True,
-                ),
-                timeout=10.0,
-            )
-        except Exception as exc:
-            await self._warn(
-                redact_secrets(f"Sanitizer bypass proof failed for {fid}: {exc}")[:240]
-            )
+        needs_sanitizer = _references_sanitizer_claim(finding) and not has_sanitizer_proof
+
+        safe_proof: dict[str, Any] | None = None
+        verdict = ""
+        safe_symbolic: dict[str, Any] | None = (
+            dict(existing_art["symbolic_proof"])
+            if has_symbolic_proof and isinstance(existing_art, Mapping)
+            else None
+        )
+
+        if needs_sanitizer:
+            try:
+                from ...sanitizer_bypass_prover import prove_sanitizer_strength
+            except ImportError as exc:
+                await self._warn(f"Sanitizer bypass prover unavailable: {exc}")
+            else:
+                try:
+                    proof = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            prove_sanitizer_strength,
+                            snippet,
+                            sink_kind=sink_kind,
+                            lang=lang,
+                            function_name=function_name,
+                            file_path=file_path,
+                            line=line,
+                            allow_concrete_exec=True,
+                        ),
+                        timeout=10.0,
+                    )
+                    verdict = str(getattr(proof, "verdict", "") or "").strip().lower()
+                    raw_proof = (
+                        proof.to_dict() if hasattr(proof, "to_dict") else {"verdict": verdict}
+                    )
+                    safe_proof = (
+                        _sanitize_ux_value(dict(raw_proof), getattr(self, "root", None))
+                        if isinstance(raw_proof, Mapping)
+                        else {"verdict": verdict}
+                    )
+                    raw_sym = getattr(proof, "symbolic_proof", None)
+                    if not isinstance(raw_sym, Mapping) and isinstance(safe_proof, Mapping):
+                        raw_sym = safe_proof.get("symbolic_proof")
+                    if safe_symbolic is None and isinstance(raw_sym, Mapping):
+                        safe_symbolic = _sanitize_ux_value(
+                            dict(raw_sym), getattr(self, "root", None)
+                        )
+                except Exception as exc:
+                    await self._warn(
+                        redact_secrets(f"Sanitizer bypass proof failed for {fid}: {exc}")[:240]
+                    )
+
+        if safe_symbolic is None:
+            try:
+                from ...symbolic_constraint_prover import prove_code_path_constraints
+            except ImportError:
+                prove_code_path_constraints = None  # type: ignore[assignment]
+            if callable(prove_code_path_constraints):
+                try:
+                    sym_res = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            prove_code_path_constraints,
+                            snippet,
+                            sink_kind,
+                            language=lang or "python",
+                            timeout_ms=500,
+                        ),
+                        timeout=5.0,
+                    )
+                    raw_sym = (
+                        sym_res.to_dict() if hasattr(sym_res, "to_dict") else sym_res
+                    )
+                    if isinstance(raw_sym, Mapping):
+                        safe_symbolic = _sanitize_ux_value(
+                            dict(raw_sym), getattr(self, "root", None)
+                        )
+                except Exception as exc:
+                    await self._warn(
+                        redact_secrets(f"Symbolic constraint proof skipped for {fid}: {exc}")[:240]
+                    )
+
+        if safe_proof is None and (safe_symbolic is None or has_symbolic_proof):
             return finding
 
-        verdict = str(getattr(proof, "verdict", "") or "").strip().lower()
-        raw_proof = proof.to_dict() if hasattr(proof, "to_dict") else {"verdict": verdict}
-        safe_proof = (
-            _sanitize_ux_value(dict(raw_proof), getattr(self, "root", None))
-            if isinstance(raw_proof, Mapping)
-            else {"verdict": verdict}
-        )
         stored = await self.board.get_finding(fid)
         if stored is None:
             return finding
@@ -1381,53 +1437,95 @@ class CriticStageMixin:
             if isinstance(stored.verification_artifact, dict)
             else {}
         )
-        artifact["sanitizer_proof"] = safe_proof
+        if safe_proof is not None:
+            artifact["sanitizer_proof"] = safe_proof
+            if verdict == "bypassable":
+                detail = redact_secrets(
+                    str(
+                        safe_proof.get("reason")
+                        or safe_proof.get("summary")
+                        or safe_proof.get("witness")
+                        or safe_proof.get("bypass_payload")
+                        or "concretely bypassable"
+                    )
+                )[:320]
+                note = (
+                    f"[Sanitizer Proof: bypassable] Deterministic evidence: claimed sanitizer "
+                    f"for {sink_kind} is concretely bypassable ({detail}); do NOT reject as a "
+                    "false positive solely based on this guard."
+                )
+                base_reasoning = (stored.critic_reasoning or "").strip()
+                if "[Sanitizer Proof: bypassable]" not in base_reasoning:
+                    stored.critic_reasoning = f"{base_reasoning}\n{note}" if base_reasoning else note
+            elif verdict == "sound":
+                detail = redact_secrets(
+                    str(
+                        safe_proof.get("reason")
+                        or safe_proof.get("summary")
+                        or f"verified sound sanitizer for {sink_kind}"
+                    )
+                )[:320]
+                already_present = any(
+                    isinstance(item, Mapping)
+                    and item.get("kind") == "sanitizer_proof"
+                    and item.get("verdict") == "sound"
+                    for item in stored.counter_evidence
+                )
+                if not already_present:
+                    stored.counter_evidence.append(
+                        {
+                            "kind": "sanitizer_proof",
+                            "verdict": "sound",
+                            "file_path": file_path,
+                            "line_start": line,
+                            "evidence": f"[Sanitizer Proof: sound] {detail}",
+                            "proof": safe_proof,
+                        }
+                    )
+
+        if safe_symbolic is not None and not has_symbolic_proof:
+            artifact["symbolic_proof"] = safe_symbolic
+            sym_status = str(safe_symbolic.get("status") or "").strip().lower()
+            unsat_core = [
+                str(item)
+                for item in (safe_symbolic.get("unsat_core") or ())
+                if str(item).strip()
+            ]
+            if sym_status == "unsat_guarded" and unsat_core:
+                core_preview = redact_secrets("; ".join(unsat_core[:4]))[:320]
+                already_sym = any(
+                    isinstance(item, Mapping)
+                    and item.get("kind") == "symbolic_proof"
+                    and item.get("status") == "unsat_guarded"
+                    for item in stored.counter_evidence
+                )
+                if not already_sym:
+                    stored.counter_evidence.append(
+                        {
+                            "kind": "symbolic_proof",
+                            "status": "unsat_guarded",
+                            "solver": safe_symbolic.get("solver"),
+                            "unsat_core": unsat_core[:8],
+                            "file_path": file_path,
+                            "line_start": line,
+                            "evidence": (
+                                f"[Symbolic Proof: unsat_guarded] Deterministic path constraints "
+                                f"block {sink_kind} exploitability (unsat_core: {core_preview})."
+                            ),
+                            "proof": safe_symbolic,
+                        }
+                    )
+                sym_note = (
+                    f"[Symbolic Proof: unsat_guarded] Deterministic FP downgrade evidence "
+                    f"(unsat_core: {core_preview}); finding preserved for audit traceability."
+                )
+                base_reasoning = (stored.critic_reasoning or "").strip()
+                if "[Symbolic Proof: unsat_guarded]" not in base_reasoning:
+                    stored.critic_reasoning = (
+                        f"{base_reasoning}\n{sym_note}" if base_reasoning else sym_note
+                    )
+
         stored.verification_artifact = artifact
-
-        if verdict == "bypassable":
-            detail = redact_secrets(
-                str(
-                    safe_proof.get("reason")
-                    or safe_proof.get("summary")
-                    or safe_proof.get("witness")
-                    or safe_proof.get("bypass_payload")
-                    or "concretely bypassable"
-                )
-            )[:320]
-            note = (
-                f"[Sanitizer Proof: bypassable] Deterministic evidence: claimed sanitizer "
-                f"for {sink_kind} is concretely bypassable ({detail}); do NOT reject as a "
-                "false positive solely based on this guard."
-            )
-            base_reasoning = (stored.critic_reasoning or "").strip()
-            if "[Sanitizer Proof: bypassable]" not in base_reasoning:
-                stored.critic_reasoning = f"{base_reasoning}\n{note}" if base_reasoning else note
-        elif verdict == "sound":
-            detail = redact_secrets(
-                str(
-                    safe_proof.get("reason")
-                    or safe_proof.get("summary")
-                    or f"verified sound sanitizer for {sink_kind}"
-                )
-            )[:320]
-            already_present = any(
-                isinstance(item, Mapping)
-                and item.get("kind") == "sanitizer_proof"
-                and item.get("verdict") == "sound"
-                for item in stored.counter_evidence
-            )
-            if not already_present:
-                stored.counter_evidence.append(
-                    {
-                        "kind": "sanitizer_proof",
-                        "verdict": "sound",
-                        "file_path": file_path,
-                        "line_start": line,
-                        "evidence": f"[Sanitizer Proof: sound] {detail}",
-                        "proof": safe_proof,
-                    }
-                )
-
         updated = await self.board.add_finding(stored)
         return updated.model_dump()
 

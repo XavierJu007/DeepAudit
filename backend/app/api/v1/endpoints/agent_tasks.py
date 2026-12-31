@@ -112,6 +112,7 @@ from .agent_tasks_routes.findings_and_diff import (
 from .agent_tasks_routes.findings_and_diff import (
     _sarif_content_disposition as _sarif_content_disposition,
 )
+from .agent_tasks_routes.findings_and_diff import compare_agent_tasks as compare_agent_tasks
 from .agent_tasks_routes.findings_and_diff import get_agent_finding as get_agent_finding
 from .agent_tasks_routes.findings_and_diff import get_agent_task_diff as get_agent_task_diff
 from .agent_tasks_routes.findings_and_diff import (
@@ -121,6 +122,9 @@ from .agent_tasks_routes.findings_and_diff import (
     list_agent_finding_reviews as list_agent_finding_reviews,
 )
 from .agent_tasks_routes.findings_and_diff import list_agent_findings as list_agent_findings
+from .agent_tasks_routes.findings_and_diff import (
+    list_project_regressions as list_project_regressions,
+)
 from .agent_tasks_routes.findings_and_diff import localize_agent_findings as localize_agent_findings
 from .agent_tasks_routes.findings_and_diff import update_agent_finding as update_agent_finding
 from .agent_tasks_routes.lifecycle import _DRIVE_PREFIX_RE as _DRIVE_PREFIX_RE
@@ -208,127 +212,40 @@ from .agent_tasks_routes.verification_and_patches import (
 router = APIRouter()
 router.add_api_route("/", create_agent_task, methods=["POST"], response_model=AgentTaskResponse)
 router.add_api_route("/", list_agent_tasks, methods=["GET"], response_model=list[AgentTaskResponse])
+router.add_api_route("/projects/{project_id}/regressions", list_project_regressions, methods=["GET"])
 router.add_api_route("/{task_id}", get_agent_task, methods=["GET"], response_model=AgentTaskResponse)
 router.add_api_route("/{task_id}/start", start_agent_task, methods=["POST"])
 router.add_api_route("/{task_id}/resume", resume_agent_task, methods=["POST"])
-router.add_api_route(
-    "/{task_id}/expand-slices",
-    expand_agent_task_slices,
-    methods=["POST"],
-    response_model=ExpandSlicesResponse,
-)
+router.add_api_route("/{task_id}/expand-slices", expand_agent_task_slices, methods=["POST"], response_model=ExpandSlicesResponse)
 router.add_api_route("/{task_id}/cancel", cancel_agent_task, methods=["POST"])
-router.add_api_route(
-    "/{task_id}/control",
-    create_agent_task_control,
-    methods=["POST"],
-    response_model=TaskControlEventResponse,
-)
-router.add_api_route(
-    "/{task_id}/control",
-    list_agent_task_controls,
-    methods=["GET"],
-    response_model=list[TaskControlEventResponse],
-)
+router.add_api_route("/{task_id}/control", create_agent_task_control, methods=["POST"], response_model=TaskControlEventResponse)
+router.add_api_route("/{task_id}/control", list_agent_task_controls, methods=["GET"], response_model=list[TaskControlEventResponse])
 router.add_api_route("/{task_id}", delete_agent_task, methods=["DELETE"])
-router.add_api_route(
-    "/{task_id}/findings",
-    list_agent_findings,
-    methods=["GET"],
-    response_model=list[AgentFindingResponse],
-)
-router.add_api_route(
-    "/{task_id}/findings/localize",
-    localize_agent_findings,
-    methods=["POST"],
-    response_model=FindingLocalizeResponse,
-)
-router.add_api_route(
-    "/{task_id}/findings/{finding_id}",
-    get_agent_finding,
-    methods=["GET"],
-    response_model=AgentFindingResponse,
-)
-router.add_api_route(
-    "/{task_id}/findings/{finding_id}",
-    update_agent_finding,
-    methods=["PATCH"],
-    response_model=AgentFindingResponse,
-)
-router.add_api_route(
-    "/{task_id}/findings/{finding_id}/blind-reproduce",
-    blind_reproduce_agent_finding,
-    methods=["POST"],
-    response_model=BlindReproduceResponse,
-)
-router.add_api_route(
-    "/{task_id}/findings/{finding_id}/verify-patch", verify_agent_finding_patch, methods=["POST"]
-)
-router.add_api_route(
-    "/{task_id}/chains/{chain_id}/verify-live", verify_composite_chain_live, methods=["POST"]
-)
-router.add_api_route(
-    "/{task_id}/findings/{finding_id}/distill-rule", distill_agent_finding_rule, methods=["POST"]
-)
+router.add_api_route("/{task_id}/findings", list_agent_findings, methods=["GET"], response_model=list[AgentFindingResponse])
+router.add_api_route("/{task_id}/findings/localize", localize_agent_findings, methods=["POST"], response_model=FindingLocalizeResponse)
+router.add_api_route("/{task_id}/findings/{finding_id}", get_agent_finding, methods=["GET"], response_model=AgentFindingResponse)
+router.add_api_route("/{task_id}/findings/{finding_id}", update_agent_finding, methods=["PATCH"], response_model=AgentFindingResponse)
+router.add_api_route("/{task_id}/findings/{finding_id}/blind-reproduce", blind_reproduce_agent_finding, methods=["POST"], response_model=BlindReproduceResponse)
+router.add_api_route("/{task_id}/findings/{finding_id}/verify-patch", verify_agent_finding_patch, methods=["POST"])
+router.add_api_route("/{task_id}/chains/{chain_id}/verify-live", verify_composite_chain_live, methods=["POST"])
+router.add_api_route("/{task_id}/findings/{finding_id}/distill-rule", distill_agent_finding_rule, methods=["POST"])
 router.add_api_route("/{task_id}/security-memory", get_task_security_memory, methods=["GET"])
-router.add_api_route(
-    "/{task_id}/findings/{finding_id}/reviews",
-    list_agent_finding_reviews,
-    methods=["GET"],
-    response_model=list[FindingReviewResponse],
-)
-router.add_api_route(
-    "/{task_id}/slices", list_agent_slices, methods=["GET"], response_model=list[AuditSliceResponse]
-)
-router.add_api_route(
-    "/{task_id}/signals",
-    list_agent_signals,
-    methods=["GET"],
-    response_model=list[AuditSastSignalResponse],
-)
-router.add_api_route(
-    "/{task_id}/blackboard",
-    list_agent_blackboard,
-    methods=["GET"],
-    response_model=list[AuditBlackboardNoteResponse],
-)
-router.add_api_route(
-    "/{task_id}/agent-tree", get_agent_tree, methods=["GET"], response_model=AgentTreeResponse
-)
-router.add_api_route(
-    "/{task_id}/tree", get_agent_tree, methods=["GET"], response_model=AgentTreeResponse
-)
-router.add_api_route(
-    "/{task_id}/events/list",
-    list_agent_events,
-    methods=["GET"],
-    response_model=list[AgentEventResponse],
-)
+router.add_api_route("/{task_id}/findings/{finding_id}/reviews", list_agent_finding_reviews, methods=["GET"], response_model=list[FindingReviewResponse])
+router.add_api_route("/{task_id}/slices", list_agent_slices, methods=["GET"], response_model=list[AuditSliceResponse])
+router.add_api_route("/{task_id}/signals", list_agent_signals, methods=["GET"], response_model=list[AuditSastSignalResponse])
+router.add_api_route("/{task_id}/blackboard", list_agent_blackboard, methods=["GET"], response_model=list[AuditBlackboardNoteResponse])
+router.add_api_route("/{task_id}/agent-tree", get_agent_tree, methods=["GET"], response_model=AgentTreeResponse)
+router.add_api_route("/{task_id}/tree", get_agent_tree, methods=["GET"], response_model=AgentTreeResponse)
+router.add_api_route("/{task_id}/events/list", list_agent_events, methods=["GET"], response_model=list[AgentEventResponse])
 router.add_api_route("/{task_id}/events/export", export_agent_events, methods=["GET"])
 router.add_api_route("/{task_id}/stream", stream_agent_events, methods=["GET"])
 router.add_api_route("/{task_id}/events", stream_agent_events, methods=["GET"])
-router.add_api_route(
-    "/{task_id}/summary", get_agent_task_summary, methods=["GET"], response_model=TaskSummaryResponse
-)
-router.add_api_route(
-    "/{task_id}/checkpoints",
-    list_agent_checkpoints,
-    methods=["GET"],
-    response_model=list[CheckpointResponse],
-)
-router.add_api_route(
-    "/{task_id}/checkpoints/{checkpoint_id}",
-    get_agent_checkpoint,
-    methods=["GET"],
-    response_model=CheckpointDetailResponse,
-)
+router.add_api_route("/{task_id}/summary", get_agent_task_summary, methods=["GET"], response_model=TaskSummaryResponse)
+router.add_api_route("/{task_id}/checkpoints", list_agent_checkpoints, methods=["GET"], response_model=list[CheckpointResponse])
+router.add_api_route("/{task_id}/checkpoints/{checkpoint_id}", get_agent_checkpoint, methods=["GET"], response_model=CheckpointDetailResponse)
 router.add_api_route("/{task_id}/diff", get_agent_task_diff, methods=["GET"])
-router.add_api_route(
-    "/{task_id}/export/sarif",
-    export_agent_task_sarif,
-    methods=["GET"],
-    responses={200: {"content": {"application/sarif+json": {}}}},
-)
+router.add_api_route("/{task_id}/compare/{baseline_task_id}", compare_agent_tasks, methods=["GET"])
+router.add_api_route("/{task_id}/export/sarif", export_agent_task_sarif, methods=["GET"], responses={200: {"content": {"application/sarif+json": {}}}})
 router.add_api_route("/{task_id}/export", generate_audit_report, methods=["GET"])
 router.add_api_route("/{task_id}/report", generate_audit_report, methods=["GET"])
 
@@ -357,7 +274,7 @@ __all__ = [
     "_scheduled_run_id", "_serialize_event", "_serialize_finding", "_stage_task_workspace",
     "_task_responses", "_task_tree_hash", "_try_build_bundle_sbom", "_validate_task_role_models",
     "async_session_factory", "blind_reproduce_agent_finding", "cancel_agent_task",
-    "cleanup_workspace", "create_agent_task",
+    "cleanup_workspace", "compare_agent_tasks", "create_agent_task",
     "create_agent_task_control", "delete_agent_task", "deps", "detect_stack_blueprint",
     "distill_agent_finding_rule", "expand_agent_task_slices", "export_agent_events",
     "export_agent_task_sarif", "generate_audit_report", "get_agent_checkpoint",
@@ -365,7 +282,7 @@ __all__ = [
     "get_agent_tree", "get_db", "get_task_security_memory", "list_agent_blackboard",
     "list_agent_checkpoints", "list_agent_events", "list_agent_finding_reviews",
     "list_agent_findings", "list_agent_signals", "list_agent_slices",
-    "list_agent_task_controls", "list_agent_tasks", "load_project_workspace",
+    "list_agent_task_controls", "list_agent_tasks", "list_project_regressions", "load_project_workspace",
     "localize_agent_findings", "logger", "nornelle_stream_hub", "provision_multirole_sessions",
     "publish_nornelle_event_sync_or_async", "record_audit_event", "resume_agent_task",
     "router", "run_composite_chain_live_verification", "run_git_clone",

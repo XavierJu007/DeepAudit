@@ -74,22 +74,79 @@ def _build_index(root, database, *, exclude_patterns, target_files, cancel_check
         return writer.build(exclude_patterns=exclude_patterns, target_files=target_files)
 
 
+def _open_incremental_index(root, *, exclude_patterns, target_files, cancel_check):
+    code_index_cls = _orch_attr("CodeIndex", CodeIndex)
+    with code_index_cls.open_incremental(
+        root,
+        exclude_patterns=exclude_patterns,
+        target_files=target_files,
+        cancel_check=cancel_check,
+    ) as writer:
+        stats = writer.incremental_stats
+        cache_info = (
+            {
+                "hit_ratio": float(stats.cache_hit_ratio),
+                "reused_files": int(stats.reused_files),
+                "reparsed_files": int(stats.reparsed_files),
+                "removed_files": int(stats.removed_files),
+                "elapsed_ms": float(stats.elapsed_ms),
+                "total_files": int(stats.total_files),
+            }
+            if stats is not None
+            else None
+        )
+        return writer.get_repo_map(), writer.db_path, cache_info
+
+
 class Phase0ReconMixin:
     """Phase 0 baseline indexing, DAG analyzers, taint ingestion, Architect, and slicing."""
 
     async def _baseline(self, stack: AsyncExitStack, scratch: Path):
         self._resources = stack
         database = scratch / "index.sqlite"
-        repo = await prepare_in_thread(
-            _orch_attr("_build_index", _build_index),
-            self.root,
-            database,
-            exclude_patterns=self.config.exclude_patterns,
-            target_files=self._effective_target_files,
-        )
-        self.repo_stats.update(asdict(repo))
         code_index_cls = _orch_attr("CodeIndex", CodeIndex)
-        self.index = stack.enter_context(code_index_cls(self.root, database))
+        build_fn = _orch_attr("_build_index", _build_index)
+        active_db = database
+        repo = None
+        inc_env = os.getenv("SHADOWLENS_INCREMENTAL_INDEX")
+        use_incremental = inc_env != "0" and (
+            "PYTEST_CURRENT_TEST" not in os.environ
+            or inc_env == "1"
+            or bool(os.getenv("SHADOWLENS_INDEX_CACHE_DIR", "").strip())
+        )
+        if (
+            build_fn is _build_index
+            and use_incremental
+            and callable(getattr(code_index_cls, "open_incremental", None))
+        ):
+            try:
+                repo, active_db, index_cache = await prepare_in_thread(
+                    _open_incremental_index,
+                    self.root,
+                    exclude_patterns=self.config.exclude_patterns,
+                    target_files=self._effective_target_files,
+                )
+                if index_cache is not None:
+                    self.repo_stats["index_cache"] = index_cache
+            except (asyncio.CancelledError, InterruptedError):
+                raise
+            except Exception as exc:
+                await self._warn(
+                    f"Incremental CodeIndex cache unavailable; falling back to full build. {exc}"
+                )
+                repo = None
+                active_db = database
+        if repo is None:
+            repo = await prepare_in_thread(
+                build_fn,
+                self.root,
+                database,
+                exclude_patterns=self.config.exclude_patterns,
+                target_files=self._effective_target_files,
+            )
+            active_db = database
+        self.repo_stats.update(asdict(repo))
+        self.index = stack.enter_context(code_index_cls(self.root, active_db))
         if self._effective_target_files is not None or self.config.exclude_patterns:
             self.in_scope_files = self.index.file_paths()
         languages = sorted(repo.languages, key=lambda lang: (-repo.languages[lang], lang))
@@ -383,12 +440,16 @@ class Phase0ReconMixin:
                 self._diff_scope = diff_scope
             if diff_scope is not None and diff_scope.changed_files:
                 total_indexed = self.repo_stats.get("indexed_files") or len(self.index.file_paths())
+                cone_chains = [
+                    *self.call_chains,
+                    *(getattr(self, "_interproc_taint_chains", ()) or ()),
+                ]
                 impact_cone = await asyncio.to_thread(
                     compute_impact_cone,
                     diff_scope,
                     self.call_supergraph,
                     total_indexed_files=total_indexed,
-                    chains=self.call_chains,
+                    chains=cone_chains,
                 )
                 self.repo_stats["impact_cone"] = impact_cone.to_dict()
                 if self.in_scope_files is not None and self.config.target_files is None:
@@ -647,15 +708,28 @@ class Phase0ReconMixin:
                 )
                 if ep
             ]
-            seeds.append(
-                {
-                    "slice_type": "call_chain",
-                    "priority": "P0" if sev in _HIGH_SEVERITIES else "P1",
-                    "title": f"Interproc {cwe}: {sink_label}"[:240],
-                    "target_files": files[:8],
-                    "entry_points": entry_pts[:4],
-                }
-            )
+            seed_item: dict[str, Any] = {
+                "slice_type": "call_chain",
+                "priority": "P0" if sev in _HIGH_SEVERITIES else "P1",
+                "title": f"Interproc {cwe}: {sink_label}"[:240],
+                "target_files": files[:8],
+                "entry_points": entry_pts[:4],
+            }
+            if chain.get("access_path") is not None:
+                seed_item["access_path"] = chain.get("access_path")
+            if isinstance(chain.get("dispatch_hops"), Sequence) and not isinstance(
+                chain.get("dispatch_hops"), (str, bytes)
+            ):
+                seed_item["dispatch_hops"] = list(chain["dispatch_hops"])
+            if isinstance(chain.get("closure_hops"), Sequence) and not isinstance(
+                chain.get("closure_hops"), (str, bytes)
+            ):
+                seed_item["closure_hops"] = list(chain["closure_hops"])
+            if isinstance(chain.get("step_locations"), Sequence) and not isinstance(
+                chain.get("step_locations"), (str, bytes)
+            ):
+                seed_item["step_locations"] = list(chain["step_locations"])
+            seeds.append(seed_item)
             if len(seeds) >= 20:
                 break
         self._interproc_seeds = seeds
@@ -1170,17 +1244,19 @@ class Phase0ReconMixin:
             if len(files) < 2:
                 continue
             entry_pts = list(seed.get("entry_points") or ())
-            merged_call_chains.append(
-                {
-                    "chain_id": f"interproc-{idx}",
-                    "hop_count": max(3, len(files)),
-                    "files": files,
-                    "cwe_id": str(seed.get("title") or "interproc_taint")[:120],
-                    "sink_file": files[-1],
-                    "entrypoint_file": files[0],
-                    "entrypoint_label": str(entry_pts[0]) if entry_pts else "",
-                }
-            )
+            chain_entry: dict[str, Any] = {
+                "chain_id": f"interproc-{idx}",
+                "hop_count": max(3, len(files)),
+                "files": files,
+                "cwe_id": str(seed.get("title") or "interproc_taint")[:120],
+                "sink_file": files[-1],
+                "entrypoint_file": files[0],
+                "entrypoint_label": str(entry_pts[0]) if entry_pts else "",
+            }
+            for v2_key in ("access_path", "dispatch_hops", "closure_hops", "step_locations"):
+                if seed.get(v2_key) is not None:
+                    chain_entry[v2_key] = seed[v2_key]
+            merged_call_chains.append(chain_entry)
         self.slices = await self.index.read_in_thread(
             self.slicer.plan,
             (SastSignal.model_validate(s) for s in snapshot["signals"].values()),

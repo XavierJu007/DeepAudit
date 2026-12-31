@@ -13,7 +13,7 @@ from pathlib import PurePosixPath
 from time import monotonic
 from typing import Any
 
-from app.services.llm.tiered_routing import select_hunter_tier
+from app.services.llm.tiered_routing import select_funnel_stage, select_hunter_tier
 
 from ...audit_domain import normalize_audit_domain
 from ...blackboard import AuditBlackboard, AuditSlice, CandidateFinding
@@ -947,6 +947,19 @@ class HunterStageMixin:
                 finally:
                     verifier_queue.task_done()
 
+        total_indexed = int(
+            (getattr(self, "repo_stats", None) or {}).get("indexed_files")
+            or (getattr(self, "repo_stats", None) or {}).get("total_files")
+            or 0
+        )
+        funnel_stats: dict[str, int] = {
+            "screen_fast": 0,
+            "deep_audit": 0,
+            "escalated": 0,
+            "total_indexed_files": total_indexed,
+            "large_repo_threshold": 100,
+        }
+
         async def hunt(item):
             parent, slice_ = item
             if await self._try_reuse_slice_from_memory(slice_):
@@ -1001,12 +1014,25 @@ class HunterStageMixin:
                 "signal_ids": list(slice_.signal_ids or ()),
                 "signals": slice_signals,
             }
-            selected_tier, hunter_gateway = select_hunter_tier(
+            funnel_stage = select_funnel_stage(
                 slice_view,
-                role_models=getattr(self.config, "role_models", None),
-                default_gateway=default_hunter_gw,
-                fast_gateway=fast_hunter_gw,
+                total_indexed_files=total_indexed,
+                has_fast_model=fast_hunter_gw is not None,
             )
+            funnel_stats[funnel_stage] += 1
+            self.repo_stats["funnel_telemetry"] = dict(funnel_stats)
+            if funnel_stage == "screen_fast" and fast_hunter_gw is not None:
+                selected_tier, hunter_gateway = "fast", fast_hunter_gw
+                task["funnel_stage"] = "screen_fast"
+            else:
+                selected_tier, hunter_gateway = select_hunter_tier(
+                    slice_view,
+                    role_models=getattr(self.config, "role_models", None),
+                    default_gateway=default_hunter_gw,
+                    fast_gateway=fast_hunter_gw,
+                )
+                if total_indexed >= 100:
+                    task["funnel_stage"] = "deep_audit"
             tier_map = getattr(self, "_slice_tier_by_id", None)
             if isinstance(tier_map, dict):
                 tier_map[slice_.slice_id] = selected_tier
@@ -1027,6 +1053,31 @@ class HunterStageMixin:
                 is_external_prompt=resolved.is_external,
                 gateway_override=hunter_gateway,
             )
+            if (
+                funnel_stage == "screen_fast"
+                and slice_.findings_count > 0
+                and default_hunter_gw is not fast_hunter_gw
+                and not self.cancel.is_set()
+                and not self.budget_limited
+            ):
+                funnel_stats["escalated"] += 1
+                self.repo_stats["funnel_telemetry"] = dict(funnel_stats)
+                task["funnel_stage"] = "deep_audit"
+                if isinstance(tier_map, dict):
+                    tier_map[slice_.slice_id] = "deep"
+                await self._agent(
+                    ModelRole.HUNTER,
+                    f"{slice_.title} (deep escalation)",
+                    self._localize_prompt(resolved.content),
+                    task,
+                    parent=parent,
+                    slice_=slice_,
+                    iterations=hunter_iters,
+                    max_extension_iterations=ext_iters,
+                    resume_checkpoint=None,
+                    is_external_prompt=resolved.is_external,
+                    gateway_override=default_hunter_gw,
+                )
             if slice_.status == "completed" and self.coverage_ledger is not None:
                 for rel_path in slice_.target_files:
                     self.coverage_ledger.mark_analyzed(rel_path)
@@ -1065,7 +1116,107 @@ class HunterStageMixin:
                     asyncio.create_task(_verifier_worker()) for _ in range(stream_workers)
                 ]
         try:
-            await hunt_group([("orchestrator", s) for s in self.slices if s.status == "pending"])
+            pending_slices = [s for s in self.slices if s.status == "pending"]
+            baseline_by_slice = getattr(self, "_baseline_findings_by_slice", None)
+            if baseline_by_slice is None and isinstance(self.repo_stats, Mapping):
+                baseline_by_slice = self.repo_stats.get("baseline_findings_by_slice")
+            cone_info = (
+                self.repo_stats.get("impact_cone")
+                if isinstance(self.repo_stats, Mapping)
+                else None
+            )
+            impacted_files_raw = None
+            if isinstance(cone_info, Mapping):
+                impacted_files_raw = cone_info.get("impacted_files") or cone_info.get(
+                    "changed_files"
+                )
+            elif getattr(self, "_diff_scope", None) is not None:
+                impacted_files_raw = getattr(self._diff_scope, "changed_files", None)
+
+            if (
+                pending_slices
+                and not getattr(self.config, "force_full_reaudit", False)
+                and self.config.audit_profile != "ensemble"
+                and isinstance(baseline_by_slice, Mapping)
+                and impacted_files_raw is not None
+            ):
+                try:
+                    from ...incremental_audit import partition_incremental_slices
+
+                    impacted_list, reusable_list, inherited_raw = partition_incremental_slices(
+                        pending_slices,
+                        impacted_files_raw,
+                        baseline_by_slice,
+                    )
+                    by_slice_inherited: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                    for raw_item in inherited_raw:
+                        sid = str(
+                            raw_item.get("inherited_from_slice_id")
+                            or raw_item.get("slice_id")
+                            or ""
+                        )
+                        by_slice_inherited[sid].append(raw_item)
+                    inherited_total = 0
+                    reused_ok: list[AuditSlice] = []
+                    for r_slice in reusable_list:
+                        validated_cands: list[CandidateFinding] = []
+                        failed_validation = False
+                        for raw_item in by_slice_inherited.get(r_slice.slice_id, ()):
+                            cand_dict = dict(raw_item)
+                            inherited_task = cand_dict.pop("inherited_from_task_id", None)
+                            cand_dict.pop("inherited_from_slice_id", None)
+                            cand_dict["slice_id"] = r_slice.slice_id
+                            cand_dict.setdefault("author_agent_id", "incremental-baseline")
+                            if inherited_task:
+                                art = (
+                                    dict(cand_dict.get("verification_artifact"))
+                                    if isinstance(cand_dict.get("verification_artifact"), Mapping)
+                                    else {}
+                                )
+                                art["inherited_from_task_id"] = str(inherited_task)
+                                cand_dict["verification_artifact"] = art
+                            try:
+                                validated_cands.append(CandidateFinding.model_validate(cand_dict))
+                            except Exception:
+                                failed_validation = True
+                                break
+                        if failed_validation:
+                            impacted_list.append(r_slice)
+                            continue
+                        restored_count = 0
+                        for cand in validated_cands:
+                            try:
+                                await self.board.add_finding(cand)
+                                restored_count += 1
+                            except ValueError:
+                                continue
+                        r_slice.status = "completed"
+                        r_slice.assigned_agent_id = "incremental-baseline"
+                        r_slice.findings_count = restored_count
+                        r_slice.duration_ms = 0
+                        await self.board.add_slice(r_slice)
+                        await self._event(
+                            "slice_update",
+                            r_slice.title,
+                            **r_slice.model_dump(),
+                            incremental_reused=True,
+                        )
+                        if self.coverage_ledger is not None:
+                            for rel_path in r_slice.target_files:
+                                self.coverage_ledger.mark_analyzed(rel_path)
+                        inherited_total += restored_count
+                        reused_ok.append(r_slice)
+                    self.repo_stats["incremental_summary"] = {
+                        "impacted_slices": len(impacted_list),
+                        "reusable_slices": len(reused_ok),
+                        "inherited_findings": inherited_total,
+                        "impacted_files_count": len(list(impacted_files_raw)),
+                    }
+                    pending_slices = impacted_list
+                except Exception as exc:
+                    await self._warn(f"Incremental slice inheritance skipped: {exc}")
+
+            await hunt_group([("orchestrator", s) for s in pending_slices if s.status == "pending"])
             if self.config.audit_profile == "deep":
                 snapshot = await self.board.to_snapshot()
                 variants = await asyncio.to_thread(self.slicer.variants, snapshot, self.slices)

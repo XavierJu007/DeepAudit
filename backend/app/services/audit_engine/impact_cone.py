@@ -74,9 +74,10 @@ def _symbols_for_file(
 
 def _bfs(
     seeds: Sequence[str],
-    edges_map: dict[str, list[Any]],
+    edges_map: Mapping[str, Sequence[Any]],
     neighbor_attr: str,
     max_hops: int,
+    extra_adj: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, int]:
     """Cycle-safe BFS returning {symbol_id: min_hop_distance}."""
     distances: dict[str, int] = dict.fromkeys(seeds, 0)
@@ -91,7 +92,185 @@ def _bfs(
                 continue
             distances[nxt] = depth + 1
             queue.append((nxt, depth + 1))
+        if extra_adj:
+            for nxt in extra_adj.get(sid, ()):
+                if not nxt or nxt in distances:
+                    continue
+                distances[nxt] = depth + 1
+                queue.append((nxt, depth + 1))
     return distances
+
+
+def _resolve_symbol_ids_for_name(
+    supergraph: CallSupergraph,
+    rel_path: str,
+    symbol_name: str,
+) -> list[str]:
+    if not rel_path or not symbol_name:
+        return []
+    target = symbol_name.strip()
+    if not target:
+        return []
+    if target in supergraph.symbols:
+        return [target]
+    short = target.split("(", 1)[0].strip().replace("::", ".").rsplit(".", 1)[-1]
+    matches: list[str] = []
+    for sid in supergraph.by_file.get(rel_path, ()):
+        sym = supergraph.symbols.get(sid)
+        if sym is None:
+            continue
+        if sym.name == target or sym.name == short or getattr(sym, "qualified_name", "") == target:
+            matches.append(sid)
+    return sorted(matches)
+
+
+def _extract_chain_graph_extensions(
+    chains: Sequence[Any],
+    supergraph: CallSupergraph,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, list[str]],
+    dict[str, list[str]],
+    dict[str, str],
+    dict[str, set[str]],
+]:
+    """Extract bidirectional v2 dispatch/closure edges and symbol-to-file hints from chains."""
+    chain_dicts: list[dict[str, Any]] = []
+    extra_in: dict[str, set[str]] = {}
+    extra_out: dict[str, set[str]] = {}
+    extra_symbol_files: dict[str, str] = {}
+    chain_symbols_by_idx: dict[str, set[str]] = {}
+
+    def _add_edge(src: str, dst: str) -> None:
+        if not src or not dst or src == dst:
+            return
+        extra_out.setdefault(src, set()).add(dst)
+        extra_in.setdefault(dst, set()).add(src)
+
+    def _record_sym_file(sid: str, raw_file: Any) -> None:
+        if not sid or sid in supergraph.symbols:
+            return
+        rel = _clean_rel_path(raw_file)
+        if rel:
+            extra_symbol_files.setdefault(sid, rel)
+
+    for idx, chain in enumerate(chains):
+        data = _chain_to_dict(chain)
+        if data is None:
+            continue
+        chain_dicts.append(data)
+        chain_syms: set[str] = set()
+
+        for key in ("entrypoint_id", "sink_id", "source_symbol_id", "sink_symbol_id"):
+            val = data.get(key)
+            if isinstance(val, str) and val:
+                chain_syms.add(val)
+
+        if isinstance(data.get("source_symbol_id"), str):
+            _record_sym_file(data["source_symbol_id"], data.get("entrypoint_file"))
+        if isinstance(data.get("sink_symbol_id"), str):
+            _record_sym_file(data["sink_symbol_id"], data.get("sink_file") or data.get("file_path"))
+
+        hop_ids: list[str] = []
+        for hop in data.get("hops") or ():
+            if not isinstance(hop, Mapping):
+                continue
+            sid = hop.get("symbol_id")
+            if isinstance(sid, str) and sid:
+                chain_syms.add(sid)
+                hop_ids.append(sid)
+                _record_sym_file(sid, hop.get("file_path") or hop.get("file"))
+
+        for step_loc in data.get("step_locations") or ():
+            if not isinstance(step_loc, Mapping):
+                continue
+            sid = step_loc.get("symbol_id")
+            if isinstance(sid, str) and sid:
+                chain_syms.add(sid)
+                _record_sym_file(sid, step_loc.get("file_path") or step_loc.get("file"))
+
+        # Traverse interproc_taint v2 virtual-dispatch / DI edges.
+        for dhop in data.get("dispatch_hops") or ():
+            if not isinstance(dhop, Mapping):
+                continue
+            src = dhop.get("src_id") or dhop.get("caller_id")
+            dst = dhop.get("dst_id") or dhop.get("callee_id") or dhop.get("target_id")
+            src_s = str(src).strip() if src else ""
+            dst_s = str(dst).strip() if dst else ""
+            if src_s:
+                chain_syms.add(src_s)
+                _record_sym_file(src_s, dhop.get("src_file") or dhop.get("caller_file") or dhop.get("file_path"))
+            if dst_s:
+                chain_syms.add(dst_s)
+                _record_sym_file(dst_s, dhop.get("dst_file") or dhop.get("callee_file") or dhop.get("target_file") or dhop.get("file_path"))
+            if src_s and dst_s:
+                _add_edge(src_s, dst_s)
+
+        # Traverse interproc_taint v2 closure / callback capture hops.
+        prev_closure_syms: list[str] = []
+        source_sym = str(data.get("source_symbol_id") or data.get("entrypoint_id") or "").strip()
+        sink_sym = str(data.get("sink_symbol_id") or data.get("sink_id") or "").strip()
+        for chop in data.get("closure_hops") or ():
+            if not isinstance(chop, Mapping):
+                continue
+            c_src = str(chop.get("src_id") or "").strip()
+            c_dst = str(chop.get("dst_id") or chop.get("target_id") or "").strip()
+            rel = _clean_rel_path(chop.get("file") or chop.get("file_path"))
+            c_syms: list[str] = []
+            if isinstance(chop.get("symbol_id"), str) and chop["symbol_id"].strip():
+                sym_id = chop["symbol_id"].strip()
+                c_syms.append(sym_id)
+                _record_sym_file(sym_id, rel)
+            enc_name = str(chop.get("enclosing_symbol") or "").strip()
+            if enc_name and rel:
+                resolved = _resolve_symbol_ids_for_name(supergraph, rel, enc_name)
+                if resolved:
+                    c_syms.extend(resolved)
+                elif not c_syms:
+                    line_no = int(chop.get("line") or 0)
+                    synth_id = f"closure:{rel}:{line_no}:{enc_name}"
+                    c_syms.append(synth_id)
+                    _record_sym_file(synth_id, rel)
+            elif rel and not c_syms and not c_src and not c_dst:
+                line_no = int(chop.get("line") or 0)
+                synth_id = f"closure:{rel}:{line_no}"
+                c_syms.append(synth_id)
+                _record_sym_file(synth_id, rel)
+            if c_src:
+                chain_syms.add(c_src)
+                _record_sym_file(c_src, chop.get("src_file") or rel)
+            if c_dst:
+                chain_syms.add(c_dst)
+                _record_sym_file(c_dst, chop.get("dst_file") or chop.get("target_file") or rel)
+            if c_src and c_dst:
+                _add_edge(c_src, c_dst)
+            for c_sid in c_syms:
+                chain_syms.add(c_sid)
+                for p_sid in prev_closure_syms:
+                    _add_edge(p_sid, c_sid)
+                if source_sym:
+                    _add_edge(source_sym, c_sid)
+                if sink_sym:
+                    _add_edge(c_sid, sink_sym)
+            if c_syms:
+                prev_closure_syms = c_syms
+            elif c_src or c_dst:
+                prev_closure_syms = [s for s in (c_dst, c_src) if s][:1]
+
+        # Ensure hop sequence links carry connectivity for v2 chains without supergraph edges.
+        if data.get("dispatch_hops") or data.get("closure_hops"):
+            for left, right in zip(hop_ids, hop_ids[1:]):
+                _add_edge(left, right)
+
+        chain_symbols_by_idx[str(idx)] = chain_syms
+
+    return (
+        chain_dicts,
+        {k: sorted(v) for k, v in extra_in.items()},
+        {k: sorted(v) for k, v in extra_out.items()},
+        extra_symbol_files,
+        chain_symbols_by_idx,
+    )
 
 
 def _chain_to_dict(chain: Any) -> dict[str, Any] | None:
@@ -113,6 +292,7 @@ class ImpactCone:
     unchanged_callee_symbols: list[str]
     total_indexed_files: int
     reduction_ratio: float
+    truncated_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +304,7 @@ class ImpactCone:
             "unchanged_callee_symbols": list(self.unchanged_callee_symbols),
             "total_indexed_files": self.total_indexed_files,
             "reduction_ratio": self.reduction_ratio,
+            "truncated_count": self.truncated_count,
         }
 
 
@@ -134,7 +315,7 @@ def compute_impact_cone(
     total_indexed_files: int | None = None,
     chains: Sequence[Any] = (),
     max_hops: int = 8,
-    max_files: int = 120,
+    max_files: int = 500,
 ) -> ImpactCone:
     """Compute bidirectional caller/callee impact cone from a diff scope."""
     diff_base = str(getattr(diff_scope, "diff_base", "") or "")
@@ -153,10 +334,14 @@ def compute_impact_cone(
     for rel in changed_files:
         changed_symbol_ids.update(_symbols_for_file(supergraph, rel, lines_by_file.get(rel, [])))
 
+    chain_dicts, extra_in, extra_out, extra_symbol_files, chain_symbols_by_idx = (
+        _extract_chain_graph_extensions(chains, supergraph)
+    )
+
     seeds = sorted(changed_symbol_ids)
     hop_limit = max(0, int(max_hops))
-    caller_dists = _bfs(seeds, supergraph.in_edges, "src_id", hop_limit)
-    callee_dists = _bfs(seeds, supergraph.out_edges, "dst_id", hop_limit)
+    caller_dists = _bfs(seeds, supergraph.in_edges, "src_id", hop_limit, extra_in)
+    callee_dists = _bfs(seeds, supergraph.out_edges, "dst_id", hop_limit, extra_out)
 
     impacted_symbol_ids = set(caller_dists) | set(callee_dists)
     unchanged_callee_symbols = sorted(sid for sid in callee_dists if sid not in changed_symbol_ids)
@@ -164,9 +349,8 @@ def compute_impact_cone(
     file_dist: dict[str, int] = dict.fromkeys(changed_files, 0)
     for sid in impacted_symbol_ids:
         sym = supergraph.symbols.get(sid)
-        if sym is None:
-            continue
-        rel = _clean_rel_path(sym.file_path)
+        raw_rel = sym.file_path if sym is not None else extra_symbol_files.get(sid)
+        rel = _clean_rel_path(raw_rel)
         if not rel:
             continue
         dist = min(
@@ -178,22 +362,13 @@ def compute_impact_cone(
             file_dist[rel] = dist
 
     ordered_files = sorted(file_dist, key=lambda f: (file_dist[f], f))
-    impacted_files = ordered_files[: max(0, int(max_files))]
+    limit = max(0, int(max_files))
+    impacted_files = ordered_files[:limit]
+    truncated_count = max(0, len(ordered_files) - len(impacted_files))
 
     impacted_chains: list[dict[str, Any]] = []
-    for chain in chains:
-        data = _chain_to_dict(chain)
-        if data is None:
-            continue
-        chain_syms: set[str] = set()
-        for key in ("entrypoint_id", "sink_id"):
-            val = data.get(key)
-            if isinstance(val, str) and val:
-                chain_syms.add(val)
-        for hop in data.get("hops") or ():
-            if isinstance(hop, dict) and isinstance(hop.get("symbol_id"), str):
-                chain_syms.add(hop["symbol_id"])
-        if chain_syms & impacted_symbol_ids:
+    for idx, data in enumerate(chain_dicts):
+        if chain_symbols_by_idx.get(str(idx), set()) & impacted_symbol_ids:
             impacted_chains.append(data)
 
     if total_indexed_files is None:
@@ -201,6 +376,7 @@ def compute_impact_cone(
             rel for sym in supergraph.symbols.values() if (rel := _clean_rel_path(sym.file_path))
         }
         indexed_pool.update(rel for raw in supergraph.by_file if (rel := _clean_rel_path(raw)))
+        indexed_pool.update(extra_symbol_files.values())
         indexed_pool.update(changed_files)
         total_files = len(indexed_pool)
     else:
@@ -218,6 +394,7 @@ def compute_impact_cone(
         unchanged_callee_symbols=unchanged_callee_symbols,
         total_indexed_files=total_files,
         reduction_ratio=reduction_ratio,
+        truncated_count=truncated_count,
     )
 
 

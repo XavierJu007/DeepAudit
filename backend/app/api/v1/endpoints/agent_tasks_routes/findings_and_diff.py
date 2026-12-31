@@ -13,7 +13,7 @@ from sqlalchemy import Select, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.core.permissions import ProjectPermission
+from app.core.permissions import ProjectPermission, require_project_permission
 from app.db.session import async_session_factory, get_db
 from app.models.agent_task import (
     AgentFinding,
@@ -25,6 +25,7 @@ from app.models.agent_task import (
 )
 from app.models.finding_review import FindingReview
 from app.models.user import User
+from app.models.v31_intelligence import AuditRegressionSnapshot
 from app.services.audit_engine.agents.prompts import normalize_output_language
 from app.services.audit_engine.persistence import _load_user_config_bundle
 from app.services.audit_engine.project_security_memory import (
@@ -303,3 +304,150 @@ async def get_agent_task_diff(task_id: str, baseline_task_id: str | None=None, d
     impact_cone = task.repo_stats.get('impact_cone') if isinstance(task.repo_stats, dict) and isinstance(task.repo_stats.get('impact_cone'), dict) else None
     diff_result['baseline_diff'] = compare_findings_to_baseline(current_norm, baseline_norm, impact_cone=impact_cone)
     return diff_result
+
+
+def _safe_json_obj(raw: str | None) -> dict[str, Any]:
+    import json
+
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+async def list_project_regressions(
+    project_id: str,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """List persisted regression snapshots for a project ordered newest first."""
+    await _at_attr('require_project_permission', require_project_permission)(
+        db,
+        project_id,
+        current_user,
+        _at_attr('ProjectPermission', ProjectPermission).VIEW,
+        detail='无权访问此项目',
+    )
+    total_stmt = (
+        select(func.count())
+        .select_from(AuditRegressionSnapshot)
+        .where(AuditRegressionSnapshot.project_id == project_id)
+    )
+    total = int((await db.execute(total_stmt)).scalar() or 0)
+    rows_stmt = (
+        select(AuditRegressionSnapshot)
+        .where(AuditRegressionSnapshot.project_id == project_id)
+        .order_by(AuditRegressionSnapshot.created_at.desc(), AuditRegressionSnapshot.id.desc())
+        .offset(skip)
+        .limit(limit)
+    )
+    rows = (await db.execute(rows_stmt)).scalars().all()
+    items = [
+        {
+            "id": str(row.id),
+            "base_task_id": str(row.base_task_id),
+            "target_task_id": str(row.target_task_id),
+            "new_count": int(row.new_count or 0),
+            "fixed_count": int(row.fixed_count or 0),
+            "persisted_count": int(row.persisted_count or 0),
+            "reopened_count": int(row.reopened_count or 0),
+            "verified_patch_count": int(row.verified_patch_count or 0),
+            "summary": _safe_json_obj(row.summary_json),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
+    return {"project_id": project_id, "items": items, "total": total}
+
+
+async def compare_agent_tasks(
+    task_id: str,
+    baseline_task_id: str,
+    persist: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Compare target task findings against a baseline task and persist regression snapshot."""
+    task, _ = await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user)
+    baseline_task = await db.get(AgentTask, baseline_task_id)
+    if baseline_task is None or baseline_task.project_id != task.project_id:
+        raise HTTPException(status_code=404, detail='基线任务不存在')
+
+    base_rows = (
+        await db.execute(select(AgentFinding).where(AgentFinding.task_id == baseline_task.id))
+    ).scalars().all()
+    target_rows = (
+        await db.execute(select(AgentFinding).where(AgentFinding.task_id == task.id))
+    ).scalars().all()
+
+    prior_fixed_fps: set[str] = set()
+    try:
+        prior_snaps = (
+            await db.execute(
+                select(AuditRegressionSnapshot.diff_payload_json).where(
+                    AuditRegressionSnapshot.project_id == task.project_id,
+                    AuditRegressionSnapshot.target_task_id == baseline_task.id,
+                )
+            )
+        ).scalars().all()
+        for raw_payload in prior_snaps:
+            parsed_payload = _safe_json_obj(raw_payload)
+            for item in parsed_payload.get("fixed") or ():
+                if isinstance(item, Mapping) and item.get("fingerprint"):
+                    prior_fixed_fps.add(str(item["fingerprint"]))
+    except Exception:
+        prior_fixed_fps = set()
+
+    repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else {}
+    impact_cone = (
+        repo_stats.get("impact_cone")
+        if isinstance(repo_stats.get("impact_cone"), dict)
+        else None
+    )
+    inc_summary = (
+        repo_stats.get("incremental_summary")
+        if isinstance(repo_stats.get("incremental_summary"), dict)
+        else {}
+    )
+    reused_slices = int(inc_summary.get("reusable_slices") or repo_stats.get("slices_skipped_memory") or 0)
+    impacted_slices = int(inc_summary.get("impacted_slices") or 0)
+
+    from app.services.audit_engine.incremental_audit import (
+        compare_task_findings_regression,
+        persist_regression_snapshot,
+    )
+
+    result = compare_task_findings_regression(
+        base_rows,
+        target_rows,
+        project_id=task.project_id,
+        base_task_id=baseline_task.id,
+        target_task_id=task.id,
+        impact_cone=impact_cone,
+        prior_fixed_fingerprints=prior_fixed_fps,
+        reused_slices=reused_slices,
+        impacted_slices=impacted_slices,
+    )
+    if persist:
+        try:
+            snap = await persist_regression_snapshot(
+                db,
+                project_id=task.project_id,
+                base_task_id=baseline_task.id,
+                target_task_id=task.id,
+                diff_result=result,
+            )
+            result["snapshot_id"] = str(snap.id)
+        except Exception as exc:
+            logger.warning("Non-fatal regression snapshot persist failure: %s", redact_secrets(str(exc)))
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            result["snapshot_id"] = None
+    return result

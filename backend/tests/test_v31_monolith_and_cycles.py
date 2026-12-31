@@ -22,6 +22,7 @@ _ENDPOINTS_ROOT = _BACKEND_APP / "api" / "v1" / "endpoints"
 _EXPECTED_AGENT_TASK_ROUTES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("/", ("POST",), "create_agent_task"),
     ("/", ("GET",), "list_agent_tasks"),
+    ("/projects/{project_id}/regressions", ("GET",), "list_project_regressions"),
     ("/{task_id}", ("GET",), "get_agent_task"),
     ("/{task_id}/start", ("POST",), "start_agent_task"),
     ("/{task_id}/resume", ("POST",), "resume_agent_task"),
@@ -53,6 +54,7 @@ _EXPECTED_AGENT_TASK_ROUTES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("/{task_id}/checkpoints", ("GET",), "list_agent_checkpoints"),
     ("/{task_id}/checkpoints/{checkpoint_id}", ("GET",), "get_agent_checkpoint"),
     ("/{task_id}/diff", ("GET",), "get_agent_task_diff"),
+    ("/{task_id}/compare/{baseline_task_id}", ("GET",), "compare_agent_tasks"),
     ("/{task_id}/export/sarif", ("GET",), "export_agent_task_sarif"),
     ("/{task_id}/export", ("GET",), "generate_audit_report"),
     ("/{task_id}/report", ("GET",), "generate_audit_report"),
@@ -415,6 +417,9 @@ def test_agent_tasks_router_exact_route_order_parity() -> None:
     assert actual == _EXPECTED_AGENT_TASK_ROUTES
 
     index_of = {(p, m): i for i, (p, m, _n) in enumerate(actual)}
+    assert index_of[("/projects/{project_id}/regressions", ("GET",))] < index_of[
+        ("/{task_id}", ("GET",))
+    ]
     assert index_of[("/{task_id}/findings/localize", ("POST",))] < index_of[
         ("/{task_id}/findings/{finding_id}", ("GET",))
     ]
