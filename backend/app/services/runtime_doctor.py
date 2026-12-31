@@ -30,6 +30,9 @@ _PROFILE_FEATURES: dict[SandboxProfile, str] = {
     SandboxProfile.JVM_GO: "Java, Kotlin and Go LSP tools",
     SandboxProfile.NATIVE: "native-language LSP tools",
     SandboxProfile.DEEP: "deep analysis tools (Joern; add --with-codeql for CodeQL)",
+    SandboxProfile.BROWSER: (
+        "headless Chromium (Playwright) for live DOM/XSS/postMessage/CSRF verification"
+    ),
 }
 
 _DOCKER_TIMEOUT_SECONDS = 5
@@ -93,6 +96,8 @@ def _sanitize_text(text: str, *extra_secrets: str | None) -> str:
 
 
 def _published_image_for(profile: SandboxProfile) -> str | None:
+    if profile is SandboxProfile.BROWSER:
+        return None
     base = SandboxProfile.BASE.image
     if base == "deepaudit/sandbox-base:latest":
         base = "ghcr.io/lintsinghua/deepaudit-sandbox:latest"

@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<EOF
-Usage: ${0##*/} [base|jvm-go|native|deep|builder|all|legacy] [options]
+Usage: ${0##*/} [base|jvm-go|native|deep|builder|browser|all|legacy] [options]
 
   base          Build deepaudit/sandbox-base:latest (default).
   jvm-go        Build the Java and Go tools.
@@ -14,6 +14,8 @@ Usage: ${0##*/} [base|jvm-go|native|deep|builder|all|legacy] [options]
   builder       Build shadowlens/sandbox-builder:latest (build-stage ONLY: adds
                 npm and gcc/libc6-dev on top of jvm-go; NEVER used for
                 --internal runtime containers).
+  browser       Build deepaudit/sandbox-browser:latest (headless Chromium /
+                Playwright verifier for isolated internal-network checks).
   all           Build base and all three runtime extensions.
   legacy        Build the original Dockerfile as deepaudit/sandbox:latest.
 
@@ -48,7 +50,7 @@ node_base=
 alpine_base=
 while (( $# )); do
     case "$1" in
-        base|jvm-go|native|deep|builder|all|legacy)
+        base|jvm-go|native|deep|builder|browser|all|legacy)
             [[ -z $profile ]] || fail "Choose one profile."
             profile=$1 ;;
         --tag-legacy) tag_legacy=true ;;
@@ -144,6 +146,12 @@ build_profile() {
             run_args+=(--user 65534:65534 -e HOME=/tmp)
             check='python3 --version; python3 -m pip --version; node --version; npm --version; go version; gcc --version | head -n 1; cc --version | head -n 1'
             ;;
+        browser)
+            if [[ -n $python_base ]]; then
+                args+=(--build-arg "PYTHON_BASE_IMAGE=$python_base")
+            fi
+            check='python3 -c "import pathlib, py_compile; py_compile.compile(\"/opt/shadowlens/browser_probe.py\", doraise=True); from playwright.sync_api import sync_playwright; pw = sync_playwright().start(); exe = pathlib.Path(pw.chromium.executable_path); pw.stop(); assert exe.is_file(), exe"'
+            ;;
     esac
     DOCKER_BUILDKIT=1 docker build "${args[@]}" -f "$SCRIPT_DIR/$dockerfile" -t "$image" "$SCRIPT_DIR"
     for target in "${targets[@]}"; do
@@ -157,7 +165,7 @@ case "$profile" in
             build_profile "$name"
         done
         ;;
-    base|legacy) build_profile "$profile" ;;
+    base|browser|legacy) build_profile "$profile" ;;
     builder)
         for target in "${targets[@]}"; do
             if ! docker image inspect --platform "$target" deepaudit/sandbox-jvm-go:latest >/dev/null 2>&1; then

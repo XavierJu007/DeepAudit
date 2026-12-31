@@ -11,6 +11,7 @@ class SandboxProfile(StrEnum):
     JVM_GO = "jvm-go"
     NATIVE = "native"
     DEEP = "deep"
+    BROWSER = "browser"
 
     @property
     def image(self) -> str:

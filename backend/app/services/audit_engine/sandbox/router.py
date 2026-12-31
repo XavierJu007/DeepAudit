@@ -36,7 +36,9 @@ class SandboxImageRouter:
 
     def route(self, languages: list[str], engine_mode: str = "standard") -> SandboxImageSelection:
         names = {name.strip().casefold() for name in languages}
-        if engine_mode in ("deep_joern", "deep_codeql"):
+        if engine_mode == "browser":
+            profile, features = SandboxProfile.BROWSER, "headless Chromium browser verification"
+        elif engine_mode in ("deep_joern", "deep_codeql"):
             profile, features = SandboxProfile.DEEP, "deep analysis tools"
         elif names & {"java", "kotlin", "go", "golang"}:
             profile, features = SandboxProfile.JVM_GO, "Java, Kotlin and Go LSP tools"
@@ -53,7 +55,8 @@ class SandboxImageRouter:
         repository, _, tag = base.rpartition(":")
         published = None
         if (
-            engine_mode != "deep_codeql"
+            profile is not SandboxProfile.BROWSER
+            and engine_mode != "deep_codeql"
             and repository.endswith("/deepaudit-sandbox")
             and "@" not in base
         ):

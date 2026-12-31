@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+ARG PYTHON_BASE_IMAGE=python:3.12-slim-bookworm
+FROM ${PYTHON_BASE_IMAGE}
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/home/sandbox
+
+RUN pip install --no-cache-dir playwright \
+    && playwright install --with-deps chromium \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /root/.cache
+
+COPY browser_probe.py /opt/shadowlens/browser_probe.py
+
+RUN groupadd --gid 1000 sandbox \
+    && useradd --uid 1000 --gid sandbox --create-home --shell /bin/bash sandbox \
+    && chmod 0755 /opt/shadowlens/browser_probe.py \
+    && chmod -R a+rX /ms-playwright /opt/shadowlens
+
+USER sandbox
+WORKDIR /opt/shadowlens
+CMD ["python", "/opt/shadowlens/browser_probe.py"]
