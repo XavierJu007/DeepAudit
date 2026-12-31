@@ -143,7 +143,7 @@ try:
     env["GOCACHE"] = "/tmp/go-build"
     env["GOMODCACHE"] = "/tmp/go-mod"
     env["GOPATH"] = "/tmp/go"
-    env["TMPDIR"] = str(workdir)
+    env["TMPDIR"] = "/tmp"
     try:
         proc = subprocess.run(
             [go_bin, "test", "-race", "-v", "./..."],

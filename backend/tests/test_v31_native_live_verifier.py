@@ -510,7 +510,7 @@ def test_live_docker_redos_catastrophic_and_linear_control() -> None:
     assert safe_res.timing_curve["catastrophic"] is False
 
 
-def test_live_docker_go_race_reports_exact_cgo_toolchain_state() -> None:
+def test_live_docker_go_race_data_race_and_mutex_control() -> None:
     assert _image_exists(GO_SANDBOX_IMAGE), f"Missing {GO_SANDBOX_IMAGE}"
 
     go_race_test = r"""
@@ -539,16 +539,60 @@ func TestDataRace(t *testing.T) {
 	}
 }
 """
-    res = verify_go_data_race(go_race_test, timeout_s=30.0)
-    assert res.mode == "go_race"
-    assert res.image == GO_SANDBOX_IMAGE
-    if res.error is not None:
-        # deepaudit/sandbox-jvm-go:latest currently ships Go with CGO_ENABLED=0 and no gcc/clang.
-        assert "cgo_compiler_missing" in res.error, res.to_dict()
-        assert res.verified is False
-        assert res.tier == NOT_VERIFIED
-    else:
-        assert res.verified is True, res.to_dict()
-        assert res.tier == TIER_A_LIVE_VERIFIED
-        assert res.sanitizer == "go_race"
-        assert res.error_type == "data-race"
+    vuln_res = verify_go_data_race(go_race_test, timeout_s=30.0)
+    assert vuln_res.mode == "go_race"
+    assert vuln_res.image == GO_SANDBOX_IMAGE
+    assert vuln_res.error is None, vuln_res.to_dict()
+    assert vuln_res.verified is True, vuln_res.to_dict()
+    assert vuln_res.tier == TIER_A_LIVE_VERIFIED
+    assert vuln_res.sanitizer == "go_race"
+    assert vuln_res.error_type == "data-race"
+    assert len(vuln_res.crash_frames) > 0, vuln_res.to_dict()
+    assert any("WARNING: DATA RACE" in frame for frame in vuln_res.crash_frames)
+    combined_preview = f"{vuln_res.stdout_preview}\n{vuln_res.stderr_preview}"
+    assert combined_preview.strip()
+    assert "WARNING: DATA RACE" in combined_preview
+
+    go_safe_test = r"""
+package racecheck
+
+import (
+	"sync"
+	"testing"
+)
+
+func TestDataRaceSafe(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		counter int
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		mu.Lock()
+		counter++
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		mu.Lock()
+		counter++
+		mu.Unlock()
+	}()
+	wg.Wait()
+	if counter != 2 {
+		t.Fatalf("unexpected %d", counter)
+	}
+}
+"""
+    safe_res = verify_go_data_race(go_safe_test, timeout_s=30.0)
+    assert safe_res.mode == "go_race"
+    assert safe_res.image == GO_SANDBOX_IMAGE
+    assert safe_res.error is None, safe_res.to_dict()
+    assert safe_res.verified is False, safe_res.to_dict()
+    assert safe_res.tier == NOT_VERIFIED
+    assert safe_res.sanitizer is None
+    assert safe_res.error_type is None
+    assert safe_res.crash_frames == []
+    assert "PASS" in safe_res.stdout_preview, safe_res.to_dict()
