@@ -5,11 +5,24 @@ ARG TARGETARCH
 USER root
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clangd cppcheck flawfinder \
+    && apt-get install -y --no-install-recommends \
+        clang \
+        clangd \
+        gcc \
+        g++ \
+        libc6-dev \
+        libclang-rt-dev \
+        libasan8 \
+        libubsan1 \
+        cppcheck \
+        flawfinder \
+        rustc \
+        cargo \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # The standalone upstream Linux binaries use glibc from the base image.
+# Debian bookworm does not package rust-analyzer, so fetch the pinned release.
 RUN <<'SH'
 set -eu
 case "$TARGETARCH" in
@@ -23,6 +36,11 @@ gzip -dc /tmp/rust-analyzer.gz > /usr/local/bin/rust-analyzer
 chmod 0755 /usr/local/bin/rust-analyzer
 rm /tmp/rust-analyzer.gz
 SH
+
+COPY native_probe.py /opt/shadowlens/native_probe.py
+RUN chown root:root /opt/shadowlens /opt/shadowlens/native_probe.py \
+    && chmod 0755 /opt/shadowlens \
+    && chmod 0644 /opt/shadowlens/native_probe.py
 
 USER sandbox
 WORKDIR /workspace

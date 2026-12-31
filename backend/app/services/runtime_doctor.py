@@ -28,7 +28,9 @@ CLI_TOOLS: tuple[str, ...] = ("semgrep", "codeql", "joern", "bandit", "gitleaks"
 _PROFILE_FEATURES: dict[SandboxProfile, str] = {
     SandboxProfile.BASE: "Python, Node.js, Semgrep, Bandit, Gitleaks, ast-grep",
     SandboxProfile.JVM_GO: "Java, Kotlin and Go LSP tools",
-    SandboxProfile.NATIVE: "native-language LSP tools",
+    SandboxProfile.NATIVE: (
+        "clang ASan/UBSan + cppcheck + flawfinder + rustc + native_probe.py"
+    ),
     SandboxProfile.DEEP: "deep analysis tools (Joern; add --with-codeql for CodeQL)",
     SandboxProfile.BROWSER: (
         "headless Chromium (Playwright) for live DOM/XSS/postMessage/CSRF verification"

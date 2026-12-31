@@ -78,6 +78,9 @@ docs = [
     "mkdocstrings[python]>=0.23.0",
 ]
 
+# Symbolic execution / constraint solving
+symbolic = ["z3-solver>=4.13.0"]
+
 [project.urls]
 Homepage = "https://github.com/lintsinghua/DeepAudit"
 Documentation = "https://github.com/lintsinghua/DeepAudit/tree/master/docs"

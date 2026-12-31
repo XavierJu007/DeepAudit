@@ -133,7 +133,8 @@ build_profile() {
         jvm-go)
             check='java -version; go version; gopls version; gosec -version; jdtls --help >/dev/null' ;;
         native)
-            check='clangd --version; cppcheck --version; flawfinder --version; rust-analyzer --version' ;;
+            run_args+=(--read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges)
+            check='python3 -c "import ast, pathlib; ast.parse(pathlib.Path(\"/opt/shadowlens/native_probe.py\").read_text(encoding=\"utf-8\"))"; clang --version | head -n 1; clangd --version | head -n 1; cppcheck --version; flawfinder --version; rustc --version; rust-analyzer --version; wd=$(mktemp -d /tmp/sl_asan_chk.XXXXXX); trap "rm -rf \"$wd\"" EXIT; printf "%s\n" "#include <string.h>" "int main(int argc, char **argv){char b[4]; strcpy(b, argc > 1 ? argv[1] : \"ABCDEFGH\"); return b[0];}" > "$wd/t.c"; clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -o "$wd/t" "$wd/t.c"; if ASAN_OPTIONS=detect_leaks=0:abort_on_error=0:exitcode=77 "$wd/t" "ABCDEFGH" 2>"$wd/err"; then echo "ASan smoke test unexpectedly succeeded" >&2; exit 1; else rc=$?; test "$rc" -eq 77; grep -q "stack-buffer-overflow" "$wd/err"; echo "ASan smoke OK (rc=$rc)"; fi' ;;
         deep)
             check='getent hosts "$(hostname)" >/dev/null; java -version; joern --help; joern-parse --help'
             if [[ $with_codeql == true ]]; then
