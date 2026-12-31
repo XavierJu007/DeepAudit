@@ -834,6 +834,42 @@ class ProjectSecurityMemory:
         pid = _validate_safe_project_id(project_id)
         return self.list_project_triage_memories(pid, verdict=verdict, limit=limit)
 
+    def count_triage_memory(
+        self,
+        project_id: str,
+        *,
+        verdict: str | None = None,
+    ) -> int:
+        """Validate project_id and return the true SQL COUNT(*) of triage memories."""
+        pid = _validate_safe_project_id(project_id)
+        norm_verdict = _normalize_triage_verdict(verdict) if verdict is not None else None
+        with self._lock:
+            if not self._db_path.is_file():
+                return 0
+            try:
+                with closing(self._connect_ro()) as conn:
+                    if norm_verdict is not None:
+                        row = conn.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM triage_memories
+                            WHERE project_id = ? AND verdict = ?
+                            """,
+                            (pid, norm_verdict),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM triage_memories
+                            WHERE project_id = ?
+                            """,
+                            (pid,),
+                        ).fetchone()
+            except sqlite3.OperationalError:
+                return 0
+        return int(row[0] or 0) if row else 0
+
     def delete_triage_memory_entry(
         self,
         project_id: str,
@@ -1166,6 +1202,17 @@ def list_triage_memory(
     return store.list_triage_memory(project_id, verdict=verdict, limit=limit)
 
 
+def count_triage_memory(
+    project_id: str,
+    *,
+    verdict: str | None = None,
+    memory: ProjectSecurityMemory | None = None,
+) -> int:
+    """Return total persisted triage memory count for a validated project_id."""
+    store = memory if memory is not None else ProjectSecurityMemory()
+    return store.count_triage_memory(project_id, verdict=verdict)
+
+
 def delete_triage_memory_entry(
     project_id: str,
     entry_id: int | str,
@@ -1181,6 +1228,7 @@ __all__ = [
     "DEFAULT_CORE_VERSION",
     "ProjectSecurityMemory",
     "_default_db_path",
+    "count_triage_memory",
     "delete_triage_memory_entry",
     "list_triage_memory",
 ]

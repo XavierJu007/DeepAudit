@@ -273,8 +273,15 @@ def _prepare_active_findings(
     return active, suppressed
 
 
-def evaluate_pr_gate(findings: Iterable[Any], *, fail_on: str = "high") -> dict[str, Any]:
+def evaluate_pr_gate(
+    findings: Iterable[Any],
+    *,
+    fail_on: str = "high",
+    max_count: int = 0,
+) -> dict[str, Any]:
     """Evaluate active findings against a severity gate threshold ('critical'|'high'|'medium'|'low'|'info'|'none')."""
+    if isinstance(max_count, bool) or not isinstance(max_count, int) or max_count < 0:
+        raise ValueError("max_count must be an integer >= 0.")
     norm_fail_on, threshold_severities = _parse_gate_severities(fail_on)
     active, suppressed_count = _prepare_active_findings(findings)
     counts = dict.fromkeys(SEVERITIES, 0)
@@ -283,11 +290,12 @@ def evaluate_pr_gate(findings: Iterable[Any], *, fail_on: str = "high") -> dict[
 
     threshold_set = set(threshold_severities)
     blocking_count = sum(1 for item in active if item["severity"] in threshold_set)
-    passed = blocking_count == 0
+    passed = blocking_count <= max_count
     return {
         "passed": passed,
         "verdict": "PASS" if passed else "FAIL",
         "fail_on": norm_fail_on,
+        "max_count": max_count,
         "threshold_severities": threshold_severities,
         "evaluated_count": len(active),
         "suppressed_count": suppressed_count,
@@ -352,10 +360,11 @@ def render_pr_markdown(
     head_ref: str | None = None,
     changed_files: Sequence[str] | Set[str] | int | None = None,
     fail_on: str = "high",
+    max_count: int = 0,
 ) -> str:
     """Render deterministic, secret-redacted PR review Markdown with gate verdict, badges, diffs, and curl PoCs."""
     raw_findings = list(findings)
-    gate = evaluate_pr_gate(raw_findings, fail_on=fail_on)
+    gate = evaluate_pr_gate(raw_findings, fail_on=fail_on, max_count=max_count)
     active, _ = _prepare_active_findings(raw_findings, patch_verification)
 
     if isinstance(changed_files, int) and not isinstance(changed_files, bool):
@@ -375,7 +384,10 @@ def render_pr_markdown(
         "<!-- shadowlens-pr-audit-bot -->",
         f"## ShadowLens PR Audit: {gate['verdict']}",
         "",
-        f"- **Gate**: `{gate['verdict']}` (fail on `{gate['fail_on']}`, blocking: `{gate['blocking_count']}`)",
+        (
+            f"- **Gate**: `{gate['verdict']}` (fail on `{gate['fail_on']}`, "
+            f"blocking: `{gate['blocking_count']}`, max: `{gate['max_count']}`)"
+        ),
         f"- **Changed Files**: `{changed_count}`",
         f"- **Evaluated Findings**: `{gate['evaluated_count']}` (suppressed: `{gate['suppressed_count']}`)",
     ]

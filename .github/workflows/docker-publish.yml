@@ -68,6 +68,16 @@ jobs:
             BUILD_BACKEND="true"
             BUILD_SANDBOX="true"
           fi
+          case "$TAG" in
+            *$'\n'*|*$'\r'*)
+              echo "Invalid Docker tag: must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" >&2
+              exit 1
+              ;;
+          esac
+          if ! LC_ALL=C grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$' <<<"$TAG"; then
+            echo "Invalid Docker tag: must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" >&2
+            exit 1
+          fi
           {
             echo "owner=$OWNER"
             echo "tag=$TAG"

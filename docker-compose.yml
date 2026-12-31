@@ -17,6 +17,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
     environment:
       - POSTGRES_USER=postgres
+      # Local-dev default only; override POSTGRES_PASSWORD in .env/env or use docker-compose.prod*.yml for production.
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
       - POSTGRES_DB=deepaudit
     ports:
@@ -45,11 +46,12 @@ services:
       - backend_uploads:/app/uploads
       - /var/run/docker.sock:/var/run/docker.sock # 沙箱执行必须
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - path: ./backend/.env
         required: false
     environment:
+      # Local-dev defaults only; override SECRET_KEY, POSTGRES_PASSWORD, and REDIS_PASSWORD in backend/.env or use docker-compose.prod*.yml for production.
       - SECRET_KEY=${SECRET_KEY:-shadowlens-local-dev-change-me-32bytes}
       - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/deepaudit
       - REDIS_URL=redis://redis:6379/0
@@ -122,6 +124,7 @@ services:
   # Redis (Agent 任务队列 - 必须)
   redis:
     image: redis:7-alpine
+    # Local-dev default only; override REDIS_PASSWORD in .env/env or use docker-compose.prod*.yml for production.
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-}"]
     environment:
       REDISCLI_AUTH: "${REDIS_PASSWORD:-}"
