@@ -142,6 +142,10 @@ from app.services.fp_memory_service import annotate_findings_with_fp_memory, bui
 from app.services.git_ssh_service import GitSSHOperations, run_git_clone
 from app.services.llm import LLMService
 from app.services.llm.types import trusted_model_endpoint, validate_model_name
+from app.services.nornelle_stream_hub import (
+    nornelle_stream_hub,
+    publish_nornelle_event_sync_or_async,
+)
 from app.services.sarif_export import export_task_sarif
 from app.services.suppression_store import (
     VALID_SUPPRESSION_STATUSES,
@@ -610,6 +614,15 @@ class FindingUpdateRequest(BaseModel):
     apply_to_project_baseline: bool = False
     suppression_reason: str | None = Field(default=None, max_length=1000)
     suppression_expires_at: str | None = Field(default=None, max_length=64)
+    external_source: str | None = Field(default=None, max_length=64)
+    verification_tier: (
+        Literal["unverified", "tier_c_static", "tier_b_script", "tier_a_live_verified"] | None
+    ) = None
+    poc_code: str | None = Field(default=None, max_length=32000)
+    poc_output: str | None = Field(default=None, max_length=32000)
+    verifypack_id: str | None = Field(default=None, max_length=128)
+    verifypack_summary: str | None = Field(default=None, max_length=2000)
+    trigger_patch_verify: bool = False
 
 
 class VerifyPatchRequest(BaseModel):
@@ -1535,7 +1548,9 @@ async def start_agent_task(
         raise HTTPException(
             status_code=400, detail="历史 v1 审计任务为只读记录，请新建 v2 审计任务"
         )
-    if task_id in _running_asyncio_tasks and not _running_asyncio_tasks[task_id].done():
+    if (task_id in _running_asyncio_tasks and not _running_asyncio_tasks[task_id].done()) or (
+        task.status in {AgentTaskStatus.RUNNING, AgentTaskStatus.INITIALIZING}
+    ):
         return {"message": "任务已在运行中", "task_id": task_id}
     if task.status != AgentTaskStatus.PENDING:
         raise HTTPException(status_code=400, detail=f"当前状态无法启动: {task.status}")
@@ -2092,6 +2107,7 @@ async def update_agent_finding(
     task_id: str,
     finding_id: str,
     body: FindingUpdateRequest,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> AgentFindingResponse:
@@ -2106,10 +2122,36 @@ async def update_agent_finding(
 
     previous_status = finding.status
     finding.status = body.status
+    ext_source = (
+        (_clean_triage_text(body.external_source, max_len=64).lower() or None)
+        if body.external_source
+        else None
+    )
     if body.status in {FindingStatus.CONFIRMED, FindingStatus.VERIFIED}:
         finding.is_verified = True
         if finding.verified_at is None:
             finding.verified_at = datetime.now(UTC)
+        if body.verification_tier == VerificationTier.TIER_A_LIVE_VERIFIED or (
+            ext_source == "nornelle" and body.verification_tier is None
+        ):
+            finding.verification_tier = VerificationTier.TIER_A_LIVE_VERIFIED
+            meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+            meta["verification_status"] = "live_confirmed"
+            finding.finding_metadata = meta
+            vr = (
+                dict(finding.verification_result)
+                if isinstance(finding.verification_result, dict)
+                else {}
+            )
+            vr["verification_status"] = "live_confirmed"
+            finding.verification_result = vr
+        elif body.verification_tier is not None:
+            finding.verification_tier = body.verification_tier
+        if body.poc_code and body.poc_code.strip():
+            finding.poc_code = redact_secrets(body.poc_code.strip())[:32000]
+            finding.has_poc = True
+        if body.poc_output and body.poc_output.strip():
+            finding.poc_output = redact_secrets(body.poc_output.strip())[:32000]
     elif body.status in {FindingStatus.FALSE_POSITIVE, "rejected_fp"}:
         finding.is_verified = False
 
@@ -2128,6 +2170,26 @@ async def update_agent_finding(
             meta["triage_reason"] = clean_triage_reason
         if clean_triage_note is not None:
             meta["triage_note"] = clean_triage_note
+        finding.finding_metadata = meta
+
+    has_external_meta = bool(
+        ext_source
+        or (body.verifypack_id and body.verifypack_id.strip())
+        or (body.verifypack_summary and body.verifypack_summary.strip())
+    )
+    if has_external_meta:
+        meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+        meta["external_verification"] = {
+            "source": ext_source or "external",
+            "verifypack_id": _clean_triage_text(body.verifypack_id or "", max_len=128) or None,
+            "summary": _clean_triage_text(
+                redact_secrets(body.verifypack_summary or ""), max_len=2000
+            )
+            or None,
+            "verdict": body.status,
+            "verification_tier": finding.verification_tier,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
         finding.finding_metadata = meta
 
     project_id = task.project_id
@@ -2246,6 +2308,34 @@ async def update_agent_finding(
     )
     await db.commit()
     await db.refresh(finding)
+    if has_external_meta:
+        nornelle_stream_hub.record_verifypack_writeback(
+            project_id=project_id,
+            task_id=task_id,
+            finding_id=finding.id,
+            status=finding.status,
+            promoted_tier=finding.verification_tier,
+            external_source=ext_source or "external",
+        )
+    publish_nornelle_event_sync_or_async(
+        project_id,
+        "finding_feedback",
+        {
+            "task_id": task_id,
+            "finding_id": finding.id,
+            "status": finding.status,
+            "verification_tier": finding.verification_tier,
+            "external_source": ext_source,
+        },
+    )
+    if (
+        body.trigger_patch_verify
+        and body.status in {FindingStatus.CONFIRMED, FindingStatus.VERIFIED}
+        and (finding.fix_code or "").strip()
+    ):
+        background_tasks.add_task(
+            _background_verify_finding_patch, task_id, finding.id, current_user.id
+        )
     annotations = await annotate_findings_with_fp_memory(
         db, project_id, [finding], current_tree_hash=tree_hash
     )
@@ -2458,6 +2548,100 @@ async def blind_reproduce_agent_finding(
     )
 
 
+def _apply_patch_verification_outcome(finding: AgentFinding, outcome_dict: dict[str, Any]) -> None:
+    meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+    meta["patch_verification"] = outcome_dict
+    patch_status = str(outcome_dict.get("patch_status") or "").strip()
+    if patch_status:
+        meta["patch_status"] = patch_status
+    patch_summary = outcome_dict.get("summary_excerpt")
+    if isinstance(patch_summary, str) and patch_summary.strip():
+        meta["patch_summary"] = patch_summary.strip()
+    meta["patch_repaired"] = bool(outcome_dict.get("repaired", False))
+    applied_diff_sha256 = outcome_dict.get("applied_diff_sha256")
+    if isinstance(applied_diff_sha256, str) and applied_diff_sha256.strip():
+        meta["applied_diff_sha256"] = applied_diff_sha256.strip()
+    finding.finding_metadata = meta
+    vr = dict(finding.verification_result) if isinstance(finding.verification_result, dict) else {}
+    vr["patch_verification"] = outcome_dict
+    finding.verification_result = vr
+
+
+async def _background_verify_finding_patch(task_id: str, finding_id: str, user_id: str) -> None:
+    workspace_id = f"patch-{uuid4().hex[:12]}"
+    try:
+        async with async_session_factory() as db:
+            task = await db.get(AgentTask, task_id)
+            if task is None:
+                return
+            project = await db.get(Project, task.project_id)
+            finding = await db.get(AgentFinding, finding_id)
+            user = await db.get(User, user_id)
+            if (
+                project is None
+                or finding is None
+                or finding.task_id != task_id
+                or user is None
+                or not (finding.fix_code or "").strip()
+            ):
+                return
+            project_id = task.project_id
+            finding_dict = _finding_row_to_dict(finding)
+            project_root = await _stage_task_workspace(project, task, user, workspace_id)
+        outcome = await asyncio.to_thread(
+            verify_single_finding_patch,
+            finding_dict,
+            project_root,
+            test_command=None,
+            timeout_seconds=120,
+        )
+        outcome_dict = outcome.to_dict()
+        async with async_session_factory() as db:
+            task = await db.get(AgentTask, task_id)
+            finding = await db.get(AgentFinding, finding_id)
+            user = await db.get(User, user_id)
+            if task is None or finding is None or finding.task_id != task_id or user is None:
+                return
+            _apply_patch_verification_outcome(finding, outcome_dict)
+            await record_audit_event(
+                db,
+                action="finding.verify_patch",
+                resource_type="agent_finding",
+                resource_id=finding.id,
+                actor=user,
+                status="success",
+                summary=f"补丁验证 {finding.id}: {outcome_dict['patch_status']}",
+                details={
+                    "task_id": task_id,
+                    "project_id": project_id,
+                    "patch_status": outcome_dict["patch_status"],
+                    "tests_passed": outcome_dict["tests_passed"],
+                    "background": True,
+                },
+                commit=False,
+            )
+            await db.commit()
+        publish_nornelle_event_sync_or_async(
+            project_id,
+            "patch_verification_completed",
+            {
+                "task_id": task_id,
+                "finding_id": finding_id,
+                "patch_status": outcome_dict.get("patch_status"),
+                "tests_passed": outcome_dict.get("tests_passed"),
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "Background patch verification failed for task %s finding %s: %s",
+            task_id,
+            finding_id,
+            redact_secrets(str(exc)),
+        )
+    finally:
+        cleanup_workspace(workspace_id)
+
+
 @router.post("/{task_id}/findings/{finding_id}/verify-patch")
 async def verify_agent_finding_patch(
     task_id: str,
@@ -2496,22 +2680,7 @@ async def verify_agent_finding_patch(
         cleanup_workspace(workspace_id)
 
     outcome_dict = outcome.to_dict()
-    meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
-    meta["patch_verification"] = outcome_dict
-    patch_status = str(outcome_dict.get("patch_status") or "").strip()
-    if patch_status:
-        meta["patch_status"] = patch_status
-    patch_summary = outcome_dict.get("summary_excerpt")
-    if isinstance(patch_summary, str) and patch_summary.strip():
-        meta["patch_summary"] = patch_summary.strip()
-    meta["patch_repaired"] = bool(outcome_dict.get("repaired", False))
-    applied_diff_sha256 = outcome_dict.get("applied_diff_sha256")
-    if isinstance(applied_diff_sha256, str) and applied_diff_sha256.strip():
-        meta["applied_diff_sha256"] = applied_diff_sha256.strip()
-    finding.finding_metadata = meta
-    vr = dict(finding.verification_result) if isinstance(finding.verification_result, dict) else {}
-    vr["patch_verification"] = outcome_dict
-    finding.verification_result = vr
+    _apply_patch_verification_outcome(finding, outcome_dict)
 
     await record_audit_event(
         db,

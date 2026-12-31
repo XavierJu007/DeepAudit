@@ -54,6 +54,7 @@ from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.llm.factory import LLMFactory
 from app.services.llm.types import FatalLLMError
 from app.services.masking import resolve_effective_policy
+from app.services.nornelle_stream_hub import publish_nornelle_event_sync_or_async
 from app.services.report_locale import ReportLocale
 from app.services.suppression_store import get_active_suppression_map
 from app.utils.redaction import redact_log_value, redact_secrets
@@ -1086,6 +1087,7 @@ async def sync_pipeline_state(
             .all()
         }
         finding_id_map: dict[str, str] = {}
+        new_finding_events: list[dict[str, Any]] = []
         untitled_fallback = (
             "未命名漏洞发现"
             if is_chinese_output((task.audit_plan or {}).get("output_language"))
@@ -1093,6 +1095,7 @@ async def sync_pipeline_state(
         )
         for cand in snapshot.findings:
             row = existing_findings.get(cand.finding_id)
+            is_new_finding = row is None
             prev_title = row.title if row is not None else None
             prev_description = row.description if row is not None else None
             prev_meta = (
@@ -1342,6 +1345,18 @@ async def sync_pipeline_state(
                 row.verified_at = datetime.now(UTC)
             if row.is_verified and cand.finding_id not in suppressed_candidate_ids:
                 persisted_verified_count += 1
+            if is_new_finding and cand.critic_verdict != CriticVerdict.REJECTED_FP:
+                new_finding_events.append(
+                    {
+                        "task_id": task_id,
+                        "finding_id": row.id,
+                        "title": redact_secrets(row.title or "")[:200],
+                        "severity": row.severity,
+                        "vulnerability_type": row.vulnerability_type,
+                        "file_path": row.file_path,
+                        "verification_tier": row.verification_tier,
+                    }
+                )
             finding_id_map[cand.finding_id] = row.id
 
         # Link triaged signals to persisted finding IDs
@@ -1624,9 +1639,41 @@ async def sync_pipeline_state(
                 },
             )
 
+        terminal_status_event: tuple[str, dict[str, Any]] | None = None
+        if (
+            task.status in {AgentTaskStatus.COMPLETED, AgentTaskStatus.FAILED}
+            and prev_status != task.status
+            and task.project_id
+        ):
+            terminal_status_event = (
+                task.project_id,
+                {
+                    "task_id": task.id,
+                    "task_name": task.name or task.id,
+                    "previous_status": prev_status,
+                    "status": task.status,
+                    "findings_count": len(active_findings),
+                    "critical_count": task.critical_count,
+                    "high_count": task.high_count,
+                    "medium_count": task.medium_count,
+                    "low_count": task.low_count,
+                    "error_message": redact_secrets(task.error_message)[:500]
+                    if task.error_message
+                    else None,
+                },
+            )
+        stream_project_id = task.project_id
         if checkpoint is not None:
             await _add_checkpoint(db, task, checkpoint)
         await db.commit()
+    if stream_project_id:
+        for finding_summary in new_finding_events:
+            publish_nornelle_event_sync_or_async(
+                stream_project_id, "finding_discovered", finding_summary
+            )
+    if terminal_status_event is not None:
+        proj_id, status_payload = terminal_status_event
+        publish_nornelle_event_sync_or_async(proj_id, "task_status_changed", status_payload)
     if alert_dispatch_info is not None:
         proj_id, alert_event, alert_summary = alert_dispatch_info
         await _dispatch_task_alerts_safely(proj_id, alert_summary, event=alert_event)
@@ -2871,6 +2918,23 @@ async def run_v2_task_worker(
             await db.commit()
         if failed_alert_info is not None:
             proj_id, alert_summary = failed_alert_info
+            publish_nornelle_event_sync_or_async(
+                proj_id,
+                "task_status_changed",
+                {
+                    "task_id": task_id,
+                    "task_name": alert_summary["task_name"],
+                    "status": AgentTaskStatus.FAILED,
+                    "findings_count": alert_summary["findings_count"],
+                    "critical_count": alert_summary["critical_count"],
+                    "high_count": alert_summary["high_count"],
+                    "medium_count": alert_summary["medium_count"],
+                    "low_count": alert_summary["low_count"],
+                    "error_message": redact_secrets(alert_summary["error_message"])[:500]
+                    if alert_summary.get("error_message")
+                    else None,
+                },
+            )
             await _dispatch_task_alerts_safely(proj_id, alert_summary, event="audit_failed")
         await bus.publish(
             RuntimeEvent(

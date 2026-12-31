@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import event, func, inspect, or_, select, update
+from starlette.routing import Route
 
 from app.api.v1.api import api_router
 from app.core.config import settings
@@ -24,6 +25,7 @@ from app.services.audit_engine.persistence import (
     worker_presence,
 )
 from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
+from app.services.nornelle_stream_hub import NornelleStreamASGIApp
 from app.services.scanner import record_scan_failure, task_control
 from app.services.schedule_service import tick_due_schedules
 
@@ -400,6 +402,24 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
+app.router.routes.append(
+    Route(
+        f"{settings.API_V1_STR}/stream",
+        endpoint=NornelleStreamASGIApp(transport="ndjson"),
+        methods=["POST"],
+        name="nornelle_stream_ndjson",
+        include_in_schema=False,
+    )
+)
+app.router.routes.append(
+    Route(
+        "/shadowlens.v1.StreamService/LiveStream",
+        endpoint=NornelleStreamASGIApp(transport="grpc"),
+        methods=["POST"],
+        name="nornelle_stream_grpc",
+        include_in_schema=False,
+    )
+)
 
 
 @app.get("/health")

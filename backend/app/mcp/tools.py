@@ -1,4 +1,4 @@
-"""Read-mostly ShadowLens MCP tools (exact allowlist of 15 tools)."""
+"""Read-mostly ShadowLens MCP tools (exact allowlist of 18 tools)."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ from app.models.agent_task import (
     AgentTaskStatus,
     CriticVerdict,
     FindingStatus,
+    VerificationTier,
 )
 from app.models.audit import AuditIssue, AuditTask
 from app.models.finding_review import FindingReview
@@ -63,9 +64,19 @@ from app.services.finding_diff import (
     normalize_rel_path,
     normalize_severity,
 )
+from app.services.nornelle_stream_hub import (
+    nornelle_stream_hub,
+    publish_nornelle_event_sync_or_async,
+)
+from app.services.nornelle_whitebox import (
+    compute_project_diff_cone,
+    compute_project_reverse_slice,
+    export_project_call_graph,
+)
 from app.services.runtime_doctor import collect_runtime_health
 from app.services.zip_storage import open_project_zip
 from app.utils.git_transport import validate_git_url
+from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import repository_token
 
 _VALID_FINDING_KINDS = ("agent_finding", "audit_issue")
@@ -243,6 +254,18 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "to_status": {"type": "string", "minLength": 1, "maxLength": 64},
                 "expected_status": {"type": "string", "minLength": 1, "maxLength": 64},
                 "note": {"type": "string", "maxLength": 2000},
+                "external_source": {"type": "string", "maxLength": 64},
+                "verifypack_id": {"type": "string", "maxLength": 128},
+                "poc_output": {"type": "string", "maxLength": 32000},
+                "verification_tier": {
+                    "type": "string",
+                    "enum": [
+                        "unverified",
+                        "tier_c_static",
+                        "tier_b_script",
+                        "tier_a_live_verified",
+                    ],
+                },
             },
             "required": ["finding_kind", "finding_id", "to_status", "expected_status"],
             "additionalProperties": False,
@@ -424,6 +447,79 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "task_id": {"type": "string", "minLength": 1},
             },
             "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_reverse_slice",
+        "description": (
+            "Compute a deterministic reverse slice (route, handler, guards, sinks, and "
+            "code snippet) for an HTTP request against an authorized project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "request_id": {"type": "string", "maxLength": 128},
+                "method": {"type": "string", "maxLength": 16, "default": "GET"},
+                "path": {"type": "string", "maxLength": 2048, "default": "/"},
+                "status_code": {"type": "integer", "minimum": 0, "maximum": 599, "default": 0},
+                "block_reason": {"type": "string", "maxLength": 500},
+                "waf_matched": {"type": "boolean", "default": False},
+                "param_names": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "maxItems": 64,
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 16, "default": 6},
+                "branch": {"type": "string", "maxLength": 255},
+            },
+            "required": ["project_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_diff_cone",
+        "description": (
+            "Compute the bidirectional impact cone (changed files, impacted symbols, routes, "
+            "and sinks) for a unified diff against an authorized project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "unified_diff": {"type": "string", "minLength": 1},
+                "branch": {"type": "string", "maxLength": 255},
+                "max_reverse_hops": {"type": "integer", "minimum": 0, "maximum": 32, "default": 8},
+                "max_forward_hops": {"type": "integer", "minimum": 0, "maximum": 32, "default": 8},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 16384, "default": 2048},
+            },
+            "required": ["project_id", "unified_diff"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_get_call_graph",
+        "description": (
+            "Export the bounded symbol call graph (symbols, edges, routes, and sinks) for "
+            "an authorized project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1},
+                "branch": {"type": "string", "maxLength": 255},
+                "max_symbols": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 4000},
+                "max_edges": {"type": "integer", "minimum": 1, "maximum": 60000, "default": 12000},
+            },
+            "required": ["project_id"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -1138,6 +1234,19 @@ async def _exec_submit_finding_review(
     to_status = _require_str(args, "to_status", max_len=64)
     expected_status = _require_str(args, "expected_status", max_len=64)
     note = _optional_str(args, "note", max_len=2000)
+    raw_ext_source = _optional_str(args, "external_source", max_len=64)
+    ext_source = raw_ext_source.lower() if raw_ext_source else None
+    verifypack_id = _optional_str(args, "verifypack_id", max_len=128)
+    poc_output = _optional_str(args, "poc_output", max_len=32000)
+    verification_tier = _optional_str(args, "verification_tier", max_len=32)
+    valid_tiers = {
+        VerificationTier.UNVERIFIED,
+        VerificationTier.TIER_C_STATIC,
+        VerificationTier.TIER_B_SCRIPT,
+        VerificationTier.TIER_A_LIVE_VERIFIED,
+    }
+    if verification_tier is not None and verification_tier not in valid_tiers:
+        raise MCPError(INVALID_PARAMS, f"Invalid verification_tier: {verification_tier}")
 
     valid_statuses = (
         _AGENT_FINDING_STATUSES if finding_kind == "agent_finding" else _AUDIT_ISSUE_STATUSES
@@ -1149,6 +1258,8 @@ async def _exec_submit_finding_review(
         )
 
     now = datetime.now(UTC)
+    promoted_tier: str | None = None
+    has_external_meta = bool(ext_source or verifypack_id)
     if finding_kind == "agent_finding":
         row = (
             await db.execute(
@@ -1170,12 +1281,47 @@ async def _exec_submit_finding_review(
             )
 
         update_values: dict[str, Any] = {"status": to_status}
+        promoted_tier = finding.verification_tier or VerificationTier.UNVERIFIED
+        meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
+        meta_dirty = False
         if to_status in {FindingStatus.CONFIRMED, FindingStatus.VERIFIED}:
             update_values["is_verified"] = True
             if finding.verified_at is None:
                 update_values["verified_at"] = now
+            if verification_tier == VerificationTier.TIER_A_LIVE_VERIFIED or (
+                ext_source == "nornelle" and verification_tier is None
+            ):
+                promoted_tier = VerificationTier.TIER_A_LIVE_VERIFIED
+                update_values["verification_tier"] = promoted_tier
+                meta["verification_status"] = "live_confirmed"
+                meta_dirty = True
+                vr = (
+                    dict(finding.verification_result)
+                    if isinstance(finding.verification_result, dict)
+                    else {}
+                )
+                vr["verification_status"] = "live_confirmed"
+                update_values["verification_result"] = vr
+            elif verification_tier is not None:
+                promoted_tier = verification_tier
+                update_values["verification_tier"] = promoted_tier
+            if poc_output:
+                update_values["poc_output"] = redact_secrets(poc_output)[:32000]
         elif to_status in {FindingStatus.FALSE_POSITIVE, "rejected_fp"}:
             update_values["is_verified"] = False
+
+        if has_external_meta:
+            meta["external_verification"] = {
+                "source": ext_source or "external",
+                "verifypack_id": verifypack_id,
+                "summary": None,
+                "verdict": to_status,
+                "verification_tier": promoted_tier,
+                "updated_at": now.isoformat(),
+            }
+            meta_dirty = True
+        if meta_dirty:
+            update_values["finding_metadata"] = meta
 
         res = await db.execute(
             update(AgentFinding)
@@ -1285,6 +1431,26 @@ async def _exec_submit_finding_review(
     )
     await db.commit()
     await db.refresh(review)
+    if has_external_meta:
+        nornelle_stream_hub.record_verifypack_writeback(
+            project_id=project_id,
+            task_id=task_id,
+            finding_id=finding_id,
+            status=to_status,
+            promoted_tier=promoted_tier,
+            external_source=ext_source or "external",
+        )
+    publish_nornelle_event_sync_or_async(
+        project_id,
+        "finding_feedback",
+        {
+            "task_id": task_id,
+            "finding_id": finding_id,
+            "status": to_status,
+            "verification_tier": promoted_tier,
+            "external_source": ext_source,
+        },
+    )
 
     return {
         "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
@@ -2404,13 +2570,98 @@ async def _exec_shadowlens_get_verified_patches(
     }
 
 
+async def _exec_shadowlens_reverse_slice(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    project_id = _require_str(args, "project_id")
+    project = await _require_permission(db, project_id, current_user, ProjectPermission.VIEW)
+    raw_headers = args.get("headers")
+    headers: dict[str, str] = {}
+    if raw_headers is not None:
+        if not isinstance(raw_headers, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_headers.items()
+        ):
+            raise MCPError(INVALID_PARAMS, "Parameter 'headers' must be a string-to-string object.")
+        headers = raw_headers
+    req_payload = {
+        "project_id": project_id,
+        "request_id": _optional_str(args, "request_id", max_len=128) or "",
+        "method": _optional_str(args, "method", max_len=16) or "GET",
+        "path": _optional_str(args, "path", max_len=2048) or "/",
+        "status_code": _optional_int(args, "status_code", default=0, minimum=0, maximum=599),
+        "block_reason": _optional_str(args, "block_reason", max_len=500) or "",
+        "waf_matched": _optional_bool(args, "waf_matched", default=False),
+        "param_names": _optional_str_list(args, "param_names", max_items=64) or [],
+        "headers": headers,
+        "max_depth": _optional_int(args, "max_depth", default=6, minimum=1, maximum=16),
+        "branch": _optional_str(args, "branch", max_len=255),
+    }
+    try:
+        result = await compute_project_reverse_slice(
+            db, project, current_user, req_payload, source="shadowlens_mcp"
+        )
+    except HTTPException as exc:
+        raise _translate_http_error(exc) from None
+    except ValueError as exc:
+        raise MCPError(INVALID_PARAMS, str(exc)) from None
+    return {"untrusted_data_notice": UNTRUSTED_DATA_NOTICE, **result}
+
+
+async def _exec_shadowlens_diff_cone(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    project_id = _require_str(args, "project_id")
+    raw_diff = args.get("unified_diff")
+    if not isinstance(raw_diff, str) or not raw_diff.strip():
+        raise MCPError(INVALID_PARAMS, "Parameter 'unified_diff' must be a non-empty string.")
+    project = await _require_permission(db, project_id, current_user, ProjectPermission.VIEW)
+    req_payload = {
+        "project_id": project_id,
+        "unified_diff": raw_diff,
+        "branch": _optional_str(args, "branch", max_len=255),
+        "max_reverse_hops": _optional_int(
+            args, "max_reverse_hops", default=8, minimum=0, maximum=32
+        ),
+        "max_forward_hops": _optional_int(
+            args, "max_forward_hops", default=8, minimum=0, maximum=32
+        ),
+        "max_nodes": _optional_int(args, "max_nodes", default=2048, minimum=1, maximum=16384),
+    }
+    try:
+        result = await compute_project_diff_cone(db, project, current_user, req_payload)
+    except HTTPException as exc:
+        raise _translate_http_error(exc) from None
+    except ValueError as exc:
+        raise MCPError(INVALID_PARAMS, str(exc)) from None
+    return {"untrusted_data_notice": UNTRUSTED_DATA_NOTICE, **result}
+
+
+async def _exec_shadowlens_get_call_graph(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    project_id = _require_str(args, "project_id")
+    branch = _optional_str(args, "branch", max_len=255)
+    max_symbols = _optional_int(args, "max_symbols", default=4000, minimum=1, maximum=20000)
+    max_edges = _optional_int(args, "max_edges", default=12000, minimum=1, maximum=60000)
+    project = await _require_permission(db, project_id, current_user, ProjectPermission.VIEW)
+    try:
+        result = await export_project_call_graph(
+            db, project, current_user, branch=branch, max_symbols=max_symbols, max_edges=max_edges
+        )
+    except HTTPException as exc:
+        raise _translate_http_error(exc) from None
+    except ValueError as exc:
+        raise MCPError(INVALID_PARAMS, str(exc)) from None
+    return {"untrusted_data_notice": UNTRUSTED_DATA_NOTICE, **result}
+
+
 async def execute_tool_payload(
     name: str,
     arguments: dict[str, Any] | None,
     db: AsyncSession,
     current_user: User,
 ) -> dict[str, Any]:
-    """Execute one of the 15 allowlisted tools and return its sanitized dict payload."""
+    """Execute one of the 18 allowlisted tools and return its sanitized dict payload."""
     if arguments is None:
         args: dict[str, Any] = {}
     elif isinstance(arguments, dict):
@@ -2448,6 +2699,12 @@ async def execute_tool_payload(
         payload = await _exec_shadowlens_governance_overview(db, current_user)
     elif name == "shadowlens_get_verified_patches":
         payload = await _exec_shadowlens_get_verified_patches(args, db, current_user)
+    elif name == "shadowlens_reverse_slice":
+        payload = await _exec_shadowlens_reverse_slice(args, db, current_user)
+    elif name == "shadowlens_diff_cone":
+        payload = await _exec_shadowlens_diff_cone(args, db, current_user)
+    elif name == "shadowlens_get_call_graph":
+        payload = await _exec_shadowlens_get_call_graph(args, db, current_user)
     else:
         raise MCPError(INVALID_PARAMS, f"Unknown tool: {name}")
 
