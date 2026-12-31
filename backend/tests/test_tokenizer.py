@@ -8,14 +8,14 @@ Covers:
 - Module-level state reset between tests
 """
 
+from unittest.mock import MagicMock, patch
+
 import pytest
-from unittest.mock import patch, MagicMock
 
 from app.services.llm.tokenizer import (
     TokenEstimator,
     _check_tiktoken_availability,
 )
-
 
 # Shortcut for readability
 _heuristic_estimate = TokenEstimator._heuristic_estimate

@@ -12,6 +12,9 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks as agent_tasks_ep
 from app.api.v1.endpoints import config as config_ep
@@ -52,8 +55,6 @@ from app.services.llm.service import LLMService
 from app.services.masking import MaskingScope
 from app.services.scanner import _repo_issue_fields, run_file_scan, scan_repo_task, task_control
 from app.services.task_markdown_report import build_task_markdown_report
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _git(repo: Path, *args: str) -> str:

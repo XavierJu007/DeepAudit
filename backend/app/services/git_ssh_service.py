@@ -22,10 +22,11 @@ from pathlib import Path
 from typing import TypedDict
 from urllib.parse import urlsplit
 
-from app.utils.git_transport import parse_git_target, ssh_target
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+from app.utils.git_transport import parse_git_target, ssh_target
 
 # 配置日志
 logger = logging.getLogger(__name__)

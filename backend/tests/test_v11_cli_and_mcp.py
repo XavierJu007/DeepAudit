@@ -13,6 +13,10 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
+from fastapi import FastAPI
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.cli import shadowlens_cli
@@ -22,9 +26,6 @@ from app.db.session import get_db
 from app.mcp.protocol import UNTRUSTED_DATA_NOTICE
 from app.models import AgentFinding, AgentTask, Project, ProjectMember, User
 from app.services import zip_storage
-from fastapi import FastAPI
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLI_WRAPPER = REPO_ROOT / "scripts" / "shadowlens_cli.py"

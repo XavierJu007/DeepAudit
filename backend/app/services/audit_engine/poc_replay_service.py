@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+
 from app.models.agent_task import AgentFinding, VerificationTier
 from app.services.patch_verification_service import (
     DualProofResult,

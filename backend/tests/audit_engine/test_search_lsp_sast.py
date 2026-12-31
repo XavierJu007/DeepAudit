@@ -11,9 +11,8 @@ import docker
 import pytest
 from docker.errors import DockerException, ImageNotFound
 
-from app.services.audit_engine.blackboard.models import SastSignal
 from app.services.audit_engine.blackboard import AuditBlackboard
-from app.services.audit_engine.tools.source import CodeSearchTool
+from app.services.audit_engine.blackboard.models import SastSignal
 from app.services.audit_engine.intelligence import (
     CodeIndex,
     CodeIntelligenceService,
@@ -34,6 +33,7 @@ from app.services.audit_engine.sast import (
     deduplicate_signals,
     normalize_report,
 )
+from app.services.audit_engine.tools.source import CodeSearchTool
 
 GOLDEN = Path(__file__).resolve().parents[2] / "eval/fixtures/golden_v1"
 PYTHON = "py_flask_sqli_chain"

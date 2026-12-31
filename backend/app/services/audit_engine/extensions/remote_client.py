@@ -12,8 +12,9 @@ from typing import Any, Literal, get_args
 from urllib.parse import quote, urlparse
 
 import httpx
-from app.utils.redaction import redact_log_value, redact_secrets
 from pydantic import ValidationError
+
+from app.utils.redaction import redact_log_value, redact_secrets
 
 from ..blackboard.hard_gate import HardGateValidator
 from ..pipeline import AuditPipelineResult

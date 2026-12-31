@@ -3,13 +3,12 @@ Tests for app.services.llm.base_adapter.BaseLLMAdapter
 """
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app.services.llm.base_adapter import BaseLLMAdapter
 from app.services.llm.types import LLMConfig, LLMError, LLMProvider, LLMRequest
-
 
 # ---------------------------------------------------------------------------
 # Concrete subclass so we can instantiate the abstract base

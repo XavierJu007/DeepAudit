@@ -7,6 +7,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api.v1.endpoints.agent_tasks import _serialize_finding
 from app.db.base import Base
 from app.models.agent_task import AgentFinding, AgentTask, CriticVerdict, VerificationTier
@@ -39,8 +42,6 @@ from app.services.audit_engine.sandbox.manager import SandboxProtocol
 from app.services.audit_engine.sandbox.models import ExecResult, SandboxProfile, SandboxSpec
 from app.services.audit_engine.tools import AuditToolContext
 from app.services.audit_engine.tools.submissions import SubmitArtifactTool
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 SAMPLE_FIX_DIFF = (
     "@@ -19 +19 @@\n"

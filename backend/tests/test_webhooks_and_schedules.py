@@ -12,6 +12,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import automation
 from app.db.base import Base
@@ -33,9 +37,6 @@ from app.services.webhook_service import (
     verify_github_signature,
     verify_gitlab_token,
 )
-from fastapi import FastAPI
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 def _gh_sig(secret: str, body: bytes) -> str:

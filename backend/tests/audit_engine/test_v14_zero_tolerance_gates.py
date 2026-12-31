@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from app.services.audit_engine.agents.slicer import (
     MAX_UTILITY_DEMO_SLICES_STANDARD,
     RiskWeightedSlicer,

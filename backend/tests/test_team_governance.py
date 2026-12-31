@@ -4,6 +4,11 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.core.security import create_access_token
@@ -30,10 +35,6 @@ from app.schemas.user import UserCreate, UserUpdate, normalize_username
 from app.services import zip_storage
 from app.services.audit_log_service import record_audit_event
 from app.services.retention_service import execute_retention, preview_retention
-from fastapi import FastAPI
-from pydantic import SecretStr, ValidationError
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 @pytest.fixture

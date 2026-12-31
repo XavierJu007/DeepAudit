@@ -11,6 +11,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks
 from app.db.base import Base
@@ -48,9 +52,6 @@ from app.services.audit_engine.pipeline import (
     AuditUsage,
 )
 from app.services.audit_engine.runtime import RuntimeEvent, TaskEventBus
-from fastapi import FastAPI
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 @pytest.fixture
@@ -483,8 +484,20 @@ async def test_sync_pipeline_state_workbench_endpoints_and_reports(api_env):
 
     class _FakeReportGenerator:
         @classmethod
-        def generate_agent_report(cls, task_dict, findings_list, project="项目", *, locale):
+        def generate_agent_report(
+            cls,
+            task_dict,
+            findings_list,
+            project="项目",
+            *,
+            locale,
+            audit_domain="security",
+            suppressed_findings=None,
+            repo_stats=None,
+        ):
             assert locale == "en"
+            assert audit_domain == "security"
+            assert suppressed_findings == []
             assert task_dict["id"] == task_id
             assert len(findings_list) == 1
             assert findings_list[0]["cwe_id"] == "CWE-89"
@@ -1330,8 +1343,9 @@ async def test_worker_resumes_pipeline_once_and_materializes_each_write(
 async def test_running_sibling_and_ordered_blackboard_deltas_restore_at_historical_checkpoints(
     api_env, tmp_path
 ):
-    from app.services.audit_engine import AuditPipelineConfig, run_standalone_audit
     from test_pipeline import ScriptedLLM, submit, tool
+
+    from app.services.audit_engine import AuditPipelineConfig, run_standalone_audit
 
     client, factory = api_env["client"], api_env["session_factory"]
     task_id = (

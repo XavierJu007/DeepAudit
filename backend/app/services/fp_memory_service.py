@@ -6,10 +6,11 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.models.finding_review import FindingReview
-from app.services.finding_diff import compute_finding_fingerprint, get_field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.finding_review import FindingReview
+from app.services.finding_diff import compute_finding_fingerprint, get_field
 
 FP_MEMORY_STATUSES: frozenset[str] = frozenset(
     {"false_positive", "rejected_fp", "accepted_risk", "wont_fix"}

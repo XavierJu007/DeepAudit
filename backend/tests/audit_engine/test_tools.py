@@ -6,6 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from test_blackboard import candidate
+from test_runtime import ScriptedService, call, config, turn
+
 from app.services.audit_engine.agents.assignments import assignment_tools
 from app.services.audit_engine.blackboard import AuditBlackboard, AuditSlice, HardGateValidator
 from app.services.audit_engine.intelligence import CodeIndex, CodeIntelligenceService, LSPBridge
@@ -20,8 +23,6 @@ from app.services.audit_engine.sandbox import SandboxProtocol
 from app.services.audit_engine.sast import CustomRuleRunner
 from app.services.audit_engine.sast.normalizer import make_signal
 from app.services.audit_engine.tools import AuditToolContext, build_tools_for_role
-from test_blackboard import candidate
-from test_runtime import ScriptedService, call, config, turn
 
 GOLDEN = Path(__file__).resolve().parents[2] / "eval/fixtures/golden_v1/py_flask_sqli_chain"
 

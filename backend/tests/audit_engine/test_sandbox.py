@@ -11,7 +11,10 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import docker
 import pytest
+from docker.errors import DockerException, ImageNotFound, NotFound
+
 from app.services.audit_engine.sandbox import (
     LocalProcessSandbox,
     PersistentSandbox,
@@ -23,9 +26,6 @@ from app.services.audit_engine.sandbox import (
 from app.services.audit_engine.sandbox import (
     manager as sandbox_manager,
 )
-from docker.errors import DockerException, ImageNotFound, NotFound
-
-import docker
 
 
 @pytest.mark.parametrize(

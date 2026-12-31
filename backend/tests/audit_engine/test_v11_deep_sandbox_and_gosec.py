@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from docker.errors import DockerException, ImageNotFound
+
 from app.services.audit_engine.intelligence.backends.joern import (
     _END,
     _JOERN_ENV,
@@ -25,7 +27,6 @@ from app.services.audit_engine.sandbox import (
 )
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.audit_engine.sast.runner import _GOSEC_ENV, BaselineSastRunner
-from docker.errors import DockerException, ImageNotFound
 
 GO_STDLIB_VULN = """\
 package main

@@ -9,6 +9,9 @@ from unittest.mock import AsyncMock
 from zipfile import ZipFile
 
 import pytest
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api.v1.endpoints import scan
 from app.db.base import Base
 from app.models.audit import AuditIssue, AuditTask
@@ -19,8 +22,6 @@ from app.models.user import User
 from app.services import scanner
 from app.services.llm.service import LLMService, OutputLimitError
 from app.services.llm.types import FatalLLMError
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 @pytest.fixture

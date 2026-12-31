@@ -6,12 +6,13 @@ from pathlib import Path
 from time import perf_counter
 
 import pytest
+from tree_sitter_language_pack import get_parser
+
 from app.services.audit_engine.agents.slicer import RiskWeightedSlicer
 from app.services.audit_engine.intelligence import CodeIndex, CodeIntelligenceService
 from app.services.audit_engine.intelligence._grammars import first
 from app.services.audit_engine.sandbox import LocalProcessSandbox
 from app.services.audit_engine.sast.normalizer import make_signal
-from tree_sitter_language_pack import get_parser
 
 GOLDEN = Path(__file__).resolve().parents[2] / "eval/fixtures/golden_v1"
 CASES = json.loads((GOLDEN / "manifest.json").read_text())["cases"]

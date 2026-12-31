@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel, Field
+
 from app.services.audit_engine import AuditPipelineConfig, run_standalone_audit
 from app.services.audit_engine.agents import orchestrator, prompts
 from app.services.audit_engine.blackboard import (
@@ -37,7 +39,6 @@ from app.services.audit_engine.tools.blackboard import BlackboardOpsTool
 from app.services.audit_engine.tools.rules import RunCustomRuleTool
 from app.services.audit_engine.tools.sandbox import SandboxExecTool, SandboxHttpTool
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from pydantic import BaseModel, Field
 
 FIX_DIFF = "@@ -2 +2 @@\n-    return eval(user_input)\n+    return str(user_input)"
 

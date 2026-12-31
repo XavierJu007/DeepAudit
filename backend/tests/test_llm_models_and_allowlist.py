@@ -8,6 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api.v1.endpoints import config as api
 from app.core.config import settings
 from app.db.base import Base
@@ -27,8 +30,6 @@ from app.services.llm.types import (
     trusted_model_endpoint,
     validate_outbound_endpoint_ip,
 )
-from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 @pytest.fixture
@@ -173,6 +174,7 @@ async def test_allowlist_get_reports_can_manage_for_non_admin(db_session_factory
 
 async def test_allowlist_put_enforces_admin_rbac():
     from fastapi import HTTPException
+
     from app.api import deps
 
     member = SimpleNamespace(id="user-1", role="member", is_superuser=False, is_active=True)

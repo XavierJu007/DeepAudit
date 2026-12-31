@@ -6,16 +6,21 @@ import io
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import docker.errors
 import httpx
 import pytest
 import requests.exceptions
 import sqlalchemy as sa
-from alembic import command, context
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Session
+
+from alembic import command, context
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks as agent_tasks_endpoint
 from app.api.v1.endpoints import patch_verification as patch_verification_endpoint
@@ -46,9 +51,6 @@ from app.services.patch_verification_service import (
     run_dual_proof_verification,
 )
 from app.services.zip_storage import save_project_zip
-from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import Session
 
 LIVE_IMAGE = "python:3.12-slim-bookworm"
 
@@ -676,6 +678,7 @@ class TestDualProofAndExportAPI:
                 assert "SHADOWLENS_BLOCKED" in body["poc_after_excerpt"]
 
                 # AgentTaskCreate auto_dual_proof opt-in persists into audit_plan.
+                monkeypatch.setattr(agent_tasks_endpoint, "_execute_agent_task", AsyncMock())
                 created = await client.post(
                     "/api/v1/agent-tasks/",
                     json={"project_id": project.id, "auto_dual_proof": True},
@@ -687,6 +690,7 @@ class TestDualProofAndExportAPI:
                     assert created_row.audit_plan == {
                         "auto_resume": True,
                         "auto_dual_proof": True,
+                        "audit_domain": "security",
                     }
         finally:
             await engine.dispose()

@@ -5,14 +5,12 @@ Covers RegisterRequest validation, login, and register endpoints.
 Uses direct function calls with mocked db sessions and security helpers.
 """
 
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fastapi import HTTPException
-from fastapi.security import OAuth2PasswordRequestForm
 
 from app.api.v1.endpoints.auth import RegisterRequest, login, register
-
 
 # ---------------------------------------------------------------------------
 # Helpers

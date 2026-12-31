@@ -2,10 +2,11 @@
 
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.audit_log import SecurityAuditLog
 from app.models.user import User
 from app.utils.redaction import redact_secrets
-from sqlalchemy.ext.asyncio import AsyncSession
 
 _REDACTED = "[REDACTED]"
 _SENSITIVE_KEY_PARTS = (

@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from pydantic import ValidationError
+
 from app.services.audit_engine import (
     AuditPipelineConfig,
     AuditPipelineResult,
@@ -29,7 +31,6 @@ from app.services.audit_engine.extensions import (
 from app.services.audit_engine.pipeline import AuditCoverage, AuditUsage
 from app.services.audit_engine.runtime.events import TaskEventBus
 from app.services.audit_engine.runtime.gateway import is_recoverable_error
-from pydantic import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STUB_APP_PATH = REPO_ROOT / "examples" / "sidecar-engine-stub" / "app.py"

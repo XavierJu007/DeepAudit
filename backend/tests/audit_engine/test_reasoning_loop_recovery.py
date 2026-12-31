@@ -8,6 +8,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import litellm
+from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.models.agent_task import AgentTask, AgentTaskStatus
 from app.models.project import Project
 from app.models.user import User
@@ -32,8 +35,6 @@ from app.services.audit_engine.runtime import ModelRole
 from app.services.audit_engine.runtime.gateway import is_context_poisoning_error
 from app.services.llm.adapters.litellm_adapter import LiteLLMAdapter
 from app.services.llm.types import LLMConfig, LLMMessage, LLMProvider, LLMRequest
-from sqlalchemy import create_engine, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _make_config() -> LLMConfig:

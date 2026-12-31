@@ -2,10 +2,11 @@
 Tests for LLMFactory
 """
 
-import pytest
 from unittest.mock import MagicMock, patch
 
-from app.services.llm.factory import LLMFactory, NATIVE_ONLY_PROVIDERS
+import pytest
+
+from app.services.llm.factory import NATIVE_ONLY_PROVIDERS, LLMFactory
 from app.services.llm.types import LLMConfig, LLMProvider
 
 
@@ -127,8 +128,6 @@ class TestGetAvailableModels:
         assert models  # known provider has models
 
         # Test with an enum value that isn't in the dict by patching
-        original_method = LLMFactory.get_available_models
-
         def patched_get_available_models(provider):
             models_dict = {}  # empty dict forces fallback
             return models_dict.get(provider, [])

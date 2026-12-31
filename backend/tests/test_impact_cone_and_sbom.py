@@ -10,6 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import projects as projects_ep
 from app.core.config import settings
@@ -33,8 +36,6 @@ from app.services.audit_engine.vuln_db.store import OfflineVulnDbStore
 from app.services.audit_engine.workspace_loader import DiffScope
 from app.services.sbom_service import generate_cyclonedx_sbom
 from app.services.zip_storage import save_project_zip
-from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _git(repo: Path, *args: str) -> str:

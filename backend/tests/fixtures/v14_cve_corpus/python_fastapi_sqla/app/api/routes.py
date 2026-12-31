@@ -1,4 +1,3 @@
-from app.models import Wallet
 from app.services.loader import (
     load_report_payload,
     parse_unsafe_yaml,
@@ -7,6 +6,8 @@ from app.services.loader import (
 )
 from app.services.safe_loader import parse_safe_yaml
 from fastapi import APIRouter, Depends, HTTPException
+
+from app.models import Wallet
 
 router = APIRouter(prefix="/api")
 

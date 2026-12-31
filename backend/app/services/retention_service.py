@@ -3,6 +3,9 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import and_, delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.agent_task import (
     AgentCheckpoint,
     AgentEvent,
@@ -22,8 +25,6 @@ from app.services.audit_engine.sandbox.analysis_cache import AnalysisCacheManage
 from app.services.audit_engine.semantic_cache import SemanticCache
 from app.services.audit_log_service import record_audit_event
 from app.services.zip_storage import stage_project_zip_deletions
-from sqlalchemy import and_, delete, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 TERMINAL_TASK_STATUSES = ("completed", "partial", "failed", "cancelled", "canceled")
 

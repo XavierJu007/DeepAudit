@@ -359,6 +359,7 @@ def _make_baseline_orch(
     )
     orch = AuditOrchestrator.__new__(AuditOrchestrator)
     orch.config = cfg
+    orch.audit_domain = "security"
     orch.root = repo
     orch.task_dir = tmp_path / "task"
     orch.task_dir.mkdir(exist_ok=True)

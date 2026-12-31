@@ -4,8 +4,9 @@ import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from app.core.config import settings
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.core.config import settings
 
 _KIND_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 _TRUSTED_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})

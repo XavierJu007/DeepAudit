@@ -12,6 +12,10 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
+from fastapi import FastAPI
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.core.security import create_access_token
@@ -27,9 +31,6 @@ from app.services.audit_engine.vuln_db import (
     scan_code_with_offline_db,
     scan_dependencies_offline,
 )
-from fastapi import FastAPI
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_PACK_DIR = REPO_ROOT / "examples" / "extension-pack-sample"

@@ -13,6 +13,11 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from docker.errors import ImageNotFound
+from fastapi import FastAPI
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.core.security import create_access_token
@@ -31,10 +36,6 @@ from app.services.audit_engine.sandbox.analysis_cache import (
 )
 from app.services.audit_engine.sandbox.models import ExecResult, SandboxProfile
 from app.services.audit_engine.sandbox.router import SandboxImageRouter, SandboxImageSelection
-from docker.errors import ImageNotFound
-from fastapi import FastAPI
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 @pytest.fixture

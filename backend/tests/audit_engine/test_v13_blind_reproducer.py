@@ -14,6 +14,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks
 from app.db.base import Base
@@ -58,8 +61,6 @@ from app.services.audit_engine.pipeline import (
 )
 from app.services.audit_engine.runtime import TaskEventBus
 from app.services.audit_engine.sandbox import StackBlueprint
-from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 # ============ Local Loopback Test HTTP Server Fixture ============
 

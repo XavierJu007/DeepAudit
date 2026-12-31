@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
 from app.models.agent_task import VerificationTier
 from app.services.audit_engine.blackboard import CandidateFinding
 from app.services.audit_engine.blind_reproducer import (

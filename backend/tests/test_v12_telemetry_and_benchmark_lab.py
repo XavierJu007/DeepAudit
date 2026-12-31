@@ -12,6 +12,8 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.core.security import create_access_token
@@ -28,7 +30,6 @@ from app.models.agent_task import (
 )
 from app.models.project import Project, ProjectMember
 from app.services.audit_engine import benchmark_lab
-from fastapi import FastAPI
 
 
 def _auth_headers(user_id: str) -> dict[str, str]:

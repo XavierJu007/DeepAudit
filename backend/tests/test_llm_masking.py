@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
+
 from app.api.v1.endpoints import config as config_api
 from app.core.security import create_access_token
 from app.db.session import get_db
@@ -27,7 +29,6 @@ from app.services.masking import (
     resolve_effective_policy,
 )
 from app.services.masking import policy as policy_mod
-from pydantic import ValidationError
 
 FAKE_OPENAI_KEY = "sk-proj-TestOpenAIKey1234567890abcdef"
 FAKE_ANTHROPIC_KEY = "sk-ant-api03-TestAnthropicKey123456"

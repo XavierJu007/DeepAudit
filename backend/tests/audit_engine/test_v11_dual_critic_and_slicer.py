@@ -717,7 +717,8 @@ async def test_dual_critic_disagreements_escalate_to_arbiter_even_beyond_standar
 
     result = await orch.run()
     assert result.status == "completed", (result.error, result.warnings)
-    assert [fid for fid, _ in arbiter_calls] == ["f-split", "f-tier-split"]
+    # _review prioritizes by severity descending (critical f-tier-split before high f-split).
+    assert [fid for fid, _ in arbiter_calls] == ["f-tier-split", "f-split"]
 
     by_id = {f.finding_id: f for f in result.findings}
     assert by_id["f-split"].critic_verdict == "rejected_fp"

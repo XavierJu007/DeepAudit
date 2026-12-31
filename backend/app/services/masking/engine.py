@@ -7,6 +7,8 @@ import json
 import time
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from app.services.masking.policy import (
     MaskingEnforcement,
     MaskingPolicy,
@@ -22,7 +24,6 @@ from app.services.masking.rules import (
     is_dummy_literal,
 )
 from app.services.masking.scope import PLACEHOLDER_RE, MaskingScope
-from pydantic import BaseModel, ConfigDict, Field
 
 
 class MaskHit(BaseModel):

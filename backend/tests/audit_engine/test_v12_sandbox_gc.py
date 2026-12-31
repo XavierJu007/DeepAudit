@@ -11,8 +11,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import docker
 import httpx
 import pytest
+from docker.errors import DockerException, ImageNotFound, NotFound
+from fastapi import FastAPI
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app import main as app_main
 from app.api import deps
 from app.api.v1.api import api_router
@@ -30,12 +36,6 @@ from app.services.audit_engine.sandbox import (
     get_managed_sandbox_counts,
 )
 from app.services.audit_engine.sandbox import manager as sandbox_manager
-from docker.errors import DockerException, ImageNotFound, NotFound
-from fastapi import FastAPI
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-import docker
 
 # ---------------------------------------------------------------------------
 # 1. Unit tests: ephemeral volume creation, tmpfs caps, rollback, GC & counts

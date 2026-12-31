@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel, Field
+
 from app.services.audit_engine.agents.orchestrator import AuditOrchestrator
 from app.services.audit_engine.attack_chain_composer import (
     classify_capability_primitive,
@@ -26,7 +28,6 @@ from app.services.audit_engine.runtime import (
     ToolExecutionResult,
 )
 from app.services.llm.types import LLMConfig, LLMProvider
-from pydantic import BaseModel, Field
 
 
 def _make_finding(**overrides) -> CandidateFinding:

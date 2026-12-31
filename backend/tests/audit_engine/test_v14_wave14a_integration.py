@@ -9,6 +9,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks
 from app.db.base import Base
@@ -39,8 +42,6 @@ from app.services.audit_engine.framework_truth import (
 from app.services.audit_engine.pipeline import AuditPipelineConfig
 from app.services.audit_engine.runtime.gateway import ModelRole
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class _TagLLM(LLMService):
@@ -227,6 +228,9 @@ async def test_phase0_truth_wiring_hard_gate_slicer_prefetch_and_prompts(tmp_pat
     captured_plan_kwargs: dict = {}
 
     class _FakeIndex:
+        def file_paths(self) -> list[str]:
+            return []
+
         async def read_in_thread(self, fn, *args, **kwargs):
             captured_plan_kwargs.update(kwargs)
             return []

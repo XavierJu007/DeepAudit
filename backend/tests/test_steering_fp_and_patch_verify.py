@@ -14,6 +14,10 @@ import docker.errors
 import httpx
 import pytest
 import requests.exceptions
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks as agent_tasks_endpoint
 from app.api.v1.endpoints import patch_verification as patch_verification_endpoint
@@ -58,9 +62,6 @@ from app.services.task_steering_service import (
     list_control_events,
 )
 from app.services.zip_storage import save_project_zip
-from fastapi import FastAPI
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 LIVE_IMAGE = "python:3.12-slim-bookworm"
 

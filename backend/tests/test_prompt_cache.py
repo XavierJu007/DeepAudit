@@ -12,16 +12,12 @@ Covers:
 - PromptCacheManager.update_stats + get_stats_summary
 """
 
-import pytest
-from unittest.mock import patch
-
 from app.services.llm.prompt_cache import (
     CacheConfig,
-    CacheStrategy,
     CacheStats,
+    CacheStrategy,
     PromptCacheManager,
 )
-
 
 # ---------------------------------------------------------------------------
 # CacheConfig

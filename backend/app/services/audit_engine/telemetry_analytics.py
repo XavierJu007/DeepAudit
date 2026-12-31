@@ -21,6 +21,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.agent_task import (
     AgentEvent,
     AgentFinding,
@@ -30,8 +33,6 @@ from app.models.agent_task import (
     CriticVerdict,
 )
 from app.utils.redaction import redact_secrets
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_SLICE_HEATMAP_ITEMS = 50
 MAX_SLOW_TOOLS = 30

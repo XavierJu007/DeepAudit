@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from docker.errors import DockerException, ImageNotFound
+
 from app.services.audit_engine.agents import orchestrator as orchestrator_mod
 from app.services.audit_engine.agents import prompts
 from app.services.audit_engine.agents.assignments import _SandboxEvidence, assignment_tools
@@ -46,7 +48,6 @@ from app.services.patch_verification_service import (
     POC_BEFORE_VULNERABLE,
     run_dual_proof_verification,
 )
-from docker.errors import DockerException, ImageNotFound
 
 SAMPLE_FIX_DIFF = (
     "--- a/app.py\n"

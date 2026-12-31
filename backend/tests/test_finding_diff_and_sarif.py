@@ -15,6 +15,9 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks as agent_tasks_endpoint
 from app.api.v1.endpoints import tasks as tasks_endpoint
@@ -38,8 +41,6 @@ from app.services.finding_diff import (
     normalize_audit_issue,
 )
 from app.services.sarif_export import export_task_sarif
-from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_GATE_SCRIPT = REPO_ROOT / "scripts" / "shadowlens_ci_gate.py"

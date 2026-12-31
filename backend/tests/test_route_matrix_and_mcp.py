@@ -14,6 +14,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.core.security import create_access_token
@@ -33,9 +37,6 @@ from app.models import (
 )
 from app.services import zip_storage
 from app.services.audit_engine.route_matrix import extract_route_matrix
-from fastapi import FastAPI
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 

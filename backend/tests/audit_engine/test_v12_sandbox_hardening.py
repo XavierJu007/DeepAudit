@@ -13,6 +13,9 @@ from uuid import uuid4
 
 import pytest
 import yaml
+from docker.errors import DockerException, ImageNotFound
+from docker.types import Ulimit
+
 from app.services import patch_verification_service
 from app.services.audit_engine.intelligence.backends.joern import _JOERN_ENV, JoernBackend
 from app.services.audit_engine.sandbox import (
@@ -28,8 +31,6 @@ from app.services.audit_engine.sandbox._workspace import (
 )
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.audit_engine.sast.runner import _GOSEC_ENV
-from docker.errors import DockerException, ImageNotFound
-from docker.types import Ulimit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 

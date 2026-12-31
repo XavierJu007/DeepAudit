@@ -14,6 +14,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks, projects
 from app.db.base import Base
@@ -40,8 +43,6 @@ from app.services.code_stats import (
     get_cached_project_code_stats,
 )
 from app.utils.redaction import redact_log_value, redact_secrets
-from fastapi import FastAPI
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class _RecordingHandler(BaseHTTPRequestHandler):

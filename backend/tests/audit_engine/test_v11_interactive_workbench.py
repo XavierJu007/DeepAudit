@@ -10,6 +10,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.api.v1.endpoints import research_workbench
@@ -39,9 +43,6 @@ from app.services.patch_verification_service import (
     DualProofResult,
 )
 from app.services.zip_storage import save_project_zip
-from fastapi import FastAPI
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 _APP_PY = """\
 import subprocess

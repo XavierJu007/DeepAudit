@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.db.base import Base
 from app.models.agent_task import AgentFinding, AgentTask, AgentTaskStatus, FindingStatus
 from app.models.project import Project
@@ -32,7 +34,6 @@ from app.services.audit_engine.recon_model import build_recon_model, format_reco
 from app.services.audit_engine.sandbox.models import ExecResult
 from app.services.audit_engine.tools import AuditToolContext, build_tools_for_role
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 # ---------------------------------------------------------------------------
 # Layer 1: Nonce framing, spoofed-tag neutralization & LLM control tokens

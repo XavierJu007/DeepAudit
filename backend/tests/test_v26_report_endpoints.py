@@ -227,6 +227,12 @@ async def test_report_endpoints_all_7_formats_end_to_end(
     ws_dir.mkdir()
     (ws_dir / "requirements.txt").write_text("requests==2.30.0\n", encoding="utf-8")
     (ws_dir / "app.py").write_text("import requests\nrequests.get('https://example.com')\n", encoding="utf-8")
+    (ws_dir / "app").mkdir()
+    (ws_dir / "app" / "db.py").write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1, 10))
+        + '\ncursor.execute(f"SELECT * FROM users WHERE id={uid}")\n',
+        encoding="utf-8",
+    )
 
     try:
         async with httpx.AsyncClient(

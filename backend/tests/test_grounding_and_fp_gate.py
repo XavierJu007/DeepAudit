@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
+
 from app.services.audit_engine.blackboard import (
     AuditBlackboard,
     CandidateFinding,
@@ -32,7 +34,6 @@ from app.services.audit_engine.tools.submissions import (
     FindingInput,
     SubmitArtifactTool,
 )
-from pydantic import ValidationError
 
 
 def _write(root: Path, rel: str, content: str) -> Path:

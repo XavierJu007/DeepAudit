@@ -1,6 +1,7 @@
 import pickle
 
 import yaml
+
 from app.models import Document, ReportTemplate
 
 

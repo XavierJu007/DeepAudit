@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 from unittest.mock import patch
 
 import pytest
+
 from app.services.report_generator import ReportGenerator
 
 

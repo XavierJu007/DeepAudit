@@ -8,6 +8,9 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.db.base import Base
 from app.models.agent_task import (
     AgentFinding,
@@ -42,8 +45,6 @@ from app.services.audit_engine.pipeline import (
 )
 from app.services.audit_engine.recon_model import build_recon_model, format_recon_prompt_context
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class _StubLLM(LLMService):
@@ -409,7 +410,9 @@ public class SysUserOnlineDao {
 
     await orch._review_one(f1.model_dump(), verify=False, candidate_tests={})
     await orch._review_critic_batch([f1.model_dump(), f2.model_dump()], candidate_tests={})
-    assert len(seen_tasks) == 2
+    # v24 review_batcher always isolates high-severity security findings even with dual-critic off:
+    # 1 direct _review_one(f1) + 2 isolated batch calls ([f1], [f2]).
+    assert len(seen_tasks) == 3
     for task_payload in seen_tasks:
         assert any(
             fact["target_name"] == "sys_user_online"

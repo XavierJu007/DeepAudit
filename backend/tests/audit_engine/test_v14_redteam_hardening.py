@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api.v1.endpoints.agent_tasks import (
     AgentFindingResponse,
     _serialize_finding,
@@ -41,7 +43,6 @@ from app.services.audit_engine.pipeline import (
     AuditUsage,
 )
 from app.services.audit_engine.vuln_db.scanner import scan_code_with_offline_db
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _write(root: Path, rel_path: str, content: str) -> Path:

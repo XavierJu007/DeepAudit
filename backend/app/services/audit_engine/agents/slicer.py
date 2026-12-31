@@ -923,12 +923,18 @@ class RiskWeightedSlicer:
                             item_signals_by_file[path].add(sig_id)
             coalesced: list[AuditSlice] = []
             for prio, chunk in chunk_groups:
+                chunk_set = set(chunk)
+                # Preserve call_chain specialization when coalescing absorbs a multi-hop chain.
+                has_call_chain = any(
+                    item.slice_type == "call_chain" and chunk_set.intersection(item.target_files)
+                    for item in items
+                )
                 dirs = sorted({_module(p) for p in chunk})
                 dir_label = dirs[0] if len(dirs) == 1 else f"{dirs[0]} (+{len(dirs) - 1})"
                 coalesced.append(
                     AuditSlice(
                         slice_id=_key("micro", effective_domain, prio, *chunk),
-                        slice_type="entrypoint_module",
+                        slice_type="call_chain" if has_call_chain else "entrypoint_module",
                         title=f"{micro_label}: {dir_label}",
                         priority=prio,
                         target_files=chunk,
@@ -1008,8 +1014,11 @@ class RiskWeightedSlicer:
                     )
 
             quick_proposal_ids = {item.slice_id for item in candidates[:proposal_count]}
-            if (micro_label and not proposed) or (
-                is_security_small_repo and recon_model is not None and len(quick_slices) > 2
+            # Respect the quick profile's <=6-file slice cap when coalescing tiny repos.
+            quick_file_count = len({p for s in quick_slices for p in s.target_files})
+            if quick_file_count <= QUICK_FILES_PER_SLICE and (
+                (micro_label and not proposed)
+                or (is_security_small_repo and recon_model is not None and len(quick_slices) > 2)
             ):
                 quick_slices = _coalesce_micro_repo(
                     quick_slices, focus_slice_ids=quick_proposal_ids

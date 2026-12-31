@@ -7,10 +7,7 @@ import json
 import time
 from pathlib import Path
 
-import pytest
-
 from app.services.audit_engine import AuditPipelineConfig, run_standalone_audit
-from app.services.audit_engine.agents import orchestrator
 from app.services.audit_engine.agents.slicer import RiskWeightedSlicer
 from app.services.audit_engine.intelligence import CodeIndex
 from app.services.audit_engine.runtime import TaskEventBus

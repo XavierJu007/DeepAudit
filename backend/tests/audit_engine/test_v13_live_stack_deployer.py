@@ -9,6 +9,9 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
+from docker.errors import DockerException, ImageNotFound, NotFound
+from docker.types import Ulimit
+
 from app.services.audit_engine.sandbox import (
     ManagedLiveStack,
     StackBlueprint,
@@ -24,8 +27,6 @@ from app.services.audit_engine.sandbox.live_stack_deployer import (
     MANAGED_M2_CACHE_VOLUME,
     _validate_and_lock_probe_url,
 )
-from docker.errors import DockerException, ImageNotFound, NotFound
-from docker.types import Ulimit
 
 SCRATCH_TARGETS_ROOT = Path(
     "/Users/6wyndoiin/.gemini/antigravity/brain/aaa16b90-21f3-45be-a6a2-bd85712beae5/scratch/audit-targets"

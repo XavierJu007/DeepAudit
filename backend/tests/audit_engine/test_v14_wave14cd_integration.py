@@ -10,6 +10,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks
 from app.db.base import Base
@@ -46,9 +50,6 @@ from app.services.audit_engine.project_security_memory import ProjectSecurityMem
 from app.services.audit_engine.rule_distiller import _is_private_pack_gitignored
 from app.services.audit_engine.sandbox import StackBlueprint
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from fastapi import FastAPI
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class _StubLLM(LLMService):

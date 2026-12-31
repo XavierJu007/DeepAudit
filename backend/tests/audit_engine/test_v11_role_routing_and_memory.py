@@ -10,6 +10,10 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.api import deps
 from app.api.v1.endpoints import agent_tasks
 from app.api.v1.endpoints import config as config_api
@@ -42,9 +46,6 @@ from app.services.audit_engine.project_security_memory import (
 )
 from app.services.audit_engine.runtime.gateway import ModelRole
 from app.services.llm import LLMService
-from fastapi import FastAPI
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 async def _build_test_app(monkeypatch):

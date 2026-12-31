@@ -6,6 +6,8 @@ import json
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.db.base import Base
 from app.models.agent_task import AgentTask, AgentTaskStatus
 from app.models.project import Project
@@ -23,7 +25,6 @@ from app.services.audit_engine.pipeline import (
 )
 from app.services.audit_engine.sandbox import PersistentSandbox
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class _LoopingLLM(LLMService):
@@ -329,6 +330,7 @@ async def test_partial_and_budget_exhausted_persist_as_partial_status_and_progre
 
 def test_agent_task_response_normalizes_legacy_completed_incomplete_rows():
     from datetime import UTC, datetime
+
     from app.api.v1.endpoints.agent_tasks import AgentTaskResponse
 
     now = datetime.now(UTC)

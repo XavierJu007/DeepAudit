@@ -1,8 +1,7 @@
 from dataclasses import dataclass
 
-from docker.errors import ImageNotFound
-
 import docker
+from docker.errors import ImageNotFound
 
 from .client import create_docker_client
 from .models import SandboxProfile

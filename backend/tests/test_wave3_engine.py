@@ -22,6 +22,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+from audit_engine.test_pipeline import ScriptedLLM, plan, submit
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -30,7 +31,12 @@ from app.models import agent_task as tables
 from app.models.audit import AuditTask
 from app.models.project import Project
 from app.models.user import User
-from app.services.audit_engine import AuditPipelineConfig, persistence, run_standalone_audit, workspace_loader
+from app.services.audit_engine import (
+    AuditPipelineConfig,
+    persistence,
+    run_standalone_audit,
+    workspace_loader,
+)
 from app.services.audit_engine.agents.slicer import RiskWeightedSlicer, _coalesce
 from app.services.audit_engine.blackboard import AuditBlackboard, AuditSlice, HardGateValidator
 from app.services.audit_engine.intelligence import CodeIndex, CodeIntelligenceService
@@ -43,7 +49,6 @@ from app.services.audit_engine.tools.registry import AuditToolContext
 from app.services.audit_engine.tools.submissions import FindingInput, SubmitArtifactTool
 from app.services.llm import LLMConfig, LLMError, LLMMessage, LLMProvider, LLMRequest
 from app.services.llm.adapters import LiteLLMAdapter
-from audit_engine.test_pipeline import ScriptedLLM, plan, submit
 
 
 @pytest.fixture
@@ -78,8 +83,10 @@ async def test_fatal_llm_error_stops_queued_slices_without_retry(sessions, tmp_p
     root = tmp_path / "source"
     root.mkdir()
     slices = [slice_for(f"file_{i}") for i in range(8)]
+    # Exceed the 1500-LOC small-repo coalescing cap so all 8 slices stay parallel for cancellation checks.
+    body = "def example():\n" + "    x = 1\n" * 198 + "    return x\n"
     for item in slices:
-        (root / item.target_files[0]).write_text("def example():\n    return 1\n")
+        (root / item.target_files[0]).write_text(body)
 
     started = []
     sibling_started, sibling_cancelled = asyncio.Event(), asyncio.Event()
@@ -483,6 +490,7 @@ async def test_atomic_claim_cross_worker_cancel_and_stale_writeback(sessions, tm
 
 async def test_new_local_resume_survives_cleanup_of_cancelled_owner(sessions, tmp_path, monkeypatch):
     from fastapi import BackgroundTasks
+
     from app.api.v1.endpoints import agent_tasks
 
     old_started, new_started = asyncio.Event(), asyncio.Event()
@@ -561,6 +569,7 @@ async def test_startup_preserves_active_and_fresh_scans(sessions):
 async def test_stream_dns_resolves_once_inside_first_token_deadline(monkeypatch, delay):
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     import litellm
+
     from app.services.llm.types import settings
 
     monkeypatch.setattr(settings, "ALLOW_CUSTOM_MODEL_ENDPOINTS", True)

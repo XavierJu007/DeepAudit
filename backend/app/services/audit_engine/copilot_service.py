@@ -12,6 +12,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.encryption import (
     SENSITIVE_LLM_FIELDS,
     SENSITIVE_OTHER_FIELDS,
@@ -30,8 +33,6 @@ from app.services.llm import LLMError, LLMService
 from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.llm.types import FatalLLMError, sanitized_llm_detail
 from app.utils.redaction import redact_secrets
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from .blackboard.hard_gate import HardGateValidator
 from .blackboard.models import CandidateFinding, EvidenceStep

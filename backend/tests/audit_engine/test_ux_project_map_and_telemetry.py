@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
+
 from app.services.audit_engine import AuditPipelineConfig, run_standalone_audit
 from app.services.audit_engine.agents.orchestrator import AuditOrchestrator
 from app.services.audit_engine.agents.prompts import ARCHITECT_SYSTEM_PROMPT
@@ -20,7 +22,6 @@ from app.services.audit_engine.tools.submissions import (
     ProjectSecurityMap,
 )
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from pydantic import ValidationError
 
 
 class _ScriptedLLM(LLMService):

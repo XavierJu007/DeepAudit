@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
 from app.services.audit_engine.sandbox import client as docker_client_mod
 
 

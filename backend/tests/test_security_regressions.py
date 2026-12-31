@@ -1,8 +1,8 @@
 import io
 import json
 import shutil
-from subprocess import CompletedProcess
 from pathlib import Path
+from subprocess import CompletedProcess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4

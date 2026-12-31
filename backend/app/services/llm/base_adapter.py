@@ -4,12 +4,21 @@ LLM适配器基类
 
 import asyncio
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
 import httpx
 
 from .types import (
-    FatalLLMError, LLMConfig, LLMRequest, LLMResponse, LLMProvider, LLMError,
-    is_allowlisted_endpoint, llm_error_status, resolve_public_endpoint, sanitized_llm_detail,
+    FatalLLMError,
+    LLMConfig,
+    LLMError,
+    LLMProvider,
+    LLMRequest,
+    LLMResponse,
+    is_allowlisted_endpoint,
+    llm_error_status,
+    resolve_public_endpoint,
+    sanitized_llm_detail,
 )
 
 
@@ -114,21 +123,21 @@ class BaseLLMAdapter(ABC):
         # 针对不同错误类型提供更详细的信息
         if "超时" in message or "timeout" in message.lower():
             message = f"请求超时 ({self.config.timeout}s)。建议：\n" \
-                     f"1. 检查网络连接是否正常\n" \
-                     f"2. 尝试增加超时时间\n" \
-                     f"3. 验证API端点是否正确"
+                     "1. 检查网络连接是否正常\n" \
+                     "2. 尝试增加超时时间\n" \
+                     "3. 验证API端点是否正确"
         elif status_code == 402:
-            message = f"账户余额不足或配额已用尽，请充值后重试"
+            message = "账户余额不足或配额已用尽，请充值后重试"
         elif status_code == 401 or status_code == 403:
-            message = f"API认证失败。建议：\n" \
-                     f"1. 检查API Key是否正确配置\n" \
-                     f"2. 确认API Key是否有效且未过期\n" \
-                     f"3. 验证API Key权限是否充足"
+            message = "API认证失败。建议：\n" \
+                     "1. 检查API Key是否正确配置\n" \
+                     "2. 确认API Key是否有效且未过期\n" \
+                     "3. 验证API Key权限是否充足"
         elif status_code == 429:
-            message = f"API调用频率超限。建议：\n" \
-                     f"1. 等待一段时间后重试\n" \
-                     f"2. 降低并发数\n" \
-                     f"3. 增加请求间隔"
+            message = "API调用频率超限。建议：\n" \
+                     "1. 等待一段时间后重试\n" \
+                     "2. 降低并发数\n" \
+                     "3. 增加请求间隔"
         elif status_code and status_code >= 500:
             message = f"API服务异常 ({status_code})。建议：\n" \
                      f"1. 稍后重试\n" \

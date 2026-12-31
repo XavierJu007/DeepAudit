@@ -3,13 +3,14 @@
 import base64
 
 import httpx
+from fastapi import FastAPI
+from jinja2 import Template
+
 from app.api.v1.endpoints import config as config_endpoint
 from app.core.config import Settings
 from app.services.report_generator import ReportGenerator
 from app.services.report_locale import ReportLocale
 from app.services.task_markdown_report import build_task_markdown_report
-from fastapi import FastAPI
-from jinja2 import Template
 
 TEST_SECRET_KEY = "test_secret_key_for_testing_1234567890"
 

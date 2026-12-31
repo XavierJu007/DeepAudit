@@ -9,6 +9,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from audit_engine.test_api_v2 import api_env  # noqa: F401 - pytest fixture
+from fastapi import FastAPI
+from pydantic import ValidationError
+
 from app.api.v1.endpoints import config as api
 from app.core.config import Settings, settings
 from app.core.encryption import SENSITIVE_LLM_FIELDS
@@ -31,9 +35,6 @@ from app.services.llm.types import (
     trusted_model_endpoint,
     validate_outbound_endpoint_ip,
 )
-from audit_engine.test_api_v2 import api_env  # noqa: F401 - pytest fixture
-from fastapi import FastAPI
-from pydantic import ValidationError
 
 RELAY = "https://relay.example.com/v1"
 USER = SimpleNamespace(id="member")

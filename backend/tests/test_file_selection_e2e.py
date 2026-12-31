@@ -15,14 +15,14 @@
     - 通过 AUTH_TOKEN 提供测试账户的有效 token
 """
 
-import httpx
 import json
 import os
 import sys
 import tempfile
-import zipfile
 import time
-from pathlib import Path
+import zipfile
+
+import httpx
 
 # 配置 - 使用 127.0.0.1 避免 IPv6 问题
 BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000/api/v1")
@@ -131,7 +131,7 @@ class FileSelectionE2ETest:
             response = self.client.get(health_url)
             print(f"  响应状态: {response.status_code}")
             if response.status_code == 200:
-                print(f"✅ 服务运行正常")
+                print("✅ 服务运行正常")
             else:
                 print(f"⚠️ 健康检查返回: {response.status_code} - {response.text}")
                 return False
@@ -365,7 +365,7 @@ def run_mock_tests():
     parsed = json.loads(json_str)
     assert "exclude_patterns" in parsed
     assert parsed["full_scan"] is False
-    print(f"✅ 扫描请求格式正确")
+    print("✅ 扫描请求格式正确")
     
     # 测试 3: ZIP 文件创建和读取
     print("\n[模拟测试 3] ZIP 文件处理...")

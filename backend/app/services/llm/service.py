@@ -1394,9 +1394,10 @@ Please analyze the following code:
         rules = None
 
         if db_session:
-            from app.models.prompt_template import PromptTemplate
             from sqlalchemy.future import select
             from sqlalchemy.orm import selectinload
+
+            from app.models.prompt_template import PromptTemplate
 
             # 获取提示词模板
             if prompt_template_id:

@@ -8,6 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.api.v1.endpoints import config as api
 from app.db.base import Base
 from app.models.user import User
@@ -23,8 +26,6 @@ from app.services.audit_engine.runtime import (
 from app.services.llm import model_discovery
 from app.services.llm.service import LLMService
 from app.services.llm.types import LLMConfig, LLMProvider, set_runtime_allowed_endpoints
-from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _cfg(provider: LLMProvider = LLMProvider.OPENAI_COMPATIBLE, **kwargs) -> LLMConfig:
@@ -234,8 +235,9 @@ async def test_loop_does_not_retry_non_reasoning_truncation_or_content_filter(ch
 
 
 async def test_loop_allows_one_retry_per_turn_and_respects_budget():
-    from app.services.audit_engine.runtime import BaseAuditTool, ToolExecutionResult
     from pydantic import BaseModel
+
+    from app.services.audit_engine.runtime import BaseAuditTool, ToolExecutionResult
 
     class EmptyArgs(BaseModel):
         pass
@@ -480,6 +482,7 @@ async def test_provider_reasoning_exhaustion_error_retries_once_with_low_effort(
 
 def test_litellm_adapter_preserves_reasoning_effort_on_openai_compatible():
     import litellm
+
     from app.services.llm.adapters.litellm_adapter import LiteLLMAdapter
     from app.services.llm.types import LLMMessage, LLMRequest
 

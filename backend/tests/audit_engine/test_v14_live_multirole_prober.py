@@ -14,6 +14,8 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from docker.errors import NotFound
+
 from app.services.audit_engine.blind_reproducer import ExternalStagingHttpTransport
 from app.services.audit_engine.framework_truth import ConfigFact, FrameworkTruthTable
 from app.services.audit_engine.live_authz_prober import (
@@ -35,7 +37,6 @@ from app.services.audit_engine.sandbox.live_stack_deployer import (
     detect_stack_blueprint,
     provision_multirole_sessions,
 )
-from docker.errors import NotFound
 
 
 def _fake_jwt(tag: str) -> str:

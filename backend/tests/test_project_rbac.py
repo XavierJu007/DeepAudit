@@ -408,7 +408,8 @@ async def test_task_list_and_statistics_follow_projects(actor, work, rbac_client
         assert stats["total_issues"] == (3 if "owner" in expected else 0) + (
             1 if "system_admin" in expected else 0
         )
-    issues = {"bug": 2} if actor in VIEW else {}
+    # v27 /tasks/stats includes accessible non-rejected AgentFinding rows ("security": 1 from "done").
+    issues = {"bug": 2, "security": 1} if actor in VIEW else {}
     if actor == "system_admin":
         issues["private"] = 1
     assert (await rbac_client.get("/tasks/stats")).json()["issues_by_type"] == issues

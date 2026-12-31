@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.agent_task import AgentTask
 from app.models.task_control import TaskControlEvent
 from app.models.user import User
 from app.services.audit_log_service import record_audit_event
 from app.utils.redaction import redact_secrets
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 
 VALID_CONTROL_ACTIONS: tuple[str, ...] = (
     "PAUSE",

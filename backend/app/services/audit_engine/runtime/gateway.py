@@ -6,10 +6,11 @@ from contextlib import aclosing
 from enum import Enum
 from uuid import uuid4
 
+from pydantic import BaseModel, Field
+
 from app.services.llm import LLMService
 from app.services.llm.tokenizer import TokenEstimator
 from app.services.llm.types import FatalLLMError, llm_error_status
-from pydantic import BaseModel, Field
 
 
 class ModelRole(str, Enum):

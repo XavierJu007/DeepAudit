@@ -14,6 +14,7 @@ Covers:
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
 from app.services.scanner import (
     TEXT_EXTENSIONS,
     TaskControlManager,

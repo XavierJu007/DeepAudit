@@ -1,8 +1,11 @@
 import uuid
-from sqlalchemy import Column, String, Integer, DateTime, Float, Text, ForeignKey
-from sqlalchemy.sql import func
+
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+
 from app.db.base import Base
+
 
 class InstantAnalysis(Base):
     __tablename__ = "instant_analyses"

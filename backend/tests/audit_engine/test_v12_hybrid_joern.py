@@ -13,6 +13,9 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
+from docker.errors import DockerException, ImageNotFound
+from pydantic import ValidationError
+
 from app.services.audit_engine import AuditPipelineConfig, run_standalone_audit
 from app.services.audit_engine.agents import orchestrator, prompts
 from app.services.audit_engine.blackboard import (
@@ -32,8 +35,6 @@ from app.services.audit_engine.sandbox import (
 )
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from docker.errors import DockerException, ImageNotFound
-from pydantic import ValidationError
 
 JAVA_SQLI_FIXTURE = """\
 public class UserController {

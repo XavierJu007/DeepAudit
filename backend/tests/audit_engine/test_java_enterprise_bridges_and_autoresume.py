@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+
 from app.core.config import settings
 from app.models.agent_task import AgentTask, AgentTaskStatus
 from app.models.project import Project

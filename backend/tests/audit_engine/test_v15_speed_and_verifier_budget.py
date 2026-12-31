@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
 from app.services.audit_engine import live_authz_prober
 from app.services.audit_engine.agents import orchestrator as orch_mod
 from app.services.audit_engine.agents.orchestrator import (
@@ -411,7 +412,8 @@ async def test_dual_critic_spawns_only_for_critical_high_in_mixed_findings(
     assert len(batches) == 3
     await orch._review(verify=False)
     assert sorted(dual_calls) == ["f-crit", "f-high"]
-    assert single_calls == [["f-info", "f-low", "f-med"]]
+    # _review orders batchable findings by severity descending (med > low > info).
+    assert single_calls == [["f-med", "f-low", "f-info"]]
 
     # Even if a mixed batch reaches _review_critic_batch directly, dual-critic stays high/critical only.
     dual_calls.clear()

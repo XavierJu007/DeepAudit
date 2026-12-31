@@ -10,7 +10,6 @@ from typing import Callable
 
 from app.core.config import settings
 
-
 MAX_ARCHIVE_BYTES = 500 * 1024 * 1024
 
 

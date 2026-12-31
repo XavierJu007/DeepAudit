@@ -7,12 +7,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
+
 from app.api import deps
 from app.api.v1.api import api_router
 from app.core.security import create_access_token
 from app.db.session import get_db
 from app.services.audit_engine import benchmark_lab
-from fastapi import FastAPI
 
 _CORPUS_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "v14_cve_corpus"
 _EXPECTED_STACKS = {

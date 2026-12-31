@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+from audit_engine.test_api_v2 import api_env  # noqa: F401 - pytest fixture
 from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
 
 from app.api import deps
@@ -22,10 +23,17 @@ from app.models.agent_task import AgentEvent, AgentTask
 from app.models.audit import AuditTask
 from app.services import zip_storage
 from app.services.audit_engine import persistence
-from app.services.llm import LLMConfig, LLMError, LLMMessage, LLMProvider, LLMRequest, LLMResponse, LLMService
+from app.services.llm import (
+    LLMConfig,
+    LLMError,
+    LLMMessage,
+    LLMProvider,
+    LLMRequest,
+    LLMResponse,
+    LLMService,
+)
 from app.services.llm.adapters import BaiduAdapter
 from app.services.llm.factory import LLMFactory
-from audit_engine.test_api_v2 import api_env
 
 
 async def test_baidu_form_credentials_and_httpx_log_redaction(caplog):
@@ -88,12 +96,12 @@ def upload_dir(tmp_path, monkeypatch):
     return staging
 
 
-async def upload(api_env, file, background):
-    async with api_env["session_factory"]() as db:
-        return await scan.scan_zip(background, api_env["project"].id, file, None, db, api_env["owner"])
+async def upload(env, file, background):
+    async with env["session_factory"]() as db:
+        return await scan.scan_zip(background, env["project"].id, file, None, db, env["owner"])
 
 
-async def test_oversize_zip_stops_reading_and_removes_partial_copy(api_env, upload_dir, monkeypatch):
+async def test_oversize_zip_stops_reading_and_removes_partial_copy(api_env, upload_dir, monkeypatch):  # noqa: F811
     chunk = 64 * 1024
     monkeypatch.setattr(scan, "MAX_ARCHIVE_BYTES", chunk)
     save = AsyncMock()
@@ -112,7 +120,7 @@ async def test_oversize_zip_stops_reading_and_removes_partial_copy(api_env, uplo
 
 
 @pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
-async def test_zip_staging_cleanup_on_persistence_failure(api_env, upload_dir, monkeypatch, error):
+async def test_zip_staging_cleanup_on_persistence_failure(api_env, upload_dir, monkeypatch, error):  # noqa: F811
     async def fail_save(project_id, path, filename, **kwargs):
         assert Path(path).read_bytes() == b"upload"
         raise error()
@@ -124,7 +132,7 @@ async def test_zip_staging_cleanup_on_persistence_failure(api_env, upload_dir, m
     assert not list(upload_dir.iterdir()) and not background.tasks
 
 
-async def test_zip_at_limit_scans_persisted_copy_and_removes_staging(api_env, upload_dir, monkeypatch):
+async def test_zip_at_limit_scans_persisted_copy_and_removes_staging(api_env, upload_dir, monkeypatch):  # noqa: F811
     data = BytesIO()
     with ZipFile(data, "w") as archive:
         archive.writestr("hello.py", "#" + "x" * (64 * 1024))
@@ -145,7 +153,7 @@ async def test_zip_at_limit_scans_persisted_copy_and_removes_staging(api_env, up
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
-async def test_overlapping_workers_close_only_their_own_adapter(api_env, tmp_path, monkeypatch, cancel_first):
+async def test_overlapping_workers_close_only_their_own_adapter(api_env, tmp_path, monkeypatch, cancel_first):  # noqa: F811
     bundle = {"llmConfig": {"llmProvider": "baidu", "llmApiKey": "test:key", "llmModel": "ERNIE-4.0"}}
     monkeypatch.setattr(persistence, "_load_user_config_bundle", AsyncMock(return_value=bundle))
     monkeypatch.setattr(LLMFactory, "_adapters", {})
@@ -210,7 +218,7 @@ async def test_overlapping_workers_close_only_their_own_adapter(api_env, tmp_pat
     cached.close.assert_not_awaited()
 
 
-async def test_paginated_sse_releases_auth_and_replay_sessions(api_env, monkeypatch, mock_settings):
+async def test_paginated_sse_releases_auth_and_replay_sessions(api_env, monkeypatch, mock_settings):  # noqa: F811
     factory = api_env["session_factory"]
     task_id = "replay"
     async with factory() as db:

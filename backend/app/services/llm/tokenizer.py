@@ -6,7 +6,6 @@ Token Estimator - Token 计数器
 
 import json
 import logging
-from functools import lru_cache
 from typing import Optional
 
 logger = logging.getLogger(__name__)

@@ -6,8 +6,8 @@ import pytest
 
 from app.core.encryption import (
     EncryptionService,
-    encrypt_sensitive_data,
     decrypt_sensitive_data,
+    encrypt_sensitive_data,
 )
 
 

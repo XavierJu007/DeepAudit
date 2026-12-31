@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.db.base import Base
 from app.models.audit import AuditTask
 from app.models.project import Project
@@ -18,7 +20,6 @@ from app.services.audit_engine.intelligence import CodeIndex
 from app.services.audit_engine.recon_model import build_recon_model, format_recon_prompt_context
 from app.services.audit_engine.sast.normalizer import make_signal
 from app.services.llm import LLMConfig, LLMProvider, LLMService
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _tool(name: str, **args):
@@ -242,6 +243,7 @@ def test_build_recon_model_extracts_signals_without_host_paths(tmp_path: Path):
         "scan_breakdown",
         "baseline_project_map",
         "business_logic_anomalies",
+        "reachable_sca",
     }
     _assert_no_host_path(recon, tmp_path)
 
@@ -553,6 +555,13 @@ async def test_deep_depth_covers_zero_signal_helpers_and_runs_full_pipeline(tmp_
     _write(
         tmp_path, "app/helpers/math_util.py", "def add(a: int, b: int) -> int:\n    return a + b\n"
     )
+    # Exceed the 12-file small-repo coalescing cap so P2 helpers keep their own P2 slice.
+    for i in range(9):
+        _write(
+            tmp_path,
+            f"app/helpers/extra_{i}.py",
+            f"def extra_{i}(v: int) -> int:\n    return v + {i}\n",
+        )
 
     states = []
 

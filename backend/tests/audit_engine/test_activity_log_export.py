@@ -2,10 +2,11 @@ import json
 from datetime import UTC, datetime
 
 import pytest
-from app.models.agent_task import AgentEvent, AgentTask, AgentTreeNode
-from app.services.audit_engine import persistence
 from audit_engine.test_api_v2 import api_env  # noqa: F401 - pytest fixture
 from sqlalchemy import insert
+
+from app.models.agent_task import AgentEvent, AgentTask, AgentTreeNode
+from app.services.audit_engine import persistence
 
 TASK_ID = "abcdef01-2345-6789-abcd-0123456789ab"
 URL = f"/api/v1/agent-tasks/{TASK_ID}/events/export"
