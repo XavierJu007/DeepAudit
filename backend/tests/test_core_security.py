@@ -2,7 +2,7 @@
 Tests for app.core.security module.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from secrets import token_hex
 
 import pytest
@@ -87,18 +87,18 @@ class TestAccessToken:
     def test_create_access_token_default_expiry(self, mock_settings):
         token = create_access_token(subject="user123")
         payload = jwt.decode(token, mock_settings.SECRET_KEY, algorithms=[ALGORITHM])
-        exp = datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
+        exp = datetime.fromtimestamp(payload["exp"], tz=UTC)
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expected = now + timedelta(minutes=mock_settings.ACCESS_TOKEN_EXPIRE_MINUTES)
         # Allow 2 minute tolerance for test execution time
         assert abs((exp - expected).total_seconds()) < 120
 
     def test_create_access_token_custom_expiry(self, mock_settings):
         custom_delta = timedelta(minutes=5)
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         token = create_access_token(subject="user123", expires_delta=custom_delta)
-        after = datetime.now(timezone.utc)
+        after = datetime.now(UTC)
 
         payload = jwt.decode(token, mock_settings.SECRET_KEY, algorithms=[ALGORITHM])
         exp_ts = payload["exp"]

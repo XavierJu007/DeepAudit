@@ -209,7 +209,7 @@ def probe_live_authz_matrix(route_matrix: Any, transport: Any, sessions: MultiRo
                 reason = idor_reason or 'user_b accessed user_a resource'
                 evidence = [steps['user_b']]
                 counter_evidence = [steps['unauth'], steps['user_a']]
-            elif unauth_guarded and is_privileged and low_priv_roles and all((steps[r]['guarded'] or int(raw_resps[r].get('status_code', 0) or 0) == 404 for r in low_priv_roles)):
+            elif unauth_guarded and is_privileged and low_priv_roles and all(steps[r]['guarded'] or int(raw_resps[r].get('status_code', 0) or 0) == 404 for r in low_priv_roles):
                 verdict = 'confirmed_guarded'
                 reason = 'Privileged route denied unauthenticated and low-privilege roles'
                 evidence = [steps['unauth']] + [steps[r] for r in low_priv_roles]
@@ -228,15 +228,15 @@ def probe_live_authz_matrix(route_matrix: Any, transport: Any, sessions: MultiRo
                 verdict = 'inconclusive'
                 reason = 'Dynamic resource route returned accessible responses to both user_a and user_b without definitive ownership proof'
                 evidence = [steps[r] for r in roles_to_probe]
-            elif unauth_guarded and any((role_spa_fallback.get(r, False) for r in low_priv_roles)):
+            elif unauth_guarded and any(role_spa_fallback.get(r, False) for r in low_priv_roles):
                 verdict = 'inconclusive'
                 reason = 'Response matched SPA HTML fallback returned for nonexistent path'
                 evidence = [steps[r] for r in roles_to_probe]
-            elif unauth_guarded and any((not steps[r]['guarded'] and int(raw_resps[r].get('status_code', 0) or 0) in _la_attr('_NON_AUTH_ERROR_HTTP_STATUSES', _NON_AUTH_ERROR_HTTP_STATUSES) for r in low_priv_roles)):
+            elif unauth_guarded and any(not steps[r]['guarded'] and int(raw_resps[r].get('status_code', 0) or 0) in _la_attr('_NON_AUTH_ERROR_HTTP_STATUSES', _NON_AUTH_ERROR_HTTP_STATUSES) for r in low_priv_roles):
                 verdict = 'inconclusive'
                 reason = 'Unauthenticated access was blocked, but authenticated probe returned a non-auth HTTP error before authorization could be verified'
                 evidence = [steps[r] for r in roles_to_probe]
-            elif unauth_guarded and (is_privileged or is_dynamic) and any((_la_attr('_is_business_error_or_validation_failure', _is_business_error_or_validation_failure)(raw_resps[r]) for r in low_priv_roles)):
+            elif unauth_guarded and (is_privileged or is_dynamic) and any(_la_attr('_is_business_error_or_validation_failure', _is_business_error_or_validation_failure)(raw_resps[r]) for r in low_priv_roles):
                 verdict = 'inconclusive'
                 reason = 'Unauthenticated access was blocked, but low-privilege probe returned a validation or business error before authorization could be verified'
                 evidence = [steps[r] for r in roles_to_probe]
@@ -248,14 +248,14 @@ def probe_live_authz_matrix(route_matrix: Any, transport: Any, sessions: MultiRo
                     counter_evidence = [steps[admin_role]]
                 elif breached_low_role:
                     counter_evidence = [steps[breached_low_role]]
-            elif unauth_status == 404 and (admin_accessible or any((role_accessible.get(r, False) for r in low_priv_roles))):
+            elif unauth_status == 404 and (admin_accessible or any(role_accessible.get(r, False) for r in low_priv_roles)):
                 verdict = 'confirmed_guarded'
                 reason = 'Route returned 404 to unauthenticated caller while accessible to authenticated role'
                 evidence = [steps['unauth']]
-                allowed_role = admin_role if admin_accessible else next((r for r in low_priv_roles if role_accessible.get(r, False)))
+                allowed_role = admin_role if admin_accessible else next(r for r in low_priv_roles if role_accessible.get(r, False))
                 if allowed_role:
                     counter_evidence = [steps[allowed_role]]
-            elif any((role_spa_fallback.get(r, False) for r in auth_roles)):
+            elif any(role_spa_fallback.get(r, False) for r in auth_roles):
                 verdict = 'inconclusive'
                 reason = 'Response matched SPA HTML fallback returned for nonexistent path'
                 evidence = [steps[r] for r in roles_to_probe]

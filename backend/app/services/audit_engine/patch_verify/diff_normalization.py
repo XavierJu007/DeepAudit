@@ -206,9 +206,9 @@ def _find_go_prewarm_base_volume(docker_client_factory: Callable[[], Any]) -> st
 def _is_go_offline_module_unavailable(stdout: str, stderr: str) -> bool:
     """Return True only when Go output shows offline module fetch failure with no code/test failure."""
     combined = f'{stdout}\n{stderr}'.lower()
-    if any((marker in combined for marker in _pv_attr('_GO_OFFLINE_FAILURE_EXCLUDE_MARKERS', _GO_OFFLINE_FAILURE_EXCLUDE_MARKERS))):
+    if any(marker in combined for marker in _pv_attr('_GO_OFFLINE_FAILURE_EXCLUDE_MARKERS', _GO_OFFLINE_FAILURE_EXCLUDE_MARKERS)):
         return False
-    return any((marker in combined for marker in _pv_attr('_GO_OFFLINE_UNAVAILABLE_MARKERS', _GO_OFFLINE_UNAVAILABLE_MARKERS)))
+    return any(marker in combined for marker in _pv_attr('_GO_OFFLINE_UNAVAILABLE_MARKERS', _GO_OFFLINE_UNAVAILABLE_MARKERS))
 
 
 def _strip_single_diff_fence(text: str) -> str:
@@ -227,10 +227,10 @@ def _is_hunk_header_line(line: str) -> bool:
 
 def _looks_like_unified_diff(text: str) -> bool:
     lines = text.replace('\r\n', '\n').replace('\r', '\n').splitlines()
-    has_old = any((ln.startswith('--- ') for ln in lines))
-    has_new = any((ln.startswith('+++ ') for ln in lines))
-    has_hunk = any((_pv_attr('_is_hunk_header_line', _is_hunk_header_line)(ln) for ln in lines))
-    return has_old and has_new and has_hunk or any((ln.startswith('diff --git ') for ln in lines))
+    has_old = any(ln.startswith('--- ') for ln in lines)
+    has_new = any(ln.startswith('+++ ') for ln in lines)
+    has_hunk = any(_pv_attr('_is_hunk_header_line', _is_hunk_header_line)(ln) for ln in lines)
+    return has_old and has_new and has_hunk or any(ln.startswith('diff --git ') for ln in lines)
 
 
 def _read_target_file_lines(copy_root: Path, rel_path: str) -> list[str]:
@@ -306,7 +306,7 @@ def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str, *, ign
         if not line:
             idx += 1
             continue
-        if any((line.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS))):
+        if any(line.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS)):
             raise ValueError('Binary diffs, renames, and copies are not supported')
         has_git_header = False
         git_header_line: str | None = None
@@ -322,11 +322,11 @@ def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str, *, ign
             idx += 1
             while idx < total and (not raw_lines[idx].startswith('--- ')):
                 meta = raw_lines[idx]
-                if any((meta.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS))):
+                if any(meta.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS)):
                     raise ValueError('Binary diffs, renames, and copies are not supported')
                 if '120000' in meta and 'mode' in meta:
                     raise ValueError('Symlink mode changes are forbidden in patches')
-                if not any((meta.startswith(prefix) for prefix in _pv_attr('_BENIGN_DIFF_METADATA', _BENIGN_DIFF_METADATA))):
+                if not any(meta.startswith(prefix) for prefix in _pv_attr('_BENIGN_DIFF_METADATA', _BENIGN_DIFF_METADATA)):
                     raise ValueError('Unexpected diff metadata header')
                 meta_lines.append(meta)
                 idx += 1
@@ -367,9 +367,9 @@ def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str, *, ign
             header_path = new_path if new_path is not None else old_path
             assert header_path is not None
             out_lines.append(f'diff --git a/{header_path} b/{header_path}')
-        if old_path is None and (not any((m.startswith('new file mode ') for m in meta_lines))):
+        if old_path is None and (not any(m.startswith('new file mode ') for m in meta_lines)):
             out_lines.append('new file mode 100644')
-        if new_path is None and (not any((m.startswith('deleted file mode ') for m in meta_lines))):
+        if new_path is None and (not any(m.startswith('deleted file mode ') for m in meta_lines)):
             out_lines.append('deleted file mode 100644')
         out_lines.append(old_line)
         out_lines.append(new_line)
@@ -402,7 +402,7 @@ def _normalize_unified_diff_for_workspace(copy_root: Path, fix_diff: str, *, ign
                     break
                 if cur.startswith('--- ') and idx + 1 < total and raw_lines[idx + 1].startswith('+++ '):
                     break
-                if any((cur.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS))):
+                if any(cur.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS)):
                     raise ValueError('Binary diffs, renames, and copies are not supported')
                 if cur == '' or cur[0] in {' ', '+', '-'} or cur.startswith('\\ No newline at end of file'):
                     body_lines.append(cur)
@@ -526,8 +526,8 @@ def _resolve_patch_session_auth(finding: Mapping[str, Any], sessions: Any, *, ro
                 selected = exp
     if selected is None:
         precond = finding.get('attack_preconditions')
-        precond_text = ' '.join((str(x) for x in precond)) if isinstance(precond, list) else str(precond or '')
-        haystack = ' '.join((str(x or '') for x in (finding.get('title'), finding.get('summary'), precond_text)))
+        precond_text = ' '.join(str(x) for x in precond) if isinstance(precond, list) else str(precond or '')
+        haystack = ' '.join(str(x or '') for x in (finding.get('title'), finding.get('summary'), precond_text))
         if _pv_attr('_UNAUTH_ROLE_RE', _UNAUTH_ROLE_RE).search(haystack):
             return ('unauth', {}, {})
         for cand_role, pat in _pv_attr('_ROLE_PICK_PATTERNS', _ROLE_PICK_PATTERNS):
@@ -646,7 +646,7 @@ def _all_removed_lines_match_uniquely(copy_root: Path, file_patches: Sequence[An
             orig_lines = _pv_attr('_read_target_file_lines', _read_target_file_lines)(copy_root, fpatch.old_path)
         except (OSError, UnicodeDecodeError, ValueError):
             return False
-        counts = Counter((key for ln in orig_lines if (key := _pv_attr('_normalize_space_change', _normalize_space_change)(ln).strip())))
+        counts = Counter(key for ln in orig_lines if (key := _pv_attr('_normalize_space_change', _normalize_space_change)(ln).strip()))
         for hunk in fpatch.hunks:
             removed = [text for tag, text in hunk.lines if tag == '-']
             if not removed:

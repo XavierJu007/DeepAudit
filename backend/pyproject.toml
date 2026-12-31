@@ -137,6 +137,10 @@ ignore = [
     "C901",  # too complex
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# Preserve literal unified-diff context lines containing spaces in test fixtures.
+"tests/test_v28_1_regression_fixes.py" = ["W293"]
+
 [tool.ruff.format]
 quote-style = "double"
 

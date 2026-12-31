@@ -684,7 +684,7 @@ def _collect_spring_configs(root: Path) -> list[tuple[str, str]]:
     """Collect up to 20 application*.yml/yaml/properties files without touching compose files."""
     results: list[tuple[str, str]] = []
     for folder, dirs, files in _ls_attr('os', os).walk(root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) and (not d.startswith('.')))
         folder_path = Path(folder)
         depth = len(folder_path.relative_to(root).parts)
         if depth > 5:
@@ -759,7 +759,7 @@ def _validate_header_or_cookie_map(mapping: dict[str, Any] | None, *, label: str
 
 def _validate_mirror_url(raw: str, *, env_name: str) -> str:
     """Validate an optional http(s) mirror/index/registry URL without shell or XML metacharacters."""
-    if not isinstance(raw, str) or not raw or any((ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)) or _ls_attr('_UNSAFE_MIRROR_CHAR_RE', _UNSAFE_MIRROR_CHAR_RE).search(raw):
+    if not isinstance(raw, str) or not raw or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw) or _ls_attr('_UNSAFE_MIRROR_CHAR_RE', _UNSAFE_MIRROR_CHAR_RE).search(raw):
         raise ValueError(f'Invalid {env_name}: must be a clean http(s) URL without spaces or control/shell characters')
     parsed = _ls_attr('urllib', urllib).parse.urlsplit(raw)
     try:
@@ -780,7 +780,7 @@ def _read_mirror_url_env(env_name: str) -> str | None:
 
 def _validate_goproxy(raw: str) -> str:
     """Validate comma-separated ``SHADOWLENS_GOPROXY`` entries (http(s) URL, ``direct``, or ``off``)."""
-    if not isinstance(raw, str) or not raw or any((ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw)) or _ls_attr('_UNSAFE_MIRROR_CHAR_RE', _UNSAFE_MIRROR_CHAR_RE).search(raw):
+    if not isinstance(raw, str) or not raw or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw) or _ls_attr('_UNSAFE_MIRROR_CHAR_RE', _UNSAFE_MIRROR_CHAR_RE).search(raw):
         raise ValueError("Invalid SHADOWLENS_GOPROXY: must be comma-separated http(s) URLs, 'direct', or 'off'")
     parts = raw.split(',')
     validated: list[str] = []
@@ -826,4 +826,4 @@ def _find_prewarm_base_volume(client: docker.DockerClient, vol_name: str) -> str
 def _is_transient_build_error(logs: str) -> bool:
     """Return True when build output matches known transient network or DNS failures."""
     low = (logs or '').lower()
-    return any((marker in low for marker in _ls_attr('_TRANSIENT_BUILD_ERROR_MARKERS', _TRANSIENT_BUILD_ERROR_MARKERS)))
+    return any(marker in low for marker in _ls_attr('_TRANSIENT_BUILD_ERROR_MARKERS', _TRANSIENT_BUILD_ERROR_MARKERS))

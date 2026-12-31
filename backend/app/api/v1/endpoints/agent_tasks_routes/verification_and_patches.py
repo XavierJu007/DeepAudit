@@ -136,7 +136,7 @@ async def blind_reproduce_agent_finding(task_id: str, finding_id: str, body: Bli
     await db.flush()
     all_findings = (await db.execute(select(AgentFinding).where(AgentFinding.task_id == task_id))).scalars().all()
     active_findings = [f for f in all_findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
-    task.verified_count = sum((1 for f in active_findings if f.is_verified))
+    task.verified_count = sum(1 for f in active_findings if f.is_verified)
     repo_stats = dict(task.repo_stats or {})
     telemetry = dict(repo_stats.get('stage_telemetry')) if isinstance(repo_stats.get('stage_telemetry'), dict) else {}
     existing_vb = dict(telemetry.get('verification_breakdown')) if isinstance(telemetry.get('verification_breakdown'), dict) else {}

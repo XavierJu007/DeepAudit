@@ -79,7 +79,7 @@ def _collect_repair_snippets(copy_root: Path, fix_diff: str, finding: Mapping[st
                 ranges.append((lo, hi))
         for lo, hi in ranges:
             header = f'### {rel} (lines {lo}-{hi} of {len(orig_lines)})\n'
-            body = '\n'.join((f'{i}: {orig_lines[i - 1]}' for i in range(lo, hi + 1))) + '\n'
+            body = '\n'.join(f'{i}: {orig_lines[i - 1]}' for i in range(lo, hi + 1)) + '\n'
             block = _pv_attr('redact_secrets', redact_secrets)(header + body)
             remaining = max_snippet_chars - used_chars
             if remaining <= len(header) + 16:
@@ -194,7 +194,7 @@ def _call_repair_llm_service(llm_service: Any, messages: list[dict[str, str]]) -
             if method_name == 'chat_completion':
                 try:
                     params = _pv_attr('inspect', inspect).signature(fn).parameters
-                    if 'reasoning_effort' in params or any((p.kind == _pv_attr('inspect', inspect).Parameter.VAR_KEYWORD for p in params.values())):
+                    if 'reasoning_effort' in params or any(p.kind == _pv_attr('inspect', inspect).Parameter.VAR_KEYWORD for p in params.values()):
                         kwargs['reasoning_effort'] = 'low'
                 except (TypeError, ValueError):
                     pass
@@ -212,7 +212,7 @@ def _call_repair_llm_service(llm_service: Any, messages: list[dict[str, str]]) -
         return complete_fn(messages)
     generate_fn = getattr(llm_service, 'generate', None)
     if callable(generate_fn):
-        prompt = '\n\n'.join((f"{m['role'].upper()}:\n{m['content']}" for m in messages))
+        prompt = '\n\n'.join(f"{m['role'].upper()}:\n{m['content']}" for m in messages)
         return generate_fn(prompt)
     return None
 

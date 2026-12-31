@@ -229,13 +229,13 @@ def _normalize_expand_file_path(raw: str) -> str:
     if not isinstance(raw, str):
         raise HTTPException(status_code=400, detail='文件路径必须是字符串')
     text = raw.strip()
-    if not text or any((ch in text for ch in ('\x00', '\r', '\n'))):
+    if not text or any(ch in text for ch in ('\x00', '\r', '\n')):
         raise HTTPException(status_code=400, detail='非法的文件路径')
     if text.startswith(('/', '\\')) or _at_attr('_DRIVE_PREFIX_RE', _DRIVE_PREFIX_RE).match(text) or PurePosixPath(text).is_absolute() or PureWindowsPath(text).is_absolute():
         raise HTTPException(status_code=400, detail=f'禁止使用绝对路径: {text}')
     slashed = text.replace('\\', '/')
     parts = [part for part in slashed.split('/') if part]
-    if any((part == '..' for part in parts)):
+    if any(part == '..' for part in parts):
         raise HTTPException(status_code=400, detail=f'禁止路径穿越: {text}')
     normalized = _at_attr('posixpath', posixpath).normpath(slashed)
     if normalized in {'', '.', '..'} or normalized.startswith(('../', '/')):
@@ -1180,8 +1180,8 @@ async def expand_agent_task_slices(task_id: str, body: ExpandSlicesRequest, back
         raise HTTPException(status_code=409, detail='任务正在运行中，无法并发扩展切片')
     if task.status not in {AgentTaskStatus.COMPLETED, AgentTaskStatus.PARTIAL, AgentTaskStatus.FAILED, AgentTaskStatus.CANCELLED, AgentTaskStatus.PAUSED}:
         raise HTTPException(status_code=400, detail=f'当前状态无法扩展切片: {task.status}')
-    requested_slice_ids = list(dict.fromkeys((str(sid).strip() for sid in body.slice_ids or [] if isinstance(sid, str) and sid.strip())))
-    clean_file_paths = list(dict.fromkeys((_at_attr('_normalize_expand_file_path', _normalize_expand_file_path)(fp) for fp in body.file_paths or [])))
+    requested_slice_ids = list(dict.fromkeys(str(sid).strip() for sid in body.slice_ids or [] if isinstance(sid, str) and sid.strip()))
+    clean_file_paths = list(dict.fromkeys(_at_attr('_normalize_expand_file_path', _normalize_expand_file_path)(fp) for fp in body.file_paths or []))
     if not requested_slice_ids and (not clean_file_paths):
         raise HTTPException(status_code=400, detail='请至少提供一个待扩展切片或仓库相对文件路径')
     expanded_slice_ids: list[str] = []

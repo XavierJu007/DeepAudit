@@ -9,9 +9,8 @@ import shutil
 import tempfile
 from collections.abc import Iterable
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
 
 from app.core.config import settings
 
@@ -42,7 +41,7 @@ def get_project_zip_meta_path(project_id: str) -> Path:
     return get_project_zip_path(project_id).with_suffix(".meta")
 
 
-def _read_metadata(path: Path) -> Optional[dict]:
+def _read_metadata(path: Path) -> dict | None:
     if path.is_symlink() or not path.is_file():
         return None
     try:
@@ -80,15 +79,15 @@ def _atomic_file(path: Path, mode: str):
 
 
 async def save_project_zip(project_id: str, file_path: str, original_filename: str,
-                           owner_id: Optional[str] = None) -> dict:
+                           owner_id: str | None = None) -> dict:
     """
     保存项目ZIP文件
-    
+
     Args:
         project_id: 项目ID
         file_path: 临时文件路径
         original_filename: 原始文件名
-        
+
     Returns:
         文件元数据
     """
@@ -96,30 +95,30 @@ async def save_project_zip(project_id: str, file_path: str, original_filename: s
     meta_path = get_project_zip_meta_path(project_id)
     if zip_id_aliases_existing_files(project_id):
         raise ValueError("此项目 ID 与已有 ZIP 文件冲突")
-    
+
     # 复制文件到存储目录
     with open(file_path, "rb") as source, _atomic_file(target_path, "wb") as dest:
         shutil.copyfileobj(source, dest)
         file_size = dest.tell()
-    
+
     # 保存元数据
     meta = {
         "original_filename": original_filename,
         "file_size": file_size,
-        "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        "uploaded_at": datetime.now(UTC).isoformat(),
         "project_id": project_id,
         "owner_id": owner_id,
     }
-    
+
     with _atomic_file(meta_path, "w") as f:
         json.dump(meta, f)
-    
+
     print(f"✓ ZIP文件已保存: {project_id} ({file_size / 1024 / 1024:.2f} MB)")
-    
+
     return meta
 
 
-async def load_project_zip(project_id: str, owner_id: Optional[str] = None) -> Optional[str]:
+async def load_project_zip(project_id: str, owner_id: str | None = None) -> str | None:
     """Only open attachments for the owner of an authorized project row."""
     if not owner_id or await get_project_zip_meta(project_id, owner_id) is None:
         return None
@@ -141,13 +140,13 @@ async def open_project_zip(project_id: str, owner_id: str):
         yield archive
 
 
-async def get_project_zip_meta(project_id: str, owner_id: Optional[str] = None) -> Optional[dict]:
+async def get_project_zip_meta(project_id: str, owner_id: str | None = None) -> dict | None:
     """
     获取项目ZIP文件元数据
-    
+
     Args:
         project_id: 项目ID
-        
+
     Returns:
         元数据字典，如果不存在返回None
     """
@@ -155,7 +154,7 @@ async def get_project_zip_meta(project_id: str, owner_id: Optional[str] = None) 
         return None
     archive = get_project_zip_path(project_id)
     meta_path = get_project_zip_meta_path(project_id)
-    
+
     if archive.is_symlink() or not archive.is_file():
         return None
     meta = _read_metadata(meta_path)
@@ -193,10 +192,10 @@ def stage_project_zip_deletions(project_ids: Iterable[str]):
 async def delete_project_zip(project_id: str) -> bool:
     """
     删除项目ZIP文件
-    
+
     Args:
         project_id: 项目ID
-        
+
     Returns:
         是否成功删除
     """
@@ -204,27 +203,27 @@ async def delete_project_zip(project_id: str) -> bool:
         return False
     zip_path = get_project_zip_path(project_id)
     meta_path = get_project_zip_meta_path(project_id)
-    
+
     deleted = False
-    
+
     if zip_path.is_symlink() or zip_path.exists():
         os.remove(zip_path)
         deleted = True
         print(f"✓ 已删除ZIP文件: {project_id}")
-    
+
     if meta_path.is_symlink() or meta_path.exists():
         os.remove(meta_path)
-    
+
     return deleted
 
 
-async def has_project_zip(project_id: str, owner_id: Optional[str] = None) -> bool:
+async def has_project_zip(project_id: str, owner_id: str | None = None) -> bool:
     """
     检查项目是否有ZIP文件
-    
+
     Args:
         project_id: 项目ID
-        
+
     Returns:
         是否存在ZIP文件
     """

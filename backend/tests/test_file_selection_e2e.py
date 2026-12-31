@@ -70,11 +70,11 @@ def create_test_zip() -> str:
     """创建测试 ZIP 文件"""
     temp_dir = tempfile.mkdtemp()
     zip_path = os.path.join(temp_dir, "test_project.zip")
-    
+
     with zipfile.ZipFile(zip_path, 'w') as zf:
         for filename, content in TEST_FILES.items():
             zf.writestr(filename, content)
-    
+
     print(f"✅ 创建测试 ZIP 文件: {zip_path}")
     return zip_path
 
@@ -90,21 +90,21 @@ def get_headers(token: str = None):
 
 class FileSelectionE2ETest:
     """端到端测试类"""
-    
+
     def __init__(self):
         # 禁用环境代理设置，避免 502 错误
         self.client = httpx.Client(timeout=30.0, proxy=None, trust_env=False)
         self.project_id = None
         self.zip_path = None
         self.token = AUTH_TOKEN
-    
+
     def cleanup(self):
         """清理测试资源"""
         if self.zip_path and os.path.exists(self.zip_path):
             os.remove(self.zip_path)
             os.rmdir(os.path.dirname(self.zip_path))
             print("✅ 清理临时文件")
-        
+
         if self.project_id:
             try:
                 self.client.delete(
@@ -114,19 +114,19 @@ class FileSelectionE2ETest:
                 print(f"✅ 删除测试项目: {self.project_id}")
             except Exception as e:
                 print(f"⚠️ 删除项目失败: {e}")
-        
+
         self.client.close()
-    
+
     def test_health_check(self) -> bool:
         """测试服务健康状态并登录"""
         print("\n[测试] 服务健康检查...")
-        
+
         # 尝试访问健康检查端点
         # BASE_URL 是 http://localhost:8000/api/v1，需要去掉 /api/v1
         base = BASE_URL.rsplit('/api/v1', 1)[0]
         health_url = f"{base}/health"
         print(f"  健康检查 URL: {health_url}")
-        
+
         try:
             response = self.client.get(health_url)
             print(f"  响应状态: {response.status_code}")
@@ -138,30 +138,30 @@ class FileSelectionE2ETest:
         except Exception as e:
             print(f"❌ 无法连接服务: {e}")
             return False
-        
+
         if not self.token:
             print("❌ 请设置测试账户的 AUTH_TOKEN")
             return False
 
         return True
-    
+
     def test_create_project(self) -> bool:
         """测试创建 ZIP 项目"""
         print("\n[测试] 创建 ZIP 项目...")
-        
+
         project_data = {
             "name": f"Test Project {int(time.time())}",
             "description": "文件选择功能测试项目",
             "source_type": "zip",
         }
-        
+
         try:
             response = self.client.post(
                 f"{BASE_URL}/projects/",
                 json=project_data,
                 headers=get_headers(self.token)
             )
-            
+
             if response.status_code == 200:
                 data = response.json()
                 self.project_id = data.get("id")
@@ -176,30 +176,30 @@ class FileSelectionE2ETest:
         except Exception as e:
             print(f"❌ 请求失败: {e}")
             return False
-    
+
     def test_upload_zip(self) -> bool:
         """测试上传 ZIP 文件"""
         if not self.project_id:
             print("⚠️ 跳过：没有项目 ID")
             return False
-        
+
         print("\n[测试] 上传 ZIP 文件...")
-        
+
         self.zip_path = create_test_zip()
-        
+
         try:
             with open(self.zip_path, 'rb') as f:
                 files = {"file": ("test_project.zip", f, "application/zip")}
                 headers = {}
                 if self.token:
                     headers["Authorization"] = f"Bearer {self.token}"
-                
+
                 response = self.client.post(
                     f"{BASE_URL}/projects/{self.project_id}/zip",
                     files=files,
                     headers=headers
                 )
-            
+
             if response.status_code == 200:
                 print("✅ ZIP 文件上传成功")
                 return True
@@ -209,28 +209,28 @@ class FileSelectionE2ETest:
         except Exception as e:
             print(f"❌ 请求失败: {e}")
             return False
-    
+
     def test_get_files_without_exclude(self) -> bool:
         """测试获取文件列表（无排除模式）"""
         if not self.project_id:
             print("⚠️ 跳过：没有项目 ID")
             return False
-        
+
         print("\n[测试] 获取文件列表（无排除模式）...")
-        
+
         try:
             response = self.client.get(
                 f"{BASE_URL}/projects/{self.project_id}/files",
                 headers=get_headers(self.token)
             )
-            
+
             if response.status_code == 200:
                 files = response.json()
                 print(f"✅ 获取到 {len(files)} 个文件")
-                
+
                 # 验证默认排除生效
                 paths = [f["path"] for f in files]
-                
+
                 # 应该包含的文件
                 expected_included = ["src/main.py", "src/utils.py"]
                 for path in expected_included:
@@ -238,7 +238,7 @@ class FileSelectionE2ETest:
                         print(f"  ✓ 包含: {path}")
                     else:
                         print(f"  ✗ 缺少: {path}")
-                
+
                 # 应该被排除的文件
                 expected_excluded = ["node_modules/lib.js", "dist/bundle.js", ".git/config"]
                 for path in expected_excluded:
@@ -246,7 +246,7 @@ class FileSelectionE2ETest:
                         print(f"  ✓ 已排除: {path}")
                     else:
                         print(f"  ✗ 未排除: {path}")
-                
+
                 return True
             else:
                 print(f"❌ 获取失败: {response.status_code} - {response.text}")
@@ -254,44 +254,44 @@ class FileSelectionE2ETest:
         except Exception as e:
             print(f"❌ 请求失败: {e}")
             return False
-    
+
     def test_get_files_with_exclude(self) -> bool:
         """测试获取文件列表（带排除模式）"""
         if not self.project_id:
             print("⚠️ 跳过：没有项目 ID")
             return False
-        
+
         print("\n[测试] 获取文件列表（带自定义排除模式）...")
-        
+
         # 自定义排除模式：排除测试文件和日志（使用路径片段匹配）
         exclude_patterns = [".log", "tests/", "test_"]
-        
+
         try:
             response = self.client.get(
                 f"{BASE_URL}/projects/{self.project_id}/files",
                 params={"exclude_patterns": json.dumps(exclude_patterns)},
                 headers=get_headers(self.token)
             )
-            
+
             if response.status_code == 200:
                 files = response.json()
                 print(f"✅ 获取到 {len(files)} 个文件（应用自定义排除）")
-                
+
                 paths = [f["path"] for f in files]
-                
+
                 # 验证自定义排除生效
                 if "app.log" not in paths:
                     print("  ✓ 已排除: app.log (*.log 模式)")
                 else:
                     print("  ✗ 未排除: app.log")
-                
+
                 # 检查测试文件是否被排除
                 test_files = [p for p in paths if "test" in p.lower()]
                 if not test_files:
                     print("  ✓ 已排除所有测试文件")
                 else:
                     print(f"  ⚠️ 仍包含测试文件: {test_files}")
-                
+
                 return True
             else:
                 print(f"❌ 获取失败: {response.status_code} - {response.text}")
@@ -299,21 +299,21 @@ class FileSelectionE2ETest:
         except Exception as e:
             print(f"❌ 请求失败: {e}")
             return False
-    
+
     def test_scan_with_file_selection(self) -> bool:
         """测试带文件选择的扫描"""
         if not self.project_id:
             print("⚠️ 跳过：没有项目 ID")
             return False
-        
+
         print("\n[测试] 启动扫描（带文件选择和排除模式）...")
-        
+
         scan_request = {
             "file_paths": ["src/main.py"],  # 只扫描一个文件
             "exclude_patterns": [".log", "tests/"],  # 使用路径片段匹配
             "full_scan": False,
         }
-        
+
         try:
             response = self.client.post(
                 f"{BASE_URL}/scan/scan-stored-zip",
@@ -321,7 +321,7 @@ class FileSelectionE2ETest:
                 json=scan_request,
                 headers=get_headers(self.token)
             )
-            
+
             if response.status_code == 200:
                 data = response.json()
                 task_id = data.get("task_id")
@@ -343,7 +343,7 @@ def run_mock_tests():
     print("\n" + "=" * 60)
     print("模拟测试模式（不连接真实服务）")
     print("=" * 60)
-    
+
     # 测试 1: 排除模式参数格式
     print("\n[模拟测试 1] 排除模式参数格式...")
     exclude_patterns = ["node_modules/**", "*.log", "dist/**"]
@@ -351,7 +351,7 @@ def run_mock_tests():
     parsed = json.loads(json_str)
     assert parsed == exclude_patterns
     print(f"✅ JSON 序列化正确: {json_str}")
-    
+
     # 测试 2: 扫描请求格式
     print("\n[模拟测试 2] 扫描请求格式...")
     scan_request = {
@@ -366,24 +366,24 @@ def run_mock_tests():
     assert "exclude_patterns" in parsed
     assert parsed["full_scan"] is False
     print("✅ 扫描请求格式正确")
-    
+
     # 测试 3: ZIP 文件创建和读取
     print("\n[模拟测试 3] ZIP 文件处理...")
     zip_path = create_test_zip()
-    
+
     with zipfile.ZipFile(zip_path, 'r') as zf:
         file_list = zf.namelist()
         print(f"✅ ZIP 包含 {len(file_list)} 个文件")
-        
+
         # 验证文件存在
         assert "src/main.py" in file_list
         assert "node_modules/lib.js" in file_list
-    
+
     # 清理
     os.remove(zip_path)
     os.rmdir(os.path.dirname(zip_path))
     print("✅ 清理完成")
-    
+
     print("\n" + "=" * 60)
     print("🎉 所有模拟测试通过！")
     print("=" * 60)
@@ -396,36 +396,36 @@ def run_e2e_tests():
     print("=" * 60)
     print(f"API 地址: {BASE_URL}")
     print(f"认证状态: {'已配置' if AUTH_TOKEN else '未配置'}")
-    
+
     test = FileSelectionE2ETest()
     results = []
-    
+
     try:
         # 健康检查
         if not test.test_health_check():
             print("\n⚠️ 服务不可用，切换到模拟测试模式")
             run_mock_tests()
             return
-        
+
         # 运行测试
         results.append(("创建项目", test.test_create_project()))
         results.append(("上传 ZIP", test.test_upload_zip()))
         results.append(("获取文件（无排除）", test.test_get_files_without_exclude()))
         results.append(("获取文件（带排除）", test.test_get_files_with_exclude()))
         results.append(("扫描（带文件选择）", test.test_scan_with_file_selection()))
-        
+
     finally:
         test.cleanup()
-    
+
     # 打印结果
     print("\n" + "=" * 60)
     print("测试结果汇总")
     print("=" * 60)
-    
+
     passed = 0
     failed = 0
     skipped = 0
-    
+
     for name, result in results:
         if result is True:
             status = "✅ 通过"
@@ -437,9 +437,9 @@ def run_e2e_tests():
             status = "⚠️ 跳过"
             skipped += 1
         print(f"  {name}: {status}")
-    
+
     print(f"\n总计: {passed} 通过, {failed} 失败, {skipped} 跳过")
-    
+
     if failed == 0:
         print("\n🎉 所有测试通过！")
     else:

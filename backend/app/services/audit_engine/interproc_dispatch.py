@@ -922,8 +922,7 @@ class DispatchResolver:
                     # Extract body slice (brace balanced) for field types & ctor DI.
                     body = _extract_brace_block(src, m.end() - 1)
                     if kind == "interface":
-                        for mm in _JAVA_METHOD_RE.finditer(body):
-                            pass
+                        pass
                     else:
                         for fm in _JAVA_AUTOWIRED_FIELD_RE.finditer(body):
                             self.field_types[(cname, fm.group(2))] = fm.group(1)

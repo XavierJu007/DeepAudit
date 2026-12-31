@@ -12,14 +12,14 @@ class InstantAnalysis(Base):
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id = Column(String, ForeignKey("users.id"), nullable=True) # Can be anonymous? Logic says usually logged in, but localDB allowed check.
-    
+
     language = Column(String, nullable=False)
-    code_content = Column(Text, default="") 
+    code_content = Column(Text, default="")
     analysis_result = Column(Text, default="{}")
     issues_count = Column(Integer, default=0)
     quality_score = Column(Float, default=0.0)
     analysis_time = Column(Float, default=0.0)
-    
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     # Relationships

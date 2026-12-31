@@ -213,31 +213,31 @@ class TestGenerateFingerprint:
 
     def test_deterministic(self):
         """Same inputs always produce the same fingerprint."""
-        kwargs = dict(
-            vulnerability_type="xss",
-            file_path="views.py",
-            line_start=10,
-            function_name="render",
-            code_snippet="<div>{{ user_input }}</div>",
-        )
+        kwargs = {
+            "vulnerability_type": "xss",
+            "file_path": "views.py",
+            "line_start": 10,
+            "function_name": "render",
+            "code_snippet": "<div>{{ user_input }}</div>",
+        }
         f1 = _make_finding(**kwargs)
         f2 = _make_finding(**kwargs)
         assert f1.generate_fingerprint() == f2.generate_fingerprint()
 
     def test_different_vuln_type_different_fingerprint(self):
-        base = dict(file_path="a.py", line_start=1, function_name="f", code_snippet="x")
+        base = {"file_path": "a.py", "line_start": 1, "function_name": "f", "code_snippet": "x"}
         f1 = _make_finding(vulnerability_type="sql_injection", **base)
         f2 = _make_finding(vulnerability_type="xss", **base)
         assert f1.generate_fingerprint() != f2.generate_fingerprint()
 
     def test_different_file_path_different_fingerprint(self):
-        base = dict(vulnerability_type="xss", line_start=1, function_name="f", code_snippet="x")
+        base = {"vulnerability_type": "xss", "line_start": 1, "function_name": "f", "code_snippet": "x"}
         f1 = _make_finding(file_path="a.py", **base)
         f2 = _make_finding(file_path="b.py", **base)
         assert f1.generate_fingerprint() != f2.generate_fingerprint()
 
     def test_different_line_start_different_fingerprint(self):
-        base = dict(vulnerability_type="xss", file_path="a.py", function_name="f", code_snippet="x")
+        base = {"vulnerability_type": "xss", "file_path": "a.py", "function_name": "f", "code_snippet": "x"}
         f1 = _make_finding(line_start=10, **base)
         f2 = _make_finding(line_start=20, **base)
         assert f1.generate_fingerprint() != f2.generate_fingerprint()

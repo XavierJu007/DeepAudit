@@ -557,7 +557,7 @@ def _is_monotonic_growth(timings_ms: Sequence[float | None]) -> bool:
     ]
     if len(numeric) < 2:
         return False
-    return numeric[-1] > numeric[0] and all(b >= a for a, b in zip(numeric, numeric[1:]))
+    return numeric[-1] > numeric[0] and all(b >= a for a, b in zip(numeric, numeric[1:], strict=False))
 
 
 def _compute_growth_ratio(

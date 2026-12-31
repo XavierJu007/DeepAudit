@@ -494,13 +494,13 @@ class MultiRoleSessionJar:
         if norm_method not in _la_attr('_ALLOWED_METHODS', _ALLOWED_METHODS):
             raise ValueError(f'Invalid login recipe method: {method!r}')
         norm_path = str(path or '').strip()
-        if not norm_path or not norm_path.startswith('/') or any((ch in norm_path for ch in ('\r', '\n', '\x00'))):
+        if not norm_path or not norm_path.startswith('/') or any(ch in norm_path for ch in ('\r', '\n', '\x00')):
             raise ValueError(f'Invalid login recipe path: {path!r}')
         safe_headers = _la_attr('_validate_header_or_cookie_map', _validate_header_or_cookie_map)(headers, label='headers')
         safe_ct: str | None = None
         if content_type is not None:
             safe_ct = str(content_type).strip()
-            if any((ch in safe_ct for ch in ('\r', '\n', '\x00'))):
+            if any(ch in safe_ct for ch in ('\r', '\n', '\x00')):
                 raise ValueError('Control character forbidden in login recipe content_type')
             if not safe_ct:
                 safe_ct = None
@@ -535,7 +535,7 @@ class MultiRoleSessionJar:
         for role, recipe in self._login_recipes.items():
             req_headers = dict(recipe.get('headers') or {})
             ct = recipe.get('content_type')
-            if ct and (not any((k.lower() == 'content-type' for k in req_headers))):
+            if ct and (not any(k.lower() == 'content-type' for k in req_headers)):
                 req_headers['Content-Type'] = ct
             from .seed_extraction import _stack_probe_sync as _fallback_stack_probe
             resp = _la_attr('_stack_probe_sync', _fallback_stack_probe)(stack, recipe['method'], recipe['path'], headers=req_headers or None, body=recipe.get('body'), timeout=8.0)

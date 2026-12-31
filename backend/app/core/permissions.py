@@ -1,6 +1,6 @@
 """System roles and project access shared by HTTP handlers and background workers."""
 
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -37,7 +37,7 @@ def resolve_system_role(
     return role, role == "admin"
 
 
-class ProjectPermission(str, Enum):
+class ProjectPermission(StrEnum):
     VIEW = "view"
     SCAN = "scan"
     TRIAGE = "triage"

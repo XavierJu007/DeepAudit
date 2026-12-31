@@ -286,9 +286,9 @@ _LANG_SINK_TABLES: dict[str, tuple[dict[str, tuple[str, tuple[int, ...] | None]]
 }
 
 _COMMON_SINK_LABELS: dict[str, str] = {
-    **{k: "sql_exec" for k in _SQL_METHOD_NAMES},
-    **{k: "unsafe_mem" for k in ("strcpy", "strcat", "sprintf", "vsprintf", "gets", "memcpy", "memmove", "snprintf", "vsnprintf", *_C_FORMAT_FUNCS, *_C_SCANF_FUNCS)},
-    **{k: "cmd_exec" for k in ("system", "popen", "exec", "execl", "execlp", "execle", "execv", "execvp", "execve", "Command::new", "exec.Command", "exec.CommandContext")},
+    **dict.fromkeys(_SQL_METHOD_NAMES, "sql_exec"),
+    **dict.fromkeys(("strcpy", "strcat", "sprintf", "vsprintf", "gets", "memcpy", "memmove", "snprintf", "vsnprintf", *_C_FORMAT_FUNCS, *_C_SCANF_FUNCS), "unsafe_mem"),
+    **dict.fromkeys(("system", "popen", "exec", "execl", "execlp", "execle", "execv", "execvp", "execve", "Command::new", "exec.Command", "exec.CommandContext"), "cmd_exec"),
     "echo": "xss",
     "innerHTML": "xss",
     "outerHTML": "xss",

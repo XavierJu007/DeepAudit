@@ -1,13 +1,13 @@
 """Add repo_index_snapshots and audit_regression_snapshots tables for ShadowLens v31.0.
 
-Revision ID: 018_v31_incremental_and_regression
+Revision ID: 018_v31_index_and_regression
 Revises: 017_system_settings
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "018_v31_incremental_and_regression"
+revision = "018_v31_index_and_regression"
 down_revision = "017_system_settings"
 branch_labels = None
 depends_on = None

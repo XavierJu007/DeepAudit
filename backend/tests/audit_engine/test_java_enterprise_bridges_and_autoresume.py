@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings
 from app.models.agent_task import AgentTask, AgentTaskStatus
@@ -38,8 +40,6 @@ def _make_result(task_id: str, status: str, slices: list[AuditSlice], nodes: lis
         usage=AuditUsage(cost_usd=0.0),
         warnings=[],
     )
-from sqlalchemy import create_engine, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def _write(root: Path, rel: str, text: str) -> None:

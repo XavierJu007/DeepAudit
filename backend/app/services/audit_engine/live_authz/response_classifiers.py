@@ -253,7 +253,7 @@ def _is_business_error_or_validation_failure(resp: Mapping[str, Any]) -> bool:
             code = parsed[key]
             code_key = key
             break
-    has_envelope_field = bool(combined_msg or any((parsed.get(k) is not None for k in ('code', 'errcode', 'error_code'))))
+    has_envelope_field = bool(combined_msg or any(parsed.get(k) is not None for k in ('code', 'errcode', 'error_code')))
     if code in _la_attr('_BUSINESS_ERROR_CODES', _BUSINESS_ERROR_CODES) and (code_key != 'status' or has_envelope_field):
         return True
     if not isinstance(code, bool) and code in {0, 200, '0', '200'}:
@@ -274,7 +274,7 @@ def _is_accessible(resp: Mapping[str, Any]) -> bool:
 
 
 def _is_dynamic_path(path: str) -> bool:
-    return any((_la_attr('_DYNAMIC_SEG_RE', _DYNAMIC_SEG_RE).match(seg) for seg in path.split('/') if seg))
+    return any(_la_attr('_DYNAMIC_SEG_RE', _DYNAMIC_SEG_RE).match(seg) for seg in path.split('/') if seg)
 
 
 def _substitute_canary_path(path: str, *, canary_id: str) -> str:
@@ -297,14 +297,14 @@ def _is_intentionally_public_route(route: Mapping[str, Any], path: str) -> bool:
     norm = '/' + path.strip('/').lower() if path.strip('/') else '/'
     if norm in _la_attr('_PUBLIC_SAFE_PATHS', _PUBLIC_SAFE_PATHS):
         return True
-    if any((norm.endswith(sfx) for sfx in ('/login', '/logout', '/log-out', '/signin', '/signout', '/sign-out', '/register', '/health', '/healthz', '/openapi.json'))):
+    if any(norm.endswith(sfx) for sfx in ('/login', '/logout', '/log-out', '/signin', '/signout', '/sign-out', '/register', '/health', '/healthz', '/openapi.json')):
         return True
     return route.get('guard_status') == 'public_declared' and (not route.get('anomaly'))
 
 
 def _is_privileged_route(route: Mapping[str, Any], path: str) -> bool:
     if route.get('guard_status') == 'explicit_authz':
-        guards = ' '.join((str(g) for g in route.get('guards') or []))
+        guards = ' '.join(str(g) for g in route.get('guards') or [])
         if _la_attr('_PRIVILEGED_GUARD_RE', _PRIVILEGED_GUARD_RE).search(guards):
             return True
     if _la_attr('_SELF_PROFILE_PATH_RE', _SELF_PROFILE_PATH_RE).search(path) and (not _la_attr('_SELF_PROFILE_ADMIN_EXCLUDE_RE', _SELF_PROFILE_ADMIN_EXCLUDE_RE).search(path)):
@@ -481,7 +481,7 @@ def extract_confirmed_authz_direct_pass(probe_result: Mapping[str, Any] | Sequen
                 if f_method and dp_method and (dp_method != 'ANY') and (f_method != dp_method):
                     continue
                 f_paths = _la_attr('_extract_finding_route_paths', _extract_finding_route_paths)(finding)
-                if any((_la_attr('_route_path_matches', _route_path_matches)(fp, norm_route, norm_probed) for fp in f_paths)):
+                if any(_la_attr('_route_path_matches', _route_path_matches)(fp, norm_route, norm_probed) for fp in f_paths):
                     fid_str = str(fid)
                     if fid_str not in matched_ids:
                         matched_ids.append(fid_str)

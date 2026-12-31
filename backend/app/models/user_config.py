@@ -17,13 +17,13 @@ class UserConfig(Base):
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id = Column(String, ForeignKey("users.id"), nullable=False, unique=True)
-    
+
     # LLM配置（JSON格式存储）
     llm_config = Column(Text, default="{}")
-    
+
     # 其他配置（JSON格式存储）
     other_config = Column(Text, default="{}")
-    
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 

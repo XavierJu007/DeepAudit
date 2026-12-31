@@ -1039,7 +1039,7 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
         if isinstance(expr, ast.Compare) and len(expr.ops) == len(expr.comparators):
             out: list[ConstraintPredicate] = []
             left = expr.left
-            for op_node, right in zip(expr.ops, expr.comparators):
+            for op_node, right in zip(expr.ops, expr.comparators, strict=False):
                 p = _extract_single_compare(left, op_node, right, negated=negated)
                 if p is not None:
                     out.append(p)

@@ -334,7 +334,7 @@ def _validate_and_lock_probe_url(base_url: str, raw_path: str) -> tuple[str | No
     if not isinstance(raw_path, str):
         return (None, 'Invalid probe path type')
     cleaned = raw_path.strip() or '/'
-    if any((ch in cleaned for ch in ('\r', '\n', '\x00'))) or any((ch.isspace() for ch in cleaned)):
+    if any(ch in cleaned for ch in ('\r', '\n', '\x00')) or any(ch.isspace() for ch in cleaned):
         return (None, 'Malformed probe path containing whitespace or control characters')
     if cleaned.startswith('//') or cleaned.startswith('\\'):
         return (None, f'Off-origin protocol-relative URL blocked: {cleaned}')

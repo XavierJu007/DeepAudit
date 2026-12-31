@@ -3,7 +3,7 @@
 import asyncio
 import re
 from contextlib import aclosing
-from enum import Enum
+from enum import StrEnum
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -13,7 +13,7 @@ from app.services.llm.tokenizer import TokenEstimator
 from app.services.llm.types import FatalLLMError, llm_error_status
 
 
-class ModelRole(str, Enum):
+class ModelRole(StrEnum):
     ORCHESTRATOR = "orchestrator"
     ARCHITECT = "architect"
     HUNTER = "hunter"

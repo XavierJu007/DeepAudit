@@ -152,7 +152,7 @@ def build_repo_snapshot(
 
     tree_hasher = hashlib.sha256()
     for posix_rel, digest in sorted(file_hashes.items()):
-        tree_hasher.update(f"{posix_rel}\0{digest}\n".encode("utf-8"))
+        tree_hasher.update(f"{posix_rel}\0{digest}\n".encode())
 
     return RepoTextSnapshot(
         root_name=root_name,

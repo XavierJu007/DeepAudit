@@ -210,8 +210,8 @@ async def update_agent_finding(task_id: str, finding_id: str, body: FindingUpdat
         await _at_attr('record_audit_event', record_audit_event)(db, action='finding.review', resource_type='agent_finding', resource_id=finding.id, actor=current_user, status='success', summary=f'复核发现 {finding.id}: {previous_status} -> {finding.status}', details={'task_id': task_id, 'project_id': project_id, 'from_status': previous_status, 'to_status': finding.status, 'has_note': bool(note), 'memory_enabled': fp_fields['memory_enabled'], 'applied_to_project_baseline': applied_rule is not None}, commit=False)
     await db.flush()
     all_findings = (await db.execute(select(AgentFinding).where(AgentFinding.task_id == task_id))).scalars().all()
-    task.false_positive_count = sum((1 for f in all_findings if f.status in {FindingStatus.FALSE_POSITIVE, 'rejected_fp'} or f.critic_verdict == CriticVerdict.REJECTED_FP))
-    task.verified_count = sum((1 for f in all_findings if f.is_verified and f.critic_verdict != CriticVerdict.REJECTED_FP))
+    task.false_positive_count = sum(1 for f in all_findings if f.status in {FindingStatus.FALSE_POSITIVE, 'rejected_fp'} or f.critic_verdict == CriticVerdict.REJECTED_FP)
+    task.verified_count = sum(1 for f in all_findings if f.is_verified and f.critic_verdict != CriticVerdict.REJECTED_FP)
     await db.commit()
     await db.refresh(finding)
     if has_external_meta:

@@ -188,7 +188,7 @@ def _detect_generic_session_transport_names(root: Path) -> tuple[str | None, str
     cookie_name: str | None = None
     scanned = 0
     for folder, dirs, files in _ls_attr('os', os).walk(resolved_root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) and (not d.startswith('.')))
         if len(Path(folder).relative_to(resolved_root).parts) > 4:
             dirs[:] = []
             continue
@@ -266,7 +266,7 @@ def _pick_session_table_spec(tables: Mapping[str, Mapping[str, dict[str, Any]]])
             continue
         if user_table_name is None and _ls_attr('_SQL_USER_TABLE_RE', _SQL_USER_TABLE_RE).search(tlow):
             has_pk = 'id' in cols or 'user_id' in cols
-            has_ident = any((k in cols for k in ('username', 'email', 'role')))
+            has_ident = any(k in cols for k in ('username', 'email', 'role'))
             if has_pk and has_ident:
                 user_table_name = orig_name
                 user_cols = cols
@@ -327,7 +327,7 @@ def _inspect_sqlite_db_tables_and_users(db_path: Path) -> tuple[dict[str, dict[s
         user_col_names = [meta['name'] for meta in user_cols.values() if _ls_attr('_SQL_IDENT_RE', _SQL_IDENT_RE).match(meta['name'])]
         if not user_col_names:
             return None
-        select_cols = ', '.join((f'"{c}"' for c in user_col_names))
+        select_cols = ', '.join(f'"{c}"' for c in user_col_names)
         raw_users = conn.execute(f'SELECT {select_cols} FROM "{user_table_name}" LIMIT 50;').fetchall()
         user_rows = [{c.lower(): val for c, val in zip(user_col_names, row, strict=True)} for row in raw_users]
         return (tables, [(user_table_name, user_rows)])
@@ -463,7 +463,7 @@ def _materialize_sqlite_session_seed(plan: Mapping[str, Any], *, target_db_path:
             else:
                 sql_vals.append('CURRENT_TIMESTAMP')
                 params.append(_ls_attr('time', time).strftime('%Y-%m-%d %H:%M:%S', _ls_attr('time', time).gmtime(now_epoch)))
-        lines.append(f'''INSERT INTO "{session_table}" ({', '.join((f'{c}' for c in cols))}) VALUES ({', '.join(sql_vals)});''')
+        lines.append(f'''INSERT INTO "{session_table}" ({', '.join(f'{c}' for c in cols)}) VALUES ({', '.join(sql_vals)});''')
         param_rows.append((cols, params))
         sessions[str(role)] = {'headers': {str(header_name): tok} if header_name else {}, 'cookies': {str(cookie_name): tok} if cookie_name else {}, 'user_id': int(raw_uid) if str(raw_uid).isdigit() else str(raw_uid), 'username': str(uname) or None, 'secrets': [tok]}
     if target_db_path is not None:
@@ -475,8 +475,8 @@ def _materialize_sqlite_session_seed(plan: Mapping[str, Any], *, target_db_path:
             conn.execute('PRAGMA trusted_schema = OFF;')
             with conn:
                 for cols, params in param_rows:
-                    col_sql = ', '.join((f'"{c}"' for c in cols))
-                    placeholders = ', '.join(('?' for _ in params))
+                    col_sql = ', '.join(f'"{c}"' for c in cols)
+                    placeholders = ', '.join('?' for _ in params)
                     conn.execute(f'INSERT INTO "{session_table}" ({col_sql}) VALUES ({placeholders})', params)
             jmode = conn.execute('PRAGMA journal_mode;').fetchone()
             if jmode and str(jmode[0]).lower() == 'wal':
@@ -782,7 +782,7 @@ def _plan_sql_session_seed(root: Path) -> dict[str, Any] | None:
             continue
         if user_table_name is None and _ls_attr('_SQL_USER_TABLE_RE', _SQL_USER_TABLE_RE).search(tlow):
             has_pk = 'id' in cols or 'user_id' in cols
-            has_ident = any((k in cols for k in ('username', 'email', 'role')))
+            has_ident = any(k in cols for k in ('username', 'email', 'role'))
             if has_pk and has_ident:
                 user_table_name = orig_name
                 user_cols = cols

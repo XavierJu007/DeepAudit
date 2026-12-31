@@ -234,7 +234,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
             vol = client.volumes.create(name=vol_name, labels=self._stack_labels(role, ephemeral=True))
         else:
             self._validate_managed_volume_ownership(vol, vol_name)
-        if all((getattr(v, 'name', None) != vol_name for v in self._ephemeral_volumes)):
+        if all(getattr(v, 'name', None) != vol_name for v in self._ephemeral_volumes):
             self._ephemeral_volumes.append(vol)
         return vol
 
@@ -246,7 +246,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
             vol = client.volumes.create(name=vol_name, labels={'shadowlens.managed': 'true', 'deepaudit.managed': 'true', 'shadowlens.task_id': self._task_id, 'deepaudit.task_id': self._task_id, 'shadowlens.role': 'maven-cache'})
         else:
             self._validate_managed_volume_ownership(vol, vol_name)
-        if all((getattr(v, 'name', None) != vol_name for v in self._ephemeral_volumes)):
+        if all(getattr(v, 'name', None) != vol_name for v in self._ephemeral_volumes):
             self._ephemeral_volumes.append(vol)
         return vol_name
 
@@ -931,7 +931,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
             if isinstance(deps_section, dict) and deps_section:
                 npm_image, checked = self._find_local_npm_image(client)
                 if npm_image is None:
-                    raise _ls_attr('StackDependencyError', StackDependencyError)('missing_npm_in_sandbox_image', 'Node project has package.json dependencies without node_modules, and no locally cached sandbox image provides npm', language='node', details={'checked_images': checked, 'missing_dependencies': sorted((str(k) for k in deps_section))[:20]})
+                    raise _ls_attr('StackDependencyError', StackDependencyError)('missing_npm_in_sandbox_image', 'Node project has package.json dependencies without node_modules, and no locally cached sandbox image provides npm', language='node', details={'checked_images': checked, 'missing_dependencies': sorted(str(k) for k in deps_section)[:20]})
                 lock_path = self._project_root / 'package-lock.json'
                 deps_vol = self._build_node_deps_into_volume(client, npm_image=npm_image, has_lockfile=lock_path.is_file() and (not lock_path.is_symlink()))
         app_vol = self._create_ephemeral_volume(client, 'app')

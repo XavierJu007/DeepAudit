@@ -81,7 +81,7 @@ def _parse_raw_diff_entries(copy_root: Path, fix_diff: str) -> list[dict[str, An
         if not line:
             idx += 1
             continue
-        if any((line.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS))):
+        if any(line.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS)):
             raise ValueError('Binary diffs, renames, and copies are not supported')
         if line.startswith('diff --git '):
             parts = line.split()
@@ -92,11 +92,11 @@ def _parse_raw_diff_entries(copy_root: Path, fix_diff: str) -> list[dict[str, An
             idx += 1
             while idx < total and (not raw_lines[idx].startswith('--- ')):
                 meta = raw_lines[idx]
-                if any((meta.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS))):
+                if any(meta.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS)):
                     raise ValueError('Binary diffs, renames, and copies are not supported')
                 if '120000' in meta and 'mode' in meta:
                     raise ValueError('Symlink mode changes are forbidden in patches')
-                if not any((meta.startswith(prefix) for prefix in _pv_attr('_BENIGN_DIFF_METADATA', _BENIGN_DIFF_METADATA))):
+                if not any(meta.startswith(prefix) for prefix in _pv_attr('_BENIGN_DIFF_METADATA', _BENIGN_DIFF_METADATA)):
                     raise ValueError('Unexpected diff metadata header')
                 idx += 1
             if idx >= total:
@@ -134,7 +134,7 @@ def _parse_raw_diff_entries(copy_root: Path, fix_diff: str) -> list[dict[str, An
                 cur = raw_lines[idx]
                 if _pv_attr('_is_hunk_header_line', _is_hunk_header_line)(cur) or cur.startswith('diff --git ') or (cur.startswith('--- ') and idx + 1 < total and raw_lines[idx + 1].startswith('+++ ')):
                     break
-                if any((cur.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS))):
+                if any(cur.startswith(prefix) for prefix in _pv_attr('_FORBIDDEN_PATCH_HEADERS', _FORBIDDEN_PATCH_HEADERS)):
                     raise ValueError('Binary diffs, renames, and copies are not supported')
                 if cur.startswith('\\ No newline at end of file'):
                     idx += 1
@@ -190,7 +190,7 @@ def _removed_block_is_unique(orig_lines: Sequence[str], removed_lines: Sequence[
         return False
     if len(non_empty) == 1:
         single = _pv_attr('_normalize_space_change', _normalize_space_change)(non_empty[0]).strip()
-        if sum((1 for ln in norm_orig if ln == single)) != 1:
+        if sum(1 for ln in norm_orig if ln == single) != 1:
             return False
     return True
 
@@ -234,10 +234,10 @@ def _removed_runs_are_unique(orig_lines: Sequence[str], hunk_body: Sequence[tupl
             current = []
     if current:
         runs.append(current)
-    non_empty_runs = [run for run in runs if any((ln.strip() for ln in run))]
+    non_empty_runs = [run for run in runs if any(ln.strip() for ln in run)]
     if not non_empty_runs:
         return False
-    return all((_pv_attr('_removed_block_is_unique', _removed_block_is_unique)(orig_lines, run) for run in non_empty_runs))
+    return all(_pv_attr('_removed_block_is_unique', _removed_block_is_unique)(orig_lines, run) for run in non_empty_runs)
 
 
 def _match_and_apply_fuzzy_hunk(orig_lines: Sequence[str], hunk_body: Sequence[tuple[str, str]], *, search_floor: int) -> tuple[int, int, list[str], str]:
@@ -296,7 +296,7 @@ def _match_and_apply_fuzzy_hunk(orig_lines: Sequence[str], hunk_body: Sequence[t
             p0 = ne_hits[0]
             start = ne_orig_pairs[p0][0]
             end = ne_orig_pairs[p0 + len(ne_old_strip) - 1][0] + 1
-            first_old_ne = next((ln for ln in old_lines if ln.strip()))
+            first_old_ne = next(ln for ln in old_lines if ln.strip())
             first_file_ne = ne_orig_pairs[p0][1]
             h_ind, f_ind = (_pv_attr('_leading_ws', _leading_ws)(first_old_ne), _pv_attr('_leading_ws', _leading_ws)(first_file_ne))
             new_slice: list[str] = []

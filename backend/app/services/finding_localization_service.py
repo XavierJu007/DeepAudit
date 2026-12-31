@@ -319,7 +319,7 @@ async def localize_findings_with_llm(
     for offset in range(0, len(to_translate), _BATCH_SIZE):
         batch = to_translate[offset : offset + _BATCH_SIZE]
         batch_inputs = [_build_translation_item(finding) for finding in batch]
-        by_id = {finding.id: (finding, item) for finding, item in zip(batch, batch_inputs)}
+        by_id = {finding.id: (finding, item) for finding, item in zip(batch, batch_inputs, strict=False)}
         request = LLMRequest(
             messages=[
                 LLMMessage(role="system", content=system_prompt),

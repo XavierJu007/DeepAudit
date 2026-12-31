@@ -287,7 +287,7 @@ async def test_excluded_search_paths_short_circuit_and_globs_apply_to_both_engin
     sandbox.exec.return_value = execution(code=1)
     await search.rg_search("name")
     await search.ast_search("name", "python")
-    for call, flag in zip(sandbox.exec.await_args_list, ["--glob", "--globs"]):
+    for call, flag in zip(sandbox.exec.await_args_list, ["--glob", "--globs"], strict=False):
         cmd = call.args[0]
         globs = {cmd[i+1] for i, arg in enumerate(cmd) if arg == flag}
         assert {"!generated/**", "!**/private", "!*.snap", "!node_modules", "!*.min.js"} <= globs

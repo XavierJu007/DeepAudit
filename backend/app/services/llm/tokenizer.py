@@ -6,7 +6,6 @@ Token Estimator - Token 计数器
 
 import json
 import logging
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +179,7 @@ class TokenEstimator:
         return max(1, int(tokens + 0.5))
 
     @staticmethod
-    def estimate_messages_tokens(messages: list, model: str = "gpt-4", tools: Optional[list] = None) -> int:
+    def estimate_messages_tokens(messages: list, model: str = "gpt-4", tools: list | None = None) -> int:
         """
         估算消息列表的 token 数量
 

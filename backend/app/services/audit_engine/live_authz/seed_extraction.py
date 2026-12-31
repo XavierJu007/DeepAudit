@@ -311,14 +311,14 @@ def _extract_auth_paths(route_matrix: Any, *, defaults: tuple[str, ...], tokens:
         path = str(route.get('path') or '').strip()
         if method not in {'POST', 'ANY'} or not path.startswith('/'):
             continue
-        if _la_attr('_is_dynamic_path', _is_dynamic_path)(path) or any((ch in path for ch in ('{', '<', ':'))):
+        if _la_attr('_is_dynamic_path', _is_dynamic_path)(path) or any(ch in path for ch in ('{', '<', ':')):
             continue
         norm = path.rstrip('/') or '/'
         if norm == '/':
             continue
         low = norm.lower()
         last_seg = low.rsplit('/', 1)[-1]
-        if last_seg in tokens or any((low == f'/{t}' or low.endswith(f'/{t}') for t in tokens)):
+        if last_seg in tokens or any(low == f'/{t}' or low.endswith(f'/{t}') for t in tokens):
             if norm not in found:
                 found.append(norm)
             if expand_unprefixed and norm.count('/') == 1:
@@ -346,7 +346,7 @@ def _looks_like_password_hash(value: str) -> bool:
     if not s:
         return True
     low = s.lower()
-    if any((low.startswith(prefix) for prefix in _la_attr('_HASH_PREFIXES', _HASH_PREFIXES))):
+    if any(low.startswith(prefix) for prefix in _la_attr('_HASH_PREFIXES', _HASH_PREFIXES)):
         return True
     return bool(_la_attr('_HEX_DIGEST_RE', _HEX_DIGEST_RE).match(s))
 
@@ -361,7 +361,7 @@ def _clean_plaintext_password(raw: str | None) -> str | None:
         s = s[6:]
     if len(s) < 3 or len(s) > 128:
         return None
-    if any((ch in s for ch in ('\r', '\n', '\x00'))):
+    if any(ch in s for ch in ('\r', '\n', '\x00')):
         return None
     if _la_attr('_looks_like_password_hash', _looks_like_password_hash)(s):
         return None
@@ -825,7 +825,7 @@ def _discover_seed_accounts(project_root: Path | None) -> tuple[list[_SeedAccoun
         return ([], [])
     candidate_files: list[tuple[str, Path]] = []
     for folder, dirs, files in _la_attr('os', os).walk(root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in _la_attr('_SEED_SKIP_DIRS', _SEED_SKIP_DIRS) and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in _la_attr('_SEED_SKIP_DIRS', _SEED_SKIP_DIRS) and (not d.startswith('.')))
         rel_dir = Path(folder).relative_to(root)
         if len(rel_dir.parts) > _la_attr('_SEED_MAX_DEPTH', _SEED_MAX_DEPTH):
             dirs[:] = []
@@ -1154,7 +1154,7 @@ def _split_data_locations(raw: str) -> list[str]:
 def _collect_bounded_spring_configs(root: Path) -> list[tuple[str, str]]:
     results: list[tuple[str, str]] = []
     for folder, dirs, files in _la_attr('os', os).walk(root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in _la_attr('_SEED_SKIP_DIRS', _SEED_SKIP_DIRS) and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in _la_attr('_SEED_SKIP_DIRS', _SEED_SKIP_DIRS) and (not d.startswith('.')))
         if len(Path(folder).relative_to(root).parts) > 5:
             dirs[:] = []
             continue
@@ -1275,7 +1275,7 @@ def _scan_java_session_header(project_root: Path | None) -> str | None:
         return None
     scanned = 0
     for folder, dirs, files in _la_attr('os', os).walk(root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in _la_attr('_SEED_SKIP_DIRS', _SEED_SKIP_DIRS) and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in _la_attr('_SEED_SKIP_DIRS', _SEED_SKIP_DIRS) and (not d.startswith('.')))
         if len(Path(folder).relative_to(root).parts) > 10:
             dirs[:] = []
             continue
@@ -1383,7 +1383,7 @@ def _detect_hash_encoder(samples: Sequence[str], *, has_salt_column: bool) -> tu
                 encoded = dk.hex() if _hex else _la_attr('base64', base64).b64encode(dk).decode('ascii')
                 return f'pbkdf2_sha256${_iters}${salt}${encoded}'
             return (_pbkdf2_hash, 'pbkdf2_sha256')
-    if any((_la_attr('re', re).fullmatch('[0-9a-f]{32}|[0-9a-f]{64}', s) for s in cleaned)):
+    if any(_la_attr('re', re).fullmatch('[0-9a-f]{32}|[0-9a-f]{64}', s) for s in cleaned):
         if has_salt_column:
             return (None, 'ambiguous salted hex MD5/SHA256 hash order; skipping DB insert')
         return (None, 'ambiguous bare hex MD5/SHA256 hash format; skipping DB insert')
@@ -1710,7 +1710,7 @@ def _extract_login_credentials(resp: Mapping[str, Any]) -> tuple[dict[str, str],
             for box in containers:
                 for tkey in ('token', 'access_token', 'accessToken', 'jwt', 'auth_token', 'authToken', 'id_token'):
                     val = box.get(tkey)
-                    if isinstance(val, str) and len(val.strip()) >= 8 and (not any((ch.isspace() or ch == '\x00' for ch in val.strip()))):
+                    if isinstance(val, str) and len(val.strip()) >= 8 and (not any(ch.isspace() or ch == '\x00' for ch in val.strip())):
                         headers['Authorization'] = f'Bearer {val.strip()}'
                         break
                 if headers:
@@ -1719,7 +1719,7 @@ def _extract_login_credentials(resp: Mapping[str, Any]) -> tuple[dict[str, str],
                 for box in containers:
                     for skey in ('session_id', 'sessionId'):
                         val = box.get(skey)
-                        if isinstance(val, str) and len(val.strip()) >= 8 and (not any((ch.isspace() or ch == '\x00' for ch in val.strip()))):
+                        if isinstance(val, str) and len(val.strip()) >= 8 and (not any(ch.isspace() or ch == '\x00' for ch in val.strip())):
                             headers['X-Session-Token'] = val.strip()
                             break
                     if headers:
@@ -1733,7 +1733,7 @@ def _extract_login_credentials(resp: Mapping[str, Any]) -> tuple[dict[str, str],
                 if user_id is not None:
                     break
     resp_session_hdr = _la_attr('_header_lower', _header_lower)(resp.get('headers') or {}, 'x-session-token').strip()
-    if resp_session_hdr and len(resp_session_hdr) >= 8 and (not any((ch.isspace() or ch == '\x00' for ch in resp_session_hdr))) and ('X-Session-Token' not in headers):
+    if resp_session_hdr and len(resp_session_hdr) >= 8 and (not any(ch.isspace() or ch == '\x00' for ch in resp_session_hdr)) and ('X-Session-Token' not in headers):
         headers['X-Session-Token'] = resp_session_hdr
     return (headers, cookies, user_id)
 

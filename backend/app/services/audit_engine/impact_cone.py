@@ -259,7 +259,7 @@ def _extract_chain_graph_extensions(
 
         # Ensure hop sequence links carry connectivity for v2 chains without supergraph edges.
         if data.get("dispatch_hops") or data.get("closure_hops"):
-            for left, right in zip(hop_ids, hop_ids[1:]):
+            for left, right in zip(hop_ids, hop_ids[1:], strict=False):
                 _add_edge(left, right)
 
         chain_symbols_by_idx[str(idx)] = chain_syms

@@ -8,7 +8,7 @@ import re
 import socket
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -17,7 +17,7 @@ from app.utils.network import public_ip
 from app.utils.redaction import redact_secrets
 
 
-class LLMProvider(str, Enum):
+class LLMProvider(StrEnum):
     """支持的LLM提供商类型"""
 
     GEMINI = "gemini"  # Google Gemini

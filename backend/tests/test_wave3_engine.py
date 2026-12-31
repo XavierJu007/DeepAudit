@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -540,7 +540,7 @@ async def test_startup_preserves_active_and_fresh_scans(sessions):
     from app.main import recover_interrupted_v2_tasks
     from app.services.scanner import task_control
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     old = now - timedelta(hours=1)
     async with sessions() as db:
         for key, status, created in [("old", "running", old), ("live", "running", old),

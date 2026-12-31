@@ -251,7 +251,7 @@ def _path_risk_score(
     return score
 
 
-def prioritize_repo_files(
+def prioritize_repo_files[T](
     files: Sequence[T] | Iterable[T],
     *,
     route_files: Iterable[str | Path] = (),

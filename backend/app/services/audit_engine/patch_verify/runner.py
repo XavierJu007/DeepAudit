@@ -178,7 +178,7 @@ def _detect_language_and_test_spec(workspace_dir: Path, finding: Mapping[str, An
     has_pom = (workspace_dir / 'pom.xml').is_file()
     has_gomod = (workspace_dir / 'go.mod').is_file()
     has_pkg_json = (workspace_dir / 'package.json').is_file()
-    has_py_config = any(((workspace_dir / marker).is_file() for marker in ('pyproject.toml', 'pytest.ini', 'setup.py', 'setup.cfg', 'requirements.txt')))
+    has_py_config = any((workspace_dir / marker).is_file() for marker in ('pyproject.toml', 'pytest.ini', 'setup.py', 'setup.cfg', 'requirements.txt'))
     has_any_py = has_py_config or _pv_attr('_has_matching_files', _has_matching_files)(workspace_dir, lambda _d, f: f.endswith('.py'))
     candidates: list[str] = []
     if file_hint.endswith('.java') and has_pom:
@@ -229,7 +229,7 @@ def _has_node_tests(workspace_dir: Path) -> bool:
 def _invoke_poc_runner(poc_runner: Callable[..., Any], workspace_dir: Path, phase: str, *, sessions: Any=None, auth_role: str | None=None, auth_headers: Mapping[str, str] | None=None, auth_cookies: Mapping[str, str] | None=None) -> bool:
     sig = _pv_attr('inspect', inspect).signature(poc_runner)
     params = sig.parameters
-    has_var_kw = any((p.kind == _pv_attr('inspect', inspect).Parameter.VAR_KEYWORD for p in params.values()))
+    has_var_kw = any(p.kind == _pv_attr('inspect', inspect).Parameter.VAR_KEYWORD for p in params.values())
     kwargs: dict[str, Any] = {}
     if sessions is not None:
         if 'sessions' in params:
@@ -604,7 +604,7 @@ def _build_clean_applied_diff(copy_root: Path, candidate_diff: str, *, source_ro
 
 def _script_is_non_asserting(script_body: str) -> bool:
     """Return True when non-comment script lines contain no assertion, failure-exit, or marker."""
-    non_comment = '\n'.join((ln for ln in script_body.replace('\r\n', '\n').splitlines() if not ln.lstrip().startswith('#')))
+    non_comment = '\n'.join(ln for ln in script_body.replace('\r\n', '\n').splitlines() if not ln.lstrip().startswith('#'))
     if not non_comment.strip():
         return True
     return _pv_attr('_NON_ASSERTING_MARKER_RE', _NON_ASSERTING_MARKER_RE).search(non_comment) is None
@@ -646,7 +646,7 @@ def _build_loopback_bootstrap_script(spec: Any, *, poc_exec_argv: Sequence[str])
     health_paths = tuple(getattr(spec, 'health_paths', None) or ('/openapi.json', '/health', '/'))
     start_cmd = f'exec {spec.start_command}'
     q_start = _pv_attr('shlex', shlex).quote(start_cmd)
-    q_poc = ' '.join((_pv_attr('shlex', shlex).quote(tok) for tok in poc_exec_argv))
+    q_poc = ' '.join(_pv_attr('shlex', shlex).quote(tok) for tok in poc_exec_argv)
     lines = ['#!/bin/sh', 'export HOST=127.0.0.1', f'export PORT={port}', 'export PYTHONPATH=/workspace:/work', f"export PATH={_pv_attr('shlex', shlex).quote(_pv_attr('_RED_BLUE_PATH', _RED_BLUE_PATH))}", f'sh -c {q_start} >/tmp/sl_rb_app.log 2>&1 </dev/null &', 'APP_PID=$!', 'trap \'RC=$?; kill "$APP_PID" 2>/dev/null || true; wait "$APP_PID" 2>/dev/null || true; exit "$RC"\' EXIT INT TERM', 'READY=0', 'i=0', 'while [ "$i" -lt 20 ]; do', '  if ! kill -0 "$APP_PID" 2>/dev/null; then', '    echo "Loopback app exited early" >&2', '    tail -n 40 /tmp/sl_rb_app.log >&2 2>/dev/null || true', '    exit 125', '  fi']
     for path in health_paths:
         norm_path = path if str(path).startswith('/') else f'/{path}'

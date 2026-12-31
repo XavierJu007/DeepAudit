@@ -100,9 +100,9 @@ def _detect_java_blueprint(root: Path) -> StackBlueprint | None:
         framework = 'spring_boot'
     else:
         framework = 'java_maven' if has_pom else 'java_gradle'
-    needs_mysql = any((tok in lower_corpus for tok in ('jdbc:mysql://', 'mysql-connector', 'com.mysql', 'helperdialect: mysql', 'com.mysql.cj.jdbc.driver')))
-    needs_postgres = any((tok in lower_corpus for tok in ('jdbc:postgresql://', 'org.postgresql', 'postgresql')))
-    needs_redis = any((tok in lower_corpus for tok in ('spring-boot-starter-data-redis', 'spring.data.redis', 'spring.redis', 'redisson', 'jedis', 'lettuce')))
+    needs_mysql = any(tok in lower_corpus for tok in ('jdbc:mysql://', 'mysql-connector', 'com.mysql', 'helperdialect: mysql', 'com.mysql.cj.jdbc.driver'))
+    needs_postgres = any(tok in lower_corpus for tok in ('jdbc:postgresql://', 'org.postgresql', 'postgresql'))
+    needs_redis = any(tok in lower_corpus for tok in ('spring-boot-starter-data-redis', 'spring.data.redis', 'spring.redis', 'redisson', 'jedis', 'lettuce'))
     db_name = 'ry' if is_ruoyi else 'app'
     if needs_mysql:
         if (match := _ls_attr('_JDBC_MYSQL_DB_RE', _JDBC_MYSQL_DB_RE).search(corpus)):
@@ -206,7 +206,7 @@ def _go_mod_requires_cgo(root: Path, gomod_text: str) -> bool:
     if 'github.com/mattn/go-sqlite3' in gomod_text.lower():
         return True
     for go_file in sorted(root.rglob('*.go'))[:40]:
-        if any((part in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) for part in go_file.relative_to(root).parts)):
+        if any(part in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) for part in go_file.relative_to(root).parts):
             continue
         text = _ls_attr('_safe_read_text', _safe_read_text)(go_file, max_bytes=32768)
         if _ls_attr('_GO_IMPORT_C_RE', _GO_IMPORT_C_RE).search(text):
@@ -298,15 +298,15 @@ def _detect_go_blueprint(root: Path) -> StackBlueprint | None:
     if 'gofiber/fiber' in lower_mod:
         frameworks.append('fiber')
     framework = '+'.join(frameworks) if frameworks else 'go_http'
-    needs_mysql = any((tok in lower_mod for tok in ('go-sql-driver/mysql', 'gorm.io/driver/mysql')))
-    needs_postgres = any((tok in lower_mod for tok in ('github.com/lib/pq', 'jackc/pgx', 'gorm.io/driver/postgres')))
-    needs_redis = any((tok in lower_mod for tok in ('go-redis', 'gomodule/redigo')))
+    needs_mysql = any(tok in lower_mod for tok in ('go-sql-driver/mysql', 'gorm.io/driver/mysql'))
+    needs_postgres = any(tok in lower_mod for tok in ('github.com/lib/pq', 'jackc/pgx', 'gorm.io/driver/postgres'))
+    needs_redis = any(tok in lower_mod for tok in ('go-redis', 'gomodule/redigo'))
     app_env: dict[str, str] = {'PORT': str(_ls_attr('DEFAULT_APP_PORT', DEFAULT_APP_PORT)), 'DATA_DIR': '/tmp/data'}
     app_env.update(_ls_attr('_extract_go_viper_env', _extract_go_viper_env)(root, app_port=_ls_attr('DEFAULT_APP_PORT', DEFAULT_APP_PORT)))
     seed_hint: str | None = None
     go_corpus_chunks: list[str] = []
     for go_file in sorted(root.rglob('*.go'))[:30]:
-        if any((part in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) for part in go_file.relative_to(root).parts)):
+        if any(part in _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) for part in go_file.relative_to(root).parts):
             continue
         go_corpus_chunks.append(_ls_attr('_safe_read_text', _safe_read_text)(go_file, max_bytes=32768))
     go_corpus = '\n'.join(go_corpus_chunks)
@@ -392,7 +392,7 @@ def _decorator_registers_python_route(dec: ast.expr, attr: str) -> bool:
 def _stmts_register_python_route(stmts: list[ast.stmt], attr: str, *, include_defs: bool) -> bool:
     for stmt in stmts:
         if isinstance(stmt, (_ls_attr('ast', ast).FunctionDef, _ls_attr('ast', ast).AsyncFunctionDef, _ls_attr('ast', ast).ClassDef)):
-            if any((_ls_attr('_decorator_registers_python_route', _decorator_registers_python_route)(d, attr) for d in stmt.decorator_list)):
+            if any(_ls_attr('_decorator_registers_python_route', _decorator_registers_python_route)(d, attr) for d in stmt.decorator_list):
                 return True
             if include_defs and _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(stmt.body, attr, include_defs=True):
                 return True
@@ -404,7 +404,7 @@ def _stmts_register_python_route(stmts: list[ast.stmt], attr: str, *, include_de
         elif isinstance(stmt, _ls_attr('ast', ast).Try):
             if _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(stmt.body, attr, include_defs=include_defs):
                 return True
-            if any((_ls_attr('_stmts_register_python_route', _stmts_register_python_route)(h.body, attr, include_defs=include_defs) for h in stmt.handlers)):
+            if any(_ls_attr('_stmts_register_python_route', _stmts_register_python_route)(h.body, attr, include_defs=include_defs) for h in stmt.handlers):
                 return True
             if _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(stmt.orelse, attr, include_defs=include_defs):
                 return True
@@ -414,7 +414,7 @@ def _stmts_register_python_route(stmts: list[ast.stmt], attr: str, *, include_de
             if _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(stmt.body, attr, include_defs=include_defs):
                 return True
         elif isinstance(stmt, (_ls_attr('ast', ast).Expr, _ls_attr('ast', ast).Assign, _ls_attr('ast', ast).AnnAssign, _ls_attr('ast', ast).AugAssign, _ls_attr('ast', ast).Return)):
-            if stmt.value is not None and any((isinstance(sub, _ls_attr('ast', ast).Call) and _ls_attr('_call_registers_python_route', _call_registers_python_route)(sub, attr) for sub in _ls_attr('ast', ast).walk(stmt.value))):
+            if stmt.value is not None and any(isinstance(sub, _ls_attr('ast', ast).Call) and _ls_attr('_call_registers_python_route', _call_registers_python_route)(sub, attr) for sub in _ls_attr('ast', ast).walk(stmt.value)):
                 return True
     return False
 
@@ -427,7 +427,7 @@ def _python_app_has_deferred_routes(text: str, attr: str) -> bool:
         return False
     if _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(tree.body, attr, include_defs=False):
         return False
-    return any((isinstance(node, (_ls_attr('ast', ast).FunctionDef, _ls_attr('ast', ast).AsyncFunctionDef)) and _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(node.body, attr, include_defs=True) for node in _ls_attr('ast', ast).walk(tree)))
+    return any(isinstance(node, (_ls_attr('ast', ast).FunctionDef, _ls_attr('ast', ast).AsyncFunctionDef)) and _ls_attr('_stmts_register_python_route', _stmts_register_python_route)(node.body, attr, include_defs=True) for node in _ls_attr('ast', ast).walk(tree))
 
 
 def _match_python_file_entrypoint(text: str, module_name: str) -> tuple[int, str, str | None] | None:
@@ -624,7 +624,7 @@ def _iter_module_level_calls(stmts: list[ast.stmt]) -> list[ast.Call]:
         elif isinstance(stmt, (_ls_attr('ast', ast).With, _ls_attr('ast', ast).AsyncWith)):
             calls.extend(_ls_attr('_iter_module_level_calls', _iter_module_level_calls)(stmt.body))
         else:
-            calls.extend((n for n in _ls_attr('ast', ast).walk(stmt) if isinstance(n, _ls_attr('ast', ast).Call)))
+            calls.extend(n for n in _ls_attr('ast', ast).walk(stmt) if isinstance(n, _ls_attr('ast', ast).Call))
     return calls
 
 
@@ -691,9 +691,9 @@ def _inspect_python_cli_server(target_tree: ast.Module, target_text: str) -> tup
     has_host = False
     target_low = target_text.lower()
     if short_opts:
-        if short_opts.get('d') is True and any((k in target_low for k in ('datastore', 'data_dir', 'datadir'))):
+        if short_opts.get('d') is True and any(k in target_low for k in ('datastore', 'data_dir', 'datadir')):
             cli_args.extend(['-d', '/tmp/datastore'])
-        if short_opts.get('C') is False and any((k in target_low for k in ('create', 'mkdir', 'makedirs'))):
+        if short_opts.get('C') is False and any(k in target_low for k in ('create', 'mkdir', 'makedirs')):
             cli_args.append('-C')
         if short_opts.get('h') is True:
             cli_args.extend(['-h', '0.0.0.0'])
@@ -709,7 +709,7 @@ def _inspect_python_cli_server(target_tree: ast.Module, target_text: str) -> tup
 
 
 def _has_top_level_main_def(tree: ast.Module) -> bool:
-    return any((isinstance(stmt, (_ls_attr('ast', ast).FunctionDef, _ls_attr('ast', ast).AsyncFunctionDef)) and stmt.name == 'main' for stmt in tree.body))
+    return any(isinstance(stmt, (_ls_attr('ast', ast).FunctionDef, _ls_attr('ast', ast).AsyncFunctionDef)) and stmt.name == 'main' for stmt in tree.body)
 
 
 def _find_python_cli_server_entrypoint(root: Path) -> tuple[list[str], str, list[str]] | None:
@@ -775,7 +775,7 @@ def _find_python_cli_server_entrypoint(root: Path) -> tuple[list[str], str, list
                 target_tree = init_tree
                 break
         if target_tree is None and _ls_attr('_has_top_level_main_def', _has_top_level_main_def)(script_tree):
-            if any((isinstance(call.func, _ls_attr('ast', ast).Name) and call.func.id == 'main' for call in mod_calls)):
+            if any(isinstance(call.func, _ls_attr('ast', ast).Name) and call.func.id == 'main' for call in mod_calls):
                 target_text = script_text
                 target_tree = script_tree
         if target_tree is None or target_text is None:
@@ -891,7 +891,7 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
             continue
         _scan_py_file(entry / '__init__.py')
     for folder, dirs, files in _ls_attr('os', os).walk(root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in _ls_attr('_PY_SKIP_SCAN_DIRS', _PY_SKIP_SCAN_DIRS) and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in _ls_attr('_PY_SKIP_SCAN_DIRS', _PY_SKIP_SCAN_DIRS) and (not d.startswith('.')))
         depth = len(Path(folder).relative_to(root).parts)
         if depth > 3:
             dirs[:] = []
@@ -921,7 +921,7 @@ def _collect_unconditional_python_imports(root: Path, run_cmd: list[str]) -> tup
                 if _ls_attr('_PY_MODULE_NAME_RE', _PY_MODULE_NAME_RE).match(mod):
                     raw_imports.add(mod)
     stdlib = _ls_attr('sys', sys).stdlib_module_names - _ls_attr('_PY_MISSING_MOD_TO_PACKAGE', _PY_MISSING_MOD_TO_PACKAGE).keys()
-    filtered = sorted((mod for mod in raw_imports if _ls_attr('_PY_MODULE_NAME_RE', _PY_MODULE_NAME_RE).match(mod) and mod not in stdlib and (mod not in local_modules)))
+    filtered = sorted(mod for mod in raw_imports if _ls_attr('_PY_MODULE_NAME_RE', _PY_MODULE_NAME_RE).match(mod) and mod not in stdlib and (mod not in local_modules))
     return (filtered[:64], parsed_any)
 
 
@@ -983,7 +983,7 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
     else:
         framework = code_fw
         if framework is None:
-            if any((tok in dep_text for tok in ('fastapi', 'uvicorn', 'starlette'))):
+            if any(tok in dep_text for tok in ('fastapi', 'uvicorn', 'starlette')):
                 framework = 'fastapi'
             elif 'flask' in dep_text:
                 framework = 'flask'
@@ -1107,11 +1107,11 @@ def _detect_php_blueprint(root: Path) -> StackBlueprint | None:
                     for key in ('require', 'require-dev'):
                         sec = comp.get(key)
                         if isinstance(sec, dict):
-                            dep_names.update((str(k).lower() for k in sec))
+                            dep_names.update(str(k).lower() for k in sec)
     scanned_php = 0
     skip_php_dirs = _ls_attr('_SKIP_SCAN_DIRS', _SKIP_SCAN_DIRS) | {'vendor'}
     for folder, dirs, files in _ls_attr('os', os).walk(root, followlinks=False):
-        dirs[:] = sorted((d for d in dirs if d not in skip_php_dirs and (not d.startswith('.'))))
+        dirs[:] = sorted(d for d in dirs if d not in skip_php_dirs and (not d.startswith('.')))
         depth = len(Path(folder).relative_to(root).parts)
         if depth > 3:
             dirs[:] = []
@@ -1140,9 +1140,9 @@ def _detect_php_blueprint(root: Path) -> StackBlueprint | None:
         framework = 'slim'
     else:
         framework = 'php_http'
-    needs_mysql = bool(dep_names & {'ext-pdo_mysql', 'ext-mysqli'}) or any((tok in corpus for tok in ('pdo_mysql', 'mysqli', 'mysql:host=')))
-    needs_postgres = bool(dep_names & {'ext-pdo_pgsql', 'ext-pgsql'}) or any((tok in corpus for tok in ('pdo_pgsql', 'pgsql:host=', 'ext-pgsql')))
-    needs_redis = bool(dep_names & {'predis/predis', 'ext-redis'}) or any((tok in corpus for tok in ('predis', 'ext-redis', 'phpredis')))
+    needs_mysql = bool(dep_names & {'ext-pdo_mysql', 'ext-mysqli'}) or any(tok in corpus for tok in ('pdo_mysql', 'mysqli', 'mysql:host='))
+    needs_postgres = bool(dep_names & {'ext-pdo_pgsql', 'ext-pgsql'}) or any(tok in corpus for tok in ('pdo_pgsql', 'pgsql:host=', 'ext-pgsql'))
+    needs_redis = bool(dep_names & {'predis/predis', 'ext-redis'}) or any(tok in corpus for tok in ('predis', 'ext-redis', 'phpredis'))
     docroot = 'public' if has_public_index else '.'
     if not manifests and has_public_index:
         manifests.append('public/index.php')

@@ -60,7 +60,7 @@ def sqlite_alembic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_alembic_018_upgrade_downgrade_and_orm_roundtrip(sqlite_alembic) -> None:
     cfg, engine = sqlite_alembic
 
-    command.upgrade(cfg, "018_v31_incremental_and_regression")
+    command.upgrade(cfg, "018_v31_index_and_regression")
     inspector = sa.inspect(engine)
     assert "repo_index_snapshots" in inspector.get_table_names()
     assert "audit_regression_snapshots" in inspector.get_table_names()
@@ -139,7 +139,7 @@ def test_alembic_018_upgrade_downgrade_and_orm_roundtrip(sqlite_alembic) -> None
     assert "audit_regression_snapshots" not in inspector.get_table_names()
     assert "system_settings" in inspector.get_table_names()
 
-    command.upgrade(cfg, "018_v31_incremental_and_regression")
+    command.upgrade(cfg, "018_v31_index_and_regression")
     inspector = sa.inspect(engine)
     assert "repo_index_snapshots" in inspector.get_table_names()
     assert "audit_regression_snapshots" in inspector.get_table_names()
