@@ -319,8 +319,8 @@ def get_default_config() -> dict:
             "maxCostUsd": getattr(settings, "SHADOWLENS_DEFAULT_MAX_COST_USD", None),
             "maxRetries": getattr(settings, "SHADOWLENS_DEFAULT_MAX_RETRIES", 1),
             # Agent超时配置（秒）
-            "llmFirstTokenTimeout": getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 30),
-            "llmStreamTimeout": getattr(settings, "LLM_STREAM_TIMEOUT", 60),
+            "llmFirstTokenTimeout": getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 300),
+            "llmStreamTimeout": getattr(settings, "LLM_STREAM_TIMEOUT", 180),
             "agentTimeout": settings.AGENT_TIMEOUT_SECONDS,
             "subAgentTimeout": getattr(settings, "SUB_AGENT_TIMEOUT_SECONDS", 0),
             "toolTimeout": getattr(settings, "TOOL_TIMEOUT_SECONDS", 60),

@@ -200,9 +200,9 @@ class LLMService:
         )
         return {
             "llm_first_token_timeout": user_llm_config.get("llmFirstTokenTimeout")
-            or getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 30),
+            or getattr(settings, "LLM_FIRST_TOKEN_TIMEOUT", 300),
             "llm_stream_timeout": user_llm_config.get("llmStreamTimeout")
-            or getattr(settings, "LLM_STREAM_TIMEOUT", 60),
+            or getattr(settings, "LLM_STREAM_TIMEOUT", 180),
             "agent_timeout": _opt_timeout(user_llm_config.get("agentTimeout"), default_agent_timeout),
             "sub_agent_timeout": _opt_timeout(
                 user_llm_config.get("subAgentTimeout"), default_sub_agent_timeout

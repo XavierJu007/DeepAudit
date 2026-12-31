@@ -23,6 +23,7 @@ from app.utils.async_utils import prepare_in_thread
 from ...blackboard import (
     AuditBlackboard,
     AuditSlice,
+    CandidateFinding,
     CustomTaintSpec,
     HardGateValidator,
     SastSignal,
@@ -663,6 +664,7 @@ class Phase0ReconMixin:
                 str(item.get("rule_id") or ""),
             )
         )
+        safe_artifact_findings = _sanitize_ux_value(raw_findings[:40], self.root)
         self.repo_stats["artifact_audit"] = _sanitize_ux_value(
             {
                 "summary": summary,
@@ -671,6 +673,76 @@ class Phase0ReconMixin:
             },
             self.root,
         )
+        # Promote deterministic critical/high compiled-artifact findings to the blackboard
+        # so they surface in Findings API, SARIF, HTML reports, and UI with zero LLM cost.
+        board = getattr(self, "board", None)
+        if board is not None and isinstance(safe_artifact_findings, list):
+            cwe_by_prefix = (
+                ("JVM-JNDI-", "CWE-917"),
+                ("JVM-DESER-", "CWE-502"),
+                ("JVM-SCA-LOG4J", "CWE-502"),
+                ("JVM-GADGET-", "CWE-502"),
+                ("DOCKER-EXPOSE-", "CWE-200"),
+                ("DOCKER-PIPE-SH-", "CWE-494"),
+                ("DOCKER-USER-ROOT-", "CWE-250"),
+                ("PY-PTH-EXEC-", "CWE-94"),
+                ("PY-PYC-EXEC-", "CWE-94"),
+                ("PY-PYC-CMD-", "CWE-78"),
+                ("PY-PYC-DESER-", "CWE-502"),
+                ("PY-SETUP-HOOK-", "CWE-94"),
+            )
+            seen_keys: set[tuple[str, str]] = set()
+            promoted = 0
+            for item in safe_artifact_findings:
+                if promoted >= 12 or not isinstance(item, Mapping):
+                    continue
+                sev = str(item.get("severity") or "").strip().lower()
+                if sev not in {"critical", "high"}:
+                    continue
+                art_path = str(item.get("artifact_path") or "").strip()
+                rule_id = str(item.get("rule_id") or "ARTIFACT-RULE").strip()
+                dedup_key = (art_path, rule_id)
+                if not art_path or dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                cwe_id = str(item.get("cwe_id") or "").strip().upper() or next(
+                    (cwe for prefix, cwe in cwe_by_prefix if rule_id.upper().startswith(prefix)),
+                    "",
+                )
+                line_start = max(1, int(item.get("line_start") or 1))
+                indicator = str(item.get("indicator") or "").strip()
+                title = str(item.get("title") or f"{rule_id} in {art_path}").strip()
+                desc = str(item.get("description") or item.get("detail") or title).strip()
+                if indicator and indicator not in title:
+                    title = f"{title} ({indicator})"
+                fid_hash = hashlib.sha256(f"{art_path}:{rule_id}".encode()).hexdigest()[:12]
+                cand = CandidateFinding(
+                    finding_id=f"artifact-{fid_hash}",
+                    slice_id=None,
+                    author_agent_id="artifact-auditor",
+                    title=title[:240],
+                    vulnerability_type=rule_id,
+                    cwe_id=cwe_id or None,
+                    severity=sev,
+                    file_path=art_path,
+                    line_start=line_start,
+                    line_end=line_start,
+                    summary=f"{desc} [artifact={art_path}, indicator={indicator}]"[:1000],
+                    hard_gate_passed=True,
+                    critic_verdict="accepted",
+                    critic_confidence=0.95,
+                    verification_tier="tier_c_static",
+                    verification_status="confirmed",
+                    verification_artifact={
+                        "artifact_audit": dict(item),
+                        "deterministic_artifact_finding": True,
+                    },
+                )
+                try:
+                    await board.add_finding(cand)
+                    promoted += 1
+                except ValueError:
+                    continue
 
     async def _run_interproc_taint_analysis(self) -> None:
         self._interproc_taint_chains: list[dict[str, Any]] = []

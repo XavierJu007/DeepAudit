@@ -1486,10 +1486,16 @@ class HunterStageMixin:
                 await hunt_group([(p, s) for p, s in variants if s.status == "pending"])
             if streaming:
                 await _enqueue_ready_findings()
+                if critic_tasks:
+                    self.phase = "critic"
+                    await self._event("progress", "critic")
                 for _ in critic_tasks:
                     await critic_queue.put(None)
                 await asyncio.gather(*critic_tasks)
                 critic_tasks = []
+                if verifier_tasks:
+                    self.phase = "verification"
+                    await self._event("progress", "verification")
                 for _ in verifier_tasks:
                     await verifier_queue.put(None)
                 await asyncio.gather(*verifier_tasks)

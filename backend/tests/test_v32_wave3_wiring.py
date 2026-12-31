@@ -186,6 +186,7 @@ async def test_phase0_artifact_audit_skips_empty_and_attaches_findings(
         encoding="utf-8",
     )
     stub_art = _Phase0Stub(art_dir)
+    stub_art.board = AuditBlackboard("task-art-promo", tmp_path / "board-art")
     await stub_art._run_artifact_audit()
     audit = stub_art.repo_stats.get("artifact_audit")
     assert isinstance(audit, dict)
@@ -193,6 +194,13 @@ async def test_phase0_artifact_audit_skips_empty_and_attaches_findings(
     assert audit["summary"]["findings_count"] >= 1
     assert audit["artifacts_scanned"] == ["Dockerfile"]
     assert len(audit["findings"]) == audit["summary"]["findings_count"]
+    # High/critical deterministic artifact findings are promoted to the blackboard.
+    board_snap = await stub_art.board.to_snapshot()
+    promoted = list((board_snap.get("findings") or {}).values())
+    assert promoted, "Expected Dockerfile critical/high artifact findings promoted to board"
+    assert all(f["critic_verdict"] == "accepted" for f in promoted)
+    assert all(f["verification_tier"] == "tier_c_static" for f in promoted)
+    assert all(f["verification_status"] == "confirmed" for f in promoted)
 
     def _boom(_root: Path) -> dict[str, Any]:
         raise RuntimeError("artifact parser failed")
@@ -203,6 +211,99 @@ async def test_phase0_artifact_audit_skips_empty_and_attaches_findings(
     assert "artifact_audit" not in stub_err.repo_stats
     assert len(stub_err.warnings) == 1
     assert "Artifact audit skipped" in stub_err.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_blackboard_deduplicates_same_file_line_and_cwe_across_labels(
+    tmp_path: Path,
+) -> None:
+    board = AuditBlackboard("task-dedup-v32", tmp_path / "board-dedup")
+    first = await board.add_finding(
+        _make_finding(
+            finding_id="f-eval-1",
+            vulnerability_type="Second-Order Code Injection / eval RCE",
+            cwe_id="CWE-94",
+            file_path="backend/controllers/templates.py",
+            line_start=50,
+            line_end=52,
+        )
+    )
+    second = await board.add_finding(
+        _make_finding(
+            finding_id="f-eval-2",
+            vulnerability_type="Code Injection (Second-order eval)",
+            cwe_id="CWE-94",
+            file_path="backend/controllers/templates.py",
+            line_start=51,
+            line_end=52,
+        )
+    )
+    assert second.finding_id == first.finding_id
+    snap = await board.to_snapshot()
+    assert len(snap["findings"]) == 1
+
+    # Distinct CWE at the same line must remain separate.
+    third = await board.add_finding(
+        _make_finding(
+            finding_id="f-auth-1",
+            vulnerability_type="Missing Authentication",
+            cwe_id="CWE-306",
+            file_path="backend/controllers/templates.py",
+            line_start=50,
+            line_end=52,
+        )
+    )
+    assert third.finding_id != first.finding_id
+    snap2 = await board.to_snapshot()
+    assert len(snap2["findings"]) == 2
+
+
+def test_bundle_patch_reanchors_offsets_and_deduplicates_conflicting_hunks(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from app.api.v1.endpoints.agent_tasks_routes.exports_and_streams import (
+        _build_bundle_patch_text,
+    )
+
+    target = tmp_path / "service.ts"
+    prefix = "".join(f"// line {i}\n" for i in range(1, 17))
+    target.write_text(
+        prefix
+        + "  ping(host: string) {\n"
+        + "    exec(`ping ${host}`);\n"
+        + "  }\n",
+        encoding="utf-8",
+    )
+    snippet_rel_diff = (
+        "--- a/service.ts\n"
+        "+++ b/service.ts\n"
+        "@@ -1,3 +1,4 @@\n"
+        "   ping(host: string) {\n"
+        "-    exec(`ping ${host}`);\n"
+        "+    validateHost(host);\n"
+        "+    execFile('ping', [host]);\n"
+        "   }\n"
+    )
+    active = [
+        {"finding_id": "f1", "fix_diff": snippet_rel_diff},
+        {"finding_id": "f2", "fix_diff": snippet_rel_diff},
+    ]
+    bundle_patch = _build_bundle_patch_text(active, workspace_root=tmp_path)
+    assert bundle_patch.strip()
+    assert "@@ -1,3" not in bundle_patch, bundle_patch
+    assert bundle_patch.count("--- a/service.ts") == 1, bundle_patch
+    patch_file = tmp_path / "fixes.patch"
+    patch_file.write_text(bundle_patch, encoding="utf-8")
+    proc = subprocess.run(
+        ["git", "apply", "--check", str(patch_file)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 @pytest.mark.asyncio

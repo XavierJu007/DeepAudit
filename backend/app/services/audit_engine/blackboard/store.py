@@ -323,6 +323,26 @@ class AuditBlackboard:
                 raise ValueError("Finding ID already belongs to another root cause")
             stable_id = self._fingerprints.get(fingerprint, finding.finding_id)
             existing = findings.get(stable_id)
+            if existing is None:
+                # Merge duplicate findings on the same file/line-window/CWE even when
+                # free-text vulnerability_type labels differ across hunters.
+                cand_cwe = canonical_cwe(finding.cwe_id, finding.title)
+                cand_file = _normalized_file(finding.file_path) if finding.file_path else ""
+                cand_line = int(finding.line_start or 0)
+                if cand_cwe and cand_file and cand_line > 0:
+                    for other_id, other in findings.items():
+                        if other.critic_verdict == "rejected_fp":
+                            continue
+                        if (
+                            canonical_cwe(other.cwe_id, other.title) == cand_cwe
+                            and _normalized_file(other.file_path) == cand_file
+                            and int(other.line_start or 0) > 0
+                            and abs(int(other.line_start or 0) - cand_line) <= 3
+                        ):
+                            stable_id = other_id
+                            existing = other
+                            fingerprint = other.fingerprint
+                            break
             updating_verdict = (
                 existing is not None
                 and finding.finding_id == stable_id

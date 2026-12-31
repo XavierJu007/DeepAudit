@@ -276,20 +276,57 @@ def _partition_report_finding_dicts(findings: Sequence[AgentFinding], suppressed
     return (active_dicts, suppressed_dicts)
 
 
+def _passes_strict_git_apply_check(root: Path, patch_text: str) -> bool:
+    """Return True only when patch_text applies cleanly under strict git apply (exact line offsets/context)."""
+    import os
+    import subprocess
+    import tempfile
+
+    try:
+        resolved = root.resolve(strict=True)
+    except OSError:
+        return False
+    with tempfile.NamedTemporaryFile("w", suffix=".patch", encoding="utf-8", delete=False) as tf:
+        tf.write(patch_text if patch_text.endswith("\n") else patch_text + "\n")
+        patch_path = tf.name
+    try:
+        proc = subprocess.run(
+            ["git", "apply", "--check", "--whitespace=nowarn", patch_path],
+            cwd=str(resolved),
+            env={
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            },
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    finally:
+        try:
+            os.unlink(patch_path)
+        except OSError:
+            pass
+
+
 def _reanchor_patch_to_workspace(workspace_root: Path, clean_patch: str) -> str | None:
-    """Ensure clean_patch passes ``git apply --check`` against workspace_root, fuzzy-reanchoring target files if needed."""
+    """Ensure clean_patch passes strict ``git apply --check`` against workspace_root, re-anchoring offsets if needed."""
     import shutil
     import tempfile
 
     from app.services.audit_engine.patch_auto_verifier import (
         _build_exact_workspace_diff,
         _collect_modified_rel_paths,
-        _passes_git_apply_check,
         _try_fuzzy_unified_diff_apply,
     )
     from app.services.patch_verification_service import _safe_resolve_under_root
 
-    if _passes_git_apply_check(workspace_root, clean_patch):
+    if _passes_strict_git_apply_check(workspace_root, clean_patch):
         return clean_patch
     rel_paths = _collect_modified_rel_paths(clean_patch)
     if not rel_paths:
@@ -314,18 +351,25 @@ def _reanchor_patch_to_workspace(workspace_root: Path, clean_patch: str) -> str 
         if not ok:
             return None
         reanchored = _build_exact_workspace_diff(src_root, tmp_copy, clean_patch)
-        if reanchored and _passes_git_apply_check(src_root, reanchored):
+        if reanchored and _passes_strict_git_apply_check(src_root, reanchored):
             return reanchored
     return None
 
 
 def _build_bundle_patch_text(active_dicts: Sequence[Mapping[str, Any]], *, repo_stats: Mapping[str, Any] | None=None, workspace_root: Path | None=None) -> str:
-    """Canonicalize, validate, optionally re-anchor to workspace, and merge active unified diffs."""
+    """Canonicalize, validate, optionally re-anchor to workspace, and merge non-conflicting unified diffs."""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    from app.services.audit_engine.patch_auto_verifier import _collect_modified_rel_paths
     from app.services.html_report_generator import (
         _build_patch_verification_index,
         extract_patch_status,
     )
     from app.services.patch_verification_service import (
+        _safe_resolve_under_root,
         build_unified_patch_bundle,
         canonicalize_unified_diff_hunks,
     )
@@ -333,26 +377,77 @@ def _build_bundle_patch_text(active_dicts: Sequence[Mapping[str, Any]], *, repo_
     check_workspace = workspace_root is not None and Path(workspace_root).is_dir()
     valid_entries: list[tuple[str, str, str]] = []
     has_patch_status = False
-    for item in active_dicts:
-        raw_patch = item.get('fix_diff') or item.get('fix_code')
-        if not isinstance(raw_patch, str) or not raw_patch.strip():
-            continue
-        fid = str(item.get('finding_id') or item.get('id') or 'finding').strip() or 'finding'
-        try:
-            clean_patch = canonicalize_unified_diff_hunks(raw_patch)
-            build_unified_patch_bundle([(fid, clean_patch)])
-        except ValueError:
-            continue
-        if check_workspace:
-            assert workspace_root is not None
-            reanchored = _at_attr('_reanchor_patch_to_workspace', _reanchor_patch_to_workspace)(Path(workspace_root), clean_patch)
-            if reanchored is None:
+    cumulative_root_cm = (
+        tempfile.TemporaryDirectory(prefix="shadowlens-bundle-cumulative-")
+        if check_workspace
+        else None
+    )
+    cumulative_root = Path(cumulative_root_cm.name).resolve() if cumulative_root_cm else None
+    copied_rels: set[str] = set()
+    try:
+        for item in active_dicts:
+            raw_patch = item.get('fix_diff') or item.get('fix_code')
+            if not isinstance(raw_patch, str) or not raw_patch.strip():
                 continue
-            clean_patch = reanchored
-        status = extract_patch_status(item, pv_by_id=pv_by_id)
-        if status:
-            has_patch_status = True
-        valid_entries.append((fid, status, clean_patch))
+            fid = str(item.get('finding_id') or item.get('id') or 'finding').strip() or 'finding'
+            try:
+                clean_patch = canonicalize_unified_diff_hunks(raw_patch)
+                build_unified_patch_bundle([(fid, clean_patch)])
+            except ValueError:
+                continue
+            if check_workspace:
+                assert workspace_root is not None and cumulative_root is not None
+                reanchored = _at_attr('_reanchor_patch_to_workspace', _reanchor_patch_to_workspace)(Path(workspace_root), clean_patch)
+                if reanchored is None:
+                    continue
+                # Ensure cumulative applicability so 07_fixes.patch passes `git apply --check`.
+                src_root = Path(workspace_root).resolve(strict=True)
+                rel_paths = _collect_modified_rel_paths(reanchored)
+                can_stage = True
+                for rel in rel_paths:
+                    if rel in copied_rels:
+                        continue
+                    try:
+                        src_file = _safe_resolve_under_root(src_root, rel)
+                        dst_file = _safe_resolve_under_root(cumulative_root, rel)
+                    except ValueError:
+                        can_stage = False
+                        break
+                    if src_file.is_file():
+                        dst_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_file, dst_file)
+                        copied_rels.add(rel)
+                if not can_stage or not _passes_strict_git_apply_check(cumulative_root, reanchored):
+                    continue
+                with tempfile.NamedTemporaryFile("w", suffix=".patch", encoding="utf-8", delete=False) as tf:
+                    tf.write(reanchored if reanchored.endswith("\n") else reanchored + "\n")
+                    tmp_patch = tf.name
+                try:
+                    ap = subprocess.run(
+                        ["git", "apply", "--whitespace=nowarn", tmp_patch],
+                        cwd=str(cumulative_root),
+                        env={"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                        shell=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if ap.returncode != 0:
+                        continue
+                finally:
+                    try:
+                        os.unlink(tmp_patch)
+                    except OSError:
+                        pass
+                clean_patch = reanchored
+            status = extract_patch_status(item, pv_by_id=pv_by_id)
+            if status:
+                has_patch_status = True
+            valid_entries.append((fid, status, clean_patch))
+    finally:
+        if cumulative_root_cm is not None:
+            cumulative_root_cm.cleanup()
     if not valid_entries:
         return ''
     if not has_patch_status:
