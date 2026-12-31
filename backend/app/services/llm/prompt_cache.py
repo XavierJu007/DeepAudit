@@ -17,9 +17,10 @@ Prompt Caching 模块
 
 import json
 import logging
-from typing import Dict, Any, List, Optional, Tuple
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
 from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
 
 from .tokenizer import TokenEstimator
 
@@ -28,6 +29,98 @@ logger = logging.getLogger(__name__)
 _VOLATILE_PREFIX_KEYS: frozenset[str] = frozenset(
     {"generated_at", "checked_at", "created_at", "updated_at", "timestamp"}
 )
+
+_VOLATILE_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "uuid",
+        re.compile(
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+        ),
+    ),
+    (
+        "iso_timestamp",
+        re.compile(
+            r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+        ),
+    ),
+    (
+        "unix_timestamp",
+        re.compile(r"(?<![A-Za-z0-9_-])(?:1[5-9]\d{8}|2[0-1]\d{8})(?:\d{3})?(?![A-Za-z0-9_-])"),
+    ),
+    (
+        "slice_id",
+        re.compile(
+            r"(?<![A-Za-z0-9_])slice-(?:[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|[0-9a-fA-F]{6,})\b"
+        ),
+    ),
+    (
+        "run_id",
+        re.compile(
+            r"(?<![A-Za-z0-9_])run[-_](?:[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|[0-9a-fA-F]{6,})\b"
+        ),
+    ),
+)
+_RUN_ID_KV_RE: re.Pattern[str] = re.compile(
+    r"""(["']?run[_-]?id["']?\s*[:=]\s*["']?)([^"',\s}]+)(["']?)""",
+    re.IGNORECASE,
+)
+
+
+def _scan_volatile_prefix(prefix: str) -> tuple[list[str], list[str]]:
+    if not prefix:
+        return [], []
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    categories: list[str] = []
+    seen_categories: set[str] = set()
+
+    for category, pattern in _VOLATILE_TOKEN_PATTERNS:
+        for match in pattern.finditer(prefix):
+            tok = match.group(0)
+            if tok not in seen_tokens:
+                seen_tokens.add(tok)
+                tokens.append(tok)
+            if category not in seen_categories:
+                seen_categories.add(category)
+                categories.append(category)
+
+    for match in _RUN_ID_KV_RE.finditer(prefix):
+        tok = match.group(2)
+        if tok not in seen_tokens:
+            seen_tokens.add(tok)
+            tokens.append(tok)
+        if "run_id" not in seen_categories:
+            seen_categories.add("run_id")
+            categories.append("run_id")
+
+    return tokens, categories
+
+
+def find_volatile_prefix_tokens(prefix: str) -> list[str]:
+    """Return deduplicated volatile tokens (UUIDs, timestamps, slice/run IDs) in a shared prefix."""
+    tokens, _ = _scan_volatile_prefix(prefix)
+    return tokens
+
+
+def strip_volatile_prefix_tokens(prefix: str) -> str:
+    """Remove volatile tokens from a shared prompt prefix so it stays cache-stable."""
+    if not prefix:
+        return prefix
+    cleaned = prefix
+    for _, pattern in _VOLATILE_TOKEN_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
+    cleaned = _RUN_ID_KV_RE.sub(r"\1\3", cleaned)
+    return cleaned
+
+
+def assert_prefix_stable(prefix: str) -> None:
+    """Raise ``ValueError`` with sanitized category details if volatile tokens remain in ``prefix``."""
+    tokens, categories = _scan_volatile_prefix(prefix)
+    if tokens:
+        raise ValueError(
+            f"Unstable prompt cache prefix contains {len(tokens)} volatile token(s): "
+            f"categories={', '.join(categories)}"
+        )
 
 
 def _canonicalize_prefix_value(value: Any) -> Any:
