@@ -18,6 +18,7 @@ from docker.errors import ImageNotFound
 from app.services import runtime_doctor
 from app.services.audit_engine import patch_auto_verifier as pav_mod
 from app.services.audit_engine.patch_auto_verifier import (
+    PATCH_APPLY_ERROR,
     PATCH_FAILED,
     PATCH_INCONCLUSIVE,
     PATCH_VERIFIED,
@@ -232,7 +233,8 @@ def test_repair_stops_after_exactly_one_round_even_when_requested_higher(tmp_pat
 
     assert calls["count"] == 1
     assert outcome.patch_status == PATCH_FAILED
-    assert outcome.repaired is False
+    assert outcome.repaired is True
+    assert outcome.applied_diff is None
     assert "1-round LLM patch repair" in outcome.summary_excerpt
 
     zero_calls = {"count": 0}
@@ -251,6 +253,52 @@ def test_repair_stops_after_exactly_one_round_even_when_requested_higher(tmp_pat
     )
     assert zero_calls["count"] == 0
     assert zero_outcome.patch_status == PATCH_FAILED
+    assert zero_outcome.repaired is False
+
+
+def test_repair_repaired_flag_reflects_whether_retry_diff_applied(tmp_path: Path) -> None:
+    (tmp_path / "vuln.py").write_text(_VULN_PY, encoding="utf-8")
+    finding = {
+        "finding_id": "F-V28-RETRY-FLAGS",
+        "fix_diff": _INEFFECTIVE_DIFF,
+        "poc_script": _POC_SCRIPT,
+    }
+
+    # Case A: retry diff fails to apply -> PATCH_APPLY_ERROR with repaired=False.
+    apply_err = verify_finding_patch_script_red_blue(
+        finding,
+        tmp_path,
+        timeout_seconds=15,
+        runner=_local_test_runner,
+        repair_fn=lambda **_kw: _BROKEN_CONTEXT_DIFF,
+    )
+    assert apply_err.patch_status == PATCH_APPLY_ERROR
+    assert apply_err.repaired is False
+    assert apply_err.applied_diff is None
+
+    # Case B: retry diff applies cleanly onto blue_retry but Blue times out ->
+    # PATCH_INCONCLUSIVE with repaired=True (and applied_diff kept None).
+    run_count = {"n": 0}
+
+    def _timeout_on_retry_runner(
+        cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int
+    ) -> tuple[int, str, str]:
+        run_count["n"] += 1
+        if run_count["n"] == 3:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        return _local_test_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+
+    inconc = verify_finding_patch_script_red_blue(
+        finding,
+        tmp_path,
+        timeout_seconds=15,
+        runner=_timeout_on_retry_runner,
+        repair_fn=lambda **_kw: _FIX_DIFF,
+    )
+    assert run_count["n"] == 3
+    assert inconc.patch_status == PATCH_INCONCLUSIVE
+    assert inconc.repaired is True
+    assert inconc.applied_diff is None
 
 
 # ---------------------------------------------------------------------------
@@ -579,3 +627,88 @@ def test_runtime_doctor_web_runtimes_degraded_and_missing_docker(
     assert offline_health["sandbox_web_runtimes"]["image_present"] is False
     assert offline_health["sandbox_web_runtimes"]["error"] == "docker_unavailable"
     assert "alice" not in json.dumps(offline_health)
+
+
+def test_runtime_doctor_web_runtimes_detached_lifecycle_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHADOWLENS_ANALYSIS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("SANDBOX_IMAGE", raising=False)
+    monkeypatch.setattr(runtime_doctor.shutil, "which", lambda _tool: None)
+
+    events: list[str] = []
+    container = MagicMock()
+    container.wait.side_effect = lambda timeout: (events.append(f"wait:{timeout}") or {"StatusCode": 0})
+    container.logs.side_effect = lambda stdout, stderr: (
+        events.append(f"logs:{stdout}:{stderr}")
+        or json.dumps(
+            {
+                "fastapi": True,
+                "uvicorn": True,
+                "flask": True,
+                "starlette": True,
+                "httpx": True,
+                "node": True,
+            }
+        ).encode("utf-8")
+    )
+    container.remove.side_effect = lambda force: events.append(f"remove:{force}")
+
+    client = MagicMock()
+    client.ping.return_value = True
+    client.info.return_value = {"ServerVersion": "27.2.0"}
+    client.images.get.side_effect = lambda name: (
+        SimpleNamespace(attrs={"Size": 300_000_000})
+        if name == "deepaudit/sandbox-base:latest"
+        else (_ for _ in ()).throw(ImageNotFound(name))
+    )
+    client.containers.run.return_value = container
+    monkeypatch.setattr(runtime_doctor, "create_docker_client", lambda timeout=5: client)
+
+    health = runtime_doctor.collect_runtime_health()
+    assert health["sandbox_web_runtimes"]["status"] == "ready"
+    assert health["sandbox_web_runtimes"]["error"] is None
+    assert events == ["wait:5", "logs:True:False", "remove:True"]
+    kwargs = client.containers.run.call_args.kwargs
+    assert kwargs["detach"] is True
+    assert "remove" not in kwargs
+    assert kwargs["labels"] == {
+        "shadowlens.managed": "true",
+        "shadowlens.purpose": "runtime-doctor-web-probe",
+    }
+
+    # Cleanup runs even when wait() raises, and NotFound from remove() is ignored.
+    err_events: list[str] = []
+    failing_container = MagicMock()
+    failing_container.wait.side_effect = docker.errors.DockerException("wait timeout")
+    failing_container.remove.side_effect = lambda force: (
+        err_events.append(f"remove:{force}")
+        or (_ for _ in ()).throw(docker.errors.NotFound("already gone"))
+    )
+    err_client = MagicMock()
+    err_client.images.get.return_value = SimpleNamespace(attrs={"Size": 1})
+    err_client.containers.run.return_value = failing_container
+    res = runtime_doctor._probe_sandbox_web_runtimes(err_client, known_base_image_present=True)
+    assert res["status"] == "unavailable"
+    assert res["image_present"] is True
+    assert res["error"] == "wait timeout"
+    assert err_events == ["remove:True"]
+
+    # Non-zero exit code reports unavailable and still removes container.
+    exit_container = MagicMock()
+    exit_container.wait.return_value = {"StatusCode": 124}
+    exit_client = MagicMock()
+    exit_client.containers.run.return_value = exit_container
+    exit_res = runtime_doctor._probe_sandbox_web_runtimes(exit_client, known_base_image_present=True)
+    assert exit_res["status"] == "unavailable"
+    assert exit_res["error"] == "probe_exit_124"
+    exit_container.logs.assert_not_called()
+    exit_container.remove.assert_called_once_with(force=True)
+
+    # None return from containers.run maps cleanly to probe_unavailable.
+    none_client = MagicMock()
+    none_client.containers.run.return_value = None
+    none_res = runtime_doctor._probe_sandbox_web_runtimes(none_client, known_base_image_present=True)
+    assert none_res["status"] == "unavailable"
+    assert none_res["image_present"] is True
+    assert none_res["error"] == "probe_unavailable"

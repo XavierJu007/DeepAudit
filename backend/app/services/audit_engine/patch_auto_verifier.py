@@ -2605,7 +2605,7 @@ def verify_finding_patch_script_red_blue(
                         summary_excerpt=redact_secrets(f"{syntax_err}{repair_suffix}")[:320],
                         language=language,
                         applied_diff_sha256=applied_diff_sha256,
-                        repaired=was_repaired if not is_repair_attempt else False,
+                        repaired=was_repaired,
                     ),
                     syntax_err,
                 )
@@ -2637,7 +2637,7 @@ def verify_finding_patch_script_red_blue(
                         summary_excerpt=_SANDBOX_UNAVAILABLE_MSG,
                         language=language,
                         applied_diff_sha256=applied_diff_sha256,
-                        repaired=was_repaired if not is_repair_attempt else False,
+                        repaired=was_repaired,
                     ),
                     _SANDBOX_UNAVAILABLE_MSG,
                 )
@@ -2653,7 +2653,7 @@ def verify_finding_patch_script_red_blue(
                         summary_excerpt=msg,
                         language=language,
                         applied_diff_sha256=applied_diff_sha256,
-                        repaired=was_repaired if not is_repair_attempt else False,
+                        repaired=was_repaired,
                     ),
                     msg,
                 )
@@ -2669,7 +2669,7 @@ def verify_finding_patch_script_red_blue(
                         summary_excerpt=msg,
                         language=language,
                         applied_diff_sha256=applied_diff_sha256,
-                        repaired=was_repaired if not is_repair_attempt else False,
+                        repaired=was_repaired,
                     ),
                     msg,
                 )
@@ -2696,7 +2696,7 @@ def verify_finding_patch_script_red_blue(
                             summary_excerpt=f"{msg}{repair_suffix}"[:320],
                             language=language,
                             applied_diff_sha256=applied_diff_sha256,
-                            repaired=was_repaired if not is_repair_attempt else False,
+                            repaired=was_repaired,
                         ),
                         blue_combined,
                     )
@@ -2744,7 +2744,7 @@ def verify_finding_patch_script_red_blue(
                     )[:320],
                     language=language,
                     applied_diff_sha256=applied_diff_sha256,
-                    repaired=was_repaired if not is_repair_attempt else False,
+                    repaired=was_repaired,
                 ),
                 blue_combined,
             )

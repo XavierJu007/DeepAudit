@@ -217,6 +217,67 @@ def test_php_unrelated_sanitizer_does_not_suppress_tainted_sink():
     assert "$id" not in res.tainted_params_to_sink
 
 
+def test_php_unrelated_bind_param_does_not_suppress_raw_sqli():
+    pdo_src = """<?php
+    function q($pdo, $stmt, string $id, string $name) {
+        $stmt->bindParam(':id', $id);
+        $pdo->query("SELECT * FROM users WHERE name = '" . $name . "'");
+    }
+    """
+    r_pdo = analyze_function_taint("php", pdo_src, ["$pdo", "$stmt", "$id", "$name"])
+    assert "$name" in r_pdo.tainted_params_to_sink
+    assert "parameterized_sql" not in r_pdo.sanitizers
+
+    mysqli_src = """<?php
+    function q($conn, $stmt, string $id, string $name) {
+        mysqli_stmt_bind_param($stmt, 's', $id);
+        mysqli_query($conn, "SELECT * FROM users WHERE name = '" . $name . "'");
+    }
+    """
+    r_mysqli = analyze_function_taint("php", mysqli_src, ["$conn", "$stmt", "$id", "$name"])
+    assert "$name" in r_mysqli.tainted_params_to_sink
+    assert "parameterized_sql" not in r_mysqli.sanitizers
+
+    # Binding does not erase taint on the bound variable if reused in raw SQL,
+    # nor does it parameterize a different statement variable's execute().
+    reused_src = """<?php
+    function q($conn, $stmt, $other, string $id) {
+        $stmt->bindParam(':id', $id);
+        mysqli_query($conn, "SELECT * FROM users WHERE id = '" . $id . "'");
+        $other->execute("SELECT * FROM users WHERE id = '" . $id . "'");
+    }
+    """
+    r_reused = analyze_function_taint("php", reused_src, ["$conn", "$stmt", "$other", "$id"])
+    assert "$id" in r_reused.tainted_params_to_sink
+    assert "parameterized_sql" not in r_reused.sanitizers
+    assert any("mysqli_query" in s for s in r_reused.sinks_reached)
+    assert any("execute" in s for s in r_reused.sinks_reached)
+
+    # Tainted prepare() + bindParam() + execute() must not mark parameterized_sql.
+    tainted_prepare_src = """<?php
+    function q($pdo, string $id, string $raw) {
+        $stmt = $pdo->prepare("SELECT * FROM users WHERE name = '" . $raw . "'");
+        $stmt->bindParam(':id', $id);
+        $stmt->execute();
+    }
+    """
+    r_tainted_prep = analyze_function_taint("php", tainted_prepare_src, ["$pdo", "$id", "$raw"])
+    assert "$raw" in r_tainted_prep.tainted_params_to_sink
+    assert "parameterized_sql" not in r_tainted_prep.sanitizers
+
+    # Properly bound + executed procedural mysqli_stmt is still recognized as parameterized.
+    safe_mysqli_src = """<?php
+    function q($conn, string $id) {
+        $stmt = mysqli_prepare($conn, 'SELECT * FROM users WHERE id = ?');
+        mysqli_stmt_bind_param($stmt, 's', $id);
+        mysqli_stmt_execute($stmt);
+    }
+    """
+    r_safe_mysqli = analyze_function_taint("php", safe_mysqli_src, ["$conn", "$id"])
+    assert r_safe_mysqli.tainted_params_to_sink == {}
+    assert "parameterized_sql" in r_safe_mysqli.sanitizers
+
+
 # ---------------------------------------------------------------------------
 # Rust intra-procedural taint analysis tests
 # ---------------------------------------------------------------------------

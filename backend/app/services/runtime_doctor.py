@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from docker.errors import DockerException, ImageNotFound
+from docker.errors import DockerException, ImageNotFound, NotFound
 
 from app.core.config import settings
 from app.services.audit_engine.sandbox.client import create_docker_client
@@ -158,8 +158,9 @@ def _probe_sandbox_web_runtimes(
         except (DockerException, OSError, TimeoutError, RuntimeError) as exc:
             return _web_runtimes_unavailable(str(exc), image_present=False)
 
+    container = None
     try:
-        raw_out = client.containers.run(
+        container_or_out = client.containers.run(
             _SANDBOX_BASE_IMAGE,
             command=["timeout", "4", "/opt/audit-venv/bin/python3", "-c", _WEB_RUNTIME_PROBE_SCRIPT],
             network_mode="none",
@@ -169,12 +170,37 @@ def _probe_sandbox_web_runtimes(
             mem_limit="128m",
             pids_limit=64,
             user="1000:1000",
-            remove=True,
-            stdout=True,
-            stderr=False,
+            labels={
+                "shadowlens.managed": "true",
+                "shadowlens.purpose": "runtime-doctor-web-probe",
+            },
+            detach=True,
         )
+        if isinstance(container_or_out, (bytes, bytearray, str)):
+            raw_out: Any = container_or_out
+        elif container_or_out is None:
+            return _web_runtimes_unavailable("probe_unavailable", image_present=True)
+        else:
+            container = container_or_out
+            wait_result = container.wait(timeout=_DOCKER_TIMEOUT_SECONDS)
+            if isinstance(wait_result, dict):
+                status_code = wait_result.get("StatusCode")
+                if status_code not in (None, 0):
+                    return _web_runtimes_unavailable(
+                        f"probe_exit_{status_code}", image_present=True
+                    )
+            raw_out = container.logs(stdout=True, stderr=False)
     except (DockerException, OSError, TimeoutError, RuntimeError) as exc:
         return _web_runtimes_unavailable(str(exc), image_present=True)
+    finally:
+        if container is not None:
+            try:
+                container.remove(force=True)
+            except (NotFound, DockerException, OSError, TimeoutError, RuntimeError):
+                logger.debug(
+                    "Ignoring error while removing runtime doctor probe container",
+                    exc_info=True,
+                )
 
     if isinstance(raw_out, (bytes, bytearray)):
         text = raw_out.decode("utf-8", errors="replace").strip()

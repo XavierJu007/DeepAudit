@@ -1137,6 +1137,8 @@ class _TaintAnalyzer:
                 self.env[alt] = {p}
 
         self.prepared_vars: set[str] = set()
+        self.php_bound_stmt_vars: set[str] = set()
+        self.php_tainted_stmt_vars: set[str] = set()
         self.safe_context_markers: set[str] = set()
         self.xml_unsafe_resolver_vars: set[str] = set()
         self.binary_formatter_vars: set[str] = set()
@@ -1434,7 +1436,10 @@ class _TaintAnalyzer:
             if rbare in {"prepare", "prepareStatement"} and rargs and not self._eval_expr(rargs[0]):
                 self._add_unique(self.sanitizers, "parameterized_sql")
                 return set()
-        if bare in {"execute", "executeQuery"} and recv_key in self.prepared_vars:
+        if bare in {"execute", "executeQuery"} and (
+            recv_key in self.prepared_vars
+            or (self.lang == "php" and recv_key in self.php_bound_stmt_vars)
+        ):
             self._add_unique(self.sanitizers, "parameterized_sql")
             return set()
         has_placeholder = (
@@ -1820,8 +1825,22 @@ class _TaintAnalyzer:
         # PHP prepared-statement binding, cURL URL propagation, and Laravel/ThinkPHP request sources.
         if self.lang == "php":
             if bare in {"bindParam", "bindValue", "bind_param", "mysqli_stmt_bind_param"}:
-                self._add_unique(self.sanitizers, "parameterized_sql")
+                stmt_node = args[0] if bare == "mysqli_stmt_bind_param" and args else receiver
+                stmt_key = _normalize_var_key(stmt_node, "php") if stmt_node is not None else None
+                if stmt_key and stmt_key not in self.php_tainted_stmt_vars:
+                    self.php_bound_stmt_vars.add(stmt_key)
                 return set()
+            if bare == "mysqli_stmt_execute" and args:
+                stmt_key = _normalize_var_key(args[0], "php")
+                if stmt_key and (
+                    stmt_key in self.prepared_vars or stmt_key in self.php_bound_stmt_vars
+                ):
+                    self._add_unique(self.sanitizers, "parameterized_sql")
+                    return set()
+                stmt_taint = self._eval_expr(args[0])
+                if stmt_taint:
+                    self._record_sink(line, callee or bare, stmt_taint)
+                return stmt_taint
             if bare == "curl_setopt" and len(args) >= 3 and "CURLOPT_URL" in _node_text(args[1]):
                 ch_key = _normalize_var_key(args[0], "php")
                 url_taint = self._eval_expr(args[2])
@@ -2253,10 +2272,15 @@ class _TaintAnalyzer:
             rbare = rcallee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
             if rbare in {"prepare", "prepareStatement", "mysqli_prepare"} and rargs:
                 sql_idx = 1 if (self.lang == "php" and rbare == "mysqli_prepare" and len(rargs) >= 2) else 0
-                if not self._eval_expr(rargs[sql_idx]):
-                    lkey = _normalize_var_key(lhs, self.lang)
-                    if lkey:
+                lkey = _normalize_var_key(lhs, self.lang)
+                if lkey:
+                    if not self._eval_expr(rargs[sql_idx]):
                         self.prepared_vars.add(lkey)
+                        self.php_tainted_stmt_vars.discard(lkey)
+                    elif self.lang == "php":
+                        self.prepared_vars.discard(lkey)
+                        self.php_bound_stmt_vars.discard(lkey)
+                        self.php_tainted_stmt_vars.add(lkey)
 
         # Destructuring (JS/TS object_pattern / array_pattern, Python tuple_pattern / list_pattern).
         if lhs.type in {
