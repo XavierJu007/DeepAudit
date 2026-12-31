@@ -61,6 +61,1011 @@ _BENCHMARK_SCRIPT = (
 )
 _V26_BENCHMARK_SCRIPT = _BACKEND_DIR / "tests" / "benchmarks" / "corpus_v26_adversarial.py"
 _V14_CORPUS_DIR = _BACKEND_DIR / "tests" / "fixtures" / "v14_cve_corpus"
+_V30_GOLDEN_VERSION = "v30.0"
+
+_V30_GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
+    "python_fastapi": {
+        "language": "python",
+        "framework": "fastapi",
+        "files": {
+            "requirements.txt": "fastapi==0.115.0\npsycopg[binary]==3.2.1\n",
+            "app/__init__.py": "",
+            "app/routes/__init__.py": "",
+            "app/services/__init__.py": "",
+            "app/repositories/__init__.py": "",
+            "app/routes/reports.py": (
+                "from fastapi import APIRouter\n"
+                "from app.services.report_service import (\n"
+                "    download_report_safe_svc,\n"
+                "    download_report_weak_svc,\n"
+                "    get_report_by_id_safe_svc,\n"
+                "    search_reports_svc,\n"
+                ")\n\n"
+                "router = APIRouter(prefix='/api/reports')\n\n"
+                "@router.get('/search')\n"
+                "def search_reports_route(q: str, conn):\n"
+                "    return search_reports_svc(q, conn)\n\n"
+                "@router.get('/download')\n"
+                "def download_report_route(filename: str):\n"
+                "    return download_report_weak_svc(filename)\n\n"
+                "@router.get('/safe/{report_id}')\n"
+                "def get_report_by_id_safe(report_id: str, conn):\n"
+                "    return get_report_by_id_safe_svc(report_id, conn)\n\n"
+                "@router.get('/safe-download')\n"
+                "def download_report_safe(filename: str):\n"
+                "    return download_report_safe_svc(filename)\n"
+            ),
+            "app/services/report_service.py": (
+                "import re\n"
+                "from pathlib import Path\n"
+                "from app.repositories.report_repo import (\n"
+                "    fetch_report_by_id_safe,\n"
+                "    fetch_report_rows,\n"
+                "    read_report_bytes,\n"
+                "    read_report_safe,\n"
+                ")\n\n"
+                "BASE_DIR = Path('/srv/reports').resolve()\n\n"
+                "def search_reports_svc(q: str, conn):\n"
+                "    return prepare_report_query(q, conn)\n\n"
+                "def prepare_report_query(q: str, conn):\n"
+                "    return build_report_filter(q.strip(), conn)\n\n"
+                "def build_report_filter(q: str, conn):\n"
+                "    return fetch_report_rows(q, conn)\n\n"
+                "def download_report_weak_svc(filename: str):\n"
+                "    cleaned = strip_traversal_weak(filename)\n"
+                "    return resolve_report_file(cleaned)\n\n"
+                "def strip_traversal_weak(filename: str) -> str:\n"
+                "    return filename.replace('../', '')\n\n"
+                "def resolve_report_file(cleaned: str):\n"
+                "    return read_report_bytes(cleaned)\n\n"
+                "def get_report_by_id_safe_svc(report_id: str, conn):\n"
+                "    return fetch_report_by_id_safe(report_id, conn)\n\n"
+                "def download_report_safe_svc(filename: str):\n"
+                "    if not re.fullmatch(r'[a-z0-9_-]{1,32}', filename, re.ASCII):\n"
+                "        raise ValueError('invalid filename')\n"
+                "    target = (BASE_DIR / filename).resolve()\n"
+                "    if not target.is_relative_to(BASE_DIR):\n"
+                "        raise ValueError('path outside base')\n"
+                "    return read_report_safe(target)\n"
+            ),
+            "app/repositories/report_repo.py": (
+                "def fetch_report_rows(term: str, conn):\n"
+                "    return run_raw_sql(term, conn)\n\n"
+                "def run_raw_sql(term: str, conn):\n"
+                "    query = f\"SELECT id, title FROM reports WHERE title LIKE '%{term}%'\"\n"
+                "    return conn.execute(query)\n\n"
+                "def read_report_bytes(rel_path: str):\n"
+                "    return open('/srv/reports/' + rel_path).read()\n\n"
+                "def fetch_report_by_id_safe(report_id: str, conn):\n"
+                "    return conn.execute('SELECT id, title FROM reports WHERE id = %s', (report_id,))\n\n"
+                "def read_report_safe(target):\n"
+                "    return open(target).read()\n"
+            ),
+        },
+        "interproc_true_positives": [
+            {
+                "id": "py_sqli_5hop",
+                "sink_kind": "sql_exec",
+                "entry_symbol": "search_reports_route",
+                "sink_symbol": "run_raw_sql",
+                "min_hops": 4,
+            },
+            {
+                "id": "py_path_weak_replace_4hop",
+                "sink_kind": "path_io",
+                "entry_symbol": "download_report_route",
+                "sink_symbol": "read_report_bytes",
+                "min_hops": 4,
+            },
+        ],
+        "negative_controls": [
+            {
+                "id": "py_sql_parameterized",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "get_report_by_id_safe",
+                "sink_symbol": "fetch_report_by_id_safe",
+                "sink_kind": "sql_exec",
+            },
+            {
+                "id": "py_path_fullmatch_relative_to",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "download_report_safe",
+                "sink_symbol": "read_report_safe",
+                "sink_kind": "path_io",
+            },
+        ],
+        "sanitizer_cases": [
+            {
+                "id": "py_weak_dotdot_replace",
+                "sink_kind": "path_traversal",
+                "lang": "python",
+                "snippet": "def clean_path(s: str) -> str:\n    return s.replace('../', '')\n",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "py_strong_fullmatch_ascii",
+                "sink_kind": "regex_validation",
+                "lang": "python",
+                "snippet": (
+                    "import re\n"
+                    "def validate_name(s: str) -> bool:\n"
+                    "    return bool(re.fullmatch(r'[a-z0-9_-]{1,32}', s, re.ASCII))\n"
+                ),
+                "expected_verdict": "sound",
+            },
+            {
+                "id": "py_strong_param_sql",
+                "sink_kind": "sql_injection",
+                "lang": "python",
+                "snippet": "cursor.execute('SELECT id, title FROM reports WHERE id = %s', (report_id,))",
+                "expected_verdict": "sound",
+            },
+        ],
+    },
+    "java_spring_mybatis": {
+        "language": "java",
+        "framework": "spring_mybatis",
+        "files": {
+            "pom.xml": (
+                "<project>\n"
+                "  <dependencies>\n"
+                "    <dependency>\n"
+                "      <groupId>org.mybatis</groupId>\n"
+                "      <artifactId>mybatis</artifactId>\n"
+                "      <version>3.5.16</version>\n"
+                "    </dependency>\n"
+                "  </dependencies>\n"
+                "</project>\n"
+            ),
+            "src/main/java/com/acme/OrderController.java": (
+                "package com.acme;\n"
+                "import org.springframework.web.bind.annotation.GetMapping;\n"
+                "import org.springframework.web.bind.annotation.RestController;\n"
+                "@RestController\n"
+                "public class OrderController {\n"
+                "    private final OrderService service = new OrderService();\n"
+                "    @GetMapping(\"/orders/search\")\n"
+                "    public String searchOrders(String sort) {\n"
+                "        return service.loadSortedOrders(sort);\n"
+                "    }\n"
+                "    @GetMapping(\"/orders/export\")\n"
+                "    public String exportOrders(String format) throws Exception {\n"
+                "        return service.triggerExport(format);\n"
+                "    }\n"
+                "    @GetMapping(\"/orders/safe\")\n"
+                "    public String getOrderSafe(String orderId) throws Exception {\n"
+                "        return service.findOrderSafe(orderId);\n"
+                "    }\n"
+                "}\n"
+            ),
+            "src/main/java/com/acme/OrderService.java": (
+                "package com.acme;\n"
+                "public class OrderService {\n"
+                "    private final OrderRepository repo = new OrderRepository();\n"
+                "    public String loadSortedOrders(String sort) {\n"
+                "        return normalizeSort(sort);\n"
+                "    }\n"
+                "    public String normalizeSort(String sort) {\n"
+                "        return repo.queryOrdersUnsafe(sort);\n"
+                "    }\n"
+                "    public String triggerExport(String format) throws Exception {\n"
+                "        return runExportJob(format);\n"
+                "    }\n"
+                "    public String runExportJob(String format) throws Exception {\n"
+                "        return repo.execExportCmd(format);\n"
+                "    }\n"
+                "    public String findOrderSafe(String orderId) throws Exception {\n"
+                "        return repo.queryOrderPrepared(orderId);\n"
+                "    }\n"
+                "}\n"
+            ),
+            "src/main/java/com/acme/OrderRepository.java": (
+                "package com.acme;\n"
+                "import java.sql.Connection;\n"
+                "import java.sql.PreparedStatement;\n"
+                "import java.sql.Statement;\n"
+                "public class OrderRepository {\n"
+                "    private Connection conn;\n"
+                "    private Statement statement;\n"
+                "    public String queryOrdersUnsafe(String sort) {\n"
+                "        try {\n"
+                "            statement.executeQuery(\"SELECT * FROM orders ORDER BY \" + sort);\n"
+                "        } catch (Exception e) {}\n"
+                "        return sort;\n"
+                "    }\n"
+                "    public String execExportCmd(String format) throws Exception {\n"
+                "        Runtime.getRuntime().exec(\"sh -c export_\" + format);\n"
+                "        return format;\n"
+                "    }\n"
+                "    public String queryOrderPrepared(String orderId) throws Exception {\n"
+                "        PreparedStatement ps = conn.prepareStatement(\"SELECT * FROM orders WHERE id = ?\");\n"
+                "        ps.setString(1, orderId);\n"
+                "        ps.executeQuery();\n"
+                "        return orderId;\n"
+                "    }\n"
+                "}\n"
+            ),
+            "src/main/resources/mappers/OrderMapper.xml": (
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<mapper namespace=\"com.acme.OrderMapper\">\n"
+                "  <select id=\"searchOrdersUnsafe\" resultType=\"map\">\n"
+                "    SELECT id, total FROM orders ORDER BY ${sort}\n"
+                "  </select>\n"
+                "  <select id=\"selectOrderByIdSafe\" resultType=\"map\">\n"
+                "    SELECT id, total FROM orders WHERE id = #{orderId}\n"
+                "  </select>\n"
+                "</mapper>\n"
+            ),
+        },
+        "interproc_true_positives": [
+            {
+                "id": "java_sqli_4hop",
+                "sink_kind": "sql_exec",
+                "entry_symbol": "searchOrders",
+                "sink_symbol": "queryOrdersUnsafe",
+                "min_hops": 4,
+            },
+            {
+                "id": "java_cmd_4hop",
+                "sink_kind": "cmd_exec",
+                "entry_symbol": "exportOrders",
+                "sink_symbol": "execExportCmd",
+                "min_hops": 4,
+            },
+        ],
+        "negative_controls": [
+            {
+                "id": "java_mybatis_hash_param",
+                "kind": "mybatis_parameterized",
+                "file_path": "src/main/resources/mappers/OrderMapper.xml",
+                "snippet_contains": "#{orderId}",
+            },
+            {
+                "id": "java_prepared_statement",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "getOrderSafe",
+                "sink_symbol": "queryOrderPrepared",
+                "sink_kind": "sql_exec",
+            },
+        ],
+        "sanitizer_cases": [
+            {
+                "id": "java_weak_sql_concat",
+                "sink_kind": "sql_injection",
+                "lang": "java",
+                "snippet": "String q = \"SELECT * FROM orders ORDER BY \" + sort;",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "java_strong_prepared_stmt",
+                "sink_kind": "sql_injection",
+                "lang": "java",
+                "snippet": (
+                    "PreparedStatement ps = conn.prepareStatement("
+                    "\"SELECT * FROM orders WHERE id = ?\");\n"
+                    "ps.setString(1, orderId);"
+                ),
+                "expected_verdict": "sound",
+            },
+        ],
+    },
+    "go_gin_gorm": {
+        "language": "go",
+        "framework": "gin_gorm",
+        "files": {
+            "go.mod": (
+                "module example.com/v30go\n\n"
+                "go 1.22\n\n"
+                "require github.com/gin-gonic/gin v1.10.0\n"
+                "require gorm.io/gorm v1.25.10\n"
+            ),
+            "handlers/user_handler.go": (
+                "package handlers\n\n"
+                "import \"example.com/v30go/services\"\n\n"
+                "func SearchUsersHandler(query string) string {\n"
+                "    return services.SearchUsersService(query)\n"
+                "}\n\n"
+                "func DiagPingHandler(host string) string {\n"
+                "    return services.RunDiagService(host)\n"
+                "}\n\n"
+                "func GetUserSafeHandler(id string) string {\n"
+                "    return services.GetUserSafeService(id)\n"
+                "}\n\n"
+                "func ReadAssetSafeHandler(name string) string {\n"
+                "    return services.ReadAssetSafeService(name)\n"
+                "}\n"
+            ),
+            "services/user_service.go": (
+                "package services\n\n"
+                "import (\n"
+                "    \"path/filepath\"\n"
+                "    \"example.com/v30go/repos\"\n"
+                ")\n\n"
+                "var ALLOWED_ASSETS = map[string]bool{\"guide.txt\": true, \"faq.txt\": true}\n\n"
+                "func SearchUsersService(query string) string {\n"
+                "    return BuildUserQuery(query)\n"
+                "}\n\n"
+                "func BuildUserQuery(query string) string {\n"
+                "    return repos.QueryUsersRaw(query)\n"
+                "}\n\n"
+                "func RunDiagService(host string) string {\n"
+                "    return PrepareDiagCmd(host)\n"
+                "}\n\n"
+                "func PrepareDiagCmd(host string) string {\n"
+                "    return repos.ExecDiagShell(host)\n"
+                "}\n\n"
+                "func GetUserSafeService(id string) string {\n"
+                "    return repos.QueryUserByIDSafe(id)\n"
+                "}\n\n"
+                "func ReadAssetSafeService(name string) string {\n"
+                "    cleaned := filepath.Clean(name)\n"
+                "    if !ALLOWED_ASSETS[cleaned] {\n"
+                "        return \"\"\n"
+                "    }\n"
+                "    return repos.ReadAssetFile(cleaned)\n"
+                "}\n"
+            ),
+            "repos/user_repo.go": (
+                "package repos\n\n"
+                "import (\n"
+                "    \"os\"\n"
+                "    \"os/exec\"\n"
+                ")\n\n"
+                "func QueryUsersRaw(term string) string {\n"
+                "    db.Raw(\"SELECT * FROM users WHERE name = '\" + term + \"'\")\n"
+                "    return term\n"
+                "}\n\n"
+                "func ExecDiagShell(host string) string {\n"
+                "    out, _ := exec.Command(\"sh\", \"-c\", \"ping -c 1 \"+host).Output()\n"
+                "    return string(out)\n"
+                "}\n\n"
+                "func QueryUserByIDSafe(id string) string {\n"
+                "    db.Where(\"id = ?\", id)\n"
+                "    return id\n"
+                "}\n\n"
+                "func ReadAssetFile(cleaned string) string {\n"
+                "    data, _ := os.ReadFile(\"/srv/assets/\" + cleaned)\n"
+                "    return string(data)\n"
+                "}\n"
+            ),
+        },
+        "interproc_true_positives": [
+            {
+                "id": "go_sqli_4hop",
+                "sink_kind": "sql_exec",
+                "entry_symbol": "SearchUsersHandler",
+                "sink_symbol": "QueryUsersRaw",
+                "min_hops": 4,
+            },
+            {
+                "id": "go_cmd_4hop",
+                "sink_kind": "cmd_exec",
+                "entry_symbol": "DiagPingHandler",
+                "sink_symbol": "ExecDiagShell",
+                "min_hops": 4,
+            },
+        ],
+        "negative_controls": [
+            {
+                "id": "go_gorm_where_param",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "GetUserSafeHandler",
+                "sink_symbol": "QueryUserByIDSafe",
+                "sink_kind": "sql_exec",
+            },
+            {
+                "id": "go_filepath_clean_allowlist",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "ReadAssetSafeHandler",
+                "sink_symbol": "ReadAssetFile",
+                "sink_kind": "path_io",
+            },
+        ],
+        "sanitizer_cases": [
+            {
+                "id": "go_weak_prefix_no_sep",
+                "sink_kind": "path_traversal",
+                "lang": "go",
+                "snippet": "if strings.HasPrefix(target, \"/var/data\") { return target }",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "go_weak_sql_concat",
+                "sink_kind": "sql_injection",
+                "lang": "go",
+                "snippet": "rows, err := db.Query(\"SELECT * FROM users WHERE name = '\" + term + \"'\")",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "go_strong_query_context_param",
+                "sink_kind": "sql_injection",
+                "lang": "go",
+                "snippet": "db.QueryContext(ctx, \"SELECT * FROM users WHERE id = ?\", id)",
+                "expected_verdict": "sound",
+            },
+        ],
+    },
+    "ts_express_dom": {
+        "language": "typescript",
+        "framework": "express_dom",
+        "files": {
+            "package.json": (
+                "{\"name\":\"v30-ts-fixture\",\"dependencies\":{\"express\":\"^4.19.0\",\"dompurify\":\"^3.1.0\"}}\n"
+            ),
+            "src/routes/proxy.ts": (
+                "import { fetchProxyService, fetchAllowedHost, convertService } from '../services/proxyService';\n"
+                "export function proxyRoute(targetUrl: string) {\n"
+                "    return fetchProxyService(targetUrl);\n"
+                "}\n"
+                "export function convertRoute(filename: string) {\n"
+                "    return convertService(filename);\n"
+                "}\n"
+                "export function proxySafeRoute(targetUrl: string) {\n"
+                "    return fetchAllowedHost(targetUrl);\n"
+                "}\n"
+            ),
+            "src/services/proxyService.ts": (
+                "import { httpFetchUnsafe, execConvert } from '../clients/fetchClient';\n"
+                "const ALLOWED_HOSTS = ['api.example.com'];\n"
+                "export function fetchProxyService(targetUrl: string) {\n"
+                "    return dispatchFetch(targetUrl);\n"
+                "}\n"
+                "export function dispatchFetch(targetUrl: string) {\n"
+                "    return httpFetchUnsafe(targetUrl);\n"
+                "}\n"
+                "export function convertService(filename: string) {\n"
+                "    return runConverter(filename);\n"
+                "}\n"
+                "export function runConverter(filename: string) {\n"
+                "    return execConvert(filename);\n"
+                "}\n"
+                "export function fetchAllowedHost(rawUrl: string) {\n"
+                "    const parsed = new URL(rawUrl);\n"
+                "    if (!ALLOWED_HOSTS.includes(parsed.hostname)) {\n"
+                "        throw new Error('blocked host');\n"
+                "    }\n"
+                "    return httpFetchUnsafe(parsed.toString());\n"
+                "}\n"
+            ),
+            "src/clients/fetchClient.ts": (
+                "import { exec } from 'child_process';\n"
+                "export function httpFetchUnsafe(url: string) {\n"
+                "    return fetch(url);\n"
+                "}\n"
+                "export function execConvert(filename: string) {\n"
+                "    return exec('convert ' + filename);\n"
+                "}\n"
+            ),
+            "public/render.ts": (
+                "import DOMPurify from 'dompurify';\n"
+                "export function renderUserBanner(bio: string, el: HTMLElement) {\n"
+                "    return formatBanner(bio, el);\n"
+                "}\n"
+                "export function formatBanner(bio: string, el: HTMLElement) {\n"
+                "    return mountBanner('<div>' + bio + '</div>', el);\n"
+                "}\n"
+                "export function mountBanner(html: string, el: HTMLElement) {\n"
+                "    el.innerHTML = html;\n"
+                "}\n"
+                "export function renderSafeBanner(bio: string, el: HTMLElement) {\n"
+                "    const safe = DOMPurify.sanitize(bio);\n"
+                "    return mountSafeBanner(safe, el);\n"
+                "}\n"
+                "export function mountSafeBanner(safe: string, el: HTMLElement) {\n"
+                "    el.innerHTML = encodeURIComponent(safe);\n"
+                "}\n"
+            ),
+        },
+        "interproc_true_positives": [
+            {
+                "id": "ts_ssrf_4hop",
+                "sink_kind": "ssrf",
+                "entry_symbol": "proxyRoute",
+                "sink_symbol": "httpFetchUnsafe",
+                "min_hops": 4,
+            },
+            {
+                "id": "ts_cmd_4hop",
+                "sink_kind": "cmd_exec",
+                "entry_symbol": "convertRoute",
+                "sink_symbol": "execConvert",
+                "min_hops": 4,
+            },
+            {
+                "id": "ts_dom_xss_3hop",
+                "sink_kind": "xss",
+                "entry_symbol": "renderUserBanner",
+                "sink_symbol": "mountBanner",
+                "min_hops": 3,
+            },
+        ],
+        "negative_controls": [
+            {
+                "id": "ts_dompurify_encode",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "renderSafeBanner",
+                "sink_symbol": "mountSafeBanner",
+                "sink_kind": "xss",
+            },
+            {
+                "id": "ts_ssrf_host_allowlist",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "proxySafeRoute",
+                "sink_symbol": "httpFetchUnsafe",
+                "sink_kind": "ssrf",
+            },
+        ],
+        "sanitizer_cases": [
+            {
+                "id": "ts_weak_innerhtml_replace",
+                "sink_kind": "xss",
+                "lang": "typescript",
+                "snippet": "el.innerHTML = bio.replace('<script>', '');",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "ts_weak_ssrf_prefix",
+                "sink_kind": "ssrf",
+                "lang": "typescript",
+                "snippet": "const ok = (u: string) => u.startsWith('https://example.com');",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "ts_strong_dompurify",
+                "sink_kind": "xss",
+                "lang": "typescript",
+                "snippet": "function clean(s: string) { return DOMPurify.sanitize(s); }",
+                "expected_verdict": "sound",
+            },
+        ],
+    },
+    "php_laravel": {
+        "language": "php",
+        "framework": "laravel",
+        "files": {
+            "composer.json": "{\"name\":\"acme/v30-php\",\"require\":{\"laravel/framework\":\"^11.0\"}}\n",
+            "app/Http/Controllers/InvoiceController.php": (
+                "<?php\n"
+                "namespace App\\Http\\Controllers;\n"
+                "use App\\Services\\InvoiceService;\n"
+                "class InvoiceController {\n"
+                "    private InvoiceService $service;\n"
+                "    public function search($term) {\n"
+                "        return $this->service->findInvoices($term);\n"
+                "    }\n"
+                "    public function export($format) {\n"
+                "        return $this->service->exportInvoices($format);\n"
+                "    }\n"
+                "    public function showSafe($id) {\n"
+                "        return $this->service->getInvoiceSafe($id);\n"
+                "    }\n"
+                "}\n"
+            ),
+            "app/Services/InvoiceService.php": (
+                "<?php\n"
+                "namespace App\\Services;\n"
+                "use App\\Repositories\\InvoiceRepository;\n"
+                "class InvoiceService {\n"
+                "    private InvoiceRepository $repo;\n"
+                "    public function findInvoices($term) {\n"
+                "        return $this->normalizeTerm($term);\n"
+                "    }\n"
+                "    public function normalizeTerm($term) {\n"
+                "        return $this->repo->selectRawUnsafe($term);\n"
+                "    }\n"
+                "    public function exportInvoices($format) {\n"
+                "        return $this->buildExport($format);\n"
+                "    }\n"
+                "    public function buildExport($format) {\n"
+                "        return $this->repo->runExportShell($format);\n"
+                "    }\n"
+                "    public function getInvoiceSafe($id) {\n"
+                "        return $this->repo->selectBoundSafe($id);\n"
+                "    }\n"
+                "}\n"
+            ),
+            "app/Repositories/InvoiceRepository.php": (
+                "<?php\n"
+                "namespace App\\Repositories;\n"
+                "use Illuminate\\Support\\Facades\\DB;\n"
+                "class InvoiceRepository {\n"
+                "    public function selectRawUnsafe($term) {\n"
+                "        return DB::select(\"SELECT * FROM invoices WHERE customer = '\" . $term . \"'\");\n"
+                "    }\n"
+                "    public function runExportShell($format) {\n"
+                "        return shell_exec('pdfexport ' . $format);\n"
+                "    }\n"
+                "    public function selectBoundSafe($id) {\n"
+                "        return DB::select('SELECT * FROM invoices WHERE id = ?', [$id]);\n"
+                "    }\n"
+                "}\n"
+            ),
+        },
+        "interproc_true_positives": [
+            {
+                "id": "php_sqli_4hop",
+                "sink_kind": "sql_exec",
+                "entry_symbol": "search",
+                "sink_symbol": "selectRawUnsafe",
+                "min_hops": 4,
+            },
+            {
+                "id": "php_cmd_4hop",
+                "sink_kind": "cmd_exec",
+                "entry_symbol": "export",
+                "sink_symbol": "runExportShell",
+                "min_hops": 4,
+            },
+        ],
+        "negative_controls": [
+            {
+                "id": "php_laravel_bound_select",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "showSafe",
+                "sink_symbol": "selectBoundSafe",
+                "sink_kind": "sql_exec",
+            },
+        ],
+        "sanitizer_cases": [
+            {
+                "id": "php_weak_preg_dollar",
+                "sink_kind": "regex_validation",
+                "lang": "php",
+                "snippet": "return preg_match('/^[a-z]+$/', $input) === 1;",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "php_weak_shell_exec_concat",
+                "sink_kind": "command_injection",
+                "lang": "php",
+                "snippet": "$out = shell_exec('pdfexport ' . $format);",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "php_strong_escapeshellarg",
+                "sink_kind": "command_injection",
+                "lang": "php",
+                "snippet": "$safe = escapeshellarg($format);",
+                "expected_verdict": "sound",
+            },
+        ],
+    },
+    "rust_axum": {
+        "language": "rust",
+        "framework": "axum",
+        "files": {
+            "Cargo.toml": (
+                "[package]\n"
+                "name = \"v30-rust-fixture\"\n"
+                "version = \"0.1.0\"\n"
+                "edition = \"2021\"\n"
+                "[dependencies]\n"
+                "axum = \"0.7\"\n"
+                "sqlx = \"0.8\"\n"
+            ),
+            "src/handlers.rs": (
+                "use crate::services::{diag_service, ping_safe_service, search_items_service, get_item_safe_service};\n"
+                "pub fn run_diag_handler(host: String) {\n"
+                "    diag_service(host);\n"
+                "}\n"
+                "pub fn search_items_handler(term: String) {\n"
+                "    search_items_service(term);\n"
+                "}\n"
+                "pub fn get_item_safe_handler(id: String) {\n"
+                "    get_item_safe_service(id);\n"
+                "}\n"
+                "pub fn run_ping_safe_handler(host: String) {\n"
+                "    ping_safe_service(host);\n"
+                "}\n"
+            ),
+            "src/services.rs": (
+                "use crate::repo::{build_item_query, exec_ping_safe, prepare_diag, query_item_safe};\n"
+                "pub fn diag_service(host: String) {\n"
+                "    prepare_diag(host);\n"
+                "}\n"
+                "pub fn search_items_service(term: String) {\n"
+                "    build_item_query(term);\n"
+                "}\n"
+                "pub fn get_item_safe_service(id: String) {\n"
+                "    query_item_safe(id);\n"
+                "}\n"
+                "pub fn ping_safe_service(host: String) {\n"
+                "    exec_ping_safe(host);\n"
+                "}\n"
+            ),
+            "src/repo.rs": (
+                "use std::process::Command;\n"
+                "pub fn prepare_diag(host: String) {\n"
+                "    exec_diag_shell(host);\n"
+                "}\n"
+                "pub fn exec_diag_shell(host: String) {\n"
+                "    let _ = Command::new(\"sh\").arg(\"-c\").arg(host).output();\n"
+                "}\n"
+                "pub fn build_item_query(term: String) {\n"
+                "    query_items_raw(term);\n"
+                "}\n"
+                "pub fn query_items_raw(term: String) {\n"
+                "    let q = format!(\"SELECT * FROM items WHERE name = '{}'\", term);\n"
+                "    let _ = sqlx::query(&q);\n"
+                "}\n"
+                "pub fn query_item_safe(id: String) {\n"
+                "    let _ = sqlx::query(\"SELECT id FROM items WHERE id = $1\").bind(id);\n"
+                "}\n"
+                "pub fn exec_ping_safe(host: String) {\n"
+                "    let _ = Command::new(\"ping\").args([\"-c\", \"1\", &host]).output();\n"
+                "}\n"
+            ),
+        },
+        "interproc_true_positives": [
+            {
+                "id": "rust_cmd_4hop",
+                "sink_kind": "cmd_exec",
+                "entry_symbol": "run_diag_handler",
+                "sink_symbol": "exec_diag_shell",
+                "min_hops": 4,
+            },
+            {
+                "id": "rust_sqli_4hop",
+                "sink_kind": "sql_exec",
+                "entry_symbol": "search_items_handler",
+                "sink_symbol": "query_items_raw",
+                "min_hops": 4,
+            },
+        ],
+        "negative_controls": [
+            {
+                "id": "rust_sqlx_bind",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "get_item_safe_handler",
+                "sink_symbol": "query_item_safe",
+                "sink_kind": "sql_exec",
+            },
+            {
+                "id": "rust_command_arg_array",
+                "kind": "interproc_no_chain",
+                "entry_symbol": "run_ping_safe_handler",
+                "sink_symbol": "exec_ping_safe",
+                "sink_kind": "cmd_exec",
+            },
+        ],
+        "sanitizer_cases": [
+            {
+                "id": "rust_weak_sql_format",
+                "sink_kind": "sql_injection",
+                "lang": "rust",
+                "snippet": "let q = format!(\"SELECT * FROM items WHERE name = '{}'\", term);",
+                "expected_verdict": "bypassable",
+            },
+            {
+                "id": "rust_strong_sqlx_bind",
+                "sink_kind": "sql_injection",
+                "lang": "rust",
+                "snippet": "sqlx::query(\"SELECT id FROM items WHERE id = $1\").bind(id)",
+                "expected_verdict": "sound",
+            },
+        ],
+    },
+}
+
+
+def materialize_v30_golden_fixture(fixture_id: str, dest_dir: Path | str) -> Path:
+    """Safely materialize one deterministic v30 golden benchmark fixture into ``dest_dir``."""
+    spec = _V30_GOLDEN_FIXTURES.get(fixture_id)
+    if spec is None:
+        known = ", ".join(sorted(_V30_GOLDEN_FIXTURES))
+        raise ValueError(f"Unknown v30 golden fixture '{fixture_id}' (expected one of: {known})")
+
+    root = Path(dest_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    for rel_path, content in spec["files"].items():
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"Unsafe fixture path rejected: {rel_path}")
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"Fixture path escapes destination directory: {rel_path}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+    return root
+
+
+def _match_v30_interproc_tp(tp: dict[str, Any], chains: list[dict[str, Any]]) -> dict[str, Any] | None:
+    sink_kind = str(tp["sink_kind"])
+    entry_sym = str(tp["entry_symbol"])
+    sink_sym = str(tp["sink_symbol"])
+    min_hops = int(tp.get("min_hops") or 1)
+    for chain in chains:
+        if chain.get("sanitized"):
+            continue
+        if str(chain.get("sink_kind") or "") != sink_kind:
+            continue
+        hops = chain.get("hops") or []
+        if len(hops) < min_hops:
+            continue
+        hop_names = [str(h.get("name") or "") for h in hops]
+        if hop_names and hop_names[0] == entry_sym and hop_names[-1] == sink_sym:
+            return chain
+    return None
+
+
+def _check_v30_negative_control(
+    nc: dict[str, Any],
+    chains: list[dict[str, Any]],
+    framework_truth: Any,
+) -> str | None:
+    kind = str(nc["kind"])
+    if kind == "interproc_no_chain":
+        entry_sym = str(nc.get("entry_symbol") or "")
+        sink_sym = str(nc.get("sink_symbol") or "")
+        sink_kind = str(nc.get("sink_kind") or "")
+        for chain in chains:
+            if chain.get("sanitized"):
+                continue
+            if sink_kind and str(chain.get("sink_kind") or "") != sink_kind:
+                continue
+            hop_names = [str(h.get("name") or "") for h in (chain.get("hops") or ())]
+            entry_hit = bool(entry_sym) and entry_sym in hop_names
+            sink_hit = bool(sink_sym) and bool(hop_names) and hop_names[-1] == sink_sym
+            if (entry_sym and sink_sym and entry_hit and sink_hit) or (
+                entry_sym and not sink_sym and entry_hit
+            ) or (sink_sym and not entry_sym and sink_hit):
+                return f"Unexpected unsanitized chain reached {sink_sym or entry_sym} ({sink_kind})"
+        return None
+
+    if kind == "mybatis_parameterized":
+        file_path = str(nc.get("file_path") or "")
+        snippet_sub = str(nc.get("snippet_contains") or "")
+        sites = [
+            s
+            for s in getattr(framework_truth, "sql_binding_sites", ())
+            if s.file_path == file_path and snippet_sub in s.snippet
+        ]
+        if any(s.kind == "interpolated" for s in sites):
+            return f"Parameterized MyBatis site {snippet_sub} misclassified as interpolated"
+        if not any(s.kind == "parameterized" for s in sites):
+            return f"Parameterized MyBatis site {snippet_sub} not extracted by framework_truth"
+        return None
+
+    return f"Unknown negative control kind: {kind}"
+
+
+def run_v30_golden_benchmark() -> dict[str, Any]:
+    """Run the v30.0 6-language golden benchmark against real Wave 1+2 engines."""
+    from .call_chain_engine import CallSupergraph
+    from .intelligence import CodeIndex
+    from .interproc_taint import build_interprocedural_taint_report
+    from .phase0_scheduler import run_phase0_dag
+    from .sanitizer_bypass_prover import prove_sanitizer_strength
+
+    fixture_results: list[dict[str, Any]] = []
+    total_tp = 0
+    total_fn = 0
+    total_fp = 0
+    total_nc = 0
+    total_interproc_tp = 0
+    matched_interproc_tp = 0
+    total_san_cases = 0
+    matched_san_cases = 0
+    total_wall_ms = 0.0
+    total_serial_sum_ms = 0.0
+
+    for fixture_id, spec in _V30_GOLDEN_FIXTURES.items():
+        with tempfile.TemporaryDirectory(prefix=f"sl_v30_{fixture_id}_") as tmp:
+            root = materialize_v30_golden_fixture(fixture_id, tmp)
+            phase0 = asyncio.run(run_phase0_dag(root))
+            idx = CodeIndex(root, db_path=root / ".code_index.db")
+            try:
+                idx.build()
+                graph = CallSupergraph.from_code_index(idx)
+            finally:
+                idx.close()
+            taint_report = build_interprocedural_taint_report(root, graph)
+
+        chains = list(taint_report.get("chains") or ())
+        sanitized_paths = list(taint_report.get("sanitized_paths") or ())
+
+        tp_hits = 0
+        tp_misses: list[str] = []
+        for tp in spec["interproc_true_positives"]:
+            total_interproc_tp += 1
+            if _match_v30_interproc_tp(tp, chains) is not None:
+                tp_hits += 1
+                total_tp += 1
+                matched_interproc_tp += 1
+            else:
+                total_fn += 1
+                tp_misses.append(str(tp["id"]))
+
+        nc_passed = 0
+        nc_failures: list[dict[str, str]] = []
+        for nc in spec["negative_controls"]:
+            total_nc += 1
+            reason = _check_v30_negative_control(nc, chains, phase0.framework_truth)
+            if reason is None:
+                nc_passed += 1
+            else:
+                total_fp += 1
+                nc_failures.append({"id": str(nc["id"]), "reason": reason})
+
+        san_hits = 0
+        san_misses: list[dict[str, str]] = []
+        for sc in spec["sanitizer_cases"]:
+            total_san_cases += 1
+            proof = prove_sanitizer_strength(
+                str(sc["snippet"]),
+                sink_kind=str(sc["sink_kind"]),
+                lang=str(sc["lang"]),
+            )
+            if proof.verdict == sc["expected_verdict"]:
+                san_hits += 1
+                matched_san_cases += 1
+            else:
+                san_misses.append(
+                    {
+                        "id": str(sc["id"]),
+                        "expected": str(sc["expected_verdict"]),
+                        "actual": str(proof.verdict),
+                        "mode": str(proof.static_assessment.get("execution_mode") or ""),
+                    }
+                )
+
+        wall_ms = round(float(phase0.wall_ms or 0.0), 3)
+        serial_sum_ms = round(
+            sum(float(v) for v in (phase0.phase_timings_ms or {}).values()), 3
+        )
+        total_wall_ms += wall_ms
+        total_serial_sum_ms += serial_sum_ms
+
+        fixture_results.append(
+            {
+                "id": fixture_id,
+                "language": spec["language"],
+                "framework": spec["framework"],
+                "true_positives": tp_hits,
+                "expected_true_positives": len(spec["interproc_true_positives"]),
+                "missed_true_positives": tp_misses,
+                "negative_controls_passed": nc_passed,
+                "negative_controls_total": len(spec["negative_controls"]),
+                "negative_control_failures": nc_failures,
+                "sanitizer_passed": san_hits,
+                "sanitizer_total": len(spec["sanitizer_cases"]),
+                "sanitizer_failures": san_misses,
+                "unsanitized_chains_found": len(chains),
+                "sanitized_paths_found": len(sanitized_paths),
+                "phase0_wall_ms": wall_ms,
+                "phase0_serial_sum_ms": serial_sum_ms,
+                "phase0_errors": dict(phase0.errors),
+                "parallel_vs_serial_speedup": (
+                    round(serial_sum_ms / wall_ms, 4) if wall_ms > 0 else 0.0
+                ),
+            }
+        )
+
+    phase0_wall_ms = round(total_wall_ms, 3)
+    phase0_serial_sum_ms = round(total_serial_sum_ms, 3)
+    speedup = round(phase0_serial_sum_ms / phase0_wall_ms, 4) if phase0_wall_ms > 0 else 0.0
+
+    return _sanitize_nested(
+        {
+            "version": _V30_GOLDEN_VERSION,
+            "fixtures": fixture_results,
+            "metrics": {
+                "recall": _ratio(total_tp, total_tp + total_fn),
+                "precision": _ratio(total_tp, total_tp + total_fp),
+                "false_positive_rate": _ratio(total_fp, total_nc),
+                "interproc_chain_recall": _ratio(matched_interproc_tp, total_interproc_tp),
+                "sanitizer_bypass_accuracy": _ratio(matched_san_cases, total_san_cases),
+                "phase0_wall_ms": phase0_wall_ms,
+                "phase0_serial_sum_ms": phase0_serial_sum_ms,
+                "parallel_vs_serial_speedup": speedup,
+                "true_positives": total_tp,
+                "false_positives": total_fp,
+                "false_negatives": total_fn,
+                "negative_controls_passed": total_nc - total_fp,
+                "negative_controls_total": total_nc,
+            },
+        }
+    )
 _PROTECTED_ROUTE_STATUSES = frozenset({"explicit_authz", "authenticated_only", "router_inherited"})
 _STRONG_GUARD_STATUSES = frozenset({"explicit_authz", "router_inherited"})
 _FULLSTACK_DETECTOR_KINDS = frozenset(
@@ -1543,7 +2548,9 @@ __all__ = [
     "get_benchmark_store_path",
     "is_offline_benchmark_running",
     "list_offline_benchmark_runs",
+    "materialize_v30_golden_fixture",
     "run_benchmark_suite_locked",
     "run_offline_benchmark_suite",
     "run_v14_cve_corpus_benchmark",
+    "run_v30_golden_benchmark",
 ]
