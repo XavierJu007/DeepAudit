@@ -1587,6 +1587,8 @@ class AuditOrchestrator:
         finding_is_verified: dict[str, bool] = {}
         live_confirmed_count = 0
         high_critical_needs_review_count = 0
+        raw_needs_review_penalty = 0
+        review_deductions = {"critical": 15, "high": 10}
         for finding in findings:
             fid = str(finding.get("finding_id") or "")
             state, is_verified = _evaluate_finding_confirmation(finding)
@@ -1597,11 +1599,10 @@ class AuditOrchestrator:
                 continue
             if is_verified:
                 live_confirmed_count += 1
-            if (
-                str(finding.get("severity") or "").strip().lower() in _HIGH_SEVERITIES
-                and state == "needs_review"
-            ):
+            sev = str(finding.get("severity") or "").strip().lower()
+            if sev in _HIGH_SEVERITIES and state == "needs_review":
                 high_critical_needs_review_count += 1
+                raw_needs_review_penalty += review_deductions.get(sev, 0)
         chains = self.repo_stats.get("composed_attack_chains") or ()
         live_confirmed_chains = sum(
             1 for c in chains if isinstance(c, Mapping) and is_chain_live_confirmed(c)
@@ -1611,6 +1612,7 @@ class AuditOrchestrator:
         )
         deductions = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 1}
         headline_score: int | None = None
+        needs_review_penalty = 0
         if self.status == "completed" and (slices_completed or 0) > 0:
             confirmed_accepted = [
                 f
@@ -1618,17 +1620,17 @@ class AuditOrchestrator:
                 if f.get("critic_verdict") in {"accepted", "downgraded"}
                 and _evaluate_finding_confirmation(f)[1]
             ]
-            headline_score = max(
-                0,
-                100
-                - sum(
-                    deductions.get(str(f.get("severity") or "").lower(), 3)
-                    for f in confirmed_accepted
-                ),
+            confirmed_deduction = sum(
+                deductions.get(str(f.get("severity") or "").lower(), 3)
+                for f in confirmed_accepted
             )
+            if live_confirmed_count == 0 and high_critical_needs_review_count > 0:
+                needs_review_penalty = min(40, raw_needs_review_penalty)
+            headline_score = max(0, 100 - confirmed_deduction - needs_review_penalty)
         summary_counts: dict[str, Any] = {
             "live_confirmed_count": live_confirmed_count,
             "high_critical_needs_review_count": high_critical_needs_review_count,
+            "needs_review_penalty": needs_review_penalty,
             "live_confirmed_chains_count": live_confirmed_chains,
             "static_hypothesis_chains_count": static_hypothesis_chains,
             "headline_security_score": headline_score,
@@ -7415,6 +7417,13 @@ class AuditOrchestrator:
                 patch_status = str(entry.get("patch_status") or "").strip()
                 if patch_status:
                     artifact["patch_status"] = patch_status
+                patch_summary = entry.get("summary_excerpt")
+                if isinstance(patch_summary, str) and patch_summary.strip():
+                    artifact["patch_summary"] = patch_summary.strip()
+                artifact["patch_repaired"] = bool(entry.get("repaired", False))
+                applied_diff_sha256 = entry.get("applied_diff_sha256")
+                if isinstance(applied_diff_sha256, str) and applied_diff_sha256.strip():
+                    artifact["applied_diff_sha256"] = applied_diff_sha256.strip()
                 artifact["patch_verification"] = entry
                 cand.verification_artifact = artifact
                 self.board._state.findings[fid] = cand
@@ -7437,6 +7446,17 @@ class AuditOrchestrator:
                 )
             except Exception as exc:
                 await self._warn(redact_secrets(f"Patch failure distillation skipped: {exc}"))
+
+    def _resolve_patch_repair_llm(self) -> Any:
+        return (
+            getattr(self, "_repro_llm", None)
+            or getattr(self.config, "reproducer_llm", None)
+            or (
+                self.gateway.for_role(ModelRole.VERIFIER)
+                if getattr(self, "gateway", None) is not None
+                else getattr(self, "_default_llm", None)
+            )
+        )
 
     async def _run_script_red_blue_patch_verification(
         self,
@@ -7464,14 +7484,28 @@ class AuditOrchestrator:
             and getattr(self.config, "verification_level", "") == "sandbox"
         ):
             return
+        patch_kwargs: dict[str, Any] = {
+            "max_auto": 3,
+            "allow_script_red_blue": True,
+            "docker_client_factory": create_docker_client,
+            "max_repair_rounds": 1,
+        }
+        repair_llm = self._resolve_patch_repair_llm()
+        if repair_llm is not None:
+            if callable(getattr(repair_llm, "chat_completion", None)) or callable(
+                getattr(repair_llm, "chat_completion_raw", None)
+            ):
+                patch_kwargs["llm_service"] = _LoopBoundRepairLLM(
+                    repair_llm, asyncio.get_running_loop()
+                )
+            else:
+                patch_kwargs["llm_service"] = repair_llm
         try:
             outcomes = await asyncio.to_thread(
                 auto_verify_top_patches,
                 script_eligible,
                 self.root,
-                max_auto=3,
-                allow_script_red_blue=True,
-                docker_client_factory=create_docker_client,
+                **patch_kwargs,
             )
         except Exception as exc:
             await self._warn(redact_secrets(f"Red+Blue patch verification skipped: {exc}"))
@@ -7709,13 +7743,19 @@ class AuditOrchestrator:
             "max_auto": 3,
             "poc_runner_factory": _poc_runner_factory,
             "known_live_confirmed": True,
+            "max_repair_rounds": 1,
         }
         if prior_sessions is not None:
             patch_kwargs["sessions"] = prior_sessions
         if repro_llm is not None:
-            patch_kwargs["llm_service"] = _LoopBoundRepairLLM(
-                repro_llm, asyncio.get_running_loop()
-            )
+            if callable(getattr(repro_llm, "chat_completion", None)) or callable(
+                getattr(repro_llm, "chat_completion_raw", None)
+            ):
+                patch_kwargs["llm_service"] = _LoopBoundRepairLLM(
+                    repro_llm, asyncio.get_running_loop()
+                )
+            else:
+                patch_kwargs["llm_service"] = repro_llm
         try:
             outcomes = await asyncio.to_thread(
                 auto_verify_top_patches,

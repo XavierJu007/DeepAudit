@@ -1263,10 +1263,38 @@ async def sync_pipeline_state(
             pv_entry = patch_verification_map.get(cand.finding_id)
             if pv_entry is None and row.id:
                 pv_entry = patch_verification_map.get(row.id)
-            if isinstance(pv_entry, dict):
-                next_meta["patch_verification"] = pv_entry
-            elif isinstance(prev_meta.get("patch_verification"), dict):
-                next_meta["patch_verification"] = prev_meta["patch_verification"]
+            if not isinstance(pv_entry, dict) and isinstance(cand.verification_artifact, dict):
+                art_pv = cand.verification_artifact.get("patch_verification")
+                if isinstance(art_pv, dict):
+                    pv_entry = art_pv
+            effective_pv = (
+                pv_entry
+                if isinstance(pv_entry, dict)
+                else (
+                    prev_meta.get("patch_verification")
+                    if isinstance(prev_meta.get("patch_verification"), dict)
+                    else None
+                )
+            )
+            if effective_pv is not None:
+                next_meta["patch_verification"] = effective_pv
+                pv_status = str(effective_pv.get("patch_status") or "").strip()
+                if pv_status:
+                    next_meta["patch_status"] = pv_status
+                pv_summary = effective_pv.get("summary_excerpt")
+                if pv_summary is None:
+                    pv_summary = effective_pv.get("patch_summary")
+                if isinstance(pv_summary, str) and pv_summary.strip():
+                    next_meta["patch_summary"] = pv_summary.strip()
+                if "repaired" in effective_pv or "patch_repaired" in effective_pv:
+                    next_meta["patch_repaired"] = bool(
+                        effective_pv.get("repaired")
+                        if "repaired" in effective_pv
+                        else effective_pv.get("patch_repaired")
+                    )
+                pv_sha = effective_pv.get("applied_diff_sha256")
+                if isinstance(pv_sha, str) and pv_sha.strip():
+                    next_meta["applied_diff_sha256"] = pv_sha.strip()
             cached_translations = prev_meta.get("translations")
             if (
                 isinstance(cached_translations, dict)

@@ -25,9 +25,14 @@ jobs:
       matrix:
         profile: [jvm-go, native, deep]
     env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/deepaudit-sandbox
       PROFILE: ${{ matrix.profile }}
     steps:
+      - name: Resolve image repository
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE=ghcr.io/${OWNER}/deepaudit-sandbox" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: docker/login-action@v3
         with:
