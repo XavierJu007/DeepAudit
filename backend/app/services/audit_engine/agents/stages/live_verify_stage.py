@@ -1,0 +1,1619 @@
+"""Shared live app, sandbox lifecycle, modern protocol probes, blind repro, and dual-proof."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import os
+import re
+import shlex
+import urllib.parse
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import httpx
+from docker.errors import DockerException
+
+from app.utils.redaction import redact_secrets
+
+from ...attack_chain_composer import is_chain_live_confirmed
+from ...audit_domain import classify_finding_domain, normalize_audit_domain
+from ...blackboard import CandidateFinding
+from ...blind_reproducer import (
+    BlindReproResult,
+    ExternalStagingHttpTransport,
+    ManagedStackHttpTransport,
+    apply_blind_repro_to_candidate,
+    build_direct_pass_repro_result,
+    deserialize_live_verification_from_storage,
+    run_blind_reproduction_for_finding,
+    run_composite_chain_live_verification,
+)
+from ...live_authz_prober import (
+    MultiRoleSessionJar,
+    extract_confirmed_authz_direct_pass,
+    probe_live_authz_matrix,
+    provision_multirole_sessions,
+)
+from ...protocol_probes import (
+    probe_graphql_live,
+    probe_grpc_reflection_live,
+    probe_mcp_sandbox_live,
+    probe_websocket_live,
+)
+from ...route_matrix import extract_route_matrix
+from ...rule_distiller import distill_repro_failure_lessons, load_repro_lessons
+from ...runtime import ModelRole
+from ...sandbox import (
+    ManagedLiveStack,
+    PersistentSandbox,
+    SandboxImageRouter,
+    SandboxSpec,
+    detect_stack_blueprint,
+)
+from ...verifier_live_session import (
+    SharedVerifierAppSession,
+    build_burp_and_curl_evidence,
+    detect_runnable_http_app,
+)
+from . import (
+    _DYNAMIC_TIERS,
+    _HIGH_SEVERITIES,
+    _SEVERITY_RANK,
+    _evaluate_finding_confirmation,
+    _extract_recon_routes,
+    _LoopBoundSandboxProxy,
+    _orch_attr,
+    _project_repro_lessons_path,
+)
+
+logger = logging.getLogger("app.services.audit_engine.agents.orchestrator")
+
+def _append_repro_lesson_hints(
+    runtime_notes: str | None,
+    lessons: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = 3,
+) -> str | None:
+    if not lessons:
+        return runtime_notes
+    hints: list[str] = []
+    for item in lessons[: max(1, limit)]:
+        cat = str(item.get("failure_category") or "repro_note")
+        pre = "; ".join(str(x) for x in (item.get("static_prechecks") or ())[:1])
+        poc = "; ".join(str(x) for x in (item.get("poc_template_hints") or ())[:1])
+        part = " | ".join(x for x in (cat, pre, poc) if x)
+        if part:
+            hints.append(redact_secrets(part)[:220])
+    if not hints:
+        return runtime_notes
+    block = "Prior repro failure hints:\n- " + "\n- ".join(hints)
+    return f"{runtime_notes}\n\n{block}" if runtime_notes else block
+
+def _llm_endpoint_identity(llm: Any) -> tuple[str, str, str] | None:
+    cfg = getattr(llm, "config", None) or getattr(llm, "_config", None)
+    if cfg is None:
+        return None
+    provider = str(getattr(cfg, "provider", "") or getattr(cfg, "llm_provider", "") or "").lower()
+    model = str(getattr(cfg, "model", "") or getattr(cfg, "llm_model", "") or "").lower()
+    base_url = str(getattr(cfg, "base_url", "") or getattr(cfg, "llm_base_url", "") or "").rstrip(
+        "/"
+    )
+    if not (provider or model or base_url):
+        return None
+    return (provider, model, base_url)
+
+def _resolve_fallback_repro_llm(config: Any, gateway: Any, *, primary_llm: Any) -> Any | None:
+    explicit = getattr(config, "fallback_reproducer_llm", None)
+    if explicit is not None and explicit is not primary_llm:
+        return explicit
+    primary_id = _llm_endpoint_identity(primary_llm)
+    if gateway is None or not callable(getattr(gateway, "for_role", None)):
+        return None
+    for role in (ModelRole.CRITIC, ModelRole.HUNTER):
+        try:
+            candidate = gateway.for_role(role)
+        except Exception:
+            continue
+        if candidate is None or candidate is primary_llm:
+            continue
+        cand_id = _llm_endpoint_identity(candidate)
+        if primary_id is None or (cand_id is not None and cand_id != primary_id):
+            return candidate
+    return None
+
+def _index_direct_pass_evidence(
+    probe_report: Mapping[str, Any] | None,
+    eligible: Sequence[Any],
+) -> dict[str, Mapping[str, Any]]:
+    records = extract_confirmed_authz_direct_pass(probe_report, findings=eligible)
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for rec in records:
+        for fid in rec.get("matched_finding_ids") or ():
+            fid_str = str(fid)
+            if fid_str and fid_str not in indexed:
+                indexed[fid_str] = rec
+    return indexed
+
+_SHARED_HTTP_STATUS_RE = re.compile(r"\bHTTP/(?:1\.[01]|2(?:\.0)?)\s+([1-5]\d{2})\b")
+
+_SHARED_RESPONSE_STATUS_LINE_RE = re.compile(r"^HTTP/(?:1\.[01]|2(?:\.0)?)\s+([1-5]\d{2})\b")
+
+_SHARED_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+_SHARED_JSON_STATUS_RE = re.compile(r'"status(?:_code)?"\s*:\s*([1-5]\d{2})\b')
+
+_SHARED_LABEL_STATUS_RE = re.compile(r"\bHTTP\s+status\s*:\s*([1-5]\d{2})\b", re.IGNORECASE)
+
+_SHARED_CURL_METHOD_RE = re.compile(
+    r"(?:-X|--request)\s+['\"]?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]?",
+    re.IGNORECASE,
+)
+
+_SHARED_CURL_HEADER_RE = re.compile(r"(?:-H|--header)\s+(?:'([^']*)'|\"([^\"]*)\")")
+
+_SHARED_CURL_DATA_RE = re.compile(
+    r"(?:--data-raw|--data-binary|--data|-d)\s+(?:'([^']*)'|\"([^\"]*)\")"
+)
+
+_SHARED_RAW_HTTP_REQ_RE = re.compile(
+    r"(?m)^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+HTTP/1\.[01]\r?$"
+)
+
+class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
+    """Bridge ShadowLens locked HTTP transports (managed stack or staging) into httpx."""
+
+    def __init__(self, transport: Any) -> None:
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("ascii", errors="replace") or "/"
+        body: Any = None
+        if request.content:
+            raw = request.content.decode("utf-8", errors="replace")
+            ctype = request.headers.get("content-type", "").lower()
+            if "json" in ctype:
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = raw
+            else:
+                body = raw
+        call_fn = getattr(self._transport, "probe_http", None) or getattr(
+            self._transport, "request", None
+        )
+        if not callable(call_fn):
+            raise httpx.ConnectError("Transport exposes neither probe_http nor request", request=request)
+        resp = await call_fn(
+            method=request.method,
+            path=path,
+            headers=dict(request.headers),
+            body=body,
+            timeout=10.0,
+        )
+        status = int(resp.get("status_code") or 0)
+        err = resp.get("error")
+        if status <= 0 or (err and status == 0):
+            raise httpx.ConnectError(str(err or "Managed stack probe failed"), request=request)
+        raw_headers = resp.get("headers") or {}
+        headers = {
+            str(k): str(v)
+            for k, v in raw_headers.items()
+            if str(k).lower() not in {"content-length", "content-encoding", "transfer-encoding"}
+        }
+        payload = resp.get("body")
+        if payload is None:
+            payload = resp.get("body_preview") or ""
+        return httpx.Response(
+            status_code=status,
+            headers=headers,
+            content=str(payload).encode("utf-8"),
+            request=request,
+        )
+
+async def _run_modern_protocol_live_probes(
+    project_root: Path,
+    raw_route_matrix: Mapping[str, Any] | None,
+    transport: Any,
+    *,
+    mode: str,
+) -> dict[str, Any] | None:
+    mp = (raw_route_matrix or {}).get("modern_protocols")
+    if not isinstance(mp, Mapping):
+        return None
+    gql = mp.get("graphql") if isinstance(mp.get("graphql"), Mapping) else {}
+    ws = mp.get("websocket") if isinstance(mp.get("websocket"), Mapping) else {}
+    grpc = mp.get("grpc") if isinstance(mp.get("grpc"), Mapping) else {}
+    ai_mcp = mp.get("ai_mcp") if isinstance(mp.get("ai_mcp"), Mapping) else {}
+    has_gql = bool(gql.get("schemas") or gql.get("resolvers"))
+    has_ws = bool(ws.get("endpoints"))
+    has_grpc = bool(grpc.get("services") or grpc.get("servers"))
+    has_mcp = bool(ai_mcp.get("mcp_servers"))
+    if not (has_gql or has_ws or has_grpc or has_mcp):
+        return None
+
+    base_url = str(getattr(transport, "base_url", "") or "").strip()
+    parsed = urllib.parse.urlsplit(base_url)
+    # Never open raw unpinned WS/gRPC sockets to external_staging hostnames (DNS-rebinding SSRF).
+    host_reachable = mode != "external_staging" and parsed.hostname in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
+    report: dict[str, Any] = {
+        "graphql": [],
+        "websocket": [],
+        "grpc": None,
+        "mcp_sandbox": None,
+    }
+
+    if has_gql and base_url:
+        gql_paths: list[str] = []
+        for route in (raw_route_matrix or {}).get("routes") or ():
+            rpath = str((route or {}).get("path") or "") if isinstance(route, Mapping) else ""
+            if rpath.startswith("/") and "graphql" in rpath.lower() and rpath not in gql_paths:
+                gql_paths.append(rpath)
+        if not gql_paths:
+            gql_paths = ["/graphql"]
+        hx_transport = (
+            _orch_attr("_ManagedToHttpxTransport", _ManagedToHttpxTransport)(transport)
+            if isinstance(transport, (ManagedStackHttpTransport, ExternalStagingHttpTransport))
+            else None
+        )
+        for ep in gql_paths[:2]:
+            if hx_transport is None and mode == "external_staging":
+                continue
+            try:
+                report["graphql"].append(
+                    await probe_graphql_live(
+                        base_url,
+                        endpoint=ep,
+                        transport=hx_transport,
+                        timeout_s=10.0,
+                    )
+                )
+            except Exception as exc:
+                report["graphql"].append(
+                    {"endpoint": ep, "error": redact_secrets(str(exc))[:200]}
+                )
+
+    if has_ws and host_reachable and parsed.hostname:
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        port = parsed.port or (443 if ws_scheme == "wss" else 80)
+        ws_paths: list[str] = []
+        for item in ws.get("endpoints") or ():
+            target = str(item.get("target") or "") if isinstance(item, Mapping) else ""
+            if target.startswith("/") and target not in ws_paths:
+                ws_paths.append(target)
+        if not ws_paths:
+            ws_paths = ["/ws"]
+        for path in ws_paths[:2]:
+            ws_url = f"{ws_scheme}://{parsed.hostname}:{port}{path}"
+            try:
+                report["websocket"].append(await probe_websocket_live(ws_url, timeout_s=8.0))
+            except Exception as exc:
+                report["websocket"].append(
+                    {"ws_url": ws_url, "error": redact_secrets(str(exc))[:200]}
+                )
+
+    if has_grpc and host_reachable and parsed.hostname and parsed.port:
+        try:
+            report["grpc"] = await probe_grpc_reflection_live(
+                parsed.hostname, parsed.port, timeout_s=8.0
+            )
+        except Exception as exc:
+            report["grpc"] = {"error": redact_secrets(str(exc))[:200]}
+
+    if has_mcp and mode == "managed_stack":
+        servers = [s for s in (ai_mcp.get("mcp_servers") or ()) if isinstance(s, Mapping)]
+        if len(servers) == 1:
+            rel_entry = str(servers[0].get("file_path") or "").strip()
+            if rel_entry.endswith(".py") and not rel_entry.startswith("/") and ".." not in rel_entry:
+                try:
+                    report["mcp_sandbox"] = await probe_mcp_sandbox_live(
+                        project_root,
+                        ["python3", rel_entry],
+                        transport_mode="stdio",
+                        image=os.getenv("SHADOWLENS_MCP_PROBE_IMAGE", "python:3.12-slim-bookworm"),
+                        timeout_s=15.0,
+                    )
+                except Exception as exc:
+                    report["mcp_sandbox"] = {"error": redact_secrets(str(exc))[:200]}
+
+    return report
+
+_MAX_MEDIUM_BLIND_REPRO_FINDINGS = 8
+
+_NON_HTTP_STATIC_TYPES = frozenset(
+    {
+        "weak_hash",
+        "weak_crypto",
+        "hardcoded_secret",
+        "insecure_random",
+        "missing_hsts",
+        "insecure_cookie",
+        "cleartext_storage",
+        "weak_cipher",
+        "improper_certificate_validation",
+    }
+)
+
+_NON_HTTP_STATIC_CWES = frozenset(
+    {
+        "CWE-259",
+        "CWE-295",
+        "CWE-327",
+        "CWE-328",
+        "CWE-330",
+        "CWE-338",
+        "CWE-614",
+        "CWE-798",
+        "CWE-1004",
+    }
+)
+
+_HTTP_ROUTE_HINT_RE = re.compile(
+    r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/[A-Za-z0-9_./{}:-]*",
+    re.IGNORECASE,
+)
+
+_CWE_PREFIX_RE = re.compile(r"^(CWE-\d+)", re.IGNORECASE)
+
+_LOGIN_ENDPOINT_RE = re.compile(
+    r"(?:/login|/signin|/sign-in|/auth/login|/auth/token)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+_LOGIN_CRED_RE = re.compile(r"(?:password|passwd|token|cookie|session)", re.IGNORECASE)
+
+def _is_http_reproducible_medium(cand: CandidateFinding) -> bool:
+    vtype = str(getattr(cand, "vulnerability_type", "") or "").strip().lower().replace("-", "_")
+    raw_cwe = str(getattr(cand, "cwe_id", "") or "").strip().upper()
+    cwe_match = _CWE_PREFIX_RE.match(raw_cwe)
+    cwe = cwe_match.group(1).upper() if cwe_match else raw_cwe
+    if vtype in _NON_HTTP_STATIC_TYPES or cwe in _NON_HTTP_STATIC_CWES:
+        text = "\n".join(str(getattr(cand, attr, "") or "") for attr in ("poc_script", "summary"))
+        return bool(_HTTP_ROUTE_HINT_RE.search(text))
+    return True
+
+def _is_login_first_candidate(cand: Any) -> bool:
+    parts: list[str] = []
+    for attr in ("poc_script", "poc_code", "poc", "description", "summary", "reproduction_steps"):
+        val = getattr(cand, attr, None)
+        if not val:
+            continue
+        if isinstance(val, (list, tuple)):
+            parts.extend(str(item) for item in val if item)
+        else:
+            parts.append(str(val))
+    artifact = getattr(cand, "verification_artifact", None)
+    if artifact:
+        parts.append(json.dumps(artifact, ensure_ascii=False, default=str))
+    haystack = "\n".join(parts)
+    return bool(_LOGIN_ENDPOINT_RE.search(haystack) and _LOGIN_CRED_RE.search(haystack))
+
+class _LoopBoundStackAdapter:
+    """Expose async ExternalStagingHttpTransport.probe_http synchronously to a worker thread."""
+
+    mode = "external_staging"
+    is_external_staging = True
+
+    def __init__(self, transport: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self._transport = transport
+        self._loop = loop
+
+    def _probe_http_sync(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        timeout: float = 8.0,
+    ) -> Any:
+        coro = self._transport.probe_http(
+            method=method,
+            path=path,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+        )
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=timeout + 5.0)
+
+_VERIFIER_BASE_ITERATIONS = 14
+
+_VERIFIER_HIGH_MULTIHOP_ITERATIONS = 18
+
+_VERIFIER_EXTENSION_ITERATIONS = 4
+
+
+class LiveVerifyStageMixin:
+    """Sandbox and live-app session lifecycle, blind reproduction, protocol probes, and dual-proof."""
+
+    async def _ensure_shared_live_app(self, sandbox: Any) -> SharedVerifierAppSession | None:
+        if sandbox is None or self._shared_live_app_attempted:
+            return self._shared_live_app
+        if self.config.verification_level != "sandbox":
+            return None
+        cur_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_domain in {"quality", "performance"}:
+            return None
+        if not callable(getattr(sandbox, "exec", None)):
+            return None
+        async with self._shared_live_app_lock:
+            if self._shared_live_app_attempted:
+                return self._shared_live_app
+            self._shared_live_app_attempted = True
+            try:
+                spec = await asyncio.to_thread(
+                    _orch_attr("detect_runnable_http_app", detect_runnable_http_app), self.root
+                )
+            except Exception as exc:
+                self.repo_stats["shared_live_app"] = {
+                    "status": "unavailable",
+                    "error": redact_secrets(str(exc))[:200],
+                }
+                await self._warn(
+                    redact_secrets(f"Shared verifier app detection failed: {exc}")[:200]
+                )
+                return None
+            if spec is None:
+                self.repo_stats["shared_live_app"] = {"status": "not_detected"}
+                return None
+            proxy = _orch_attr("_LoopBoundSandboxProxy", _LoopBoundSandboxProxy)(sandbox, asyncio.get_running_loop())
+            session = _orch_attr("SharedVerifierAppSession", SharedVerifierAppSession)(proxy, spec)
+            ready = False
+            try:
+                ready = bool(await asyncio.to_thread(session.start))
+            except Exception as exc:
+                session.error = redact_secrets(str(exc))[:240]
+                ready = False
+            if not ready:
+                try:
+                    await asyncio.to_thread(session.stop)
+                except Exception:
+                    pass
+                err = redact_secrets(str(session.error or "startup failed"))[:240]
+                self.repo_stats["shared_live_app"] = {
+                    "status": "unavailable",
+                    "framework": spec.framework,
+                    "entrypoint": spec.entrypoint,
+                    "error": err,
+                }
+                await self._warn(
+                    f"Shared verifier app ({spec.framework}) unavailable; continuing without shared target. {err}"
+                )
+                return None
+            self._shared_live_app = session
+            if self._resources is not None:
+                self._resources.push_async_callback(self._stop_shared_live_app)
+            self.repo_stats["shared_live_app"] = {
+                "status": "ready",
+                "base_url": session.base_url,
+                "framework": session.framework,
+                "entrypoint": spec.entrypoint,
+                "routes_hint": list(session.routes_hint[:20]),
+            }
+            return session
+
+    async def _stop_shared_live_app(self) -> None:
+        session = self._shared_live_app
+        if session is None:
+            return
+        self._shared_live_app = None
+        try:
+            await asyncio.to_thread(session.stop)
+        except Exception as exc:
+            await self._warn(redact_secrets(f"Failed to stop shared verifier app: {exc}")[:200])
+
+    async def _ensure_verification_sandbox(self):
+        if self.sandbox is not None:
+            await self._ensure_shared_live_app(self.sandbox)
+            return self.sandbox
+        if not self.config.use_sandbox or self.config.verification_level != "sandbox":
+            return None
+        async with self._sandbox_lock:
+            if self.sandbox is not None:
+                sandbox = self.sandbox
+            else:
+                sandbox = self._owned_sandbox
+                if sandbox is None:
+                    languages = list(self._sandbox_languages)
+                    if not languages and isinstance(self.repo_stats.get("languages"), dict):
+                        langs_map = self.repo_stats["languages"]
+                        languages = sorted(langs_map, key=lambda lang: (-langs_map[lang], lang))
+                    try:
+                        selection = await asyncio.to_thread(
+                            _orch_attr("SandboxImageRouter", SandboxImageRouter)().route, languages, self.config.engine_mode
+                        )
+                        sandbox = _orch_attr("PersistentSandbox", PersistentSandbox)(
+                            SandboxSpec(
+                                task_id=self.config.task_id,
+                                profile=selection.profile,
+                                image=selection.image,
+                                labels={"deepaudit.run_id": self.config.run_id}
+                                if self.config.run_id
+                                else {},
+                                exclude_patterns=self.config.exclude_patterns,
+                            )
+                        )
+                        if self._resources is not None:
+                            self._resources.push_async_callback(sandbox.close)
+                        self._owned_sandbox = sandbox
+                    except (DockerException, OSError, RuntimeError) as exc:
+                        await self._warn(
+                            f"Verification sandbox unavailable; continuing with static verification. {exc}"
+                        )
+                        return None
+                try:
+                    await sandbox.start(self.root)
+                except (DockerException, OSError, RuntimeError) as exc:
+                    try:
+                        await sandbox.close()
+                    except Exception:
+                        pass
+                    await self._warn(
+                        f"Verification sandbox failed to start; continuing with static verification. {exc}"
+                    )
+                    return None
+                self.sandbox = sandbox
+                self._owns_sandbox = True
+                self._sync_intelligence_sandbox(sandbox)
+        await self._ensure_shared_live_app(sandbox)
+        return sandbox
+
+    async def _release_owned_sandbox(self) -> None:
+        async with self._sandbox_lock:
+            if not self._owns_sandbox or self.sandbox is None:
+                await self._stop_shared_live_app()
+                return
+            sandbox = self.sandbox
+            self.sandbox = None
+            self.custom_rules = None
+            self._sync_intelligence_sandbox(None)
+            try:
+                await self._stop_shared_live_app()
+            finally:
+                try:
+                    await sandbox.close()
+                except Exception as exc:
+                    await self._warn(f"Failed to close owned sandbox: {exc}")
+
+    @staticmethod
+    def _extract_shared_live_http_candidates(
+        poc_script: str,
+        poc_output: str,
+        verification_artifact: Mapping[str, Any] | None,
+        *,
+        port: int,
+        base_url: str,
+    ) -> list[tuple[str, str, dict[str, str], str | None]]:
+        url_re = re.compile(rf"https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*")
+        provenance_cmd_re = re.compile(
+            rf"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*)",
+            re.IGNORECASE,
+        )
+        candidates: list[tuple[str, str, dict[str, str], str | None]] = []
+        seen: set[tuple[str, str, tuple[tuple[str, str], ...], str | None]] = set()
+
+        def _is_non_root(raw_url: str) -> bool:
+            parsed = urllib.parse.urlsplit(raw_url)
+            return bool(parsed.query) or (parsed.path not in {"", "/"})
+
+        def _add(
+            method: str,
+            raw_url: str,
+            headers: dict[str, str] | None = None,
+            body: str | None = None,
+        ) -> None:
+            norm_method = method.upper()
+            norm_url = raw_url.rstrip(".,;]")
+            norm_headers = dict(headers or {})
+            if not norm_url or norm_method not in _SHARED_ALLOWED_METHODS:
+                return
+            key = (norm_method, norm_url, tuple(sorted(norm_headers.items())), body)
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append((norm_method, norm_url, norm_headers, body))
+
+        def _parse_curl_line(line: str) -> tuple[str, dict[str, str], str | None]:
+            method = "GET"
+            method_match = _SHARED_CURL_METHOD_RE.search(line)
+            if method_match is not None:
+                method = method_match.group(1).upper()
+            headers: dict[str, str] = {}
+            for h_match in _SHARED_CURL_HEADER_RE.finditer(line):
+                raw_hdr = h_match.group(1) or h_match.group(2) or ""
+                if ":" in raw_hdr:
+                    hk, hv = raw_hdr.split(":", 1)
+                    if hk.strip():
+                        headers[hk.strip()] = hv.strip()
+            body: str | None = None
+            data_match = _SHARED_CURL_DATA_RE.search(line)
+            if data_match is not None:
+                body = data_match.group(1) if data_match.group(1) is not None else data_match.group(2)
+            return method, headers, body
+
+        # Priority 1: executable (non-comment) lines of poc_script, joining shell continuations.
+        merged_lines: list[str] = []
+        pending = ""
+        for raw_line in poc_script.replace("\r\n", "\n").splitlines():
+            stripped_right = raw_line.rstrip()
+            if pending:
+                segment = stripped_right.lstrip()
+            else:
+                segment = stripped_right
+            if not pending and segment.lstrip().startswith(("#", "//")):
+                continue
+            if segment.endswith("\\"):
+                pending = f"{pending} {segment[:-1]}".strip()
+                continue
+            full_line = f"{pending} {segment}".strip() if pending else segment
+            pending = ""
+            if full_line:
+                merged_lines.append(full_line)
+        if pending:
+            merged_lines.append(pending)
+
+        exec_hits: list[tuple[str, str, dict[str, str], str | None]] = []
+        for line in merged_lines:
+            if line.lstrip().startswith(("#", "//")):
+                continue
+            for u_match in url_re.finditer(line):
+                m, hdrs, b = _parse_curl_line(line)
+                exec_hits.append((m, u_match.group(0), hdrs, b))
+        exec_hits.sort(key=lambda item: (0 if _is_non_root(item[1]) else 1))
+        for item in exec_hits:
+            _add(*item)
+
+        # Priority 2: recorded sandbox_http calls in verification_artifact.sandbox_provenance.commands_run.
+        if isinstance(verification_artifact, Mapping):
+            prov = verification_artifact.get("sandbox_provenance")
+            commands = prov.get("commands_run") if isinstance(prov, Mapping) else None
+            if isinstance(commands, Sequence) and not isinstance(commands, (str, bytes)):
+                prov_hits: list[tuple[str, str]] = []
+                for entry in commands:
+                    if not isinstance(entry, str):
+                        continue
+                    pm = provenance_cmd_re.match(entry.strip())
+                    if pm is not None:
+                        prov_hits.append((pm.group(1).upper(), pm.group(2)))
+                prov_hits.sort(key=lambda item: (0 if _is_non_root(item[1]) else 1))
+                for m, u in prov_hits:
+                    _add(m, u)
+
+        # Priority 3: raw HTTP request blocks in poc_script (including commented templates) or poc_output.
+        stripped_comment_script = "\n".join(
+            re.sub(r"^\s*(?:#|//)\s?", "", ln) for ln in poc_script.replace("\r\n", "\n").splitlines()
+        )
+        for source in (poc_script, stripped_comment_script, poc_output):
+            for req_match in _SHARED_RAW_HTTP_REQ_RE.finditer(source):
+                method = req_match.group(1).upper()
+                target = req_match.group(2)
+                full_url = (
+                    target
+                    if target.startswith("http")
+                    else f"{base_url}{target if target.startswith('/') else '/' + target}"
+                )
+                _add(method, full_url)
+
+        # Priority 4: fallback URL scan across full poc_script and poc_output, preferring non-root paths.
+        fallback_hits: list[tuple[str, str, dict[str, str], str | None]] = []
+        for source, parse_curl in ((poc_script, True), (poc_output, False)):
+            for raw_ln in source.replace("\r\n", "\n").splitlines():
+                for u_match in url_re.finditer(raw_ln):
+                    if parse_curl:
+                        m, hdrs, b = _parse_curl_line(raw_ln)
+                    else:
+                        m, hdrs, b = "GET", {}, None
+                    fallback_hits.append((m, u_match.group(0), hdrs, b))
+        fallback_hits.sort(key=lambda item: (0 if _is_non_root(item[1]) else 1))
+        for item in fallback_hits:
+            _add(*item)
+
+        return candidates
+
+    async def _promote_shared_live_http_finding(
+        self,
+        finding_id: str,
+        shared_app: SharedVerifierAppSession,
+    ) -> dict | None:
+        if not shared_app.ready:
+            return None
+        sandbox = getattr(shared_app, "sandbox", None) or getattr(shared_app, "_sandbox", None)
+        if isinstance(sandbox, _LoopBoundSandboxProxy):
+            sandbox = sandbox._sandbox
+        exec_fn = getattr(sandbox, "exec", None)
+        if not callable(exec_fn):
+            return None
+        cand = await self.board.get_finding(finding_id)
+        if cand is None:
+            return None
+        if cand.verification_tier != "tier_a_poc" or cand.verification_status != "confirmed":
+            return None
+        poc_output = (cand.poc_output or "").strip()
+        if not poc_output:
+            return None
+        poc_script = (cand.poc_script or "").strip()
+        combined = f"{poc_script}\n{poc_output}"
+        port = int(shared_app.spec.port)
+        parsed_base = urllib.parse.urlsplit(shared_app.base_url)
+        allowed_bases = (
+            shared_app.base_url,
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        )
+        if not any(
+            prefix in combined for prefix in (*allowed_bases, f"127.0.0.1:{port}", f"localhost:{port}")
+        ):
+            return None
+        status_match = (
+            _SHARED_HTTP_STATUS_RE.search(poc_output)
+            or _SHARED_LABEL_STATUS_RE.search(poc_output)
+            or _SHARED_JSON_STATUS_RE.search(poc_output)
+        )
+        if status_match is None:
+            logger.debug("Shared live promotion skipped for %s: no HTTP status in poc_output", finding_id)
+            return None
+        expected_status = int(status_match.group(1))
+        candidates = self._extract_shared_live_http_candidates(
+            poc_script,
+            poc_output,
+            cand.verification_artifact if isinstance(cand.verification_artifact, Mapping) else None,
+            port=port,
+            base_url=shared_app.base_url,
+        )
+        if not candidates:
+            logger.debug("Shared live promotion skipped for %s: no loopback URL candidates found", finding_id)
+            return None
+
+        probed_count = 0
+        replay_mode = "curl_replay"
+        first_valid_candidate: tuple[str, str, dict[str, str], str | None] | None = None
+        matched_proof: tuple[str, str, dict[str, str], str | None, int, str] | None = None
+        for method, url, headers, body in candidates:
+            if probed_count >= 3:
+                break
+            if not url or method not in _SHARED_ALLOWED_METHODS:
+                continue
+            parsed_url = urllib.parse.urlsplit(url)
+            if (
+                parsed_url.scheme != parsed_base.scheme
+                or (parsed_url.hostname or "").lower() not in {"127.0.0.1", "localhost"}
+                or parsed_url.port != port
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+            ):
+                continue
+            request_target = (parsed_url.path or "/") + (
+                f"?{parsed_url.query}" if parsed_url.query else ""
+            )
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in request_target):
+                continue
+            probe_url = f"http://127.0.0.1:{port}{request_target}"
+            if first_valid_candidate is None:
+                first_valid_candidate = (method, probe_url, headers, body)
+
+            probe_parts = [
+                "curl",
+                "-sS",
+                "-i",
+                "--max-time",
+                "5",
+                "--noproxy",
+                "*",
+                "--proto",
+                "=http",
+                "--max-redirs",
+                "0",
+                "-X",
+                method,
+            ]
+            for hk, hv in headers.items():
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in f"{hk}{hv}"):
+                    continue
+                probe_parts.extend(["-H", f"{hk}: {hv}"])
+            if body is not None:
+                probe_parts.extend(["--data-raw", body])
+            probe_parts.append(probe_url)
+            probe_cmd = " ".join(shlex.quote(part) for part in probe_parts)
+            probed_count += 1
+            try:
+                raw_probe = exec_fn(probe_cmd, timeout=8.0)
+                if inspect.isawaitable(raw_probe):
+                    raw_probe = await raw_probe
+            except Exception as exc:
+                logger.debug(
+                    "Shared live probe error for %s: %s",
+                    finding_id,
+                    redact_secrets(str(exc))[:160],
+                )
+                continue
+            if isinstance(raw_probe, Mapping):
+                probe_exit = int(raw_probe.get("exit_code", -1))
+                probe_stdout = str(raw_probe.get("stdout") or "")
+            elif isinstance(raw_probe, tuple) and len(raw_probe) == 3:
+                probe_exit = int(raw_probe[0])
+                probe_stdout = str(raw_probe[1] or "")
+            else:
+                probe_exit = int(getattr(raw_probe, "exit_code", -1))
+                probe_stdout = str(getattr(raw_probe, "stdout", "") or "")
+            if probe_exit != 0 or not probe_stdout.strip():
+                logger.debug(
+                    "Shared live probe failed for %s (exit=%s, empty=%s)",
+                    finding_id,
+                    probe_exit,
+                    not probe_stdout.strip(),
+                )
+                continue
+            observed_match = _SHARED_RESPONSE_STATUS_LINE_RE.match(probe_stdout.lstrip())
+            if observed_match is None:
+                continue
+            observed_status = int(observed_match.group(1))
+            if observed_status != expected_status:
+                logger.debug(
+                    "Shared live probe status mismatch for %s: expected=%s observed=%s",
+                    finding_id,
+                    expected_status,
+                    observed_status,
+                )
+                continue
+            matched_proof = (method, probe_url, headers, body, observed_status, probe_stdout)
+            break
+
+        if (
+            matched_proof is None
+            and first_valid_candidate is not None
+            and "VULN_CONFIRMED" in poc_script
+            and "VULN_CONFIRMED" in poc_output
+        ):
+            import base64
+            import secrets as _secrets
+
+            first_line = poc_script.splitlines()[0].strip().lower() if poc_script else ""
+            is_shell = (
+                (first_line.startswith("#!") and "sh" in first_line and "python" not in first_line)
+                or (
+                    not first_line.startswith("#!")
+                    and "curl " in poc_script
+                    and "import " not in poc_script
+                )
+            )
+            ext = ".sh" if is_shell else ".py"
+            tmp_script = f"/tmp/sl_live_replay_{_secrets.token_hex(6)}{ext}"
+            b64_payload = base64.b64encode((poc_script + "\n").encode("utf-8")).decode("ascii")
+            runner_bin = "sh" if is_shell else "/opt/audit-venv/bin/python3"
+            q_tmp = shlex.quote(tmp_script)
+            q_b64 = shlex.quote(b64_payload)
+            replay_cmd = (
+                f"trap 'rm -f {q_tmp}' EXIT; "
+                f"printf %s {q_b64} | base64 -d > {q_tmp} && "
+                f"{runner_bin} {q_tmp}"
+            )
+            try:
+                raw_replay = exec_fn(replay_cmd, timeout=12.0)
+                if inspect.isawaitable(raw_replay):
+                    raw_replay = await raw_replay
+            except Exception as exc:
+                logger.debug(
+                    "Shared live script replay error for %s: %s",
+                    finding_id,
+                    redact_secrets(str(exc))[:160],
+                )
+                raw_replay = None
+            if raw_replay is not None:
+                if isinstance(raw_replay, Mapping):
+                    replay_exit = int(raw_replay.get("exit_code", -1))
+                    replay_stdout = str(raw_replay.get("stdout") or "")
+                elif isinstance(raw_replay, tuple) and len(raw_replay) == 3:
+                    replay_exit = int(raw_replay[0])
+                    replay_stdout = str(raw_replay[1] or "")
+                else:
+                    replay_exit = int(getattr(raw_replay, "exit_code", -1))
+                    replay_stdout = str(getattr(raw_replay, "stdout", "") or "")
+                replay_status_match = (
+                    _SHARED_HTTP_STATUS_RE.search(replay_stdout)
+                    or _SHARED_LABEL_STATUS_RE.search(replay_stdout)
+                    or _SHARED_JSON_STATUS_RE.search(replay_stdout)
+                )
+                if (
+                    replay_exit == 0
+                    and "VULN_CONFIRMED" in replay_stdout
+                    and replay_status_match is not None
+                    and int(replay_status_match.group(1)) == expected_status
+                ):
+                    m, pu, hdrs, bd = first_valid_candidate
+                    matched_proof = (m, pu, hdrs, bd, expected_status, replay_stdout)
+                    replay_mode = "script_live_replay"
+
+        if matched_proof is None:
+            logger.debug(
+                "Shared live promotion did not match expected status %s for %s after %d probe(s)",
+                expected_status,
+                finding_id,
+                probed_count,
+            )
+            return None
+
+        method, probe_url, headers, body, observed_status, probe_stdout = matched_proof
+        response_excerpt = redact_secrets(probe_stdout)[:1200]
+        evidence = build_burp_and_curl_evidence(
+            method,
+            probe_url,
+            headers=headers or None,
+            body=body,
+            status_code=observed_status,
+            response_excerpt=response_excerpt,
+        )
+        artifact = dict(cand.verification_artifact) if isinstance(cand.verification_artifact, dict) else {}
+        artifact.update(evidence)
+        artifact["shared_target_url"] = shared_app.base_url
+        artifact["shared_live_verified"] = True
+        proof_payload: dict[str, Any] = {
+            "method": method,
+            "url": redact_secrets(probe_url),
+            "status_code": observed_status,
+            "response_excerpt": response_excerpt,
+            "session_id": getattr(shared_app, "session_id", None),
+            "port": port,
+        }
+        if replay_mode != "curl_replay":
+            proof_payload["replay_mode"] = replay_mode
+        artifact["shared_live_proof"] = proof_payload
+        cand.verification_artifact = artifact
+        cand.verification_tier = "tier_a_live_verified"
+        cand.verification_status = "live_confirmed"
+        async with self.board._lock:
+            if finding_id in self.board._state.findings:
+                cand.fingerprint = self.board._state.findings[finding_id].fingerprint
+                self.board._state.findings[finding_id] = cand
+        return cand.model_dump()
+
+    async def _run_blind_live_reproduction(self) -> None:
+        """Phase 4.5: Zero-source blind live reproduction gated by config.live_verification."""
+        if (
+            self.cancel.is_set()
+            or self.status in {"cancelled", "failed", "timed_out"}
+            or not hasattr(self, "board")
+        ):
+            return
+
+        cur_audit_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_audit_domain in {"quality", "performance"}:
+            self.repo_stats["blind_live_reproduction"] = {
+                "mode": "skipped",
+                "attempted": 0,
+                "live_reproduced": 0,
+                "skipped": 0,
+                "reason": f"Pure static deep analysis for {cur_audit_domain} domain",
+            }
+            return
+
+        raw_live = getattr(self.config, "live_verification", None)
+        if not raw_live:
+            return
+
+        try:
+            live_cfg = _orch_attr("deserialize_live_verification_from_storage", deserialize_live_verification_from_storage)(raw_live)
+        except Exception as exc:
+            err_msg = redact_secrets(f"Invalid live_verification config; skipping Phase 4.5: {exc}")
+            await self._warn(err_msg)
+            self.repo_stats["blind_live_reproduction"] = {
+                "mode": "disabled",
+                "attempted": 0,
+                "error": err_msg,
+            }
+            return
+
+        if live_cfg.mode == "disabled":
+            return
+
+        snapshot = await self.board.to_snapshot()
+        raw_findings = snapshot.get("findings") or {}
+        trigger_set = {s.lower() for s in live_cfg.trigger_severities}
+        high_and_other: list[CandidateFinding] = []
+        medium_candidates: list[CandidateFinding] = []
+        for raw in raw_findings.values():
+            cand = CandidateFinding.model_validate(raw)
+            if cur_audit_domain == "all":
+                resolved_dom = classify_finding_domain(cand, default_domain="security")
+                if resolved_dom != "security":
+                    continue
+            sev = (cand.severity or "").lower()
+            if (
+                cand.critic_verdict != "rejected_fp"
+                and sev in trigger_set
+                and cand.verification_tier != "tier_a_live_verified"
+            ):
+                if sev == "medium":
+                    if _orch_attr("_is_http_reproducible_medium", _is_http_reproducible_medium)(cand):
+                        medium_candidates.append(cand)
+                else:
+                    high_and_other.append(cand)
+
+        medium_candidates.sort(
+            key=lambda c: (0 if _orch_attr("_is_login_first_candidate", _is_login_first_candidate)(c) else 1, c.finding_id)
+        )
+        eligible = high_and_other + medium_candidates[:_MAX_MEDIUM_BLIND_REPRO_FINDINGS]
+        eligible.sort(
+            key=lambda c: (-_SEVERITY_RANK.get((c.severity or "").lower(), 0), c.finding_id)
+        )
+        eligible.sort(key=lambda c: 0 if _orch_attr("_is_login_first_candidate", _is_login_first_candidate)(c) else 1)
+        self._live_cfg_last = live_cfg
+        self._live_sessions = None
+        summary: dict[str, Any] = {
+            "mode": live_cfg.mode,
+            "attempted": 0,
+            "live_reproduced": 0,
+            "direct_pass_confirmed": 0,
+            "unreproducible_likely_fp": 0,
+            "report_incomplete": 0,
+            "env_error": 0,
+            "skipped": 0,
+            "enriched_retries": 0,
+            "distilled_lessons": 0,
+            "error": None,
+        }
+        if not eligible:
+            self.repo_stats["blind_live_reproduction"] = summary
+            return
+
+        repro_llm = getattr(self.config, "reproducer_llm", None) or self.gateway.for_role(
+            ModelRole.VERIFIER
+        )
+        self._repro_llm = repro_llm
+        fallback_repro_llm = _orch_attr("_resolve_fallback_repro_llm", _resolve_fallback_repro_llm)(
+            self.config, getattr(self, "gateway", None), primary_llm=repro_llm
+        )
+        lessons_path = _orch_attr("_project_repro_lessons_path", _project_repro_lessons_path)(getattr(self.config, "project_id", None))
+        prior_lessons: list[dict[str, Any]] = []
+        try:
+            prior_lessons = load_repro_lessons(lessons_path)
+        except Exception as exc:
+            await self._warn(redact_secrets(f"Prior repro lessons load skipped: {exc}"))
+        collected_repro_records: list[dict[str, Any]] = []
+
+        async def _persist_candidate(cand: CandidateFinding) -> None:
+            async with self.board._lock:
+                if cand.finding_id in self.board._state.findings:
+                    cand.fingerprint = self.board._state.findings[cand.finding_id].fingerprint
+                    self.board._state.findings[cand.finding_id] = cand
+
+        async def _record_env_error_for_all(err_text: str) -> None:
+            safe_err = redact_secrets(err_text)
+            summary["error"] = safe_err
+            await self._warn(f"Phase 4.5 blind live reproduction unavailable: {safe_err}")
+            for cand in eligible:
+                res = BlindReproResult(
+                    verdict="env_error",
+                    mode=live_cfg.mode,
+                    error=safe_err,
+                    previous_verification_tier=cand.verification_tier,
+                    resulting_verification_tier=cand.verification_tier,
+                )
+                apply_blind_repro_to_candidate(cand, res)
+                await _persist_candidate(cand)
+                summary["env_error"] += 1
+            self.repo_stats["blind_live_reproduction"] = summary
+
+        async def _execute_against_transport(
+            transport: Any,
+            *,
+            runtime_credentials: dict[str, str] | None = None,
+            runtime_notes: str | None = None,
+            sessions: Any = None,
+            direct_pass_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+        ) -> None:
+            effective_notes = _orch_attr("_append_repro_lesson_hints", _append_repro_lesson_hints)(runtime_notes, prior_lessons)
+            for cand in eligible:
+                if self.cancel.is_set():
+                    res = BlindReproResult(
+                        verdict="skipped",
+                        mode=live_cfg.mode,
+                        error="Cancelled before blind reproduction",
+                        previous_verification_tier=cand.verification_tier,
+                        resulting_verification_tier=cand.verification_tier,
+                    )
+                    apply_blind_repro_to_candidate(cand, res)
+                    await _persist_candidate(cand)
+                    summary["skipped"] += 1
+                    continue
+
+                direct_ev = (direct_pass_by_id or {}).get(str(cand.finding_id))
+                if direct_ev is not None:
+                    direct_res = build_direct_pass_repro_result(
+                        cand,
+                        direct_ev,
+                        mode=live_cfg.mode,
+                        target_origin=getattr(transport, "base_url", None),
+                    )
+                    if direct_res is not None:
+                        await self._event(
+                            "progress",
+                            f"Direct-pass live authz confirmation · {cand.finding_id}",
+                            finding_id=cand.finding_id,
+                            mode=live_cfg.mode,
+                        )
+                        apply_blind_repro_to_candidate(cand, direct_res)
+                        await _persist_candidate(cand)
+                        summary["attempted"] += 1
+                        summary["direct_pass_confirmed"] += 1
+                        if direct_res.verdict in summary:
+                            summary[direct_res.verdict] += 1
+                        continue
+
+                await self._event(
+                    "progress",
+                    f"Blind live reproduction ({live_cfg.mode}) · {cand.finding_id}",
+                    finding_id=cand.finding_id,
+                    mode=live_cfg.mode,
+                )
+                try:
+                    repro_call_kwargs: dict[str, Any] = {
+                        "transport": transport,
+                        "llm_service": repro_llm,
+                        "config": live_cfg,
+                        "project_root": self.root,
+                        "runtime_credentials": runtime_credentials,
+                        "runtime_notes": effective_notes,
+                        "output_language": self.config.output_language,
+                        "sessions": sessions,
+                    }
+                    if fallback_repro_llm is not None:
+                        repro_call_kwargs["fallback_llm_service"] = fallback_repro_llm
+                    res = await _orch_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
+                        cand,
+                        **repro_call_kwargs,
+                    )
+                except Exception as exc:
+                    res = BlindReproResult(
+                        verdict="env_error",
+                        mode=live_cfg.mode,
+                        error=redact_secrets(f"Blind reproduction error: {exc}"),
+                        previous_verification_tier=cand.verification_tier,
+                        resulting_verification_tier=cand.verification_tier,
+                    )
+                collected_repro_records.append(
+                    {
+                        "finding_id": cand.finding_id,
+                        "vulnerability_type": getattr(cand, "vulnerability_type", None),
+                        "cwe_id": getattr(cand, "cwe_id", None),
+                        "verdict": res.verdict,
+                        "error": res.error,
+                        "evidence_summary": res.evidence_summary,
+                        "missing_info": list(res.missing_info or ()),
+                        "http_transcript": list(res.http_transcript or ()),
+                    }
+                )
+                apply_blind_repro_to_candidate(cand, res)
+                await _persist_candidate(cand)
+                summary["attempted"] += 1
+                if res.enrichment_used:
+                    summary["enriched_retries"] += 1
+                if res.verdict in summary:
+                    summary[res.verdict] += 1
+
+        async def _verify_composite_chains_live(
+            transport: Any,
+            *,
+            sessions: Any = None,
+        ) -> None:
+            chains = list(self.repo_stats.get("composed_attack_chains") or ())
+            if not chains or self.cancel.is_set():
+                return
+            current_findings = (await self.board.to_snapshot()).get("findings") or {}
+            updated_chains: list[dict[str, Any]] = []
+            verified_any = False
+            for attack_chain in chains:
+                if (
+                    isinstance(attack_chain, Mapping)
+                    and str(
+                        attack_chain.get("composite_severity") or attack_chain.get("severity") or ""
+                    )
+                    .strip()
+                    .lower()
+                    in _HIGH_SEVERITIES
+                    and not self.cancel.is_set()
+                ):
+                    verified_any = True
+                    try:
+                        updated_chain = await _orch_attr("run_composite_chain_live_verification", run_composite_chain_live_verification)(
+                            attack_chain,
+                            current_findings,
+                            transport,
+                            sessions=sessions,
+                        )
+                        updated_chains.append(updated_chain)
+                    except Exception as exc:
+                        await self._warn(
+                            redact_secrets(f"Composite chain live verification failed: {exc}")
+                        )
+                        updated_chains.append(dict(attack_chain))
+                else:
+                    updated_chains.append(
+                        dict(attack_chain) if isinstance(attack_chain, Mapping) else attack_chain
+                    )
+            if verified_any:
+                self.repo_stats["composed_attack_chains"] = updated_chains
+                self._refresh_live_confirmation_gate(list(current_findings.values()))
+
+        if live_cfg.mode == "managed_stack":
+            framework_truth = getattr(self, "framework_truth", None)
+            if framework_truth is not None:
+                blueprint = await asyncio.to_thread(
+                    _orch_attr("detect_stack_blueprint", detect_stack_blueprint),
+                    self.root,
+                    framework_truth=framework_truth,
+                )
+            else:
+                blueprint = await asyncio.to_thread(
+                    _orch_attr("detect_stack_blueprint", detect_stack_blueprint), self.root
+                )
+            if blueprint is None:
+                await _record_env_error_for_all(
+                    "Could not detect a supported runnable application stack blueprint"
+                )
+                return
+            stack_kwargs: dict[str, Any] = {
+                "task_id": self.config.task_id,
+                "allow_dependency_cache": live_cfg.allow_dependency_cache,
+            }
+            if framework_truth is not None:
+                stack_kwargs["framework_truth"] = framework_truth
+            stack = _orch_attr("ManagedLiveStack", ManagedLiveStack)(blueprint, self.root, **stack_kwargs)
+            try:
+                await stack.start()
+                transport = ManagedStackHttpTransport(stack)
+                raw_route_matrix = getattr(
+                    self, "_raw_route_matrix", None
+                ) or _orch_attr("_extract_recon_routes", _extract_recon_routes)(getattr(self, "recon_model", None))
+                if raw_route_matrix is None:
+                    raw_route_matrix = await asyncio.to_thread(_orch_attr("extract_route_matrix", extract_route_matrix), self.root)
+                    self._raw_route_matrix = raw_route_matrix
+                sessions: Any = None
+                prov_kwargs: dict[str, Any] = {}
+                role_creds = getattr(live_cfg, "role_credentials", None)
+                if role_creds is not None:
+                    prov_kwargs["role_credentials"] = role_creds
+                try:
+                    sessions = await asyncio.to_thread(
+                        _orch_attr("provision_multirole_sessions", provision_multirole_sessions),
+                        stack,
+                        framework_truth,
+                        raw_route_matrix,
+                        **prov_kwargs,
+                    )
+                except Exception as exc:
+                    await self._warn(
+                        redact_secrets(f"Multi-role session provisioning skipped: {exc}")
+                    )
+                    sessions = MultiRoleSessionJar()
+                if sessions is None:
+                    sessions = MultiRoleSessionJar()
+                self._live_sessions = sessions
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
+                direct_pass_by_id: dict[str, Mapping[str, Any]] = {}
+                if raw_route_matrix:
+                    try:
+                        probe_report = await asyncio.to_thread(
+                            _orch_attr("probe_live_authz_matrix", probe_live_authz_matrix),
+                            raw_route_matrix,
+                            transport,
+                            sessions,
+                            allow_mutations=True,
+                        )
+                        self.repo_stats["live_authz_probe"] = probe_report
+                        direct_pass_by_id = _orch_attr("_index_direct_pass_evidence", _index_direct_pass_evidence)(probe_report, eligible)
+                    except Exception as exc:
+                        await self._warn(redact_secrets(f"Live authz probe skipped: {exc}"))
+                try:
+                    proto_report = await _orch_attr("_run_modern_protocol_live_probes", _run_modern_protocol_live_probes)(
+                        self.root,
+                        raw_route_matrix,
+                        transport,
+                        mode=live_cfg.mode,
+                    )
+                    if proto_report is not None:
+                        self.repo_stats["modern_protocol_probes"] = proto_report
+                except Exception as exc:
+                    await self._warn(redact_secrets(f"Modern protocol probes skipped: {exc}"))
+                await _execute_against_transport(
+                    transport,
+                    runtime_credentials=stack.runtime_credentials,
+                    runtime_notes=stack.runtime_notes,
+                    sessions=sessions,
+                    direct_pass_by_id=direct_pass_by_id,
+                )
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
+                await _verify_composite_chains_live(transport, sessions=sessions)
+            except Exception as exc:
+                await _record_env_error_for_all(f"ManagedLiveStack failed: {exc}")
+                return
+            finally:
+                cleanup = asyncio.create_task(stack.close())
+                try:
+                    await asyncio.shield(cleanup)
+                finally:
+                    await cleanup
+        elif live_cfg.mode == "external_staging":
+            try:
+                transport = _orch_attr("ExternalStagingHttpTransport", ExternalStagingHttpTransport)(
+                    live_cfg.staging_url or "",
+                    allow_private_staging=live_cfg.allow_private_staging,
+                )
+            except Exception as exc:
+                await _record_env_error_for_all(f"Invalid external_staging target: {exc}")
+                return
+            async with transport:
+                raw_route_matrix = getattr(
+                    self, "_raw_route_matrix", None
+                ) or _orch_attr("_extract_recon_routes", _extract_recon_routes)(getattr(self, "recon_model", None))
+                self._raw_route_matrix = raw_route_matrix
+                sessions = MultiRoleSessionJar()
+                role_creds = getattr(live_cfg, "role_credentials", None)
+                if role_creds is not None:
+                    adapter = _orch_attr("_LoopBoundStackAdapter", _LoopBoundStackAdapter)(transport, asyncio.get_running_loop())
+                    try:
+                        provisioned = await asyncio.to_thread(
+                            _orch_attr("provision_multirole_sessions", provision_multirole_sessions),
+                            adapter,
+                            None,
+                            raw_route_matrix,
+                            seed_accounts=False,
+                            role_credentials=role_creds,
+                        )
+                        if provisioned is not None:
+                            sessions = provisioned
+                    except Exception as exc:
+                        await self._warn(
+                            redact_secrets(f"External staging session provisioning skipped: {exc}")
+                        )
+                self._live_sessions = sessions
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
+                try:
+                    proto_report = await _orch_attr("_run_modern_protocol_live_probes", _run_modern_protocol_live_probes)(
+                        self.root,
+                        raw_route_matrix,
+                        transport,
+                        mode=live_cfg.mode,
+                    )
+                    if proto_report is not None:
+                        self.repo_stats["modern_protocol_probes"] = proto_report
+                except Exception as exc:
+                    await self._warn(redact_secrets(f"Modern protocol probes skipped: {exc}"))
+                await _execute_against_transport(transport, sessions=sessions)
+                if hasattr(sessions, "to_public_dict"):
+                    summary["sessions"] = sessions.to_public_dict()
+                await _verify_composite_chains_live(transport, sessions=sessions)
+
+        if collected_repro_records:
+            try:
+                distilled = distill_repro_failure_lessons(
+                    collected_repro_records,
+                    storage_path=lessons_path,
+                )
+                summary["distilled_lessons"] = int(distilled.get("total_lessons") or 0)
+            except Exception as exc:
+                await self._warn(redact_secrets(f"Repro lesson distillation skipped: {exc}"))
+        self.repo_stats["blind_live_reproduction"] = summary
+
+    async def _run_auto_dual_proof(self) -> None:
+        sandbox_available = self.sandbox is not None or bool(
+            getattr(self, "_baseline_had_sandbox", False)
+        )
+        if not self.config.auto_dual_proof or not sandbox_available or not hasattr(self, "board"):
+            return
+        cur_audit_domain = normalize_audit_domain(
+            getattr(self, "audit_domain", None)
+            or getattr(getattr(self, "config", None), "audit_domain", None)
+        )
+        if cur_audit_domain in {"quality", "performance"}:
+            return
+        snapshot = await self.board.to_snapshot()
+        raw_findings = snapshot.get("findings") or {}
+        eligible: list[CandidateFinding] = []
+        for raw in raw_findings.values():
+            cand = CandidateFinding.model_validate(raw)
+            if cur_audit_domain == "all" and (
+                classify_finding_domain(cand, default_domain="security") != "security"
+            ):
+                continue
+            artifact = cand.verification_artifact or {}
+            if (
+                cand.critic_verdict != "rejected_fp"
+                and cand.verification_status in {"confirmed", "live_confirmed"}
+                and cand.verification_tier in _DYNAMIC_TIERS
+                and artifact.get("kind") != "static_request_template"
+                and artifact.get("not_executed") is not True
+                and (cand.poc_script or "").strip()
+                and (cand.fix_diff or "").strip()
+            ):
+                eligible.append(cand)
+        if not eligible:
+            return
+
+        from app.services.patch_verification_service import (
+            OUTCOME_FIX_INCOMPLETE,
+            OUTCOME_PATCH_NOT_APPLICABLE,
+            OUTCOME_POC_NOT_REPRODUCED,
+            OUTCOME_VERIFIED_FIX,
+            run_dual_proof_verification,
+        )
+
+        def _detect_poc_language(file_path: str | None) -> str:
+            suffix = PurePosixPath(file_path or "").suffix.lower()
+            if suffix in {".js", ".ts", ".mjs", ".cjs"}:
+                return "node"
+            if suffix == ".go":
+                return "go"
+            if suffix == ".sh":
+                return "sh"
+            return "python"
+
+        results: list[dict] = []
+        for cand in eligible[:5]:
+            poc_lang = _detect_poc_language(cand.file_path)
+            try:
+                res = await asyncio.to_thread(
+                    run_dual_proof_verification,
+                    self.root,
+                    cand.fix_diff or "",
+                    cand.poc_script or "",
+                    poc_lang,
+                )
+                results.append(
+                    {
+                        "finding_id": cand.finding_id,
+                        "outcome": res.outcome,
+                        "poc_before_outcome": res.poc_before_outcome,
+                        "poc_after_outcome": res.poc_after_outcome,
+                        "duration_ms": res.duration_ms,
+                        "summary": res.summary[:240],
+                    }
+                )
+            except ValueError as exc:
+                results.append(
+                    {
+                        "finding_id": cand.finding_id,
+                        "outcome": OUTCOME_PATCH_NOT_APPLICABLE,
+                        "poc_before_outcome": None,
+                        "poc_after_outcome": None,
+                        "duration_ms": 0,
+                        "summary": redact_secrets(str(exc))[:240],
+                    }
+                )
+
+        self.repo_stats["dual_proof_summary"] = {
+            "attempted": len(results),
+            "verified_fix": sum(1 for r in results if r["outcome"] == OUTCOME_VERIFIED_FIX),
+            "fix_incomplete": sum(1 for r in results if r["outcome"] == OUTCOME_FIX_INCOMPLETE),
+            "poc_not_reproduced": sum(
+                1 for r in results if r["outcome"] == OUTCOME_POC_NOT_REPRODUCED
+            ),
+            "results": results,
+        }
+
+    def _refresh_live_confirmation_gate(
+        self,
+        findings: Sequence[Mapping[str, Any]],
+        *,
+        slices_completed: int | None = None,
+    ) -> dict[str, Any]:
+        finding_states: dict[str, str] = {}
+        finding_is_verified: dict[str, bool] = {}
+        live_confirmed_count = 0
+        high_critical_needs_review_count = 0
+        raw_needs_review_penalty = 0
+        review_deductions = {"critical": 15, "high": 10}
+        for finding in findings:
+            fid = str(finding.get("finding_id") or "")
+            state, is_verified = _orch_attr("_evaluate_finding_confirmation", _evaluate_finding_confirmation)(finding)
+            if fid:
+                finding_states[fid] = state
+                finding_is_verified[fid] = is_verified
+            if state == "rejected_fp":
+                continue
+            if is_verified:
+                live_confirmed_count += 1
+            sev = str(finding.get("severity") or "").strip().lower()
+            if sev in _HIGH_SEVERITIES and state == "needs_review":
+                high_critical_needs_review_count += 1
+                raw_needs_review_penalty += review_deductions.get(sev, 0)
+        chains = self.repo_stats.get("composed_attack_chains") or ()
+        live_confirmed_chains = sum(
+            1 for c in chains if isinstance(c, Mapping) and is_chain_live_confirmed(c)
+        )
+        static_hypothesis_chains = sum(
+            1 for c in chains if isinstance(c, Mapping) and not is_chain_live_confirmed(c)
+        )
+        deductions = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 1}
+        headline_score: int | None = None
+        needs_review_penalty = 0
+        if self.status == "completed" and (slices_completed or 0) > 0:
+            confirmed_accepted = [
+                f
+                for f in findings
+                if f.get("critic_verdict") in {"accepted", "downgraded"}
+                and _orch_attr("_evaluate_finding_confirmation", _evaluate_finding_confirmation)(f)[1]
+            ]
+            confirmed_deduction = sum(
+                deductions.get(str(f.get("severity") or "").lower(), 3)
+                for f in confirmed_accepted
+            )
+            if live_confirmed_count == 0 and high_critical_needs_review_count > 0:
+                needs_review_penalty = min(40, raw_needs_review_penalty)
+            headline_score = max(0, 100 - confirmed_deduction - needs_review_penalty)
+        summary_counts: dict[str, Any] = {
+            "live_confirmed_count": live_confirmed_count,
+            "high_critical_needs_review_count": high_critical_needs_review_count,
+            "needs_review_penalty": needs_review_penalty,
+            "live_confirmed_chains_count": live_confirmed_chains,
+            "static_hypothesis_chains_count": static_hypothesis_chains,
+            "headline_security_score": headline_score,
+        }
+        self.repo_stats["live_confirmation_gate"] = {
+            **summary_counts,
+            "finding_states": finding_states,
+            "finding_is_verified": finding_is_verified,
+        }
+        return summary_counts
+
+    async def _detect_auth_bootstrap(self, finding: dict) -> dict[str, Any] | None:
+        try:
+            from ...auth_poc_harness import detect_auth_bootstrap
+        except ImportError:
+            return None
+        try:
+            result = await asyncio.to_thread(
+                detect_auth_bootstrap,
+                getattr(self, "root", None),
+                getattr(self, "recon_model", None),
+                finding,
+            )
+        except Exception as exc:
+            await self._warn(f"Auth bootstrap detection skipped: {exc}")
+            return None
+        return result if isinstance(result, dict) and result else None
+
+    def _sync_intelligence_sandbox(self, sandbox: Any) -> None:
+        intelligence = getattr(self, "intelligence", None)
+        if intelligence is None:
+            return
+        if hasattr(intelligence, "search") and intelligence.search is not None:
+            intelligence.search.sandbox = sandbox
+        if hasattr(intelligence, "lsp") and intelligence.lsp is not None:
+            intelligence.lsp.sandbox = sandbox
+
+    def _verifier_iteration_budget(self, finding: Mapping[str, Any]) -> tuple[int, int]:
+        severity = str(finding.get("severity") or "").strip().lower()
+        chain = finding.get("evidence_chain") or ()
+        files = {
+            str(step.get("file_path") or "")
+            for step in chain
+            if isinstance(step, Mapping) and step.get("file_path")
+        }
+        is_multihop = len(chain) >= 3 or len(files) >= 2
+        iterations = (
+            _VERIFIER_HIGH_MULTIHOP_ITERATIONS
+            if (severity in _HIGH_SEVERITIES and is_multihop)
+            else _VERIFIER_BASE_ITERATIONS
+        )
+        return iterations, _VERIFIER_EXTENSION_ITERATIONS
+
+    def _critic_iteration_budget(self, finding_ids: Sequence[str]) -> int:
+        if self.audit_domain in {"quality", "performance"}:
+            return max(12, 4 * len(finding_ids))
+        return max(30, 15 * len(finding_ids))
