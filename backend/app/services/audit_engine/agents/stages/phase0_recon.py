@@ -571,6 +571,95 @@ class Phase0ReconMixin:
             self.root,
         )
 
+        # 5. Interprocedural cross-function taint analysis (best-effort, off the event loop).
+        await self._run_interproc_taint_analysis()
+
+    async def _run_interproc_taint_analysis(self) -> None:
+        self._interproc_taint_chains: list[dict[str, Any]] = []
+        self._interproc_sanitized_paths: list[dict[str, Any]] = []
+        self._interproc_seeds: list[dict[str, Any]] = []
+        if self.call_supergraph is None:
+            return
+        try:
+            from ...interproc_taint import build_interprocedural_taint_report
+        except ImportError as exc:
+            await self._warn(f"Interprocedural taint analysis unavailable: {exc}")
+            return
+        try:
+            report = await asyncio.to_thread(
+                build_interprocedural_taint_report,
+                self.root,
+                self.call_supergraph,
+            )
+        except Exception as exc:
+            await self._warn(f"Interprocedural taint analysis failed: {exc}")
+            return
+        if not isinstance(report, Mapping):
+            return
+
+        summary = dict(report.get("summary") or {}) if isinstance(report.get("summary"), Mapping) else {}
+        raw_chains = [dict(c) for c in (report.get("chains") or ()) if isinstance(c, Mapping)][:40]
+        raw_sanitized = [
+            dict(s) for s in (report.get("sanitized_paths") or ()) if isinstance(s, Mapping)
+        ][:40]
+
+        safe_summary = _sanitize_ux_value(summary, self.root)
+        safe_chains = _sanitize_ux_value(raw_chains, self.root)
+        safe_sanitized = _sanitize_ux_value(raw_sanitized, self.root)
+
+        self._interproc_taint_chains = safe_chains
+        self._interproc_sanitized_paths = safe_sanitized
+        self.repo_stats["interproc_taint"] = {
+            "summary": safe_summary,
+            "chains": safe_chains,
+            "sanitized_paths": safe_sanitized,
+        }
+
+        seeds: list[dict[str, Any]] = []
+        for chain in safe_chains:
+            if chain.get("sanitized") is True or chain.get("is_sanitized") is True:
+                continue
+            hops = chain.get("hops") if isinstance(chain.get("hops"), Sequence) else ()
+            files: list[str] = []
+            raw_files = chain.get("files") if isinstance(chain.get("files"), Sequence) else ()
+            for raw in (
+                *raw_files,
+                chain.get("source_file"),
+                chain.get("sink_file"),
+                *(h.get("file_path") for h in hops if isinstance(h, Mapping)),
+            ):
+                if raw:
+                    norm = str(raw).replace("\\", "/").lstrip("./")
+                    if norm and norm not in files:
+                        files.append(norm)
+            hop_count = int(chain.get("hop_count") or len(hops) or len(files) or 0)
+            if hop_count < 2 or not files:
+                continue
+            sev = str(chain.get("severity") or "high").strip().lower()
+            cwe = str(chain.get("cwe_id") or chain.get("sink_kind") or "taint").strip()
+            sink_label = str(chain.get("sink_label") or chain.get("sink_file") or files[-1]).strip()
+            entry_pts = [
+                str(ep).strip()
+                for ep in (
+                    chain.get("entry_point"),
+                    chain.get("source_symbol"),
+                    chain.get("entrypoint_label"),
+                )
+                if ep
+            ]
+            seeds.append(
+                {
+                    "slice_type": "call_chain",
+                    "priority": "P0" if sev in _HIGH_SEVERITIES else "P1",
+                    "title": f"Interproc {cwe}: {sink_label}"[:240],
+                    "target_files": files[:8],
+                    "entry_points": entry_pts[:4],
+                }
+            )
+            if len(seeds) >= 20:
+                break
+        self._interproc_seeds = seeds
+
     async def _seed_offline_signals(self, builtin_sinks: Sequence[dict]) -> int:
         if self.baseline_completed or not self.config.use_offline_vuln_db:
             return 0
@@ -1085,7 +1174,10 @@ class Phase0ReconMixin:
             truth_anomalies=_orch_attr("_extract_truth_anomalies", _extract_truth_anomalies)(getattr(self, "framework_truth", None)),
             second_order_seeds=getattr(self, "_second_order_seeds", ()),
             business_logic_seeds=getattr(self, "_business_logic_seeds", ()),
-            fullstack_seeds=getattr(self, "_fullstack_seeds", ()),
+            fullstack_seeds=[
+                *getattr(self, "_interproc_seeds", ()),
+                *getattr(self, "_fullstack_seeds", ()),
+            ],
             audit_domain=self.audit_domain,
         )
         if self.budget_limited:

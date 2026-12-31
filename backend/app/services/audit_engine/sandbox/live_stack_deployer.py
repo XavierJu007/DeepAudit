@@ -40,6 +40,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import sys
 import tarfile
 import tempfile
@@ -48,7 +49,7 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Self
 from xml.sax.saxutils import escape as xml_escape
 
@@ -85,6 +86,10 @@ DEFAULT_BUILDER_SANDBOX_IMAGE = "shadowlens/sandbox-builder:latest"
 DEFAULT_MAVEN_BUILD_IMAGE = "maven:3.9-eclipse-temurin-17"
 DEFAULT_MYSQL_IMAGE = "mysql:8.0"
 DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
+PREFERRED_POSTGRES_IMAGES: tuple[str, ...] = (
+    "postgres:17-alpine",
+    "postgres:16-alpine",
+)
 DEFAULT_REDIS_IMAGE = "redis:7-alpine"
 MANAGED_M2_CACHE_VOLUME = "shadowlens-m2-cache"
 MANAGED_PY_DEPS_VOLUME = "shadowlens-py-deps"
@@ -199,7 +204,46 @@ _GO_VIPER_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _MAX_MANIFEST_BYTES = 256 * 1024
+_MAX_SQL_SEED_FILE_BYTES = 2 * 1024 * 1024
+_MAX_SQL_SEED_FILES = 16
 _MAX_SQL_INIT_BYTES = 32 * 1024 * 1024
+_SAFE_SQL_SEED_ROOT_RE = re.compile(r"^(?:schema|init|seed|data)(?:[._-][A-Za-z0-9._-]*)?\.sql$", re.I)
+_SAFE_SQL_SEED_DIRS: tuple[str, ...] = (
+    "sql",
+    "db",
+    "migrations",
+    "db/migrations",
+    "sql/migrations",
+)
+_PY_PG_DEP_RE = re.compile(r"(?<![a-z0-9_])(?:psycopg2?|asyncpg)(?![a-z0-9_])")
+_PY_MYSQL_DEP_RE = re.compile(
+    r"(?<![a-z0-9_])(?:pymysql|mysqlclient|mysql-connector|aiomysql)(?![a-z0-9_])"
+)
+_PY_REDIS_DEP_RE = re.compile(r"(?<![a-z0-9_])(?:redis|aioredis|celery)(?![a-z0-9_])")
+_NODE_ORM_HINT_FILES: tuple[str, ...] = (
+    "prisma/schema.prisma",
+    "ormconfig.json",
+    "ormconfig.js",
+    "ormconfig.ts",
+    "data-source.ts",
+    "data-source.js",
+    "src/data-source.ts",
+    "src/data-source.js",
+    "package.json",
+    "server.js",
+    "app.js",
+    "index.js",
+    "server.ts",
+    "app.ts",
+    "index.ts",
+    ".env.example",
+)
+_NODE_ORM_MYSQL_RE = re.compile(
+    r"""(?:\bmysql2\b|\bmysql://|\bmariadb\b|"?(?:provider|dialect|type)"?\s*[:=]\s*['"]?(?:mysql|mariadb)\b)"""
+)
+_NODE_ORM_PG_RE = re.compile(
+    r"""(?:\bpostgresql\b|\bpostgres://|\bcockroachdb\b|"?(?:provider|dialect|type)"?\s*[:=]\s*['"]?(?:postgres|postgresql|cockroachdb)\b)"""
+)
 _MAX_PREBUILT_JAR_BYTES = 512 * 1024 * 1024
 _STACK_MAX_FSIZE_BYTES = 268_435_456  # 256 MiB
 _STACK_MAX_NOFILE = 1024
@@ -764,30 +808,144 @@ def _safe_rel_posix(root: Path, path: Path) -> str | None:
         return None
 
 
-def _collect_sql_init_files(root: Path) -> list[str]:
-    """Collect regular non-symlink SQL init files under sql/ (schema before quartz)."""
-    candidates: list[str] = []
-    for subdir_name in ("sql", "db"):
-        subdir = root / subdir_name
-        if subdir.is_symlink() or not subdir.is_dir():
+def _has_symlink_component(root: Path, rel_path: Path) -> bool:
+    """Return True if any path component strictly beneath ``root`` is a symlink."""
+    cur = root
+    for part in rel_path.parts:
+        if part in {"", "."}:
             continue
-        for entry in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
-            if entry.is_symlink() or not entry.is_file():
+        if part == "..":
+            return True
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _sql_seed_sort_key(rel: str) -> tuple[int, str, str]:
+    p = Path(rel)
+    name = p.name.lower()
+    parts = {part.lower() for part in p.parts[:-1]}
+    if "quartz" in name:
+        rank = 4
+    elif name.startswith("schema"):
+        rank = 0
+    elif name.startswith("init"):
+        rank = 1
+    elif "migrations" in parts:
+        rank = 2
+    elif name.startswith(("seed", "data")):
+        rank = 3
+    else:
+        rank = 2
+    return (rank, name, rel)
+
+
+def resolve_local_postgres_image(
+    client: docker.DockerClient | None,
+    *,
+    preferred: Sequence[str] = PREFERRED_POSTGRES_IMAGES,
+) -> str:
+    """Return the first locally cached trusted Postgres image, else ``postgres:16-alpine``.
+
+    Never pulls images from a registry.
+    """
+    if client is not None:
+        for candidate in preferred:
+            try:
+                client.images.get(candidate)
+                return candidate
+            except DockerException:
                 continue
-            if entry.suffix.lower() != ".sql":
-                continue
-            rel = _safe_rel_posix(root, entry)
-            if rel:
-                candidates.append(rel)
-    # Sort so core schema SQL runs before auxiliary quartz/job scripts.
-    return sorted(
-        candidates,
-        key=lambda rel: (
-            1 if "quartz" in Path(rel).name.lower() else 0,
-            Path(rel).name.lower(),
-            rel,
-        ),
-    )
+    return DEFAULT_POSTGRES_IMAGE
+
+
+def discover_safe_sql_seeds(
+    root: Path,
+    *,
+    max_files: int = _MAX_SQL_SEED_FILES,
+    max_file_bytes: int = _MAX_SQL_SEED_FILE_BYTES,
+    max_total_bytes: int = _MAX_SQL_INIT_BYTES,
+) -> list[str]:
+    """Discover bounded, regular, non-symlink SQL schema/seed/migration files under ``root``.
+
+    Explicitly rejects symlinks (including ancestor directories), ``..`` traversal,
+    untrusted compose/Dockerfile names, and oversized files. Never reads host bind mounts.
+    """
+    try:
+        root_resolved = Path(root).resolve(strict=True)
+    except OSError:
+        return []
+    if not root_resolved.is_dir() or max_files <= 0 or max_file_bytes <= 0 or max_total_bytes <= 0:
+        return []
+
+    candidates: list[tuple[str, int]] = []
+    seen: set[str] = set()
+
+    def _consider(entry: Path, *, root_level: bool = False) -> None:
+        name_low = entry.name.lower()
+        if name_low in _IGNORED_UNTRUSTED_FILES or "docker-compose" in name_low:
+            return
+        if entry.suffix.lower() != ".sql":
+            return
+        if root_level and not _SAFE_SQL_SEED_ROOT_RE.match(entry.name):
+            return
+        try:
+            rel_obj = entry.relative_to(root_resolved)
+        except ValueError:
+            return
+        if ".." in rel_obj.parts or _has_symlink_component(root_resolved, rel_obj):
+            return
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_file_bytes:
+            return
+        rel = _safe_rel_posix(root_resolved, entry)
+        if not rel or ".." in PurePosixPath(rel).parts or rel in seen:
+            return
+        seen.add(rel)
+        candidates.append((rel, int(st.st_size)))
+
+    try:
+        for entry in sorted(root_resolved.iterdir(), key=lambda p: p.name.lower()):
+            _consider(entry, root_level=True)
+    except OSError:
+        return []
+
+    for subdir_rel in _SAFE_SQL_SEED_DIRS:
+        rel_dir = Path(subdir_rel)
+        if ".." in rel_dir.parts or _has_symlink_component(root_resolved, rel_dir):
+            continue
+        subdir = root_resolved / rel_dir
+        if not subdir.is_dir():
+            continue
+        try:
+            for entry in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
+                _consider(entry, root_level=False)
+        except OSError:
+            continue
+
+    ordered = sorted(candidates, key=lambda item: _sql_seed_sort_key(item[0]))
+    selected: list[str] = []
+    total_bytes = 0
+    for rel, size in ordered:
+        if len(selected) >= max_files:
+            break
+        if total_bytes + size > max_total_bytes:
+            continue
+        selected.append(rel)
+        total_bytes += size
+    return selected
+
+
+def _collect_sql_init_files(root: Path) -> list[str]:
+    """Collect safe SQL init/schema/seed/migration files (schema before migrations/seed/quartz)."""
+    return discover_safe_sql_seeds(root)
 
 
 def _collect_spring_configs(root: Path) -> list[tuple[str, str]]:
@@ -3024,11 +3182,9 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
     if entry_prio is None or entry_prio >= 4:
         cli_hit = _find_python_cli_server_entrypoint(root)
 
-    needs_mysql = any(
-        tok in dep_text for tok in ("pymysql", "mysqlclient", "mysql-connector", "aiomysql")
-    )
-    needs_postgres = any(tok in dep_text for tok in ("psycopg", "psycopg2", "asyncpg"))
-    needs_redis = any(tok in dep_text for tok in ("redis", "aioredis", "celery"))
+    needs_mysql = bool(_PY_MYSQL_DEP_RE.search(dep_text))
+    needs_postgres = bool(_PY_PG_DEP_RE.search(dep_text))
+    needs_redis = bool(_PY_REDIS_DEP_RE.search(dep_text))
 
     if cli_hit is not None:
         run_cmd, framework, _cli_extra_modules = cli_hit
@@ -3120,6 +3276,20 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
     )
 
 
+def _read_bounded_node_orm_hint(root: Path) -> str:
+    """Read bounded non-symlink config/entry files to disambiguate ORM DB dialect hints."""
+    chunks: list[str] = []
+    for rel in _NODE_ORM_HINT_FILES:
+        rel_path = Path(rel)
+        if _has_symlink_component(root, rel_path):
+            continue
+        candidate = root / rel_path
+        text = _safe_read_text(candidate, max_bytes=64 * 1024)
+        if text:
+            chunks.append(text.lower())
+    return "\n".join(chunks)
+
+
 def _detect_node_blueprint(root: Path) -> StackBlueprint | None:
     pkg_path = root / "package.json"
     if pkg_path.is_symlink() or not pkg_path.is_file():
@@ -3165,13 +3335,29 @@ def _detect_node_blueprint(root: Path) -> StackBlueprint | None:
     if entry is None:
         entry = "index.js"
 
+    needs_mysql = bool(dep_names & {"mysql", "mysql2"})
+    needs_postgres = bool(dep_names & {"pg", "postgres"})
+    needs_redis = bool(dep_names & {"redis", "ioredis"})
+    has_prisma = bool(dep_names & {"prisma", "@prisma/client"})
+    has_orm = has_prisma or bool(dep_names & {"typeorm", "sequelize"})
+    if has_orm and not (needs_mysql and needs_postgres):
+        orm_hint = _read_bounded_node_orm_hint(root)
+        hints_mysql = bool(_NODE_ORM_MYSQL_RE.search(orm_hint))
+        hints_pg = bool(_NODE_ORM_PG_RE.search(orm_hint))
+        if hints_mysql and not hints_pg:
+            needs_mysql = True
+        elif hints_pg:
+            needs_postgres = True
+        elif not needs_mysql:
+            needs_postgres = True
+
     return StackBlueprint(
         language="node",
         framework=framework or "node_http",
-        needs_mysql=bool(dep_names & {"mysql", "mysql2"}),
-        needs_postgres=bool(dep_names & {"pg", "postgres", "prisma", "@prisma/client"}),
-        needs_redis=bool(dep_names & {"redis", "ioredis"}),
-        sql_init_files=_collect_sql_init_files(root),
+        needs_mysql=needs_mysql,
+        needs_postgres=needs_postgres,
+        needs_redis=needs_redis,
+        sql_init_files=discover_safe_sql_seeds(root),
         app_port=DEFAULT_APP_PORT,
         health_paths=["/health", "/healthz", "/"],
         build_cmd=None,
@@ -3180,6 +3366,103 @@ def _detect_node_blueprint(root: Path) -> StackBlueprint | None:
         build_image=None,
         app_env={"PORT": str(DEFAULT_APP_PORT), "NODE_ENV": "development"},
         detected_manifests=["package.json"],
+    )
+
+
+def _detect_php_blueprint(root: Path) -> StackBlueprint | None:
+    composer_path = root / "composer.json"
+    has_composer = composer_path.is_file() and not composer_path.is_symlink()
+    has_root_index = (root / "index.php").is_file() and not (root / "index.php").is_symlink()
+    pub_dir = root / "public"
+    has_public_index = (
+        pub_dir.is_dir()
+        and not pub_dir.is_symlink()
+        and (pub_dir / "index.php").is_file()
+        and not (pub_dir / "index.php").is_symlink()
+    )
+    if not (has_composer or has_root_index or has_public_index):
+        return None
+
+    manifests: list[str] = []
+    corpus_chunks: list[str] = []
+    dep_names: set[str] = set()
+    if has_composer:
+        manifests.append("composer.json")
+        raw_composer = _safe_read_text(composer_path)
+        if raw_composer:
+            corpus_chunks.append(raw_composer.lower())
+            with suppress(ValueError):
+                comp = json.loads(raw_composer)
+                if isinstance(comp, dict):
+                    for key in ("require", "require-dev"):
+                        sec = comp.get(key)
+                        if isinstance(sec, dict):
+                            dep_names.update(str(k).lower() for k in sec)
+
+    scanned_php = 0
+    skip_php_dirs = _SKIP_SCAN_DIRS | {"vendor"}
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in skip_php_dirs and not d.startswith("."))
+        depth = len(Path(folder).relative_to(root).parts)
+        if depth > 3:
+            dirs[:] = []
+            continue
+        for fname in sorted(files):
+            if scanned_php >= 24:
+                break
+            if not fname.lower().endswith(".php"):
+                continue
+            fpath = Path(folder) / fname
+            rel_obj = fpath.relative_to(root)
+            if _has_symlink_component(root, rel_obj):
+                continue
+            text = _safe_read_text(fpath, max_bytes=64 * 1024)
+            if text:
+                corpus_chunks.append(text.lower())
+                scanned_php += 1
+        if scanned_php >= 24:
+            break
+
+    corpus = "\n".join(corpus_chunks)
+    if "laravel/framework" in dep_names:
+        framework = "laravel"
+    elif "symfony/framework-bundle" in dep_names or "symfony/http-kernel" in dep_names:
+        framework = "symfony"
+    elif "slim/slim" in dep_names:
+        framework = "slim"
+    else:
+        framework = "php_http"
+
+    needs_mysql = bool(dep_names & {"ext-pdo_mysql", "ext-mysqli"}) or any(
+        tok in corpus for tok in ("pdo_mysql", "mysqli", "mysql:host=")
+    )
+    needs_postgres = bool(dep_names & {"ext-pdo_pgsql", "ext-pgsql"}) or any(
+        tok in corpus for tok in ("pdo_pgsql", "pgsql:host=", "ext-pgsql")
+    )
+    needs_redis = bool(dep_names & {"predis/predis", "ext-redis"}) or any(
+        tok in corpus for tok in ("predis", "ext-redis", "phpredis")
+    )
+    docroot = "public" if has_public_index else "."
+    if not manifests and has_public_index:
+        manifests.append("public/index.php")
+    elif not manifests and has_root_index:
+        manifests.append("index.php")
+
+    return StackBlueprint(
+        language="php",
+        framework=framework,
+        needs_mysql=needs_mysql,
+        needs_postgres=needs_postgres,
+        needs_redis=needs_redis,
+        sql_init_files=discover_safe_sql_seeds(root),
+        app_port=DEFAULT_APP_PORT,
+        health_paths=["/health", "/healthz", "/"],
+        build_cmd=None,
+        run_cmd=["php", "-S", f"0.0.0.0:{DEFAULT_APP_PORT}", "-t", docroot],
+        image=DEFAULT_BASE_SANDBOX_IMAGE,
+        build_image=None,
+        app_env={"PORT": str(DEFAULT_APP_PORT)},
+        detected_manifests=manifests,
     )
 
 
@@ -3206,6 +3489,7 @@ def detect_stack_blueprint(
         _detect_go_blueprint,
         _detect_python_blueprint,
         _detect_node_blueprint,
+        _detect_php_blueprint,
     ):
         blueprint = detector(root)
         if blueprint is not None:
@@ -3490,7 +3774,7 @@ class ManagedLiveStack:
         mem_limit: str = "1g",
         pids_limit: int = 256,
         mysql_image: str = DEFAULT_MYSQL_IMAGE,
-        postgres_image: str = DEFAULT_POSTGRES_IMAGE,
+        postgres_image: str | None = None,
         redis_image: str = DEFAULT_REDIS_IMAGE,
         framework_truth: Any = None,
     ) -> None:
@@ -3513,7 +3797,8 @@ class ManagedLiveStack:
         self._mem_limit = mem_limit
         self._pids_limit = int(pids_limit)
         self._mysql_image = mysql_image
-        self._postgres_image = postgres_image
+        self._postgres_image_explicit = postgres_image is not None
+        self._postgres_image = postgres_image or DEFAULT_POSTGRES_IMAGE
         self._redis_image = redis_image
 
         extra_jvm, extra_rt_env, override_notes = _extract_framework_runtime_overrides(
@@ -3567,6 +3852,10 @@ class ManagedLiveStack:
 
     @property
     def base_url(self) -> str:
+        return f"http://app:{self._blueprint.app_port}"
+
+    @property
+    def app_internal_url(self) -> str:
         return f"http://app:{self._blueprint.app_port}"
 
     @property
@@ -3852,14 +4141,37 @@ class ManagedLiveStack:
         items: dict[str, bytes] = {}
         total = 0
         for idx, rel_path in enumerate(self._blueprint.sql_init_files, 1):
-            candidate = (root / rel_path).resolve(strict=True)
+            raw_rel = str(rel_path or "")
+            if not raw_rel or "\x00" in raw_rel or raw_rel.startswith(("/", "\\")):
+                continue
+            rel_obj = Path(raw_rel)
+            if rel_obj.is_absolute() or ".." in rel_obj.parts or ".." in PurePosixPath(raw_rel).parts:
+                continue
+            name_low = rel_obj.name.lower()
             if (
-                not candidate.is_relative_to(root)
-                or candidate.is_symlink()
-                or not candidate.is_file()
+                name_low in _IGNORED_UNTRUSTED_FILES
+                or "docker-compose" in name_low
+                or rel_obj.suffix.lower() != ".sql"
             ):
                 continue
+            if _has_symlink_component(root, rel_obj):
+                continue
+            raw_candidate = root / rel_obj
+            try:
+                st = os.lstat(raw_candidate)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_SQL_SEED_FILE_BYTES:
+                continue
+            try:
+                candidate = raw_candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                continue
             data = candidate.read_bytes()
+            if len(data) > _MAX_SQL_SEED_FILE_BYTES:
+                continue
             total += len(data)
             if total > _MAX_SQL_INIT_BYTES:
                 raise ValueError(f"SQL init scripts exceed {_MAX_SQL_INIT_BYTES} byte cap")
@@ -4070,11 +4382,17 @@ class ManagedLiveStack:
             init_vol = self._create_ephemeral_volume(client, "pg-init")
             volumes[init_vol.name] = {"bind": "/docker-entrypoint-initdb.d", "mode": "rw"}
 
-        pg_user = "70:70" if "alpine" in self._postgres_image.lower() else "999:999"
+        pg_image = (
+            self._postgres_image
+            if self._postgres_image_explicit
+            else resolve_local_postgres_image(client)
+        )
+        self._postgres_image = pg_image
+        pg_user = "70:70" if "alpine" in pg_image.lower() else "999:999"
         pg_c = self._create_hardened_container(
             client,
             role="postgres",
-            image=self._postgres_image,
+            image=pg_image,
             command=["postgres"],
             alias="postgres",
             mem_limit="512m",
@@ -5256,6 +5574,15 @@ class ManagedLiveStack:
             **self._runtime_env_overrides,
             **self._extra_env,
         }
+        if self._blueprint.needs_redis:
+            env.setdefault("REDIS_HOST", "redis")
+            env.setdefault("REDIS_PORT", "6379")
+        if self._blueprint.needs_mysql:
+            env.setdefault("MYSQL_HOST", "mysql")
+            env.setdefault("MYSQL_PORT", "3306")
+        if self._blueprint.needs_postgres:
+            env.setdefault("POSTGRES_HOST", "postgres")
+            env.setdefault("POSTGRES_PORT", "5432")
         volumes: dict[str, dict[str, str]] = {
             app_vol.name: {"bind": "/workspace", "mode": "rw"},
         }

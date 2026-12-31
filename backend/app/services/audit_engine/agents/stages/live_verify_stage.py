@@ -68,6 +68,7 @@ from . import (
     _LoopBoundSandboxProxy,
     _orch_attr,
     _project_repro_lessons_path,
+    _sanitize_ux_value,
 )
 
 logger = logging.getLogger("app.services.audit_engine.agents.orchestrator")
@@ -1203,6 +1204,97 @@ class LiveVerifyStageMixin:
                 if res.verdict in summary:
                     summary[res.verdict] += 1
 
+        async def _run_browser_live_verification_for_stack(
+            stack: Any,
+        ) -> bool:
+            network_name = getattr(stack, "network_name", None)
+            target_base_url = getattr(stack, "app_internal_url", None) or getattr(
+                stack, "base_url", None
+            )
+            if not network_name or not target_base_url:
+                return False
+            try:
+                from ...browser_live_verifier import (
+                    is_browser_sandbox_available,
+                    is_browser_verifiable_finding,
+                    run_browser_live_verification,
+                )
+            except ImportError:
+                return False
+            try:
+                available = bool(await asyncio.to_thread(is_browser_sandbox_available))
+            except Exception as exc:
+                await self._warn(redact_secrets(f"Browser sandbox check skipped: {exc}")[:240])
+                return False
+            if not available:
+                return False
+
+            confirmed_any = False
+            for cand in eligible:
+                if self.cancel.is_set() or cand.verification_tier == "tier_a_live_verified":
+                    continue
+                try:
+                    verifiable = bool(is_browser_verifiable_finding(cand))
+                except Exception:
+                    continue
+                if not verifiable:
+                    continue
+                await self._event(
+                    "progress",
+                    f"Browser live verification · {cand.finding_id}",
+                    finding_id=cand.finding_id,
+                    mode=live_cfg.mode,
+                )
+                try:
+                    proof = await asyncio.to_thread(
+                        run_browser_live_verification,
+                        cand,
+                        network_name=str(network_name),
+                        target_base_url=str(target_base_url),
+                        task_id=str(getattr(self.config, "task_id", "") or ""),
+                        run_id=str(getattr(self.config, "run_id", "") or ""),
+                        timeout_seconds=30,
+                    )
+                except Exception as exc:
+                    await self._warn(
+                        redact_secrets(
+                            f"Browser live verification failed for {cand.finding_id}: {exc}"
+                        )[:240]
+                    )
+                    continue
+                summary["browser_live_attempted"] = int(summary.get("browser_live_attempted") or 0) + 1
+                raw_proof = proof.to_dict() if hasattr(proof, "to_dict") else {}
+                safe_proof = (
+                    _sanitize_ux_value(dict(raw_proof), getattr(self, "root", None))
+                    if isinstance(raw_proof, Mapping)
+                    else {}
+                )
+                safe_summary = redact_secrets(str(getattr(proof, "evidence_summary", "") or ""))[:800]
+                artifact = (
+                    dict(cand.verification_artifact)
+                    if isinstance(cand.verification_artifact, dict)
+                    else {}
+                )
+                artifact["browser_live_proof"] = safe_proof
+                if safe_summary:
+                    artifact["evidence_summary"] = safe_summary
+                if getattr(proof, "confirmed", False):
+                    artifact["verification_mode"] = "browser_live_proof"
+                    artifact["is_verified"] = True
+                    cand.verification_tier = "tier_a_live_verified"
+                    cand.verification_status = "live_confirmed"
+                    probe_output = redact_secrets(str(getattr(proof, "probe_output", "") or ""))[:1600]
+                    if probe_output and not (cand.poc_output or "").strip():
+                        cand.poc_output = probe_output
+                    confirmed_any = True
+                    summary["browser_live_confirmed"] = (
+                        int(summary.get("browser_live_confirmed") or 0) + 1
+                    )
+                    summary["live_reproduced"] += 1
+                cand.verification_artifact = artifact
+                await _persist_candidate(cand)
+            return confirmed_any
+
         async def _verify_composite_chains_live(
             transport: Any,
             *,
@@ -1335,6 +1427,9 @@ class LiveVerifyStageMixin:
                     sessions=sessions,
                     direct_pass_by_id=direct_pass_by_id,
                 )
+                if await _run_browser_live_verification_for_stack(stack):
+                    refreshed_findings = (await self.board.to_snapshot()).get("findings") or {}
+                    self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
                 if hasattr(sessions, "to_public_dict"):
                     summary["sessions"] = sessions.to_public_dict()
                 await _verify_composite_chains_live(transport, sessions=sessions)

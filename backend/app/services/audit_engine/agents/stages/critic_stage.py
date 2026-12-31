@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from app.services.llm.types import FatalLLMError
+from app.utils.redaction import redact_secrets
 
 from ...audit_domain import normalize_audit_domain
 from ...blackboard import AuditBlackboard, CandidateFinding
@@ -47,12 +49,99 @@ from . import (
     _collect_related_candidates,
     _is_verification_complete,
     _orch_attr,
+    _sanitize_ux_value,
     _should_fast_path_verifier,
 )
 
 _MAX_ARBITRATIONS = 3
 
 _MAX_DUAL_CRITIC_ARBITRATIONS = 6
+
+_SANITIZER_CLAIM_RE = re.compile(
+    r"\b(?:sanitiz\w*|escap\w*|validat\w*|guard\w*|allowlist\w*|whitelist\w*|"
+    r"denylist\w*|blacklist\w*|blocklist\w*|filter\w*|regex|encod\w*|normaliz\w*|"
+    r"prepared\s+statement|parameteriz\w*|strip\w*|replace\w*)\b",
+    re.IGNORECASE,
+)
+_SANITIZER_CLAIM_ZH_RE = re.compile(
+    r"(?:过滤|转义|校验|白名单|黑名单|净化|正则|参数化|防注入|清洗)"
+)
+_EXT_TO_LANG: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".php": "php",
+    ".go": "go",
+    ".java": "java",
+}
+
+
+def _references_sanitizer_claim(finding: Mapping[str, Any]) -> bool:
+    texts: list[str] = [str(finding.get("critic_reasoning") or "")]
+    for item in finding.get("counter_evidence") or ():
+        if isinstance(item, Mapping):
+            texts.append(
+                " ".join(
+                    str(item.get(k) or "")
+                    for k in ("evidence", "reason", "detail", "summary", "explanation")
+                )
+            )
+        else:
+            texts.append(str(item or ""))
+    blob = "\n".join(texts)
+    return bool(_SANITIZER_CLAIM_RE.search(blob) or _SANITIZER_CLAIM_ZH_RE.search(blob))
+
+
+def _extract_sanitizer_proof_inputs(
+    finding: Mapping[str, Any],
+) -> tuple[str, str, str | None, str, str, int] | None:
+    snippet = str(finding.get("code_context") or "").strip()
+    if not snippet:
+        parts: list[str] = []
+        for step in finding.get("evidence_chain") or ():
+            if isinstance(step, Mapping) and step.get("code_snippet"):
+                parts.append(str(step["code_snippet"]))
+        snippet = "\n".join(parts).strip()
+    if not snippet:
+        return None
+    snippet = snippet[:4000]
+
+    file_path = str(finding.get("file_path") or "")
+    if not file_path:
+        chain = finding.get("evidence_chain") or ()
+        if chain and isinstance(chain[-1], Mapping):
+            file_path = str(chain[-1].get("file_path") or "")
+    suffix = PurePosixPath(file_path).suffix.lower() if file_path else ""
+    lang = _EXT_TO_LANG.get(suffix)
+    function_name = str(finding.get("symbol_name") or "")
+    line = int(finding.get("line_start") or 0)
+
+    hint = " ".join(
+        str(finding.get(k) or "") for k in ("cwe_id", "vulnerability_type", "title")
+    ).lower()
+    if "cwe-89" in hint or "sql" in hint:
+        sink_kind = "sqli"
+    elif "cwe-79" in hint or "xss" in hint:
+        sink_kind = "xss"
+    elif "cwe-78" in hint or "cmd" in hint or "command" in hint:
+        sink_kind = "cmdi"
+    elif "cwe-22" in hint or "path" in hint or "traversal" in hint:
+        sink_kind = "path_traversal"
+    elif "cwe-918" in hint or "ssrf" in hint:
+        sink_kind = "ssrf"
+    elif "cwe-94" in hint or "eval" in hint or "code injection" in hint:
+        sink_kind = "code_eval"
+    elif "cwe-502" in hint or "deserial" in hint:
+        sink_kind = "deserialization"
+    elif "cwe-611" in hint or "xxe" in hint:
+        sink_kind = "xxe"
+    else:
+        sink_kind = str(finding.get("vulnerability_type") or "generic").strip().lower() or "generic"
+    return snippet, sink_kind, lang, function_name, file_path, line
 
 class _ArbiterDecisionArgs(ToolArgs):
     decision: Literal["accept_override", "downgrade_override", "uphold_rejection"]
@@ -406,6 +495,7 @@ class CriticStageMixin:
                 else fallback_note
             )
             updated = (await self.board.add_finding(stored)).model_dump()
+            updated = await self._apply_sanitizer_proof(updated)
             # Concurrent Dual-Critic siblings share no temporal order in self.nodes, so mark
             # covered failed sibling(s) superseded here once the surviving/retry verdict lands.
             covered_nodes = (
@@ -517,6 +607,7 @@ class CriticStageMixin:
         stored.critic_reasoning = "\n".join(reasoning_parts)
 
         updated = (await self.board.add_finding(stored)).model_dump()
+        updated = await self._apply_sanitizer_proof(updated)
         escalated = False
         if (
             not consensus
@@ -693,6 +784,7 @@ class CriticStageMixin:
         post_snapshot = await self.board.to_snapshot()
         updated = post_snapshot["findings"].get(ids[0])
         if not verify and updated is not None:
+            updated = await self._apply_sanitizer_proof(updated)
             should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
             if should_arb:
                 updated = await self._arbitrate_finding(updated, support_reason)
@@ -863,6 +955,7 @@ class CriticStageMixin:
                 continue
             updated = post_snapshot["findings"].get(fid)
             if updated is not None:
+                updated = await self._apply_sanitizer_proof(updated)
                 should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
                 if should_arb:
                     updated = await self._arbitrate_finding(updated, support_reason)
@@ -1012,6 +1105,14 @@ class CriticStageMixin:
         reasoning_lc = str(finding.get("critic_reasoning") or "").lower()
         if "duplicate" in reasoning_lc:
             return False, ""
+        artifact = finding.get("verification_artifact")
+        if isinstance(artifact, Mapping):
+            proof = artifact.get("sanitizer_proof")
+            if isinstance(proof, Mapping) and str(proof.get("verdict") or "").lower() == "bypassable":
+                return (
+                    True,
+                    "Claimed sanitizer was proven concretely bypassable by deterministic sanitizer_bypass_prover",
+                )
         for chain_item in self.call_chains:
             if (
                 fpath == chain_item.sink_file
@@ -1224,6 +1325,111 @@ class CriticStageMixin:
             cand.poc_output = None
             self.finding_checkpoints.pop(("verifier", finding_id), None)
             return cand.model_dump()
+
+    async def _apply_sanitizer_proof(self, finding: dict[str, Any]) -> dict[str, Any]:
+        """Run deterministic sanitizer bypass proof when Critic cites a sanitizer/guard."""
+        fid = str(finding.get("finding_id") or "")
+        if not fid or not _references_sanitizer_claim(finding):
+            return finding
+        existing_art = finding.get("verification_artifact")
+        if isinstance(existing_art, Mapping) and isinstance(
+            existing_art.get("sanitizer_proof"), Mapping
+        ):
+            return finding
+        extracted = _extract_sanitizer_proof_inputs(finding)
+        if extracted is None:
+            return finding
+        snippet, sink_kind, lang, function_name, file_path, line = extracted
+        try:
+            from ...sanitizer_bypass_prover import prove_sanitizer_strength
+        except ImportError as exc:
+            await self._warn(f"Sanitizer bypass prover unavailable: {exc}")
+            return finding
+        try:
+            proof = await asyncio.wait_for(
+                asyncio.to_thread(
+                    prove_sanitizer_strength,
+                    snippet,
+                    sink_kind=sink_kind,
+                    lang=lang,
+                    function_name=function_name,
+                    file_path=file_path,
+                    line=line,
+                    allow_concrete_exec=True,
+                ),
+                timeout=10.0,
+            )
+        except Exception as exc:
+            await self._warn(
+                redact_secrets(f"Sanitizer bypass proof failed for {fid}: {exc}")[:240]
+            )
+            return finding
+
+        verdict = str(getattr(proof, "verdict", "") or "").strip().lower()
+        raw_proof = proof.to_dict() if hasattr(proof, "to_dict") else {"verdict": verdict}
+        safe_proof = (
+            _sanitize_ux_value(dict(raw_proof), getattr(self, "root", None))
+            if isinstance(raw_proof, Mapping)
+            else {"verdict": verdict}
+        )
+        stored = await self.board.get_finding(fid)
+        if stored is None:
+            return finding
+
+        artifact = (
+            dict(stored.verification_artifact)
+            if isinstance(stored.verification_artifact, dict)
+            else {}
+        )
+        artifact["sanitizer_proof"] = safe_proof
+        stored.verification_artifact = artifact
+
+        if verdict == "bypassable":
+            detail = redact_secrets(
+                str(
+                    safe_proof.get("reason")
+                    or safe_proof.get("summary")
+                    or safe_proof.get("witness")
+                    or safe_proof.get("bypass_payload")
+                    or "concretely bypassable"
+                )
+            )[:320]
+            note = (
+                f"[Sanitizer Proof: bypassable] Deterministic evidence: claimed sanitizer "
+                f"for {sink_kind} is concretely bypassable ({detail}); do NOT reject as a "
+                "false positive solely based on this guard."
+            )
+            base_reasoning = (stored.critic_reasoning or "").strip()
+            if "[Sanitizer Proof: bypassable]" not in base_reasoning:
+                stored.critic_reasoning = f"{base_reasoning}\n{note}" if base_reasoning else note
+        elif verdict == "sound":
+            detail = redact_secrets(
+                str(
+                    safe_proof.get("reason")
+                    or safe_proof.get("summary")
+                    or f"verified sound sanitizer for {sink_kind}"
+                )
+            )[:320]
+            already_present = any(
+                isinstance(item, Mapping)
+                and item.get("kind") == "sanitizer_proof"
+                and item.get("verdict") == "sound"
+                for item in stored.counter_evidence
+            )
+            if not already_present:
+                stored.counter_evidence.append(
+                    {
+                        "kind": "sanitizer_proof",
+                        "verdict": "sound",
+                        "file_path": file_path,
+                        "line_start": line,
+                        "evidence": f"[Sanitizer Proof: sound] {detail}",
+                        "proof": safe_proof,
+                    }
+                )
+
+        updated = await self.board.add_finding(stored)
+        return updated.model_dump()
 
     def _server_only_facts_for_prompt(
         self,

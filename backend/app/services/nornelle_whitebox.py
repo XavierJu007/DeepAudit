@@ -21,6 +21,7 @@ import time
 import uuid
 import zipfile
 from collections import OrderedDict, deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -209,6 +210,7 @@ class WhiteboxSnapshot:
     file_lines: dict[str, list[str]]
     sinks: dict[str, list[dict[str, Any]]]
     route_bindings: list[dict[str, Any]] = field(default_factory=list)
+    interproc_chains: list[dict[str, Any]] = field(default_factory=list)
     _workspace_roots: tuple[str, ...] = field(default_factory=tuple, repr=False)
 
 
@@ -612,6 +614,8 @@ def build_snapshot_from_directory(
         )
     route_bindings.sort(key=lambda r: (r["method"], r["path"], r["symbol_id"]))
 
+    interproc_chains = _collect_interproc_taint_hints(root, supergraph, roots)
+
     return WhiteboxSnapshot(
         project_id=project_id,
         workspace_fingerprint=fp,
@@ -620,8 +624,90 @@ def build_snapshot_from_directory(
         file_lines=file_lines,
         sinks=sinks,
         route_bindings=route_bindings,
+        interproc_chains=interproc_chains,
         _workspace_roots=roots,
     )
+
+
+def _normalize_interproc_chain_hint(
+    raw_chain: Mapping[str, Any],
+    roots: tuple[str, ...],
+) -> dict[str, Any]:
+    hops = raw_chain.get("hops") if isinstance(raw_chain.get("hops"), Sequence) else ()
+    hop_symbols: list[str] = []
+    files: list[str] = []
+    for raw_f in (
+        *(raw_chain.get("files") if isinstance(raw_chain.get("files"), Sequence) else ()),
+        raw_chain.get("source_file"),
+        raw_chain.get("entrypoint_file"),
+        raw_chain.get("sink_file"),
+        *(h.get("file_path") for h in hops if isinstance(h, Mapping)),
+    ):
+        rel = _to_repo_rel_posix(str(raw_f) if raw_f else "", roots)
+        if rel and rel not in files:
+            files.append(rel)
+    for raw_s in (
+        raw_chain.get("entrypoint_id"),
+        raw_chain.get("source_symbol"),
+        raw_chain.get("entrypoint_label"),
+        *(h.get("symbol_id") or h.get("symbol") for h in hops if isinstance(h, Mapping)),
+    ):
+        if raw_s:
+            sym = _scrub_text(str(raw_s).strip(), roots=roots, max_chars=256)
+            if sym and sym not in hop_symbols:
+                hop_symbols.append(sym)
+    sink_file = _to_repo_rel_posix(
+        str(raw_chain.get("sink_file") or (files[-1] if files else "")),
+        roots,
+    )
+    sink_line = int(raw_chain.get("sink_line") or 0)
+    sink_kind = _scrub_text(
+        str(raw_chain.get("sink_kind") or raw_chain.get("cwe_id") or raw_chain.get("pattern_id") or "taint"),
+        roots=roots,
+        max_chars=64,
+    )
+    severity = _scrub_text(str(raw_chain.get("severity") or "high").lower(), roots=roots, max_chars=32)
+    return {
+        "source_file": _to_repo_rel_posix(
+            str(raw_chain.get("source_file") or raw_chain.get("entrypoint_file") or (files[0] if files else "")),
+            roots,
+        ),
+        "sink_file": sink_file,
+        "sink_line": sink_line,
+        "sink_kind": sink_kind,
+        "severity": severity,
+        "files": files[:16],
+        "symbols": hop_symbols[:16],
+    }
+
+
+def _collect_interproc_taint_hints(
+    root: Path,
+    supergraph: CallSupergraph,
+    roots: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    try:
+        from app.services.audit_engine.interproc_taint import (
+            build_interprocedural_taint_report,
+        )
+    except ImportError:
+        return []
+    try:
+        report = build_interprocedural_taint_report(root, supergraph)
+    except Exception:
+        return []
+    if not isinstance(report, Mapping):
+        return []
+    hints: list[dict[str, Any]] = []
+    for raw_chain in (report.get("chains") or ())[:80]:
+        if not isinstance(raw_chain, Mapping):
+            continue
+        if raw_chain.get("sanitized") is True or raw_chain.get("is_sanitized") is True:
+            continue
+        hint = _normalize_interproc_chain_hint(raw_chain, roots)
+        if hint["sink_file"] or hint["symbols"]:
+            hints.append(hint)
+    return hints
 
 
 _PRESERVED_SOURCE_ROOTS = frozenset(
@@ -1469,6 +1555,60 @@ def compute_reverse_slice_from_snapshot(
         if len(sinks_out) >= _MAX_GUARDS:
             break
 
+    interproc_hints: list[str] = []
+    if snapshot.interproc_chains:
+        reachable_sids = set(callee_dists)
+        if handler_sid:
+            reachable_sids.add(handler_sid)
+        reachable_names = {
+            graph.symbols[sid].name
+            for sid in reachable_sids
+            if sid in graph.symbols and graph.symbols[sid].name
+        } | {
+            graph.symbols[sid].qualified_name
+            for sid in reachable_sids
+            if sid in graph.symbols and graph.symbols[sid].qualified_name
+        }
+        reachable_files = {
+            _to_repo_rel_posix(graph.symbols[sid].file_path, roots)
+            for sid in reachable_sids
+            if sid in graph.symbols
+        }
+        if not reachable_files and matched_route is not None:
+            m_fp = _to_repo_rel_posix(matched_route.get("file_path"), roots)
+            if m_fp:
+                reachable_files.add(m_fp)
+        for hint in snapshot.interproc_chains:
+            if len(sinks_out) >= _MAX_GUARDS:
+                break
+            hint_syms = set(hint.get("symbols") or ())
+            src_file = str(hint.get("source_file") or "")
+            hint_files = set(hint.get("files") or ())
+            sym_matched = bool(hint_syms & (reachable_sids | reachable_names))
+            if sym_matched:
+                matched = True
+            elif not hint_syms or not (hint_syms & set(graph.symbols)):
+                matched = bool(
+                    (src_file and src_file in reachable_files)
+                    or (not src_file and hint_files & reachable_files)
+                )
+            else:
+                matched = False
+            if not matched:
+                continue
+            sink_file = _to_repo_rel_posix(hint.get("sink_file"), roots)
+            sink_line = int(hint.get("sink_line") or 0)
+            sink_kind = str(hint.get("sink_kind") or "taint")
+            sev = str(hint.get("severity") or "")
+            label = f"interproc:{sink_kind}:{sink_file}:{sink_line}" if sink_file and sink_line > 0 else f"interproc:{sink_kind}"
+            if sev:
+                label = f"{label} ({sev})"
+            label = _scrub_text(label, roots=roots, max_chars=256)
+            if label and label not in seen_sink_labels:
+                seen_sink_labels.add(label)
+                sinks_out.append(label)
+                interproc_hints.append(label)
+
     nodes: list[dict[str, Any]] = []
     if handler_sid and handler_sid in graph.symbols:
         nodes.append(_make_slice_node(snapshot, handler_sid, "handler"))
@@ -1516,6 +1656,8 @@ def compute_reverse_slice_from_snapshot(
         parts.append(f"Guards ({len(guards_out)}): {', '.join(guards_out[:4])}.")
     if sinks_out:
         parts.append(f"Reachable sinks ({len(sinks_out)}): {', '.join(sinks_out[:4])}.")
+    if interproc_hints:
+        parts.append(f"Interproc taint hints ({len(interproc_hints)}): {', '.join(interproc_hints[:3])}.")
     if matched_params:
         parts.append(f"Matched params: {', '.join(sorted(matched_params)[:8])}.")
 
