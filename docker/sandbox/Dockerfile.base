@@ -34,7 +34,7 @@ RUN python -m venv "$VIRTUAL_ENV" \
     && python -m pip install --no-cache-dir --no-compile \
         ast-grep-cli==0.51.3 semgrep==1.187.0 bandit basedpyright==1.40.2 \
         pytest httpx requests pyjwt pycryptodome \
-        fastapi uvicorn flask starlette \
+        "opentelemetry-api==1.37.0" "fastapi<0.136" uvicorn flask starlette \
     && node_wheel="$(python -c 'from nodejs_wheel.executable import ROOT_DIR; print(ROOT_DIR)')" \
     && rm -rf "$node_wheel/bin" "$node_wheel/include" "$node_wheel/lib" "$node_wheel/share" \
     && mkdir "$node_wheel/bin" \
