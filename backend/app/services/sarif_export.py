@@ -157,6 +157,8 @@ _V31_PROOF_KEYS: tuple[str, ...] = (
     "native_crash_proof",
     "redos_proof",
     "browser_proof",
+    "fuzz_proof",
+    "topology_proof",
 )
 
 

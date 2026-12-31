@@ -37,8 +37,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from docker.errors import DockerException, NotFound
-from docker.types import Mount
+from docker.errors import DockerException, NotFound  # type: ignore[import-untyped]
+from docker.types import Mount  # type: ignore[import-untyped]
 
 from app.utils.redaction import redact_secrets
 

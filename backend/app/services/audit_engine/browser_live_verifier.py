@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from docker.errors import DockerException, ImageNotFound, NotFound
+from docker.errors import DockerException, ImageNotFound, NotFound  # type: ignore[import-untyped]
 
 from app.utils.redaction import redact_secrets
 

@@ -251,7 +251,7 @@ def _path_risk_score(
     return score
 
 
-def prioritize_repo_files[T](
+def prioritize_repo_files(  # noqa: UP047  # mypy targets Python 3.11 (PEP 695 requires 3.12+)
     files: Sequence[T] | Iterable[T],
     *,
     route_files: Iterable[str | Path] = (),

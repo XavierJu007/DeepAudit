@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from itertools import chain, islice
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Any
 
@@ -75,6 +76,33 @@ _STANDARD_EXTERNAL_HUNTER_ROLES = (
     "sink_family",
     "variant_expansion",
 )
+_MAX_SEMANTIC_CACHE_FILE_BYTES = 512 * 1024
+
+
+def _resolve_slice_semantic_cache_path() -> tuple[Path | None, bool]:
+    """Return ``(db_path_or_none, enabled)`` honoring env flag and pytest isolation."""
+    if os.getenv("SHADOWLENS_SLICE_SEMANTIC_CACHE", "1") == "0":
+        return None, False
+    explicit_path = os.getenv("SHADOWLENS_SLICE_CACHE_PATH", "").strip()
+    if explicit_path:
+        return Path(explicit_path), True
+    explicit_dir = os.getenv("SHADOWLENS_SLICE_CACHE_DIR", "").strip()
+    if explicit_dir:
+        return Path(explicit_dir) / "slice_semantic_cache.sqlite3", True
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None, False
+    return None, True
+
+
+def _extract_model_id(gateway: Any) -> str:
+    if gateway is None or not callable(getattr(gateway, "for_role", None)):
+        return ""
+    try:
+        llm = gateway.for_role(ModelRole.HUNTER)
+    except Exception:
+        return ""
+    cfg = getattr(llm, "config", None) or getattr(llm, "_config", None)
+    return str(getattr(cfg, "model", "") or getattr(cfg, "llm_model", "") or "").strip()
 
 
 class HunterStageMixin:
@@ -822,11 +850,216 @@ class HunterStageMixin:
                     return fallback
         return resolved
 
+    async def _init_slice_semantic_cache(self) -> tuple[Any | None, bool, bool]:
+        """Lazily open SliceSemanticCache when enabled; returns (cache, enabled, owned)."""
+        injected = getattr(self, "_slice_semantic_cache", None)
+        cache_path, enabled = _resolve_slice_semantic_cache_path()
+        if not enabled:
+            self._record_slice_semantic_cache_stats(None, enabled=False)
+            return None, False, False
+        if injected is not None:
+            self._record_slice_semantic_cache_stats(injected, enabled=True)
+            return injected, True, False
+        try:
+            from ...slice_semantic_cache import SliceSemanticCache
+        except ImportError:
+            self._record_slice_semantic_cache_stats(None, enabled=False)
+            return None, False, False
+        try:
+            cache = await asyncio.to_thread(SliceSemanticCache, db_path=cache_path)
+        except Exception as exc:
+            await self._warn(f"SliceSemanticCache unavailable; continuing without cache. {exc}")
+            self._record_slice_semantic_cache_stats(None, enabled=False)
+            return None, False, False
+        self._record_slice_semantic_cache_stats(cache, enabled=True)
+        return cache, True, True
+
+    def _record_slice_semantic_cache_stats(
+        self,
+        cache: Any | None,
+        *,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        if cache is None or not enabled:
+            stats: dict[str, Any] = {
+                "hits": 0,
+                "misses": 0,
+                "hit_ratio": 0.0,
+                "enabled": False,
+            }
+        else:
+            raw = cache.stats()
+            stats = {
+                "hits": int(raw.get("hits", 0)),
+                "misses": int(raw.get("misses", 0)),
+                "hit_ratio": float(raw.get("hit_ratio", 0.0)),
+                "enabled": True,
+            }
+        self.repo_stats["slice_semantic_cache"] = stats
+        return stats
+
+    def _build_slice_semantic_key(
+        self,
+        slice_: AuditSlice,
+        snapshot: Mapping[str, Any],
+        *,
+        model_id: str,
+        prompt_digest: str,
+    ) -> str | None:
+        root_dir = getattr(self, "root", None)
+        if root_dir is None or not slice_.target_files:
+            return None
+        try:
+            from ...slice_semantic_cache import compute_slice_semantic_key
+        except ImportError:
+            return None
+        resolved_root = Path(root_dir).resolve()
+        file_texts: dict[str, str] = {}
+        for raw_rel in slice_.target_files:
+            norm = str(raw_rel or "").replace("\\", "/").lstrip("./")
+            if not norm or norm.startswith("/") or ".." in PurePosixPath(norm).parts:
+                continue
+            cand = resolved_root / norm
+            try:
+                if cand.is_symlink():
+                    continue
+                resolved = cand.resolve(strict=True)
+                if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+                    continue
+                if resolved.stat().st_size > _MAX_SEMANTIC_CACHE_FILE_BYTES:
+                    continue
+                file_texts[norm] = resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+        if not file_texts:
+            return None
+        signals_map = snapshot.get("signals") if isinstance(snapshot, Mapping) else None
+        rule_tokens: list[str] = []
+        if isinstance(signals_map, Mapping):
+            for sid in slice_.signal_ids or ():
+                sig = signals_map.get(sid)
+                if isinstance(sig, Mapping):
+                    rule_tokens.append(
+                        f"{sig.get('rule_id') or ''}:{sig.get('cwe_id') or ''}:{sig.get('severity') or ''}"
+                    )
+        ruleset_digest = (
+            hashlib.sha256("\n".join(sorted(rule_tokens)).encode("utf-8")).hexdigest()[:16]
+            if rule_tokens
+            else ""
+        )
+        summaries = getattr(self, "compositional_summaries", None)
+        callee_parts: list[str] = []
+        if isinstance(summaries, Mapping):
+            target_set = set(file_texts)
+            for rec in summaries.values():
+                rec_file = str(getattr(rec, "file_path", "") or "").replace("\\", "/").lstrip("./")
+                if rec_file in target_set:
+                    callee_parts.append(
+                        f"{getattr(rec, 'symbol_key', '')}:{getattr(rec, 'callee_summary_sha256', '')}"
+                    )
+        callee_signatures = "\n".join(sorted(callee_parts))
+        return compute_slice_semantic_key(
+            slice_.target_files,
+            file_texts,
+            callee_signatures=callee_signatures,
+            ruleset_digest=ruleset_digest,
+            model_id=model_id,
+            prompt_digest=prompt_digest,
+        )
+
+    async def _try_reuse_slice_from_semantic_cache(
+        self,
+        cache: Any,
+        cache_key: str,
+        slice_: AuditSlice,
+    ) -> bool:
+        try:
+            cached = await asyncio.to_thread(cache.get, cache_key)
+        except Exception as exc:
+            await self._warn(f"SliceSemanticCache read skipped for {slice_.slice_id}: {exc}")
+            self._record_slice_semantic_cache_stats(cache, enabled=True)
+            return False
+        self._record_slice_semantic_cache_stats(cache, enabled=True)
+        if cached is None:
+            return False
+        validated: list[CandidateFinding] = []
+        for raw_item in cached:
+            if not isinstance(raw_item, Mapping):
+                return False
+            cand_dict = dict(raw_item)
+            cand_dict["slice_id"] = slice_.slice_id
+            cand_dict.setdefault("author_agent_id", "slice-semantic-cache")
+            art = (
+                dict(cand_dict.get("verification_artifact"))
+                if isinstance(cand_dict.get("verification_artifact"), Mapping)
+                else {}
+            )
+            art["slice_semantic_cache_hit"] = True
+            cand_dict["verification_artifact"] = art
+            try:
+                validated.append(CandidateFinding.model_validate(cand_dict))
+            except Exception:
+                return False
+        restored = 0
+        for cand in validated:
+            try:
+                await self.board.add_finding(cand)
+                restored += 1
+            except ValueError:
+                continue
+        slice_.status = "completed"
+        slice_.assigned_agent_id = "slice-semantic-cache"
+        slice_.findings_count = restored
+        slice_.duration_ms = 0
+        await self.board.add_slice(slice_)
+        await self._event(
+            "slice_update",
+            slice_.title,
+            **slice_.model_dump(),
+            semantic_cache_hit=True,
+        )
+        if self.coverage_ledger is not None:
+            for rel_path in slice_.target_files:
+                self.coverage_ledger.mark_analyzed(rel_path)
+        return True
+
+    async def _store_slice_to_semantic_cache(
+        self,
+        cache: Any,
+        cache_key: str,
+        slice_: AuditSlice,
+    ) -> None:
+        if (
+            slice_.status != "completed"
+            or self.cancel.is_set()
+            or self.budget_limited
+        ):
+            return
+        try:
+            live = await self.board.to_snapshot()
+            slice_findings = [
+                dict(f)
+                for f in (live.get("findings") or {}).values()
+                if isinstance(f, Mapping) and f.get("slice_id") == slice_.slice_id
+            ]
+            await asyncio.to_thread(
+                cache.put,
+                cache_key,
+                slice_findings,
+                metadata={"slice_type": slice_.slice_type},
+            )
+            self._record_slice_semantic_cache_stats(cache, enabled=True)
+        except Exception as exc:
+            await self._warn(f"SliceSemanticCache write skipped for {slice_.slice_id}: {exc}")
+
     async def _hunters(self, *, streaming: bool | None = None):
         snapshot = await self.board.to_snapshot()
         is_quick = self.config.audit_profile == "quick"
         streaming = self._streaming_active if streaming is None else streaming
         self._streaming_active = streaming
+        semantic_cache, semantic_cache_enabled, owns_semantic_cache = (
+            await self._init_slice_semantic_cache()
+        )
 
         critic_queue: asyncio.Queue[list[dict] | None] = asyncio.Queue()
         verifier_queue: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -1040,6 +1273,30 @@ class HunterStageMixin:
             if tracker is not None:
                 tracker.record_slice_tier(selected_tier)
                 self.repo_stats["kv_cache_telemetry"] = tracker.to_dict()
+            resume_ckpt = self.slice_checkpoints.get(slice_.slice_id)
+            sem_key: str | None = None
+            if (
+                semantic_cache is not None
+                and semantic_cache_enabled
+                and resume_ckpt is None
+                and not getattr(self.config, "force_full_reaudit", False)
+            ):
+                prompt_digest = hashlib.sha256(
+                    resolved.content.encode("utf-8", errors="replace")
+                ).hexdigest()[:16]
+                model_id = _extract_model_id(hunter_gateway)
+                sem_key = await asyncio.to_thread(
+                    self._build_slice_semantic_key,
+                    slice_,
+                    snapshot,
+                    model_id=model_id,
+                    prompt_digest=prompt_digest,
+                )
+                if sem_key is not None and await self._try_reuse_slice_from_semantic_cache(
+                    semantic_cache, sem_key, slice_
+                ):
+                    await self._record_slice_to_memory(slice_)
+                    return
             await self._agent(
                 ModelRole.HUNTER,
                 slice_.title,
@@ -1049,7 +1306,7 @@ class HunterStageMixin:
                 slice_=slice_,
                 iterations=hunter_iters,
                 max_extension_iterations=ext_iters,
-                resume_checkpoint=self.slice_checkpoints.get(slice_.slice_id),
+                resume_checkpoint=resume_ckpt,
                 is_external_prompt=resolved.is_external,
                 gateway_override=hunter_gateway,
             )
@@ -1078,6 +1335,8 @@ class HunterStageMixin:
                     is_external_prompt=resolved.is_external,
                     gateway_override=default_hunter_gw,
                 )
+            if semantic_cache is not None and sem_key is not None:
+                await self._store_slice_to_semantic_cache(semantic_cache, sem_key, slice_)
             if slice_.status == "completed" and self.coverage_ledger is not None:
                 for rel_path in slice_.target_files:
                     self.coverage_ledger.mark_analyzed(rel_path)
@@ -1234,6 +1493,13 @@ class HunterStageMixin:
                 await asyncio.gather(*verifier_tasks)
                 verifier_tasks = []
         finally:
+            if semantic_cache is not None and semantic_cache_enabled:
+                self._record_slice_semantic_cache_stats(semantic_cache, enabled=True)
+                if owns_semantic_cache:
+                    try:
+                        await asyncio.to_thread(semantic_cache.close)
+                    except Exception:
+                        pass
             for t in [*critic_tasks, *verifier_tasks]:
                 t.cancel()
             if critic_tasks or verifier_tasks:

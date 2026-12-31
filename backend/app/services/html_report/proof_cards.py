@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -216,6 +217,95 @@ def _extract_native_proof(raw: Mapping[str, Any], key: str) -> dict[str, Any]:
     }
 
 
+def _extract_fuzz_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
+    data = _hr_attr("_extract_proof_mapping", _extract_proof_mapping)(raw, "fuzz_proof")
+    if not data:
+        return {}
+    redact = _hr_attr("safe_redact", safe_redact)
+    raw_min = data.get("minimized_len")
+    minimized_len = (
+        raw_min
+        if isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 0
+        else None
+    )
+    raw_exec = data.get("executions")
+    executions = (
+        raw_exec
+        if isinstance(raw_exec, int) and not isinstance(raw_exec, bool) and raw_exec >= 0
+        else 0
+    )
+    raw_edges = data.get("coverage_edges")
+    coverage_edges = (
+        raw_edges
+        if isinstance(raw_edges, int) and not isinstance(raw_edges, bool) and raw_edges >= 0
+        else 0
+    )
+    raw_elapsed = data.get("elapsed_ms")
+    elapsed_ms = (
+        float(raw_elapsed)
+        if isinstance(raw_elapsed, int | float) and not isinstance(raw_elapsed, bool)
+        else 0.0
+    )
+    return {
+        "verified": bool(data.get("verified") is True),
+        "engine": redact(data.get("engine") or ""),
+        "sanitizer": redact(data.get("sanitizer") or ""),
+        "error_type": redact(data.get("error_type") or ""),
+        "crash_input_preview": redact(data.get("crash_input_preview") or ""),
+        "minimized_len": minimized_len,
+        "executions": executions,
+        "coverage_edges": coverage_edges,
+        "elapsed_ms": elapsed_ms,
+        "error": redact(data.get("error") or ""),
+    }
+
+
+def _extract_topology_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
+    data = _hr_attr("_extract_proof_mapping", _extract_proof_mapping)(raw, "topology_proof")
+    if not data:
+        return {}
+    redact = _hr_attr("safe_redact", safe_redact)
+    raw_services = data.get("services_started")
+    services: list[str] = []
+    if isinstance(raw_services, Sequence) and not isinstance(raw_services, (str, bytes)):
+        for svc in raw_services[:16]:
+            clean = redact(svc).strip()
+            if clean:
+                services.append(clean)
+    raw_obs = data.get("observations")
+    observations = (
+        [redact(obs) for obs in raw_obs[:8] if obs is not None]
+        if isinstance(raw_obs, Sequence) and not isinstance(raw_obs, (str, bytes))
+        else []
+    )
+    raw_evidence = data.get("evidence")
+    evidence_text = ""
+    if isinstance(raw_evidence, Mapping) and raw_evidence:
+        safe_ev = {
+            redact(k): redact(v)
+            for k, v in list(raw_evidence.items())[:12]
+        }
+        evidence_text = json.dumps(safe_ev, ensure_ascii=False, sort_keys=True)
+    elif raw_evidence not in (None, "", [], {}):
+        evidence_text = redact(raw_evidence)
+    raw_elapsed = data.get("elapsed_ms")
+    elapsed_ms = (
+        float(raw_elapsed)
+        if isinstance(raw_elapsed, int | float) and not isinstance(raw_elapsed, bool)
+        else 0.0
+    )
+    return {
+        "verified": bool(data.get("verified") is True),
+        "scenario": redact(data.get("scenario") or ""),
+        "services_started": services,
+        "network_isolated": bool(data.get("network_isolated", True)),
+        "evidence": evidence_text,
+        "observations": observations,
+        "elapsed_ms": elapsed_ms,
+        "error": redact(data.get("error") or ""),
+    }
+
+
 def _extract_regression_summary(
     task: Mapping[str, Any], stats: Mapping[str, Any]
 ) -> dict[str, int] | None:
@@ -404,6 +494,8 @@ def _normalize_finding_record(
     symbolic_proof = _hr_attr('_extract_symbolic_proof', _extract_symbolic_proof)(raw)
     native_crash_proof = _hr_attr('_extract_native_proof', _extract_native_proof)(raw, "native_crash_proof")
     redos_proof = _hr_attr('_extract_native_proof', _extract_native_proof)(raw, "redos_proof")
+    fuzz_proof = _hr_attr("_extract_fuzz_proof", _extract_fuzz_proof)(raw)
+    topology_proof = _hr_attr("_extract_topology_proof", _extract_topology_proof)(raw)
 
     verification_sources: list[str] = []
     norm_tier = verification_tier.strip().lower() if verification_tier else "unverified"
@@ -420,6 +512,10 @@ def _normalize_finding_record(
         verification_sources.append("native_verified")
     if redos_proof.get("verified") or (redos_proof.get("timing_curve") or {}).get("catastrophic"):
         verification_sources.append("redos_verified")
+    if fuzz_proof.get("verified"):
+        verification_sources.append("fuzz_verified")
+    if topology_proof.get("verified"):
+        verification_sources.append("topology_verified")
     if patch_status == "patch_verified":
         verification_sources.append("patch_verified")
     if (
@@ -428,6 +524,8 @@ def _normalize_finding_record(
         and not browser_live_proof.get("active")
         and not oast_proof.get("verified")
         and not native_crash_proof.get("verified")
+        and not fuzz_proof.get("verified")
+        and not topology_proof.get("verified")
         and "unverified" not in verification_sources
     ):
         verification_sources.append("unverified")
@@ -474,6 +572,8 @@ def _normalize_finding_record(
         "symbolic_proof": symbolic_proof,
         "native_crash_proof": native_crash_proof,
         "redos_proof": redos_proof,
+        "fuzz_proof": fuzz_proof,
+        "topology_proof": topology_proof,
     }
 
 
@@ -589,6 +689,22 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
         meta_tokens.append(
             f'<span class="meta-tok pill-badge {"pill-redos" if (redos_p["verified"] or tc.get("catastrophic")) else "pill-sanitizer-inconclusive"} mono">'
             f"{_hr_attr('_esc', _esc)(r_lbl)}</span>"
+        )
+    fuzz_p = item.get("fuzz_proof") or {}
+    if fuzz_p:
+        fuzz_lbl = f"FUZZ · {fuzz_p['engine']}" if fuzz_p.get("engine") else "FUZZ"
+        if fuzz_p.get("error_type"):
+            fuzz_lbl = f"{fuzz_lbl} · {fuzz_p['error_type']}"
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge {"pill-native" if fuzz_p["verified"] else "pill-sanitizer-inconclusive"} mono">'
+            f"{_hr_attr('_esc', _esc)(fuzz_lbl)}</span>"
+        )
+    topo_p = item.get("topology_proof") or {}
+    if topo_p:
+        topo_lbl = f"TOPO · {topo_p['scenario']}" if topo_p.get("scenario") else "TOPO"
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge {"pill-oast-verified" if topo_p["verified"] else "pill-sanitizer-inconclusive"} mono">'
+            f"{_hr_attr('_esc', _esc)(topo_lbl)}</span>"
         )
 
     actions: list[str] = []
@@ -813,6 +929,72 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
             f'<span>Elapsed: <code class="mono">{redos_p["elapsed_ms"]:.1f}ms</code></span>'
             f'</div>'
             f"{spark_svg}</div>"
+        )
+    if fuzz_p:
+        esc = _hr_attr("_esc", _esc)
+        min_len_txt = str(fuzz_p["minimized_len"]) if fuzz_p.get("minimized_len") is not None else "—"
+        crash_html = (
+            f'<div class="proof-sub"><strong>Crash Input Preview:</strong> '
+            f'<pre class="code-block"><code>{esc(fuzz_p["crash_input_preview"])}</code></pre></div>'
+            if fuzz_p.get("crash_input_preview")
+            else ""
+        )
+        fuzz_err_html = (
+            f'<p class="muted-note">{esc(fuzz_p["error"])}</p>'
+            if fuzz_p.get("error")
+            else ""
+        )
+        body_parts.append(
+            f'<div class="proof-card proof-fuzz">'
+            f'<div class="proof-card-head"><strong>Coverage-Guided Fuzz Proof</strong>'
+            f'<span class="pill-badge {"pill-native" if fuzz_p["verified"] else "pill-sanitizer-inconclusive"} mono">'
+            f'{esc(fuzz_p.get("engine") or "fuzzer")}</span></div>'
+            f'<div class="proof-kv">'
+            f'<span>Engine: <code class="mono">{esc(fuzz_p.get("engine") or "—")}</code></span>'
+            f'<span>Sanitizer: <code class="mono">{esc(fuzz_p.get("sanitizer") or "—")}</code></span>'
+            f'<span>Error Type: <code class="mono">{esc(fuzz_p.get("error_type") or "—")}</code></span>'
+            f'<span>Minimized Len: <code class="mono">{esc(min_len_txt)}</code></span>'
+            f'<span>Executions: <code class="mono">{fuzz_p.get("executions", 0)}</code></span>'
+            f'<span>Coverage Edges: <code class="mono">{fuzz_p.get("coverage_edges", 0)}</code></span>'
+            f'</div>'
+            f"{crash_html}{fuzz_err_html}</div>"
+        )
+    if topo_p:
+        esc = _hr_attr("_esc", _esc)
+        iso_badge = (
+            '<span class="pill-badge pill-sanitizer-sound mono">Network Isolated</span>'
+            if topo_p.get("network_isolated")
+            else '<span class="pill-badge pill-sanitizer-bypass mono">Not Isolated</span>'
+        )
+        services_txt = ", ".join(topo_p.get("services_started") or ()) or "—"
+        ev_html = (
+            f'<div class="proof-sub"><strong>Evidence:</strong> '
+            f'<pre class="code-block"><code>{esc(topo_p["evidence"])}</code></pre></div>'
+            if topo_p.get("evidence")
+            else ""
+        )
+        obs_html = (
+            '<ul class="ev-list">'
+            + "".join(f"<li>{esc(o)}</li>" for o in topo_p.get("observations") or ())
+            + "</ul>"
+            if topo_p.get("observations")
+            else ""
+        )
+        topo_err_html = (
+            f'<p class="muted-note">{esc(topo_p["error"])}</p>'
+            if topo_p.get("error")
+            else ""
+        )
+        body_parts.append(
+            f'<div class="proof-card proof-topology">'
+            f'<div class="proof-card-head"><strong>Microservice Topology Proof</strong>'
+            f"{iso_badge}</div>"
+            f'<div class="proof-kv">'
+            f'<span>Scenario: <code class="mono">{esc(topo_p.get("scenario") or "—")}</code></span>'
+            f'<span>Services Started: <code class="mono">{esc(services_txt)}</code></span>'
+            f'<span>Network Isolated: <code class="mono">{"true" if topo_p.get("network_isolated") else "false"}</code></span>'
+            f'</div>'
+            f"{ev_html}{obs_html}{topo_err_html}</div>"
         )
     if sp_verdict and (sp.get("reasoning") or sp.get("surviving_payloads")):
         sp_lines: list[str] = []

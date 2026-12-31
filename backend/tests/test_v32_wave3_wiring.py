@@ -1,0 +1,607 @@
+"""End-to-end wiring tests for ShadowLens v32.0 Wave 3A stage and deliverable integrations."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app.services.audit_engine import artifact_auditor, coverage_fuzzer
+from app.services.audit_engine.agents.stages.hunter_stage import (
+    HunterStageMixin,
+    _resolve_slice_semantic_cache_path,
+)
+from app.services.audit_engine.agents.stages.live_verify_stage import (
+    run_coverage_fuzz_verification_for_finding,
+    run_topology_verification_for_finding,
+)
+from app.services.audit_engine.agents.stages.phase0_recon import Phase0ReconMixin
+from app.services.audit_engine.blackboard import AuditBlackboard, AuditSlice, CandidateFinding
+from app.services.audit_engine.sandbox import microservice_topology
+from app.services.audit_engine.sandbox.microservice_topology import (
+    ServiceNodeSpec,
+    TopologyProofResult,
+)
+from app.services.html_report_generator import (
+    HTML_REPORT_CSP,
+    generate_interactive_html_report,
+)
+from app.services.nornelle_whitebox import enrich_verifypack_payload
+from app.services.sarif_export import export_task_sarif
+
+_FAKE_SECRET = "sk-ant-api03-TESTSECRETVALUE1234567890"
+
+
+class _Phase0Stub(Phase0ReconMixin):
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.repo_stats: dict[str, Any] = {}
+        self.warnings: list[str] = []
+
+    async def _warn(self, message: str) -> None:
+        self.warnings.append(message)
+
+
+class _HunterStub(HunterStageMixin):
+    def __init__(self, root: Path, task_dir: Path, board: AuditBlackboard, slice_: AuditSlice) -> None:
+        self.root = root
+        self.task_dir = task_dir
+        self.board = board
+        self.slices = [slice_]
+        self.repo_stats: dict[str, Any] = {"indexed_files": 1}
+        self.warnings: list[str] = []
+        self.events: list[tuple[str, str, dict[str, Any]]] = []
+        self.agent_calls = 0
+        self.config = SimpleNamespace(
+            audit_profile="standard",
+            enable_verifier=False,
+            max_concurrency=1,
+            force_full_reaudit=False,
+            role_models=None,
+            target_vulnerabilities=None,
+            output_language="en",
+            max_hunter_iterations=None,
+            audit_temperature=0.0,
+        )
+        self.audit_domain = "security"
+        self.cancel = asyncio.Event()
+        self.budget_limited = False
+        self.gateway = SimpleNamespace(fatal_error=None)
+        self.slots = asyncio.Semaphore(1)
+        self._streaming_active = False
+        self._streaming_critic_locks: dict[str, asyncio.Lock] = {}
+        self.coverage_ledger = None
+        self.call_supergraph = None
+        self.call_chains: list[Any] = []
+        self.compositional_summaries: dict[str, Any] = {}
+        self.slice_checkpoints: dict[str, Any] = {}
+        self.on_checkpoint = None
+        self._checkpoint_warning_count = 0
+        self.shared_context_prefix = ""
+        self.recon_model = None
+        self.framework_truth = None
+        self.steering_directives: list[Any] = []
+        self.external_pack = SimpleNamespace(
+            resolve_prompt=lambda _key, base: SimpleNamespace(content=base, is_external=False)
+        )
+        self.index = SimpleNamespace(file_paths=lambda: list(slice_.target_files))
+
+    async def _warn(self, message: str) -> None:
+        self.warnings.append(message)
+
+    async def _event(self, kind: str, message: str, **payload: Any) -> None:
+        self.events.append((kind, message, payload))
+
+    async def _save_orchestrator_checkpoint(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _save_slice_state(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _try_reuse_slice_from_memory(self, _slice: AuditSlice) -> bool:
+        return False
+
+    async def _record_slice_to_memory(self, _slice: AuditSlice) -> None:
+        return None
+
+    def _localize_prompt(self, text: str) -> str:
+        return text
+
+    def _prompt_template_meta(self) -> None:
+        return None
+
+    def _norm_rel_path(self, raw: Any) -> str:
+        return str(raw or "").replace("\\", "/").lstrip("./")
+
+    def _gateway_for_adaptive_role(self, *_args: Any, **_kwargs: Any) -> Any:
+        llm = SimpleNamespace(config=SimpleNamespace(model="test-model-v32"))
+        return SimpleNamespace(for_role=lambda _role: llm)
+
+    async def _agent(self, _role: Any, _name: str, _sys: str, _task: Any, **kwargs: Any) -> None:
+        self.agent_calls += 1
+        slice_: AuditSlice = kwargs["slice_"]
+        cand = CandidateFinding(
+            finding_id=f"f-{slice_.slice_id}",
+            slice_id=slice_.slice_id,
+            author_agent_id="hunter-test",
+            title="SQL Injection in handler",
+            vulnerability_type="sqli",
+            cwe_id="CWE-89",
+            severity="high",
+            file_path="app/handler.py",
+            line_start=4,
+            line_end=5,
+            summary="Untrusted input concatenated into SQL.",
+        )
+        await self.board.add_finding(cand)
+        slice_.status = "completed"
+        slice_.findings_count = 1
+        await self.board.add_slice(slice_)
+
+
+def _make_finding(**overrides: Any) -> CandidateFinding:
+    base: dict[str, Any] = {
+        "finding_id": "f-w3-1",
+        "slice_id": "slice-1",
+        "author_agent_id": "hunter-1",
+        "title": "Test finding",
+        "vulnerability_type": "sqli",
+        "cwe_id": "CWE-89",
+        "severity": "high",
+        "file_path": "app/query.py",
+        "line_start": 10,
+        "line_end": 12,
+        "summary": "Dynamic SQL string construction.",
+        "verification_tier": "unverified",
+        "verification_status": "pending",
+    }
+    base.update(overrides)
+    return CandidateFinding(**base)
+
+
+@pytest.mark.asyncio
+async def test_phase0_artifact_audit_skips_empty_and_attaches_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    (empty_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    stub_empty = _Phase0Stub(empty_dir)
+    await stub_empty._run_artifact_audit()
+    assert "artifact_audit" not in stub_empty.repo_stats
+    assert stub_empty.warnings == []
+
+    art_dir = tmp_path / "with_dockerfile"
+    art_dir.mkdir()
+    (art_dir / "Dockerfile").write_text(
+        "FROM python:latest\nUSER root\nRUN curl -fsSL https://example.com/install.sh | sh\n",
+        encoding="utf-8",
+    )
+    stub_art = _Phase0Stub(art_dir)
+    await stub_art._run_artifact_audit()
+    audit = stub_art.repo_stats.get("artifact_audit")
+    assert isinstance(audit, dict)
+    assert audit["summary"]["artifacts_scanned"] >= 1
+    assert audit["summary"]["findings_count"] >= 1
+    assert audit["artifacts_scanned"] == ["Dockerfile"]
+    assert len(audit["findings"]) == audit["summary"]["findings_count"]
+
+    def _boom(_root: Path) -> dict[str, Any]:
+        raise RuntimeError("artifact parser failed")
+
+    monkeypatch.setattr(artifact_auditor, "audit_compiled_artifacts", _boom)
+    stub_err = _Phase0Stub(art_dir)
+    await stub_err._run_artifact_audit()
+    assert "artifact_audit" not in stub_err.repo_stats
+    assert len(stub_err.warnings) == 1
+    assert "Artifact audit skipped" in stub_err.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_hunter_slice_semantic_cache_isolation_and_hit_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default under pytest without explicit cache dir/path stays isolated (disabled).
+    monkeypatch.delenv("SHADOWLENS_SLICE_CACHE_DIR", raising=False)
+    monkeypatch.delenv("SHADOWLENS_SLICE_CACHE_PATH", raising=False)
+    monkeypatch.delenv("SHADOWLENS_SLICE_SEMANTIC_CACHE", raising=False)
+    assert _resolve_slice_semantic_cache_path() == (None, False)
+
+    # Explicit disable overrides cache dir.
+    cache_dir = tmp_path / "sem_cache"
+    monkeypatch.setenv("SHADOWLENS_SLICE_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("SHADOWLENS_SLICE_SEMANTIC_CACHE", "0")
+    assert _resolve_slice_semantic_cache_path() == (None, False)
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    handler = repo / "app" / "handler.py"
+    handler.write_text(
+        "def run_query(user_input):\n"
+        "    return 'SELECT * FROM users WHERE name=' + user_input\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("SHADOWLENS_SLICE_SEMANTIC_CACHE", "1")
+    monkeypatch.setenv("SHADOWLENS_SLICE_CACHE_DIR", str(cache_dir))
+
+    slice_1 = AuditSlice(
+        slice_id="s-1",
+        slice_type="entrypoint_module",
+        title="Handler slice",
+        priority="P1",
+        target_files=["app/handler.py"],
+        entry_points=["run_query"],
+    )
+    board_1 = AuditBlackboard("task1", tmp_path / "task1")
+    await board_1.add_slice(slice_1)
+    stub_1 = _HunterStub(repo, tmp_path / "task1", board_1, slice_1)
+    await stub_1._hunters(streaming=False)
+    assert stub_1.agent_calls == 1
+    assert stub_1.repo_stats["slice_semantic_cache"] == {
+        "hits": 0,
+        "misses": 1,
+        "hit_ratio": 0.0,
+        "enabled": True,
+    }
+    assert (cache_dir / "slice_semantic_cache.sqlite3").exists()
+
+    # Comment/whitespace-only change should still hit the semantic cache in a fresh task!
+    handler.write_text(
+        "# harmless comment added\n"
+        "def run_query(user_input):   \n"
+        "    return 'SELECT * FROM users WHERE name=' + user_input\n",
+        encoding="utf-8",
+    )
+    slice_2 = AuditSlice(
+        slice_id="s-2",
+        slice_type="entrypoint_module",
+        title="Handler slice",
+        priority="P1",
+        target_files=["app/handler.py"],
+        entry_points=["run_query"],
+    )
+    board_2 = AuditBlackboard("task2", tmp_path / "task2")
+    await board_2.add_slice(slice_2)
+    stub_2 = _HunterStub(repo, tmp_path / "task2", board_2, slice_2)
+    await stub_2._hunters(streaming=False)
+    assert stub_2.agent_calls == 0
+    assert slice_2.status == "completed"
+    assert slice_2.findings_count == 1
+    assert stub_2.repo_stats["slice_semantic_cache"] == {
+        "hits": 1,
+        "misses": 0,
+        "hit_ratio": 1.0,
+        "enabled": True,
+    }
+    snap_2 = await board_2.to_snapshot()
+    reused_findings = list(snap_2["findings"].values())
+    assert len(reused_findings) == 1
+    assert reused_findings[0]["slice_id"] == "s-2"
+    assert reused_findings[0]["verification_artifact"]["slice_semantic_cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_live_verify_coverage_fuzz_python_and_c_promotion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real isolated Python grammar fuzzer triggering a sink violation.
+    py_finding = _make_finding(
+        finding_id="f-pyfuzz",
+        vulnerability_type="sqli",
+        file_path="app/search.py",
+        verification_artifact={
+            "fuzz_python_source": (
+                "def search(q):\n"
+                "    import sqlite3\n"
+                "    conn = sqlite3.connect(':memory:')\n"
+                "    conn.execute('SELECT * FROM items WHERE name = ' + str(q))\n"
+            ),
+            "fuzz_target_func": "search",
+            "fuzz_sink_kind": "sqli",
+        },
+    )
+    py_proof = await run_coverage_fuzz_verification_for_finding(
+        py_finding,
+        use_docker=False,
+        max_iters=40,
+        timeout_s=5.0,
+    )
+    assert py_proof is not None
+    assert py_proof["verified"] is True
+    assert py_proof["engine"] == "python_grammar"
+    assert py_finding.verification_tier == "tier_a_live_verified"
+    assert py_finding.verification_status == "live_confirmed"
+    assert py_finding.verification_artifact is not None
+    assert py_finding.verification_artifact["fuzz_proof"]["verified"] is True
+
+    # C/C++ libFuzzer path synthesizes harness and promotes verified hit.
+    captured: dict[str, Any] = {}
+
+    def _fake_libfuzzer(harness_source: str, **kwargs: Any) -> coverage_fuzzer.FuzzProofResult:
+        captured["harness"] = harness_source
+        captured["kwargs"] = kwargs
+        return coverage_fuzzer.FuzzProofResult(
+            verified=True,
+            tier="tier_a_live_verified",
+            engine="libfuzzer",
+            sanitizer="asan",
+            error_type="heap-buffer-overflow",
+            crash_input_preview="AAAA",
+            minimized_len=4,
+            executions=1234,
+            coverage_edges=42,
+        )
+
+    monkeypatch.setattr(coverage_fuzzer, "run_libfuzzer_c_cpp", _fake_libfuzzer)
+    c_finding = _make_finding(
+        finding_id="f-cfuzz",
+        vulnerability_type="buffer_overflow",
+        cwe_id="CWE-787",
+        file_path="src/parser.c",
+        verification_artifact={
+            "native_harness": "int parse(const uint8_t *data, size_t len) { return len > 0; }\n"
+        },
+    )
+    c_proof = await run_coverage_fuzz_verification_for_finding(c_finding, use_docker=True)
+    assert c_proof is not None
+    assert c_proof["verified"] is True
+    assert "LLVMFuzzerTestOneInput" in captured["harness"]
+    assert c_finding.verification_tier == "tier_a_live_verified"
+    assert c_finding.verification_artifact is not None
+    assert c_finding.verification_artifact["fuzz_proof"]["sanitizer"] == "asan"
+
+    # Unsupported extension cleanly returns None.
+    md_finding = _make_finding(finding_id="f-md", file_path="README.md")
+    assert await run_coverage_fuzz_verification_for_finding(md_finding, use_docker=False) is None
+
+
+@pytest.mark.asyncio
+async def test_live_verify_topology_scenarios_and_non_fatal_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def _make_fake(scenario_name: str, *, verified: bool = True):
+        def _fn(topo: Any, **kwargs: Any) -> TopologyProofResult:
+            calls.append(scenario_name)
+            return TopologyProofResult(
+                verified=verified,
+                tier="tier_a_live_verified" if verified else "not_verified",
+                scenario=scenario_name,
+                services_started=["gateway", "backend"],
+                evidence={"marker": "hit", "kwargs_keys": sorted(kwargs)},
+                observations=[f"Verified {scenario_name}"],
+                network_isolated=True,
+                elapsed_ms=55.0,
+            )
+
+        return _fn
+
+    monkeypatch.setattr(
+        microservice_topology,
+        "verify_concurrent_toctou_race",
+        _make_fake("concurrent_toctou_race"),
+    )
+    monkeypatch.setattr(
+        microservice_topology,
+        "verify_cross_service_ssrf",
+        _make_fake("cross_service_ssrf"),
+    )
+    monkeypatch.setattr(
+        microservice_topology,
+        "verify_second_order_db_worker_chain",
+        _make_fake("second_order_db_worker"),
+    )
+
+    dummy_topo = object()
+    for scen, kw in (
+        ("concurrent_toctou_race", {"target_service": "backend", "path": "/redeem"}),
+        (
+            "cross_service_ssrf",
+            {
+                "gateway_service": "gateway",
+                "request_path": "/fetch",
+                "target_param": "url",
+                "internal_url": "http://backend:8080/secret",
+                "canary_marker": "SECRET",
+            },
+        ),
+        (
+            "second_order_db_worker",
+            {
+                "ingest_service": "gateway",
+                "ingest_path": "/submit",
+                "ingest_body": {"x": 1},
+                "trigger_service": "backend",
+                "trigger_path": "/run",
+                "expected_marker": "PWNED",
+            },
+        ),
+    ):
+        cand = _make_finding(
+            finding_id=f"f-{scen}",
+            verification_artifact={"topology_spec": {"scenario": scen, "kwargs": kw}},
+        )
+        proof = await run_topology_verification_for_finding(cand, topology=dummy_topo)
+        assert proof is not None
+        assert proof["verified"] is True
+        assert proof["scenario"] == scen
+        assert cand.verification_tier == "tier_a_live_verified"
+        assert cand.verification_status == "live_confirmed"
+
+    assert calls == [
+        "concurrent_toctou_race",
+        "cross_service_ssrf",
+        "second_order_db_worker",
+    ]
+
+    # When no topology is passed and no nodes exist, returns None cleanly.
+    no_spec = _make_finding(finding_id="f-nospec")
+    assert await run_topology_verification_for_finding(no_spec, topology=dummy_topo) is None
+
+    # ManagedMicroserviceTopology context manager path + non-fatal error handling.
+    class _DummyManagedTopo:
+        def __init__(self, nodes: Any, **_kw: Any) -> None:
+            self.nodes = nodes
+
+        def __enter__(self) -> _DummyManagedTopo:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    monkeypatch.setattr(microservice_topology, "ManagedMicroserviceTopology", _DummyManagedTopo)
+    node = ServiceNodeSpec(name="backend", role="backend")
+    cand_managed = _make_finding(finding_id="f-managed")
+    managed_proof = await run_topology_verification_for_finding(
+        cand_managed,
+        nodes=[node],
+        scenario="toctou",
+        scenario_kwargs={"target_service": "backend", "path": "/claim"},
+    )
+    assert managed_proof is not None and managed_proof["verified"] is True
+
+    def _boom(*_a: Any, **_kw: Any) -> TopologyProofResult:
+        raise RuntimeError("docker unavailable")
+
+    monkeypatch.setattr(microservice_topology, "verify_cross_service_ssrf", _boom)
+    cand_err = _make_finding(finding_id="f-err")
+    assert (
+        await run_topology_verification_for_finding(
+            cand_err,
+            topology=dummy_topo,
+            scenario="cross_service_ssrf",
+            scenario_kwargs={},
+        )
+        is None
+    )
+
+
+def test_nornelle_sarif_and_html_report_propagate_v32_proofs_with_csp_escaping(
+    tmp_path: Path,
+) -> None:
+    xss_preview = "<script>alert('fuzz')</script>"
+    xss_evidence = '<img src=x onerror="alert(1)">'
+    fuzz_proof = {
+        "verified": True,
+        "engine": "libfuzzer",
+        "sanitizer": "asan",
+        "error_type": "heap-buffer-overflow<b>",
+        "crash_input_preview": f"{xss_preview} key={_FAKE_SECRET}",
+        "minimized_len": 12,
+        "executions": 9876,
+        "coverage_edges": 144,
+        "elapsed_ms": 420.5,
+    }
+    topology_proof = {
+        "verified": True,
+        "scenario": "cross_service_ssrf<svg>",
+        "services_started": ["gateway", "backend<script>"],
+        "network_isolated": True,
+        "evidence": {"preview": f"{xss_evidence} token={_FAKE_SECRET}", "status": 200},
+        "observations": ["Internal canary echoed"],
+        "elapsed_ms": 310.0,
+    }
+    artifact_audit = {
+        "summary": {"artifacts_scanned": 2, "findings_count": 1},
+        "findings": [{"rule_id": "DOCKER-001", "note": f"/workspace/Dockerfile {_FAKE_SECRET}"}],
+    }
+
+    finding_dict: dict[str, Any] = {
+        "id": "f-v32-1",
+        "title": "Cross-service parser overflow & SSRF",
+        "severity": "critical",
+        "issue_domain": "security",
+        "vulnerability_type": "ssrf",
+        "cwe_id": "CWE-918",
+        "file_path": "src/parser.c",
+        "line_start": 40,
+        "line_end": 45,
+        "verification_tier": "tier_a_live_verified",
+        "verification_artifact": {
+            "fuzz_proof": fuzz_proof,
+            "topology_proof": topology_proof,
+            "artifact_audit": artifact_audit,
+        },
+    }
+
+    # 1. Nornelle v29 VerifyPack additive compatibility + redaction.
+    base_pack = {"verifypack_id": "vp-29", "status": "confirmed"}
+    enriched = enrich_verifypack_payload(finding_dict, base_pack)
+    assert enriched["verifypack_id"] == "vp-29"
+    assert enriched["status"] == "confirmed"
+    assert enriched["fuzz_proof"]["engine"] == "libfuzzer"
+    assert enriched["topology_proof"]["scenario"] == "cross_service_ssrf<svg>"
+    assert enriched["artifact_audit"]["summary"]["artifacts_scanned"] == 2
+    assert _FAKE_SECRET not in str(enriched)
+    assert "/workspace/" not in str(enriched)
+
+    # 2. SARIF export includes redacted fuzz_proof & topology_proof in properties.
+    plain_finding = {
+        "id": "f-plain",
+        "title": "Plain finding",
+        "severity": "low",
+        "issue_domain": "security",
+        "vulnerability_type": "info",
+        "file_path": "app/plain.py",
+        "line_start": 1,
+    }
+    sarif = export_task_sarif({"id": "t-v32"}, [finding_dict, plain_finding], kind="agent")
+    results = sarif["runs"][0]["results"]
+    props_with = results[0]["properties"]
+    assert props_with["fuzz_proof"]["engine"] == "libfuzzer"
+    assert props_with["topology_proof"]["network_isolated"] is True
+    assert _FAKE_SECRET not in str(sarif)
+    props_plain = results[1]["properties"]
+    assert "fuzz_proof" not in props_plain
+    assert "topology_proof" not in props_plain
+
+    # 3. HTML report renders Strict-CSP escaped cards and passes node --check.
+    html = generate_interactive_html_report(
+        {"id": "t-v32", "status": "completed", "repo_stats": {}},
+        [finding_dict],
+        locale="en",
+    )
+    assert HTML_REPORT_CSP in html
+    assert "proof-fuzz" in html
+    assert "proof-topology" in html
+    assert "libfuzzer" in html
+    assert "heap-buffer-overflow&lt;b&gt;" in html
+    assert "9876" in html
+    assert "144" in html
+    assert "cross_service_ssrf&lt;svg&gt;" in html
+    assert "backend&lt;script&gt;" in html
+    assert "Network Isolated" in html
+    assert xss_preview not in html
+    assert xss_evidence not in html
+    assert _FAKE_SECRET not in html
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        scripts = re.findall(
+            r"<script(?:\s+[^>]*)?>(.*?)</script>",
+            html,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        js_scripts = [s for s in scripts if s.strip() and not s.strip().startswith("{")]
+        assert js_scripts, "Expected inline JS script block in HTML report"
+        for idx, code in enumerate(js_scripts):
+            tmp_js = tmp_path / f"sl_v32_report_check_{idx}.js"
+            tmp_js.write_text(code, encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, "--check", str(tmp_js)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"node --check failed: {proc.stderr}"

@@ -426,6 +426,7 @@ class Phase0ReconMixin:
                 audit_domain=self.audit_domain,
             )
             await self._run_wave14b_analyzers(raw_route_matrix, phase0_result=phase0)
+            await self._run_artifact_audit()
             await self._hydrate_project_security_memory()
             await self._refresh_call_chains_and_summaries(
                 allow_llm_summaries=not self.baseline_completed
@@ -634,6 +635,42 @@ class Phase0ReconMixin:
 
         # 5. Interprocedural cross-function taint analysis (best-effort, off the event loop).
         await self._run_interproc_taint_analysis()
+
+    async def _run_artifact_audit(self) -> None:
+        """Lazily scan compiled artifacts and Dockerfiles (non-fatal, skipped when empty)."""
+        try:
+            from ...artifact_auditor import audit_compiled_artifacts
+        except ImportError:
+            return
+        try:
+            report = await asyncio.to_thread(audit_compiled_artifacts, self.root)
+        except Exception as exc:
+            await self._warn(f"Artifact audit skipped: {exc}")
+            return
+        if not isinstance(report, Mapping):
+            return
+        summary = dict(report.get("summary") or {}) if isinstance(report.get("summary"), Mapping) else {}
+        raw_findings = [dict(item) for item in (report.get("findings") or ()) if isinstance(item, Mapping)]
+        artifacts_scanned = list(report.get("artifacts_scanned") or ())
+        if int(summary.get("artifacts_scanned") or 0) == 0 and not raw_findings:
+            return
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+        raw_findings.sort(
+            key=lambda item: (
+                -sev_rank.get(str(item.get("severity") or "").lower(), 0),
+                str(item.get("artifact_path") or ""),
+                int(item.get("line_start") or 0),
+                str(item.get("rule_id") or ""),
+            )
+        )
+        self.repo_stats["artifact_audit"] = _sanitize_ux_value(
+            {
+                "summary": summary,
+                "artifacts_scanned": artifacts_scanned[:50],
+                "findings": raw_findings[:40],
+            },
+            self.root,
+        )
 
     async def _run_interproc_taint_analysis(self) -> None:
         self._interproc_taint_chains: list[dict[str, Any]] = []

@@ -182,7 +182,7 @@ class AccessPath:
 
 
 def _node_text(node: Node | None) -> str:
-    if node is None:
+    if node is None or node.text is None:
         return ""
     return node.text.decode("utf-8", errors="replace")
 

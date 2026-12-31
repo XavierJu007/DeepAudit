@@ -777,7 +777,15 @@ def enrich_verifypack_payload(
     """Additively attach redacted v31 proof fields without altering v29 keys or statuses."""
     payload: dict[str, Any] = dict(base_payload) if isinstance(base_payload, Mapping) else {}
 
-    for proof_key in ("oast_proof", "symbolic_proof", "native_crash_proof", "redos_proof"):
+    for proof_key in (
+        "oast_proof",
+        "symbolic_proof",
+        "native_crash_proof",
+        "redos_proof",
+        "fuzz_proof",
+        "topology_proof",
+        "artifact_audit",
+    ):
         if proof_key in payload and payload[proof_key] is not None:
             continue
         raw_proof = _extract_v31_field(finding, proof_key)

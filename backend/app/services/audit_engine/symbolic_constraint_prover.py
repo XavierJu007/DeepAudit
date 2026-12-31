@@ -654,7 +654,7 @@ def _node_allows_char(node: tuple[Any, ...], ch: str, ignorecase: bool) -> bool:
         return False
     if tag == "lit":
         lit = node[1]
-        return ch.lower() == lit.lower() if ignorecase else ch == lit
+        return bool(ch.lower() == lit.lower() if ignorecase else ch == lit)
     if tag == "dot":
         return True if node[1] else ch != "\n"
     if tag == "class":

@@ -493,14 +493,14 @@ def compute_slice_semantic_key(
         _hash_token(hasher, field_name, field_value)
 
     for rel_path in sorted_targets:
-        content = file_texts.get(rel_path)
-        if content is None:
-            content = lookup.get(rel_path)
-        if content is None:
+        file_content: str | None = file_texts.get(rel_path)
+        if file_content is None:
+            file_content = lookup.get(rel_path)
+        if file_content is None:
             _hash_token(hasher, "missing", rel_path)
         else:
             _hash_token(hasher, "file", rel_path)
-            _hash_token(hasher, "digest", normalize_source_digest(rel_path, content))
+            _hash_token(hasher, "digest", normalize_source_digest(rel_path, file_content))
 
     return hasher.hexdigest()
 

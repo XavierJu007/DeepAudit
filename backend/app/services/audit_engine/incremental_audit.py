@@ -366,7 +366,7 @@ async def persist_regression_snapshot(
         "persisted": list(diff_result.get("persisted") or ()),
         "reopened": list(diff_result.get("reopened") or ()),
     }
-    snapshot = AuditRegressionSnapshot(
+    snapshot = AuditRegressionSnapshot(  # type: ignore[call-arg]  # @as_declarative() model without SQLAlchemy mypy plugin
         project_id=str(project_id),
         base_task_id=str(base_task_id),
         target_task_id=str(target_task_id),
