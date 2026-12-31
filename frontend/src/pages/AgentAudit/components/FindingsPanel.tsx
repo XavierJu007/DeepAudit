@@ -50,7 +50,9 @@ import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
 import {
+  extractPatchSummary,
   isStaticVerificationTemplate,
+  patchStatusMeta,
   resolveConfirmationState,
   VerificationPacketCard,
 } from "./VerificationPacketCard";
@@ -1251,6 +1253,8 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         const isSecurityDomain = itemDomain === "security";
         const domainMeta = domainIndicatorMeta(itemDomain);
         const confState = legacy ? "rejected_fp" : resolveConfirmationState(item);
+        const patchSummary = isSecurityDomain ? extractPatchSummary(item) : null;
+        const patchMeta = patchSummary ? patchStatusMeta(patchSummary.patch_status, translate) : null;
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
           <div className="flex w-full items-start gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
             <div className="min-w-0 flex-1 space-y-1.5">
@@ -1293,6 +1297,28 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                   </span>
                 )}
                 <GroundingPill status={item.grounding_status} />
+                {patchSummary && patchMeta && (
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span
+                      data-finding-patch-status={patchSummary.patch_status}
+                      className={cn(
+                        "inline-flex items-center gap-1 border border-border/70 px-1.5 py-0.5 text-[11px] font-medium",
+                        patchMeta.toneClass,
+                      )}
+                    >
+                      <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", patchMeta.dotClass)} />
+                      {patchMeta.label}
+                    </span>
+                    {patchSummary.repaired && (
+                      <span
+                        data-finding-patch-repaired="true"
+                        className="inline-flex items-center border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary"
+                      >
+                        {translate("agent:patchAutoRepaired")}
+                      </span>
+                    )}
+                  </span>
+                )}
                 {item.historical_review && (
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />

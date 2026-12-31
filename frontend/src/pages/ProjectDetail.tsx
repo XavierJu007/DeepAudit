@@ -54,6 +54,7 @@ import { ProjectIssuesTab } from "@/pages/project-detail/components/ProjectIssue
 import { RouteMatrixTab } from "@/pages/project-detail/components/RouteMatrixTab";
 import { AutomationTab } from "@/pages/project-detail/components/AutomationTab";
 import { GovernancePanel } from "@/pages/project-detail/components/GovernancePanel";
+import { TriageMemoryPanel } from "@/components/audit/TriageMemoryPanel";
 import { ReachableScaPanel } from "@/pages/project-detail/components/ReachableScaPanel";
 import { TestProfilesSection } from "@/pages/project-detail/components/TestProfilesSection";
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
@@ -1110,6 +1111,9 @@ export default function ProjectDetail() {
 
         <TabsContent value="governance" className="data-[state=active]:flex flex-col gap-6 mt-6">
           <GovernancePanel projectId={project.id} canTriage={caps.can_triage} />
+          <div className="border-t border-border/60 pt-6">
+            <TriageMemoryPanel projectId={project.id} canDelete={caps.can_edit} />
+          </div>
         </TabsContent>
 
         <TabsContent value="reachable-sca" className="data-[state=active]:flex flex-col gap-6 mt-6">

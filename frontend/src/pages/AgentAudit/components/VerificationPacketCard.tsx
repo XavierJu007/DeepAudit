@@ -175,7 +175,71 @@ export function resolveConfirmationState(
     : "needs_review";
 }
 
-function patchStatusMeta(
+export interface ResolvedPatchSummary {
+  finding_id: string;
+  patch_status: string;
+  before_exploit_succeeded: boolean | null;
+  after_exploit_blocked: boolean | null;
+  tests_passed: boolean | null;
+  duration_ms: number | null;
+  summary_excerpt: string;
+  language: string | null;
+  repaired: boolean;
+}
+
+export function extractPatchSummary(
+  finding: Partial<Pick<AgentFinding, "id" | "finding_metadata">>,
+): ResolvedPatchSummary | null {
+  const meta =
+    finding.finding_metadata && typeof finding.finding_metadata === "object"
+      ? (finding.finding_metadata as Record<string, unknown>)
+      : null;
+  if (!meta) return null;
+
+  const rawPv =
+    meta.patch_verification && typeof meta.patch_verification === "object"
+      ? (meta.patch_verification as Record<string, unknown>)
+      : null;
+
+  const statusRaw = rawPv?.patch_status ?? meta.patch_status;
+  const patchStatus = typeof statusRaw === "string" ? statusRaw.trim() : "";
+  if (!patchStatus) return null;
+
+  const toBoolOrNull = (val: unknown): boolean | null =>
+    typeof val === "boolean" ? val : null;
+  const durationRaw = rawPv?.duration_ms ?? meta.patch_duration_ms;
+  const durationMs =
+    typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : null;
+  const summaryRaw = rawPv?.summary_excerpt ?? meta.patch_summary ?? meta.summary_excerpt;
+  const summaryExcerpt = typeof summaryRaw === "string" ? summaryRaw.trim() : "";
+  const langRaw = rawPv?.language ?? meta.patch_language;
+  const language = typeof langRaw === "string" && langRaw.trim() ? langRaw.trim() : null;
+  const repaired = Boolean(
+    rawPv?.repaired === true ||
+      rawPv?.patch_repaired === true ||
+      meta.patch_repaired === true ||
+      meta.repaired === true,
+  );
+  const fidRaw = rawPv?.finding_id ?? finding.id;
+
+  return {
+    finding_id: typeof fidRaw === "string" ? fidRaw : "",
+    patch_status: patchStatus,
+    before_exploit_succeeded: toBoolOrNull(
+      rawPv?.before_exploit_succeeded ?? meta.before_exploit_succeeded,
+    ),
+    after_exploit_blocked: toBoolOrNull(
+      rawPv?.after_exploit_blocked ?? meta.after_exploit_blocked,
+    ),
+    tests_passed: toBoolOrNull(rawPv?.tests_passed ?? meta.tests_passed),
+    duration_ms: durationMs,
+    summary_excerpt: summaryExcerpt,
+    language,
+    repaired,
+  };
+}
+
+export function patchStatusMeta(
   status: string,
   translate: (key: string) => string,
 ): { label: string; toneClass: string; dotClass: string } {
@@ -1164,10 +1228,27 @@ export function VerificationPacketCard({
     liveOverride && liveOverride.id === finding.id ? liveOverride : finding;
 
   const confirmationState = resolveConfirmationState(effectiveFinding);
-  const patchOutcome =
+  const patchInfo: ResolvedPatchSummary | null =
     patchOutcomeOverride && patchOutcomeOverride.finding_id === effectiveFinding.id
-      ? patchOutcomeOverride
-      : (effectiveFinding.finding_metadata?.patch_verification ?? null);
+      ? {
+          finding_id: patchOutcomeOverride.finding_id,
+          patch_status: patchOutcomeOverride.patch_status,
+          before_exploit_succeeded: patchOutcomeOverride.before_exploit_succeeded ?? null,
+          after_exploit_blocked: patchOutcomeOverride.after_exploit_blocked ?? null,
+          tests_passed: patchOutcomeOverride.tests_passed ?? null,
+          duration_ms:
+            typeof patchOutcomeOverride.duration_ms === "number" &&
+            Number.isFinite(patchOutcomeOverride.duration_ms)
+              ? patchOutcomeOverride.duration_ms
+              : null,
+          summary_excerpt: patchOutcomeOverride.summary_excerpt ?? "",
+          language: patchOutcomeOverride.language ?? null,
+          repaired: Boolean(
+            (patchOutcomeOverride as unknown as Record<string, unknown>).repaired === true ||
+              (patchOutcomeOverride as unknown as Record<string, unknown>).patch_repaired === true,
+          ),
+        }
+      : extractPatchSummary(effectiveFinding);
 
   const isLiveVerified = isLiveBlindVerifiedFinding(effectiveFinding);
   const isUnreproducible = isUnreproducibleFinding(effectiveFinding);
@@ -1176,6 +1257,43 @@ export function VerificationPacketCard({
   const isStatic = isStaticVerificationTemplate(effectiveFinding);
   const isSandbox = isSandboxExecutedFinding(effectiveFinding);
   const artifact = effectiveFinding.verification_artifact ?? null;
+  const artifactRecord =
+    artifact && typeof artifact === "object"
+      ? (artifact as unknown as Record<string, unknown>)
+      : null;
+  const rawSharedProof =
+    artifactRecord?.shared_live_proof &&
+    typeof artifactRecord.shared_live_proof === "object" &&
+    !Array.isArray(artifactRecord.shared_live_proof)
+      ? (artifactRecord.shared_live_proof as Record<string, unknown>)
+      : null;
+  const sharedProofMethod =
+    typeof rawSharedProof?.method === "string" && rawSharedProof.method.trim()
+      ? rawSharedProof.method.trim().toUpperCase()
+      : null;
+  const sharedProofUrl =
+    typeof rawSharedProof?.url === "string" && rawSharedProof.url.trim()
+      ? rawSharedProof.url.trim()
+      : null;
+  const sharedProofStatus =
+    typeof rawSharedProof?.status_code === "number" && Number.isFinite(rawSharedProof.status_code)
+      ? rawSharedProof.status_code
+      : undefined;
+  const sharedProofExcerpt =
+    typeof rawSharedProof?.response_excerpt === "string" && rawSharedProof.response_excerpt.trim()
+      ? rawSharedProof.response_excerpt.trim()
+      : null;
+  const burpRequest =
+    typeof artifactRecord?.burp_request === "string" && artifactRecord.burp_request.trim()
+      ? artifactRecord.burp_request
+      : null;
+  const burpResponse =
+    typeof artifactRecord?.burp_response === "string" && artifactRecord.burp_response.trim()
+      ? artifactRecord.burp_response
+      : sharedProofExcerpt;
+  const hasLiveProofBlock = Boolean(
+    isLiveVerified && (rawSharedProof || burpRequest || burpResponse),
+  );
   const blindRepro = effectiveFinding.blind_repro ?? null;
   const effectiveConfiguredRoles = normalizeConfiguredRoles(
     configuredRoles ?? blindRepro?.configured_roles,
@@ -1216,8 +1334,9 @@ export function VerificationPacketCard({
       expectedObservation ||
       visibleSandboxOutput ||
       artifact ||
+      hasLiveProofBlock ||
       blindRepro ||
-      patchOutcome ||
+      patchInfo ||
       showCardConfiguredRoles ||
       (!legacy && confirmationState !== "rejected_fp") ||
       isLiveVerified ||
@@ -1393,7 +1512,7 @@ export function VerificationPacketCard({
 
         {/* One-click copy action toolbar */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {curlCommand && (
+          {curlCommand && !hasLiveProofBlock && (
             <Button
               type="button"
               size="sm"
@@ -1461,8 +1580,127 @@ export function VerificationPacketCard({
         </div>
       )}
 
+      {/* tier_a_live_verified HTTP proof block with one-click curl copy & collapsible Burp Repeater */}
+      {hasLiveProofBlock && (
+        <div
+          data-live-http-proof=""
+          className="space-y-2 border-l-2 border-success/70 bg-success/5 px-3 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+              <span className="font-semibold text-success">
+                {translate("agent:liveHttpProofHeading")}
+              </span>
+              {sharedProofMethod && (
+                <span className="font-mono text-[11px] font-semibold text-foreground">
+                  {sharedProofMethod}
+                </span>
+              )}
+              {sharedProofUrl && (
+                <span className="min-w-0 break-all font-mono text-[11px] text-foreground/90">
+                  {sharedProofUrl}
+                </span>
+              )}
+              {sharedProofStatus !== undefined && (
+                <span
+                  data-live-proof-status={sharedProofStatus}
+                  className={cn(
+                    "font-mono text-[11px] font-semibold tabular-nums",
+                    statusTone(sharedProofStatus, null),
+                  )}
+                >
+                  HTTP {sharedProofStatus}
+                </span>
+              )}
+            </div>
+            {curlCommand && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1.5 border-success/40 bg-background/60 px-2 text-xs hover:border-success/70"
+                onClick={() => void handleCopy("curl", curlCommand, "agent:copiedCurl")}
+              >
+                {copiedKey === "curl" ? (
+                  <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Copy className="size-3" />
+                )}
+                {translate("agent:copyCurl")}
+              </Button>
+            )}
+          </div>
+
+          {(burpRequest || burpResponse) && (
+            <details data-burp-repeater="" className="border-t border-success/25 pt-2">
+              <summary className="w-fit cursor-pointer font-mono text-xs font-medium text-primary hover:underline">
+                {translate("agent:burpRepeaterToggle")}
+              </summary>
+              <div className="mt-2 grid gap-2.5 md:grid-cols-2">
+                {burpRequest && (
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                        {translate("agent:burpRepeaterRequestLabel")}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 gap-1 px-1.5 text-[11px]"
+                        onClick={() =>
+                          void handleCopy("burp_request", burpRequest, "agent:copiedBurpRequest")
+                        }
+                      >
+                        {copiedKey === "burp_request" ? (
+                          <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="size-3" />
+                        )}
+                        {translate("agent:burpRepeaterCopyRequest")}
+                      </Button>
+                    </div>
+                    <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded border border-border/70 bg-card p-2 font-mono text-[11px] text-foreground">
+                      {burpRequest}
+                    </pre>
+                  </div>
+                )}
+                {burpResponse && (
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                        {translate("agent:burpRepeaterResponseLabel")}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 gap-1 px-1.5 text-[11px]"
+                        onClick={() =>
+                          void handleCopy("burp_response", burpResponse, "agent:copiedBurpResponse")
+                        }
+                      >
+                        {copiedKey === "burp_response" ? (
+                          <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="size-3" />
+                        )}
+                        {translate("agent:burpRepeaterCopyResponse")}
+                      </Button>
+                    </div>
+                    <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded border border-border/70 bg-card p-2 font-mono text-[11px] text-foreground">
+                      {burpResponse}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+
       {/* Request template block with curl / Burp HTTP tab switcher */}
-      {activeTemplateCode && (
+      {activeTemplateCode && !(hasLiveProofBlock && resolvedTab === "curl" && !httpRaw) && (
         <div className="space-y-1.5">
           {hasBothHttpFormats ? (
             <div
@@ -1583,9 +1821,9 @@ export function VerificationPacketCard({
         />
       )}
 
-      {/* v14 Automated Sandbox Patch Verification strip */}
-      {patchOutcome && (() => {
-        const meta = patchStatusMeta(patchOutcome.patch_status, translate);
+      {/* v14/v28 Automated Sandbox Red+Blue Patch Verification strip */}
+      {patchInfo && (() => {
+        const meta = patchStatusMeta(patchInfo.patch_status, translate);
         const boolText = (val: boolean | null | undefined) =>
           val == null
             ? "—"
@@ -1594,31 +1832,44 @@ export function VerificationPacketCard({
               : translate("agent:patchNo");
         return (
           <div
-            data-patch-status={patchOutcome.patch_status}
+            data-patch-status={patchInfo.patch_status}
             className="space-y-1 border-t border-border/60 pt-2.5 text-xs"
           >
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-              <span className={cn("inline-flex items-center gap-1.5 font-medium", meta.toneClass)}>
-                <span aria-hidden="true" className={cn("size-1.5 rounded-full", meta.dotClass)} />
-                {meta.label}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  data-patch-badge={patchInfo.patch_status}
+                  className={cn("inline-flex items-center gap-1.5 font-medium", meta.toneClass)}
+                >
+                  <span aria-hidden="true" className={cn("size-1.5 rounded-full", meta.dotClass)} />
+                  {meta.label}
+                </span>
+                {patchInfo.repaired && (
+                  <span
+                    data-patch-repaired="true"
+                    className="inline-flex items-center gap-1 border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary"
+                  >
+                    {translate("agent:patchAutoRepaired")}
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
                 <span>
-                  {translate("agent:patchBeforeExploit")}: {boolText(patchOutcome.before_exploit_succeeded)}
+                  {translate("agent:patchBeforeExploit")}: {boolText(patchInfo.before_exploit_succeeded)}
                 </span>
                 <span>
-                  {translate("agent:patchAfterBlocked")}: {boolText(patchOutcome.after_exploit_blocked)}
+                  {translate("agent:patchAfterBlocked")}: {boolText(patchInfo.after_exploit_blocked)}
                 </span>
                 <span>
-                  {translate("agent:patchTestsPassed")}: {boolText(patchOutcome.tests_passed)}
+                  {translate("agent:patchTestsPassed")}: {boolText(patchInfo.tests_passed)}
                 </span>
-                {patchOutcome.language && <span>{patchOutcome.language}</span>}
-                <span>{patchOutcome.duration_ms} ms</span>
+                {patchInfo.language && <span>{patchInfo.language}</span>}
+                {patchInfo.duration_ms !== null && <span>{patchInfo.duration_ms} ms</span>}
               </div>
             </div>
-            {patchOutcome.summary_excerpt && (
+            {patchInfo.summary_excerpt && (
               <p className="break-words text-[11px] text-muted-foreground">
-                {patchOutcome.summary_excerpt}
+                {patchInfo.summary_excerpt}
               </p>
             )}
           </div>

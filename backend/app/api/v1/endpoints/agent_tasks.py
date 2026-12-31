@@ -2171,14 +2171,22 @@ async def update_agent_finding(
             if clean_triage_note is not None
             else _clean_triage_text(note or "", max_len=2000)
         )
-        await asyncio.to_thread(
-            ProjectSecurityMemory().record_triage_feedback,
-            project_id,
-            _finding_row_to_dict(finding),
-            triage_verdict,
-            triage_reason=clean_triage_reason or "",
-            note=mem_note,
-        )
+        try:
+            await asyncio.to_thread(
+                ProjectSecurityMemory().record_triage_feedback,
+                project_id,
+                _finding_row_to_dict(finding),
+                triage_verdict,
+                triage_reason=clean_triage_reason or "",
+                note=mem_note,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Non-fatal triage memory write failure for project %s finding %s: %s",
+                project_id,
+                finding.id,
+                redact_secrets(str(exc)),
+            )
 
     if body.status != previous_status or note or body.remember_fp:
         fp_fields = build_fp_memory_fields(
@@ -2490,6 +2498,16 @@ async def verify_agent_finding_patch(
     outcome_dict = outcome.to_dict()
     meta = dict(finding.finding_metadata) if isinstance(finding.finding_metadata, dict) else {}
     meta["patch_verification"] = outcome_dict
+    patch_status = str(outcome_dict.get("patch_status") or "").strip()
+    if patch_status:
+        meta["patch_status"] = patch_status
+    patch_summary = outcome_dict.get("summary_excerpt")
+    if isinstance(patch_summary, str) and patch_summary.strip():
+        meta["patch_summary"] = patch_summary.strip()
+    meta["patch_repaired"] = bool(outcome_dict.get("repaired", False))
+    applied_diff_sha256 = outcome_dict.get("applied_diff_sha256")
+    if isinstance(applied_diff_sha256, str) and applied_diff_sha256.strip():
+        meta["applied_diff_sha256"] = applied_diff_sha256.strip()
     finding.finding_metadata = meta
     vr = dict(finding.verification_result) if isinstance(finding.verification_result, dict) else {}
     vr["patch_verification"] = outcome_dict
