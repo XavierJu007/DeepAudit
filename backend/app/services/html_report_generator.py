@@ -1274,6 +1274,99 @@ def _render_attack_path_svg(
     return "".join(parts)
 
 
+def _render_redos_sparkline_svg(
+    timing_curve: Mapping[str, Any] | None,
+    *,
+    width: int = 340,
+    height: int = 92,
+) -> str:
+    """Render an offline inline SVG sparkline for ReDoS input length vs latency."""
+    if not isinstance(timing_curve, Mapping):
+        return ""
+    raw_lengths = timing_curve.get("lengths")
+    raw_timings = timing_curve.get("timings_ms")
+    if (
+        not isinstance(raw_lengths, Sequence)
+        or isinstance(raw_lengths, (str, bytes))
+        or not isinstance(raw_timings, Sequence)
+        or isinstance(raw_timings, (str, bytes))
+    ):
+        return ""
+    n = min(len(raw_lengths), len(raw_timings))
+    if n == 0:
+        return ""
+
+    timed_out_at = timing_curve.get("timed_out_at")
+    numeric_vals = [
+        float(v)
+        for v in raw_timings[:n]
+        if isinstance(v, int | float) and not isinstance(v, bool) and v >= 0
+    ]
+    max_ms = max(numeric_vals, default=1.0)
+    if max_ms <= 0:
+        max_ms = 1.0
+    ceiling_ms = max_ms * 1.15
+
+    pad_l, pad_r, pad_t, pad_b = 42, 16, 14, 24
+    plot_w = max(1, width - pad_l - pad_r)
+    plot_h = max(1, height - pad_t - pad_b)
+
+    points: list[tuple[float, float, str, bool, Any]] = []
+    for idx in range(n):
+        x = pad_l + (plot_w * idx / (n - 1) if n > 1 else plot_w / 2)
+        raw_t = raw_timings[idx]
+        raw_len = raw_lengths[idx]
+        is_to = raw_t is None or (timed_out_at is not None and raw_len == timed_out_at)
+        if is_to or not isinstance(raw_t, int | float) or isinstance(raw_t, bool):
+            y = float(pad_t)
+            lbl = f"n={raw_len}: TO"
+            is_to = True
+        else:
+            val = max(0.0, float(raw_t))
+            y = pad_t + plot_h * (1.0 - min(val, ceiling_ms) / ceiling_ms)
+            lbl = f"n={raw_len}: {val:.1f}ms"
+        points.append((x, y, lbl, is_to, raw_len))
+
+    poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y, _, _, _ in points)
+    area_pts = (
+        f"{points[0][0]:.1f},{pad_t + plot_h:.1f} "
+        + poly_pts
+        + f" {points[-1][0]:.1f},{pad_t + plot_h:.1f}"
+    )
+
+    parts = [
+        f'<svg class="redos-sparkline-svg" role="img" '
+        f'aria-label="ReDoS timing curve" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}">',
+        f'<line x1="{pad_l}" y1="{pad_t + plot_h}" x2="{width - pad_r}" y2="{pad_t + plot_h}" '
+        f'stroke="var(--rule-strong)" stroke-width="1"/>',
+        f'<line x1="{pad_l}" y1="{pad_t}" x2="{pad_l}" y2="{pad_t + plot_h}" '
+        f'stroke="var(--rule-strong)" stroke-width="1"/>',
+        f'<text x="{pad_l - 6}" y="{pad_t + 6}" text-anchor="end" fill="var(--muted)" '
+        f'font-size="9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">'
+        f"{_esc(f'{max_ms:.0f}ms')}</text>",
+        f'<text x="{pad_l - 6}" y="{pad_t + plot_h}" text-anchor="end" fill="var(--muted)" '
+        f'font-size="9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">0</text>',
+        f'<polygon points="{area_pts}" fill="rgba(180,35,24,0.12)"/>',
+        f'<polyline points="{poly_pts}" fill="none" stroke="var(--crit)" stroke-width="2" '
+        f'stroke-linejoin="round" stroke-linecap="round"/>',
+    ]
+    for x, y, lbl, is_to, raw_len in points:
+        fill = "var(--crit)" if is_to else "var(--accent)"
+        stroke_extra = ' stroke="#ffffff" stroke-width="1.2"'
+        parts.append(
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{"4" if is_to else "3"}" '
+            f'fill="{fill}"{stroke_extra}><title>{_esc(lbl)}</title></circle>'
+        )
+        parts.append(
+            f'<text x="{x:.1f}" y="{height - 6}" text-anchor="middle" fill="var(--muted)" '
+            f'font-size="9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">'
+            f"{_esc(str(raw_len))}</text>"
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def _render_call_chain_dag(chain: Mapping[str, Any], index: int) -> str:
     hops = chain.get("hops")
     if not isinstance(hops, Sequence) or isinstance(hops, (str, bytes)):
@@ -1587,18 +1680,196 @@ def _parse_chain_steps(raw_chain: Any) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for step in _parse_json_list(raw_chain):
         if isinstance(step, Mapping):
+            raw_dispatch = step.get("dispatch_kind") or ""
+            if not raw_dispatch:
+                edge_k = str(step.get("edge_kind") or "").strip()
+                if edge_k in {"virtual_dispatch", "di_injection", "closure", "ambiguous_candidate"}:
+                    raw_dispatch = edge_k
             steps.append(
                 {
                     "step": step.get("step"),
                     "role": safe_redact(step.get("role") or ""),
-                    "file_path": safe_redact(step.get("file_path") or ""),
+                    "file_path": safe_redact(step.get("file_path") or step.get("file") or ""),
                     "line_start": step.get("line_start") or step.get("line"),
-                    "symbol": safe_redact(step.get("symbol") or ""),
-                    "code_snippet": safe_redact(step.get("code_snippet") or ""),
+                    "symbol": safe_redact(step.get("symbol") or step.get("name") or ""),
+                    "access_path": safe_redact(step.get("access_path") or ""),
+                    "dispatch_kind": safe_redact(raw_dispatch),
+                    "code_snippet": safe_redact(step.get("code_snippet") or step.get("snippet") or ""),
                     "explanation": safe_redact(step.get("explanation") or ""),
                 }
             )
     return steps
+
+
+def _extract_proof_mapping(raw: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
+    direct = raw.get(key)
+    if isinstance(direct, Mapping):
+        return direct
+    for container_key in ("verification_artifact", "finding_metadata"):
+        container = raw.get(container_key)
+        if isinstance(container, Mapping) and isinstance(container.get(key), Mapping):
+            return container[key]
+    return None
+
+
+def _extract_oast_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
+    data = _extract_proof_mapping(raw, "oast_proof")
+    if not data:
+        return {}
+    protos: list[str] = []
+    raw_protos = data.get("protocols_observed")
+    if isinstance(raw_protos, Sequence) and not isinstance(raw_protos, (str, bytes)):
+        for p in raw_protos[:10]:
+            clean = safe_redact(p).strip().upper()
+            if clean and clean not in protos:
+                protos.append(clean)
+    events: list[dict[str, str]] = []
+    raw_events = data.get("events")
+    if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes)):
+        for ev in raw_events[:20]:
+            if isinstance(ev, Mapping):
+                events.append(
+                    {
+                        "protocol": safe_redact(ev.get("protocol") or ev.get("proto") or "").upper(),
+                        "timestamp": safe_redact(ev.get("timestamp") or ev.get("ts") or ""),
+                        "peer": safe_redact(ev.get("peer") or ev.get("remote_addr") or ev.get("src") or ""),
+                        "detail": safe_redact(
+                            ev.get("detail") or ev.get("path") or ev.get("query") or ev.get("raw") or ""
+                        ),
+                    }
+                )
+    raw_hits = data.get("hit_count")
+    hit_count = raw_hits if isinstance(raw_hits, int) and not isinstance(raw_hits, bool) and raw_hits >= 0 else len(events)
+    raw_elapsed = data.get("elapsed_ms")
+    elapsed_ms = float(raw_elapsed) if isinstance(raw_elapsed, int | float) and not isinstance(raw_elapsed, bool) else 0.0
+    return {
+        "verified": bool(data.get("verified") is True),
+        "tier": safe_redact(data.get("tier") or ""),
+        "vuln_kind": safe_redact(data.get("vuln_kind") or ""),
+        "token": safe_redact(data.get("token") or ""),
+        "protocols_observed": protos,
+        "events": events,
+        "hit_count": hit_count,
+        "elapsed_ms": elapsed_ms,
+        "network_isolated": bool(data.get("network_isolated", True)),
+        "error": safe_redact(data.get("error") or ""),
+    }
+
+
+def _extract_symbolic_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
+    data = _extract_proof_mapping(raw, "symbolic_proof")
+    if not data:
+        return {}
+    status = safe_redact(data.get("status") or "").strip().lower()
+    if not status:
+        return {}
+    raw_core = data.get("unsat_core")
+    unsat_core = (
+        [safe_redact(item) for item in raw_core[:16] if item is not None]
+        if isinstance(raw_core, Sequence) and not isinstance(raw_core, (str, bytes))
+        else []
+    )
+    raw_notes = data.get("notes")
+    if isinstance(raw_notes, Sequence) and not isinstance(raw_notes, (str, bytes)):
+        notes = [safe_redact(n) for n in raw_notes[:8] if n is not None]
+    elif isinstance(raw_notes, str) and raw_notes.strip():
+        notes = [safe_redact(raw_notes.strip())]
+    else:
+        notes = []
+    raw_preds = data.get("predicates_count")
+    preds_count = raw_preds if isinstance(raw_preds, int) and not isinstance(raw_preds, bool) else 0
+    raw_elapsed = data.get("elapsed_ms")
+    elapsed_ms = float(raw_elapsed) if isinstance(raw_elapsed, int | float) and not isinstance(raw_elapsed, bool) else 0.0
+    witness_raw = data.get("witness_input")
+    return {
+        "status": status,
+        "solver": safe_redact(data.get("solver") or ""),
+        "witness_input": safe_redact(witness_raw) if witness_raw is not None else "",
+        "unsat_core": unsat_core,
+        "sink_kind": safe_redact(data.get("sink_kind") or ""),
+        "predicates_count": preds_count,
+        "elapsed_ms": elapsed_ms,
+        "notes": notes,
+        "reason": safe_redact(data.get("reason") or ""),
+    }
+
+
+def _extract_native_proof(raw: Mapping[str, Any], key: str) -> dict[str, Any]:
+    data = _extract_proof_mapping(raw, key)
+    if not data:
+        return {}
+    raw_frames = data.get("crash_frames")
+    frames = (
+        [safe_redact(f) for f in raw_frames[:20] if f is not None]
+        if isinstance(raw_frames, Sequence) and not isinstance(raw_frames, (str, bytes))
+        else []
+    )
+    raw_tc = data.get("timing_curve")
+    timing_curve: dict[str, Any] = {}
+    if isinstance(raw_tc, Mapping):
+        lengths = raw_tc.get("lengths")
+        timings = raw_tc.get("timings_ms")
+        timing_curve = {
+            "lengths": [
+                int(x) for x in (lengths or ()) if isinstance(x, int) and not isinstance(x, bool)
+            ][:16]
+            if isinstance(lengths, Sequence) and not isinstance(lengths, (str, bytes))
+            else [],
+            "timings_ms": [
+                (float(x) if isinstance(x, int | float) and not isinstance(x, bool) else None)
+                for x in (timings or ())
+            ][:16]
+            if isinstance(timings, Sequence) and not isinstance(timings, (str, bytes))
+            else [],
+            "timed_out_at": raw_tc.get("timed_out_at"),
+            "growth_ratio": (
+                float(raw_tc["growth_ratio"])
+                if isinstance(raw_tc.get("growth_ratio"), int | float)
+                and not isinstance(raw_tc.get("growth_ratio"), bool)
+                else None
+            ),
+            "catastrophic": bool(raw_tc.get("catastrophic") is True),
+        }
+    raw_elapsed = data.get("elapsed_ms")
+    elapsed_ms = float(raw_elapsed) if isinstance(raw_elapsed, int | float) and not isinstance(raw_elapsed, bool) else 0.0
+    witness_raw = data.get("witness_input")
+    return {
+        "verified": bool(data.get("verified") is True),
+        "tier": safe_redact(data.get("tier") or ""),
+        "mode": safe_redact(data.get("mode") or ""),
+        "sanitizer": safe_redact(data.get("sanitizer") or ""),
+        "error_type": safe_redact(data.get("error_type") or ""),
+        "crash_frames": frames,
+        "witness_input": safe_redact(witness_raw) if witness_raw is not None else "",
+        "timing_curve": timing_curve,
+        "elapsed_ms": elapsed_ms,
+        "image": safe_redact(data.get("image") or ""),
+        "error": safe_redact(data.get("error") or ""),
+    }
+
+
+def _extract_regression_summary(
+    task: Mapping[str, Any], stats: Mapping[str, Any]
+) -> dict[str, int] | None:
+    raw = stats.get("regression_summary")
+    if not isinstance(raw, Mapping):
+        raw = task.get("regression_summary")
+    if not isinstance(raw, Mapping):
+        return None
+    keys = (
+        "new_count",
+        "fixed_count",
+        "persisted_count",
+        "reopened_count",
+        "verified_patch_count",
+    )
+    if not any(k in raw for k in keys):
+        return None
+    summary: dict[str, int] = {}
+    for k in keys:
+        val = raw.get(k)
+        summary[k] = val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+    return summary
 
 
 def _extract_external_verification(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1624,17 +1895,25 @@ def _extract_external_verification(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _extract_browser_live_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
     va = raw.get("verification_artifact")
-    if not isinstance(va, Mapping):
-        return {}
-    blp = va.get("browser_live_proof")
+    va_map = va if isinstance(va, Mapping) else {}
+    blp = va_map.get("browser_live_proof")
     blp_map = blp if isinstance(blp, Mapping) else {}
-    ver_mode = safe_redact(va.get("verification_mode") or "").strip().lower()
+    ver_mode = safe_redact(va_map.get("verification_mode") or "").strip().lower()
     active = ver_mode == "browser_live_proof" or blp_map.get("confirmed") is True
     if not active:
+        v31_bp = _extract_proof_mapping(raw, "browser_proof")
+        if v31_bp and (v31_bp.get("verified") is True or v31_bp.get("canary_triggered") is True):
+            return {
+                "active": True,
+                "mode": safe_redact(v31_bp.get("mode") or "").strip(),
+                "evidence_summary": safe_redact(
+                    v31_bp.get("evidence_summary") or va_map.get("evidence_summary") or ""
+                ).strip(),
+            }
         return {}
     mode = safe_redact(blp_map.get("mode") or "").strip()
     evidence_summary = safe_redact(
-        blp_map.get("evidence_summary") or va.get("evidence_summary") or ""
+        blp_map.get("evidence_summary") or va_map.get("evidence_summary") or ""
     ).strip()
     return {
         "active": True,
@@ -1737,12 +2016,26 @@ def _normalize_finding_record(
     poc_raw = safe_redact(raw.get("poc_code") or raw.get("poc_script") or "") if is_security else ""
     priority = resolve_finding_priority(raw)
 
+    step_loc_raw = raw.get("step_locations")
+    if step_loc_raw is None:
+        va = raw.get("verification_artifact")
+        if isinstance(va, Mapping):
+            step_loc_raw = va.get("step_locations")
+    if step_loc_raw is None:
+        meta = raw.get("finding_metadata")
+        if isinstance(meta, Mapping):
+            step_loc_raw = meta.get("step_locations")
+    step_loc_steps = _parse_chain_steps(step_loc_raw)
     evidence_steps = _parse_chain_steps(raw.get("evidence_chain"))
     dataflow_steps = _parse_chain_steps(raw.get("dataflow_path"))
-    attack_path_steps = evidence_steps or dataflow_steps
+    attack_path_steps = step_loc_steps or evidence_steps or dataflow_steps
     external_verification = _extract_external_verification(raw)
     browser_live_proof = _extract_browser_live_proof(raw)
     sanitizer_proof = _extract_sanitizer_proof(raw)
+    oast_proof = _extract_oast_proof(raw)
+    symbolic_proof = _extract_symbolic_proof(raw)
+    native_crash_proof = _extract_native_proof(raw, "native_crash_proof")
+    redos_proof = _extract_native_proof(raw, "redos_proof")
 
     verification_sources: list[str] = []
     norm_tier = verification_tier.strip().lower() if verification_tier else "unverified"
@@ -1751,12 +2044,22 @@ def _normalize_finding_record(
         verification_sources.append("nornelle_verified")
     if browser_live_proof.get("active"):
         verification_sources.append("browser_live_proof")
+    if oast_proof.get("verified"):
+        verification_sources.append("oast_verified")
+    if symbolic_proof.get("status") == "sat_bypass_proven":
+        verification_sources.append("symbolic_bypass")
+    if native_crash_proof.get("verified"):
+        verification_sources.append("native_verified")
+    if redos_proof.get("verified") or (redos_proof.get("timing_curve") or {}).get("catastrophic"):
+        verification_sources.append("redos_verified")
     if patch_status == "patch_verified":
         verification_sources.append("patch_verified")
     if (
         norm_tier in {"", "unverified"}
         and not external_verification.get("is_nornelle")
         and not browser_live_proof.get("active")
+        and not oast_proof.get("verified")
+        and not native_crash_proof.get("verified")
         and "unverified" not in verification_sources
     ):
         verification_sources.append("unverified")
@@ -1799,6 +2102,10 @@ def _normalize_finding_record(
         "browser_live_proof": browser_live_proof,
         "has_browser_proof": bool(browser_live_proof.get("active")),
         "sanitizer_proof": sanitizer_proof,
+        "oast_proof": oast_proof,
+        "symbolic_proof": symbolic_proof,
+        "native_crash_proof": native_crash_proof,
+        "redos_proof": redos_proof,
     }
 
 
@@ -1873,6 +2180,48 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
             f'<span class="meta-tok pill-badge pill-sanitizer-inconclusive mono">'
             f'{_esc(labels["lbl_sanitizer_inconclusive"])}</span>'
         )
+    oast = item["oast_proof"]
+    if oast:
+        oast_proto = "/".join(oast["protocols_observed"]) if oast["protocols_observed"] else ""
+        oast_lbl = f"OAST · {oast_proto}" if oast_proto else "OAST"
+        if oast["verified"]:
+            oast_lbl = f"{oast_lbl} ({oast['hit_count']} hits)"
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge {"pill-oast-verified" if oast["verified"] else "pill-sanitizer-inconclusive"} mono">'
+            f"{_esc(oast_lbl)}</span>"
+        )
+    sym_p = item["symbolic_proof"]
+    if sym_p:
+        sym_status = sym_p["status"]
+        sym_cls = (
+            "pill-sanitizer-bypass"
+            if sym_status == "sat_bypass_proven"
+            else ("pill-sanitizer-sound" if sym_status == "unsat_guarded" else "pill-sanitizer-inconclusive")
+        )
+        sym_lbl = f"Z3 · {sym_status}" + (f" ({sym_p['solver']})" if sym_p.get("solver") else "")
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge {sym_cls} mono">{_esc(sym_lbl)}</span>'
+        )
+    nat_p = item["native_crash_proof"]
+    if nat_p and (nat_p["verified"] or nat_p["crash_frames"] or nat_p["error_type"]):
+        nat_lbl = f"{nat_p['sanitizer'].upper() if nat_p['sanitizer'] else 'NATIVE'}"
+        if nat_p["error_type"]:
+            nat_lbl = f"{nat_lbl} · {nat_p['error_type']}"
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge {"pill-native" if nat_p["verified"] else "pill-sanitizer-inconclusive"} mono">'
+            f"{_esc(nat_lbl)}</span>"
+        )
+    redos_p = item["redos_proof"]
+    if redos_p:
+        tc = redos_p["timing_curve"] or {}
+        r_ratio = tc.get("growth_ratio")
+        r_lbl = "ReDoS"
+        if tc.get("catastrophic"):
+            r_lbl = f"ReDoS · {r_ratio:.1f}x" if isinstance(r_ratio, float) and r_ratio > 0 else "ReDoS · catastrophic"
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge {"pill-redos" if (redos_p["verified"] or tc.get("catastrophic")) else "pill-sanitizer-inconclusive"} mono">'
+            f"{_esc(r_lbl)}</span>"
+        )
 
     actions: list[str] = []
     if item["location"]:
@@ -1941,10 +2290,20 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
                 if step.get("explanation")
                 else ""
             )
+            hop_pills: list[str] = []
+            if step.get("access_path"):
+                hop_pills.append(
+                    f'<span class="meta-tok pill-badge pill-access mono">path: {_esc(step["access_path"])}</span>'
+                )
+            if step.get("dispatch_kind"):
+                hop_pills.append(
+                    f'<span class="meta-tok pill-badge pill-dispatch mono">{_esc(step["dispatch_kind"])}</span>'
+                )
+            pills_html = f' {" ".join(hop_pills)}' if hop_pills else ""
             steps_html.append(
                 f'<li class="ev-step"><div class="ev-step-head">'
                 f'<span class="mono ev-role">#{s_idx + 1} {_esc(s_role)}</span>'
-                f'<span class="mono">{_esc(s_loc)}</span></div>'
+                f'<span class="mono">{_esc(s_loc)}</span>{pills_html}</div>'
                 f"{step_expl}{step_snip}</li>"
             )
         body_parts.append(
@@ -1968,6 +2327,124 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
         body_parts.append(
             f'<div class="detail-block"><h4>{_esc(labels["lbl_browser_evidence"])}</h4>'
             f"<p>{_esc(blp['evidence_summary'])}</p></div>"
+        )
+    if oast:
+        iso_badge = (
+            '<span class="pill-badge pill-sanitizer-sound mono">Network Isolated</span>'
+            if oast["network_isolated"]
+            else '<span class="pill-badge pill-sanitizer-bypass mono">Not Isolated</span>'
+        )
+        proto_chips = "".join(
+            f'<span class="meta-tok pill-badge pill-oast-proto mono">{_esc(p)}</span>'
+            for p in oast["protocols_observed"]
+        )
+        ev_rows = "".join(
+            f'<li class="oast-event"><span class="mono ev-role">{_esc(ev["protocol"] or "EVENT")}</span> '
+            f'<span class="mono">{_esc(ev["timestamp"])}</span> '
+            f'<span class="mono muted-note">{_esc(ev["peer"])}</span> '
+            f'<span>{_esc(ev["detail"])}</span></li>'
+            for ev in oast["events"]
+        )
+        ev_html = f'<ul class="oast-timeline">{ev_rows}</ul>' if ev_rows else ""
+        err_html = f'<p class="muted-note">{_esc(oast["error"])}</p>' if oast["error"] else ""
+        body_parts.append(
+            f'<div class="proof-card proof-oast">'
+            f'<div class="proof-card-head"><strong>OAST Multi-Protocol Timeline</strong>'
+            f'{iso_badge}</div>'
+            f'<div class="proof-kv">'
+            f'<span>Token: <code class="mono">{_esc(oast["token"] or "—")}</code></span>'
+            f'<span>Kind: <code class="mono">{_esc(oast["vuln_kind"] or "—")}</code></span>'
+            f'<span>Hits: <code class="mono">{oast["hit_count"]}</code></span>'
+            f'<span>Elapsed: <code class="mono">{oast["elapsed_ms"]:.1f}ms</code></span>'
+            f'</div>'
+            f'{f"<div class=\"proof-chips\">{proto_chips}</div>" if proto_chips else ""}'
+            f"{ev_html}{err_html}</div>"
+        )
+    if sym_p:
+        sym_status = sym_p["status"]
+        sym_cls = (
+            "pill-sanitizer-bypass"
+            if sym_status == "sat_bypass_proven"
+            else ("pill-sanitizer-sound" if sym_status == "unsat_guarded" else "pill-sanitizer-inconclusive")
+        )
+        wit_html = (
+            f'<div class="proof-sub"><strong>Witness Input:</strong> '
+            f'<pre class="code-block"><code>{_esc(sym_p["witness_input"])}</code></pre></div>'
+            if sym_p["witness_input"]
+            else ""
+        )
+        core_html = (
+            '<div class="proof-sub"><strong>Unsat Core:</strong><ul class="ev-list">'
+            + "".join(f'<li><code class="mono">{_esc(c)}</code></li>' for c in sym_p["unsat_core"])
+            + "</ul></div>"
+            if sym_p["unsat_core"]
+            else ""
+        )
+        rsn_html = f'<p class="muted-note">{_esc(sym_p["reason"])}</p>' if sym_p["reason"] else ""
+        notes_html = (
+            '<p class="muted-note">' + _esc(" · ".join(sym_p["notes"])) + "</p>"
+            if sym_p["notes"]
+            else ""
+        )
+        body_parts.append(
+            f'<div class="proof-card proof-symbolic">'
+            f'<div class="proof-card-head"><strong>Symbolic Constraint Proof (Z3)</strong>'
+            f'<span class="pill-badge {sym_cls} mono">{_esc(sym_status)}</span></div>'
+            f'<div class="proof-kv">'
+            f'<span>Solver: <code class="mono">{_esc(sym_p["solver"] or "—")}</code></span>'
+            f'<span>Sink: <code class="mono">{_esc(sym_p["sink_kind"] or "—")}</code></span>'
+            f'<span>Predicates: <code class="mono">{sym_p["predicates_count"]}</code></span>'
+            f'<span>Elapsed: <code class="mono">{sym_p["elapsed_ms"]:.1f}ms</code></span>'
+            f'</div>'
+            f"{wit_html}{core_html}{rsn_html}{notes_html}</div>"
+        )
+    if nat_p:
+        frames_html = (
+            '<pre class="code-block"><code>'
+            + "\n".join(_esc(fr) for fr in nat_p["crash_frames"])
+            + "</code></pre>"
+            if nat_p["crash_frames"]
+            else ""
+        )
+        wit_nat = (
+            f'<div class="proof-sub"><strong>Witness Input:</strong> '
+            f'<code class="mono">{_esc(nat_p["witness_input"])}</code></div>'
+            if nat_p["witness_input"]
+            else ""
+        )
+        err_nat = f'<p class="muted-note">{_esc(nat_p["error"])}</p>' if nat_p["error"] else ""
+        body_parts.append(
+            f'<div class="proof-card proof-native">'
+            f'<div class="proof-card-head"><strong>Native Sanitizer Crash Proof</strong>'
+            f'<span class="pill-badge {"pill-native" if nat_p["verified"] else "pill-sanitizer-inconclusive"} mono">'
+            f'{_esc(nat_p["sanitizer"] or nat_p["mode"] or "native")}</span></div>'
+            f'<div class="proof-kv">'
+            f'<span>Error Type: <code class="mono">{_esc(nat_p["error_type"] or "—")}</code></span>'
+            f'<span>Image: <code class="mono">{_esc(nat_p["image"] or "—")}</code></span>'
+            f'<span>Elapsed: <code class="mono">{nat_p["elapsed_ms"]:.1f}ms</code></span>'
+            f'</div>'
+            f"{wit_nat}{frames_html}{err_nat}</div>"
+        )
+    if redos_p:
+        tc = redos_p["timing_curve"] or {}
+        spark_svg = _render_redos_sparkline_svg(tc)
+        gr = tc.get("growth_ratio")
+        gr_txt = f"{gr:.2f}x" if isinstance(gr, float) else "—"
+        to_txt = str(tc.get("timed_out_at")) if tc.get("timed_out_at") is not None else "—"
+        cat_badge = (
+            '<span class="pill-badge pill-redos mono">catastrophic</span>'
+            if tc.get("catastrophic")
+            else '<span class="pill-badge pill-sanitizer-inconclusive mono">non-catastrophic</span>'
+        )
+        body_parts.append(
+            f'<div class="proof-card proof-redos">'
+            f'<div class="proof-card-head"><strong>ReDoS Backtracking Timing Curve</strong>{cat_badge}</div>'
+            f'<div class="proof-kv">'
+            f'<span>Growth Ratio: <code class="mono">{_esc(gr_txt)}</code></span>'
+            f'<span>Timed Out At: <code class="mono">{_esc(to_txt)}</code></span>'
+            f'<span>Elapsed: <code class="mono">{redos_p["elapsed_ms"]:.1f}ms</code></span>'
+            f'</div>'
+            f"{spark_svg}</div>"
         )
     if sp_verdict and (sp.get("reasoning") or sp.get("surviving_payloads")):
         sp_lines: list[str] = []
@@ -2161,6 +2638,22 @@ def generate_interactive_html_report(
         f'<div class="kpi-value tone-{_esc(tone)} mono">{_esc(val)}</div></div>'
         for cid, lbl, val, tone in kpi_items
     )
+
+    regression_summary = _extract_regression_summary(task, stats)
+    regression_banner = ""
+    if regression_summary is not None:
+        regression_banner = (
+            f'<section class="regression-banner" id="regression-delta" '
+            f'aria-label="Regression delta summary">'
+            f'<div class="regression-banner-title">Regression Delta</div>'
+            f'<div class="regression-banner-grid">'
+            f'<div><span class="kpi-label">New</span><span class="kpi-value tone-crit mono">{regression_summary["new_count"]}</span></div>'
+            f'<div><span class="kpi-label">Fixed</span><span class="kpi-value tone-verified mono">{regression_summary["fixed_count"]}</span></div>'
+            f'<div><span class="kpi-label">Persisted</span><span class="kpi-value tone-med mono">{regression_summary["persisted_count"]}</span></div>'
+            f'<div><span class="kpi-label">Reopened</span><span class="kpi-value tone-crit mono">{regression_summary["reopened_count"]}</span></div>'
+            f'<div><span class="kpi-label">Verified Patches</span><span class="kpi-value tone-verified mono">{regression_summary["verified_patch_count"]}</span></div>'
+            f'</div></section>'
+        )
 
     score_svg = render_score_gauge_svg(score_val, size=132, label=labels["meta_score"].upper())
     matrix_svg = render_severity_domain_svg(domain_matrix, locale=locale)
@@ -2369,12 +2862,37 @@ def generate_interactive_html_report(
             sink = safe_redact(chain.get("sink_label") or chain.get("sink_file") or "")
             hops_n = chain.get("hop_count") or len(chain.get("hops") or [])
             cwe_txt = f" · {chain_cwe}" if chain_cwe else ""
+            chain_pills: list[str] = []
+            chain_ap = safe_redact(chain.get("access_path") or "").strip()
+            if chain_ap:
+                chain_pills.append(
+                    f'<span class="meta-tok pill-badge pill-access mono">path: {_esc(chain_ap)}</span>'
+                )
+            seen_dk: set[str] = set()
+            for dh in (chain.get("dispatch_hops") or ()):
+                if isinstance(dh, Mapping):
+                    dk = safe_redact(dh.get("edge_kind") or dh.get("dispatch_kind") or "").strip()
+                    if dk and dk not in seen_dk:
+                        seen_dk.add(dk)
+                        chain_pills.append(
+                            f'<span class="meta-tok pill-badge pill-dispatch mono">{_esc(dk)}</span>'
+                        )
+            for hp in (chain.get("hops") or ()):
+                if isinstance(hp, Mapping):
+                    dk = safe_redact(hp.get("dispatch_kind") or hp.get("edge_kind") or "").strip()
+                    if dk in {"virtual_dispatch", "di_injection", "closure"} and dk not in seen_dk:
+                        seen_dk.add(dk)
+                        chain_pills.append(
+                            f'<span class="meta-tok pill-badge pill-dispatch mono">{_esc(dk)}</span>'
+                        )
+            chain_pills_html = "".join(chain_pills)
             chain_cards.append(
                 f'<div class="chain-item">'
                 f'<div class="chain-head">'
                 f'<span class="sev-text sev-{_esc(chain_sev)}">{_esc(chain_sev.upper())}</span>'
                 f'<span class="mono chain-route">{_esc(ep)} → {_esc(sink)}</span>'
-                f'<span class="meta-tok mono">{_esc(hops_n)} hops{_esc(cwe_txt)}</span></div>'
+                f'<span class="meta-tok mono">{_esc(hops_n)} hops{_esc(cwe_txt)}</span>'
+                f'{chain_pills_html}</div>'
                 f'<div class="dag-scroll">{svg}</div></div>'
             )
         if chain_cards:
@@ -2477,6 +2995,17 @@ def generate_interactive_html_report(
                         item["external_verification"].get("summary", ""),
                         item["browser_live_proof"].get("mode", ""),
                         item["sanitizer_proof"].get("verdict", ""),
+                        item["oast_proof"].get("token", ""),
+                        " ".join(item["oast_proof"].get("protocols_observed", ())),
+                        item["symbolic_proof"].get("status", ""),
+                        item["symbolic_proof"].get("solver", ""),
+                        item["native_crash_proof"].get("sanitizer", ""),
+                        item["native_crash_proof"].get("error_type", ""),
+                        item["redos_proof"].get("mode", ""),
+                        " ".join(
+                            s.get("access_path", "") + " " + s.get("dispatch_kind", "")
+                            for s in item["evidence_chain"]
+                        ),
                     )
                 ).lower(),
             }
@@ -2709,6 +3238,28 @@ body {{
 .pill-sanitizer-bypass {{ color: #b45309; border: 1px solid #d97706; background: rgba(217, 119, 6, 0.12); }}
 .pill-sanitizer-sound {{ color: var(--verified); border: 1px solid var(--verified); background: rgba(21, 128, 61, 0.08); }}
 .pill-sanitizer-inconclusive {{ color: var(--ink-secondary); border: 1px solid var(--rule-strong); }}
+.pill-oast-verified {{ color: #0f766e; border: 1px solid #0f766e; background: rgba(15, 118, 110, 0.1); }}
+.pill-oast-proto {{ color: #0e7490; border: 1px solid #0e7490; background: rgba(14, 116, 144, 0.08); }}
+.pill-native {{ color: #b91c1c; border: 1px solid #b91c1c; background: rgba(185, 28, 28, 0.08); }}
+.pill-redos {{ color: #c2410c; border: 1px solid #c2410c; background: rgba(194, 65, 12, 0.1); }}
+.pill-access {{ color: #4338ca; border: 1px solid #6366f1; background: rgba(99, 102, 241, 0.08); }}
+.pill-dispatch {{ color: #6d28d9; border: 1px solid #8b5cf6; background: rgba(139, 92, 246, 0.08); }}
+.proof-card {{ margin-top: 14px; padding: 12px 14px; border: 1px solid var(--rule-strong); border-radius: 4px; background: var(--surface); }}
+.proof-card-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12.5px; }}
+.proof-kv {{ display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--ink-secondary); margin-bottom: 8px; }}
+.proof-chips {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }}
+.proof-sub {{ margin-top: 8px; font-size: 12px; }}
+.oast-timeline {{ list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }}
+.oast-event {{ padding: 4px 8px; border-left: 2px solid #0f766e; background: var(--surface-subtle); }}
+.redos-sparkline-svg {{ display: block; max-width: 100%; height: auto; margin-top: 8px; }}
+.regression-banner {{ margin: 18px 0 0; padding: 14px 18px; border: 1px solid var(--rule-strong); border-left: 3px solid var(--accent); border-radius: 4px; background: var(--surface); }}
+.regression-banner-title {{ font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: var(--accent); margin-bottom: 10px; }}
+.regression-banner-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 14px; }}
+html[data-theme="dark"] .pill-oast-verified {{ color: #5eead4; border-color: #14b8a6; background: rgba(20, 184, 166, 0.16); }}
+html[data-theme="dark"] .pill-access {{ color: #a5b4fc; border-color: #818cf8; background: rgba(129, 140, 248, 0.16); }}
+html[data-theme="dark"] .pill-dispatch {{ color: #c4b5fd; border-color: #a78bfa; background: rgba(167, 139, 250, 0.16); }}
+html[data-theme="dark"] .pill-native {{ color: #fca5a5; border-color: #f87171; background: rgba(248, 113, 113, 0.16); }}
+html[data-theme="dark"] .pill-redos {{ color: #fdba74; border-color: #fb923c; background: rgba(251, 146, 60, 0.16); }}
 html[data-theme="dark"] .pill-nornelle {{ color: #c4b5fd; border-color: #8b5cf6; background: rgba(139, 92, 246, 0.16); }}
 html[data-theme="dark"] .pill-browser {{ color: #7dd3fc; border-color: #38bdf8; background: rgba(56, 189, 248, 0.16); }}
 html[data-theme="dark"] .pill-sanitizer-bypass {{ color: #fcd34d; border-color: #f59e0b; background: rgba(245, 158, 11, 0.18); }}
@@ -2820,6 +3371,7 @@ html[data-theme="dark"] .pill-sanitizer-bypass {{ color: #fcd34d; border-color: 
   </header>
 
   <section class="kpi-row">{kpis_html}</section>
+  {regression_banner}
 
   <nav class="toc-sticky" aria-label="Report navigation">
     <a href="#overview">{_esc(labels["nav_overview"])}</a>

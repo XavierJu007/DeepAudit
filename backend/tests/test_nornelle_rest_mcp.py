@@ -626,7 +626,7 @@ async def test_persistence_emits_finding_and_terminal_events(rest_mcp_env, monke
 async def test_mcp_new_whitebox_tools_and_rbac(rest_mcp_env, monkeypatch):
     _, sessions = rest_mcp_env
     spec_names = {s["name"] for s in mcp_tools.TOOL_SPECS}
-    assert len(mcp_tools.TOOL_SPECS) == 18
+    assert len(mcp_tools.TOOL_SPECS) == 20
     assert {
         "shadowlens_reverse_slice",
         "shadowlens_diff_cone",

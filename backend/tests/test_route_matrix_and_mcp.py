@@ -59,6 +59,8 @@ EXPECTED_TOOLS = {
     "shadowlens_reverse_slice",
     "shadowlens_diff_cone",
     "shadowlens_get_call_graph",
+    "shadowlens_compare_tasks",
+    "shadowlens_prove_sanitizer_bypass",
 }
 
 EXPECTED_RESOURCES = {
@@ -626,12 +628,12 @@ async def test_mcp_http_tools_resources_redaction_and_errors(mcp_env, monkeypatc
         assert notif.status_code == 202
         assert notif.content == b""
 
-        # tools/list returns exact 18 allowlisted tools
+        # tools/list returns exact 20 allowlisted tools
         tools_res = (
             await client.post("/api/v1/mcp", json=_rpc("tools/list", req_id=3), headers=owner_hdr)
         ).json()
         tool_names = [t["name"] for t in tools_res["result"]["tools"]]
-        assert len(tool_names) == 18
+        assert len(tool_names) == 20
         assert set(tool_names) == EXPECTED_TOOLS
         for tname in tool_names:
             for forbidden in FORBIDDEN_TOOL_TERMS:

@@ -41,10 +41,134 @@ def _extract_meta(item: Any, key: str) -> Any:
     direct = get_field(item, key)
     if direct is not None:
         return direct
+    va = get_field(item, "verification_artifact")
+    if isinstance(va, Mapping) and va.get(key) is not None:
+        return va.get(key)
     meta = get_field(item, "finding_metadata")
     if isinstance(meta, Mapping):
         return meta.get(key)
     return None
+
+
+def _parse_sequence_field(raw: Any) -> list[Any]:
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped.startswith("["):
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    if isinstance(raw, list | tuple):
+        return list(raw)
+    return []
+
+
+def _extract_step_locations(item: Any) -> list[dict[str, Any]]:
+    raw_steps = (
+        _extract_meta(item, "step_locations")
+        or _extract_meta(item, "evidence_chain")
+        or _extract_meta(item, "dataflow_path")
+        or _extract_meta(item, "hops")
+    )
+    steps: list[dict[str, Any]] = []
+    for entry in _parse_sequence_field(raw_steps):
+        if not isinstance(entry, Mapping):
+            continue
+        rel_file = normalize_rel_path(entry.get("file") or entry.get("file_path"))
+        line = _positive_int(entry.get("line") or entry.get("line_start"))
+        symbol = str(entry.get("symbol") or entry.get("name") or entry.get("symbol_id") or "").strip()
+        role = str(entry.get("role") or "").strip()
+        access_path = str(entry.get("access_path") or "").strip()
+        dispatch_kind = str(entry.get("dispatch_kind") or entry.get("edge_kind") or "").strip()
+        snippet = str(entry.get("snippet") or entry.get("code_snippet") or "")
+        if not (rel_file or symbol or role):
+            continue
+        steps.append(
+            {
+                "file": rel_file,
+                "line": line,
+                "symbol": symbol,
+                "role": role,
+                "access_path": access_path,
+                "dispatch_kind": dispatch_kind,
+                "snippet": snippet,
+            }
+        )
+    return steps
+
+
+def _build_code_flows(steps: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    if not steps:
+        return None
+    thread_locations: list[dict[str, Any]] = []
+    total = len(steps)
+    for idx, step in enumerate(steps):
+        role = step["role"] or (
+            "source" if idx == 0 else ("sink" if idx == total - 1 else "propagator")
+        )
+        msg_parts = [role]
+        if step["symbol"]:
+            msg_parts.append(step["symbol"])
+        if step["access_path"]:
+            msg_parts.append(f"access_path={step['access_path']}")
+        if step["dispatch_kind"]:
+            msg_parts.append(f"dispatch_kind={step['dispatch_kind']}")
+        location_obj: dict[str, Any] = {"message": {"text": " | ".join(msg_parts)}}
+        if step["file"]:
+            phys: dict[str, Any] = {"artifactLocation": {"uri": step["file"]}}
+            if step["line"] is not None or step["snippet"]:
+                reg: dict[str, Any] = {"startLine": step["line"] or 1}
+                if step["snippet"]:
+                    reg["snippet"] = {"text": step["snippet"]}
+                phys["region"] = reg
+            location_obj["physicalLocation"] = phys
+        thread_locations.append({"location": location_obj, "nestingLevel": 0})
+    if not thread_locations:
+        return None
+    return [{"threadFlows": [{"locations": thread_locations}]}]
+
+
+def _extract_verified_fix_payload(item: Any) -> tuple[str | None, str]:
+    pv = _extract_meta(item, "patch_verification")
+    vr = get_field(item, "verification_result")
+    if not isinstance(pv, Mapping) and isinstance(vr, Mapping):
+        cand_pv = vr.get("patch_verification")
+        if isinstance(cand_pv, Mapping):
+            pv = cand_pv
+    if isinstance(pv, Mapping):
+        pv_status = str(pv.get("patch_status") or pv.get("status") or "").strip().lower()
+        applied_diff = pv.get("applied_diff") or pv.get("fix_diff")
+        if pv_status == "patch_verified" and isinstance(applied_diff, str) and applied_diff.strip():
+            return applied_diff.strip(), "Verified patch unified diff"
+    fix_diff = get_field(item, "fix_diff")
+    if isinstance(fix_diff, str) and fix_diff.strip():
+        return fix_diff.strip(), ""
+    fix_code = get_field(item, "fix_code")
+    if isinstance(fix_code, str) and fix_code.strip():
+        return fix_code, ""
+    return None, ""
+
+
+_V31_PROOF_KEYS: tuple[str, ...] = (
+    "oast_proof",
+    "symbolic_proof",
+    "native_crash_proof",
+    "redos_proof",
+    "browser_proof",
+)
+
+
+def _extract_v31_proof_properties(item: Any) -> dict[str, Any]:
+    proofs: dict[str, Any] = {}
+    for key in _V31_PROOF_KEYS:
+        val = _extract_meta(item, key)
+        if key == "browser_proof" and val is None:
+            val = _extract_meta(item, "browser_live_proof")
+        if isinstance(val, Mapping):
+            proofs[key] = dict(val)
+    return proofs
 
 
 def _rule_id_and_label(item: Any, kind: Literal["audit", "agent"]) -> tuple[str, str, str]:
@@ -200,20 +324,24 @@ def export_task_sarif(
         }
         fingerprint = compute_finding_fingerprint(fp_item)
 
+        v31_proofs = _extract_v31_proof_properties(item)
+        props: dict[str, Any] = {
+            "severity": severity,
+            "issue_domain": issue_domain,
+            "grounding_status": _extract_meta(item, "grounding_status"),
+            "critic_verdict": get_field(item, "critic_verdict"),
+            "counter_evidence": get_field(item, "counter_evidence"),
+            "reachability": _extract_meta(item, "reachability"),
+            "verification_tier": get_field(item, "verification_tier"),
+        }
+        props.update(v31_proofs)
+
         result: dict[str, Any] = {
             "ruleId": rule_id,
             "level": level,
             "message": {"text": message_text},
             "partialFingerprints": {"primaryLocationLineHash": fingerprint},
-            "properties": {
-                "severity": severity,
-                "issue_domain": issue_domain,
-                "grounding_status": _extract_meta(item, "grounding_status"),
-                "critic_verdict": get_field(item, "critic_verdict"),
-                "counter_evidence": get_field(item, "counter_evidence"),
-                "reachability": _extract_meta(item, "reachability"),
-                "verification_tier": get_field(item, "verification_tier"),
-            },
+            "properties": props,
         }
         if suppressed_map and fingerprint in suppressed_map:
             rule = suppressed_map[fingerprint]
@@ -238,17 +366,21 @@ def export_task_sarif(
                 phys_loc["contextRegion"] = context_region
             result["locations"] = [{"physicalLocation": phys_loc}]
 
-        fix_code = get_field(item, "fix_code")
-        if isinstance(fix_code, str) and fix_code.strip() and rel_path:
+        code_flows = _build_code_flows(_extract_step_locations(item))
+        if code_flows is not None:
+            result["codeFlows"] = code_flows
+
+        fix_payload, verified_label = _extract_verified_fix_payload(item)
+        if fix_payload and rel_path:
             fix_desc = str(
-                get_field(item, "fix_description") or get_field(item, "suggestion") or ""
+                get_field(item, "fix_description") or get_field(item, "suggestion") or verified_label
             ).strip()
             deleted_region: dict[str, Any] = {
                 "startLine": region["startLine"] if region is not None else 1
             }
             if region is not None and "endLine" in region:
                 deleted_region["endLine"] = region["endLine"]
-            desc_text = f"{fix_desc}\n\n{fix_code}" if fix_desc else fix_code
+            desc_text = f"{fix_desc}\n\n{fix_payload}" if fix_desc else fix_payload
             result["fixes"] = [
                 {
                     "description": {"text": desc_text},
@@ -258,7 +390,7 @@ def export_task_sarif(
                             "replacements": [
                                 {
                                     "deletedRegion": deleted_region,
-                                    "insertedContent": {"text": fix_code},
+                                    "insertedContent": {"text": fix_payload},
                                 }
                             ],
                         }

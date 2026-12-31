@@ -146,6 +146,10 @@ def _resolve_patch_info(
         if isinstance(direct_pv, Mapping):
             pv_entry = direct_pv
     if pv_entry is None:
+        va = get_field(finding, "verification_artifact")
+        if isinstance(va, Mapping) and isinstance(va.get("patch_verification"), Mapping):
+            pv_entry = va["patch_verification"]
+    if pv_entry is None:
         meta_pv = meta_map.get("patch_verification")
         if isinstance(meta_pv, Mapping):
             pv_entry = meta_pv
@@ -163,6 +167,113 @@ def _format_patch_badge(patch_status: str | None) -> str:
     if not patch_status:
         return ""
     return _PATCH_BADGES.get(patch_status, f"ℹ️ {patch_status}")
+
+
+def _extract_proof_mapping(finding: Any, key: str) -> Mapping[str, Any] | None:
+    direct = get_field(finding, key)
+    if isinstance(direct, Mapping):
+        return direct
+    for container_key in ("verification_artifact", "finding_metadata"):
+        container = get_field(finding, container_key)
+        if isinstance(container, Mapping) and isinstance(container.get(key), Mapping):
+            return container[key]
+    return None
+
+
+def _extract_v31_proof_badges(finding: Any) -> list[str]:
+    badges: list[str] = []
+
+    oast = _extract_proof_mapping(finding, "oast_proof")
+    if oast and oast.get("verified") is True:
+        protos = [
+            _redact(p).upper().strip()
+            for p in (oast.get("protocols_observed") or ())
+            if p is not None and str(p).strip()
+        ]
+        proto_str = "/".join(dict.fromkeys(protos))
+        label = f"OAST ({proto_str})" if proto_str else "OAST"
+        hits = oast.get("hit_count")
+        if isinstance(hits, int) and not isinstance(hits, bool) and hits > 0:
+            label = f"{label} ×{hits}"
+        badges.append(label)
+
+    sym = _extract_proof_mapping(finding, "symbolic_proof")
+    if sym:
+        status = _redact(sym.get("status") or "").strip().lower()
+        if status:
+            badges.append(f"Z3: {status}")
+
+    native = _extract_proof_mapping(finding, "native_crash_proof")
+    if native and native.get("verified") is True:
+        raw_san = _redact(native.get("sanitizer") or "").strip().lower()
+        if "asan" in raw_san and "ubsan" in raw_san:
+            label = "ASan/UBSan"
+        elif "asan" in raw_san:
+            label = "ASan"
+        elif "ubsan" in raw_san:
+            label = "UBSan"
+        elif "rust" in raw_san:
+            label = "Rust Panic"
+        elif "race" in raw_san:
+            label = "Go Race"
+        else:
+            label = "ASan/UBSan"
+        err_type = _redact(native.get("error_type") or "").strip()
+        if err_type:
+            label = f"{label} ({err_type[:40]})"
+        badges.append(label)
+
+    redos = _extract_proof_mapping(finding, "redos_proof")
+    if redos:
+        tc = redos.get("timing_curve") if isinstance(redos.get("timing_curve"), Mapping) else {}
+        if redos.get("verified") is True or tc.get("catastrophic") is True:
+            ratio = tc.get("growth_ratio")
+            if isinstance(ratio, int | float) and not isinstance(ratio, bool) and ratio > 0:
+                badges.append(f"ReDoS ({ratio:.1f}x)")
+            else:
+                badges.append("ReDoS")
+
+    browser = _extract_proof_mapping(finding, "browser_proof") or _extract_proof_mapping(
+        finding, "browser_live_proof"
+    )
+    if browser and (browser.get("verified") is True or browser.get("confirmed") is True):
+        mode = _redact(browser.get("mode") or "").strip()
+        badges.append(f"Browser Live ({mode[:32]})" if mode else "Browser Live")
+
+    return badges
+
+
+def _extract_suggestion_block(finding: Any, patch_diff: str, patch_status: str | None) -> str:
+    if patch_status != "patch_verified":
+        return ""
+    raw_fix = get_field(finding, "fix_code")
+    if isinstance(raw_fix, str) and raw_fix.strip():
+        stripped = raw_fix.strip()
+        if not stripped.startswith(("--- ", "+++ ", "diff --git ", "@@ ")):
+            return _redact(stripped)[:_MAX_DIFF_CHARS]
+    if not patch_diff:
+        return ""
+    lines = patch_diff.splitlines()
+    hunk_headers = [ln for ln in lines if ln.startswith("@@ ")]
+    if len(hunk_headers) != 1:
+        return ""
+    if any(ln.startswith("diff --git ") for ln in lines[1:]):
+        return ""
+    in_hunk = False
+    replaced: list[str] = []
+    for ln in lines:
+        if ln.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            replaced.append(ln[1:])
+        elif ln.startswith(" "):
+            replaced.append(ln[1:])
+    if not replaced:
+        return ""
+    return _redact("\n".join(replaced))[:_MAX_DIFF_CHARS]
 
 
 def _extract_patch_diff(finding: Any, pv_entry: Mapping[str, Any] | None) -> str:
@@ -235,6 +346,7 @@ def _normalize_finding(
         if pv_entry is not None
         else ""
     )
+    patch_diff = _extract_patch_diff(finding, pv_entry)
     return {
         "severity": severity,
         "safe_path": safe_path,
@@ -246,7 +358,9 @@ def _normalize_finding(
         "description": description,
         "patch_status": patch_status,
         "patch_excerpt": patch_excerpt,
-        "patch_diff": _extract_patch_diff(finding, pv_entry),
+        "patch_diff": patch_diff,
+        "suggestion_block": _extract_suggestion_block(finding, patch_diff, patch_status),
+        "proof_badges": _extract_v31_proof_badges(finding),
         "curl_poc": _extract_curl_excerpt(finding),
     }
 
@@ -335,6 +449,8 @@ def build_pr_annotations(
             msg_parts.append(item["title"])
         if item["patch_status"]:
             msg_parts.append(f"Patch status: {_format_patch_badge(item['patch_status'])}")
+        if item["proof_badges"]:
+            msg_parts.append(f"Proofs: {', '.join(item['proof_badges'])}")
         if item["curl_poc"]:
             msg_parts.append(f"PoC (redacted): {item['curl_poc']}")
         message = "\n\n".join(msg_parts)[:_MAX_ANNOTATION_MESSAGE_CHARS]
@@ -423,8 +539,8 @@ def render_pr_markdown(
             "",
             "### Findings",
             "",
-            "| Severity | Rule | Location | Title | Patch |",
-            "| --- | --- | --- | --- | --- |",
+            "| Severity | Rule | Location | Title | Proofs | Patch |",
+            "| --- | --- | --- | --- | --- | --- |",
         ]
     )
     for item in active:
@@ -434,18 +550,30 @@ def render_pr_markdown(
                 loc = f"{loc}:{item['line_start']}-{item['line_end']}" if loc else f"{item['line_start']}-{item['line_end']}"
             else:
                 loc = f"{loc}:{item['line_start']}" if loc else str(item["line_start"])
+        proof_cell = (
+            ", ".join(f"`{_escape_md_cell(badge)}`" for badge in item["proof_badges"])
+            if item["proof_badges"]
+            else "—"
+        )
         patch_cell = f"`{_format_patch_badge(item['patch_status'])}`" if item["patch_status"] else "—"
         lines.append(
             f"| {_escape_md_cell(item['severity'].upper())} "
             f"| {_escape_md_cell(item['rule'])} "
             f"| {_escape_md_cell(loc)} "
             f"| {_escape_md_cell(item['title'])} "
+            f"| {proof_cell} "
             f"| {patch_cell} |"
         )
 
     detail_blocks: list[str] = []
     for item in active:
-        if not (item["patch_diff"] or item["curl_poc"] or item["patch_excerpt"]):
+        if not (
+            item["patch_diff"]
+            or item["suggestion_block"]
+            or item["curl_poc"]
+            or item["patch_excerpt"]
+            or item["proof_badges"]
+        ):
             continue
         loc = f"{item['file_path']}:{item['line_start']}" if item["file_path"] and item["line_start"] else (item["file_path"] or "finding")
         heading_parts = [f"[{item['severity'].upper()}]", item["title"], f"({loc})"]
@@ -454,6 +582,9 @@ def render_pr_markdown(
         block_lines = [
             f"#### {_escape_summary(' '.join(heading_parts))}",
         ]
+        if item["proof_badges"]:
+            rendered_badges = ", ".join(f"`{_escape_md_cell(b)}`" for b in item["proof_badges"])
+            block_lines.extend(["", f"- **Verification Proofs**: {rendered_badges}"])
         if item["patch_excerpt"]:
             block_lines.extend(["", f"- **Verification Note**: {item['patch_excerpt']}"])
         if item["patch_diff"]:
@@ -472,6 +603,22 @@ def render_pr_markdown(
                     f"{fence}diff",
                     item["patch_diff"],
                     fence,
+                    "",
+                    "</details>",
+                ]
+            )
+        if item["suggestion_block"]:
+            s_fence = _markdown_fence(item["suggestion_block"])
+            s_label = f"GitHub/GitLab Suggestion ({item['patch_status']})"
+            block_lines.extend(
+                [
+                    "",
+                    "<details>",
+                    f"<summary>{_escape_summary(s_label)}</summary>",
+                    "",
+                    f"{s_fence}suggestion",
+                    item["suggestion_block"],
+                    s_fence,
                     "",
                     "</details>",
                 ]

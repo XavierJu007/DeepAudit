@@ -667,7 +667,7 @@ def _normalize_interproc_chain_hint(
         max_chars=64,
     )
     severity = _scrub_text(str(raw_chain.get("severity") or "high").lower(), roots=roots, max_chars=32)
-    return {
+    hint: dict[str, Any] = {
         "source_file": _to_repo_rel_posix(
             str(raw_chain.get("source_file") or raw_chain.get("entrypoint_file") or (files[0] if files else "")),
             roots,
@@ -679,6 +679,127 @@ def _normalize_interproc_chain_hint(
         "files": files[:16],
         "symbols": hop_symbols[:16],
     }
+    access_path = raw_chain.get("access_path")
+    if isinstance(access_path, str) and access_path.strip():
+        hint["access_path"] = _scrub_text(access_path.strip(), roots=roots, max_chars=256)
+    dispatch_hops = _sanitize_dispatch_hops(raw_chain.get("dispatch_hops"), roots)
+    if dispatch_hops:
+        hint["dispatch_hops"] = dispatch_hops
+    step_locations = _sanitize_step_locations(raw_chain.get("step_locations"), roots)
+    if step_locations:
+        hint["step_locations"] = step_locations
+    return hint
+
+
+def _scrub_value(value: Any, roots: tuple[str, ...] = (), *, max_chars: int = _MAX_SNIPPET_CHARS) -> Any:
+    if isinstance(value, str):
+        return _scrub_text(value, roots=roots, max_chars=max_chars)
+    if isinstance(value, Mapping):
+        return {
+            _scrub_text(str(k), roots=roots, max_chars=128): _scrub_value(
+                v, roots=roots, max_chars=max_chars
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_scrub_value(v, roots=roots, max_chars=max_chars) for v in value[:64]]
+    return value
+
+
+def _extract_v31_field(source: Any, key: str) -> Any:
+    if isinstance(source, Mapping):
+        val = source.get(key)
+        if val is not None:
+            return val
+        for container_key in ("verification_artifact", "finding_metadata"):
+            container = source.get(container_key)
+            if isinstance(container, Mapping) and container.get(key) is not None:
+                return container.get(key)
+        return None
+    val = getattr(source, key, None)
+    if val is not None:
+        return val
+    for container_key in ("verification_artifact", "finding_metadata"):
+        container = getattr(source, container_key, None)
+        if isinstance(container, Mapping) and container.get(key) is not None:
+            return container.get(key)
+    return None
+
+
+def _sanitize_step_locations(raw_steps: Any, roots: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    if not isinstance(raw_steps, Sequence) or isinstance(raw_steps, (str, bytes)):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw_steps[:_MAX_SLICE_NODES]:
+        if not isinstance(entry, Mapping):
+            continue
+        rel = _to_repo_rel_posix(str(entry.get("file") or entry.get("file_path") or ""), roots)
+        raw_line = entry.get("line") or entry.get("line_start")
+        line = int(raw_line) if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1 else None
+        step: dict[str, Any] = {
+            "file": rel,
+            "line": line,
+            "symbol": _scrub_text(str(entry.get("symbol") or ""), roots=roots, max_chars=256),
+            "role": _scrub_text(str(entry.get("role") or ""), roots=roots, max_chars=64),
+            "access_path": (
+                _scrub_text(str(entry.get("access_path")), roots=roots, max_chars=256)
+                if entry.get("access_path")
+                else None
+            ),
+            "dispatch_kind": (
+                _scrub_text(str(entry.get("dispatch_kind")), roots=roots, max_chars=64)
+                if entry.get("dispatch_kind")
+                else None
+            ),
+            "snippet": _scrub_text(str(entry.get("snippet") or ""), roots=roots, max_chars=512),
+        }
+        if step["file"] or step["symbol"] or step["role"]:
+            out.append(step)
+    return out
+
+
+def _sanitize_dispatch_hops(raw_hops: Any, roots: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    if not isinstance(raw_hops, Sequence) or isinstance(raw_hops, (str, bytes)):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw_hops[:32]:
+        if isinstance(entry, Mapping):
+            out.append(_scrub_value(entry, roots=roots, max_chars=256))
+    return out
+
+
+def enrich_verifypack_payload(
+    finding: Any,
+    base_payload: Mapping[str, Any] | None = None,
+    *,
+    roots: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Additively attach redacted v31 proof fields without altering v29 keys or statuses."""
+    payload: dict[str, Any] = dict(base_payload) if isinstance(base_payload, Mapping) else {}
+
+    for proof_key in ("oast_proof", "symbolic_proof", "native_crash_proof", "redos_proof"):
+        if proof_key in payload and payload[proof_key] is not None:
+            continue
+        raw_proof = _extract_v31_field(finding, proof_key)
+        if isinstance(raw_proof, Mapping):
+            payload[proof_key] = _scrub_value(raw_proof, roots=roots)
+
+    if "step_locations" not in payload or not payload["step_locations"]:
+        steps = _sanitize_step_locations(_extract_v31_field(finding, "step_locations"), roots)
+        if steps:
+            payload["step_locations"] = steps
+
+    if "access_path" not in payload or not payload["access_path"]:
+        raw_ap = _extract_v31_field(finding, "access_path")
+        if isinstance(raw_ap, str) and raw_ap.strip():
+            payload["access_path"] = _scrub_text(raw_ap.strip(), roots=roots, max_chars=256)
+
+    if "dispatch_hops" not in payload or not payload["dispatch_hops"]:
+        hops = _sanitize_dispatch_hops(_extract_v31_field(finding, "dispatch_hops"), roots)
+        if hops:
+            payload["dispatch_hops"] = hops
+
+    return payload
 
 
 def _collect_interproc_taint_hints(

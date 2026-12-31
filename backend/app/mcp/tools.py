@@ -1,4 +1,4 @@
-"""Read-mostly ShadowLens MCP tools (exact allowlist of 18 tools)."""
+"""Read-mostly ShadowLens MCP tools (exact allowlist of 20 tools)."""
 
 from __future__ import annotations
 
@@ -101,6 +101,12 @@ _VALID_EXPORT_LOCALES = ("zh-CN", "en-US")
 _VALID_INSTANT_DOMAINS = ("security", "quality", "performance", "all")
 _MAX_INSTANT_CODE_LEN = 200_000
 _MAX_MCP_INLINE_BASE64_BYTES = 2 * 1024 * 1024
+_MAX_SYMBOLIC_CODE_LEN = 16_000
+_SYMBOLIC_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SYMBOLIC_SINK_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
+_VALID_SYMBOLIC_LANGUAGES = frozenset(
+    {"python", "javascript", "typescript", "java", "go", "php", "rust", "csharp", "c", "cpp"}
+)
 _MAX_MCP_INLINE_TEXT_BYTES = 512 * 1024
 _TEXT_PREVIEW_CHARS = 2000
 _BINARY_PREVIEW_BYTES = 256
@@ -521,6 +527,49 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "max_edges": {"type": "integer", "minimum": 1, "maximum": 60000, "default": 12000},
             },
             "required": ["project_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_compare_tasks",
+        "description": (
+            "Compare two Agent audit tasks within the same authorized project and return "
+            "redacted regression lifecycle counts (new, fixed, persisted, reopened, "
+            "verified patches) alongside structural diffs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "minLength": 1},
+                "baseline_task_id": {"type": "string", "minLength": 1},
+            },
+            "required": ["task_id", "baseline_task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "shadowlens_prove_sanitizer_bypass",
+        "description": (
+            "Run deterministic symbolic constraint proving (Z3 with safe AST fallback, "
+            "zero eval/exec) on a bounded code snippet to check whether sanitizer/guard "
+            "predicates admit a sink bypass or prove guarded unsat."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "minLength": 1, "maxLength": _MAX_SYMBOLIC_CODE_LEN},
+                "sink_kind": {"type": "string", "minLength": 1, "maxLength": 64},
+                "language": {
+                    "type": "string",
+                    "enum": sorted(_VALID_SYMBOLIC_LANGUAGES),
+                    "default": "python",
+                },
+                "var_name": {"type": "string", "minLength": 1, "maxLength": 128},
+                "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 5000, "default": 1500},
+            },
+            "required": ["code", "sink_kind"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -2660,13 +2709,147 @@ async def _exec_shadowlens_get_call_graph(
     return {"untrusted_data_notice": UNTRUSTED_DATA_NOTICE, **result}
 
 
+async def _exec_shadowlens_compare_tasks(
+    args: dict[str, Any], db: AsyncSession, current_user: User
+) -> dict[str, Any]:
+    from app.services.audit_engine.impact_cone import compare_findings_to_baseline
+
+    task_id = _require_str(args, "task_id")
+    baseline_task_id = _require_str(args, "baseline_task_id")
+
+    task = await db.get(AgentTask, task_id)
+    if task is None:
+        raise MCPError(NOT_FOUND, f"Agent task not found: {task_id}")
+    await _require_permission(db, task.project_id, current_user, ProjectPermission.VIEW)
+
+    baseline_task = await db.get(AgentTask, baseline_task_id)
+    if baseline_task is None or baseline_task.project_id != task.project_id:
+        raise MCPError(NOT_FOUND, f"Baseline task not found in project: {baseline_task_id}")
+
+    def _non_rejected_stmt(target_task_id: str):
+        return select(AgentFinding).where(
+            AgentFinding.task_id == target_task_id,
+            AgentFinding.critic_verdict.is_(None)
+            | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+        )
+
+    current_all = (await db.execute(_non_rejected_stmt(task.id))).scalars().all()
+    baseline_all = (await db.execute(_non_rejected_stmt(baseline_task.id))).scalars().all()
+
+    def _is_active(item: AgentFinding) -> bool:
+        st = str(item.status or "").strip().lower()
+        return st not in _EXCLUDED_AGENT_STATUSES
+
+    current_active = [item for item in current_all if _is_active(item)]
+    baseline_active = [item for item in baseline_all if _is_active(item)]
+
+    task_diff = compute_task_diff(
+        [_safe_normalize_agent(item) for item in baseline_active],
+        [_safe_normalize_agent(item) for item in current_active],
+        baseline_task_id=baseline_task.id,
+        current_task_id=task.id,
+    )
+
+    def _to_lifecycle_dict(item: AgentFinding) -> dict[str, Any]:
+        return {
+            **_safe_normalize_agent(item),
+            "status": item.status,
+            "file_path": _safe_rel_path(item.file_path),
+            "line_start": item.line_start,
+            "code_snippet": redact_secrets(item.code_snippet or "") if item.code_snippet else "",
+        }
+
+    lifecycle = compare_findings_to_baseline(
+        [_to_lifecycle_dict(item) for item in current_all],
+        [_to_lifecycle_dict(item) for item in baseline_all],
+    )
+
+    repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else {}
+    raw_pv_map = repo_stats.get("patch_verification")
+    pv_map = raw_pv_map if isinstance(raw_pv_map, dict) else {}
+    verified_patch_count = 0
+    for finding in current_active:
+        meta = finding.finding_metadata if isinstance(finding.finding_metadata, dict) else {}
+        vr = finding.verification_result if isinstance(finding.verification_result, dict) else {}
+        candidate_id = str(meta.get("candidate_id") or "").strip()
+        pv_entry = pv_map.get(finding.id) or (pv_map.get(candidate_id) if candidate_id else None)
+        if not isinstance(pv_entry, dict):
+            pv_entry = meta.get("patch_verification")
+        if not isinstance(pv_entry, dict):
+            pv_entry = vr.get("patch_verification")
+        if (
+            isinstance(pv_entry, dict)
+            and str(pv_entry.get("patch_status") or "").strip().lower() == "patch_verified"
+        ):
+            verified_patch_count += 1
+
+    lc_summary = lifecycle.get("summary") or {}
+    diff_summary = task_diff.get("summary") or {}
+    reopened_count = int(lc_summary.get("regressed") or 0)
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        "project_id": task.project_id,
+        "task_id": task.id,
+        "baseline_task_id": baseline_task.id,
+        "summary": {
+            "baseline_total": int(diff_summary.get("baseline_total") or 0),
+            "current_total": int(diff_summary.get("current_total") or 0),
+            "new_count": int(diff_summary.get("new_count") or 0),
+            "fixed_count": int(diff_summary.get("fixed_count") or 0),
+            "persisted_count": int(diff_summary.get("persistent_count") or 0),
+            "reopened_count": reopened_count,
+            "verified_patch_count": verified_patch_count,
+        },
+        "diff": task_diff,
+        "lifecycle": lifecycle,
+    }
+
+
+async def _exec_shadowlens_prove_sanitizer_bypass(args: dict[str, Any]) -> dict[str, Any]:
+    from app.services.audit_engine.symbolic_constraint_prover import (
+        prove_code_path_constraints,
+    )
+
+    code = _require_str(args, "code", max_len=_MAX_SYMBOLIC_CODE_LEN)
+    sink_kind = _require_str(args, "sink_kind", max_len=64).lower()
+    if not _SYMBOLIC_SINK_KIND_RE.match(sink_kind):
+        raise MCPError(INVALID_PARAMS, f"Invalid sink_kind format: {sink_kind}")
+
+    language = (_optional_str(args, "language", max_len=32) or "python").lower()
+    if language not in _VALID_SYMBOLIC_LANGUAGES:
+        raise MCPError(INVALID_PARAMS, f"Unsupported language: {language}")
+
+    var_name = _optional_str(args, "var_name", max_len=128)
+    if var_name is not None and not _SYMBOLIC_VAR_NAME_RE.match(var_name):
+        raise MCPError(INVALID_PARAMS, f"Invalid var_name identifier: {var_name}")
+
+    timeout_ms = _optional_int(args, "timeout_ms", default=1500, minimum=100, maximum=5000)
+
+    try:
+        result = await asyncio.to_thread(
+            prove_code_path_constraints,
+            code,
+            sink_kind,
+            language=language,
+            var_name=var_name,
+            timeout_ms=timeout_ms,
+        )
+    except ValueError as exc:
+        raise MCPError(INVALID_PARAMS, str(exc)) from None
+
+    return {
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        **result.to_dict(),
+    }
+
+
 async def execute_tool_payload(
     name: str,
     arguments: dict[str, Any] | None,
     db: AsyncSession,
     current_user: User,
 ) -> dict[str, Any]:
-    """Execute one of the 18 allowlisted tools and return its sanitized dict payload."""
+    """Execute one of the 20 allowlisted tools and return its sanitized dict payload."""
     if arguments is None:
         args: dict[str, Any] = {}
     elif isinstance(arguments, dict):
@@ -2710,6 +2893,10 @@ async def execute_tool_payload(
         payload = await _exec_shadowlens_diff_cone(args, db, current_user)
     elif name == "shadowlens_get_call_graph":
         payload = await _exec_shadowlens_get_call_graph(args, db, current_user)
+    elif name == "shadowlens_compare_tasks":
+        payload = await _exec_shadowlens_compare_tasks(args, db, current_user)
+    elif name == "shadowlens_prove_sanitizer_bypass":
+        payload = await _exec_shadowlens_prove_sanitizer_bypass(args)
     else:
         raise MCPError(INVALID_PARAMS, f"Unknown tool: {name}")
 
