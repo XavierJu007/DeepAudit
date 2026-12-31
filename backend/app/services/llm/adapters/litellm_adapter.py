@@ -254,6 +254,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
                     default_headers=self.config.custom_headers,
                     http_client=self.client,
                     timeout=self.config.timeout,
+                    max_retries=0,
                 )
             else:
                 # LiteLLM passes the same event hooks to replacement connections on retry.
@@ -339,6 +340,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
             "model": self._litellm_model,
             "messages": messages,
             "timeout": self.config.timeout,
+            "num_retries": 0,
             "temperature": request.temperature
             if request.temperature is not None
             else self.config.temperature,
@@ -411,6 +413,16 @@ class LiteLLMAdapter(BaseLLMAdapter):
                     "无法连接到 API 服务", self.config.provider, api_response=api_response
                 ) from None
             if isinstance(e, litellm.exceptions.APIError):
+                classified = _classify_stream_error(api_response or str(e))
+                if classified is not None:
+                    err = LLMError(
+                        classified[1],
+                        self.config.provider,
+                        e.status_code,
+                        api_response=api_response,
+                    )
+                    err.error_type = classified[0]  # type: ignore[attr-defined]
+                    raise err from None
                 raise LLMError(
                     "API 错误", self.config.provider, e.status_code, api_response=api_response
                 ) from None

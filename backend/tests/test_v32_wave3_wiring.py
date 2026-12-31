@@ -792,3 +792,109 @@ def test_nornelle_sarif_and_html_report_propagate_v32_proofs_with_csp_escaping(
                 check=False,
             )
             assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+
+
+def test_litellm_adapter_disables_hidden_sdk_and_litellm_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    import openai
+
+    from app.services.llm.adapters.litellm_adapter import LiteLLMAdapter
+    from app.services.llm.types import LLMConfig, LLMMessage, LLMProvider, LLMRequest
+
+    captured: dict[str, Any] = {}
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", _FakeAsyncOpenAI)
+    monkeypatch.setattr(litellm.secret_managers.main, "get_secret_bool", lambda _k: False)
+
+    cfg = LLMConfig(
+        provider=LLMProvider.OPENAI_COMPATIBLE,
+        api_key="test-key",
+        model="nvidia-spark/qwen4-35b-a3b",
+        base_url="https://api.openai.com/v1",
+    )
+    adapter = LiteLLMAdapter(cfg)
+    adapter._request_client()
+    assert captured["max_retries"] == 0
+
+    req = LLMRequest(messages=[LLMMessage(role="user", content="ping")])
+    kwargs = adapter._request_kwargs(req)
+    assert kwargs["num_retries"] == 0
+
+
+@pytest.mark.asyncio
+async def test_litellm_non_streaming_reasoning_loop_classified_and_skips_inner_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    from app.services.llm.adapters.litellm_adapter import LiteLLMAdapter
+    from app.services.llm.types import LLMConfig, LLMError, LLMMessage, LLMProvider, LLMRequest
+
+    calls = 0
+
+    async def _fake_acompletion(**_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        err = litellm.exceptions.APIError(
+            status_code=502,
+            message="Bad Gateway",
+            llm_provider="openai",
+            model="qwen4",
+        )
+        err.body = {"error": {"message": "模型的推理陷入了循环，重复同一段 14 行的内容"}}  # type: ignore[attr-defined]
+        raise err
+
+    cfg = LLMConfig(
+        provider=LLMProvider.OPENAI_COMPATIBLE,
+        api_key="test-key",
+        model="nvidia-spark/qwen4-35b-a3b",
+        base_url="https://api.openai.com/v1",
+    )
+    adapter = LiteLLMAdapter(cfg)
+    monkeypatch.setattr(adapter, "_request_client", lambda: object())
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+
+    req = LLMRequest(messages=[LLMMessage(role="user", content="ping")])
+    with pytest.raises(LLMError) as exc_info:
+        await adapter.complete(req)
+
+    assert calls == 1
+    assert getattr(exc_info.value, "error_type", None) == "reasoning_loop"
+    assert "复读循环" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_blind_repro_retry_detects_reasoning_loop_in_api_response() -> None:
+    from app.services.audit_engine.blind_repro.verdict_and_enrichment import _invoke_llm_with_retry
+    from app.services.llm.types import LLMError, LLMProvider
+
+    temps: list[float] = []
+
+    class _FakeLLM:
+        async def chat_completion(self, *, temperature: float, **_kwargs: Any) -> Any:
+            temps.append(temperature)
+            raise LLMError(
+                "LiteLLM (openai_compatible) API调用失败: API服务异常 (502)",
+                LLMProvider.OPENAI_COMPATIBLE,
+                502,
+                api_response="模型推理重复同一段内容被网关中止",
+            )
+
+    with pytest.raises(LLMError):
+        await _invoke_llm_with_retry(
+            _FakeLLM(),
+            messages=[{"role": "user", "content": "hi"}],
+            temperature=0.0,
+            max_tokens=100,
+            max_attempts=4,
+            base_delay=0.001,
+        )
+    assert len(temps) == 2
+    assert temps[0] == 0.0
+    assert temps[1] > 0.0

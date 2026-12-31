@@ -826,11 +826,12 @@ async def _invoke_llm_with_retry(
             delay = base_delay * (2 ** (attempt - 1))
             poisoning = is_context_poisoning_error(exc)
             status_code = _extract_llm_error_status(exc)
-            err_text = str(exc).lower()
+            raw_err = f"{exc}\n{getattr(exc, 'api_response', '') or ''}"
+            err_text = raw_err.lower()
             is_reasoning_loop = (
                 "reasoning_loop" in err_text
-                or "重复" in str(exc)
-                or "循环" in str(exc)
+                or "重复" in raw_err
+                or "循环" in raw_err
                 or str(getattr(exc, "error_type", "") or "").lower() == "reasoning_loop"
             )
             if is_reasoning_loop and attempt >= 2:
@@ -970,7 +971,7 @@ async def enrich_finding_report_for_repro(
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.0,
-            max_tokens=1800,
+            max_tokens=8192,
             fallback_llm_service=fallback_llm_service,
         )
     except Exception as exc:

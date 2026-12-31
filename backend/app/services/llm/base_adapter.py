@@ -111,6 +111,7 @@ class BaseLLMAdapter(ABC):
         """
         if isinstance(error, FatalLLMError):
             raise error
+        err_type = getattr(error, "error_type", None)
         message = str(error)
         status_code = llm_error_status(error, api_response=api_response)
 
@@ -119,6 +120,18 @@ class BaseLLMAdapter(ABC):
             api_response = getattr(error, 'api_response', None)
         if status_code in (401, 402, 403):
             api_response = sanitized_llm_detail(api_response or message, self.config.api_key, *self.config.custom_headers.values())
+
+        if err_type in {"reasoning_loop", "empty_reasoning_reply"}:
+            full_message = f"{context}: {message}" if context else message
+            llm_err = LLMError(
+                full_message,
+                self.config.provider,
+                status_code,
+                error,
+                api_response=api_response,
+            )
+            llm_err.error_type = err_type  # type: ignore[attr-defined]
+            raise llm_err
 
         # 针对不同错误类型提供更详细的信息
         if "超时" in message or "timeout" in message.lower():
@@ -166,6 +179,8 @@ class BaseLLMAdapter(ABC):
                 fatal = FatalLLMError.from_provider(error, self.config)
                 if fatal is not None:
                     raise fatal from None
+                if getattr(error, "error_type", None) in {"reasoning_loop", "empty_reasoning_reply"}:
+                    raise error
                 status_code = getattr(error, 'status_code', None)
 
                 # 如果是4xx错误（客户端错误），不重试

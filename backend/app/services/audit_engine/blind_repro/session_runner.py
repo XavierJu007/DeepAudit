@@ -844,7 +844,7 @@ async def _run_single_blind_attempt(
                 llm_service,
                 messages=messages,
                 temperature=0.0,
-                max_tokens=1400,
+                max_tokens=8192,
                 tools=tools_for_turn,
                 fallback_llm_service=fallback_llm_service,
             )
