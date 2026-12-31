@@ -421,7 +421,7 @@ async def test_mcp_v11_tool_catalog_annotations_and_forbidden_terms(v11_mcp_env)
             await client.post("/api/v1/mcp", json=_rpc("tools/list", req_id=1), headers=viewer_hdr)
         ).json()
         tools = res["result"]["tools"]
-        assert len(tools) == 18
+        assert len(tools) == 20
         by_name = {item["name"]: item for item in tools}
         assert NEW_MCP_TOOLS <= set(by_name)
         for name, spec in by_name.items():

@@ -499,7 +499,7 @@ async def test_mcp_v27_tools_registered_and_read_only(v27_mcp_env):
     ) as client:
         res = (await client.post("/api/v1/mcp", json=_rpc("tools/list"), headers=hdr)).json()
         tools = res["result"]["tools"]
-        assert len(tools) == 18
+        assert len(tools) == 20
         by_name = {item["name"]: item for item in tools}
         assert NEW_V27_TOOLS <= set(by_name)
         for name, spec in by_name.items():
