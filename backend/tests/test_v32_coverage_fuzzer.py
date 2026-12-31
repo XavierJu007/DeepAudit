@@ -126,6 +126,12 @@ def test_synthesize_c_libfuzzer_harness_variants() -> None:
     assert "parse_cstr(buf);" in cstr_harness
     assert "free(buf);" in cstr_harness
 
+    out_buf_src = "int parse_header(const char *input, char *out_name, size_t out_cap) { return (int)out_cap; }"
+    out_buf_harness = synthesize_c_libfuzzer_harness(out_buf_src, target_func="parse_header")
+    assert "char out[256];" in out_buf_harness
+    assert "parse_header(buf, out, sizeof(out));" in out_buf_harness
+    assert "free(buf);" in out_buf_harness
+
     with pytest.raises(ValueError):
         synthesize_c_libfuzzer_harness("int helper(int x) { return x; }")
 

@@ -307,6 +307,63 @@ def test_bundle_patch_reanchors_offsets_and_deduplicates_conflicting_hunks(
 
 
 @pytest.mark.asyncio
+async def test_shared_live_http_url_strips_braces_and_artifact_exempt_from_fp_gate(
+    tmp_path: Path,
+) -> None:
+    import urllib.parse
+
+    from app.services.audit_engine.agents.stages.live_verify_stage import (
+        LiveVerifyStageMixin,
+        _safe_url_port,
+    )
+    from app.services.audit_engine.agents.stages.patch_stage import PatchStageMixin
+
+    assert _safe_url_port(urllib.parse.urlsplit("http://127.0.0.1:18080}/api/foo")) is None
+    assert _safe_url_port(urllib.parse.urlsplit("http://127.0.0.1:18080/api/foo")) == 18080
+    candidates = LiveVerifyStageMixin._extract_shared_live_http_candidates(
+        'curl -sS "http://127.0.0.1:18080}/api/ping"',
+        '{"url": "http://127.0.0.1:18080}"}',
+        None,
+        port=18080,
+        base_url="http://127.0.0.1:18080",
+    )
+    assert all("}" not in u for _, u, _, _ in candidates)
+
+    # Deterministic compiled-artifact findings must not be downgraded by Balanced FP Gate.
+    board = AuditBlackboard("task-art-fp-exempt", tmp_path / "board-art-exempt")
+    art_finding = _make_finding(
+        finding_id="artifact-jar-1",
+        severity="critical",
+        file_path="java-svc/lib/legacy-helper.jar",
+        line_start=1,
+        line_end=1,
+        critic_verdict="accepted",
+        verification_tier="tier_c_static",
+        verification_status="confirmed",
+        verification_artifact={"deterministic_artifact_finding": True},
+    )
+    await board.add_finding(art_finding)
+
+    class _PatchStub(PatchStageMixin):
+        pass
+
+    stub = _PatchStub()
+    stub.root = tmp_path
+    stub.board = board
+    stub.status = "completed"
+    stub.audit_domain = "security"
+    stub.recon_model = None
+    stub.repo_stats = {}
+    stub._refresh_live_confirmation_gate = lambda *_a, **_kw: None
+    stub.config = SimpleNamespace(audit_profile="standard", audit_domain="security", output_language="zh-CN")
+    await stub._postprocess_findings()
+    snap = await board.to_snapshot()
+    stored = snap["findings"]["artifact-jar-1"]
+    assert stored["severity"] == "critical"
+    assert stored["critic_verdict"] == "accepted"
+
+
+@pytest.mark.asyncio
 async def test_hunter_slice_semantic_cache_isolation_and_hit_reuse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

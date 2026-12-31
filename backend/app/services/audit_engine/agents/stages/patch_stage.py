@@ -198,20 +198,27 @@ class PatchStageMixin:
                     cand, default_domain=default_issue_domain
                 )
                 existing_evidence_strs = _orch_attr("_format_counter_evidence", _format_counter_evidence)(list(cand.counter_evidence))
-                decision = evaluate_balanced_fp_gate(
-                    file_path=cand.file_path or target_path,
-                    severity=cand.severity,
-                    reachability=effective_reachability,
-                    counter_evidence=existing_evidence_strs,
-                    grounding_status=cand.grounding_status,
-                    cross_file_ctx=cross_file_ctx,
-                    critic_verdict=cand.critic_verdict,
-                    caller_checked=cand.caller_checked,
-                    defense_checked=cand.defense_checked,
-                    issue_type=cand.issue_domain,
-                    output_language=self.config.output_language,
+                is_deterministic_artifact = (
+                    isinstance(cand.verification_artifact, Mapping)
+                    and cand.verification_artifact.get("deterministic_artifact_finding") is True
                 )
-                if decision.verdict == "rejected_fp":
+                if is_deterministic_artifact:
+                    decision = None
+                else:
+                    decision = evaluate_balanced_fp_gate(
+                        file_path=cand.file_path or target_path,
+                        severity=cand.severity,
+                        reachability=effective_reachability,
+                        counter_evidence=existing_evidence_strs,
+                        grounding_status=cand.grounding_status,
+                        cross_file_ctx=cross_file_ctx,
+                        critic_verdict=cand.critic_verdict,
+                        caller_checked=cand.caller_checked,
+                        defense_checked=cand.defense_checked,
+                        issue_type=cand.issue_domain,
+                        output_language=self.config.output_language,
+                    )
+                if decision is not None and decision.verdict == "rejected_fp":
                     cand.critic_verdict = "rejected_fp"
                     seen_ev = set(existing_evidence_strs)
                     for item in decision.counter_evidence:
@@ -225,7 +232,7 @@ class PatchStageMixin:
                     )
                     if cand.verification_status == "confirmed":
                         cand.verification_status = "rejected_fp"
-                elif decision.verdict == "needs_review":
+                elif decision is not None and decision.verdict == "needs_review":
                     cand.critic_verdict = "downgraded"
                     cand.original_severity = cand.original_severity or cand.severity
                     cand.severity = decision.severity

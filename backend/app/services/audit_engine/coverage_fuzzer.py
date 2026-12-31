@@ -740,6 +740,16 @@ def _classify_c_signature(param_list: str) -> str | None:
                     return "const_bytes_len"
                 return "const_char_len"
             return "mut_bytes_len"
+    if len(parts) == 3:
+        first, second, third = parts
+        if (
+            first.startswith("const ")
+            and _CHAR_PTR_RE.match(first)
+            and _CHAR_PTR_RE.match(second)
+            and not second.startswith("const ")
+            and _LEN_PARAM_RE.match(third)
+        ):
+            return "c_str_out_buf"
     if len(parts) == 1 and _CHAR_PTR_RE.match(parts[0]):
         return "c_str"
     return None
@@ -786,6 +796,17 @@ def synthesize_c_libfuzzer_harness(
             "    if (!buf) return 0;\n"
             "    if (size > 0) memcpy(buf, data, size);\n"
             f"    {matched_name}((char *)buf, size);\n"
+            "    free(buf);\n"
+            "    return 0;"
+        )
+    elif matched_kind == "c_str_out_buf":
+        body = (
+            "    char *buf = (char *)malloc(size + 1);\n"
+            "    if (!buf) return 0;\n"
+            "    if (size > 0) memcpy(buf, data, size);\n"
+            "    buf[size] = '\\0';\n"
+            "    char out[256];\n"
+            f"    {matched_name}(buf, out, sizeof(out));\n"
             "    free(buf);\n"
             "    return 0;"
         )

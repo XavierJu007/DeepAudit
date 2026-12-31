@@ -250,7 +250,14 @@ in 3–8 turns. For each finding check all six:
      helper functions and unreachable non-handler code — NOT to exported HTTP/API/serverless/framework
      request handlers (e.g. `export [default] [async] function *(req: Request, res: Response)`,
      `module.exports = (req, res) => ...`, Go `func *(w http.ResponseWriter, r *http.Request)`,
-     serverless `handler(event, context)`, or framework-discovered controllers/routes). When an
+     serverless `handler(event, context)`, or framework-discovered controllers/routes), and NOT to
+     exported library/FFI/worker APIs (e.g. C/C++ `extern "C"` or public-header functions, Rust
+     `pub extern` functions, exported Go package functions/methods, or standalone worker modules)
+     with a confirmed unguarded sink. For exported library/FFI/worker APIs lacking intra-repo
+     callers, mark `downgraded` (`reachability="internal_unproven"`), NEVER `rejected_fp`; reserve
+     `rejected_fp` strictly for actual non-bugs (parameterized queries, validated allowlists,
+     bounds-checked copies like `snprintf`, safe parsers like `yaml.safe_load`/`defusedxml`, atomic
+     DB locks, linear regexes, owner-scoped queries). When an
      exported HTTP/API handler has a real source->sink flaw whose in-repo route registration lives
      outside the repository, do NOT reject it as dead code; accept it (or calibrate to `medium` with
      the external-mount assumption noted in `attack_preconditions` if upstream middleware/auth cannot
@@ -305,8 +312,11 @@ direct source inspection proves otherwise:
    redirect controls, auto-escaping, and safe parsers.
 3. Verify whether the sink is zero-caller dead code (0 callers -> `rejected_fp` ONLY for unexported
    internal helpers or non-handler code — NEVER reject exported HTTP/API/serverless request handlers
-   such as `(req, res)`, `http.ResponseWriter`, `handler(event, context)`, or framework controllers
-   merely because route registration is external), test-only,
+   such as `(req, res)`, `http.ResponseWriter`, `handler(event, context)`, or framework controllers,
+   and NEVER reject exported library/FFI/worker APIs such as C/C++ `extern "C"`/public-header
+   functions, Rust `pub extern`, or exported Go package functions/methods with a confirmed unguarded
+   sink merely because no `main()` or HTTP caller lives in the same repository; mark those
+   `downgraded` with `reachability="internal_unproven"`), test-only,
    CLI/admin-only, default-disabled in config (quote exact verbatim defaults from `application*.yml` /
    `.env.example` — never guess default passwords/flags or random-per-boot keys; e.g.
    `gen.allowOverwrite: false` MUST NOT confirm as default-exploitable `medium`/`high`), blocked by a

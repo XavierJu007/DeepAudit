@@ -329,6 +329,7 @@ class AuditBlackboard:
                 cand_cwe = canonical_cwe(finding.cwe_id, finding.title)
                 cand_file = _normalized_file(finding.file_path) if finding.file_path else ""
                 cand_line = int(finding.line_start or 0)
+                cand_sym = _canonical_symbol(finding.symbol_name)
                 if cand_cwe and cand_file and cand_line > 0:
                     for other_id, other in findings.items():
                         if other.critic_verdict == "rejected_fp":
@@ -338,6 +339,7 @@ class AuditBlackboard:
                             and _normalized_file(other.file_path) == cand_file
                             and int(other.line_start or 0) > 0
                             and abs(int(other.line_start or 0) - cand_line) <= 3
+                            and _canonical_symbol(other.symbol_name) == cand_sym
                         ):
                             stable_id = other_id
                             existing = other

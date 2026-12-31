@@ -215,6 +215,13 @@ class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
             request=request,
         )
 
+def _safe_url_port(parsed: urllib.parse.SplitResult) -> int | None:
+    try:
+        return parsed.port
+    except ValueError:
+        return None
+
+
 async def _run_modern_protocol_live_probes(
     project_root: Path,
     raw_route_matrix: Mapping[str, Any] | None,
@@ -283,7 +290,7 @@ async def _run_modern_protocol_live_probes(
 
     if has_ws and host_reachable and parsed.hostname:
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-        port = parsed.port or (443 if ws_scheme == "wss" else 80)
+        port = _safe_url_port(parsed) or (443 if ws_scheme == "wss" else 80)
         ws_paths: list[str] = []
         for item in ws.get("endpoints") or ():
             target = str(item.get("target") or "") if isinstance(item, Mapping) else ""
@@ -300,10 +307,11 @@ async def _run_modern_protocol_live_probes(
                     {"ws_url": ws_url, "error": redact_secrets(str(exc))[:200]}
                 )
 
-    if has_grpc and host_reachable and parsed.hostname and parsed.port:
+    grpc_port = _safe_url_port(parsed)
+    if has_grpc and host_reachable and parsed.hostname and grpc_port:
         try:
             report["grpc"] = await probe_grpc_reflection_live(
-                parsed.hostname, parsed.port, timeout_s=8.0
+                parsed.hostname, grpc_port, timeout_s=8.0
             )
         except Exception as exc:
             report["grpc"] = {"error": redact_secrets(str(exc))[:200]}
@@ -1180,9 +1188,9 @@ class LiveVerifyStageMixin:
         port: int,
         base_url: str,
     ) -> list[tuple[str, str, dict[str, str], str | None]]:
-        url_re = re.compile(rf"https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*")
+        url_re = re.compile(rf"https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*{{}}]*")
         provenance_cmd_re = re.compile(
-            rf"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*]*)",
+            rf"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://(?:127\.0\.0\.1|localhost):{port}[^\s'\"<>)*{{}}]*)",
             re.IGNORECASE,
         )
         candidates: list[tuple[str, str, dict[str, str], str | None]] = []
@@ -1199,7 +1207,7 @@ class LiveVerifyStageMixin:
             body: str | None = None,
         ) -> None:
             norm_method = method.upper()
-            norm_url = raw_url.rstrip(".,;]")
+            norm_url = raw_url.rstrip(".,;:'\")}]>")
             norm_headers = dict(headers or {})
             if not norm_url or norm_method not in _SHARED_ALLOWED_METHODS:
                 return
@@ -1373,7 +1381,7 @@ class LiveVerifyStageMixin:
             if (
                 parsed_url.scheme != parsed_base.scheme
                 or (parsed_url.hostname or "").lower() not in {"127.0.0.1", "localhost"}
-                or parsed_url.port != port
+                or _safe_url_port(parsed_url) != port
                 or parsed_url.username is not None
                 or parsed_url.password is not None
             ):
@@ -1622,7 +1630,11 @@ class LiveVerifyStageMixin:
                 and cand.verification_tier != "tier_a_live_verified"
             ):
                 if sev == "medium":
-                    if _orch_attr("_is_http_reproducible_medium", _is_http_reproducible_medium)(cand):
+                    if (
+                        _orch_attr("_is_http_reproducible_medium", _is_http_reproducible_medium)(cand)
+                        or _classify_native_verifier_kind(cand) is not None
+                        or PurePosixPath(_finding_file_path(cand)).suffix.lower() in _C_CPP_SUFFIXES
+                    ):
                         medium_candidates.append(cand)
                 else:
                     high_and_other.append(cand)
