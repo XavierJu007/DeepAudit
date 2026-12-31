@@ -1704,6 +1704,32 @@ class LiveVerifyStageMixin:
                 summary["env_error"] += 1
             self.repo_stats["blind_live_reproduction"] = summary
 
+        def _is_non_http_for_blind_repro(cand: CandidateFinding) -> bool:
+            art = (
+                cand.verification_artifact
+                if isinstance(cand.verification_artifact, Mapping)
+                else {}
+            )
+            if art.get("deterministic_artifact_finding") is True:
+                return True
+            fpath = _finding_file_path(cand)
+            pure = PurePosixPath(fpath)
+            lower_name = pure.name.lower()
+            suffix = pure.suffix.lower()
+            if lower_name in {"dockerfile", "containerfile"} or lower_name.startswith(
+                ("dockerfile.", "containerfile.")
+            ):
+                return True
+            if suffix in {".jar", ".war", ".ear", ".class", ".whl", ".pyc", ".wasm"}:
+                return True
+            if suffix in _C_CPP_SUFFIXES or suffix in {".rs", ".go"}:
+                has_http_hint = bool(art.get("url") or art.get("endpoint")) or (
+                    "http://" in (cand.poc_script or "").lower()
+                    or "https://" in (cand.poc_script or "").lower()
+                )
+                return not has_http_hint
+            return False
+
         async def _execute_against_transport(
             transport: Any,
             *,
@@ -1714,6 +1740,9 @@ class LiveVerifyStageMixin:
         ) -> None:
             effective_notes = _orch_attr("_append_repro_lesson_hints", _append_repro_lesson_hints)(runtime_notes, prior_lessons)
             for cand in eligible:
+                if _is_non_http_for_blind_repro(cand):
+                    summary["skipped"] += 1
+                    continue
                 if self.cancel.is_set():
                     res = BlindReproResult(
                         verdict="skipped",

@@ -364,6 +364,35 @@ async def test_shared_live_http_url_strips_braces_and_artifact_exempt_from_fp_ga
 
 
 @pytest.mark.asyncio
+async def test_blind_repro_retry_jitters_temperature_and_caps_reasoning_loop() -> None:
+    from app.services.audit_engine.blind_repro.verdict_and_enrichment import _invoke_llm_with_retry
+
+    class _LoopErr(RuntimeError):
+        status_code = 502
+        error_type = "reasoning_loop"
+
+    temps: list[float] = []
+
+    class _FakeLLM:
+        async def chat_completion(self, *, temperature: float, **_kwargs: Any) -> Any:
+            temps.append(temperature)
+            raise _LoopErr("Stream reasoning_loop error: 重复同一段 (502)")
+
+    with pytest.raises(_LoopErr):
+        await _invoke_llm_with_retry(
+            _FakeLLM(),
+            messages=[{"role": "user", "content": "hi"}],
+            temperature=0.0,
+            max_tokens=100,
+            max_attempts=4,
+            base_delay=0.001,
+        )
+    assert len(temps) == 2
+    assert temps[0] == 0.0
+    assert temps[1] > 0.0
+
+
+@pytest.mark.asyncio
 async def test_hunter_slice_semantic_cache_isolation_and_hit_reuse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

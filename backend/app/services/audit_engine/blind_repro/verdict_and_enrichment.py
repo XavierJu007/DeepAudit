@@ -825,19 +825,32 @@ async def _invoke_llm_with_retry(
                 raise
             delay = base_delay * (2 ** (attempt - 1))
             poisoning = is_context_poisoning_error(exc)
+            status_code = _extract_llm_error_status(exc)
+            err_text = str(exc).lower()
+            is_reasoning_loop = (
+                "reasoning_loop" in err_text
+                or "重复" in str(exc)
+                or "循环" in str(exc)
+                or str(getattr(exc, "error_type", "") or "").lower() == "reasoning_loop"
+            )
+            if is_reasoning_loop and attempt >= 2:
+                raise
             if poisoning:
                 cur_temperature = min(0.4, max(temperature, 0.0) + 0.15 * attempt)
-            status_code = _extract_llm_error_status(exc)
+            elif is_reasoning_loop or status_code == 502:
+                cur_temperature = min(0.55, max(temperature, 0.0) + 0.2 * attempt)
             status_note = f", status={status_code}" if status_code is not None else ""
             poison_note = ", context_poisoning=True" if poisoning else ""
+            loop_note = ", reasoning_loop=True" if is_reasoning_loop else ""
             logger.warning(
-                "Blind reproducer LLM call failed (attempt %d/%d, %s%s%s); "
+                "Blind reproducer LLM call failed (attempt %d/%d, %s%s%s%s); "
                 "retrying in %.1fs (next temperature=%.2f)",
                 attempt,
                 attempts,
                 type(exc).__name__,
                 status_note,
                 poison_note,
+                loop_note,
                 delay,
                 cur_temperature,
             )
