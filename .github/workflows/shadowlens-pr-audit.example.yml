@@ -186,6 +186,7 @@ jobs:
             --annotations-out shadowlens-annotations.json
             --sarif-out shadowlens-pr-audit.sarif
             --fail-on "$FAIL_ON"
+            --max-count "$MAX_COUNT"
             --json
           )
           if [ -n "$BASE_REF" ] && [ -n "$HEAD_REF" ]; then
@@ -196,13 +197,26 @@ jobs:
           echo "pr_audit_exit=${PR_AUDIT_EXIT}" >> "$GITHUB_OUTPUT"
 
           python3 - <<'PY'
+          import html
           import json
           import os
+          import re
           from pathlib import Path
 
           def load_json(path: str) -> dict:
               p = Path(path)
               return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+          def safe_inline(value: object) -> str:
+              text = str(value if value is not None else "").replace("\r", " ").replace("\n", " ")
+              text = text.replace("`", "'")
+              return html.escape(text, quote=True)
+
+          def fenced_plain_text(content: str) -> list[str]:
+              escaped = html.escape(content, quote=False)
+              longest = max((len(m.group(0)) for m in re.finditer(r"`+", escaped)), default=0)
+              fence = "`" * max(3, longest + 1)
+              return [f"{fence}text", escaped, fence]
 
           task = load_json("shadowlens-task.json")
           diff = load_json("shadowlens-diff.json")
@@ -224,30 +238,40 @@ jobs:
           )
           extra = [
               "",
-              f"- **Task ID**: `{task.get('id', 'n/a')}` (`{task.get('status', 'unknown')}`)",
-              f"- **Regression Gate**: `{gate_status}` (fail on `{fail_on}`, max `{max_count}`)",
+              f"- **Task ID**: `{safe_inline(task.get('id', 'n/a'))}` (`{safe_inline(task.get('status', 'unknown'))}`)",
+              f"- **Regression Gate**: `{safe_inline(gate_status)}` (fail on `{safe_inline(fail_on)}`, max `{safe_inline(max_count)}`)",
               (
-                  f"- **Diff Counts**: new=`{diff_summary.get('new_count', 0)}` | "
-                  f"fixed=`{diff_summary.get('fixed_count', 0)}` | "
-                  f"persistent=`{diff_summary.get('persistent_count', 0)}`"
+                  f"- **Diff Counts**: new=`{safe_inline(diff_summary.get('new_count', 0))}` | "
+                  f"fixed=`{safe_inline(diff_summary.get('fixed_count', 0))}` | "
+                  f"persistent=`{safe_inline(diff_summary.get('persistent_count', 0))}`"
               ),
               "",
               "### Reachable SCA Summary",
               (
-                  f"- **Reachable**: `{recon_summary.get('reachable_cves_count', 0)}` | "
-                  f"**Imported Only**: `{recon_summary.get('imported_only_cves_count', 0)}` | "
-                  f"**Unreachable**: `{recon_summary.get('unreachable_cves_count', 0)}`"
+                  f"- **Reachable**: `{safe_inline(recon_summary.get('reachable_cves_count', 0))}` | "
+                  f"**Imported Only**: `{safe_inline(recon_summary.get('imported_only_cves_count', 0))}` | "
+                  f"**Unreachable**: `{safe_inline(recon_summary.get('unreachable_cves_count', 0))}`"
               ),
               "",
               "### Attack Chains & High-Risk Flows",
-              f"- **Traced Candidate Attack Chains**: `{recon_summary.get('candidate_paths_count', len(candidate_paths))}`",
+              f"- **Traced Candidate Attack Chains**: `{safe_inline(recon_summary.get('candidate_paths_count', len(candidate_paths)))}`",
           ]
-          for flow in high_risk_flows[:5]:
-              extra.append(f"- {flow}")
+          flow_lines = [
+              f"- {str(flow).replace(chr(13), ' ').replace(chr(10), ' ')}"
+              for flow in high_risk_flows[:5]
+          ]
+          if flow_lines:
+              extra.extend([""] + fenced_plain_text("\n".join(flow_lines)))
 
           diff_md = Path("shadowlens-diff-summary.md")
           if diff_md.exists():
-              extra.extend(["", "<details><summary>Diff Gate Details</summary>", "", diff_md.read_text(encoding="utf-8").strip(), "", "</details>"])
+              diff_text = diff_md.read_text(encoding="utf-8").strip()
+              if diff_text:
+                  extra.extend(
+                      ["", "<details><summary>Diff Gate Details</summary>", ""]
+                      + fenced_plain_text(diff_text)
+                      + ["", "</details>"]
+                  )
 
           comment_path.write_text(base_md + "\n" + "\n".join(extra) + "\n", encoding="utf-8")
           PY

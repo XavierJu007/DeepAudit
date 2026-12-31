@@ -791,6 +791,8 @@ def _load_pr_findings_json(raw_path: str) -> tuple[list[dict[str, Any]], dict[st
 def _run_pr_audit(args: argparse.Namespace) -> int:
     if args.max_annotations < 0:
         raise ValueError("--max-annotations must be >= 0.")
+    if args.max_count < 0:
+        raise ValueError("--max-count must be >= 0.")
     if bool(args.base_ref) != bool(args.head_ref):
         raise ValueError("Provide both --base-ref and --head-ref when computing git diff.")
 
@@ -808,7 +810,7 @@ def _run_pr_audit(args: argparse.Namespace) -> int:
         )
 
     findings, patch_verification = _load_pr_findings_json(args.findings_json)
-    gate = evaluate_pr_gate(findings, fail_on=args.fail_on)
+    gate = evaluate_pr_gate(findings, fail_on=args.fail_on, max_count=args.max_count)
     markdown = render_pr_markdown(
         findings,
         patch_verification=patch_verification,
@@ -816,6 +818,7 @@ def _run_pr_audit(args: argparse.Namespace) -> int:
         head_ref=head_ref,
         changed_files=changed_files,
         fail_on=args.fail_on,
+        max_count=args.max_count,
     )
     annotations = build_pr_annotations(
         findings,
@@ -861,7 +864,8 @@ def _run_pr_audit(args: argparse.Namespace) -> int:
         )
         print(
             f"ShadowLens PR Audit {gate['verdict']}: blocking={gate['blocking_count']}, "
-            f"evaluated={gate['evaluated_count']}, annotations={len(annotations)}{changed_label}."
+            f"max_count={args.max_count}, evaluated={gate['evaluated_count']}, "
+            f"annotations={len(annotations)}{changed_label}."
         )
     return 0 if gate["passed"] else 2
 
@@ -1403,6 +1407,12 @@ def _build_parser() -> _CliParser:
         "--fail-on",
         default="high",
         help="Severity gate threshold (critical, high, medium, low, info, none, or comma-separated list; default: high).",
+    )
+    p_pr_audit.add_argument(
+        "--max-count",
+        type=int,
+        default=0,
+        help="Maximum allowed blocking findings before failing the gate (default: 0).",
     )
     p_pr_audit.add_argument("--sarif-out", help="Optionally write redacted SARIF 2.1.0 report to path.")
     p_pr_audit.add_argument("--json", action="store_true", help="Output JSON verdict summary.")

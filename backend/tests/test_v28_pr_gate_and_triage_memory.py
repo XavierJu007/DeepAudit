@@ -22,6 +22,7 @@ from app.db.session import get_db
 from app.models import Project, ProjectMember, User
 from app.services.audit_engine.project_security_memory import (
     ProjectSecurityMemory,
+    count_triage_memory,
     delete_triage_memory_entry,
     list_triage_memory,
 )
@@ -33,6 +34,8 @@ from app.services.pr_audit_renderer import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PR_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "shadowlens-pr-audit.example.yml"
+DOCKER_PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "docker-publish.yml"
+COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 
 SECRET_BEARER = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiJ9.sig_super_secret"
 SECRET_OPENAI = "sk-proj-supersecret9876543210abcdef"
@@ -131,6 +134,7 @@ def test_evaluate_pr_gate_thresholds_and_suppressions():
         "passed": True,
         "verdict": "PASS",
         "fail_on": "none",
+        "max_count": 0,
         "threshold_severities": [],
         "evaluated_count": 4,
         "suppressed_count": 2,
@@ -162,6 +166,87 @@ def test_evaluate_pr_gate_thresholds_and_suppressions():
         evaluate_pr_gate(findings, fail_on="severe")
     with pytest.raises(ValueError):
         evaluate_pr_gate(findings, fail_on="none,high")
+    with pytest.raises(ValueError):
+        evaluate_pr_gate(findings, fail_on="high", max_count=-1)
+    with pytest.raises(ValueError):
+        evaluate_pr_gate(findings, fail_on="high", max_count=True)
+
+
+def test_evaluate_pr_gate_and_cli_max_count(tmp_path, capsys):
+    findings = _sample_findings()
+    # blocking_count=2 for fail_on="high" (1 critical + 1 high; suppressed/rejected excluded)
+    assert evaluate_pr_gate(findings, fail_on="high", max_count=0)["passed"] is False
+    assert evaluate_pr_gate(findings, fail_on="high", max_count=1)["passed"] is False
+    eq_gate = evaluate_pr_gate(findings, fail_on="high", max_count=2)
+    assert eq_gate["passed"] is True
+    assert eq_gate["verdict"] == "PASS"
+    assert eq_gate["blocking_count"] == 2
+    assert eq_gate["max_count"] == 2
+
+    md_ok = render_pr_markdown(findings, fail_on="high", max_count=2)
+    assert "## ShadowLens PR Audit: PASS" in md_ok
+    assert "blocking: `2`, max: `2`" in md_ok
+    md_fail = render_pr_markdown(findings, fail_on="high", max_count=1)
+    assert "## ShadowLens PR Audit: FAIL" in md_fail
+    assert "blocking: `2`, max: `1`" in md_fail
+
+    findings_file = tmp_path / "findings.json"
+    findings_file.write_text(json.dumps(findings), encoding="utf-8")
+
+    assert (
+        shadowlens_cli.main(
+            [
+                "pr-audit",
+                "--findings-json",
+                str(findings_file),
+                "--fail-on",
+                "high",
+                "--max-count",
+                "2",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["passed"] is True
+    assert ok_payload["max_count"] == 2
+    assert ok_payload["blocking_count"] == 2
+
+    assert (
+        shadowlens_cli.main(
+            [
+                "pr-audit",
+                "--findings-json",
+                str(findings_file),
+                "--fail-on",
+                "high",
+                "--max-count",
+                "1",
+                "--json",
+            ]
+        )
+        == 2
+    )
+    fail_payload = json.loads(capsys.readouterr().out)
+    assert fail_payload["passed"] is False
+    assert fail_payload["max_count"] == 1
+
+    assert (
+        shadowlens_cli.main(
+            [
+                "pr-audit",
+                "--findings-json",
+                str(findings_file),
+                "--fail-on",
+                "high",
+                "--max-count",
+                "-1",
+            ]
+        )
+        == 1
+    )
+    assert "--max-count" in capsys.readouterr().err
 
 
 def test_render_pr_markdown_badges_diffs_redaction_and_determinism():
@@ -598,7 +683,33 @@ async def test_projects_triage_memory_api_rbac_404_and_traversal(triage_api_env)
             body = resp.json()
             assert body["project_id"] == "proj-1"
             assert body["total"] == 2
+            assert body["has_more"] is False
             _assert_no_secrets(resp.text)
+
+        # True SQL COUNT(*) total + has_more when limit < count (and with verdict filter)
+        limited = await client.get(
+            "/api/v1/projects/proj-1/triage-memory?limit=1", headers=hdr("owner")
+        )
+        assert limited.status_code == 200
+        limited_body = limited.json()
+        assert len(limited_body["items"]) == 1
+        assert limited_body["total"] == 2
+        assert limited_body["has_more"] is True
+
+        filtered = await client.get(
+            "/api/v1/projects/proj-1/triage-memory?verdict=confirmed&limit=1",
+            headers=hdr("owner"),
+        )
+        assert filtered.status_code == 200
+        filtered_body = filtered.json()
+        assert len(filtered_body["items"]) == 1
+        assert filtered_body["total"] == 1
+        assert filtered_body["has_more"] is False
+
+        assert count_triage_memory("proj-1") == 2
+        assert count_triage_memory("proj-1", verdict="confirmed") == 1
+        assert count_triage_memory("proj-2") == 1
+        assert len(list_triage_memory("proj-1", limit=1)) == 1
 
         # GET denied for outsider, 404 for missing project
         assert (
@@ -675,3 +786,103 @@ def test_workflow_invokes_pr_audit_subcommand():
     assert "--markdown-out shadowlens-pr-comment.md" in raw
     assert "--annotations-out shadowlens-annotations.json" in raw
     assert "--sarif-out shadowlens-pr-audit.sarif" in raw
+    assert '--max-count "$MAX_COUNT"' in raw
+
+
+def test_workflow_neutralizes_untrusted_pr_comment_additions(tmp_path):
+    doc = yaml.safe_load(PR_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = doc["jobs"]["shadowlens-pr-audit"]["steps"]
+    pr_step = next(s for s in steps if s.get("id") == "pr_audit")
+    script = pr_step["with"]["script"] if "with" in pr_step else pr_step["run"]
+    # Extract the final Python heredoc that appends supplementary sections to shadowlens-pr-comment.md
+    py_block = script.split("python3 - <<'PY'\n")[-1].split("\nPY")[0]
+
+    (tmp_path / "shadowlens-pr-comment.md").write_text(
+        "<!-- shadowlens-pr-audit-bot -->\n## ShadowLens PR Audit: FAIL\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "shadowlens-task.json").write_text(
+        json.dumps(
+            {
+                "id": "t1`<script>alert(1)</script>",
+                "status": "completed",
+                "repo_stats": {
+                    "high_risk_flows": [
+                        "<img src=x onerror=alert(1)> ![track](https://evil.test/px) ```end"
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "shadowlens-diff.json").write_text(
+        json.dumps({"summary": {"new_count": 1, "fixed_count": 0, "persistent_count": 0}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "shadowlens-diff-summary.md").write_text(
+        "## Diff\n</details><script>alert(2)</script>\n[evil](https://evil.test)\n```",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        ["python3", "-c", py_block],
+        cwd=tmp_path,
+        env={"GATE_STATUS": "FAIL", "FAIL_ON": "high", "MAX_COUNT": "1"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    rendered = (tmp_path / "shadowlens-pr-comment.md").read_text(encoding="utf-8")
+    assert rendered.startswith("<!-- shadowlens-pr-audit-bot -->")
+    assert "<script>" not in rendered
+    assert "<img " not in rendered
+    assert rendered.count("</details>") == 1
+    assert "````text" in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+    assert "&lt;img src=x onerror=alert(1)&gt;" in rendered
+    assert "&lt;/details&gt;&lt;script&gt;alert(2)&lt;/script&gt;" in rendered
+
+
+def test_compose_and_docker_publish_hardening():
+    compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    assert compose["services"]["backend"]["ports"] == ["127.0.0.1:8000:8000"]
+    assert "SECRET_KEY:-" in COMPOSE_PATH.read_text(encoding="utf-8")
+    assert "docker-compose.prod*.yml" in COMPOSE_PATH.read_text(encoding="utf-8")
+
+    publish = yaml.safe_load(DOCKER_PUBLISH_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = publish["jobs"]["build-and-push"]["steps"]
+    meta_step = next(s for s in steps if s.get("id") == "meta")
+    meta_run = meta_step["run"]
+    assert "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" in meta_run
+    assert meta_run.index("grep -Eq") < meta_run.index('echo "tag=$TAG"')
+
+    def run_meta(tag_value: str) -> subprocess.CompletedProcess[str]:
+        out_file = Path("/dev/null")
+        return subprocess.run(
+            ["bash", "-e", "-c", meta_run],
+            env={
+                "EVENT_NAME": "workflow_dispatch",
+                "REPO_OWNER": "ExampleOrg",
+                "REF_NAME": "v1.0.0",
+                "INPUT_TAG": tag_value,
+                "GITHUB_OUTPUT": str(out_file),
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    for valid in ("latest", "v4.0.5", "_rc.1-test", "a" * 128):
+        assert run_meta(valid).returncode == 0, valid
+    for invalid in (
+        "v1\nfoo=bar",
+        "v1\n",
+        "v1\r",
+        ".hidden",
+        "-dash",
+        "a/b",
+        "a:b",
+        "a b",
+        "a" * 129,
+    ):
+        assert run_meta(invalid).returncode != 0, repr(invalid)

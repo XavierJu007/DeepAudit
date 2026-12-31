@@ -1239,13 +1239,15 @@ async def get_project_triage_memory(
         items = await asyncio.to_thread(
             mem.list_triage_memory, project.id, verdict=verdict, limit=limit
         )
+        total = await asyncio.to_thread(mem.count_triage_memory, project.id, verdict=verdict)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
     stats = await asyncio.to_thread(mem.get_project_memory_stats, project.id)
     return {
         "project_id": project.id,
         "items": items,
-        "total": len(items),
+        "total": total,
+        "has_more": total > len(items),
         "stats": stats,
     }
 
