@@ -27,6 +27,10 @@ from typing import Any
 from tree_sitter import Node, Parser
 from tree_sitter_language_pack import get_parser
 
+from .interproc_dispatch import (
+    canonicalize_access_path,
+    extract_field_literals,
+)
 from .sanitizer_semantics import SanitizerAssessment, assess_sanitizer
 
 _THREAD_LOCAL = threading.local()
@@ -1125,6 +1129,7 @@ class _TaintAnalyzer:
         # Map lookup key (including bare name without $ for PHP) -> canonical param name.
         self.param_lookup: dict[str, str] = {}
         self.env: dict[str, set[str]] = {}
+        self.clean_fields: set[str] = set()
         for raw in param_names:
             p = raw.strip()
             if not p:
@@ -1189,20 +1194,96 @@ class _TaintAnalyzer:
     def _assign(self, lhs_key: str | None, origins: set[str]) -> None:
         if not lhs_key:
             return
+        prefix = f"{lhs_key}."
         if origins:
             self.env[lhs_key] = set(origins)
+            self.clean_fields.discard(lhs_key)
+            for c in [x for x in self.clean_fields if x.startswith(prefix)]:
+                self.clean_fields.discard(c)
         else:
             self.env.pop(lhs_key, None)
+            for k in [x for x in self.env if x.startswith(prefix)]:
+                self.env.pop(k, None)
+            if "." in lhs_key:
+                self.clean_fields.add(lhs_key)
         if self.lang == "php" and lhs_key.startswith("$"):
             bare = lhs_key[1:]
             if origins:
                 self.env[bare] = set(origins)
+                self.clean_fields.discard(bare)
             else:
                 self.env.pop(bare, None)
+                if "." in bare:
+                    self.clean_fields.add(bare)
+
+    def _clear_object_root(self, lhs_key: str) -> None:
+        prefix = f"{lhs_key}."
+        self.env.pop(lhs_key, None)
+        for k in [x for x in self.env if x.startswith(prefix)]:
+            self.env.pop(k, None)
+        for c in [x for x in self.clean_fields if x == lhs_key or x.startswith(prefix)]:
+            self.clean_fields.discard(c)
+
+    def _assign_literal_fields(self, base_key: str, rhs: Node) -> bool:
+        if rhs.type in {
+            "dictionary",
+            "object",
+            "composite_literal",
+            "struct_expression",
+            "array_creation_expression",
+        }:
+            pairs = extract_field_literals(rhs, self.lang)
+            if pairs or rhs.type in {"dictionary", "object"}:
+                self._clear_object_root(base_key)
+                for field_name, val_node in pairs:
+                    child_key = f"{base_key}.{field_name}"
+                    if not self._assign_literal_fields(child_key, val_node):
+                        self._assign(child_key, self._eval_expr(val_node))
+                return True
+        return False
+
+    def _is_field_cleaned(self, key: str) -> bool:
+        if key in self.clean_fields:
+            return True
+        parts = key.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            if ".".join(parts[:i]) in self.clean_fields:
+                return True
+        return False
+
+    def _lookup_field_access(self, canon_key: str) -> set[str] | None:
+        """Look up a dotted access path strictly, isolating sibling fields."""
+        if canon_key in self.env:
+            return set(self.env[canon_key])
+        if self._is_field_cleaned(canon_key):
+            return set()
+        parts = canon_key.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            parent = ".".join(parts[:i])
+            if parent in self.env:
+                return set(self.env[parent])
+        prefix = f"{parts[0]}."
+        if any(k.startswith(prefix) for k in self.env) or any(
+            c.startswith(prefix) for c in self.clean_fields
+        ):
+            return set()
+        return None
 
     def _lookup_var(self, key: str) -> set[str]:
         if key in self.env:
             return set(self.env[key])
+        if "." in key:
+            field_hit = self._lookup_field_access(key)
+            if field_hit is not None:
+                return field_hit
+        else:
+            prefix = f"{key}."
+            nested: set[str] = set()
+            for k, vals in self.env.items():
+                if k.startswith(prefix):
+                    nested.update(vals)
+            if nested:
+                return nested
         if self.lang == "php":
             if key in _PHP_SUPERGLOBALS:
                 return {key}
@@ -2044,6 +2125,14 @@ class _TaintAnalyzer:
                     ret_origins.update(arg_taint)
             return ret_origins
 
+        # Field-sensitive getter/key lookup (e.g. dto.get("safe"), user.getName()).
+        if receiver is not None and not self._find_callee_summary(callee):
+            ap = canonicalize_access_path(node, self.lang)
+            if ap and "." in ap:
+                field_hit = self._lookup_field_access(ap)
+                if field_hit is not None:
+                    return field_hit
+
         # Default conservative propagation for unsummarized helper calls (e.g. fmt.Sprintf, format!, trim).
         origins = set()
         if receiver is not None and node.type not in {
@@ -2083,6 +2172,33 @@ class _TaintAnalyzer:
             return self._lookup_var(txt)
 
         if ntype in {
+            "subscript",
+            "subscript_expression",
+            "index_expression",
+            "element_access_expression",
+        }:
+            ap = canonicalize_access_path(node, self.lang)
+            if ap and "." in ap:
+                root_var = ap.split(".", 1)[0]
+                if (
+                    self.lang == "python"
+                    and root_var == "request"
+                    and "request" not in self.env
+                    and ap.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
+                ):
+                    return {"request"}
+                if self.lang == "php" and root_var in _PHP_SUPERGLOBALS:
+                    return {root_var}
+                if self.lang == "csharp":
+                    cs_src = _CS_REQUEST_SOURCE_RE.search(ap)
+                    if cs_src:
+                        return {cs_src.group(1)}
+                field_hit = self._lookup_field_access(ap)
+                if field_hit is not None:
+                    return field_hit
+                return set()
+
+        if ntype in {
             "attribute",
             "member_expression",
             "field_expression",
@@ -2090,21 +2206,25 @@ class _TaintAnalyzer:
             "navigation_expression",
             "member_access_expression",
         }:
-            key = _normalize_var_key(node, self.lang)
-            if key and key in self.env:
-                return set(self.env[key])
-            if (
-                self.lang == "python"
-                and key
-                and key.startswith("request.")
-                and "request" not in self.env
-                and key.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
-            ):
-                return {"request"}
-            if self.lang == "csharp" and key:
-                cs_src = _CS_REQUEST_SOURCE_RE.search(key)
-                if cs_src:
-                    return {cs_src.group(1)}
+            key = canonicalize_access_path(node, self.lang) or _normalize_var_key(node, self.lang)
+            if key:
+                if key in self.env:
+                    return set(self.env[key])
+                if "." in key:
+                    if (
+                        self.lang == "python"
+                        and key.startswith("request.")
+                        and "request" not in self.env
+                        and key.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
+                    ):
+                        return {"request"}
+                    if self.lang == "csharp":
+                        cs_src = _CS_REQUEST_SOURCE_RE.search(key)
+                        if cs_src:
+                            return {cs_src.group(1)}
+                    field_hit = self._lookup_field_access(key)
+                    if field_hit is not None:
+                        return field_hit
             # Also check receiver if field wasn't individually assigned.
             recv = (
                 node.child_by_field_name("object")
@@ -2217,8 +2337,13 @@ class _TaintAnalyzer:
                 rights = rhs.named_children if rhs.type == "expression_list" else [rhs]
                 for i, lnode in enumerate(lefts):
                     rnode = rights[i] if i < len(rights) else rights[0] if rights else None
+                    l_ap = canonicalize_access_path(lnode, self.lang) or _normalize_var_key(
+                        lnode, self.lang
+                    )
+                    if l_ap and rnode is not None and self._assign_literal_fields(l_ap, rnode):
+                        continue
                     taint = self._eval_expr(rnode)
-                    self._assign(_normalize_var_key(lnode, self.lang), taint)
+                    self._assign(l_ap, taint)
                 return
             return
         else:
@@ -2295,8 +2420,8 @@ class _TaintAnalyzer:
                 self._assign(name, rhs_taint)
             return
 
-        # C/C++ `char *p = input;`
-        lkey = _normalize_var_key(lhs, self.lang)
+        # C/C++ `char *p = input;` and field-sensitive subscript/attribute assignments.
+        lkey = canonicalize_access_path(lhs, self.lang) or _normalize_var_key(lhs, self.lang)
         if self.lang == "rust" and lhs.type == "unary_expression":
             self._eval_expr(lhs)
         if self.lang == "rust" and lkey:
@@ -2315,6 +2440,8 @@ class _TaintAnalyzer:
                     self._add_unique(self.sanitizers, f"parse::<{decl_type}>()")
                     self._assign(lkey, set())
                     return
+        if lkey and not is_aug and self._assign_literal_fields(lkey, rhs):
+            return
         rhs_taint = self._eval_expr(rhs)
         if is_aug and lkey:
             rhs_taint = self._lookup_var(lkey) | rhs_taint

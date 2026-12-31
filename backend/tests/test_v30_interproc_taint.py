@@ -71,6 +71,10 @@ def _assert_report_schema(report: dict[str, Any]) -> None:
             "sanitized",
             "sanitizer_notes",
             "confidence",
+            "access_path",
+            "dispatch_hops",
+            "closure_hops",
+            "step_locations",
         }
         assert not str(item["file_path"]).startswith("/")
         assert "\\" not in str(item["file_path"])

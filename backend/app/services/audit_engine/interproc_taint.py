@@ -25,6 +25,14 @@ from tree_sitter import Node
 
 from app.utils.redaction import redact_secrets
 
+from .interproc_dispatch import (
+    DispatchResolver,
+    canonicalize_access_path,
+    extract_closure_hops,
+    extract_field_literals,
+    field_paths_match,
+    join_access_path,
+)
 from .sanitizer_semantics import assess_sanitizer
 from .taint_flow_multilang import (
     _BOUNDS_CHECK_RE,
@@ -332,6 +340,10 @@ class FunctionTaintSummary:
     param_to_callee_args: list[tuple[int, str, int]] = field(default_factory=list)
     sanitized_params: set[int] = field(default_factory=set)
     strong_guards: list[str] = field(default_factory=list)
+    field_param_to_sinks: dict[tuple[int, str], list[dict[str, Any]]] = field(default_factory=dict)
+    field_param_to_return: dict[tuple[int, str], set[str]] = field(default_factory=dict)
+    closure_captures: list[dict[str, Any]] = field(default_factory=list)
+    dispatch_edges: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -350,6 +362,16 @@ class FunctionTaintSummary:
             ],
             "sanitized_params": sorted(self.sanitized_params),
             "strong_guards": list(self.strong_guards),
+            "field_param_to_sinks": {
+                (f"{idx}:{fp}" if fp else str(idx)): [dict(item) for item in entries]
+                for (idx, fp), entries in sorted(self.field_param_to_sinks.items())
+            },
+            "field_param_to_return": {
+                (f"{idx}:{fp}" if fp else str(idx)): sorted(ret_fields)
+                for (idx, fp), ret_fields in sorted(self.field_param_to_return.items())
+            },
+            "closure_captures": [dict(c) for c in self.closure_captures],
+            "dispatch_edges": [dict(d) for d in self.dispatch_edges],
         }
 
 
@@ -368,6 +390,10 @@ class InterprocTaintChain:
     sanitized: bool
     sanitizer_notes: list[str]
     confidence: float
+    access_path: str | None = None
+    dispatch_hops: list[dict[str, Any]] = field(default_factory=list)
+    closure_hops: list[dict[str, Any]] = field(default_factory=list)
+    step_locations: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -382,68 +408,155 @@ class InterprocTaintChain:
             "sanitized": self.sanitized,
             "sanitizer_notes": list(self.sanitizer_notes),
             "confidence": self.confidence,
+            "access_path": self.access_path,
+            "dispatch_hops": [dict(d) for d in self.dispatch_hops],
+            "closure_hops": [dict(c) for c in self.closure_hops],
+            "step_locations": [dict(s) for s in self.step_locations],
         }
 
 
 @dataclass(slots=True)
 class _FlowValue:
-    raw: set[int] = field(default_factory=set)
-    san: dict[int, set[str]] = field(default_factory=dict)
-    weak: dict[int, set[str]] = field(default_factory=dict)
+    """Field-sensitive taint value keyed by ``(param_index, relative_field_path)``."""
+
+    raw_fields: dict[tuple[int, str], set[str]] = field(default_factory=dict)
+    san_fields: dict[tuple[int, str], set[str]] = field(default_factory=dict)
+    display_path: str | None = None
+    nested_fields: dict[str, _FlowValue] = field(default_factory=dict)
+
+    @classmethod
+    def from_origin(cls, param_idx: int, field_path: str = "", display_path: str | None = None) -> _FlowValue:
+        return cls(raw_fields={(param_idx, field_path): set()}, display_path=display_path)
+
+    @property
+    def raw(self) -> set[int]:
+        return {p for p, _ in self.raw_fields}
+
+    @property
+    def san(self) -> dict[int, set[str]]:
+        out: dict[int, set[str]] = {}
+        for (p, _), labels in self.san_fields.items():
+            if labels:
+                out.setdefault(p, set()).update(labels)
+        return out
+
+    @property
+    def weak(self) -> dict[int, set[str]]:
+        out: dict[int, set[str]] = {}
+        for (p, _), notes in self.raw_fields.items():
+            if notes:
+                out.setdefault(p, set()).update(notes)
+        return out
 
     def copy(self) -> _FlowValue:
         return _FlowValue(
-            raw=set(self.raw),
-            san={k: set(v) for k, v in self.san.items()},
-            weak={k: set(v) for k, v in self.weak.items()},
+            raw_fields={k: set(v) for k, v in self.raw_fields.items()},
+            san_fields={k: set(v) for k, v in self.san_fields.items()},
+            display_path=self.display_path,
+            nested_fields={fk: fv.copy() for fk, fv in self.nested_fields.items()},
         )
 
     def is_empty(self) -> bool:
-        return not self.raw and not self.san
+        return not self.raw_fields and not self.san_fields and not self.nested_fields
 
     def merge(self, other: _FlowValue) -> _FlowValue:
         if other.is_empty():
             return self.copy()
         if self.is_empty():
             return other.copy()
-        raw = self.raw | other.raw
-        weak: dict[int, set[str]] = {}
-        for k in raw:
-            notes = self.weak.get(k, set()) | other.weak.get(k, set())
-            if notes:
-                weak[k] = set(notes)
-        san: dict[int, set[str]] = {}
-        for src in (self.san, other.san):
+        raw_fields: dict[tuple[int, str], set[str]] = {}
+        for src in (self.raw_fields, other.raw_fields):
             for k, notes in src.items():
-                if k not in raw and notes:
-                    san.setdefault(k, set()).update(notes)
-        return _FlowValue(raw=raw, san=san, weak=weak)
+                raw_fields.setdefault(k, set()).update(notes)
+        san_fields: dict[tuple[int, str], set[str]] = {}
+        for src in (self.san_fields, other.san_fields):
+            for k, labels in src.items():
+                if k not in raw_fields and labels:
+                    san_fields.setdefault(k, set()).update(labels)
+        nested: dict[str, _FlowValue] = {fk: fv.copy() for fk, fv in self.nested_fields.items()}
+        for fk, fv in other.nested_fields.items():
+            nested[fk] = nested[fk].merge(fv) if fk in nested else fv.copy()
+        return _FlowValue(
+            raw_fields=raw_fields,
+            san_fields=san_fields,
+            display_path=self.display_path or other.display_path,
+            nested_fields=nested,
+        )
 
     def all_origins(self) -> set[int]:
-        return self.raw | set(self.san)
+        return {p for p, _ in self.raw_fields} | {p for p, _ in self.san_fields}
+
+    def all_field_origins(self) -> set[tuple[int, str]]:
+        return set(self.raw_fields) | set(self.san_fields)
+
+    def flattened(self) -> _FlowValue:
+        """Flatten any nested literal fields into a combined flow value (for whole-object sinks)."""
+        if not self.nested_fields:
+            return self.copy()
+        combined = _FlowValue(
+            raw_fields={k: set(v) for k, v in self.raw_fields.items()},
+            san_fields={k: set(v) for k, v in self.san_fields.items()},
+            display_path=self.display_path,
+        )
+        for fv in self.nested_fields.values():
+            combined = combined.merge(fv.flattened())
+        return combined
+
+    def project_field(self, rel_field: str, display_path: str | None = None) -> _FlowValue:
+        if not rel_field:
+            out = self.copy()
+            if display_path:
+                out.display_path = display_path
+            return out
+        raw_fields = {
+            (p, join_access_path(fp, rel_field)): set(notes)
+            for (p, fp), notes in self.raw_fields.items()
+        }
+        san_fields = {
+            (p, join_access_path(fp, rel_field)): set(labels)
+            for (p, fp), labels in self.san_fields.items()
+        }
+        return _FlowValue(
+            raw_fields=raw_fields,
+            san_fields=san_fields,
+            display_path=display_path or join_access_path(self.display_path or "", rel_field),
+        )
 
     def with_strong(self, label: str) -> _FlowValue:
-        origins = self.all_origins()
+        base = self.flattened()
+        origins = base.all_field_origins()
         if not origins:
             return _FlowValue()
-        san: dict[int, set[str]] = {}
-        for p in origins:
-            merged = set(self.san.get(p, ()))
+        san_fields: dict[tuple[int, str], set[str]] = {}
+        for k in origins:
+            merged = set(base.san_fields.get(k, ()))
             merged.add(label)
-            san[p] = merged
-        return _FlowValue(raw=set(), san=san, weak={})
+            san_fields[k] = merged
+        return _FlowValue(raw_fields={}, san_fields=san_fields, display_path=self.display_path)
 
     def with_weak(self, note: str) -> _FlowValue:
-        origins = self.all_origins()
+        base = self.flattened()
+        origins = base.all_field_origins()
         if not origins:
             return _FlowValue()
-        raw = set(origins)
-        weak: dict[int, set[str]] = {}
-        for p in raw:
-            notes = set(self.weak.get(p, ()))
+        raw_fields: dict[tuple[int, str], set[str]] = {}
+        for k in origins:
+            notes = set(base.raw_fields.get(k, ()))
             notes.add(note)
-            weak[p] = notes
-        return _FlowValue(raw=raw, san={}, weak=weak)
+            raw_fields[k] = notes
+        return _FlowValue(raw_fields=raw_fields, san_fields={}, display_path=self.display_path)
+
+
+@dataclass(slots=True)
+class _FieldEdge:
+    src_idx: int
+    src_field: str
+    dst_id: str
+    dst_idx: int
+    dst_field: str
+    display_path: str | None = None
+    excluded_fields: frozenset[str] = frozenset()
+    closure_hops: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(slots=True)
@@ -452,6 +565,7 @@ class _EdgeTarget:
     edge_kind: str
     line: int
     confidence: float
+    dispatch_meta: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -464,13 +578,19 @@ class _FuncMeta:
     line_end: int
     source_to_callee_args: list[tuple[str, int]] = field(default_factory=list)
     source_to_sinks: list[dict[str, Any]] = field(default_factory=list)
+    field_callee_edges: list[_FieldEdge] = field(default_factory=list)
     edge_sanitizers: dict[tuple[int, str, int], list[str]] = field(default_factory=dict)
     edge_weak_notes: dict[tuple[int, str, int], list[str]] = field(default_factory=dict)
+    field_edge_sanitizers: dict[tuple[int, str, str, int, str], list[str]] = field(default_factory=dict)
+    field_edge_weak_notes: dict[tuple[int, str, str, int, str], list[str]] = field(default_factory=dict)
     edge_lines: dict[tuple[int, str, int], int] = field(default_factory=dict)
     edge_kinds: dict[str, str] = field(default_factory=dict)
     edge_confidences: dict[str, float] = field(default_factory=dict)
+    edge_dispatch_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     san_param_to_return: dict[int, list[str]] = field(default_factory=dict)
     weak_param_to_return: dict[int, list[str]] = field(default_factory=dict)
+    field_san_param_to_return: dict[tuple[int, str], dict[str, list[str]]] = field(default_factory=dict)
+    closure_hops: list[dict[str, Any]] = field(default_factory=list)
 
     def fingerprint(self) -> tuple[Any, ...]:
         s = self.summary
@@ -481,9 +601,28 @@ class _FuncMeta:
                 for item in items
             )
         )
+        fsink_fp = tuple(
+            sorted(
+                (p, fp, item["sink_kind"], item["line"], item["sanitized"])
+                for (p, fp), items in s.field_param_to_sinks.items()
+                for item in items
+            )
+        )
+        fedge_fp = tuple(
+            sorted(
+                (e.src_idx, e.src_field, e.dst_id, e.dst_idx, e.dst_field, tuple(sorted(e.excluded_fields)))
+                for e in self.field_callee_edges
+            )
+        )
+        fret_fp = tuple(
+            sorted((p, fp, tuple(sorted(vals))) for (p, fp), vals in s.field_param_to_return.items())
+        )
         return (
             tuple(sorted(s.param_to_return)),
             sink_fp,
+            fsink_fp,
+            fret_fp,
+            fedge_fp,
             tuple(sorted(set(s.param_to_callee_args))),
             tuple(sorted(s.sanitized_params)),
             tuple(sorted(s.strong_guards)),
@@ -681,12 +820,14 @@ def _compute_reverse_topo_sccs(
 
 
 class _FunctionFlowWalker:
-    """AST def-use tracker producing per-param callee edges, sinks, and sanitizer metadata."""
+    """AST def-use tracker producing field-sensitive callee edges, sinks, closures, and sanitizer metadata."""
 
     def __init__(
         self,
         *,
         sym_id: str,
+        sym_name: str,
+        rel_path: str,
         lang: str,
         param_names: list[str],
         line_start: int,
@@ -696,8 +837,11 @@ class _FunctionFlowWalker:
         out_targets: list[_EdgeTarget],
         all_metas: dict[str, _FuncMeta],
         symbols: dict[str, Any],
+        all_out_targets: dict[str, list[_EdgeTarget]] | None = None,
     ):
         self.sym_id = sym_id
+        self.sym_name = sym_name
+        self.rel_path = rel_path
         self.lang = lang
         self.param_names = list(param_names)
         self.line_start = max(1, line_start)
@@ -707,10 +851,12 @@ class _FunctionFlowWalker:
         self.out_targets = out_targets
         self.all_metas = all_metas
         self.symbols = symbols
+        self.all_out_targets = all_out_targets or {}
 
         self.env: dict[str, _FlowValue] = {}
+        self.clean_fields: set[str] = set()
         for idx, pname in enumerate(param_names):
-            fv = _FlowValue(raw={idx})
+            fv = _FlowValue.from_origin(idx, "", display_path=pname)
             self.env[pname] = fv
             if lang == "php":
                 alt = pname[1:] if pname.startswith("$") else f"${pname}"
@@ -731,17 +877,32 @@ class _FunctionFlowWalker:
         self.param_to_return: set[int] = set()
         self.san_param_to_return: dict[int, set[str]] = defaultdict(set)
         self.weak_param_to_return: dict[int, set[str]] = defaultdict(set)
+        self.field_param_to_return: dict[tuple[int, str], set[str]] = defaultdict(set)
+        self.field_san_param_to_return: dict[tuple[int, str], dict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
         self.param_to_sinks: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        self.field_param_to_sinks: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
         self.source_to_sinks: list[dict[str, Any]] = []
         self._sink_seen: set[tuple[int, str, int, bool]] = set()
+        self._field_sink_seen: set[tuple[int, str, str, int, bool]] = set()
         self.param_to_callee_args: list[tuple[int, str, int]] = []
         self.source_to_callee_args: list[tuple[str, int]] = []
+        self.field_callee_edges: list[_FieldEdge] = []
         self.edge_sanitizers: dict[tuple[int, str, int], set[str]] = defaultdict(set)
         self.edge_weak_notes: dict[tuple[int, str, int], set[str]] = defaultdict(set)
+        self.field_edge_sanitizers: dict[tuple[int, str, str, int, str], set[str]] = defaultdict(set)
+        self.field_edge_weak_notes: dict[tuple[int, str, str, int, str], set[str]] = defaultdict(set)
         self.edge_lines: dict[tuple[int, str, int], int] = {}
         self._callee_edge_seen: set[tuple[int, str, int]] = set()
+        self._field_edge_seen: set[tuple[int, str, str, int, str]] = set()
         self.sanitized_params: set[int] = set()
         self.strong_guards: list[str] = []
+
+        self.local_closures: dict[str, tuple[str, list[str], Node, dict[str, Any]]] = {}
+        self._called_closures: set[str] = set()
+        self._active_closure_stack: list[dict[str, Any]] = []
+        self._visited_closure_nodes: set[int] = set()
 
         self._targets_by_name: dict[str, list[_EdgeTarget]] = defaultdict(list)
         for t in out_targets:
@@ -757,33 +918,333 @@ class _FunctionFlowWalker:
         if label and label not in _NON_KILLING_SAN_LABELS and label not in self.strong_guards:
             self.strong_guards.append(label)
 
+    def _clear_object_root(self, key: str) -> None:
+        prefix = f"{key}."
+        self.env.pop(key, None)
+        for k in [x for x in self.env if x.startswith(prefix)]:
+            self.env.pop(k, None)
+        for c in [x for x in self.clean_fields if x == key or x.startswith(prefix)]:
+            self.clean_fields.discard(c)
+
+    def _is_field_cleaned(self, key: str) -> bool:
+        if key in self.clean_fields:
+            return True
+        parts = key.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            if ".".join(parts[:i]) in self.clean_fields:
+                return True
+        return False
+
     def _assign(self, key: str | None, val: _FlowValue) -> None:
         if not key:
             return
+        prefix = f"{key}."
+        if val.nested_fields:
+            self._clear_object_root(key)
+            for fk, fv in val.nested_fields.items():
+                self._assign(f"{key}.{fk}", fv)
+            if val.raw_fields or val.san_fields:
+                whole = _FlowValue(
+                    raw_fields={k: set(v) for k, v in val.raw_fields.items()},
+                    san_fields={k: set(v) for k, v in val.san_fields.items()},
+                    display_path=val.display_path or key,
+                )
+                self.env[key] = whole
+            return
         if val.is_empty():
             self.env.pop(key, None)
+            for k in [x for x in self.env if x.startswith(prefix)]:
+                self.env.pop(k, None)
+            if "." in key:
+                self.clean_fields.add(key)
             if self.lang == "php" and key.startswith("$"):
-                self.env.pop(key[1:], None)
+                bare = key[1:]
+                self.env.pop(bare, None)
+                if "." in bare:
+                    self.clean_fields.add(bare)
             return
         self.env[key] = val.copy()
+        self.clean_fields.discard(key)
+        for c in [x for x in self.clean_fields if x.startswith(prefix)]:
+            self.clean_fields.discard(c)
         if self.lang == "php" and key.startswith("$"):
-            self.env[key[1:]] = val.copy()
+            bare = key[1:]
+            self.env[bare] = val.copy()
+            self.clean_fields.discard(bare)
+
+    def _assign_literal_fields(self, base_key: str, rhs: Node) -> bool:
+        if rhs.type in {
+            "dictionary",
+            "object",
+            "composite_literal",
+            "struct_expression",
+            "array_creation_expression",
+        }:
+            pairs = extract_field_literals(rhs, self.lang)
+            if pairs or rhs.type in {"dictionary", "object"}:
+                self._clear_object_root(base_key)
+                for field_name, val_node in pairs:
+                    child_key = f"{base_key}.{field_name}"
+                    if not self._assign_literal_fields(child_key, val_node):
+                        self._assign(child_key, self._eval_expr(val_node))
+                return True
+        return False
+
+    def _eval_literal_flow(self, node: Node) -> _FlowValue | None:
+        if node.type in {
+            "dictionary",
+            "object",
+            "composite_literal",
+            "struct_expression",
+            "array_creation_expression",
+        }:
+            pairs = extract_field_literals(node, self.lang)
+            if pairs:
+                nested: dict[str, _FlowValue] = {}
+                for field_name, val_node in pairs:
+                    sub = self._eval_literal_flow(val_node)
+                    if sub is None:
+                        sub = self._eval_expr(val_node)
+                    if not sub.is_empty():
+                        nested[field_name] = sub
+                return _FlowValue(nested_fields=nested)
+        return None
+
+    def _lookup_field_access(self, canon_key: str) -> _FlowValue | None:
+        if canon_key in self.env:
+            res = self.env[canon_key].copy()
+            if not res.display_path:
+                res.display_path = canon_key
+            return res
+        if self._is_field_cleaned(canon_key):
+            return _FlowValue()
+        parts = canon_key.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            parent = ".".join(parts[:i])
+            if parent in self.env:
+                rel_suffix = ".".join(parts[i:])
+                return self.env[parent].project_field(rel_suffix, display_path=canon_key)
+        prefix = f"{parts[0]}."
+        if any(k.startswith(prefix) for k in self.env) or any(
+            c.startswith(prefix) for c in self.clean_fields
+        ):
+            return _FlowValue()
+        return None
 
     def _lookup(self, key: str) -> _FlowValue:
         if key in self.env:
             return self.env[key].copy()
+        if "." in key:
+            field_hit = self._lookup_field_access(key)
+            if field_hit is not None:
+                return field_hit
+        else:
+            prefix = f"{key}."
+            nested: dict[str, _FlowValue] = {}
+            for k, v in self.env.items():
+                if k.startswith(prefix):
+                    nested[k[len(prefix) :]] = v.copy()
+            if nested:
+                return _FlowValue(nested_fields=nested, display_path=key)
         if self.lang == "php":
             if key in _PHP_SUPERGLOBALS:
-                return _FlowValue(raw={_IMPLICIT_SOURCE})
+                return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=key)
             if not key.startswith("$"):
                 if f"${key}" in self.env:
                     return self.env[f"${key}"].copy()
                 if f"${key}" in _PHP_SUPERGLOBALS:
-                    return _FlowValue(raw={_IMPLICIT_SOURCE})
+                    return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=f"${key}")
         return _FlowValue()
+
+    def _collect_excluded_fields(self, var_name: str) -> frozenset[str]:
+        prefix = f"{var_name}."
+        return frozenset(c[len(prefix) :] for c in self.clean_fields if c.startswith(prefix))
+
+    def _eval_arg_entries(self, arg: Node) -> list[tuple[str, _FlowValue, frozenset[str]]]:
+        """Return ``[(dst_field, flow_value, excluded_fields)]`` for a call argument."""
+        ap = canonicalize_access_path(arg, self.lang)
+        if ap and "." not in ap and arg.type in {"identifier", "simple_identifier", "variable_name"}:
+            excluded = self._collect_excluded_fields(ap)
+            if ap in self.env:
+                return [("", self.env[ap].copy(), excluded)]
+            prefix = f"{ap}."
+            entries: list[tuple[str, _FlowValue, frozenset[str]]] = []
+            for k, fv in sorted(self.env.items()):
+                if k.startswith(prefix) and not fv.is_empty():
+                    rel_field = k[len(prefix) :]
+                    fv_copy = fv.copy()
+                    if not fv_copy.display_path:
+                        fv_copy.display_path = k
+                    entries.append((rel_field, fv_copy, excluded))
+            return entries
+        flow = self._eval_expr(arg)
+        if flow.is_empty():
+            return []
+        if flow.nested_fields:
+            entries = []
+            for fk, fv in sorted(flow.nested_fields.items()):
+                if not fv.is_empty():
+                    entries.append((fk, fv, frozenset()))
+            if flow.raw_fields or flow.san_fields:
+                entries.append(
+                    (
+                        "",
+                        _FlowValue(
+                            raw_fields=dict(flow.raw_fields),
+                            san_fields=dict(flow.san_fields),
+                            display_path=flow.display_path,
+                        ),
+                        frozenset(),
+                    )
+                )
+            return entries
+        return [("", flow, frozenset())]
 
     def _clone_env(self) -> dict[str, _FlowValue]:
         return {k: v.copy() for k, v in self.env.items()}
+
+    def _make_closure_hop(self, kind: str, node: Node, captured: list[str]) -> dict[str, Any]:
+        abs_ln = self._abs_line(node)
+        return {
+            "kind": kind,
+            "file": self.rel_path,
+            "line": abs_ln,
+            "enclosing_symbol": self.sym_name,
+            "captured_vars": sorted(set(captured)),
+            "snippet": _line_snippet(self.file_lines, abs_ln, self.repo_root),
+        }
+
+    def _extract_closure_spec(self, node: Node) -> tuple[str, list[str], Node] | None:
+        ntype = node.type
+        if self.lang == "python":
+            if ntype == "lambda":
+                params_node = node.child_by_field_name("parameters")
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    return "py_lambda", self._iter_closure_params(params_node), body
+            if ntype == "function_definition":
+                params_node = node.child_by_field_name("parameters")
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    return "py_nested_def", self._iter_closure_params(params_node), body
+        elif self.lang in {"javascript", "typescript"}:
+            if ntype in {"arrow_function", "function_expression"}:
+                params_node = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    kind = "js_arrow" if ntype == "arrow_function" else "js_callback"
+                    return kind, self._iter_closure_params(params_node), body
+        elif self.lang in {"java", "kotlin"} and ntype == "lambda_expression":
+            params_node = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            if body is not None:
+                return "java_lambda", self._iter_closure_params(params_node), body
+        elif self.lang == "go" and ntype == "func_literal":
+            params_node = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            if body is not None:
+                return "go_func_literal", self._iter_closure_params(params_node), body
+        elif self.lang == "rust" and ntype == "closure_expression":
+            params_node = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            if body is not None:
+                return "rust_closure", self._iter_closure_params(params_node), body
+        elif self.lang == "csharp" and ntype == "lambda_expression":
+            params_node = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            if body is not None:
+                return "csharp_lambda", self._iter_closure_params(params_node), body
+        elif self.lang == "php" and ntype in {"anonymous_function_creation_expression", "arrow_function"}:
+            params_node = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            if body is not None:
+                return "php_closure", self._iter_closure_params(params_node), body
+        return None
+
+    def _iter_closure_params(self, params_node: Node | None) -> list[str]:
+        if params_node is None:
+            return []
+        if params_node.type in {"identifier", "simple_identifier", "variable_name"}:
+            return [_node_text(params_node).strip()]
+        out: list[str] = []
+        for child in params_node.named_children:
+            if child.type in _COMMENT_TYPES:
+                continue
+            if self.lang == "php":
+                m = re.search(r"\$[A-Za-z_]\w*", _node_text(child))
+                if m:
+                    out.append(m.group(0))
+                continue
+            if child.type in {"identifier", "simple_identifier"}:
+                out.append(_node_text(child).strip())
+                continue
+            name_node = child.child_by_field_name("name") or child.child_by_field_name("pattern")
+            if name_node is not None:
+                txt = _node_text(name_node).strip().removeprefix("mut ").strip()
+                if re.match(r"^[A-Za-z_$][\w$]*$", txt):
+                    out.append(txt)
+        return out
+
+    def _invoke_closure(
+        self,
+        kind: str,
+        node: Node,
+        cparams: list[str],
+        body: Node,
+        arg_flows: list[_FlowValue],
+        *,
+        hop_override: dict[str, Any] | None = None,
+        closure_name: str = "",
+    ) -> _FlowValue:
+        captured = sorted(
+            ident
+            for ident in set(self._iter_identifiers(body))
+            if ident in self.env and ident not in set(cparams)
+        )
+        hop = hop_override or self._make_closure_hop(kind, node, captured)
+        saved_env = self._clone_env()
+        saved_clean = set(self.clean_fields)
+        saved_targets_by_name = {k: list(v) for k, v in self._targets_by_name.items()}
+        if kind == "py_nested_def":
+            nested_name = closure_name
+            if not nested_name:
+                nested_name_node = node.child_by_field_name("name")
+                if (
+                    nested_name_node is None
+                    and node.parent is not None
+                    and node.parent.type == "function_definition"
+                ):
+                    nested_name_node = node.parent.child_by_field_name("name")
+                nested_name = (
+                    _node_text(nested_name_node).strip() if nested_name_node is not None else ""
+                )
+            if nested_name:
+                for nt in saved_targets_by_name.get(nested_name, ()):
+                    for sub_t in self.all_out_targets.get(nt.dst_id, ()):
+                        sub_sym = self.symbols.get(sub_t.dst_id)
+                        if sub_sym is not None and sub_t not in self._targets_by_name[sub_sym.name]:
+                            self._targets_by_name[sub_sym.name].append(sub_t)
+        for idx, pname in enumerate(cparams):
+            if idx < len(arg_flows):
+                self._assign(pname, arg_flows[idx])
+            else:
+                self._assign(pname, _FlowValue())
+        self._active_closure_stack.append(hop)
+        ret = _FlowValue()
+        try:
+            if body.type in {"block", "statement_block", "compound_statement", "function_body"}:
+                self._walk_stmt(body)
+            else:
+                ret = self._eval_expr(body)
+        finally:
+            self._active_closure_stack.pop()
+            self.env = saved_env
+            self.clean_fields = saved_clean
+            self._targets_by_name = defaultdict(list, saved_targets_by_name)
+        return ret
+
+    def _active_closures(self) -> tuple[dict[str, Any], ...]:
+        return tuple(dict(h) for h in self._active_closure_stack)
 
     def _record_sink(
         self,
@@ -794,12 +1255,50 @@ class _FunctionFlowWalker:
         *,
         forced_sanitizer: str | None = None,
     ) -> None:
-        if val.is_empty():
+        base_val = val.flattened()
+        if base_val.is_empty():
             return
         severity = _SEVERITY_BY_SINK.get(sink_kind, "high")
         snippet = _line_snippet(self.file_lines, abs_line, self.repo_root)
+        active_closures = self._active_closures()
 
-        def emit(origin: int, sanitized: bool, notes: list[str]) -> None:
+        def emit_field(
+            origin: int,
+            src_field: str,
+            sanitized: bool,
+            notes: list[str],
+            display_path: str | None,
+        ) -> None:
+            fdedup = (origin, src_field, sink_kind, abs_line, sanitized)
+            if fdedup not in self._field_sink_seen:
+                self._field_sink_seen.add(fdedup)
+                ap = display_path or (
+                    join_access_path(self.param_names[origin], src_field)
+                    if 0 <= origin < len(self.param_names) and src_field
+                    else None
+                )
+                fentry = {
+                    "sink_kind": sink_kind,
+                    "sink_label": sink_label,
+                    "severity": severity,
+                    "line": abs_line,
+                    "snippet": snippet,
+                    "sanitized": sanitized,
+                    "sanitizer_notes": sorted(set(notes)),
+                    "access_path": ap,
+                    "field_path": src_field,
+                    "closure_hops": [dict(c) for c in active_closures],
+                }
+                if origin == _IMPLICIT_SOURCE:
+                    if not any(
+                        e["sink_kind"] == sink_kind
+                        and e["line"] == abs_line
+                        and e["sanitized"] == sanitized
+                        for e in self.source_to_sinks
+                    ):
+                        self.source_to_sinks.append(fentry)
+                else:
+                    self.field_param_to_sinks[(origin, src_field)].append(fentry)
             dedup = (origin, sink_kind, abs_line, sanitized)
             if dedup in self._sink_seen:
                 return
@@ -813,37 +1312,41 @@ class _FunctionFlowWalker:
                 "sanitized": sanitized,
                 "sanitizer_notes": sorted(set(notes)),
             }
-            if origin == _IMPLICIT_SOURCE:
-                self.source_to_sinks.append(entry)
-            else:
+            if origin != _IMPLICIT_SOURCE:
                 self.param_to_sinks[origin].append(entry)
                 if sanitized:
                     self.sanitized_params.add(origin)
 
         if forced_sanitizer is not None:
             self._add_guard(forced_sanitizer)
-            for p in sorted(val.all_origins()):
-                emit(p, True, [forced_sanitizer])
+            for p, sf in sorted(base_val.all_field_origins()):
+                emit_field(p, sf, True, [forced_sanitizer], base_val.display_path)
             return
 
-        for p in sorted(val.raw):
-            emit(p, False, list(val.weak.get(p, ())))
-        for p, labels in sorted(val.san.items()):
+        for (p, sf), wnotes in sorted(base_val.raw_fields.items()):
+            emit_field(p, sf, False, list(wnotes), base_val.display_path)
+        for (p, sf), labels in sorted(base_val.san_fields.items()):
             matching = sorted(lbl for lbl in labels if _sanitizer_applies_to_sink(lbl, sink_kind))
             if matching:
-                emit(p, True, matching)
+                emit_field(p, sf, True, matching, base_val.display_path)
             else:
-                emit(p, False, [])
+                emit_field(p, sf, False, [], base_val.display_path)
 
-    def _record_return(self, val: _FlowValue) -> None:
-        for p in val.raw:
+    def _record_return(self, val: _FlowValue, ret_field: str = "") -> None:
+        if val.nested_fields:
+            for fk, fv in val.nested_fields.items():
+                self._record_return(fv, join_access_path(ret_field, fk))
+        for p, sf in val.raw_fields:
             if p >= 0:
                 self.param_to_return.add(p)
-                if val.weak.get(p):
-                    self.weak_param_to_return[p].update(val.weak[p])
-        for p, labels in val.san.items():
+                self.field_param_to_return[(p, sf)].add(ret_field)
+                wnotes = val.raw_fields.get((p, sf))
+                if wnotes:
+                    self.weak_param_to_return[p].update(wnotes)
+        for (p, sf), labels in val.san_fields.items():
             if p >= 0 and labels:
                 self.san_param_to_return[p].update(labels)
+                self.field_san_param_to_return[(p, sf)][ret_field].update(labels)
                 self.sanitized_params.add(p)
 
     def _match_callees(self, callee: str, abs_line: int) -> list[_EdgeTarget]:
@@ -854,7 +1357,10 @@ class _FunctionFlowWalker:
         if len(cands) == 1:
             return list(cands)
         near = [t for t in cands if abs(t.line - abs_line) <= 1]
-        pool = near or list(cands)
+        if near:
+            dispatched = [t for t in near if t.dispatch_meta is not None]
+            return dispatched or near
+        pool = list(cands)
         qual = (
             callee.rsplit(".", 1)[0]
             if "." in callee
@@ -874,7 +1380,8 @@ class _FunctionFlowWalker:
             ]
             if matched_parent:
                 return matched_parent
-        return pool
+        dispatched = [t for t in pool if t.dispatch_meta is not None]
+        return dispatched or pool
 
     def _match_sanitizer(self, callee: str, receiver: Node | None) -> str | None:
         bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
@@ -1091,36 +1598,71 @@ class _FunctionFlowWalker:
         target_id: str,
         dst_idx: int,
         arg_flow: _FlowValue,
+        *,
+        dst_field: str = "",
+        excluded_fields: frozenset[str] = frozenset(),
     ) -> None:
-        for p in sorted(arg_flow.raw):
+        active_closures = self._active_closures()
+
+        def _push_field_edge(
+            p: int,
+            sf: str,
+            notes: set[str],
+            *,
+            is_san: bool,
+        ) -> None:
+            fkey = (p, sf, target_id, dst_idx, dst_field)
+            disp = arg_flow.display_path or (
+                join_access_path(self.param_names[p], sf)
+                if 0 <= p < len(self.param_names) and sf
+                else None
+            )
+            if fkey not in self._field_edge_seen:
+                self._field_edge_seen.add(fkey)
+                self.field_callee_edges.append(
+                    _FieldEdge(
+                        src_idx=p,
+                        src_field=sf,
+                        dst_id=target_id,
+                        dst_idx=dst_idx,
+                        dst_field=dst_field,
+                        display_path=disp,
+                        excluded_fields=excluded_fields,
+                        closure_hops=active_closures,
+                    )
+                )
+            if notes:
+                if is_san:
+                    self.field_edge_sanitizers[fkey].update(notes)
+                else:
+                    self.field_edge_weak_notes[fkey].update(notes)
+
             if p == _IMPLICIT_SOURCE:
                 pair = (target_id, dst_idx)
                 if pair not in self.source_to_callee_args:
                     self.source_to_callee_args.append(pair)
+                if is_san and notes:
+                    self.edge_sanitizers[(_IMPLICIT_SOURCE, target_id, dst_idx)].update(notes)
             else:
                 key = (p, target_id, dst_idx)
                 if key not in self._callee_edge_seen:
                     self._callee_edge_seen.add(key)
                     self.param_to_callee_args.append(key)
                 self.edge_lines.setdefault(key, abs_line)
-                if arg_flow.weak.get(p):
-                    self.edge_weak_notes[key].update(arg_flow.weak[p])
-        for p, labels in sorted(arg_flow.san.items()):
+                if notes:
+                    if is_san:
+                        self.edge_sanitizers[key].update(notes)
+                        self.sanitized_params.add(p)
+                    else:
+                        self.edge_weak_notes[key].update(notes)
+
+        base = arg_flow.flattened()
+        for (p, sf), wnotes in sorted(base.raw_fields.items()):
+            _push_field_edge(p, sf, wnotes, is_san=False)
+        for (p, sf), labels in sorted(base.san_fields.items()):
             if not labels:
                 continue
-            if p == _IMPLICIT_SOURCE:
-                pair = (target_id, dst_idx)
-                if pair not in self.source_to_callee_args:
-                    self.source_to_callee_args.append(pair)
-                self.edge_sanitizers[(_IMPLICIT_SOURCE, target_id, dst_idx)].update(labels)
-            else:
-                key = (p, target_id, dst_idx)
-                if key not in self._callee_edge_seen:
-                    self._callee_edge_seen.add(key)
-                    self.param_to_callee_args.append(key)
-                self.edge_lines.setdefault(key, abs_line)
-                self.edge_sanitizers[key].update(labels)
-                self.sanitized_params.add(p)
+            _push_field_edge(p, sf, labels, is_san=True)
 
     def _lookup_sink_spec(self, callee: str, bare: str, receiver: Node | None) -> tuple[str, tuple[int, ...] | None] | None:
         spec: tuple[str, tuple[int, ...] | None] | None = None
@@ -1497,8 +2039,120 @@ class _FunctionFlowWalker:
                 self._record_sink(abs_line, sink_kind, callee or bare, combined)
             return combined
 
+        # Local closure variable invocation (e.g. f = lambda x: os.system(x); f(cmd))
+        # or inline IIFE (e.g. func(c string) { run(c) }(cmd)).
+        fn_node = node.child_by_field_name("function")
+        if fn_node is not None and fn_node.type in {
+            "lambda",
+            "arrow_function",
+            "function_expression",
+            "func_literal",
+            "lambda_expression",
+            "closure_expression",
+            "parenthesized_expression",
+        }:
+            inner_fn = (
+                fn_node.named_children[0]
+                if fn_node.type == "parenthesized_expression" and fn_node.named_children
+                else fn_node
+            )
+            cspec = self._extract_closure_spec(inner_fn)
+            if cspec is not None and inner_fn.id not in self._visited_closure_nodes:
+                self._visited_closure_nodes.add(inner_fn.id)
+                ckind, cparams, cbody = cspec
+                arg_flows = [self._eval_expr(a) for a in args]
+                return self._invoke_closure(ckind, inner_fn, cparams, cbody, arg_flows)
+
+        if receiver is None and bare in self.local_closures and bare not in self._called_closures:
+            self._called_closures.add(bare)
+            ckind, cparams, cbody, c_hop = self.local_closures[bare]
+            arg_flows = [self._eval_expr(a) for a in args]
+            return self._invoke_closure(
+                ckind,
+                node,
+                cparams,
+                cbody,
+                arg_flows,
+                hop_override=c_hop,
+                closure_name=bare,
+            )
+
+        # Callback/Promise/async combinators: .then(cb), .map(cb), .forEach(cb), .and_then(cb), etc.
+        if (
+            receiver is not None
+            and bare
+            in {
+                "then",
+                "catch",
+                "finally",
+                "thenApply",
+                "thenAccept",
+                "thenCompose",
+                "map",
+                "flatMap",
+                "forEach",
+                "and_then",
+                "map_err",
+                "filter",
+            }
+            and args
+        ):
+            recv_flow = self._eval_expr(receiver)
+            cb_handled = False
+            cb_ret = _FlowValue()
+            for a in args:
+                cspec = self._extract_closure_spec(a)
+                if cspec is not None and a.id not in self._visited_closure_nodes:
+                    self._visited_closure_nodes.add(a.id)
+                    ckind, cparams, cbody = cspec
+                    if bare in {"then", "catch", "finally"}:
+                        ckind = "promise_then"
+                    res = self._invoke_closure(
+                        ckind,
+                        a,
+                        cparams,
+                        cbody,
+                        [recv_flow] if cparams else [],
+                    )
+                    cb_ret = cb_ret.merge(res)
+                    cb_handled = True
+                elif bare in {"then", "thenApply", "thenAccept"} and a.type == "identifier":
+                    cname = _node_text(a).strip()
+                    if cname in self.local_closures and cname not in self._called_closures:
+                        self._called_closures.add(cname)
+                        ckind, cparams, cbody, c_hop = self.local_closures[cname]
+                        cb_ret = cb_ret.merge(
+                            self._invoke_closure(
+                                "promise_then",
+                                a,
+                                cparams,
+                                cbody,
+                                [recv_flow] if cparams else [],
+                                hop_override={**c_hop, "kind": "promise_then"},
+                            )
+                        )
+                        cb_handled = True
+                    else:
+                        ctargets = self._match_callees(cname, abs_line)
+                        if ctargets:
+                            for tgt in ctargets:
+                                self._record_callee_arg(abs_line, tgt.dst_id, 0, recv_flow)
+                            cb_handled = True
+            if cb_handled:
+                return cb_ret if not cb_ret.is_empty() else recv_flow
+
         # Inter-procedural call edges (matched to supergraph.out_edges)
-        pos_flows = [self._eval_expr(a) for a in args]
+        pos_entries = [self._eval_arg_entries(a) for a in args]
+        pos_flows = [
+            _merge_entry_flows(entries) for entries in pos_entries
+        ]
+        # Walk any inline closure argument passed to async/thread spawners (e.g. runAsync, spawn, setTimeout).
+        for a in args:
+            cspec = self._extract_closure_spec(a)
+            if cspec is not None and a.id not in self._visited_closure_nodes:
+                self._visited_closure_nodes.add(a.id)
+                ckind, cparams, cbody = cspec
+                self._invoke_closure(ckind, a, cparams, cbody, [])
         kw_flows = {k: self._eval_expr(v) for k, v in kw_args.items()}
         recv_flow = (
             self._eval_expr(receiver)
@@ -1511,34 +2165,43 @@ class _FunctionFlowWalker:
             for target in targets:
                 cmeta = self.all_metas.get(target.dst_id)
                 cparams = cmeta.summary.param_names if cmeta else []
-                for idx, af in enumerate(pos_flows):
-                    if not af.is_empty():
-                        self._record_callee_arg(abs_line, target.dst_id, idx, af)
+                for idx, entries in enumerate(pos_entries):
+                    for dst_field, af, excluded in entries:
+                        if af.is_empty():
+                            continue
+                        self._record_callee_arg(
+                            abs_line,
+                            target.dst_id,
+                            idx,
+                            af,
+                            dst_field=dst_field,
+                            excluded_fields=excluded,
+                        )
                         if cmeta is not None:
-                            if idx in cmeta.summary.param_to_return:
-                                ret_flow = ret_flow.merge(af)
-                            elif idx in cmeta.san_param_to_return:
-                                sflow = af.copy()
-                                for lbl in cmeta.san_param_to_return[idx]:
-                                    sflow = sflow.with_strong(lbl)
-                                ret_flow = ret_flow.merge(sflow)
+                            ret_flow = ret_flow.merge(
+                                _map_callee_return(cmeta, idx, dst_field, af, excluded)
+                            )
                 for k_idx, (kname, kf) in enumerate(kw_flows.items()):
                     if kf.is_empty():
                         continue
                     dst_idx = cparams.index(kname) if kname in cparams else (len(pos_flows) + k_idx)
                     self._record_callee_arg(abs_line, target.dst_id, dst_idx, kf)
                     if cmeta is not None:
-                        if dst_idx in cmeta.summary.param_to_return:
-                            ret_flow = ret_flow.merge(kf)
-                        elif dst_idx in cmeta.san_param_to_return:
-                            sflow = kf.copy()
-                            for lbl in cmeta.san_param_to_return[dst_idx]:
-                                sflow = sflow.with_strong(lbl)
-                            ret_flow = ret_flow.merge(sflow)
+                        ret_flow = ret_flow.merge(
+                            _map_callee_return(cmeta, dst_idx, "", kf, frozenset())
+                        )
                 if not recv_flow.is_empty() and cmeta is None:
                     ret_flow = ret_flow.merge(recv_flow)
             if not ret_flow.is_empty() or any(t.dst_id in self.all_metas for t in targets):
                 return ret_flow
+
+        # Field-sensitive getter/key lookup (e.g. dto.get("safe"), user.getName()).
+        if receiver is not None:
+            ap = canonicalize_access_path(node, self.lang)
+            if ap and "." in ap:
+                field_hit = self._lookup_field_access(ap)
+                if field_hit is not None:
+                    return field_hit
 
         # Conservative propagation for unsummarized / stdlib helpers
         combined = recv_flow
@@ -1576,6 +2239,66 @@ class _FunctionFlowWalker:
                 txt = txt[1:]
             return self._lookup(txt)
 
+        if ntype in {"await", "await_expression"}:
+            kind = "rust_await" if self.lang == "rust" else "await"
+            inner = node.named_children[0] if node.named_children else None
+            if inner is None:
+                return _FlowValue()
+            captured = sorted(
+                ident for ident in set(self._iter_identifiers(inner)) if ident in self.env
+            )
+            hop = self._make_closure_hop(kind, node, captured)
+            self._active_closure_stack.append(hop)
+            try:
+                return self._eval_expr(inner)
+            finally:
+                self._active_closure_stack.pop()
+
+        if ntype in {
+            "lambda",
+            "arrow_function",
+            "function_expression",
+            "func_literal",
+            "lambda_expression",
+            "closure_expression",
+            "anonymous_function_creation_expression",
+        }:
+            cspec = self._extract_closure_spec(node)
+            if cspec is not None and node.id not in self._visited_closure_nodes:
+                self._visited_closure_nodes.add(node.id)
+                ckind, cparams, cbody = cspec
+                return self._invoke_closure(ckind, node, cparams, cbody, [])
+            return _FlowValue()
+
+        lit_flow = self._eval_literal_flow(node)
+        if lit_flow is not None:
+            return lit_flow
+
+        if ntype in {
+            "subscript",
+            "subscript_expression",
+            "index_expression",
+            "element_access_expression",
+        }:
+            ap = canonicalize_access_path(node, self.lang)
+            if ap and "." in ap:
+                root_var = ap.split(".", 1)[0]
+                if (
+                    self.lang == "python"
+                    and root_var == "request"
+                    and "request" not in self.env
+                    and ap.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
+                ):
+                    return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=ap)
+                if self.lang == "php" and root_var in _PHP_SUPERGLOBALS:
+                    return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=ap)
+                if self.lang == "csharp" and _CS_REQUEST_SOURCE_RE.search(ap):
+                    return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=ap)
+                field_hit = self._lookup_field_access(ap)
+                if field_hit is not None:
+                    return field_hit
+                return _FlowValue()
+
         if ntype in {
             "attribute",
             "member_expression",
@@ -1584,19 +2307,26 @@ class _FunctionFlowWalker:
             "navigation_expression",
             "member_access_expression",
         }:
-            key = _normalize_var_key(node, self.lang)
-            if key and key in self.env:
-                return self.env[key].copy()
-            if (
-                self.lang == "python"
-                and key
-                and key.startswith("request.")
-                and "request" not in self.env
-                and key.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
-            ):
-                return _FlowValue(raw={_IMPLICIT_SOURCE})
-            if self.lang == "csharp" and key and _CS_REQUEST_SOURCE_RE.search(key):
-                return _FlowValue(raw={_IMPLICIT_SOURCE})
+            key = canonicalize_access_path(node, self.lang) or _normalize_var_key(node, self.lang)
+            if key:
+                if key in self.env:
+                    res = self.env[key].copy()
+                    if not res.display_path:
+                        res.display_path = key
+                    return res
+                if "." in key:
+                    if (
+                        self.lang == "python"
+                        and key.startswith("request.")
+                        and "request" not in self.env
+                        and key.split(".", 1)[1].split(".", 1)[0] in _PY_REQUEST_ATTRS
+                    ):
+                        return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=key)
+                    if self.lang == "csharp" and _CS_REQUEST_SOURCE_RE.search(key):
+                        return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=key)
+                    field_hit = self._lookup_field_access(key)
+                    if field_hit is not None:
+                        return field_hit
             recv = (
                 node.child_by_field_name("object")
                 or node.child_by_field_name("value")
@@ -1687,7 +2417,28 @@ class _FunctionFlowWalker:
                 rights = rhs.named_children if rhs.type == "expression_list" else [rhs]
                 for i, lnode in enumerate(lefts):
                     rnode = rights[i] if i < len(rights) else rights[0] if rights else None
-                    self._assign(_normalize_var_key(lnode, self.lang), self._eval_expr(rnode))
+                    l_ap = canonicalize_access_path(lnode, self.lang) or _normalize_var_key(
+                        lnode, self.lang
+                    )
+                    if l_ap and rnode is not None:
+                        cspec = self._extract_closure_spec(rnode)
+                        if cspec is not None:
+                            ckind, cparams, cbody = cspec
+                            captured = sorted(
+                                ident
+                                for ident in set(self._iter_identifiers(cbody))
+                                if ident in self.env and ident not in set(cparams)
+                            )
+                            self.local_closures[l_ap] = (
+                                ckind,
+                                cparams,
+                                cbody,
+                                self._make_closure_hop(ckind, rnode, captured),
+                            )
+                            continue
+                        if self._assign_literal_fields(l_ap, rnode):
+                            continue
+                    self._assign(l_ap, self._eval_expr(rnode))
             return
         else:
             return
@@ -1727,7 +2478,25 @@ class _FunctionFlowWalker:
                 self._assign(name, rhs_flow)
             return
 
-        lkey = _normalize_var_key(lhs, self.lang)
+        lkey = canonicalize_access_path(lhs, self.lang) or _normalize_var_key(lhs, self.lang)
+        if lkey and not is_aug:
+            cspec = self._extract_closure_spec(rhs)
+            if cspec is not None:
+                ckind, cparams, cbody = cspec
+                captured = sorted(
+                    ident
+                    for ident in set(self._iter_identifiers(cbody))
+                    if ident in self.env and ident not in set(cparams)
+                )
+                self.local_closures[lkey] = (
+                    ckind,
+                    cparams,
+                    cbody,
+                    self._make_closure_hop(ckind, rhs, captured),
+                )
+                return
+            if self._assign_literal_fields(lkey, rhs):
+                return
         if self.lang == "rust" and lkey:
             rhs_txt = _node_text(rhs)
             if "Client::new" in rhs_txt or "Client::builder" in rhs_txt or "reqwest::Client" in rhs_txt:
@@ -1829,8 +2598,52 @@ class _FunctionFlowWalker:
                     self._record_sink(self._abs_line(node), "xss", "echo", flow)
             return
 
+        if ntype == "function_definition" and self.lang == "python":
+            name_node = node.child_by_field_name("name")
+            body_node = node.child_by_field_name("body")
+            params_node = node.child_by_field_name("parameters")
+            if name_node is not None and body_node is not None:
+                fname = _node_text(name_node).strip()
+                cparams = self._iter_closure_params(params_node)
+                captured = sorted(
+                    ident
+                    for ident in set(self._iter_identifiers(body_node))
+                    if ident in self.env and ident not in set(cparams)
+                )
+                self.local_closures[fname] = (
+                    "py_nested_def",
+                    cparams,
+                    body_node,
+                    self._make_closure_hop("py_nested_def", node, captured),
+                )
+                return
+
+        if ntype == "go_statement" and self.lang == "go":
+            captured = sorted(
+                ident for ident in set(self._iter_identifiers(node)) if ident in self.env
+            )
+            hop = self._make_closure_hop("go_goroutine", node, captured)
+            self._active_closure_stack.append(hop)
+            try:
+                for child in node.named_children:
+                    self._walk_stmt(child)
+            finally:
+                self._active_closure_stack.pop()
+            return
+
+        if ntype in {"await", "await_expression"}:
+            self._eval_expr(node)
+            return
+
         if ntype == "return_statement":
             for child in node.named_children:
+                if child.type == "identifier":
+                    cname = _node_text(child).strip()
+                    if cname in self.local_closures and cname not in self._called_closures:
+                        self._called_closures.add(cname)
+                        ckind, cparams, cbody, c_hop = self.local_closures[cname]
+                        self._invoke_closure(ckind, child, cparams, cbody, [], hop_override=c_hop)
+                        continue
                 self._record_return(self._eval_expr(child))
             return
 
@@ -1895,6 +2708,211 @@ class _FunctionFlowWalker:
                 }
             ):
                 self._record_return(self._eval_expr(stmt))
+        # Walk any local closure/nested def that captured outer tainted vars but wasn't called directly.
+        for cname, (ckind, cparams, cbody, c_hop) in list(self.local_closures.items()):
+            if cname in self._called_closures or cbody.id in self._visited_closure_nodes:
+                continue
+            if c_hop.get("captured_vars"):
+                self._visited_closure_nodes.add(cbody.id)
+                self._invoke_closure(
+                    ckind,
+                    cbody,
+                    cparams,
+                    cbody,
+                    [],
+                    hop_override=c_hop,
+                    closure_name=cname,
+                )
+
+
+def _dedup_dicts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        key = (
+            item.get("kind"),
+            item.get("file"),
+            item.get("line"),
+            item.get("enclosing_symbol"),
+            tuple(item.get("captured_vars") or ()),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(item))
+    return out
+
+
+def _merge_entry_flows(entries: list[tuple[str, _FlowValue, frozenset[str]]]) -> _FlowValue:
+    out = _FlowValue()
+    for _dst_f, fv, _excl in entries:
+        out = out.merge(fv)
+    return out
+
+
+def _map_callee_return(
+    cmeta: _FuncMeta,
+    param_idx: int,
+    arg_field: str,
+    arg_flow: _FlowValue,
+    excluded: frozenset[str],
+) -> _FlowValue:
+    """Map an argument's field flow through a callee's field-sensitive return summary."""
+    ret = _FlowValue()
+    matched_field = False
+    for (p, src_f), ret_fields in cmeta.summary.field_param_to_return.items():
+        if p != param_idx:
+            continue
+        if src_f and _field_excluded(src_f, excluded):
+            continue
+        if not field_paths_match(arg_field, src_f):
+            continue
+        matched_field = True
+        for rf in ret_fields:
+            if not rf:
+                ret = ret.merge(arg_flow)
+            else:
+                existing = ret.nested_fields.get(rf)
+                ret.nested_fields[rf] = existing.merge(arg_flow) if existing else arg_flow.copy()
+    for (p, src_f), rf_labels in cmeta.field_san_param_to_return.items():
+        if p != param_idx:
+            continue
+        if src_f and _field_excluded(src_f, excluded):
+            continue
+        if not field_paths_match(arg_field, src_f):
+            continue
+        matched_field = True
+        for rf, labels in rf_labels.items():
+            sflow = arg_flow.copy()
+            for lbl in labels:
+                sflow = sflow.with_strong(lbl)
+            if not rf:
+                ret = ret.merge(sflow)
+            else:
+                existing = ret.nested_fields.get(rf)
+                ret.nested_fields[rf] = existing.merge(sflow) if existing else sflow
+    if not matched_field and not arg_field:
+        if param_idx in cmeta.summary.param_to_return:
+            ret = ret.merge(arg_flow)
+        elif param_idx in cmeta.san_param_to_return:
+            sflow = arg_flow.copy()
+            for lbl in cmeta.san_param_to_return[param_idx]:
+                sflow = sflow.with_strong(lbl)
+            ret = ret.merge(sflow)
+    return ret
+
+
+def _field_excluded(field_path: str, excluded: frozenset[str]) -> bool:
+    if not field_path or not excluded:
+        return False
+    parts = field_path.split(".")
+    for i in range(1, len(parts) + 1):
+        if ".".join(parts[:i]) in excluded:
+            return True
+    return False
+
+
+def _propagate_field(cur_field: str, edge_src_field: str, edge_dst_field: str) -> str:
+    if edge_src_field and cur_field:
+        src_parts = edge_src_field.split(".")
+        cur_parts = cur_field.split(".")
+        if len(cur_parts) > len(src_parts) and cur_parts[: len(src_parts)] == src_parts:
+            return join_access_path(edge_dst_field, ".".join(cur_parts[len(src_parts) :]))
+        return edge_dst_field
+    if edge_dst_field:
+        return edge_dst_field
+    if not edge_src_field:
+        return cur_field
+    return ""
+
+
+def _build_step_locations(
+    sink_hops: list[dict[str, Any]],
+    sink_line: int,
+    access_path: str | None,
+    sink_snippet: str,
+    local_san: bool,
+) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    if not sink_hops:
+        return steps
+    last_idx = len(sink_hops) - 1
+    for i, hop in enumerate(sink_hops):
+        ek = str(hop.get("edge_kind") or "")
+        dk = ek if ek in {"virtual_dispatch", "di_injection", "direct", "ambiguous_candidate", "closure"} else None
+        if i == 0:
+            steps.append(
+                {
+                    "file": str(hop.get("file_path") or ""),
+                    "line": int(hop.get("line") or 1),
+                    "symbol": str(hop.get("name") or ""),
+                    "role": "source",
+                    "access_path": access_path,
+                    "dispatch_kind": None,
+                    "snippet": str(hop.get("snippet") or ""),
+                }
+            )
+            if hop.get("sanitizer_notes") and not (last_idx == 0 and local_san):
+                steps.append(
+                    {
+                        "file": str(hop.get("file_path") or ""),
+                        "line": int(hop.get("call_line") or hop.get("line") or 1),
+                        "symbol": str(hop.get("name") or ""),
+                        "role": "guard",
+                        "access_path": access_path,
+                        "dispatch_kind": dk,
+                        "snippet": str(hop.get("call_snippet") or hop.get("snippet") or ""),
+                    }
+                )
+        elif i < last_idx:
+            steps.append(
+                {
+                    "file": str(hop.get("file_path") or ""),
+                    "line": int(hop.get("line") or 1),
+                    "symbol": str(hop.get("name") or ""),
+                    "role": "propagator",
+                    "access_path": hop.get("access_path") or access_path,
+                    "dispatch_kind": dk,
+                    "snippet": str(hop.get("call_snippet") or hop.get("snippet") or ""),
+                }
+            )
+            if hop.get("sanitizer_notes"):
+                steps.append(
+                    {
+                        "file": str(hop.get("file_path") or ""),
+                        "line": int(hop.get("call_line") or hop.get("line") or 1),
+                        "symbol": str(hop.get("name") or ""),
+                        "role": "guard",
+                        "access_path": hop.get("access_path") or access_path,
+                        "dispatch_kind": dk,
+                        "snippet": str(hop.get("call_snippet") or hop.get("snippet") or ""),
+                    }
+                )
+        else:
+            if local_san:
+                steps.append(
+                    {
+                        "file": str(hop.get("file_path") or ""),
+                        "line": sink_line,
+                        "symbol": str(hop.get("name") or ""),
+                        "role": "guard",
+                        "access_path": access_path,
+                        "dispatch_kind": dk,
+                        "snippet": sink_snippet or str(hop.get("snippet") or ""),
+                    }
+                )
+            steps.append(
+                {
+                    "file": str(hop.get("file_path") or ""),
+                    "line": sink_line,
+                    "symbol": str(hop.get("name") or ""),
+                    "role": "sink",
+                    "access_path": access_path,
+                    "dispatch_kind": dk,
+                    "snippet": sink_snippet or str(hop.get("snippet") or ""),
+                }
+            )
+    return steps
 
 
 def _summarize_function(
@@ -1908,6 +2926,7 @@ def _summarize_function(
     out_targets: list[_EdgeTarget],
     all_metas: dict[str, _FuncMeta],
     symbols: dict[str, Any],
+    all_out_targets: dict[str, list[_EdgeTarget]] | None = None,
 ) -> _FuncMeta:
     line_start = max(1, int(getattr(sym, "line_start", 1) or 1))
     line_end = min(len(file_lines), max(line_start, int(getattr(sym, "line_end", line_start) or line_start)))
@@ -1925,6 +2944,8 @@ def _summarize_function(
 
     walker = _FunctionFlowWalker(
         sym_id=sym_id,
+        sym_name=str(sym.name),
+        rel_path=rel_path,
         lang=lang,
         param_names=param_names,
         line_start=line_start,
@@ -1934,9 +2955,27 @@ def _summarize_function(
         out_targets=out_targets,
         all_metas=all_metas,
         symbols=symbols,
+        all_out_targets=all_out_targets,
     )
     if body is not None:
         walker.walk(body)
+
+    closure_captures: list[dict[str, Any]] = []
+    if root is not None:
+        raw_closures = extract_closure_hops(
+            lang,
+            root,
+            rel_path=rel_path,
+            line_start=line_start,
+            line_offset=line_offset,
+            enclosing_symbol=str(sym.name),
+            param_names=param_names,
+            file_lines=file_lines,
+        )
+        for ch in raw_closures:
+            sc = dict(ch)
+            sc["snippet"] = _scrub_snippet(str(ch.get("snippet") or ""), repo_root)
+            closure_captures.append(sc)
 
     # Also invoke taint_flow_multilang with already-computed bottom-up callee summaries.
     callee_map: dict[str, Any] = {}
@@ -2006,11 +3045,20 @@ def _summarize_function(
                 sink_kind = _canonical_sink_kind(sink_label, lang)
                 if sink_kind is None:
                     continue
-                # Do not override a sink already proven strongly sanitized on this exact line.
+                # Do not override a sink already proven strongly sanitized or field-tracked on this exact line.
                 already_san = (pidx, sink_kind, abs_ln, True) in walker._sink_seen
                 already_unsan = (pidx, sink_kind, abs_ln, False) in walker._sink_seen
-                if not already_san and not already_unsan:
-                    walker._record_sink(abs_ln, sink_kind, sink_label, _FlowValue(raw={pidx}))
+                already_field_line = any(
+                    o == pidx and sk == sink_kind and ln == abs_ln
+                    for (o, _sf, sk, ln, _s) in walker._field_sink_seen
+                )
+                if not already_san and not already_unsan and not already_field_line:
+                    walker._record_sink(
+                        abs_ln,
+                        sink_kind,
+                        sink_label,
+                        _FlowValue.from_origin(pidx, "", display_path=pname),
+                    )
         for san in ml.sanitizers:
             if san not in _NON_KILLING_SAN_LABELS:
                 walker._add_guard(san)
@@ -2032,13 +3080,14 @@ def _summarize_function(
                             key = (src_idx, target.dst_id, dst_idx)
                             if key not in walker._callee_edge_seen:
                                 eval_res = assess_sanitizer(arg_expr, lang=lang)
-                                flow = _FlowValue(raw={src_idx})
+                                flow = _FlowValue.from_origin(src_idx, "", display_path=pname)
                                 if eval_res.classification == "strong" and eval_res.matched_pattern != "constant_time_compare":
                                     flow = flow.with_strong(eval_res.matched_pattern)
                                 elif eval_res.classification == "weak_bypassable":
                                     flow = flow.with_weak(f"weak_bypassable:{eval_res.matched_pattern}")
                                 walker._record_callee_arg(line_no, target.dst_id, dst_idx, flow)
 
+    dispatch_dicts = [dict(t.dispatch_meta) for t in out_targets if t.dispatch_meta is not None]
     summary = FunctionTaintSummary(
         symbol_id=sym_id,
         file_path=rel_path,
@@ -2051,6 +3100,18 @@ def _summarize_function(
         param_to_callee_args=sorted(set(walker.param_to_callee_args)),
         sanitized_params=set(walker.sanitized_params),
         strong_guards=list(walker.strong_guards),
+        field_param_to_sinks={
+            k: list(entries)
+            for k, entries in sorted(walker.field_param_to_sinks.items())
+            if entries
+        },
+        field_param_to_return={
+            k: set(vals)
+            for k, vals in sorted(walker.field_param_to_return.items())
+            if vals
+        },
+        closure_captures=closure_captures,
+        dispatch_edges=dispatch_dicts,
     )
 
     return _FuncMeta(
@@ -2062,13 +3123,24 @@ def _summarize_function(
         line_end=line_end,
         source_to_callee_args=list(walker.source_to_callee_args),
         source_to_sinks=list(walker.source_to_sinks),
+        field_callee_edges=list(walker.field_callee_edges),
         edge_sanitizers={k: sorted(v) for k, v in walker.edge_sanitizers.items()},
         edge_weak_notes={k: sorted(v) for k, v in walker.edge_weak_notes.items()},
+        field_edge_sanitizers={k: sorted(v) for k, v in walker.field_edge_sanitizers.items()},
+        field_edge_weak_notes={k: sorted(v) for k, v in walker.field_edge_weak_notes.items()},
         edge_lines=dict(walker.edge_lines),
         edge_kinds={t.dst_id: t.edge_kind for t in out_targets},
         edge_confidences={t.dst_id: max(0.3, min(1.0, float(t.confidence))) for t in out_targets},
+        edge_dispatch_meta={
+            t.dst_id: dict(t.dispatch_meta) for t in out_targets if t.dispatch_meta is not None
+        },
         san_param_to_return={k: sorted(v) for k, v in walker.san_param_to_return.items()},
         weak_param_to_return={k: sorted(v) for k, v in walker.weak_param_to_return.items()},
+        field_san_param_to_return={
+            k: {rf: sorted(lbls) for rf, lbls in rf_map.items()}
+            for k, rf_map in walker.field_san_param_to_return.items()
+        },
+        closure_hops=closure_captures,
     )
 
 
@@ -2136,7 +3208,22 @@ def _trace_chains(
         rmeta = metas.get(root_id)
         if rmeta is None:
             continue
-        start_states: list[tuple[int, str, int, tuple[str, ...], tuple[str, ...], list[dict[str, Any]], float]] = []
+        start_states: list[
+            tuple[
+                int,
+                str,
+                int,
+                str,
+                frozenset[str],
+                str | None,
+                tuple[str, ...],
+                tuple[str, ...],
+                tuple[dict[str, Any], ...],
+                tuple[dict[str, Any], ...],
+                list[dict[str, Any]],
+                float,
+            ]
+        ] = []
         r_lines = file_lines_cache.get(rmeta.summary.file_path, [])
         for p_idx in range(len(rmeta.summary.param_names)):
             p_name = rmeta.summary.param_names[p_idx]
@@ -2145,6 +3232,11 @@ def _trace_chains(
                     0,
                     root_id,
                     p_idx,
+                    "",
+                    frozenset(),
+                    None,
+                    (),
+                    (),
                     (),
                     (),
                     [
@@ -2170,6 +3262,11 @@ def _trace_chains(
                     0,
                     root_id,
                     _IMPLICIT_SOURCE,
+                    "",
+                    frozenset(),
+                    None,
+                    (),
+                    (),
                     (),
                     (),
                     [
@@ -2191,11 +3288,24 @@ def _trace_chains(
             )
 
         queue = deque(start_states)
-        visited: set[tuple[str, int, tuple[str, ...]]] = set()
+        visited: set[tuple[str, int, str, frozenset[str], tuple[str, ...]]] = set()
 
         while queue:
-            depth, cur_id, cur_param, active_san, active_weak, hops, conf = queue.popleft()
-            state_key = (cur_id, cur_param, active_san)
+            (
+                depth,
+                cur_id,
+                cur_param,
+                cur_field,
+                cur_excluded,
+                cur_disp_path,
+                active_san,
+                active_weak,
+                active_dispatch,
+                active_closures,
+                hops,
+                conf,
+            ) = queue.popleft()
+            state_key = (cur_id, cur_param, cur_field, cur_excluded, active_san)
             if state_key in visited:
                 continue
             visited.add(state_key)
@@ -2204,13 +3314,20 @@ def _trace_chains(
             if cur_meta is None:
                 continue
 
-            # Check sinks reached directly in this function.
-            sinks = (
-                cur_meta.source_to_sinks
-                if cur_param == _IMPLICIT_SOURCE
-                else cur_meta.summary.param_to_sinks.get(cur_param, ())
-            )
-            for sink in sinks:
+            # Check field-sensitive sinks reached directly in this function.
+            if cur_param == _IMPLICIT_SOURCE:
+                matched_sinks = list(cur_meta.source_to_sinks)
+            else:
+                matched_sinks = []
+                for (sp, sfield), sentries in cur_meta.summary.field_param_to_sinks.items():
+                    if sp != cur_param:
+                        continue
+                    if sfield and _field_excluded(sfield, cur_excluded):
+                        continue
+                    if not field_paths_match(cur_field, sfield):
+                        continue
+                    matched_sinks.extend(sentries)
+            for sink in matched_sinks:
                 sink_kind = str(sink["sink_kind"])
                 sink_line = int(sink["line"])
                 local_san = bool(sink["sanitized"])
@@ -2233,10 +3350,28 @@ def _trace_chains(
                             *(local_notes if not local_san else ()),
                         }
                     )
+                sink_snippet = str(sink.get("snippet") or "")
+                sink_field = str(sink.get("field_path") or "")
+                root_param = str(hops[0].get("param_name") or "") if hops else ""
+                if cur_disp_path and "." in cur_disp_path:
+                    sink_ap: str | None = (
+                        join_access_path(cur_disp_path, sink_field)
+                        if sink_field and not cur_disp_path.endswith(f".{sink_field}") and sink_field not in cur_disp_path.split(".")
+                        else cur_disp_path
+                    )
+                elif sink_field and root_param:
+                    sink_ap = join_access_path(root_param, sink_field)
+                else:
+                    sink_ap = sink.get("access_path") or cur_disp_path or (
+                        join_access_path(root_param, cur_field) if cur_field and root_param else None
+                    )
+                sink_closures = _dedup_dicts(
+                    [*active_closures, *(sink.get("closure_hops") or ())]
+                )
                 sink_hops = [dict(h) for h in hops]
                 if sink_hops:
                     sink_hops[-1]["sink_line"] = sink_line
-                    sink_hops[-1]["sink_snippet"] = sink.get("snippet", "")
+                    sink_hops[-1]["sink_snippet"] = sink_snippet
                     if local_san:
                         sink_hops[-1]["sanitized"] = True
                         sink_hops[-1]["sanitizer_notes"] = sorted(
@@ -2245,6 +3380,13 @@ def _trace_chains(
                 hop_ids = [h["symbol_id"] for h in sink_hops]
                 edge_hops = max(0, len(sink_hops) - 1)
                 final_conf = round(max(0.1, min(0.99, conf * (0.96 ** max(0, edge_hops - 1)))), 3)
+                step_locs = _build_step_locations(
+                    sink_hops,
+                    sink_line,
+                    sink_ap,
+                    sink_snippet,
+                    local_san,
+                )
                 chain = InterprocTaintChain(
                     chain_id=_make_chain_id(root_id, cur_id, sink_kind, sink_line, hop_ids, is_sanitized),
                     source_symbol_id=root_id,
@@ -2257,37 +3399,67 @@ def _trace_chains(
                     sanitized=is_sanitized,
                     sanitizer_notes=notes,
                     confidence=final_conf,
+                    access_path=sink_ap,
+                    dispatch_hops=[dict(d) for d in active_dispatch],
+                    closure_hops=sink_closures,
+                    step_locations=step_locs,
                 )
                 key = (root_id, cur_id, sink_kind, sink_line)
                 bucket = san_best if is_sanitized else unsan_best
                 prev = bucket.get(key)
-                if prev is None or (len(chain.hops), -chain.confidence) < (len(prev.hops), -prev.confidence):
+                if prev is None or (len(chain.hops), -chain.confidence, 0 if chain.access_path else 1) < (
+                    len(prev.hops),
+                    -prev.confidence,
+                    0 if prev.access_path else 1,
+                ):
                     bucket[key] = chain
 
             if depth >= hop_limit:
                 continue
 
-            # Expand outgoing param_to_callee_args edges.
-            if cur_param == _IMPLICIT_SOURCE:
-                outgoing = [(_IMPLICIT_SOURCE, dst_id, dst_idx) for dst_id, dst_idx in cur_meta.source_to_callee_args]
-            else:
-                outgoing = [
-                    edge for edge in cur_meta.summary.param_to_callee_args if edge[0] == cur_param
-                ]
-            for src_idx, dst_id, dst_idx in outgoing:
+            # Expand outgoing field-sensitive callee edges.
+            for fedge in cur_meta.field_callee_edges:
+                if fedge.src_idx != cur_param:
+                    continue
+                if cur_param != _IMPLICIT_SOURCE:
+                    if fedge.src_field and _field_excluded(fedge.src_field, cur_excluded):
+                        continue
+                    if not field_paths_match(cur_field, fedge.src_field):
+                        continue
+                dst_id = fedge.dst_id
+                dst_idx = fedge.dst_idx
                 dst_meta = metas.get(dst_id)
                 if dst_meta is None:
                     continue
                 if any(h["symbol_id"] == dst_id for h in hops):
                     continue
-                edge_key = (src_idx, dst_id, dst_idx)
-                edge_san = cur_meta.edge_sanitizers.get(edge_key, ())
-                edge_weak = cur_meta.edge_weak_notes.get(edge_key, ())
-                call_line = cur_meta.edge_lines.get(edge_key, cur_meta.line_start)
+                fkey = (fedge.src_idx, fedge.src_field, dst_id, dst_idx, fedge.dst_field)
+                ekey = (fedge.src_idx, dst_id, dst_idx)
+                edge_san = cur_meta.field_edge_sanitizers.get(fkey, ()) or (
+                    cur_meta.edge_sanitizers.get(ekey, ())
+                    if not fedge.src_field and not fedge.dst_field
+                    else ()
+                )
+                edge_weak = cur_meta.field_edge_weak_notes.get(fkey, ()) or (
+                    cur_meta.edge_weak_notes.get(ekey, ())
+                    if not fedge.src_field and not fedge.dst_field
+                    else ()
+                )
+                call_line = cur_meta.edge_lines.get(ekey, cur_meta.line_start)
                 edge_kind = cur_meta.edge_kinds.get(dst_id, "direct")
                 edge_conf = cur_meta.edge_confidences.get(dst_id, 0.9)
                 if edge_kind == "ambiguous_candidate":
                     edge_conf = min(edge_conf, 0.65)
+                dmeta = cur_meta.edge_dispatch_meta.get(dst_id)
+                next_dispatch = (*active_dispatch, dmeta) if dmeta is not None else active_dispatch
+                next_closures = (
+                    tuple(_dedup_dicts([*active_closures, *fedge.closure_hops]))
+                    if fedge.closure_hops
+                    else active_closures
+                )
+                next_field = _propagate_field(cur_field, fedge.src_field, fedge.dst_field)
+                next_excluded = cur_excluded | fedge.excluded_fields
+                next_disp_path = cur_disp_path or fedge.display_path
                 next_san = tuple(sorted({*active_san, *edge_san}))
                 next_weak = tuple(sorted({*active_weak, *edge_weak}))
                 dst_lines = file_lines_cache.get(dst_meta.summary.file_path, [])
@@ -2328,8 +3500,13 @@ def _trace_chains(
                         depth + 1,
                         dst_id,
                         dst_idx,
+                        next_field,
+                        next_excluded,
+                        next_disp_path,
                         next_san,
                         next_weak,
+                        next_dispatch,
+                        next_closures,
                         updated_hops,
                         conf * edge_conf,
                     )
@@ -2421,6 +3598,59 @@ def build_interprocedural_taint_report(
                 out_adj[sid].append(dst_id)
         out_adj[sid].sort()
 
+    # Virtual dispatch / DI resolution (inheritance, Go structural interfaces, Spring, FastAPI, NestJS, C#).
+    dispatch_resolver = DispatchResolver.build(
+        raw_symbols,
+        node_ids,
+        sym_rel_paths,
+        sym_langs,
+        file_lines_cache,
+        raw_out_edges,
+        max_impls=6,
+    )
+    for sid in sorted(node_ids):
+        dedges = dispatch_resolver.edges_by_src.get(sid, ())
+        if not dedges:
+            continue
+        existing_by_dst: dict[str, int] = {t.dst_id: i for i, t in enumerate(out_targets[sid])}
+        for dedge in dedges:
+            if dedge.dst_id not in node_ids or dedge.dst_id == sid:
+                continue
+            dmeta = dedge.to_dict()
+            prev_idx = existing_by_dst.get(dedge.dst_id)
+            if prev_idx is not None:
+                prev_t = out_targets[sid][prev_idx]
+                if prev_t.edge_kind in {
+                    "ambiguous_candidate",
+                    "direct",
+                    "virtual_dispatch",
+                    "di_binding",
+                    "polymorphic_impl",
+                }:
+                    out_targets[sid][prev_idx] = _EdgeTarget(
+                        dst_id=dedge.dst_id,
+                        edge_kind=dedge.edge_kind,
+                        line=dedge.line or prev_t.line,
+                        confidence=max(prev_t.confidence, dedge.confidence),
+                        dispatch_meta=dmeta,
+                    )
+                elif prev_t.dispatch_meta is None:
+                    prev_t.dispatch_meta = dmeta
+            else:
+                out_targets[sid].append(
+                    _EdgeTarget(
+                        dst_id=dedge.dst_id,
+                        edge_kind=dedge.edge_kind,
+                        line=dedge.line,
+                        confidence=dedge.confidence,
+                        dispatch_meta=dmeta,
+                    )
+                )
+                existing_by_dst[dedge.dst_id] = len(out_targets[sid]) - 1
+            if dedge.dst_id not in out_adj[sid]:
+                out_adj[sid].append(dedge.dst_id)
+        out_adj[sid].sort()
+
     for sid in sorted(node_ids):
         preds: set[str] = set()
         for edge in raw_in_edges.get(sid, ()):
@@ -2457,6 +3687,7 @@ def build_interprocedural_taint_report(
                     out_targets=out_targets.get(sid, ()),
                     all_metas=metas,
                     symbols=raw_symbols,
+                    all_out_targets=out_targets,
                 )
                 fp = meta.fingerprint()
                 if prev_fps.get(sid) != fp:
