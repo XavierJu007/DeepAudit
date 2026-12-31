@@ -898,3 +898,83 @@ async def test_blind_repro_retry_detects_reasoning_loop_in_api_response() -> Non
     assert len(temps) == 2
     assert temps[0] == 0.0
     assert temps[1] > 0.0
+
+
+@pytest.mark.asyncio
+async def test_blind_repro_prefers_chat_completion_stream_and_maps_done() -> None:
+    from app.services.audit_engine.blind_repro.verdict_and_enrichment import _invoke_llm_with_retry
+
+    class _StreamLLM:
+        def __init__(self) -> None:
+            self.non_stream_called = False
+            self.stream_kwargs: dict[str, Any] = {}
+
+        async def chat_completion(self, **_kwargs: Any) -> Any:
+            self.non_stream_called = True
+            raise AssertionError("chat_completion should not be called when stream is available")
+
+        async def chat_completion_stream(self, **kwargs: Any):
+            self.stream_kwargs = kwargs
+            yield {"type": "reasoning", "content": "thinking..."}
+            yield {"type": "token", "content": "ok"}
+            yield {
+                "type": "done",
+                "content": "final payload",
+                "finish_reason": "tool_calls",
+                "usage": {"total_tokens": 42},
+                "tool_calls": [{"id": "c1", "function": {"name": "blind_http_request", "arguments": "{}"}}],
+                "reasoning_content": "thinking...",
+            }
+
+    llm = _StreamLLM()
+    res = await _invoke_llm_with_retry(
+        llm,
+        messages=[{"role": "user", "content": "probe"}],
+        temperature=0.0,
+        max_tokens=4096,
+        max_attempts=2,
+        base_delay=0.001,
+    )
+    assert not llm.non_stream_called
+    assert llm.stream_kwargs["max_tokens"] == 4096
+    assert res == {
+        "content": "final payload",
+        "finish_reason": "tool_calls",
+        "usage": {"total_tokens": 42},
+        "tool_calls": [{"id": "c1", "function": {"name": "blind_http_request", "arguments": "{}"}}],
+        "reasoning_content": "thinking...",
+    }
+
+
+@pytest.mark.asyncio
+async def test_blind_repro_stream_reasoning_loop_error_jitters_and_caps() -> None:
+    from app.services.audit_engine.blind_repro.verdict_and_enrichment import _invoke_llm_with_retry
+    from app.services.llm.types import LLMError
+
+    temps: list[float] = []
+
+    class _LoopStreamLLM:
+        async def chat_completion_stream(self, *, temperature: float, **_kwargs: Any):
+            temps.append(temperature)
+            yield {
+                "type": "error",
+                "error_type": "reasoning_loop",
+                "status_code": 502,
+                "user_message": "模型推理陷入复读循环被网关中止",
+                "error": "重复同一段内容",
+                "api_response": "重复同一段内容",
+            }
+
+    with pytest.raises(LLMError) as exc_info:
+        await _invoke_llm_with_retry(
+            _LoopStreamLLM(),
+            messages=[{"role": "user", "content": "hi"}],
+            temperature=0.0,
+            max_tokens=4096,
+            max_attempts=4,
+            base_delay=0.001,
+        )
+    assert getattr(exc_info.value, "error_type", None) == "reasoning_loop"
+    assert len(temps) == 2
+    assert temps[0] == 0.0
+    assert temps[1] > 0.0

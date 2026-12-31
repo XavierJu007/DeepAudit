@@ -8,6 +8,7 @@ import os
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import aclosing
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
@@ -16,6 +17,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.models.agent_task import FindingStatus, VerificationTier
+from app.services.llm.types import LLMError
 
 from ..blackboard.models import CandidateFinding
 from ..prompt_defense import generate_fence_nonce, wrap_untrusted_code
@@ -797,6 +799,37 @@ def _is_transient_blind_llm_error(exc: BaseException) -> bool:
 
 
 
+async def _call_llm_prefer_stream(llm_service: Any, kwargs: dict[str, Any]) -> Any:
+    stream_fn = getattr(llm_service, "chat_completion_stream", None)
+    if not callable(stream_fn):
+        return await llm_service.chat_completion(**kwargs)
+    async with aclosing(stream_fn(**kwargs)) as stream:
+        async for chunk in stream:
+            if not isinstance(chunk, Mapping):
+                continue
+            ctype = chunk.get("type")
+            if ctype == "done":
+                result: dict[str, Any] = {
+                    "content": chunk.get("content") or "",
+                    "finish_reason": chunk.get("finish_reason"),
+                    "usage": chunk.get("usage"),
+                }
+                if chunk.get("tool_calls"):
+                    result["tool_calls"] = chunk["tool_calls"]
+                if chunk.get("reasoning_content") is not None:
+                    result["reasoning_content"] = chunk["reasoning_content"]
+                return result
+            if ctype == "error":
+                err = LLMError(
+                    str(chunk.get("user_message") or chunk.get("error") or "Stream error"),
+                    status_code=chunk.get("status_code"),
+                    api_response=chunk.get("api_response") or chunk.get("error"),
+                )
+                err.error_type = chunk.get("error_type")  # type: ignore[attr-defined]
+                raise err
+    raise LLMError("Empty completion stream")
+
+
 async def _invoke_llm_with_retry(
     llm_service: Any,
     *,
@@ -819,7 +852,7 @@ async def _invoke_llm_with_retry(
         if tools is not None:
             kwargs["tools"] = tools
         try:
-            return await llm_service.chat_completion(**kwargs)
+            return await _call_llm_prefer_stream(llm_service, kwargs)
         except Exception as exc:
             if attempt >= attempts or not _is_transient_blind_llm_error(exc):
                 raise
@@ -971,7 +1004,7 @@ async def enrich_finding_report_for_repro(
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.0,
-            max_tokens=8192,
+            max_tokens=4096,
             fallback_llm_service=fallback_llm_service,
         )
     except Exception as exc:
