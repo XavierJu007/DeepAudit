@@ -14,6 +14,7 @@ from starlette.routing import Route
 
 from app.api.v1.api import api_router
 from app.core.config import settings
+from app.core.security_headers import SecurityHeadersMiddleware
 from app.db.init_db import init_db
 from app.db.session import AsyncSessionLocal
 from app.models.agent_task import AgentTask
@@ -391,15 +392,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Configure CORS - Allow all origins in development
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, replace with specific frontend URL
+    allow_origins=settings.cors_origins_list(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Total-Count", "Content-Disposition"],
 )
+app.add_middleware(SecurityHeadersMiddleware)
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
 app.router.routes.append(

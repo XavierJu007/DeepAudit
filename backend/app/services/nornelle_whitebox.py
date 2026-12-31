@@ -624,13 +624,39 @@ def build_snapshot_from_directory(
     )
 
 
+_PRESERVED_SOURCE_ROOTS = frozenset(
+    {
+        "app",
+        "src",
+        "lib",
+        "pkg",
+        "cmd",
+        "internal",
+        "backend",
+        "frontend",
+        "server",
+        "client",
+        "api",
+        "core",
+        "services",
+        "web",
+        "packages",
+        "modules",
+    }
+)
+
+
 def _unwrap_single_root(base_dir: str) -> Path:
     base = Path(base_dir)
     items = os.listdir(base)
     real_items = [item for item in items if item not in {"__MACOSX", ".DS_Store"}]
     if ".git" not in items and len(real_items) == 1:
         single_item = base / real_items[0]
-        if not single_item.is_symlink() and single_item.is_dir():
+        if (
+            not single_item.is_symlink()
+            and single_item.is_dir()
+            and single_item.name.lower() not in _PRESERVED_SOURCE_ROOTS
+        ):
             return single_item
     return base
 

@@ -27,6 +27,21 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 8  # 8 days
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=10, gt=0)
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=300, gt=0)
+    CORS_ALLOW_ORIGINS: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:3000,http://127.0.0.1:3000"
+    )
+
+    def cors_origins_list(self) -> list[str]:
+        origins: list[str] = []
+        seen: set[str] = set()
+        for raw in self.CORS_ALLOW_ORIGINS.split(","):
+            origin = raw.strip()
+            if not origin or origin == "*" or origin in seen:
+                continue
+            seen.add(origin)
+            origins.append(origin)
+        return origins
 
     PUBLIC_REGISTRATION_ENABLED: bool = True
     BOOTSTRAP_ADMIN_EMAIL: EmailStr | None = None

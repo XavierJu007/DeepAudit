@@ -69,6 +69,7 @@ from app.services.nornelle_stream_hub import (
     publish_nornelle_event_sync_or_async,
 )
 from app.services.nornelle_whitebox import (
+    _PRESERVED_SOURCE_ROOTS,
     compute_project_diff_cone,
     compute_project_reverse_slice,
     export_project_call_graph,
@@ -1472,7 +1473,11 @@ def _unwrap_single_root(base_path: str | Path) -> Path:
     real_items = [item for item in items if item not in {"__MACOSX", ".DS_Store"}]
     if ".git" not in items and len(real_items) == 1:
         single_item = base / real_items[0]
-        if not single_item.is_symlink() and single_item.is_dir():
+        if (
+            not single_item.is_symlink()
+            and single_item.is_dir()
+            and single_item.name.lower() not in _PRESERVED_SOURCE_ROOTS
+        ):
             return single_item
     return base
 
