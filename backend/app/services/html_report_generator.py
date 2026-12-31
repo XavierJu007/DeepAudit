@@ -25,8 +25,18 @@ from app.services.finding_localization_service import apply_translation_overlay
 from app.utils.redaction import redact_secrets
 
 HTML_REPORT_CSP = (
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "img-src data:; font-src data:;"
 )
+
+_CANONICAL_TIER_FILTERS: tuple[str, ...] = (
+    "tier_a_live_verified",
+    "nornelle_verified",
+    "browser_live_proof",
+    "patch_verified",
+    "unverified",
+)
+_UNIFIED_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 # Official OWASP Top 10 (2021) category names
 OWASP_2021_CATEGORIES: dict[str, str] = {
@@ -1064,6 +1074,117 @@ def highlight_diff_pygments(diff_text: str, *, for_pdf: bool = False) -> str:
     return f'<pre class="{block_cls}"><code>{"".join(spans)}</code></pre>'
 
 
+def render_side_by_side_diff(diff_text: str) -> str:
+    """Render unified diff as a strictly HTML-escaped side-by-side table with line numbers."""
+    redacted = safe_redact(diff_text)
+    if not redacted.strip():
+        return ""
+
+    raw_lines = redacted.splitlines()
+    has_diff_changes = any(
+        (ln.startswith("+") and not ln.startswith("+++ "))
+        or (ln.startswith("-") and not ln.startswith("--- "))
+        or ln.startswith("@@ ")
+        for ln in raw_lines
+    )
+    if not has_diff_changes:
+        return highlight_diff_pygments(redacted)
+
+    rows_html: list[str] = []
+    pending_del: list[tuple[int, str]] = []
+    pending_add: list[tuple[int, str]] = []
+    old_ln = 1
+    new_ln = 1
+
+    def _flush_pending() -> None:
+        if not pending_del and not pending_add:
+            return
+        pair_count = max(len(pending_del), len(pending_add))
+        for i in range(pair_count):
+            left = pending_del[i] if i < len(pending_del) else None
+            right = pending_add[i] if i < len(pending_add) else None
+            if left is not None:
+                l_num = f'<td class="diff-ln diff-ln-del mono">{left[0]}</td>'
+                l_txt = _esc(left[1]) if left[1] else " "
+                l_code = f'<td class="diff-code diff-del"><code>{l_txt}</code></td>'
+            else:
+                l_num = '<td class="diff-ln diff-empty"></td>'
+                l_code = '<td class="diff-code diff-empty"></td>'
+            if right is not None:
+                r_num = f'<td class="diff-ln diff-ln-add mono">{right[0]}</td>'
+                r_txt = _esc(right[1]) if right[1] else " "
+                r_code = f'<td class="diff-code diff-add"><code>{r_txt}</code></td>'
+            else:
+                r_num = '<td class="diff-ln diff-empty"></td>'
+                r_code = '<td class="diff-code diff-empty"></td>'
+            rows_html.append(f"<tr>{l_num}{l_code}{r_num}{r_code}</tr>")
+        pending_del.clear()
+        pending_add.clear()
+
+    for line in raw_lines:
+        hunk_match = _UNIFIED_HUNK_RE.match(line)
+        if hunk_match:
+            _flush_pending()
+            old_ln = int(hunk_match.group(1))
+            new_ln = int(hunk_match.group(2))
+            rows_html.append(
+                f'<tr class="diff-hunk-row"><td colspan="4" class="diff-hunk mono">{_esc(line)}</td></tr>'
+            )
+            continue
+        if (
+            line.startswith("diff --git ")
+            or line.startswith("index ")
+            or line.startswith("--- ")
+            or line.startswith("+++ ")
+            or line.startswith("new file mode ")
+            or line.startswith("deleted file mode ")
+        ):
+            _flush_pending()
+            rows_html.append(
+                f'<tr class="diff-meta-row"><td colspan="4" class="diff-meta mono">{_esc(line)}</td></tr>'
+            )
+            continue
+        if line.startswith("\\ No newline"):
+            _flush_pending()
+            rows_html.append(
+                f'<tr class="diff-meta-row"><td colspan="4" class="diff-meta mono">{_esc(line)}</td></tr>'
+            )
+            continue
+        if line.startswith("-"):
+            pending_del.append((old_ln, line[1:]))
+            old_ln += 1
+            continue
+        if line.startswith("+"):
+            pending_add.append((new_ln, line[1:]))
+            new_ln += 1
+            continue
+        _flush_pending()
+        ctx_text = line[1:] if line.startswith(" ") else line
+        ctx_esc = _esc(ctx_text) if ctx_text else " "
+        rows_html.append(
+            f"<tr>"
+            f'<td class="diff-ln mono">{old_ln}</td>'
+            f'<td class="diff-code diff-ctx"><code>{ctx_esc}</code></td>'
+            f'<td class="diff-ln mono">{new_ln}</td>'
+            f'<td class="diff-code diff-ctx"><code>{ctx_esc}</code></td>'
+            f"</tr>"
+        )
+        old_ln += 1
+        new_ln += 1
+
+    _flush_pending()
+    return (
+        '<div class="diff-sbs-wrap">'
+        '<table class="diff-sbs-table">'
+        "<colgroup>"
+        '<col class="diff-col-ln"><col class="diff-col-code">'
+        '<col class="diff-col-ln"><col class="diff-col-code">'
+        "</colgroup>"
+        f'<tbody>{"".join(rows_html)}</tbody>'
+        "</table></div>"
+    )
+
+
 def _render_attack_path_svg(
     nodes: Sequence[Mapping[str, str]],
     *,
@@ -1209,7 +1330,8 @@ def _render_evidence_chain_dag(steps: Sequence[Any], finding_index: int) -> str:
         nodes.append({"kind": role, "label": label, "loc": loc})
     if not nodes:
         return ""
-    return _render_attack_path_svg(nodes, svg_id=f"ev{finding_index}", title=f"Evidence chain {finding_index + 1}")
+    title = f"Attack path {finding_index + 1}: {nodes[0]['label']} -> {nodes[-1]['label']}"
+    return _render_attack_path_svg(nodes, svg_id=f"ev{finding_index}", title=title)
 
 
 def _extract_optional_count(source: Mapping[str, Any] | None, keys: Sequence[str]) -> int | None:
@@ -1291,11 +1413,29 @@ def _i18n(locale: str, audit_domain: str) -> dict[str, str]:
             "filter_tier": "All Verification Tiers",
             "filter_owasp": "All OWASP Categories",
             "filter_cwe": "All CWEs",
-            "filter_reset": "Reset",
+            "filter_reset": "Clear Filters",
             "expand_all": "Expand All",
             "collapse_all": "Collapse All",
             "lbl_showing": "Showing",
-            "lbl_of": "of",
+            "lbl_of": "/",
+            "lbl_findings_unit": "findings",
+            "rm_col_p0": "P0",
+            "rm_col_p1": "P1",
+            "rm_col_p2": "P2",
+            "rm_col_live_rate": "Live-Verified Rate",
+            "rm_col_patch_rate": "Patch-Verified Rate",
+            "rm_col_browser": "Browser Live Proof",
+            "rm_col_nornelle": "Nornelle Verified",
+            "lbl_nornelle_verifypack": "Nornelle VerifyPack",
+            "lbl_browser_live_proof": "Browser Live Proof",
+            "lbl_sanitizer_bypass": "Sanitizer Bypass Proven",
+            "lbl_sanitizer_sound": "Sanitizer Sound",
+            "lbl_sanitizer_inconclusive": "Sanitizer Inconclusive",
+            "lbl_sanitizer_evidence": "Sanitizer Bypass Evidence",
+            "lbl_surviving_payloads": "Surviving Payloads",
+            "lbl_external_verify": "External Verification",
+            "lbl_browser_evidence": "Browser Live Proof Evidence",
+            "copy_poc": "Copy PoC",
             "no_findings": "No active findings recorded for this task.",
             "no_match": "No findings match the active filters.",
             "lbl_description": "Description & Analysis",
@@ -1389,11 +1529,29 @@ def _i18n(locale: str, audit_domain: str) -> dict[str, str]:
         "filter_tier": "全部验证层级",
         "filter_owasp": "全部 OWASP 分类",
         "filter_cwe": "全部 CWE",
-        "filter_reset": "重置",
+        "filter_reset": "清除筛选",
         "expand_all": "全部展开",
         "collapse_all": "全部折叠",
         "lbl_showing": "显示",
         "lbl_of": "/",
+        "lbl_findings_unit": "项",
+        "rm_col_p0": "P0",
+        "rm_col_p1": "P1",
+        "rm_col_p2": "P2",
+        "rm_col_live_rate": "实境验证率",
+        "rm_col_patch_rate": "补丁验证率",
+        "rm_col_browser": "浏览器实证数",
+        "rm_col_nornelle": "Nornelle 验证数",
+        "lbl_nornelle_verifypack": "Nornelle VerifyPack",
+        "lbl_browser_live_proof": "Browser Live Proof",
+        "lbl_sanitizer_bypass": "Sanitizer Bypass Proven",
+        "lbl_sanitizer_sound": "Sanitizer Sound",
+        "lbl_sanitizer_inconclusive": "Sanitizer Inconclusive",
+        "lbl_sanitizer_evidence": "消毒器绕过证据",
+        "lbl_surviving_payloads": "存活 Payload",
+        "lbl_external_verify": "外部验证证据",
+        "lbl_browser_evidence": "浏览器实境证明",
+        "copy_poc": "复制 PoC",
         "no_findings": "此任务暂无有效发现记录。",
         "no_match": "当前筛选条件下没有匹配项。",
         "lbl_description": "描述与分析",
@@ -1422,6 +1580,101 @@ def _i18n(locale: str, audit_domain: str) -> dict[str, str]:
         "col_reason": "原因",
         "col_expires": "到期时间",
         "no_expiry": "长期有效",
+    }
+
+
+def _parse_chain_steps(raw_chain: Any) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    for step in _parse_json_list(raw_chain):
+        if isinstance(step, Mapping):
+            steps.append(
+                {
+                    "step": step.get("step"),
+                    "role": safe_redact(step.get("role") or ""),
+                    "file_path": safe_redact(step.get("file_path") or ""),
+                    "line_start": step.get("line_start") or step.get("line"),
+                    "symbol": safe_redact(step.get("symbol") or ""),
+                    "code_snippet": safe_redact(step.get("code_snippet") or ""),
+                    "explanation": safe_redact(step.get("explanation") or ""),
+                }
+            )
+    return steps
+
+
+def _extract_external_verification(raw: Mapping[str, Any]) -> dict[str, Any]:
+    meta = raw.get("finding_metadata")
+    ext = meta.get("external_verification") if isinstance(meta, Mapping) else None
+    if not isinstance(ext, Mapping):
+        return {}
+    source = safe_redact(ext.get("source") or "").strip()
+    verifypack_id = safe_redact(ext.get("verifypack_id") or "").strip()
+    summary = safe_redact(ext.get("summary") or "").strip()
+    verdict = safe_redact(ext.get("verdict") or "").strip()
+    if not (source or verifypack_id or summary):
+        return {}
+    is_nornelle = not source or source.lower() == "nornelle"
+    return {
+        "source": source or "nornelle",
+        "is_nornelle": is_nornelle,
+        "verifypack_id": verifypack_id,
+        "summary": summary,
+        "verdict": verdict,
+    }
+
+
+def _extract_browser_live_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
+    va = raw.get("verification_artifact")
+    if not isinstance(va, Mapping):
+        return {}
+    blp = va.get("browser_live_proof")
+    blp_map = blp if isinstance(blp, Mapping) else {}
+    ver_mode = safe_redact(va.get("verification_mode") or "").strip().lower()
+    active = ver_mode == "browser_live_proof" or blp_map.get("confirmed") is True
+    if not active:
+        return {}
+    mode = safe_redact(blp_map.get("mode") or "").strip()
+    evidence_summary = safe_redact(
+        blp_map.get("evidence_summary") or va.get("evidence_summary") or ""
+    ).strip()
+    return {
+        "active": True,
+        "mode": mode,
+        "evidence_summary": evidence_summary,
+    }
+
+
+def _extract_sanitizer_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
+    va = raw.get("verification_artifact")
+    meta = raw.get("finding_metadata")
+    sp = va.get("sanitizer_proof") if isinstance(va, Mapping) else None
+    if not isinstance(sp, Mapping) and isinstance(meta, Mapping):
+        sp = meta.get("sanitizer_proof")
+    if not isinstance(sp, Mapping):
+        return {}
+    verdict = safe_redact(sp.get("verdict") or "").strip().lower()
+    if not verdict:
+        return {}
+    reasoning = safe_redact(sp.get("reasoning") or sp.get("reason") or "").strip()
+    sink_kind = safe_redact(sp.get("sink_kind") or "").strip()
+    payloads: list[dict[str, str]] = []
+    raw_payloads = sp.get("surviving_payloads")
+    if isinstance(raw_payloads, Sequence) and not isinstance(raw_payloads, (str, bytes)):
+        for entry in raw_payloads[:5]:
+            if isinstance(entry, Mapping):
+                payloads.append(
+                    {
+                        "payload": safe_redact(entry.get("payload") or ""),
+                        "technique": safe_redact(entry.get("technique") or ""),
+                        "reason": safe_redact(entry.get("reason") or ""),
+                    }
+                )
+            elif entry is not None:
+                payloads.append({"payload": safe_redact(entry), "technique": "", "reason": ""})
+    return {
+        "verdict": verdict,
+        "sink_kind": sink_kind,
+        "reasoning": reasoning,
+        "surviving_payloads": payloads,
     }
 
 
@@ -1484,21 +1737,30 @@ def _normalize_finding_record(
     poc_raw = safe_redact(raw.get("poc_code") or raw.get("poc_script") or "") if is_security else ""
     priority = resolve_finding_priority(raw)
 
-    evidence_raw = _parse_json_list(raw.get("evidence_chain"))
-    evidence_steps: list[dict[str, Any]] = []
-    for step in evidence_raw:
-        if isinstance(step, Mapping):
-            evidence_steps.append(
-                {
-                    "step": step.get("step"),
-                    "role": safe_redact(step.get("role") or ""),
-                    "file_path": safe_redact(step.get("file_path") or ""),
-                    "line_start": step.get("line_start") or step.get("line"),
-                    "symbol": safe_redact(step.get("symbol") or ""),
-                    "code_snippet": safe_redact(step.get("code_snippet") or ""),
-                    "explanation": safe_redact(step.get("explanation") or ""),
-                }
-            )
+    evidence_steps = _parse_chain_steps(raw.get("evidence_chain"))
+    dataflow_steps = _parse_chain_steps(raw.get("dataflow_path"))
+    attack_path_steps = evidence_steps or dataflow_steps
+    external_verification = _extract_external_verification(raw)
+    browser_live_proof = _extract_browser_live_proof(raw)
+    sanitizer_proof = _extract_sanitizer_proof(raw)
+
+    verification_sources: list[str] = []
+    norm_tier = verification_tier.strip().lower() if verification_tier else "unverified"
+    verification_sources.append(norm_tier or "unverified")
+    if external_verification.get("is_nornelle"):
+        verification_sources.append("nornelle_verified")
+    if browser_live_proof.get("active"):
+        verification_sources.append("browser_live_proof")
+    if patch_status == "patch_verified":
+        verification_sources.append("patch_verified")
+    if (
+        norm_tier in {"", "unverified"}
+        and not external_verification.get("is_nornelle")
+        and not browser_live_proof.get("active")
+        and "unverified" not in verification_sources
+    ):
+        verification_sources.append("unverified")
+    dedup_sources = list(dict.fromkeys(verification_sources))
 
     return {
         "index": idx,
@@ -1524,13 +1786,19 @@ def _normalize_finding_record(
         "critic_verdict": critic_verdict,
         "critic_reasoning": critic_reasoning,
         "verification_tier": verification_tier,
+        "verification_sources": dedup_sources,
         "patch_status": patch_status,
         "dual_proof_outcome": dp_outcome,
         "status": status,
         "poc_text": poc_raw,
         "copy_curl": copy_curl,
         "copy_burp": copy_burp,
-        "evidence_chain": evidence_steps,
+        "evidence_chain": attack_path_steps,
+        "external_verification": external_verification,
+        "has_nornelle_verifypack": bool(external_verification.get("is_nornelle")),
+        "browser_live_proof": browser_live_proof,
+        "has_browser_proof": bool(browser_live_proof.get("active")),
+        "sanitizer_proof": sanitizer_proof,
     }
 
 
@@ -1568,6 +1836,44 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
     if item["status"]:
         meta_tokens.append(f'<span class="meta-tok mono">{_esc(item["status"])}</span>')
 
+    ext = item["external_verification"]
+    if ext:
+        vp_label = (
+            labels["lbl_nornelle_verifypack"]
+            if ext["is_nornelle"]
+            else f"{ext['source']} VerifyPack"
+        )
+        vp_id = f" · {ext['verifypack_id']}" if ext.get("verifypack_id") else ""
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge pill-nornelle mono">'
+            f'{_esc(vp_label + vp_id)}</span>'
+        )
+    blp = item["browser_live_proof"]
+    if blp.get("active"):
+        blp_text = labels["lbl_browser_live_proof"]
+        if blp.get("mode"):
+            blp_text = f"{blp_text} · {blp['mode']}"
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge pill-browser mono">{_esc(blp_text)}</span>'
+        )
+    sp = item["sanitizer_proof"]
+    sp_verdict = sp.get("verdict") or ""
+    if sp_verdict == "bypassable":
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge pill-sanitizer-bypass mono">'
+            f'{_esc(labels["lbl_sanitizer_bypass"])}</span>'
+        )
+    elif sp_verdict == "sound":
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge pill-sanitizer-sound mono">'
+            f'{_esc(labels["lbl_sanitizer_sound"])}</span>'
+        )
+    elif sp_verdict:
+        meta_tokens.append(
+            f'<span class="meta-tok pill-badge pill-sanitizer-inconclusive mono">'
+            f'{_esc(labels["lbl_sanitizer_inconclusive"])}</span>'
+        )
+
     actions: list[str] = []
     if item["location"]:
         actions.append(
@@ -1588,6 +1894,11 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
         actions.append(
             f'<button type="button" class="copy-btn" data-copy-kind="burp" '
             f'data-idx="{item["index"]}">{_esc(labels["copy_burp"])}</button>'
+        )
+    if is_security and item["poc_text"]:
+        actions.append(
+            f'<button type="button" class="copy-btn" data-copy-kind="poc" '
+            f'data-idx="{item["index"]}">{_esc(labels["copy_poc"])}</button>'
         )
 
     body_parts: list[str] = []
@@ -1644,7 +1955,39 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
     if item["fix_diff"]:
         body_parts.append(
             f'<details class="sub-details" open><summary>{_esc(labels["lbl_diff"])}</summary>'
-            f"{highlight_diff_pygments(item['fix_diff'])}</details>"
+            f"{render_side_by_side_diff(item['fix_diff'])}</details>"
+        )
+    if ext and (ext.get("summary") or ext.get("verifypack_id")):
+        vp_bits = [ext["verifypack_id"], ext["summary"]]
+        vp_body = " — ".join(bit for bit in vp_bits if bit)
+        body_parts.append(
+            f'<div class="detail-block"><h4>{_esc(labels["lbl_external_verify"])}</h4>'
+            f"<p>{_esc(vp_body)}</p></div>"
+        )
+    if blp.get("active") and blp.get("evidence_summary"):
+        body_parts.append(
+            f'<div class="detail-block"><h4>{_esc(labels["lbl_browser_evidence"])}</h4>'
+            f"<p>{_esc(blp['evidence_summary'])}</p></div>"
+        )
+    if sp_verdict and (sp.get("reasoning") or sp.get("surviving_payloads")):
+        sp_lines: list[str] = []
+        if sp.get("reasoning"):
+            sp_lines.append(f"<p>{_esc(sp['reasoning'])}</p>")
+        if sp.get("surviving_payloads"):
+            pl_items = []
+            for p_entry in sp["surviving_payloads"]:
+                tech = f" ({_esc(p_entry['technique'])})" if p_entry.get("technique") else ""
+                rsn = f" — {_esc(p_entry['reason'])}" if p_entry.get("reason") else ""
+                pl_items.append(
+                    f'<li><code class="mono">{_esc(p_entry["payload"])}</code>{tech}{rsn}</li>'
+                )
+            sp_lines.append(
+                f'<p class="muted-note"><strong>{_esc(labels["lbl_surviving_payloads"])}:</strong></p>'
+                f'<ul class="ev-list">{"".join(pl_items)}</ul>'
+            )
+        body_parts.append(
+            f'<div class="detail-block"><h4>{_esc(labels["lbl_sanitizer_evidence"])}</h4>'
+            f'{"".join(sp_lines)}</div>'
         )
     if item["remediation"]:
         body_parts.append(
@@ -1690,7 +2033,13 @@ def _render_finding_card(item: dict[str, Any], labels: dict[str, str], locale: s
     return (
         f'<article class="finding-card sev-border-{_esc(sev)}" id="finding-{item["index"]}" '
         f'data-idx="{item["index"]}" data-domain="{_esc(dom)}" data-severity="{_esc(sev)}" '
+        f'data-priority="{_esc(item["priority"])}" '
         f'data-tier="{_esc(item["verification_tier"] or "unverified")}" '
+        f'data-sources="{_esc(" ".join(item["verification_sources"]))}" '
+        f'data-patch-status="{_esc(item["patch_status"])}" '
+        f'data-has-nornelle="{"true" if item["has_nornelle_verifypack"] else "false"}" '
+        f'data-has-browser-proof="{"true" if item["has_browser_proof"] else "false"}" '
+        f'data-sanitizer-verdict="{_esc(sp_verdict)}" '
         f'data-owasp="{_esc(item["owasp_id"])}" data-cwe="{_esc(item["cwe_id"])}">'
         f'<details class="finding-details" open>'
         f'<summary class="finding-head">'
@@ -1930,9 +2279,46 @@ def generate_interactive_html_report(
             f'<p class="roadmap-sub">{_esc(sub)}</p>{body}</div>'
         )
 
+    total_findings = len(normalized)
+    live_verified_count = sum(
+        1
+        for it in normalized
+        if it["verification_tier"] == "tier_a_live_verified" or it["has_browser_proof"]
+    )
+    patch_verified_count = sum(1 for it in normalized if it["patch_status"] == "patch_verified")
+    browser_proof_count = sum(1 for it in normalized if it["has_browser_proof"])
+    nornelle_verified_count = sum(1 for it in normalized if it["has_nornelle_verifypack"])
+    live_rate_pct = (live_verified_count / total_findings * 100.0) if total_findings else 0.0
+    patch_rate_pct = (patch_verified_count / total_findings * 100.0) if total_findings else 0.0
+
+    roadmap_summary_table = (
+        f'<table class="clean-table roadmap-summary-table" id="remediation-roadmap-summary">'
+        f"<thead><tr>"
+        f'<th>{_esc(labels["rm_col_p0"])}</th>'
+        f'<th>{_esc(labels["rm_col_p1"])}</th>'
+        f'<th>{_esc(labels["rm_col_p2"])}</th>'
+        f'<th>{_esc(labels["rm_col_live_rate"])}</th>'
+        f'<th>{_esc(labels["rm_col_patch_rate"])}</th>'
+        f'<th>{_esc(labels["rm_col_browser"])}</th>'
+        f'<th>{_esc(labels["rm_col_nornelle"])}</th>'
+        f"</tr></thead>"
+        f"<tbody><tr>"
+        f'<td class="mono tone-crit">{len(roadmap["P0"])}</td>'
+        f'<td class="mono">{len(roadmap["P1"])}</td>'
+        f'<td class="mono">{len(roadmap["P2"])}</td>'
+        f'<td class="mono tone-verified">{live_rate_pct:.1f}% '
+        f'<span class="muted-note">({live_verified_count}/{total_findings})</span></td>'
+        f'<td class="mono tone-verified">{patch_rate_pct:.1f}% '
+        f'<span class="muted-note">({patch_verified_count}/{total_findings})</span></td>'
+        f'<td class="mono">{browser_proof_count}</td>'
+        f'<td class="mono">{nornelle_verified_count}</td>'
+        f"</tr></tbody></table>"
+    )
+
     roadmap_section = (
         f'<section class="section" id="roadmap">'
         f'<h2 class="section-title">{_esc(labels["sec_roadmap"])}</h2>'
+        f"{roadmap_summary_table}"
         f'<div class="roadmap-grid">'
         f'{_roadmap_col("P0", labels["p0_title"], labels["p0_sub"], "phase-p0")}'
         f'{_roadmap_col("P1", labels["p1_title"], labels["p1_sub"], "phase-p1")}'
@@ -2048,6 +2434,7 @@ def generate_interactive_html_report(
         "labels": {
             "showing": labels["lbl_showing"],
             "of": labels["lbl_of"],
+            "findings_unit": labels["lbl_findings_unit"],
             "no_match": labels["no_match"],
             "all_owasp": labels["filter_owasp"],
             "all_cwe": labels["filter_cwe"],
@@ -2056,6 +2443,7 @@ def generate_interactive_html_report(
             "theme_light": labels["theme_light"],
             "copied": labels["copied"],
         },
+        "canonical_tiers": list(_CANONICAL_TIER_FILTERS),
         "findings": [
             {
                 "index": item["index"],
@@ -2064,6 +2452,7 @@ def generate_interactive_html_report(
                 "severity": item["severity"],
                 "issue_domain": item["issue_domain"],
                 "verification_tier": item["verification_tier"] or "unverified",
+                "verification_sources": item["verification_sources"],
                 "owasp_id": item["owasp_id"],
                 "owasp_name": item["owasp_name"],
                 "cwe_id": item["cwe_id"],
@@ -2072,6 +2461,7 @@ def generate_interactive_html_report(
                 "copy_patch": item["fix_diff"],
                 "copy_curl": item["copy_curl"],
                 "copy_burp": item["copy_burp"],
+                "copy_poc": item["poc_text"],
                 "search_text": " ".join(
                     (
                         item["title"],
@@ -2083,6 +2473,10 @@ def generate_interactive_html_report(
                         item["owasp_name"],
                         item["remediation"],
                         item["snippet"],
+                        item["external_verification"].get("verifypack_id", ""),
+                        item["external_verification"].get("summary", ""),
+                        item["browser_live_proof"].get("mode", ""),
+                        item["sanitizer_proof"].get("verdict", ""),
                     )
                 ).lower(),
             }
@@ -2096,6 +2490,7 @@ def generate_interactive_html_report(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{HTML_REPORT_CSP}">
 <title>{_esc(labels["title"])} · {_esc(project_name)}</title>
 <style>
 :root {{
@@ -2308,6 +2703,30 @@ body {{
 .patch-verified {{ color: var(--verified); border: 1px solid var(--verified); }}
 .patch-failed {{ color: #b42318; border: 1px solid #b42318; }}
 .patch-inconclusive {{ color: var(--ink-secondary); border: 1px solid var(--rule); }}
+.pill-badge {{ padding: 1px 6px; border-radius: 3px; font-weight: 600; font-size: 11px; display: inline-block; }}
+.pill-nornelle {{ color: #7c3aed; border: 1px solid #7c3aed; background: rgba(124, 58, 237, 0.08); }}
+.pill-browser {{ color: #0369a1; border: 1px solid #0369a1; background: rgba(3, 105, 161, 0.08); }}
+.pill-sanitizer-bypass {{ color: #b45309; border: 1px solid #d97706; background: rgba(217, 119, 6, 0.12); }}
+.pill-sanitizer-sound {{ color: var(--verified); border: 1px solid var(--verified); background: rgba(21, 128, 61, 0.08); }}
+.pill-sanitizer-inconclusive {{ color: var(--ink-secondary); border: 1px solid var(--rule-strong); }}
+html[data-theme="dark"] .pill-nornelle {{ color: #c4b5fd; border-color: #8b5cf6; background: rgba(139, 92, 246, 0.16); }}
+html[data-theme="dark"] .pill-browser {{ color: #7dd3fc; border-color: #38bdf8; background: rgba(56, 189, 248, 0.16); }}
+html[data-theme="dark"] .pill-sanitizer-bypass {{ color: #fcd34d; border-color: #f59e0b; background: rgba(245, 158, 11, 0.18); }}
+.roadmap-summary-table {{ margin-bottom: 24px; }}
+.roadmap-summary-table td {{ font-size: 15px; font-weight: 700; }}
+.diff-sbs-wrap {{ margin: 8px 0 0; overflow-x: auto; border: 1px solid var(--rule); border-radius: 3px; background: var(--surface-subtle); }}
+.diff-sbs-table {{ width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; line-height: 1.45; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }}
+.diff-col-ln {{ width: 44px; }}
+.diff-col-code {{ width: calc(50% - 44px); }}
+.diff-sbs-table td {{ padding: 1px 6px; vertical-align: top; border-bottom: 1px solid rgba(128, 128, 128, 0.12); }}
+.diff-ln {{ text-align: right; color: var(--muted); user-select: none; border-right: 1px solid var(--rule); background: var(--surface-subtle); }}
+.diff-ln-add {{ color: var(--diff-add-ink); background: var(--diff-add-bg); }}
+.diff-ln-del {{ color: var(--diff-del-ink); background: var(--diff-del-bg); }}
+.diff-code {{ white-space: pre; overflow-x: auto; color: var(--ink); border-right: 1px solid var(--rule); }}
+.diff-code code {{ font-family: inherit; }}
+.diff-ctx {{ background: var(--surface); }}
+.diff-empty {{ background: var(--surface-subtle); }}
+.diff-hunk-row td, .diff-meta-row td {{ padding: 3px 8px; background: var(--surface-subtle); border-right: none; }}
 .finding-body {{ padding: 6px 0 18px; }}
 .action-bar {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }}
 .detail-block {{ margin-top: 14px; }}
@@ -2358,6 +2777,14 @@ body {{
   .finding-card[hidden] {{ display: block !important; }}
   details > * {{ display: block !important; }}
   .code-block, .diff-block {{ white-space: pre-wrap; word-break: break-word; }}
+  .diff-code {{ white-space: pre-wrap; word-break: break-word; }}
+  .dag-scroll {{ break-inside: avoid; page-break-inside: avoid; }}
+  .dag-node-bg {{ fill: #fafaf8 !important; stroke: #333330 !important; }}
+  .dag-node-title {{ fill: #111111 !important; }}
+  .dag-node-loc {{ fill: #444440 !important; }}
+  .pill-nornelle {{ color: #5b21b6 !important; border-color: #5b21b6 !important; }}
+  .pill-browser {{ color: #075985 !important; border-color: #075985 !important; }}
+  .pill-sanitizer-bypass {{ color: #92400e !important; border-color: #92400e !important; }}
 }}
 </style>
 </head>
@@ -2423,20 +2850,27 @@ body {{
     <div class="toolbar" id="filter-toolbar">
       <input type="search" id="filter-search" placeholder="{_esc(labels["filter_search"])}" aria-label="{_esc(labels["filter_search"])}">
       <select id="filter-domain" aria-label="{_esc(labels["filter_domain"])}">
-        <option value="">{_esc(labels["filter_domain"])}</option>
+        <option value="all">{_esc(labels["filter_domain"])}</option>
         <option value="security">{_esc(domain_label("security", locale))}</option>
         <option value="quality">{_esc(domain_label("quality", locale))}</option>
         <option value="performance">{_esc(domain_label("performance", locale))}</option>
       </select>
       <select id="filter-severity" aria-label="{_esc(labels["filter_severity"])}">
-        <option value="">{_esc(labels["filter_severity"])}</option>
+        <option value="all">{_esc(labels["filter_severity"])}</option>
         <option value="critical">CRITICAL</option>
         <option value="high">HIGH</option>
         <option value="medium">MEDIUM</option>
         <option value="low">LOW</option>
         <option value="info">INFO</option>
       </select>
-      <select id="filter-tier" aria-label="{_esc(labels["filter_tier"])}"></select>
+      <select id="filter-tier" aria-label="{_esc(labels["filter_tier"])}">
+        <option value="all">{_esc(labels["filter_tier"])}</option>
+        <option value="tier_a_live_verified">tier_a_live_verified</option>
+        <option value="nornelle_verified">nornelle_verified</option>
+        <option value="browser_live_proof">browser_live_proof</option>
+        <option value="patch_verified">patch_verified</option>
+        <option value="unverified">unverified</option>
+      </select>
       <select id="filter-owasp" aria-label="{_esc(labels["filter_owasp"])}"></select>
       <select id="filter-cwe" aria-label="{_esc(labels["filter_cwe"])}"></select>
       <button type="button" id="btn-reset">{_esc(labels["filter_reset"])}</button>
@@ -2506,10 +2940,10 @@ body {{
     printBtn.addEventListener("click", function () {{ window.print(); }});
   }}
 
-  function fillSelect(select, defaultLabel, items) {{
+  function fillSelect(select, defaultLabel, items, defaultVal) {{
     while (select.firstChild) select.removeChild(select.firstChild);
     var defOpt = document.createElement("option");
-    defOpt.value = "";
+    defOpt.value = defaultVal !== undefined ? defaultVal : "";
     defOpt.textContent = defaultLabel;
     select.appendChild(defOpt);
     items.forEach(function (entry) {{
@@ -2520,31 +2954,53 @@ body {{
     }});
   }}
 
-  var tierSet = {{}};
+  var canonicalTiers = Array.isArray(payload.canonical_tiers) ? payload.canonical_tiers : [
+    "tier_a_live_verified",
+    "nornelle_verified",
+    "browser_live_proof",
+    "patch_verified",
+    "unverified"
+  ];
+  var tierSeen = {{}};
+  var tierList = [];
+  canonicalTiers.forEach(function (t) {{
+    if (t && !tierSeen[t]) {{
+      tierSeen[t] = true;
+      tierList.push(t);
+    }}
+  }});
   var owaspMap = {{}};
   var cweSet = {{}};
   var findingByIdx = {{}};
+  var extraTiers = [];
   findings.forEach(function (f) {{
     findingByIdx[String(f.index)] = f;
-    if (f.verification_tier) tierSet[f.verification_tier] = true;
+    if (f.verification_tier && !tierSeen[f.verification_tier]) {{
+      tierSeen[f.verification_tier] = true;
+      extraTiers.push(f.verification_tier);
+    }}
     if (f.owasp_id) owaspMap[f.owasp_id] = f.owasp_name || f.owasp_id;
     if (f.cwe_id) cweSet[f.cwe_id] = true;
   }});
+  extraTiers.sort().forEach(function (t) {{ tierList.push(t); }});
 
   fillSelect(
     tierEl,
     labels.all_tier || "All Tiers",
-    Object.keys(tierSet).sort().map(function (t) {{ return {{ value: t, label: t }}; }})
+    tierList.map(function (t) {{ return {{ value: t, label: t }}; }}),
+    "all"
   );
   fillSelect(
     owaspEl,
     labels.all_owasp || "All OWASP",
-    Object.keys(owaspMap).sort().map(function (id) {{ return {{ value: id, label: id + " · " + owaspMap[id] }}; }})
+    Object.keys(owaspMap).sort().map(function (id) {{ return {{ value: id, label: id + " · " + owaspMap[id] }}; }}),
+    ""
   );
   fillSelect(
     cweEl,
     labels.all_cwe || "All CWE",
-    Object.keys(cweSet).sort().map(function (cwe) {{ return {{ value: cwe, label: cwe }}; }})
+    Object.keys(cweSet).sort().map(function (cwe) {{ return {{ value: cwe, label: cwe }}; }}),
+    ""
   );
 
   var noMatchText = document.createElement("span");
@@ -2559,18 +3015,21 @@ body {{
 
   function applyFilters() {{
     var q = (searchEl.value || "").trim().toLowerCase();
-    var dom = domainEl.value || "";
-    var sev = sevEl.value || "";
-    var tier = tierEl.value || "";
+    var dom = domainEl.value || "all";
+    var sev = sevEl.value || "all";
+    var tier = tierEl.value || "all";
     var owasp = owaspEl.value || "";
     var cwe = cweEl.value || "";
     var visible = 0;
 
     findings.forEach(function (f) {{
       var ok = true;
-      if (dom && f.issue_domain !== dom) ok = false;
-      if (ok && sev && f.severity !== sev) ok = false;
-      if (ok && tier && f.verification_tier !== tier) ok = false;
+      if (dom && dom !== "all" && f.issue_domain !== dom) ok = false;
+      if (ok && sev && sev !== "all" && f.severity !== sev) ok = false;
+      if (ok && tier && tier !== "all") {{
+        var srcs = Array.isArray(f.verification_sources) ? f.verification_sources : [];
+        if (srcs.indexOf(tier) === -1 && f.verification_tier !== tier) ok = false;
+      }}
       if (ok && owasp && f.owasp_id !== owasp) ok = false;
       if (ok && cwe && f.cwe_id !== cwe) ok = false;
       if (ok && q && String(f.search_text || "").indexOf(q) === -1) ok = false;
@@ -2579,7 +3038,8 @@ body {{
       if (ok) visible += 1;
     }});
 
-    counterEl.textContent = (labels.showing || "Showing") + " " + visible + " " + (labels.of || "/") + " " + findings.length;
+    var unit = labels.findings_unit ? " " + labels.findings_unit : "";
+    counterEl.textContent = (labels.showing || "Showing") + " " + visible + " " + (labels.of || "/") + " " + findings.length + unit;
     noMatchEl.hidden = !(findings.length > 0 && visible === 0);
   }}
 
@@ -2621,7 +3081,7 @@ body {{
       var kind = this.getAttribute("data-copy-kind");
       var f = findingByIdx[idx];
       if (!f) return;
-      var key = kind === "location" ? "copy_location" : kind === "patch" ? "copy_patch" : kind === "curl" ? "copy_curl" : "copy_burp";
+      var key = kind === "location" ? "copy_location" : kind === "patch" ? "copy_patch" : kind === "curl" ? "copy_curl" : kind === "poc" ? "copy_poc" : "copy_burp";
       var val = String(f[key] || "");
       if (val) copyText(val, this);
     }});
@@ -2635,9 +3095,9 @@ body {{
   cweEl.addEventListener("change", applyFilters);
   resetBtn.addEventListener("click", function () {{
     searchEl.value = "";
-    domainEl.value = "";
-    sevEl.value = "";
-    tierEl.value = "";
+    domainEl.value = "all";
+    sevEl.value = "all";
+    tierEl.value = "all";
     owaspEl.value = "";
     cweEl.value = "";
     applyFilters();
@@ -2681,6 +3141,7 @@ __all__ = [
     "render_score_gauge_svg",
     "render_severity_domain_svg",
     "render_shadowlens_emblem_svg",
+    "render_side_by_side_diff",
     "resolve_finding_priority",
     "resolve_generated_timestamp",
     "safe_json_for_script",
