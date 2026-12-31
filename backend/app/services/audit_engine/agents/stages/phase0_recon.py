@@ -1162,6 +1162,25 @@ class Phase0ReconMixin:
         await self._save_orchestrator_checkpoint("phase", "architect_complete")
 
     async def _plan_slices(self, snapshot: dict) -> None:
+        merged_call_chains = list(self.call_chains or ())
+        for idx, seed in enumerate(getattr(self, "_interproc_seeds", ()) or ()):
+            if not isinstance(seed, Mapping):
+                continue
+            files = list(seed.get("target_files") or ())
+            if len(files) < 2:
+                continue
+            entry_pts = list(seed.get("entry_points") or ())
+            merged_call_chains.append(
+                {
+                    "chain_id": f"interproc-{idx}",
+                    "hop_count": max(3, len(files)),
+                    "files": files,
+                    "cwe_id": str(seed.get("title") or "interproc_taint")[:120],
+                    "sink_file": files[-1],
+                    "entrypoint_file": files[0],
+                    "entrypoint_label": str(entry_pts[0]) if entry_pts else "",
+                }
+            )
         self.slices = await self.index.read_in_thread(
             self.slicer.plan,
             (SastSignal.model_validate(s) for s in snapshot["signals"].values()),
@@ -1169,15 +1188,12 @@ class Phase0ReconMixin:
             p0_signals=self.p0_signals,
             target_files=self.in_scope_files if self._effective_target_files is not None else None,
             recon_model=self.recon_model,
-            call_chains=self.call_chains,
+            call_chains=merged_call_chains or self.call_chains,
             coverage_ledger=self.coverage_ledger,
             truth_anomalies=_orch_attr("_extract_truth_anomalies", _extract_truth_anomalies)(getattr(self, "framework_truth", None)),
             second_order_seeds=getattr(self, "_second_order_seeds", ()),
             business_logic_seeds=getattr(self, "_business_logic_seeds", ()),
-            fullstack_seeds=[
-                *getattr(self, "_interproc_seeds", ()),
-                *getattr(self, "_fullstack_seeds", ()),
-            ],
+            fullstack_seeds=getattr(self, "_fullstack_seeds", ()),
             audit_domain=self.audit_domain,
         )
         if self.budget_limited:
