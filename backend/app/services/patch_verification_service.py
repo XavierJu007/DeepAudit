@@ -996,6 +996,191 @@ def _sanitize_header_id(finding_id: str) -> str:
     return cleaned
 
 
+_CANON_DIFF_FENCE_RE = re.compile(
+    r"^\s*```(?:diff|patch)?\s*\r?\n(.*?)\r?\n```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CANON_BARE_HUNK_RE = re.compile(r"^@@(?:\s+@@(?P<suffix>\s.*)?)?\s*$")
+
+
+def canonicalize_unified_diff_hunks(patch_text: str) -> str:
+    """Recompute hunk line counts and normalize blank hunk lines while keeping strict safety checks.
+
+    Fails closed with ``ValueError`` on oversized input, forbidden headers (binary, rename,
+    copy, symlink mode), path traversal, non-relative or ``.git`` paths, duplicate targets,
+    or malformed headers/bodies, and validates the canonical result via ``_parse_unified_diff``.
+    """
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        raise ValueError("Patch is empty")
+    text = patch_text
+    fence_match = _CANON_DIFF_FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1)
+    if not text.strip():
+        raise ValueError("Patch is empty")
+    if len(text.encode("utf-8")) > MAX_PATCH_BYTES:
+        raise ValueError("Patch exceeds maximum allowed size")
+
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while raw_lines and raw_lines[0] == "":
+        raw_lines.pop(0)
+    while raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    out_lines: list[str] = []
+    seen_targets: set[str] = set()
+    idx = 0
+    total = len(raw_lines)
+
+    while idx < total:
+        line = raw_lines[idx]
+        if not line:
+            idx += 1
+            continue
+        if any(line.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+            raise ValueError("Binary diffs, renames, and copies are not supported")
+
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) != 4:
+                raise ValueError("Malformed diff --git header")
+            _validate_patch_rel_path(parts[2], strip_prefix="a/")
+            _validate_patch_rel_path(parts[3], strip_prefix="b/")
+            out_lines.append(line)
+            idx += 1
+            while idx < total and not raw_lines[idx].startswith("--- "):
+                meta = raw_lines[idx]
+                if any(meta.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+                    raise ValueError("Binary diffs, renames, and copies are not supported")
+                if "120000" in meta and "mode" in meta:
+                    raise ValueError("Symlink mode changes are forbidden in patches")
+                if not any(meta.startswith(prefix) for prefix in _BENIGN_DIFF_METADATA):
+                    raise ValueError("Unexpected diff metadata header")
+                out_lines.append(meta)
+                idx += 1
+            if idx >= total:
+                raise ValueError("Incomplete diff header: missing file markers")
+            line = raw_lines[idx]
+
+        if not line.startswith("--- "):
+            raise ValueError("Malformed unified diff header")
+        old_header = line
+        old_path = _validate_patch_rel_path(line[4:], strip_prefix="a/")
+        idx += 1
+        if idx >= total or not raw_lines[idx].startswith("+++ "):
+            raise ValueError("Malformed unified diff header: missing +++ line")
+        new_header = raw_lines[idx]
+        new_path = _validate_patch_rel_path(raw_lines[idx][4:], strip_prefix="b/")
+        idx += 1
+
+        if old_path is None and new_path is None:
+            raise ValueError("Patch entry cannot have /dev/null as both source and target")
+        if old_path is not None and new_path is not None and old_path != new_path:
+            raise ValueError("File renames are not supported in patches")
+        target = new_path if new_path is not None else old_path
+        assert target is not None
+        if target in seen_targets:
+            raise ValueError("Duplicate target file entry in patch")
+        seen_targets.add(target)
+
+        out_lines.append(old_header)
+        out_lines.append(new_header)
+
+        hunk_count = 0
+        cumulative_delta = 0
+        while idx < total and (
+            raw_lines[idx].startswith("@@ ") or raw_lines[idx].strip() == "@@"
+        ):
+            header_line = raw_lines[idx]
+            hmatch = _HUNK_HEADER_RE.match(header_line)
+            if hmatch:
+                old_start = int(hmatch.group(1))
+                new_start_hint = int(hmatch.group(3))
+                after = header_line[hmatch.end() :]
+                section_suffix = after if after.startswith(" ") else ""
+            else:
+                bmatch = _CANON_BARE_HUNK_RE.match(header_line)
+                if not bmatch:
+                    raise ValueError("Malformed unified diff hunk header")
+                old_start = 0 if old_path is None else 1
+                new_start_hint = 0 if new_path is None else 1
+                section_suffix = bmatch.group("suffix") or ""
+            idx += 1
+
+            raw_body: list[str] = []
+            while idx < total:
+                cur = raw_lines[idx]
+                if (
+                    cur.startswith("@@ ")
+                    or cur.strip() == "@@"
+                    or cur.startswith("diff --git ")
+                    or (
+                        cur.startswith("--- ")
+                        and idx + 1 < total
+                        and raw_lines[idx + 1].startswith("+++ ")
+                    )
+                ):
+                    break
+                if any(cur.startswith(prefix) for prefix in _FORBIDDEN_PATCH_HEADERS):
+                    raise ValueError("Binary diffs, renames, and copies are not supported")
+                if (
+                    cur == ""
+                    or cur[0] in {" ", "+", "-"}
+                    or cur.startswith("\\ No newline at end of file")
+                ):
+                    raw_body.append(cur)
+                    idx += 1
+                    continue
+                raise ValueError("Malformed unified diff hunk body")
+
+            while raw_body and raw_body[-1] == "":
+                raw_body.pop()
+
+            norm_body: list[str] = []
+            old_count = 0
+            new_count = 0
+            for bline in raw_body:
+                if bline.startswith("\\ No newline at end of file"):
+                    norm_body.append(bline)
+                    continue
+                if bline == "":
+                    norm_body.append(" ")
+                    old_count += 1
+                    new_count += 1
+                    continue
+                tag = bline[0]
+                norm_body.append(bline)
+                if tag in {" ", "-"}:
+                    old_count += 1
+                if tag in {" ", "+"}:
+                    new_count += 1
+
+            if old_path is None:
+                old_start = 0
+                new_start = 1 if new_count > 0 else 0
+            elif new_path is None:
+                new_start = 0
+            else:
+                new_start = (
+                    new_start_hint
+                    if hunk_count == 0
+                    else max(1 if new_count > 0 else 0, old_start + cumulative_delta)
+                )
+            cumulative_delta += new_count - old_count
+            out_lines.append(
+                f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{section_suffix}"
+            )
+            out_lines.extend(norm_body)
+            hunk_count += 1
+
+        if hunk_count == 0:
+            raise ValueError("File patch contains no hunks")
+
+    canonical = "\n".join(out_lines) + "\n"
+    _parse_unified_diff(canonical)
+    return canonical
+
+
 def build_unified_patch_bundle(patches: Sequence[tuple[str, str]]) -> str:
     """Validate every patch for path confinement and emit a git-apply-compatible .patch bundle."""
     sections: list[str] = []

@@ -128,9 +128,18 @@ def _extract_image_size(image_obj: Any) -> int | None:
     return None
 
 
-def _web_runtimes_unavailable(error: str, *, image_present: bool = False) -> dict[str, Any]:
+def _active_sandbox_base_image() -> str:
+    return (SandboxProfile.BASE.image or "").strip() or _SANDBOX_BASE_IMAGE
+
+
+def _web_runtimes_unavailable(
+    error: str,
+    *,
+    image_present: bool = False,
+    image: str | None = None,
+) -> dict[str, Any]:
     return {
-        "image": _SANDBOX_BASE_IMAGE,
+        "image": image or _active_sandbox_base_image(),
         "status": "unavailable",
         "image_present": image_present,
         "runtimes": dict.fromkeys(_SANDBOX_WEB_RUNTIMES, False),
@@ -143,25 +152,31 @@ def _probe_sandbox_web_runtimes(
     client: Any,
     *,
     known_base_image_present: bool | None = None,
+    image: str | None = None,
 ) -> dict[str, Any]:
-    """Check whether ``deepaudit/sandbox-base:latest`` exists locally and exposes web runtimes.
+    """Check whether the active ``SandboxProfile.BASE.image`` exists locally and exposes web runtimes.
 
     Never pulls images and bounds execution strictly within ``<= 5s``.
     """
+    active_image = (image or "").strip() or _active_sandbox_base_image()
     if known_base_image_present is False:
-        return _web_runtimes_unavailable("image_not_found", image_present=False)
+        return _web_runtimes_unavailable(
+            "image_not_found", image_present=False, image=active_image
+        )
     if known_base_image_present is None:
         try:
-            client.images.get(_SANDBOX_BASE_IMAGE)
+            client.images.get(active_image)
         except ImageNotFound:
-            return _web_runtimes_unavailable("image_not_found", image_present=False)
+            return _web_runtimes_unavailable(
+                "image_not_found", image_present=False, image=active_image
+            )
         except (DockerException, OSError, TimeoutError, RuntimeError) as exc:
-            return _web_runtimes_unavailable(str(exc), image_present=False)
+            return _web_runtimes_unavailable(str(exc), image_present=False, image=active_image)
 
     container = None
     try:
         container_or_out = client.containers.run(
-            _SANDBOX_BASE_IMAGE,
+            active_image,
             command=["timeout", "4", "/opt/audit-venv/bin/python3", "-c", _WEB_RUNTIME_PROBE_SCRIPT],
             network_mode="none",
             read_only=True,
@@ -179,7 +194,9 @@ def _probe_sandbox_web_runtimes(
         if isinstance(container_or_out, (bytes, bytearray, str)):
             raw_out: Any = container_or_out
         elif container_or_out is None:
-            return _web_runtimes_unavailable("probe_unavailable", image_present=True)
+            return _web_runtimes_unavailable(
+                "probe_unavailable", image_present=True, image=active_image
+            )
         else:
             container = container_or_out
             wait_result = container.wait(timeout=_DOCKER_TIMEOUT_SECONDS)
@@ -187,11 +204,11 @@ def _probe_sandbox_web_runtimes(
                 status_code = wait_result.get("StatusCode")
                 if status_code not in (None, 0):
                     return _web_runtimes_unavailable(
-                        f"probe_exit_{status_code}", image_present=True
+                        f"probe_exit_{status_code}", image_present=True, image=active_image
                     )
             raw_out = container.logs(stdout=True, stderr=False)
     except (DockerException, OSError, TimeoutError, RuntimeError) as exc:
-        return _web_runtimes_unavailable(str(exc), image_present=True)
+        return _web_runtimes_unavailable(str(exc), image_present=True, image=active_image)
     finally:
         if container is not None:
             try:
@@ -207,22 +224,30 @@ def _probe_sandbox_web_runtimes(
     elif isinstance(raw_out, str):
         text = raw_out.strip()
     else:
-        return _web_runtimes_unavailable("probe_unavailable", image_present=True)
+        return _web_runtimes_unavailable(
+            "probe_unavailable", image_present=True, image=active_image
+        )
 
     if not text:
-        return _web_runtimes_unavailable("empty_probe_output", image_present=True)
+        return _web_runtimes_unavailable(
+            "empty_probe_output", image_present=True, image=active_image
+        )
     last_line = text.splitlines()[-1].strip()
     try:
         parsed = json.loads(last_line)
     except ValueError:
-        return _web_runtimes_unavailable("invalid_probe_output", image_present=True)
+        return _web_runtimes_unavailable(
+            "invalid_probe_output", image_present=True, image=active_image
+        )
     if not isinstance(parsed, dict):
-        return _web_runtimes_unavailable("invalid_probe_output", image_present=True)
+        return _web_runtimes_unavailable(
+            "invalid_probe_output", image_present=True, image=active_image
+        )
 
     runtimes = {name: bool(parsed.get(name, False)) for name in _SANDBOX_WEB_RUNTIMES}
     missing = [name for name, ok in runtimes.items() if not ok]
     return {
-        "image": _SANDBOX_BASE_IMAGE,
+        "image": active_image,
         "status": "ready" if not missing else "degraded",
         "image_present": True,
         "runtimes": runtimes,
@@ -316,6 +341,7 @@ def _probe_docker_and_profiles() -> tuple[
 
         profiles: list[dict[str, Any]] = []
         known_sandbox_base_present: bool | None = None
+        active_base_image = _active_sandbox_base_image()
         for profile in SandboxProfile:
             entry = _profile_stub(profile, "NOT_BUILT")
             local_image = entry["image"]
@@ -325,7 +351,7 @@ def _probe_docker_and_profiles() -> tuple[
             try:
                 img = client.images.get(local_image)
             except ImageNotFound:
-                if local_image == _SANDBOX_BASE_IMAGE:
+                if local_image == active_base_image:
                     known_sandbox_base_present = False
             except DockerException as exc:
                 logger.warning("Failed to inspect sandbox image %s: %s", local_image, exc)
@@ -335,7 +361,7 @@ def _probe_docker_and_profiles() -> tuple[
             else:
                 entry["local_tag_present"] = True
                 size_bytes = _extract_image_size(img)
-                if local_image == _SANDBOX_BASE_IMAGE:
+                if local_image == active_base_image:
                     known_sandbox_base_present = True
 
             if published_image == local_image:
@@ -373,12 +399,14 @@ def _probe_docker_and_profiles() -> tuple[
             profiles.append(entry)
 
         web_runtimes = _probe_sandbox_web_runtimes(
-            client, known_base_image_present=known_sandbox_base_present
+            client,
+            known_base_image_present=known_sandbox_base_present,
+            image=active_base_image,
         )
         if web_runtimes["status"] == "degraded":
             missing_list = ", ".join(web_runtimes["missing"])
             recommendations.append(
-                f"Rebuild {_SANDBOX_BASE_IMAGE} to include missing web runtimes: {missing_list}."
+                f"Rebuild {active_base_image} to include missing web runtimes: {missing_list}."
             )
 
         counts = get_managed_sandbox_counts(client=client)

@@ -12,12 +12,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import concurrent.futures
+import difflib
 import errno
 import hashlib
 import inspect
 import os
 import py_compile
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -49,6 +51,7 @@ from app.services.patch_verification_service import (
     _safe_resolve_under_root,
     _truncate_and_redact_log,
     _validate_patch_rel_path,
+    canonicalize_unified_diff_hunks,
     validate_command_argv,
 )
 from app.utils.redaction import redact_secrets
@@ -956,6 +959,27 @@ def _rewrite_hunk_lines_with_indent(
     return out
 
 
+def _removed_runs_are_unique(
+    orig_lines: Sequence[str],
+    hunk_body: Sequence[tuple[str, str]],
+) -> bool:
+    """Require every contiguous non-empty run of ``-`` lines in a hunk to match uniquely."""
+    runs: list[list[str]] = []
+    current: list[str] = []
+    for tag, text in hunk_body:
+        if tag == "-":
+            current.append(text)
+        elif current:
+            runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+    non_empty_runs = [run for run in runs if any(ln.strip() for ln in run)]
+    if not non_empty_runs:
+        return False
+    return all(_removed_block_is_unique(orig_lines, run) for run in non_empty_runs)
+
+
 def _match_and_apply_fuzzy_hunk(
     orig_lines: Sequence[str],
     hunk_body: Sequence[tuple[str, str]],
@@ -979,9 +1003,29 @@ def _match_and_apply_fuzzy_hunk(
         new_slice = [text for tag, text in hunk_body if tag in {" ", "+"}]
         return start, start + len(old_lines), new_slice, "trailing-ws/eol"
 
-    # All looser tiers require a non-empty, globally unique removal block (prevents corrupting
+    # Tier 2a-bis: Pure-insertion blank-line-insensitive anchor when >=2 verbatim non-empty
+    # context lines (indentation preserved) match a unique location in the file.
+    if not removed_lines and any(tag == "+" for tag, _ in hunk_body):
+        ne_orig_pairs = [
+            (i, ln.rstrip(" \t\r")) for i, ln in enumerate(orig_lines) if i >= search_floor and ln.strip()
+        ]
+        ne_old_exact = [ln.rstrip(" \t\r") for ln in old_lines if ln.strip()]
+        if len(ne_old_exact) >= 2:
+            ne_hits = _find_subsequence_matches(
+                [ln for _, ln in ne_orig_pairs], ne_old_exact, start=0
+            )
+            if len(ne_hits) > 1:
+                raise ValueError("Fuzzy hunk context matches multiple locations ambiguously")
+            if len(ne_hits) == 1:
+                p0 = ne_hits[0]
+                start = ne_orig_pairs[p0][0]
+                end = ne_orig_pairs[p0 + len(ne_old_exact) - 1][0] + 1
+                new_slice = [text for tag, text in hunk_body if tag in {" ", "+"}]
+                return start, end, new_slice, "pure-insert-blank-line"
+
+    # All looser tiers require non-empty, globally unique removal runs (prevents corrupting
     # duplicate code, blank-line deletions, internal-ws collisions, or pure-insertion drift).
-    if not _removed_block_is_unique(orig_lines, removed_lines):
+    if not _removed_runs_are_unique(orig_lines, hunk_body):
         raise ValueError("Fuzzy fallback rejected: removed block does not match uniquely")
 
     # Tier 2b: Horizontal-space / indentation offset on the full hunk block.
@@ -1335,7 +1379,17 @@ def _call_repair_llm_service(llm_service: Any, messages: list[dict[str, str]]) -
     for method_name in ("chat_completion", "chat_completion_raw"):
         fn = getattr(llm_service, method_name, None)
         if callable(fn):
-            return fn(messages, temperature=0.0, max_tokens=2048)
+            kwargs: dict[str, Any] = {"temperature": 0.0, "max_tokens": 2048}
+            if method_name == "chat_completion":
+                try:
+                    params = inspect.signature(fn).parameters
+                    if "reasoning_effort" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        kwargs["reasoning_effort"] = "low"
+                except (TypeError, ValueError):
+                    pass
+            return fn(messages, **kwargs)
 
     chat_fn = getattr(llm_service, "chat", None)
     if callable(chat_fn):
@@ -1982,7 +2036,8 @@ def verify_single_finding_patch(
                 )
             except Exception as exc:
                 repaired_diff = None
-                apply_msg = f"{apply_msg}; 1-shot LLM diff repair failed: {redact_secrets(str(exc))[:140]}"
+                detail = str(exc).strip() or type(exc).__name__
+                apply_msg = f"{apply_msg}; 1-shot LLM diff repair failed: {redact_secrets(detail)[:140]}"
             if repaired_diff:
                 repaired_ok, repaired_msg = _validate_and_apply_git_patch(
                     patched_copy,
@@ -2138,6 +2193,11 @@ def verify_single_finding_patch(
             else PATCH_FAILED
         )
         summary_notes.append("PoC blocked after patch")
+        clean_applied_diff = (
+            _build_clean_applied_diff(patched_copy, active_diff, source_root=source_root)
+            if final_status == PATCH_VERIFIED
+            else (active_diff if was_repaired else None)
+        )
         return PatchVerificationOutcome(
             finding_id=finding_id,
             patch_status=final_status,
@@ -2147,7 +2207,7 @@ def verify_single_finding_patch(
             duration_ms=int((time.monotonic() - started) * 1000),
             summary_excerpt=_safe("; ".join(summary_notes), 320),
             language=language,
-            applied_diff=active_diff if was_repaired else None,
+            applied_diff=clean_applied_diff,
             applied_diff_sha256=applied_diff_sha256,
             repaired=was_repaired,
         )
@@ -2261,17 +2321,266 @@ def _check_patched_syntax(
 _SANDBOX_UNAVAILABLE_MSG = "Isolated sandbox runner unavailable; skipped host PoC execution"
 _RED_BLUE_SANDBOX_IMAGE = "deepaudit/sandbox-base:latest"
 _RED_BLUE_SANDBOX_PYTHON = "/opt/audit-venv/bin/python3"
+_RED_BLUE_PATH = "/opt/audit-venv/bin:/usr/local/bin:/usr/bin:/bin"
+_LOOPBACK_HTTP_PORT_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost):(\d+)")
+_INPROCESS_APP_RE = re.compile(r"\b(?:TestClient|uvicorn\.run|app\.run)\s*\(")
+_INT_CONST_RE = re.compile(r"(?m)^\s*([A-Za-z_]\w*)\s*=\s*(\d{1,5})\s*(?:#.*)?$")
+_BOUND_PORT_LITERAL_RE = re.compile(
+    r"(?:\b(?:HTTPServer|ThreadingHTTPServer|TCPServer)\s*\(|\.bind\s*\()\s*\([^,]+,\s*(\d{1,5})\s*\)"
+)
+_BOUND_PORT_VAR_RE = re.compile(
+    r"(?:\b(?:HTTPServer|ThreadingHTTPServer|TCPServer)\s*\(|\.bind\s*\()\s*\([^,]+,\s*([A-Za-z_]\w*)\s*\)"
+)
+_HTTP_STATUS_LINE_RE = re.compile(r"(?m)^HTTP/(?:1\.[01]|2(?:\.0)?)\s+([1-5]\d{2})\b")
+_NON_ASSERTING_MARKER_RE = re.compile(
+    r"(?:VULN_CONFIRMED|VULN_MITIGATED|\bassert\b|\braise\b|\bsys\.exit\b|\bos\._exit\b|"
+    r"\bexit\s+|\bset\s+-[a-zA-Z]*e\b|\bcurl\b[^\n]*(?:-[a-zA-Z]*f|--fail)\b|\bgrep\b[^\n]*-[a-zA-Z]*q\b)"
+)
 
 
-def _resolve_red_blue_python_runtime(
+def _build_exact_workspace_diff(
+    source_root: Path,
+    patched_copy: Path,
+    candidate_diff: str,
+) -> str | None:
+    """Emit an exact unified diff computed directly from source_root vs patched_copy."""
+    rel_paths = _collect_modified_rel_paths(candidate_diff)
+    if not rel_paths:
+        return None
+    try:
+        src_root = source_root.resolve(strict=True)
+        dst_root = patched_copy.resolve(strict=True)
+    except OSError:
+        return None
+
+    sections: list[str] = []
+    for rel in rel_paths:
+        try:
+            src_file = _safe_resolve_under_root(src_root, rel)
+            dst_file = _safe_resolve_under_root(dst_root, rel)
+        except ValueError:
+            return None
+        orig_exists = src_file.is_file()
+        new_exists = dst_file.is_file()
+        if not orig_exists and not new_exists:
+            continue
+        try:
+            orig_bytes = src_file.read_bytes() if orig_exists else b""
+            new_bytes = dst_file.read_bytes() if new_exists else b""
+            if b"\x00" in orig_bytes or b"\x00" in new_bytes:
+                return None
+            orig_lines = orig_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+            new_lines = new_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if orig_exists == new_exists and orig_lines == new_lines:
+            continue
+        diff_lines = list(
+            difflib.unified_diff(
+                orig_lines,
+                new_lines,
+                fromfile=f"a/{rel}" if orig_exists else "/dev/null",
+                tofile=f"b/{rel}" if new_exists else "/dev/null",
+                lineterm="",
+            )
+        )
+        if diff_lines:
+            sections.append("\n".join(diff_lines))
+    if not sections:
+        return None
+    rendered = "\n".join(sections) + "\n"
+    try:
+        _parse_unified_diff(rendered)
+    except ValueError:
+        return None
+    return rendered
+
+
+def _passes_git_apply_check(root: Path, patch_text: str) -> bool:
+    try:
+        resolved = root.resolve(strict=True)
+    except OSError:
+        return False
+    with tempfile.NamedTemporaryFile("w", suffix=".patch", encoding="utf-8", delete=False) as tf:
+        tf.write(patch_text if patch_text.endswith("\n") else patch_text + "\n")
+        patch_path = tf.name
+    try:
+        proc = subprocess.run(
+            ["git", "apply", "--check", "--unidiff-zero", "--whitespace=nowarn", patch_path],
+            cwd=str(resolved),
+            env={
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            },
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    finally:
+        try:
+            os.unlink(patch_path)
+        except OSError:
+            pass
+
+
+def _build_clean_applied_diff(
+    copy_root: Path,
+    candidate_diff: str,
+    *,
+    source_root: Path | None = None,
+) -> str | None:
+    """Return a strict _parse_unified_diff-valid diff that applies cleanly to source_root.
+
+    Prefers the original/normalized diff verbatim (so unrelated neighboring lines are never
+    pulled in) and falls back to difflib against ``source_root`` vs ``copy_root`` only when
+    fuzzy anchoring left the diff unapplicable to the unpatched tree.
+    """
+    candidates: list[Callable[[], str]] = [
+        lambda: candidate_diff if candidate_diff.endswith("\n") else candidate_diff + "\n",
+        lambda: canonicalize_unified_diff_hunks(candidate_diff),
+        lambda: _normalize_unified_diff_for_workspace(copy_root, candidate_diff),
+        lambda: _normalize_unified_diff_for_workspace(
+            copy_root, candidate_diff, ignore_space_change=True
+        ),
+    ]
+    if source_root is not None:
+        # 1) Prefer a minimal diff that passes both strict parse and git apply --check on source_root.
+        for builder in candidates:
+            try:
+                clean = builder()
+                _parse_unified_diff(clean)
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if _passes_git_apply_check(source_root, clean):
+                return clean
+        # 2) Fall back to exact workspace diff when fuzzy apply diverged from source_root context.
+        exact = _build_exact_workspace_diff(source_root, copy_root, candidate_diff)
+        if exact is not None:
+            return exact
+    for builder in candidates:
+        try:
+            clean = builder()
+            _parse_unified_diff(clean)
+            return clean
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+    return None
+
+
+def _script_is_non_asserting(script_body: str) -> bool:
+    """Return True when non-comment script lines contain no assertion, failure-exit, or marker."""
+    non_comment = "\n".join(
+        ln for ln in script_body.replace("\r\n", "\n").splitlines() if not ln.lstrip().startswith("#")
+    )
+    if not non_comment.strip():
+        return True
+    return _NON_ASSERTING_MARKER_RE.search(non_comment) is None
+
+
+def _detect_loopback_port(script_body: str) -> int | None:
+    """Return the first external loopback HTTP port referenced in non-comment lines of script_body.
+
+    Returns ``None`` when the PoC drives the app in-process (``TestClient`` / ``uvicorn.run`` /
+    ``app.run``) or when every referenced loopback port is bound by the PoC itself (e.g. an
+    internal SSRF callback listener on a distinct port ``18081`` leaves target port ``18080``
+    eligible for bootstrap).
+    """
+    non_comment_lines = [
+        ln for ln in script_body.replace("\r\n", "\n").splitlines() if not ln.lstrip().startswith("#")
+    ]
+    non_comment = "\n".join(non_comment_lines)
+    if _INPROCESS_APP_RE.search(non_comment):
+        return None
+    int_consts = {m.group(1): int(m.group(2)) for m in _INT_CONST_RE.finditer(non_comment)}
+    bound_ports: set[int] = set()
+    for match in _BOUND_PORT_LITERAL_RE.finditer(non_comment):
+        port = int(match.group(1))
+        if 1 <= port <= 65535:
+            bound_ports.add(port)
+    for match in _BOUND_PORT_VAR_RE.finditer(non_comment):
+        val = int_consts.get(match.group(1))
+        if val is not None and 1 <= val <= 65535:
+            bound_ports.add(val)
+    for ln in non_comment_lines:
+        for match in _LOOPBACK_HTTP_PORT_RE.finditer(ln):
+            port = int(match.group(1))
+            if 1 <= port <= 65535 and port not in bound_ports:
+                return port
+    return None
+
+
+def _build_loopback_bootstrap_script(spec: Any, *, poc_exec_argv: Sequence[str]) -> str:
+    """Build a POSIX sh wrapper that boots the detected app on loopback inside an isolated container."""
+    port = int(spec.port)
+    health_paths = tuple(getattr(spec, "health_paths", None) or ("/openapi.json", "/health", "/"))
+    start_cmd = f"exec {spec.start_command}"
+    q_start = shlex.quote(start_cmd)
+    q_poc = " ".join(shlex.quote(tok) for tok in poc_exec_argv)
+    lines = [
+        "#!/bin/sh",
+        "export HOST=127.0.0.1",
+        f"export PORT={port}",
+        "export PYTHONPATH=/workspace:/work",
+        f"export PATH={shlex.quote(_RED_BLUE_PATH)}",
+        f"sh -c {q_start} >/tmp/sl_rb_app.log 2>&1 </dev/null &",
+        "APP_PID=$!",
+        "trap 'RC=$?; kill \"$APP_PID\" 2>/dev/null || true; wait \"$APP_PID\" 2>/dev/null || true; exit \"$RC\"' EXIT INT TERM",
+        "READY=0",
+        "i=0",
+        "while [ \"$i\" -lt 20 ]; do",
+        "  if ! kill -0 \"$APP_PID\" 2>/dev/null; then",
+        "    echo \"Loopback app exited early\" >&2",
+        "    tail -n 40 /tmp/sl_rb_app.log >&2 2>/dev/null || true",
+        "    exit 125",
+        "  fi",
+    ]
+    for path in health_paths:
+        norm_path = path if str(path).startswith("/") else f"/{path}"
+        url = f"http://127.0.0.1:{port}{norm_path}"
+        q_url = shlex.quote(url)
+        lines.append(
+            f"  CODE=$(curl -sS -o /dev/null -w '%{{http_code}}' --max-time 2 {q_url} 2>/dev/null || echo 000)"
+        )
+        lines.append(
+            "  case \"$CODE\" in 2*|3*|401|403|404|405) READY=1; break ;; esac"
+        )
+    lines.extend(
+        [
+            "  i=$((i + 1))",
+            "  sleep 0.5",
+            "done",
+            "if [ \"$READY\" -ne 1 ]; then",
+            "  echo \"Loopback app failed readiness check\" >&2",
+            "  tail -n 40 /tmp/sl_rb_app.log >&2 2>/dev/null || true",
+            "  exit 125",
+            "fi",
+            q_poc,
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _resolve_red_blue_runtime(
+    language: str,
+    interpreter: Sequence[str],
     docker_client_factory: Callable[[], Any] | None,
 ) -> tuple[str, list[str]]:
-    fallback = (BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"], ["python3"])
+    fallback_interp = ["python3"] if language == "python" else list(interpreter)
+    fallback = (BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"], fallback_interp)
     client: Any = None
     try:
         client = (docker_client_factory or create_docker_client)()
         client.images.get(_RED_BLUE_SANDBOX_IMAGE)
-        return _RED_BLUE_SANDBOX_IMAGE, [_RED_BLUE_SANDBOX_PYTHON]
+        if language == "python":
+            return _RED_BLUE_SANDBOX_IMAGE, [_RED_BLUE_SANDBOX_PYTHON]
+        return _RED_BLUE_SANDBOX_IMAGE, list(interpreter)
     except Exception:
         return fallback
     finally:
@@ -2280,6 +2589,12 @@ def _resolve_red_blue_python_runtime(
                 client.close()
             except Exception:
                 pass
+
+
+def _resolve_red_blue_python_runtime(
+    docker_client_factory: Callable[[], Any] | None,
+) -> tuple[str, list[str]]:
+    return _resolve_red_blue_runtime("python", ["python3"], docker_client_factory)
 
 
 def _exec_red_blue_script(
@@ -2479,19 +2794,36 @@ def verify_finding_patch_script_red_blue(
         poc_file.write_text(script_body + "\n", encoding="utf-8")
         os.chmod(poc_dir, 0o755)
         os.chmod(poc_file, 0o644)
-        if language == "python" and runner is None and sandbox_runner is None:
-            container_image, container_interpreter = _resolve_red_blue_python_runtime(
-                docker_client_factory
+        if runner is None and sandbox_runner is None:
+            container_image, container_interpreter = _resolve_red_blue_runtime(
+                language, interpreter, docker_client_factory
             )
         else:
             container_image = BUILTIN_TEST_PRESETS["python-pytest"]["docker_image"]
             container_interpreter = ["python3"] if language == "python" else list(interpreter)
         container_cmd = [*container_interpreter, f"/shadowlens_poc/{poc_filename}"]
+        if runner is None and sandbox_runner is None:
+            loopback_port = _detect_loopback_port(script_body)
+            if loopback_port is not None:
+                from app.services.audit_engine.verifier_live_session import (
+                    detect_runnable_http_app,
+                )
+
+                app_spec = detect_runnable_http_app(source_root, port=loopback_port)
+                if app_spec is not None:
+                    bootstrap_path = poc_dir / "_rb_bootstrap.sh"
+                    bootstrap_path.write_text(
+                        _build_loopback_bootstrap_script(app_spec, poc_exec_argv=container_cmd),
+                        encoding="utf-8",
+                    )
+                    os.chmod(bootstrap_path, 0o755)
+                    container_cmd = ["sh", "/shadowlens_poc/_rb_bootstrap.sh"]
         container_env = {
             "TARGET_ROOT": "/workspace",
             "PYTHONPATH": "/workspace:/work",
             "PYTHONUNBUFFERED": "1",
             "LANG": "C.UTF-8",
+            "PATH": _RED_BLUE_PATH,
         }
 
         # (a) Red phase: unpatched reproduction must succeed cleanly.
@@ -2713,6 +3045,9 @@ def verify_finding_patch_script_red_blue(
                         else "Blue phase cleared VULN_CONFIRMED marker"
                     )
                 )
+                clean_applied = _build_clean_applied_diff(
+                    target_copy, candidate_diff, source_root=source_root
+                )
                 return (
                     PatchVerificationOutcome(
                         finding_id=finding_id,
@@ -2725,7 +3060,63 @@ def verify_finding_patch_script_red_blue(
                             f"{apply_msg}; syntax check passed; {reason}{repair_suffix}"
                         )[:320],
                         language=language,
-                        applied_diff=candidate_diff if is_repair_attempt else None,
+                        applied_diff=clean_applied or (candidate_diff if is_repair_attempt else None),
+                        applied_diff_sha256=applied_diff_sha256,
+                        repaired=was_repaired,
+                    ),
+                    blue_combined,
+                )
+
+            if (
+                _script_is_non_asserting(script_body)
+                and red_stdout.strip() != blue_stdout.strip()
+            ):
+                red_http = _HTTP_STATUS_LINE_RE.search(red_stdout)
+                blue_http = _HTTP_STATUS_LINE_RE.search(blue_stdout)
+                if red_http and blue_http:
+                    red_code = int(red_http.group(1))
+                    blue_code = int(blue_http.group(1))
+                    if 200 <= red_code <= 299 and blue_code in {400, 403, 422}:
+                        clean_applied = _build_clean_applied_diff(
+                            target_copy, candidate_diff, source_root=source_root
+                        )
+                        return (
+                            PatchVerificationOutcome(
+                                finding_id=finding_id,
+                                patch_status=PATCH_VERIFIED,
+                                before_exploit_succeeded=True,
+                                after_exploit_blocked=True,
+                                tests_passed=None,
+                                duration_ms=int((time.monotonic() - started) * 1000),
+                                summary_excerpt=(
+                                    f"{apply_msg}; syntax check passed; Blue phase HTTP response shifted "
+                                    f"from {red_code} to {blue_code}{repair_suffix}"
+                                )[:320],
+                                language=language,
+                                applied_diff=clean_applied or (candidate_diff if is_repair_attempt else None),
+                                applied_diff_sha256=applied_diff_sha256,
+                                repaired=was_repaired,
+                            ),
+                            blue_combined,
+                        )
+                clean_applied = _build_clean_applied_diff(
+                    target_copy, candidate_diff, source_root=source_root
+                )
+                return (
+                    PatchVerificationOutcome(
+                        finding_id=finding_id,
+                        patch_status=PATCH_INCONCLUSIVE,
+                        before_exploit_succeeded=True,
+                        after_exploit_blocked=None,
+                        tests_passed=None,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        summary_excerpt=(
+                            f"{apply_msg}; Non-asserting PoC exited 0 in both Red and Blue while output "
+                            "changed; add explicit assertion or VULN_CONFIRMED/VULN_MITIGATED marker"
+                            f"{repair_suffix}"
+                        )[:320],
+                        language=language,
+                        applied_diff=clean_applied if not is_repair_attempt else None,
                         applied_diff_sha256=applied_diff_sha256,
                         repaired=was_repaired,
                     ),
@@ -2782,7 +3173,8 @@ def verify_finding_patch_script_red_blue(
                 repair_fn=repair_fn,
             )
         except Exception as exc:
-            note = f"; 1-round LLM patch repair failed: {redact_secrets(str(exc))[:120]}"
+            detail = str(exc).strip() or type(exc).__name__
+            note = f"; 1-round LLM patch repair failed: {redact_secrets(detail)[:120]}"
             outcome.summary_excerpt = f"{outcome.summary_excerpt}{note}"[:320]
             outcome.duration_ms = int((time.monotonic() - started) * 1000)
             return outcome

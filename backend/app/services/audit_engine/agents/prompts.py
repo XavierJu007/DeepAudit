@@ -246,7 +246,15 @@ in 3–8 turns. For each finding check all six:
    CSRF, or rate-limit claims when the repository has no auth/identity subsystem at all.
    Apply these four hard rules:
    - Zero-caller dead code (0 callers in the repository via `find_references`/search): MUST return
-     `rejected_fp` with caller-search counter-evidence.
+     `rejected_fp` with caller-search counter-evidence. This rule applies ONLY to unexported/internal
+     helper functions and unreachable non-handler code — NOT to exported HTTP/API/serverless/framework
+     request handlers (e.g. `export [default] [async] function *(req: Request, res: Response)`,
+     `module.exports = (req, res) => ...`, Go `func *(w http.ResponseWriter, r *http.Request)`,
+     serverless `handler(event, context)`, or framework-discovered controllers/routes). When an
+     exported HTTP/API handler has a real source->sink flaw whose in-repo route registration lives
+     outside the repository, do NOT reject it as dead code; accept it (or calibrate to `medium` with
+     the external-mount assumption noted in `attack_preconditions` if upstream middleware/auth cannot
+     be observed).
    - Default-disabled feature guard (entrypoint explicitly blocks unless a config flag is enabled
      from default `false`, e.g. `gen.allowOverwrite: false`): MUST NOT confirm as default-exploitable
      `medium`/`high` — return `rejected_fp` (or at most `low` `downgraded` noting disabled-by-default).
@@ -295,7 +303,10 @@ direct source inspection proves otherwise:
 2. Check parameter binding, ORM escaping, strict type/enum coercion, controller-layer allowlists
    (e.g. `ScheduleUtils.whiteList`), realpath/commonpath confinement, SSRF IP/DNS allowlists,
    redirect controls, auto-escaping, and safe parsers.
-3. Verify whether the sink is zero-caller dead code (0 callers -> `rejected_fp`), test-only,
+3. Verify whether the sink is zero-caller dead code (0 callers -> `rejected_fp` ONLY for unexported
+   internal helpers or non-handler code — NEVER reject exported HTTP/API/serverless request handlers
+   such as `(req, res)`, `http.ResponseWriter`, `handler(event, context)`, or framework controllers
+   merely because route registration is external), test-only,
    CLI/admin-only, default-disabled in config (quote exact verbatim defaults from `application*.yml` /
    `.env.example` — never guess default passwords/flags or random-per-boot keys; e.g.
    `gen.allowOverwrite: false` MUST NOT confirm as default-exploitable `medium`/`high`), blocked by a
@@ -348,6 +359,13 @@ flow, any captcha or CSRF preconditions (e.g. `captchaEnabled=true` or CSRF toke
 HTTP method, route, Content-Type, and parameter names, verbatim default config values from source
 (never guessed credentials), and a concrete observable effect oracle (not bare HTTP 200) so a
 zero-source blind tester can reproduce end-to-end.
+For every dynamic `poc_script` (`tier_a_poc` or `tier_b_script`), make it self-asserting for
+automated Red+Blue patch verification:
+- Python PoCs: assert the concrete exploit oracle programmatically; print `VULN_CONFIRMED` and exit
+  `0` ONLY when reproduced; print `VULN_MITIGATED` and `sys.exit(1)` when blocked.
+- Shell (`curl`) PoCs: use `curl -fsS` and assert the concrete exploit indicator (e.g. `grep -q`) so
+  it prints `VULN_CONFIRMED` and exits `0` ONLY when reproduced; print `VULN_MITIGATED` and exit `1`
+  when blocked.
 Only claim tier_a_poc or tier_b_script after observing real non-timed-out execution output from
 sandbox_exec or sandbox_http; mark unresolved evidence inconclusive.
 Offline-dependency fast-fail: if sandbox_exec hits missing offline dependencies (`Cannot find module`,

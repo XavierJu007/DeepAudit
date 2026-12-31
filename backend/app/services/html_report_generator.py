@@ -650,6 +650,9 @@ def extract_patch_status(
                 st = pv.get("patch_status")
                 if isinstance(st, str) and st.strip():
                     return safe_redact(st.strip().lower())
+            direct_nested = container.get("patch_status")
+            if isinstance(direct_nested, str) and direct_nested.strip():
+                return safe_redact(direct_nested.strip().lower())
     va = finding.get("verification_artifact")
     if isinstance(va, Mapping):
         pv = va.get("patch_verification")

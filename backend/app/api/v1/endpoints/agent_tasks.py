@@ -3459,24 +3459,173 @@ def _partition_report_finding_dicts(
     return active_dicts, suppressed_dicts
 
 
-def _build_bundle_patch_text(active_dicts: Sequence[Mapping[str, Any]]) -> str:
-    """Validate and merge active unified diffs using the shared patch bundler."""
-    from app.services.patch_verification_service import build_unified_patch_bundle
+def _reanchor_patch_to_workspace(workspace_root: Path, clean_patch: str) -> str | None:
+    """Ensure clean_patch passes ``git apply --check`` against workspace_root, fuzzy-reanchoring target files if needed."""
+    import shutil
+    import tempfile
 
-    valid_patches: list[tuple[str, str]] = []
+    from app.services.audit_engine.patch_auto_verifier import (
+        _build_exact_workspace_diff,
+        _collect_modified_rel_paths,
+        _passes_git_apply_check,
+        _try_fuzzy_unified_diff_apply,
+    )
+    from app.services.patch_verification_service import _safe_resolve_under_root
+
+    if _passes_git_apply_check(workspace_root, clean_patch):
+        return clean_patch
+    rel_paths = _collect_modified_rel_paths(clean_patch)
+    if not rel_paths:
+        return None
+    try:
+        src_root = workspace_root.resolve(strict=True)
+    except OSError:
+        return None
+    with tempfile.TemporaryDirectory(prefix="shadowlens-bundle-reanchor-") as td:
+        tmp_copy = Path(td).resolve(strict=True)
+        for rel in rel_paths:
+            try:
+                src_file = _safe_resolve_under_root(src_root, rel)
+                dst_file = _safe_resolve_under_root(tmp_copy, rel)
+            except ValueError:
+                return None
+            if not src_file.is_file():
+                continue
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
+        ok, _msg = _try_fuzzy_unified_diff_apply(tmp_copy, clean_patch)
+        if not ok:
+            return None
+        reanchored = _build_exact_workspace_diff(src_root, tmp_copy, clean_patch)
+        if reanchored and _passes_git_apply_check(src_root, reanchored):
+            return reanchored
+    return None
+
+
+def _build_bundle_patch_text(
+    active_dicts: Sequence[Mapping[str, Any]],
+    *,
+    repo_stats: Mapping[str, Any] | None = None,
+    workspace_root: Path | None = None,
+) -> str:
+    """Canonicalize, validate, optionally re-anchor to workspace, and merge active unified diffs."""
+    from app.services.html_report_generator import (
+        _build_patch_verification_index,
+        extract_patch_status,
+    )
+    from app.services.patch_verification_service import (
+        build_unified_patch_bundle,
+        canonicalize_unified_diff_hunks,
+    )
+
+    pv_by_id = _build_patch_verification_index(repo_stats)
+    check_workspace = (
+        workspace_root is not None and Path(workspace_root).is_dir()
+    )
+    valid_entries: list[tuple[str, str, str]] = []
+    has_patch_status = False
     for item in active_dicts:
         raw_patch = item.get("fix_diff") or item.get("fix_code")
         if not isinstance(raw_patch, str) or not raw_patch.strip():
             continue
-        fid = str(item.get("id") or "finding").strip() or "finding"
+        fid = str(item.get("finding_id") or item.get("id") or "finding").strip() or "finding"
         try:
-            build_unified_patch_bundle([(fid, raw_patch)])
+            clean_patch = canonicalize_unified_diff_hunks(raw_patch)
+            build_unified_patch_bundle([(fid, clean_patch)])
         except ValueError:
             continue
-        valid_patches.append((fid, raw_patch))
-    if not valid_patches:
+        if check_workspace:
+            assert workspace_root is not None
+            reanchored = _reanchor_patch_to_workspace(Path(workspace_root), clean_patch)
+            if reanchored is None:
+                continue
+            clean_patch = reanchored
+        status = extract_patch_status(item, pv_by_id=pv_by_id)
+        if status:
+            has_patch_status = True
+        valid_entries.append((fid, status, clean_patch))
+    if not valid_entries:
         return ""
-    return build_unified_patch_bundle(valid_patches)
+    if not has_patch_status:
+        return build_unified_patch_bundle([(fid, patch) for fid, _, patch in valid_entries])
+    verified_count = sum(1 for _, status, _ in valid_entries if status == "patch_verified")
+    unverified_count = len(valid_entries) - verified_count
+    blocks: list[str] = []
+    for fid, status, patch in valid_entries:
+        safe_id = str(fid).replace("\r", " ").replace("\n", " ").strip() or "finding"
+        tag = (
+            "verified (patch_verified)"
+            if status == "patch_verified"
+            else (f"unverified ({status})" if status else "unverified (not_run)")
+        )
+        body = patch.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        blocks.append(f"# ShadowLens Finding: {safe_id} | Patch Status: {tag}\n{body}\n")
+    header = (
+        "# ShadowLens Unified Fixes Patch\n"
+        f"# Verified patches: {verified_count} | Unverified patches: {unverified_count}\n"
+    )
+    return header + "\n" + "\n".join(blocks)
+
+
+async def _build_bundle_workspace_artifacts(
+    project: Project,
+    task: AgentTask,
+    current_user: User,
+    active_dicts: Sequence[Mapping[str, Any]],
+    repo_stats: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Load the project workspace once to build SBOM and workspace-verified 07_fixes.patch."""
+    if project.source_type != "zip" and not (
+        project.source_type == "repository" and project.repository_url
+    ):
+        return None, _build_bundle_patch_text(active_dicts, repo_stats=repo_stats)
+    from app.services.sbom_service import generate_cyclonedx_sbom
+
+    workspace_id = f"bundle-artifacts-{uuid4().hex}"
+    sbom_doc: dict[str, Any] | None = None
+    patch_text = ""
+    workspace_loaded = False
+    try:
+        loaded = (
+            await _stage_task_workspace(project, task, current_user, workspace_id)
+            if project.source_type == "repository"
+            else await _get_project_root(
+                project,
+                task.id,
+                branch_name=task.branch_name,
+                workspace_id=workspace_id,
+            )
+        )
+        workspace_path = Path(loaded[0] if isinstance(loaded, tuple) else loaded)
+        workspace_loaded = True
+        patch_text = await asyncio.to_thread(
+            _build_bundle_patch_text,
+            active_dicts,
+            repo_stats=repo_stats,
+            workspace_root=workspace_path,
+        )
+        try:
+            sbom_doc = await asyncio.to_thread(
+                generate_cyclonedx_sbom, workspace_path, project.name
+            )
+        except Exception as exc:
+            logger.warning(
+                "Omitting SBOM from deliverable bundle for task %s: %s",
+                task.id,
+                redact_secrets(str(exc)),
+            )
+        return sbom_doc, patch_text
+    except Exception as exc:
+        logger.warning(
+            "Bundle workspace load failed for task %s: %s",
+            task.id,
+            redact_secrets(str(exc)),
+        )
+        if not workspace_loaded:
+            patch_text = _build_bundle_patch_text(active_dicts, repo_stats=repo_stats)
+        return None, patch_text
+    finally:
+        await asyncio.to_thread(cleanup_workspace, workspace_id)
 
 
 async def _try_build_bundle_sbom(
@@ -3694,7 +3843,6 @@ async def generate_audit_report(
         suppressed_map,
     )
     sarif_doc = export_task_sarif(task, sarif_findings, kind="agent", suppressed_map=suppressed_map)
-    patch_text = _build_bundle_patch_text(active_dicts)
 
     pdf_bytes: bytes | None = None
     try:
@@ -3715,7 +3863,9 @@ async def generate_audit_report(
             redact_secrets(str(exc)),
         )
 
-    sbom_doc = await _try_build_bundle_sbom(project, task, current_user)
+    sbom_doc, patch_text = await _build_bundle_workspace_artifacts(
+        project, task, current_user, active_dicts, repo_stats
+    )
     zip_bytes = build_deliverable_zip(
         task=task_payload,
         project_name=project.name,
