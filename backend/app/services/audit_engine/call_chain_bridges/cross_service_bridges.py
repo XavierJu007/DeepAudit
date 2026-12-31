@@ -22,7 +22,7 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-MAX_WALK_FILES = 2000
+MAX_WALK_FILES = 6000
 MAX_PROTO_FILES = 200
 MAX_MANIFEST_FILES = 200
 MAX_FILE_BYTES = 512 * 1024
@@ -324,6 +324,59 @@ def _safe_rel(raw: str | Path | None, root: Path) -> str:
     return "/".join(parts)
 
 
+_WALK_TOKEN_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^a-zA-Z0-9]+")
+_WALK_ENTRYPOINT_STEMS = frozenset(
+    {"main", "app", "server", "index", "routes", "router", "application", "program", "handler"}
+)
+_WALK_CRITICAL_TOKENS = frozenset(
+    {"auth", "authz", "oauth", "jwt", "session", "rbac", "admin", "security", "crypto", "token"}
+)
+_WALK_SURFACE_TOKENS = frozenset(
+    {
+        "controller",
+        "controllers",
+        "route",
+        "routes",
+        "router",
+        "api",
+        "handler",
+        "handlers",
+        "service",
+        "services",
+        "gateway",
+        "grpc",
+        "rpc",
+        "feign",
+        "dubbo",
+        "consumer",
+        "producer",
+        "listener",
+        "k8s",
+        "kubernetes",
+        "manifests",
+        "deploy",
+    }
+)
+
+
+def _walk_priority_key(item: tuple[str, Path]) -> tuple[int, str]:
+    rel = item[0]
+    lower = rel.lower()
+    score = 0
+    stem = posixpath.splitext(posixpath.basename(rel))[0].lower()
+    if lower.endswith((".proto", ".yml", ".yaml")):
+        score += 40
+    if stem in _WALK_ENTRYPOINT_STEMS:
+        score += 35
+    tokens = {tok.lower() for tok in _WALK_TOKEN_SPLIT_RE.split(rel) if tok}
+    if tokens & _WALK_CRITICAL_TOKENS:
+        score += 30
+    if tokens & _WALK_SURFACE_TOKENS:
+        score += 20
+    score += max(0, 4 - rel.count("/"))
+    return (-score, rel)
+
+
 def _walk_repo_files(
     repo_root: Path,
     *,
@@ -331,10 +384,9 @@ def _walk_repo_files(
     skip_tests: bool = True,
 ) -> list[tuple[str, Path]]:
     root = repo_root.resolve(strict=False)
-    if not root.is_dir():
+    if not root.is_dir() or max_files <= 0:
         return []
     results: list[tuple[str, Path]] = []
-    visited_files = 0
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         current = Path(dirpath)
         kept_dirs: list[str] = []
@@ -351,8 +403,6 @@ def _walk_repo_files(
         dirnames[:] = kept_dirs
 
         for filename in sorted(filenames):
-            if visited_files >= max_files:
-                return results
             fpath = current / filename
             if fpath.is_symlink() or not fpath.is_file():
                 continue
@@ -361,9 +411,9 @@ def _walk_repo_files(
                 continue
             if skip_tests and _TEST_PATH_RE.search(rel):
                 continue
-            visited_files += 1
             results.append((rel, fpath))
-    return results
+    results.sort(key=_walk_priority_key)
+    return results[:max_files]
 
 
 def _read_bounded_text(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> str:

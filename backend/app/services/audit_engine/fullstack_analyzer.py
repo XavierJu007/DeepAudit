@@ -15,6 +15,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from app.services.audit_engine.scale_scheduler import prioritize_repo_files
+
 _FRONTEND_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".vue", ".mjs"})
 _SKIP_DIRS = frozenset(
     {
@@ -364,8 +366,6 @@ def _collect_frontend_files(repo_root: Path, max_files: int) -> list[tuple[str, 
             d for d in dirnames if d not in _SKIP_DIRS and not (Path(dirpath) / d).is_symlink()
         )
         for fname in sorted(filenames):
-            if len(collected) >= max_files:
-                return collected
             if _is_test_file(fname):
                 continue
             if PurePosixPath(fname).suffix.lower() not in _FRONTEND_SUFFIXES:
@@ -388,7 +388,7 @@ def _collect_frontend_files(repo_root: Path, max_files: int) -> list[tuple[str, 
             except OSError:
                 continue
             collected.append((rel, full))
-    return collected
+    return prioritize_repo_files(collected, max_files=max_files)
 
 
 def _strip_html_comments(text: str) -> str:
@@ -1852,7 +1852,7 @@ def analyze_fullstack_gaps(
     repo_root: Path,
     route_matrix: Any = None,
     *,
-    max_files: int = 800,
+    max_files: int = 3000,
 ) -> dict[str, Any]:
     """Scan frontend sources under ``repo_root`` and cross-reference ``route_matrix``."""
     root = Path(repo_root)

@@ -14,6 +14,7 @@ from ..intelligence import CodeIndex
 from ..intelligence._detection import TEST_PATH
 from ..intelligence.languages import LANGUAGE_BY_SUFFIX
 from ..intelligence.search import workspace_path
+from ..scale_scheduler import compute_dynamic_slice_caps
 
 FILES_PER_SLICE = 10
 QUICK_FILES_PER_SLICE = 6
@@ -388,6 +389,18 @@ class RiskWeightedSlicer:
             or bool(fullstack_seed_list)
             else set()
         )
+        total_repo_files = len(indexed) if indexed else repo.total_files
+        if total_repo_files > 1000:
+            dynamic_caps = compute_dynamic_slice_caps(total_repo_files, depth=self.audit_profile)
+            max_call_chain_slices = dynamic_caps["call_chain"]
+            max_second_order_slices = dynamic_caps["second_order"]
+            max_business_logic_slices = dynamic_caps["business_logic"]
+            max_fullstack_slices = dynamic_caps["fullstack"]
+        else:
+            max_call_chain_slices = MAX_CALL_CHAIN_SLICES
+            max_second_order_slices = MAX_SECOND_ORDER_SLICES
+            max_business_logic_slices = MAX_BUSINESS_LOGIC_SLICES
+            max_fullstack_slices = MAX_FULLSTACK_SLICES
         required = indexed.intersection(target_files or ())
 
         def _is_skippable(path: str) -> bool:
@@ -651,7 +664,7 @@ class RiskWeightedSlicer:
                             set(superset.entry_points).union(chain_entries)
                         )
                     continue
-                if len(call_chain_slices) >= MAX_CALL_CHAIN_SLICES:
+                if len(call_chain_slices) >= max_call_chain_slices:
                     break
                 sorted_files = sorted(file_set)
                 chain_sigs = sorted({s for p in sorted_files for s in by_file[p]})
@@ -762,19 +775,19 @@ class RiskWeightedSlicer:
                     second_order_seed_list,
                     source_tag="second_order",
                     forced_slice_type="second_order",
-                    limit=MAX_SECOND_ORDER_SLICES,
+                    limit=max_second_order_slices,
                 ),
                 *_build_seed_slices(
                     business_logic_seed_list,
                     source_tag="business_logic",
                     forced_slice_type="business_logic",
-                    limit=MAX_BUSINESS_LOGIC_SLICES,
+                    limit=max_business_logic_slices,
                 ),
                 *_build_seed_slices(
                     fullstack_seed_list,
                     source_tag="fullstack",
                     forced_slice_type=None,
-                    limit=MAX_FULLSTACK_SLICES,
+                    limit=max_fullstack_slices,
                 ),
             ):
                 key = (sl.slice_type, tuple(sl.target_files))
@@ -1243,7 +1256,18 @@ class RiskWeightedSlicer:
         reserved_files = {path for item in existing.values() for path in item.target_files}
         skipped_statuses = {"skipped_budget", "skipped_scope"}
         active_variants = sum(s.status not in skipped_statuses for s in existing.values())
-        available = MAX_VARIANT_SLICES - active_variants
+        snapshot_files = {
+            sig.get("file_path")
+            for sig in (snapshot.get("signals") or {}).values()
+            if isinstance(sig, dict) and sig.get("file_path")
+        }
+        variant_total_files = len(covered | snapshot_files)
+        max_variant_slices = (
+            compute_dynamic_slice_caps(variant_total_files, depth=self.audit_profile)["variant"]
+            if variant_total_files > 1000
+            else MAX_VARIANT_SLICES
+        )
+        available = max_variant_slices - active_variants
         if self.cap is not None:
             active_count = active_variants + sum(
                 item.status not in skipped_statuses

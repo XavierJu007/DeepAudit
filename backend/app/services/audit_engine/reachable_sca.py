@@ -23,48 +23,30 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from xml.parsers import expat
 
-_MAX_SOURCE_FILES = 1500
+from app.services.audit_engine.scale_scheduler import prioritize_repo_files
+from app.services.audit_engine.vuln_db.scanner import (
+    _SKIP_DIRS as _BASE_SKIP_DIRS,
+)
+from app.services.audit_engine.vuln_db.scanner import (
+    _TEST_DIR_PARTS as _BASE_TEST_DIR_PARTS,
+)
+from app.services.audit_engine.vuln_db.scanner import (
+    _is_test_path as _base_is_test_path,
+)
+from app.services.audit_engine.vuln_db.scanner import (
+    _normalize_pkg as _normalize_pkg,
+)
+
+_MAX_SOURCE_FILES = 5000
 _MAX_SOURCE_BYTES = 512 * 1024
 _MAX_MANIFEST_FILES = 200
 _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 _MAX_EVIDENCE_REFS = 8
 
-_SKIP_DIRS = frozenset(
-    {
-        ".git",
-        "node_modules",
-        "vendor",
-        "dist",
-        "build",
-        "target",
-        "__pycache__",
-        ".venv",
-        "venv",
-        ".next",
-        ".nuxt",
-        "coverage",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "test",
-        "tests",
-        "__tests__",
-        "spec",
-        "specs",
-        "testdata",
-        "fixtures",
-        "mocks",
-        "e2e",
-    }
-)
-_TEST_DIR_PARTS = frozenset(
-    {"test", "tests", "__tests__", "spec", "specs", "testdata", "fixtures", "mocks", "e2e"}
-)
-_TEST_FILE_RE = re.compile(
-    r"(?:^test_.*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.[cm]?[jt]sx?$|"
-    r"Tests?\.(?:java|kt)$|^conftest\.py$)",
-    re.I,
-)
+_EXTRA_TEST_DIR_PARTS = frozenset({"e2e"})
+_TEST_DIR_PARTS = _BASE_TEST_DIR_PARTS | _EXTRA_TEST_DIR_PARTS
+_SKIP_DIRS = _BASE_SKIP_DIRS | _TEST_DIR_PARTS | frozenset({"vendor", ".nuxt"})
+_EXTRA_TEST_FILE_RE = re.compile(r"(?:Tests?\.kt$|^conftest\.py$)", re.I)
 _EXT_TO_LANG: dict[str, str] = {
     ".py": "python",
     ".js": "javascript",
@@ -271,10 +253,12 @@ def _sanitize_text(value: Any, root: Path) -> str:
 
 
 def _is_test_path(rel_posix: str) -> bool:
-    parts = PurePosixPath(rel_posix).parts
-    if any(part.lower() in _TEST_DIR_PARTS for part in parts[:-1]):
+    if _base_is_test_path(rel_posix):
         return True
-    return bool(parts and _TEST_FILE_RE.search(parts[-1]))
+    parts = PurePosixPath(rel_posix).parts
+    if any(part.lower() in _EXTRA_TEST_DIR_PARTS for part in parts[:-1]):
+        return True
+    return bool(parts and _EXTRA_TEST_FILE_RE.search(parts[-1]))
 
 
 def _infer_ecosystem(cve: dict[str, Any]) -> str:
@@ -762,16 +746,13 @@ def _scan_imports_from_disk(
 ) -> list[_ImportHit]:
     if not root_resolved.is_dir():
         return []
-    imports: list[_ImportHit] = []
-    scanned = 0
+    candidates: list[tuple[str, str]] = []
     for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
         current = Path(dirpath)
         dirnames[:] = [
             d for d in sorted(dirnames) if d not in _SKIP_DIRS and not (current / d).is_symlink()
         ]
         for fname in sorted(filenames):
-            if scanned >= _MAX_SOURCE_FILES:
-                return imports
             lang = _EXT_TO_LANG.get(PurePosixPath(fname).suffix.lower())
             if not lang or (needed_langs and lang not in needed_langs):
                 continue
@@ -782,11 +763,14 @@ def _scan_imports_from_disk(
                 continue
             if _is_test_path(rel):
                 continue
-            lines = _read_lines_safe(root, root_resolved, rel, file_cache)
-            if lines is None:
-                continue
-            scanned += 1
-            imports.extend(_extract_imports_regex(rel, lang, lines))
+            candidates.append((rel, lang))
+
+    imports: list[_ImportHit] = []
+    for rel, lang in prioritize_repo_files(candidates, max_files=_MAX_SOURCE_FILES):
+        lines = _read_lines_safe(root, root_resolved, rel, file_cache)
+        if lines is None:
+            continue
+        imports.extend(_extract_imports_regex(rel, lang, lines))
     return imports
 
 
@@ -2015,16 +1999,13 @@ def _scan_source_for_gadget_sinks(
     for rule in _GADGET_RULES:
         all_langs.update(rule.languages)
 
-    hits_by_rule: dict[str, list[_SinkHit]] = defaultdict(list)
-    scanned = 0
+    candidates: list[tuple[str, str]] = []
     for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
         current = Path(dirpath)
         dirnames[:] = [
             d for d in sorted(dirnames) if d not in _SKIP_DIRS and not (current / d).is_symlink()
         ]
         for fname in sorted(filenames):
-            if scanned >= _MAX_SOURCE_FILES:
-                return hits_by_rule
             lang = _EXT_TO_LANG.get(PurePosixPath(fname).suffix.lower())
             if not lang or lang not in all_langs:
                 continue
@@ -2035,175 +2016,178 @@ def _scan_source_for_gadget_sinks(
                 continue
             if _is_test_path(rel):
                 continue
-            lines = _read_lines_safe(root, root_resolved, rel, file_cache)
-            if lines is None:
+            candidates.append((rel, lang))
+
+    hits_by_rule: dict[str, list[_SinkHit]] = defaultdict(list)
+    for rel, lang in prioritize_repo_files(candidates, max_files=_MAX_SOURCE_FILES):
+        lines = _read_lines_safe(root, root_resolved, rel, file_cache)
+        if lines is None:
+            continue
+        imports = _extract_imports_regex(rel, lang, lines)
+        file_blob = "\n".join(
+            ln for ln in lines if ln.strip() and not _is_comment_line(lang, ln)
+        )
+        java_safe_yaml = (
+            lang in {"java", "kotlin"}
+            and bool(_JAVA_SAFE_YAML_RE.search(file_blob))
+            and not _JAVA_UNSAFE_YAML_CTOR_RE.search(file_blob)
+        )
+        java_safe_spel = (
+            lang in {"java", "kotlin"}
+            and bool(_JAVA_SIMPLE_EVAL_CTX_RE.search(file_blob))
+            and not _JAVA_STD_EVAL_CTX_RE.search(file_blob)
+        )
+
+        # Precompute alias regexes for alias-sensitive ecosystems.
+        py_yaml_aliases, _ = _aliases_for_prefixes(imports, "pypi", ("yaml",))
+        py_pickle_aliases, py_pickle_names = _aliases_for_prefixes(
+            imports, "pypi", ("pickle", "cPickle", "_pickle")
+        )
+        py_jp_aliases, py_jp_names = _aliases_for_prefixes(imports, "pypi", ("jsonpickle",))
+        npm_lodash_aliases, npm_lodash_names = _aliases_for_prefixes(
+            imports, "npm", ("lodash",)
+        )
+        npm_ser_aliases, npm_ser_names = _aliases_for_prefixes(
+            imports, "npm", ("node-serialize",)
+        )
+        go_tmpl_aliases, _ = _aliases_for_prefixes(imports, "go", ("text/template",))
+        go_yaml2_aliases, _ = _aliases_for_prefixes(imports, "go", ("gopkg.in/yaml.v2",))
+        go_yaml3_aliases, _ = _aliases_for_prefixes(imports, "go", ("gopkg.in/yaml.v3",))
+        go_exec_aliases, _ = _aliases_for_prefixes(imports, "go", ("os/exec",))
+
+        for idx, line in enumerate(lines, 1):
+            if not line.strip() or _is_comment_line(lang, line) or _is_import_line(lang, line):
                 continue
-            scanned += 1
-            imports = _extract_imports_regex(rel, lang, lines)
-            file_blob = "\n".join(
-                ln for ln in lines if ln.strip() and not _is_comment_line(lang, ln)
-            )
-            java_safe_yaml = (
-                lang in {"java", "kotlin"}
-                and bool(_JAVA_SAFE_YAML_RE.search(file_blob))
-                and not _JAVA_UNSAFE_YAML_CTOR_RE.search(file_blob)
-            )
-            java_safe_spel = (
-                lang in {"java", "kotlin"}
-                and bool(_JAVA_SIMPLE_EVAL_CTX_RE.search(file_blob))
-                and not _JAVA_STD_EVAL_CTX_RE.search(file_blob)
-            )
+            if line.count("(") > line.count(")"):
+                call_window = " ".join(lines[idx - 1 : min(len(lines), idx + 3)])
+            else:
+                call_window = line
 
-            # Precompute alias regexes for alias-sensitive ecosystems.
-            py_yaml_aliases, _ = _aliases_for_prefixes(imports, "pypi", ("yaml",))
-            py_pickle_aliases, py_pickle_names = _aliases_for_prefixes(
-                imports, "pypi", ("pickle", "cPickle", "_pickle")
-            )
-            py_jp_aliases, py_jp_names = _aliases_for_prefixes(imports, "pypi", ("jsonpickle",))
-            npm_lodash_aliases, npm_lodash_names = _aliases_for_prefixes(
-                imports, "npm", ("lodash",)
-            )
-            npm_ser_aliases, npm_ser_names = _aliases_for_prefixes(
-                imports, "npm", ("node-serialize",)
-            )
-            go_tmpl_aliases, _ = _aliases_for_prefixes(imports, "go", ("text/template",))
-            go_yaml2_aliases, _ = _aliases_for_prefixes(imports, "go", ("gopkg.in/yaml.v2",))
-            go_yaml3_aliases, _ = _aliases_for_prefixes(imports, "go", ("gopkg.in/yaml.v3",))
-            go_exec_aliases, _ = _aliases_for_prefixes(imports, "go", ("os/exec",))
-
-            for idx, line in enumerate(lines, 1):
-                if not line.strip() or _is_comment_line(lang, line) or _is_import_line(lang, line):
+            for rule in _GADGET_RULES:
+                if lang not in rule.languages:
                     continue
-                if line.count("(") > line.count(")"):
-                    call_window = " ".join(lines[idx - 1 : min(len(lines), idx + 3)])
-                else:
-                    call_window = line
+                matched = False
+                via_gadget_only = False
 
-                for rule in _GADGET_RULES:
-                    if lang not in rule.languages:
+                if rule.gadget_id == "pypi:pyyaml":
+                    if _PY_SAFE_LOADER_RE.search(call_window):
                         continue
-                    matched = False
-                    via_gadget_only = False
-
-                    if rule.gadget_id == "pypi:pyyaml":
-                        if _PY_SAFE_LOADER_RE.search(call_window):
-                            continue
-                        if py_yaml_aliases:
-                            alt = "|".join(re.escape(a) for a in py_yaml_aliases)
-                            if re.search(
-                                rf"\b(?:{alt})\.(?:load|load_all|unsafe_load|full_load)\s*\(", line
-                            ):
-                                matched = True
-                        elif any(p.search(line) for p in rule.sink_patterns):
-                            matched = True
-                    elif rule.gadget_id == "pypi:pickle":
-                        if py_pickle_aliases:
-                            alt = "|".join(re.escape(a) for a in py_pickle_aliases)
-                            if re.search(rf"\b(?:{alt})\.(?:loads?|Unpickler)\s*\(", line):
-                                matched = True
-                        if not matched and py_pickle_names & {"load", "loads", "Unpickler"}:
-                            names_alt = "|".join(
-                                re.escape(n)
-                                for n in (py_pickle_names & {"load", "loads", "Unpickler"})
-                            )
-                            if re.search(rf"(?<![A-Za-z0-9_.])(?:{names_alt})\s*\(", line):
-                                matched = True
-                        if not matched and any(p.search(line) for p in rule.sink_patterns):
-                            matched = True
-                    elif rule.gadget_id == "pypi:jsonpickle":
-                        if py_jp_aliases:
-                            alt = "|".join(re.escape(a) for a in py_jp_aliases)
-                            if re.search(rf"\b(?:{alt})\.(?:decode|loads)\s*\(", line):
-                                matched = True
-                        if not matched and py_jp_names & {"decode", "loads"}:
-                            names_alt = "|".join(
-                                re.escape(n) for n in (py_jp_names & {"decode", "loads"})
-                            )
-                            if re.search(rf"(?<![A-Za-z0-9_.])(?:{names_alt})\s*\(", line):
-                                matched = True
-                        if not matched and any(p.search(line) for p in rule.sink_patterns):
-                            matched = True
-                    elif rule.gadget_id == "npm:lodash":
-                        if npm_lodash_aliases:
-                            alt = "|".join(re.escape(a) for a in npm_lodash_aliases)
-                            if re.search(
-                                rf"(?<![A-Za-z0-9_$.])(?:{alt})\.(?:merge|mergeWith|defaultsDeep|set|setWith|zipObjectDeep|template)\s*\(",
-                                line,
-                            ):
-                                matched = True
-                        polluting_names = npm_lodash_names & {
-                            "merge",
-                            "mergeWith",
-                            "defaultsDeep",
-                            "set",
-                            "setWith",
-                            "zipObjectDeep",
-                            "template",
-                        }
-                        if not matched and polluting_names:
-                            alt = "|".join(re.escape(n) for n in polluting_names)
-                            if re.search(rf"(?<![A-Za-z0-9_$.])(?:{alt})\s*\(", line):
-                                matched = True
-                        if not matched and any(p.search(line) for p in rule.sink_patterns):
-                            matched = True
-                    elif rule.gadget_id == "npm:node-serialize":
-                        if npm_ser_aliases:
-                            alt = "|".join(re.escape(a) for a in npm_ser_aliases)
-                            if re.search(rf"(?<![A-Za-z0-9_$.])(?:{alt})\.unserialize\s*\(", line):
-                                matched = True
-                        if not matched and "unserialize" in npm_ser_names:
-                            if re.search(r"(?<![A-Za-z0-9_$.])unserialize\s*\(", line):
-                                matched = True
-                        if not matched and any(p.search(line) for p in rule.sink_patterns):
-                            matched = True
-                    elif rule.gadget_id == "go:text/template":
-                        if go_tmpl_aliases:
-                            alt = "|".join(re.escape(a) for a in go_tmpl_aliases)
-                            if re.search(
-                                rf"\b(?:{alt})\.(?:New|ParseFiles|ParseGlob|Must)\s*\(", line
-                            ):
-                                matched = True
-                                via_gadget_only = True
-                    elif rule.gadget_id == "go:gopkg.in/yaml.v2":
-                        if go_yaml2_aliases:
-                            alt = "|".join(re.escape(a) for a in go_yaml2_aliases)
-                            if re.search(rf"\b(?:{alt})\.(?:Unmarshal|NewDecoder)\s*\(", line):
-                                matched = True
-                    elif rule.gadget_id == "go:gopkg.in/yaml.v3":
-                        if go_yaml3_aliases:
-                            alt = "|".join(re.escape(a) for a in go_yaml3_aliases)
-                            if re.search(rf"\b(?:{alt})\.(?:Unmarshal|NewDecoder)\s*\(", line):
-                                matched = True
-                    elif rule.gadget_id == "go:os/exec":
-                        if go_exec_aliases:
-                            alt = "|".join(re.escape(a) for a in go_exec_aliases)
-                            if re.search(rf"\b(?:{alt})\.(?:Command|CommandContext)\s*\(", line):
-                                matched = True
-                                via_gadget_only = True
-                    else:
-                        if rule.gadget_id == "maven:org.yaml:snakeyaml" and (
-                            java_safe_yaml or _JAVA_SAFE_YAML_RE.search(call_window)
+                    if py_yaml_aliases:
+                        alt = "|".join(re.escape(a) for a in py_yaml_aliases)
+                        if re.search(
+                            rf"\b(?:{alt})\.(?:load|load_all|unsafe_load|full_load)\s*\(", line
                         ):
-                            continue
-                        if (
-                            rule.gadget_id == "maven:org.springframework:spring-expression"
-                            and java_safe_spel
-                            and ".parseExpression(" in line
-                        ):
-                            continue
-                        if any(p.search(line) for p in rule.sink_patterns):
                             matched = True
-                        elif rule.gadget_only_patterns and _file_has_import_prefix(
-                            imports, rule.ecosystem, rule.gadget_import_prefixes
-                        ):
-                            if any(p.search(line) for p in rule.gadget_only_patterns):
-                                matched = True
-                                via_gadget_only = rule.gadget_id != "pypi:jinja2"
-
-                    if matched:
-                        hits_by_rule[rule.gadget_id].append(
-                            _SinkHit(file_path=rel, line=idx, via_gadget_only=via_gadget_only)
+                    elif any(p.search(line) for p in rule.sink_patterns):
+                        matched = True
+                elif rule.gadget_id == "pypi:pickle":
+                    if py_pickle_aliases:
+                        alt = "|".join(re.escape(a) for a in py_pickle_aliases)
+                        if re.search(rf"\b(?:{alt})\.(?:loads?|Unpickler)\s*\(", line):
+                            matched = True
+                    if not matched and py_pickle_names & {"load", "loads", "Unpickler"}:
+                        names_alt = "|".join(
+                            re.escape(n)
+                            for n in (py_pickle_names & {"load", "loads", "Unpickler"})
                         )
+                        if re.search(rf"(?<![A-Za-z0-9_.])(?:{names_alt})\s*\(", line):
+                            matched = True
+                    if not matched and any(p.search(line) for p in rule.sink_patterns):
+                        matched = True
+                elif rule.gadget_id == "pypi:jsonpickle":
+                    if py_jp_aliases:
+                        alt = "|".join(re.escape(a) for a in py_jp_aliases)
+                        if re.search(rf"\b(?:{alt})\.(?:decode|loads)\s*\(", line):
+                            matched = True
+                    if not matched and py_jp_names & {"decode", "loads"}:
+                        names_alt = "|".join(
+                            re.escape(n) for n in (py_jp_names & {"decode", "loads"})
+                        )
+                        if re.search(rf"(?<![A-Za-z0-9_.])(?:{names_alt})\s*\(", line):
+                            matched = True
+                    if not matched and any(p.search(line) for p in rule.sink_patterns):
+                        matched = True
+                elif rule.gadget_id == "npm:lodash":
+                    if npm_lodash_aliases:
+                        alt = "|".join(re.escape(a) for a in npm_lodash_aliases)
+                        if re.search(
+                            rf"(?<![A-Za-z0-9_$.])(?:{alt})\.(?:merge|mergeWith|defaultsDeep|set|setWith|zipObjectDeep|template)\s*\(",
+                            line,
+                        ):
+                            matched = True
+                    polluting_names = npm_lodash_names & {
+                        "merge",
+                        "mergeWith",
+                        "defaultsDeep",
+                        "set",
+                        "setWith",
+                        "zipObjectDeep",
+                        "template",
+                    }
+                    if not matched and polluting_names:
+                        alt = "|".join(re.escape(n) for n in polluting_names)
+                        if re.search(rf"(?<![A-Za-z0-9_$.])(?:{alt})\s*\(", line):
+                            matched = True
+                    if not matched and any(p.search(line) for p in rule.sink_patterns):
+                        matched = True
+                elif rule.gadget_id == "npm:node-serialize":
+                    if npm_ser_aliases:
+                        alt = "|".join(re.escape(a) for a in npm_ser_aliases)
+                        if re.search(rf"(?<![A-Za-z0-9_$.])(?:{alt})\.unserialize\s*\(", line):
+                            matched = True
+                    if not matched and "unserialize" in npm_ser_names:
+                        if re.search(r"(?<![A-Za-z0-9_$.])unserialize\s*\(", line):
+                            matched = True
+                    if not matched and any(p.search(line) for p in rule.sink_patterns):
+                        matched = True
+                elif rule.gadget_id == "go:text/template":
+                    if go_tmpl_aliases:
+                        alt = "|".join(re.escape(a) for a in go_tmpl_aliases)
+                        if re.search(
+                            rf"\b(?:{alt})\.(?:New|ParseFiles|ParseGlob|Must)\s*\(", line
+                        ):
+                            matched = True
+                            via_gadget_only = True
+                elif rule.gadget_id == "go:gopkg.in/yaml.v2":
+                    if go_yaml2_aliases:
+                        alt = "|".join(re.escape(a) for a in go_yaml2_aliases)
+                        if re.search(rf"\b(?:{alt})\.(?:Unmarshal|NewDecoder)\s*\(", line):
+                            matched = True
+                elif rule.gadget_id == "go:gopkg.in/yaml.v3":
+                    if go_yaml3_aliases:
+                        alt = "|".join(re.escape(a) for a in go_yaml3_aliases)
+                        if re.search(rf"\b(?:{alt})\.(?:Unmarshal|NewDecoder)\s*\(", line):
+                            matched = True
+                elif rule.gadget_id == "go:os/exec":
+                    if go_exec_aliases:
+                        alt = "|".join(re.escape(a) for a in go_exec_aliases)
+                        if re.search(rf"\b(?:{alt})\.(?:Command|CommandContext)\s*\(", line):
+                            matched = True
+                            via_gadget_only = True
+                else:
+                    if rule.gadget_id == "maven:org.yaml:snakeyaml" and (
+                        java_safe_yaml or _JAVA_SAFE_YAML_RE.search(call_window)
+                    ):
+                        continue
+                    if (
+                        rule.gadget_id == "maven:org.springframework:spring-expression"
+                        and java_safe_spel
+                        and ".parseExpression(" in line
+                    ):
+                        continue
+                    if any(p.search(line) for p in rule.sink_patterns):
+                        matched = True
+                    elif rule.gadget_only_patterns and _file_has_import_prefix(
+                        imports, rule.ecosystem, rule.gadget_import_prefixes
+                    ):
+                        if any(p.search(line) for p in rule.gadget_only_patterns):
+                            matched = True
+                            via_gadget_only = rule.gadget_id != "pypi:jinja2"
+
+                if matched:
+                    hits_by_rule[rule.gadget_id].append(
+                        _SinkHit(file_path=rel, line=idx, via_gadget_only=via_gadget_only)
+                    )
     return hits_by_rule
 
 

@@ -27,6 +27,7 @@ from app.services.audit_engine.ast_context import (
     _ts_call_callee,
     _walk_ts,
 )
+from app.services.audit_engine.scale_scheduler import prioritize_repo_files
 
 _SOURCE_SUFFIXES = frozenset({".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".java"})
 _SKIP_DIRS = frozenset(
@@ -713,9 +714,7 @@ def _iter_source_files(project_root: Path, max_files: int) -> list[tuple[str, Pa
             if not rel:
                 continue
             files.append((rel, resolved))
-            if len(files) >= max_files:
-                return files
-    return files
+    return prioritize_repo_files(files, max_files=max_files)
 
 
 def _read_source_file(path: Path) -> str | None:
@@ -2298,7 +2297,7 @@ def _analyze_go(rel_path: str, source: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def analyze_performance_hotspots(project_root: Path, *, max_files: int = 500) -> dict[str, Any]:
+def analyze_performance_hotspots(project_root: Path, *, max_files: int = 2500) -> dict[str, Any]:
     """Analyze a repository directory for multi-language performance bottlenecks."""
     root = Path(project_root)
     files = _iter_source_files(root, max_files)

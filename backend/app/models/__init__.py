@@ -31,6 +31,7 @@ from .system_setting import SystemSetting
 from .task_control import TaskControlEvent
 from .user import User
 from .user_config import UserConfig
+from .v31_intelligence import AuditRegressionSnapshot, RepoIndexSnapshot
 
 __all__ = [
     "AgentCheckpoint",
@@ -44,6 +45,7 @@ __all__ = [
     "AuditBlackboardNote",
     "AuditIssue",
     "AuditProfile",
+    "AuditRegressionSnapshot",
     "AuditRule",
     "AuditRuleSet",
     "AuditSastSignal",
@@ -61,6 +63,7 @@ __all__ = [
     "ProjectTestProfile",
     "ProjectWebhook",
     "PromptTemplate",
+    "RepoIndexSnapshot",
     "SecurityAuditLog",
     "SystemSetting",
     "TaskControlEvent",

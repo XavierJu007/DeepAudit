@@ -12,12 +12,12 @@ from typing import Any
 
 import httpx
 
-from app.services.audit_engine.vuln_db.scanner import (
+from app.services.audit_engine.reachable_sca import (
     _SKIP_DIRS,
     _is_test_path,
     _normalize_pkg,
-    is_version_affected,
 )
+from app.services.audit_engine.vuln_db.scanner import is_version_affected
 from app.services.audit_engine.vuln_db.store import OfflineVulnDbStore
 from app.utils.redaction import redact_secrets
 

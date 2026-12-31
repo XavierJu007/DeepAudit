@@ -10,9 +10,10 @@ import re
 import sqlite3
 import stat
 import tempfile
+import time
 from collections import deque
-from collections.abc import Iterable, Iterator
-from dataclasses import asdict, astuple, fields
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import asdict, astuple, dataclass, fields
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
@@ -40,7 +41,82 @@ EXCLUDE_DIRS = {
     ".pytest_cache",
 }
 MAX_FILE_BYTES = 1024 * 1024
+MAX_CACHE_REPOS = 32
+MAX_CACHE_BYTES = 512 * 1024 * 1024
 PRINTABLE_ASCII = bytes(range(32, 127)) + b"\t\n\r\f"
+_DB_SIDECARS = ("", "-wal", "-shm", "-journal")
+
+
+@dataclass(slots=True)
+class IncrementalIndexStats:
+    total_files: int
+    reused_files: int
+    reparsed_files: int
+    removed_files: int
+    elapsed_ms: float
+    cache_hit_ratio: float
+    db_path: str
+
+
+def _evict_index_cache(
+    cache_dir: Path,
+    keep_path: Path,
+    *,
+    max_repos: int = MAX_CACHE_REPOS,
+    max_bytes: int = MAX_CACHE_BYTES,
+) -> None:
+    """Evict least-recently-used cached index databases beyond repo or byte limits."""
+    resolved_dir = cache_dir.resolve()
+    resolved_keep = keep_path.resolve()
+    entries: list[tuple[int, int, Path]] = []
+    total_bytes = 0
+    try:
+        children = list(os.scandir(resolved_dir))
+    except OSError:
+        return
+    for entry in children:
+        if not entry.name.endswith(".sqlite"):
+            continue
+        candidate = Path(entry.path)
+        if candidate.is_symlink():
+            continue
+        try:
+            st = candidate.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        size = 0
+        for suffix in _DB_SIDECARS:
+            part = Path(str(candidate) + suffix)
+            if part.is_symlink():
+                continue
+            try:
+                pst = part.lstat()
+                if stat.S_ISREG(pst.st_mode):
+                    size += pst.st_size
+            except OSError:
+                continue
+        total_bytes += size
+        if candidate.resolve() == resolved_keep:
+            continue
+        entries.append((st.st_mtime_ns, size, candidate))
+
+    entries.sort(key=lambda item: item[0])
+    total_repos = len(entries) + (1 if resolved_keep.exists() else 0)
+    for _mtime_ns, size, candidate in entries:
+        if total_repos <= max_repos and total_bytes <= max_bytes:
+            break
+        for suffix in _DB_SIDECARS:
+            part = Path(str(candidate) + suffix)
+            if part.is_symlink() or part.resolve().parent != resolved_dir:
+                continue
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        total_repos -= 1
+        total_bytes = max(0, total_bytes - size)
 
 
 def normalized_exclude_patterns(patterns: Iterable[str]) -> tuple[str, ...]:
@@ -109,6 +185,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS symbol_fts USING fts5(
     symbol_id UNINDEXED, file_path, name, qualified_name, signature, decorators, docstring,
     tokenize='porter unicode61'
 );
+CREATE TABLE IF NOT EXISTS file_hashes (
+    rel_path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, sha256 TEXT
+);
 """
 
 SYMBOL_FIELDS = tuple(f.name for f in fields(SymbolRecord))
@@ -172,10 +251,230 @@ class CodeIndex:
             timeout=30,
         )
         self._db.row_factory = sqlite3.Row
+        self.incremental_stats: IncrementalIndexStats | None = None
         if not read_only:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA temp_store=FILE")
             self._db.executescript(SCHEMA)
+
+    @classmethod
+    def open_incremental(
+        cls,
+        repo_root: str | Path,
+        *,
+        cache_dir: str | Path | None = None,
+        exclude_patterns: Iterable[str] = (),
+        target_files: Iterable[str | Path] | None = None,
+        cancel_check: Callable[[], object] | None = None,
+    ) -> CodeIndex:
+        """Open a persistent content-hashed index and incrementally refresh changed files."""
+        t0 = time.perf_counter()
+        root = Path(repo_root).resolve(strict=True)
+        if not root.is_dir():
+            raise NotADirectoryError(root)
+
+        if cache_dir is not None:
+            raw_cache_dir = Path(cache_dir)
+        elif env_dir := os.environ.get("SHADOWLENS_INDEX_CACHE_DIR"):
+            raw_cache_dir = Path(env_dir)
+        else:
+            raw_cache_dir = Path(tempfile.gettempdir()) / "shadowlens_index_cache"
+        raw_cache_dir.mkdir(parents=True, exist_ok=True)
+        resolved_cache_dir = raw_cache_dir.resolve()
+
+        patterns = normalized_exclude_patterns(exclude_patterns)
+        normalized_targets: list[str] | None = None
+        if target_files is not None:
+            normalized_targets = sorted({str(t).replace("\\", "/") for t in target_files})
+
+        key_payload = json.dumps(
+            {
+                "repo_root": str(root),
+                "exclude_patterns": list(patterns),
+                "target_files": normalized_targets,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cache_key = sha256(key_payload.encode("utf-8")).hexdigest()[:32]
+        db_path = resolved_cache_dir / f"{cache_key}.sqlite"
+        if db_path.is_symlink() or db_path.resolve().parent != resolved_cache_dir:
+            raise ValueError(f"Refusing symlink or escaped index cache path: {db_path}")
+
+        instance = cls(root, db_path)
+        try:
+            if cancel_check is not None:
+                instance._db.set_progress_handler(cancel_check, 1000)
+            stats = instance._refresh_incremental(
+                patterns=patterns,
+                target_files=normalized_targets,
+                cancel_check=cancel_check,
+                start_time=t0,
+            )
+            instance.incremental_stats = stats
+        except BaseException:
+            instance.close()
+            raise
+
+        try:
+            os.utime(db_path, None)
+        except OSError:
+            pass
+        _evict_index_cache(resolved_cache_dir, db_path)
+        return instance
+
+    def _refresh_incremental(
+        self,
+        *,
+        patterns: tuple[str, ...],
+        target_files: list[str] | None,
+        cancel_check: Callable[[], object] | None,
+        start_time: float,
+    ) -> IncrementalIndexStats:
+        own_files = {str(self.db_path) + s for s in _DB_SIDECARS}
+        reused_files = 0
+        to_reparse: list[tuple[str, bytes, int, int, str]] = []
+        hash_meta_updates: list[tuple[int, int, str]] = []
+        seen_paths: set[str] = set()
+        invalid_existing: set[str] = set()
+
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            cached_hashes = {
+                row[0]: (int(row[1]), int(row[2]), str(row[3]))
+                for row in self._db.execute("SELECT rel_path, size, mtime_ns, sha256 FROM file_hashes")
+            }
+            existing_files = {row[0] for row in self._db.execute("SELECT file_path FROM files")}
+            is_cold = not existing_files
+
+            for path in self._paths(patterns, target_files):
+                if cancel_check is not None and cancel_check():
+                    raise InterruptedError("Incremental index refresh cancelled")
+                if path in seen_paths:
+                    continue
+                absolute = self.repo_root / path
+                if str(absolute) in own_files:
+                    continue
+                try:
+                    st = os.lstat(absolute)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > MAX_FILE_BYTES:
+                    if path in existing_files or path in cached_hashes:
+                        invalid_existing.add(path)
+                    continue
+                seen_paths.add(path)
+
+                cached = cached_hashes.get(path)
+                if (
+                    cached is not None
+                    and path in existing_files
+                    and cached[0] == st.st_size
+                    and cached[1] == st.st_mtime_ns
+                ):
+                    reused_files += 1
+                    continue
+
+                data = self._content(absolute)
+                if data is None:
+                    seen_paths.discard(path)
+                    if path in existing_files or path in cached_hashes:
+                        invalid_existing.add(path)
+                    continue
+
+                digest = sha256(data).hexdigest()
+                if cached is not None and path in existing_files and cached[2] == digest:
+                    hash_meta_updates.append((st.st_size, st.st_mtime_ns, path))
+                    reused_files += 1
+                    continue
+
+                to_reparse.append((path, data, st.st_size, st.st_mtime_ns, digest))
+
+            removed_paths = ((set(cached_hashes) | existing_files) - seen_paths) | invalid_existing
+            reparsed_paths = {item[0] for item in to_reparse}
+            delete_paths = removed_paths | reparsed_paths
+
+            if hash_meta_updates:
+                self._db.executemany(
+                    "UPDATE file_hashes SET size=?, mtime_ns=? WHERE rel_path=?",
+                    hash_meta_updates,
+                )
+
+            if delete_paths:
+                dependent_files: set[str] = set()
+                if not is_cold:
+                    for del_path in delete_paths:
+                        for row in self._db.execute(
+                            "SELECT DISTINCT file_path FROM imports WHERE resolved_file_path=?",
+                            (del_path,),
+                        ):
+                            if row[0] not in delete_paths:
+                                dependent_files.add(row[0])
+                        for row in self._db.execute(
+                            "SELECT DISTINCT caller_file FROM call_edges WHERE resolved_callee_file=?",
+                            (del_path,),
+                        ):
+                            if row[0] not in delete_paths:
+                                dependent_files.add(row[0])
+                        self._db.execute(
+                            "UPDATE imports SET resolved_file_path=NULL, resolved_group=NULL WHERE resolved_file_path=?",
+                            (del_path,),
+                        )
+                        self._db.execute(
+                            "UPDATE call_edges SET resolved_callee_id=NULL, resolved_callee_file=NULL, confidence=0.0 WHERE resolved_callee_file=?",
+                            (del_path,),
+                        )
+                del_rows = [(p,) for p in delete_paths]
+                for sql in (
+                    "DELETE FROM symbol_fts WHERE file_path=?",
+                    "DELETE FROM call_edges WHERE caller_file=?",
+                    "DELETE FROM imports WHERE file_path=?",
+                    "DELETE FROM symbols WHERE file_path=?",
+                    "DELETE FROM files WHERE file_path=?",
+                    "DELETE FROM file_hashes WHERE rel_path=?",
+                ):
+                    self._db.executemany(sql, del_rows)
+            else:
+                dependent_files = set()
+
+            if to_reparse:
+                extractor = SourceExtractor()
+                for path, data, size, mtime_ns, digest in to_reparse:
+                    if cancel_check is not None and cancel_check():
+                        raise InterruptedError("Incremental index refresh cancelled")
+                    language = LANGUAGE_BY_SUFFIX.get(posixpath.splitext(path)[1].lower())
+                    if language:
+                        self._store(extractor.extract(path, data, language))
+                    else:
+                        self._db.execute(
+                            "INSERT INTO files(file_path, byte_size) VALUES (?,?)",
+                            (path, len(data)),
+                        )
+                    self._db.execute(
+                        "INSERT INTO file_hashes(rel_path, size, mtime_ns, sha256) VALUES (?,?,?,?)",
+                        (path, size, mtime_ns, digest),
+                    )
+
+            if is_cold and to_reparse:
+                self._resolve_imports_and_calls()
+            elif reparsed_paths or dependent_files:
+                self._resolve_imports_and_calls(reparsed_paths | dependent_files)
+
+        reparsed_files = len(to_reparse)
+        total_files = reused_files + reparsed_files
+        hit_ratio = round(reused_files / total_files, 4) if total_files > 0 else 0.0
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+        return IncrementalIndexStats(
+            total_files=total_files,
+            reused_files=reused_files,
+            reparsed_files=reparsed_files,
+            removed_files=len(removed_paths),
+            elapsed_ms=elapsed_ms,
+            cache_hit_ratio=hit_ratio,
+            db_path=str(self.db_path),
+        )
 
     async def read_in_thread(self, query, *args, **kwargs):
         """Give each off-loop query its own read transaction and join it before teardown."""
@@ -265,7 +564,7 @@ class CodeIndex:
         own_files = {str(self.db_path) + s for s in ("", "-wal", "-shm", "-journal")}
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            for table in ("symbol_fts", "call_edges", "imports", "symbols", "files"):
+            for table in ("file_hashes", "symbol_fts", "call_edges", "imports", "symbols", "files"):
                 self._db.execute(f"DELETE FROM {table}")
             for path in self._paths(patterns, target_files):
                 absolute = self.repo_root / path
@@ -359,20 +658,50 @@ class CodeIndex:
             "INSERT INTO call_edges VALUES (?,?,?,?,?,?,?,?,?)", (astuple(e) for e in parsed.calls)
         )
 
-    def _resolve_imports_and_calls(self) -> None:
+    def _resolve_imports_and_calls(self, only_files: set[str] | None = None) -> None:
         resolver = Resolver(self._db)
-        for item in self._db.execute(
-            "SELECT i.rowid, i.*, f.language FROM imports i JOIN files f USING(file_path) ORDER BY i.rowid"
-        ):
-            path, group = resolver.import_path(item)
-            if path:
-                self._db.execute(
-                    "UPDATE imports SET resolved_file_path=?, resolved_group=? WHERE rowid=?",
-                    (path, group, item["rowid"]),
+        if only_files is not None:
+            if not only_files:
+                return
+            ordered = sorted(only_files)
+            chunks = [ordered[i : i + 400] for i in range(0, len(ordered), 400)]
+            for chunk in chunks:
+                placeholders = ",".join("?" for _ in chunk)
+                for item in self._db.execute(
+                    f"SELECT i.rowid, i.*, f.language FROM imports i JOIN files f USING(file_path) "
+                    f"WHERE i.file_path IN ({placeholders}) ORDER BY i.rowid",
+                    chunk,
+                ):
+                    path, group = resolver.import_path(item)
+                    if path:
+                        self._db.execute(
+                            "UPDATE imports SET resolved_file_path=?, resolved_group=? WHERE rowid=?",
+                            (path, group, item["rowid"]),
+                        )
+            file_rows: list[sqlite3.Row] = []
+            for chunk in chunks:
+                placeholders = ",".join("?" for _ in chunk)
+                file_rows.extend(
+                    self._db.execute(
+                        f"SELECT file_path, language FROM files WHERE language IS NOT NULL AND file_path IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
                 )
-        for file in self._db.execute(
-            "SELECT file_path, language FROM files WHERE language IS NOT NULL"
-        ):
+        else:
+            for item in self._db.execute(
+                "SELECT i.rowid, i.*, f.language FROM imports i JOIN files f USING(file_path) ORDER BY i.rowid"
+            ):
+                path, group = resolver.import_path(item)
+                if path:
+                    self._db.execute(
+                        "UPDATE imports SET resolved_file_path=?, resolved_group=? WHERE rowid=?",
+                        (path, group, item["rowid"]),
+                    )
+            file_rows = self._db.execute(
+                "SELECT file_path, language FROM files WHERE language IS NOT NULL"
+            ).fetchall()
+
+        for file in file_rows:
             path, lang = file
             group = family(lang)
             imports = resolver.imports_for(path)
