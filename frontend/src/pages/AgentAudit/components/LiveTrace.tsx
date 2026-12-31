@@ -1,12 +1,13 @@
 import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ArrowDown, Download, Filter, Loader2, X } from "lucide-react";
 import { toast } from "sonner";
 import { TabsContent } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { exportAgentEvents, type AgentFinding, type AgentTask, type AgentTreeNode } from "@/shared/api/agentTasks";
+import { useVirtualList } from "@/shared/hooks/useVirtualList";
 import { cn, downloadBlob } from "@/shared/utils/utils";
 import type { AgentAuditStateHook, TraceConnection } from "../hooks/useAgentAuditState";
 import type { TracePosition, TraceState } from "../trace";
@@ -155,14 +156,26 @@ function LiveTrace({ trace, state, view, findingsById, task, running, agent, onA
   const { t: translate } = useTranslation();
   const [limit, setLimit] = useState(VISIBLE_PAGE_SIZE);
   const [historyOrder, setHistoryOrder] = useState<number | null>(null);
-  const viewport = useRef<HTMLDivElement>(null);
   const { entries, agents, runningNames } = view;
-  useEffect(() => {
-    if (autoScroll) setHistoryOrder(null);
-    if (autoScroll && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-  }, [autoScroll, entries, state.rows]);
   const start = historyOrder === null || autoScroll ? Math.max(0, entries.length - limit)
     : Math.max(0, entries.findIndex(position => position.order >= historyOrder));
+  const visibleEntries = useMemo(() => entries.slice(start, start + limit), [entries, start, limit]);
+  const virtual = useVirtualList<HTMLDivElement>({
+    count: visibleEntries.length,
+    estimateSize: 72,
+    overscan: 8,
+    fallbackCount: Math.max(VISIBLE_PAGE_SIZE, visibleEntries.length),
+  });
+  const viewport = virtual.containerRef;
+  useEffect(() => {
+    if (autoScroll) setHistoryOrder(null);
+    if (autoScroll && viewport.current) {
+      viewport.current.scrollTop = viewport.current.scrollHeight;
+      if (viewport.current.clientHeight > 0 && visibleEntries.length > 0) {
+        virtual.scrollToIndex(visibleEntries.length - 1, "end");
+      }
+    }
+  }, [autoScroll, entries, state.rows, viewport, visibleEntries.length, virtual.scrollToIndex]);
   async function loadEarlier() {
     onPause();
     if (await trace.loadEarlier()) {
@@ -193,14 +206,19 @@ function LiveTrace({ trace, state, view, findingsById, task, running, agent, onA
         setHistoryOrder(entries[start - count].order);
         setLimit(limit + count);
       }}>{translate("agent:loadEarlierRecords")}</Button>}
-      {entries.length ? <ol className="space-y-2.5">{entries.slice(start, start + limit).map(position => {
-        const row = state.rows[position.row - state.firstRow];
-        const agentId = view.resolveAgent(position.agent);
-        const call = position.call !== undefined && row.kind === "tools" ? row.calls[position.call - (row.firstCall ?? 0)] : undefined;
-        return <LogEntry key={position.call === undefined ? row.key : `${row.key}/call-${position.call}`} row={row} call={call}
-          agentId={agentId} agentName={agents.get(agentId) || ""} onAgent={onAgent} onFinding={onFinding}
-          finding={row.kind === "event" && row.findingId ? findingsById.get(row.findingId) : undefined} />;
-      })}</ol>
+      {entries.length ? <ol className="space-y-2.5">
+        {virtual.paddingTop > 0 && <li aria-hidden="true" style={{ height: virtual.paddingTop }} />}
+        {virtual.virtualItems.map(({ index }) => {
+          const position = visibleEntries[index];
+          const row = state.rows[position.row - state.firstRow];
+          const agentId = view.resolveAgent(position.agent);
+          const call = position.call !== undefined && row.kind === "tools" ? row.calls[position.call - (row.firstCall ?? 0)] : undefined;
+          return <LogEntry key={position.call === undefined ? row.key : `${row.key}/call-${position.call}`} row={row} call={call}
+            agentId={agentId} agentName={agents.get(agentId) || ""} onAgent={onAgent} onFinding={onFinding}
+            finding={row.kind === "event" && row.findingId ? findingsById.get(row.findingId) : undefined} />;
+        })}
+        {virtual.paddingBottom > 0 && <li aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+      </ol>
         : <Empty>{trace.connection === "loading" ? translate("agent:loadingTraceProgress") : translate("agent:noMatchingTraceRecords")}</Empty>}
       {start + limit < entries.length && <Button className="mt-2" variant="outline" size="sm" onClick={() => setLimit(limit + VISIBLE_PAGE_SIZE)}>
         {translate("agent:showLaterRecords")}

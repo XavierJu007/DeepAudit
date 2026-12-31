@@ -46,6 +46,7 @@ import {
 } from "@/shared/api/governance";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { exportTaskPatch, type HistoricalReview, type ReviewSubmitOptions } from "@/shared/api/researchWorkbench";
+import { useVirtualList } from "@/shared/hooks/useVirtualList";
 import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
@@ -1083,6 +1084,19 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const items = groups[group];
   const initial = focusId && !focused && !chosenGroup ? undefined : items.find(item => item.id === focused?.id) ?? items[0];
   const expanded = openId === undefined ? initial?.id : openId;
+  const focusedItemIndex = focused ? items.findIndex(item => item.id === focused.id) : -1;
+  const useScrollableFindings = items.length > 50;
+  const findingsVirtual = useVirtualList<HTMLDivElement>({
+    count: items.length,
+    estimateSize: 88,
+    overscan: 6,
+    fallbackCount: Math.max(50, focusedItemIndex + 1),
+  });
+  useEffect(() => {
+    if (focusedItemIndex >= 0 && useScrollableFindings) {
+      findingsVirtual.scrollToIndex(focusedItemIndex, "auto");
+    }
+  }, [focusedItemIndex, useScrollableFindings, findingsVirtual.scrollToIndex]);
 
   return <div className="space-y-4">
     {focusId && !focused && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1245,8 +1259,14 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
             : translate("agent:noFindingsYet")}
       </Empty>
     )}
-    <div className="space-y-2">
-      {items.map(item => {
+    <div
+      ref={useScrollableFindings ? findingsVirtual.containerRef : undefined}
+      className={cn("space-y-2", useScrollableFindings && "custom-scrollbar max-h-[75vh] overflow-y-auto pr-1")}
+    >
+      {findingsVirtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: findingsVirtual.paddingTop }} />}
+      {findingsVirtual.virtualItems.map(({ index }) => {
+        const item = items[index];
+        if (!item) return null;
         const open = expanded === item.id;
         const prominentCounterEvidence =
           !!item.counter_evidence?.length &&
@@ -1527,6 +1547,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
           </div>}
         </article>;
       })}
+      {findingsVirtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: findingsVirtual.paddingBottom }} />}
     </div>
     <Dialog open={prModalOpen} onOpenChange={setPrModalOpen}>
       <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-card border-border">
