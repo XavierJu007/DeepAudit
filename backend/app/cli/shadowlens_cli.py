@@ -1,4 +1,4 @@
-"""ShadowLens developer CLI (audit, diff, sarif, pr-review, export, instant, governance, patches, doctor, mcp-serve)."""
+"""ShadowLens developer CLI (audit, diff, sarif, pr-review, pr-audit, export, instant, governance, patches, doctor, mcp-serve)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,7 +21,13 @@ import httpx
 from app.mcp.protocol import sanitize_mcp_payload, sanitize_mcp_text
 from app.mcp.stdio_server import DEFAULT_API_URL, run_stdio_server
 from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
+from app.services.pr_audit_renderer import (
+    build_pr_annotations,
+    evaluate_pr_gate,
+    render_pr_markdown,
+)
 from app.services.runtime_doctor import collect_runtime_health
+from app.services.sarif_export import export_task_sarif
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
 VALID_AUDIT_DOMAINS = ("security", "quality", "performance", "all")
@@ -52,6 +60,7 @@ _LEVEL_TO_SEVERITY = {
 }
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "partial", "failed", "cancelled"})
 _SUCCESS_TASK_STATUSES = frozenset({"completed", "partial"})
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]*$")
 
 
 class _CliParser(argparse.ArgumentParser):
@@ -705,6 +714,158 @@ def _run_doctor(
     return 0
 
 
+def _validate_git_ref(raw_ref: str, *, label: str) -> str:
+    if not isinstance(raw_ref, str) or not raw_ref or raw_ref != raw_ref.strip():
+        raise ValueError(f"Invalid {label}: must be a non-empty git ref.")
+    if raw_ref.startswith("-"):
+        raise ValueError(f"Invalid {label}: git ref must not start with '-'.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_ref):
+        raise ValueError(f"Invalid {label}: control characters are not allowed.")
+    if not _GIT_REF_RE.fullmatch(raw_ref):
+        raise ValueError(f"Invalid {label}: contains disallowed characters.")
+    if ".." in raw_ref or "//" in raw_ref or raw_ref.endswith("/") or raw_ref.endswith(".lock"):
+        raise ValueError(f"Invalid {label}: unsafe git ref syntax.")
+    return raw_ref
+
+
+def _collect_git_changed_files(
+    repo: str,
+    base_ref: str,
+    head_ref: str,
+    *,
+    raw_token: str = "",
+) -> list[str]:
+    if not repo or "\x00" in repo:
+        raise ValueError("Invalid --repo path.")
+    repo_path = Path(repo).resolve()
+    if not repo_path.is_dir():
+        raise ValueError(f"Repository directory not found: {repo}")
+    safe_base = _validate_git_ref(base_ref, label="--base-ref")
+    safe_head = _validate_git_ref(head_ref, label="--head-ref")
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "diff", "--name-only", safe_base, safe_head, "--"],
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = _scrub((proc.stderr or proc.stdout or "").strip(), raw_token)
+        raise RuntimeError(f"git diff failed (exit {proc.returncode}): {err}")
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _load_pr_findings_json(raw_path: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("Invalid --findings-json path.")
+    target = Path(raw_path)
+    if not target.exists() or not target.is_file():
+        raise ValueError(f"Findings JSON file not found: {raw_path}")
+    doc = json.loads(target.read_text(encoding="utf-8"))
+    if isinstance(doc, list):
+        if not all(isinstance(item, dict) for item in doc):
+            raise ValueError("Findings JSON list entries must be JSON objects.")
+        return doc, None
+    if not isinstance(doc, dict):
+        raise ValueError("Findings JSON must be a list or object.")
+    if doc.get("version") == "2.1.0" and isinstance(doc.get("runs"), list):
+        return _extract_sarif_findings(doc), None
+
+    raw_items: Any = None
+    for key in ("findings", "new_findings", "items"):
+        if key in doc:
+            raw_items = doc[key]
+            break
+    if not isinstance(raw_items, list) or not all(isinstance(item, dict) for item in raw_items):
+        raise ValueError(
+            "Findings JSON object must contain a 'findings', 'new_findings', or 'items' list of objects."
+        )
+    pv = doc.get("patch_verification")
+    if not isinstance(pv, dict):
+        repo_stats = doc.get("repo_stats")
+        pv = repo_stats.get("patch_verification") if isinstance(repo_stats, dict) else None
+    return raw_items, (pv if isinstance(pv, dict) else None)
+
+
+def _run_pr_audit(args: argparse.Namespace) -> int:
+    if args.max_annotations < 0:
+        raise ValueError("--max-annotations must be >= 0.")
+    if bool(args.base_ref) != bool(args.head_ref):
+        raise ValueError("Provide both --base-ref and --head-ref when computing git diff.")
+
+    raw_token = (
+        os.environ.get("SHADOWLENS_TOKEN") or os.environ.get("SHADOWLENS_API_TOKEN") or ""
+    )
+    changed_files: list[str] | None = None
+    base_ref: str | None = None
+    head_ref: str | None = None
+    if args.base_ref and args.head_ref:
+        base_ref = _validate_git_ref(args.base_ref, label="--base-ref")
+        head_ref = _validate_git_ref(args.head_ref, label="--head-ref")
+        changed_files = _collect_git_changed_files(
+            args.repo, base_ref, head_ref, raw_token=raw_token
+        )
+
+    findings, patch_verification = _load_pr_findings_json(args.findings_json)
+    gate = evaluate_pr_gate(findings, fail_on=args.fail_on)
+    markdown = render_pr_markdown(
+        findings,
+        patch_verification=patch_verification,
+        base_ref=base_ref,
+        head_ref=head_ref,
+        changed_files=changed_files,
+        fail_on=args.fail_on,
+    )
+    annotations = build_pr_annotations(
+        findings,
+        max_annotations=args.max_annotations,
+        patch_verification=patch_verification,
+    )
+
+    if args.markdown_out:
+        _write_output_file(args.markdown_out, markdown.encode("utf-8"))
+    if args.annotations_out:
+        _write_output_file(
+            args.annotations_out,
+            (json.dumps(annotations, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        )
+    if args.sarif_out:
+        sarif_doc = export_task_sarif(
+            {"id": "pr-audit"},
+            findings,
+            kind="agent",
+        )
+        _write_output_file(
+            args.sarif_out,
+            (json.dumps(sarif_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        )
+
+    result_payload = sanitize_mcp_payload(
+        {
+            **gate,
+            "base_ref": base_ref,
+            "head_ref": head_ref,
+            "changed_files_count": len(changed_files) if changed_files is not None else None,
+            "annotations_count": len(annotations),
+            "markdown_out": args.markdown_out,
+            "annotations_out": args.annotations_out,
+            "sarif_out": args.sarif_out,
+        }
+    )
+    if args.json:
+        print(json.dumps(result_payload, ensure_ascii=False, indent=2))
+    else:
+        changed_label = (
+            f", changed_files={len(changed_files)}" if changed_files is not None else ""
+        )
+        print(
+            f"ShadowLens PR Audit {gate['verdict']}: blocking={gate['blocking_count']}, "
+            f"evaluated={gate['evaluated_count']}, annotations={len(annotations)}{changed_label}."
+        )
+    return 0 if gate["passed"] else 2
+
+
 def _run_pr_review(
     args: argparse.Namespace,
     *,
@@ -1061,7 +1222,7 @@ def _build_parser() -> _CliParser:
     parser = _CliParser(
         prog="shadowlens",
         description=(
-            "ShadowLens developer CLI (audit, diff, sarif, pr-review, export, instant, "
+            "ShadowLens developer CLI (audit, diff, sarif, pr-review, pr-audit, export, instant, "
             "governance, patches, doctor, mcp-serve)."
         ),
     )
@@ -1215,6 +1376,37 @@ def _build_parser() -> _CliParser:
     p_pr.add_argument("--token", help="Bearer token (env: SHADOWLENS_TOKEN).")
     p_pr.add_argument("--json", action="store_true", help="Output JSON.")
 
+    # pr-audit
+    p_pr_audit = sub.add_parser(
+        "pr-audit",
+        help="Render redacted PR review Markdown, inline annotations, optional SARIF, and enforce severity gate.",
+    )
+    p_pr_audit.add_argument("--base-ref", help="Base git ref for changed-file diff.")
+    p_pr_audit.add_argument("--head-ref", help="Head git ref for changed-file diff.")
+    p_pr_audit.add_argument("--repo", default=".", help="Path to local git repository (default: .).")
+    p_pr_audit.add_argument(
+        "--findings-json",
+        required=True,
+        help="Path to findings JSON (list, dict with findings/new_findings/items, or SARIF 2.1.0).",
+    )
+    p_pr_audit.add_argument("--markdown-out", help="Write rendered PR Markdown comment to path.")
+    p_pr_audit.add_argument(
+        "--annotations-out", help="Write GitHub Checks inline annotation JSON array to path."
+    )
+    p_pr_audit.add_argument(
+        "--max-annotations",
+        type=int,
+        default=50,
+        help="Maximum inline annotations to emit (default: 50).",
+    )
+    p_pr_audit.add_argument(
+        "--fail-on",
+        default="high",
+        help="Severity gate threshold (critical, high, medium, low, info, none, or comma-separated list; default: high).",
+    )
+    p_pr_audit.add_argument("--sarif-out", help="Optionally write redacted SARIF 2.1.0 report to path.")
+    p_pr_audit.add_argument("--json", action="store_true", help="Output JSON verdict summary.")
+
     # export
     p_export = sub.add_parser("export", help="Export an Agent audit task report via API.")
     p_export.add_argument("--task-id", required=True, help="Agent task ID.")
@@ -1307,6 +1499,8 @@ def main(
             return _run_sarif(args)
         if args.command == "pr-review":
             return _run_pr_review(args, transport=transport)
+        if args.command == "pr-audit":
+            return _run_pr_audit(args)
         if args.command == "export":
             return _run_export(args, transport=transport)
         if args.command == "instant":

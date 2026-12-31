@@ -48,6 +48,7 @@ from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import MAX_ARCHIVE_BYTES
+from app.services.audit_engine.project_security_memory import ProjectSecurityMemory
 from app.services.audit_engine.route_matrix import (
     empty_route_matrix,
     extract_route_matrix,
@@ -1219,3 +1220,74 @@ async def get_project_branches(
             "default_branch": project.default_branch or "main",
             "error": "获取分支列表失败，已回退到默认分支",
         }
+
+
+@router.get("/{project_id}/triage-memory")
+async def get_project_triage_memory(
+    project_id: str,
+    verdict: Literal["confirmed", "false_positive"] | None = Query(default=None),
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """List persisted human triage memory entries and stats for a project."""
+    project, _ = await require_project_permission(
+        db, project_id, current_user, ProjectPermission.VIEW, detail="无权查看项目研判记忆"
+    )
+    mem = ProjectSecurityMemory()
+    try:
+        items = await asyncio.to_thread(
+            mem.list_triage_memory, project.id, verdict=verdict, limit=limit
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
+    stats = await asyncio.to_thread(mem.get_project_memory_stats, project.id)
+    return {
+        "project_id": project.id,
+        "items": items,
+        "total": len(items),
+        "stats": stats,
+    }
+
+
+@router.delete("/{project_id}/triage-memory/{entry_id}")
+async def delete_project_triage_memory_entry(
+    project_id: str,
+    entry_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> dict[str, Any]:
+    """Delete a single persisted triage memory entry for a project."""
+    project, _ = await require_project_permission(
+        db,
+        project_id,
+        current_user,
+        ProjectPermission.EDIT_PROJECT,
+        detail="无权删除项目研判记忆",
+    )
+    mem = ProjectSecurityMemory()
+    try:
+        deleted = await asyncio.to_thread(mem.delete_triage_memory_entry, project.id, entry_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
+    if not deleted:
+        raise HTTPException(status_code=404, detail="研判记忆条目不存在")
+
+    numeric_entry_id = int(entry_id)
+    await record_audit_event(
+        db,
+        action="project.triage_memory.delete",
+        resource_type="triage_memory",
+        resource_id=str(numeric_entry_id),
+        actor=current_user,
+        status="success",
+        summary=f"删除项目研判记忆条目: {project.name} #{numeric_entry_id}",
+        details={"project_id": project.id, "entry_id": numeric_entry_id},
+        commit=False,
+    )
+    await db.commit()
+    return {
+        "deleted": True,
+        "project_id": project.id,
+        "entry_id": numeric_entry_id,
+    }

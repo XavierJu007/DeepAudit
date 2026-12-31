@@ -48,6 +48,37 @@ _TRIAGE_SELECT_COLS = """
     created_at,
     updated_at
 """
+_ENTRY_ID_RE = re.compile(r"^[0-9]+$")
+
+
+def _validate_safe_project_id(project_id: str) -> str:
+    if not isinstance(project_id, str):
+        raise ValueError("Invalid project_id")
+    pid = project_id.strip()
+    if (
+        not pid
+        or pid != project_id
+        or pid in {".", ".."}
+        or ".." in pid
+        or any(ch in "/\\:" or ord(ch) < 32 or ord(ch) == 127 for ch in pid)
+    ):
+        raise ValueError("Invalid project_id")
+    return pid
+
+
+def _validate_safe_entry_id(entry_id: int | str) -> int:
+    if isinstance(entry_id, bool):
+        raise ValueError("Invalid entry_id")
+    if isinstance(entry_id, int):
+        if entry_id <= 0:
+            raise ValueError("Invalid entry_id")
+        return entry_id
+    if not isinstance(entry_id, str) or not _ENTRY_ID_RE.fullmatch(entry_id):
+        raise ValueError("Invalid entry_id")
+    parsed = int(entry_id)
+    if parsed <= 0:
+        raise ValueError("Invalid entry_id")
+    return parsed
 
 
 def _default_db_path() -> Path:
@@ -792,6 +823,42 @@ class ProjectSecurityMemory:
                 return []
         return [_triage_row_to_dict(row) for row in rows]
 
+    def list_triage_memory(
+        self,
+        project_id: str,
+        *,
+        verdict: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Validate project_id and return stored triage memory entries for the project."""
+        pid = _validate_safe_project_id(project_id)
+        return self.list_project_triage_memories(pid, verdict=verdict, limit=limit)
+
+    def delete_triage_memory_entry(
+        self,
+        project_id: str,
+        entry_id: int | str,
+    ) -> bool:
+        """Validate IDs and atomically delete one triage memory entry belonging to project_id."""
+        pid = _validate_safe_project_id(project_id)
+        eid = _validate_safe_entry_id(entry_id)
+        with self._lock:
+            if not self._db_path.is_file():
+                return False
+            with closing(self._connect_rw()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cursor = conn.execute(
+                        "DELETE FROM triage_memories WHERE project_id = ? AND id = ?",
+                        (pid, eid),
+                    )
+                    deleted = int(cursor.rowcount or 0) == 1
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+        return deleted
+
     def match_triage_memory(
         self,
         project_id: str,
@@ -1087,8 +1154,33 @@ class ProjectSecurityMemory:
         return self.purge_project_memory(project_id)
 
 
+def list_triage_memory(
+    project_id: str,
+    *,
+    verdict: str | None = None,
+    limit: int = 200,
+    memory: ProjectSecurityMemory | None = None,
+) -> list[dict[str, Any]]:
+    """List persisted triage memory entries for a validated project_id."""
+    store = memory if memory is not None else ProjectSecurityMemory()
+    return store.list_triage_memory(project_id, verdict=verdict, limit=limit)
+
+
+def delete_triage_memory_entry(
+    project_id: str,
+    entry_id: int | str,
+    *,
+    memory: ProjectSecurityMemory | None = None,
+) -> bool:
+    """Atomically delete one persisted triage memory entry for a validated project_id and entry_id."""
+    store = memory if memory is not None else ProjectSecurityMemory()
+    return store.delete_triage_memory_entry(project_id, entry_id)
+
+
 __all__ = [
     "DEFAULT_CORE_VERSION",
     "ProjectSecurityMemory",
     "_default_db_path",
+    "delete_triage_memory_entry",
+    "list_triage_memory",
 ]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import platform
 import re
 import shutil
@@ -11,12 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from docker.errors import DockerException, ImageNotFound
+
 from app.core.config import settings
 from app.services.audit_engine.sandbox.client import create_docker_client
 from app.services.audit_engine.sandbox.manager import get_managed_sandbox_counts
 from app.services.audit_engine.sandbox.models import SandboxProfile
 from app.utils.redaction import redact_log_value, redact_secrets
-from docker.errors import DockerException, ImageNotFound
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,43 @@ _PROFILE_FEATURES: dict[SandboxProfile, str] = {
 _DOCKER_TIMEOUT_SECONDS = 5
 _CLI_TIMEOUT_SECONDS = 3.0
 _MAX_VERSION_LEN = 120
+_SANDBOX_BASE_IMAGE = "deepaudit/sandbox-base:latest"
+_SANDBOX_WEB_RUNTIMES: tuple[str, ...] = (
+    "fastapi",
+    "uvicorn",
+    "flask",
+    "starlette",
+    "httpx",
+    "node",
+)
+_WEB_RUNTIME_PROBE_SCRIPT = (
+    "import importlib.util, json, shutil; "
+    "pkgs = ('fastapi', 'uvicorn', 'flask', 'starlette', 'httpx'); "
+    "res = {p: (importlib.util.find_spec(p) is not None) for p in pkgs}; "
+    "res['node'] = shutil.which('node') is not None; "
+    "print(json.dumps(res))"
+)
+_LLM_PROVIDER_KEY_ENV_MAP: dict[str, str] = {
+    "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "siliconflow": "SILICONFLOW_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "fireworks": "FIREWORKS_API_KEY",
+    "azure": "AZURE_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "claude": "CLAUDE_API_KEY",
+    "anthropic": "CLAUDE_API_KEY",
+    "qwen": "QWEN_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "zhipu": "ZHIPU_API_KEY",
+    "moonshot": "MOONSHOT_API_KEY",
+    "baidu": "BAIDU_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "doubao": "DOUBAO_API_KEY",
+}
 
 _SOCKET_URI_RE = re.compile(r"(?:unix|npipe|http\+docker)://[^\s'\"(),]+", re.I)
 _UNIX_USER_PATH_RE = re.compile(r"(?:/Users|/home)/[^/\s'\"(),]+(?:/[^\s'\"(),]*)?")
@@ -88,7 +128,127 @@ def _extract_image_size(image_obj: Any) -> int | None:
     return None
 
 
-def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+def _web_runtimes_unavailable(error: str, *, image_present: bool = False) -> dict[str, Any]:
+    return {
+        "image": _SANDBOX_BASE_IMAGE,
+        "status": "unavailable",
+        "image_present": image_present,
+        "runtimes": dict.fromkeys(_SANDBOX_WEB_RUNTIMES, False),
+        "missing": list(_SANDBOX_WEB_RUNTIMES),
+        "error": _sanitize_text(error)[:160],
+    }
+
+
+def _probe_sandbox_web_runtimes(
+    client: Any,
+    *,
+    known_base_image_present: bool | None = None,
+) -> dict[str, Any]:
+    """Check whether ``deepaudit/sandbox-base:latest`` exists locally and exposes web runtimes.
+
+    Never pulls images and bounds execution strictly within ``<= 5s``.
+    """
+    if known_base_image_present is False:
+        return _web_runtimes_unavailable("image_not_found", image_present=False)
+    if known_base_image_present is None:
+        try:
+            client.images.get(_SANDBOX_BASE_IMAGE)
+        except ImageNotFound:
+            return _web_runtimes_unavailable("image_not_found", image_present=False)
+        except (DockerException, OSError, TimeoutError, RuntimeError) as exc:
+            return _web_runtimes_unavailable(str(exc), image_present=False)
+
+    try:
+        raw_out = client.containers.run(
+            _SANDBOX_BASE_IMAGE,
+            command=["timeout", "4", "/opt/audit-venv/bin/python3", "-c", _WEB_RUNTIME_PROBE_SCRIPT],
+            network_mode="none",
+            read_only=True,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges:true"],
+            mem_limit="128m",
+            pids_limit=64,
+            user="1000:1000",
+            remove=True,
+            stdout=True,
+            stderr=False,
+        )
+    except (DockerException, OSError, TimeoutError, RuntimeError) as exc:
+        return _web_runtimes_unavailable(str(exc), image_present=True)
+
+    if isinstance(raw_out, (bytes, bytearray)):
+        text = raw_out.decode("utf-8", errors="replace").strip()
+    elif isinstance(raw_out, str):
+        text = raw_out.strip()
+    else:
+        return _web_runtimes_unavailable("probe_unavailable", image_present=True)
+
+    if not text:
+        return _web_runtimes_unavailable("empty_probe_output", image_present=True)
+    last_line = text.splitlines()[-1].strip()
+    try:
+        parsed = json.loads(last_line)
+    except ValueError:
+        return _web_runtimes_unavailable("invalid_probe_output", image_present=True)
+    if not isinstance(parsed, dict):
+        return _web_runtimes_unavailable("invalid_probe_output", image_present=True)
+
+    runtimes = {name: bool(parsed.get(name, False)) for name in _SANDBOX_WEB_RUNTIMES}
+    missing = [name for name, ok in runtimes.items() if not ok]
+    return {
+        "image": _SANDBOX_BASE_IMAGE,
+        "status": "ready" if not missing else "degraded",
+        "image_present": True,
+        "runtimes": runtimes,
+        "missing": missing,
+        "error": None,
+    }
+
+
+def _collect_llm_provider_summary() -> dict[str, Any]:
+    """Return non-secret LLM provider/model/custom-endpoint configuration booleans."""
+
+    def _str_val(name: str) -> str:
+        env_val = os.environ.get(name)
+        if env_val is not None:
+            return env_val.strip()
+        setting_val = getattr(settings, name, None)
+        return str(setting_val).strip() if setting_val is not None else ""
+
+    def _bool_val(name: str) -> bool:
+        env_val = os.environ.get(name)
+        if env_val is not None:
+            return env_val.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(getattr(settings, name, False))
+
+    provider = (_str_val("LLM_PROVIDER") or "openai").lower()
+    raw_model = _str_val("LLM_MODEL")
+    active_key_env = _LLM_PROVIDER_KEY_ENV_MAP.get(provider)
+    api_key_configured = bool(_str_val("LLM_API_KEY")) or (
+        bool(_str_val(active_key_env)) if active_key_env else False
+    )
+    configured_provider_keys = sorted(
+        prov
+        for prov, key_name in _LLM_PROVIDER_KEY_ENV_MAP.items()
+        if prov != "anthropic" and bool(_str_val(key_name))
+    )
+
+    return {
+        "provider": _sanitize_text(provider)[:64],
+        "model": _sanitize_text(raw_model)[:120] if raw_model else None,
+        "model_configured": bool(raw_model),
+        "api_key_configured": api_key_configured,
+        "custom_endpoint_configured": bool(_str_val("LLM_BASE_URL") or _str_val("OPENAI_BASE_URL")),
+        "allow_custom_endpoints": _bool_val("ALLOW_CUSTOM_MODEL_ENDPOINTS"),
+        "endpoint_allowlist_configured": bool(_str_val("MODEL_ALLOWED_ENDPOINTS")),
+        "ollama_endpoint_configured": bool(_str_val("OLLAMA_BASE_URL")),
+        "configured_provider_keys": configured_provider_keys,
+    }
+
+
+def _probe_docker_and_profiles() -> tuple[
+    dict[str, Any], list[dict[str, Any]], dict[str, Any], list[str]
+]:
     docker_info: dict[str, Any] = {
         "available": False,
         "status": "NOT_AVAILABLE",
@@ -129,6 +289,7 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
             recommendations.append("Docker responded to ping but failed to report daemon metadata.")
 
         profiles: list[dict[str, Any]] = []
+        known_sandbox_base_present: bool | None = None
         for profile in SandboxProfile:
             entry = _profile_stub(profile, "NOT_BUILT")
             local_image = entry["image"]
@@ -138,7 +299,8 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
             try:
                 img = client.images.get(local_image)
             except ImageNotFound:
-                pass
+                if local_image == _SANDBOX_BASE_IMAGE:
+                    known_sandbox_base_present = False
             except DockerException as exc:
                 logger.warning("Failed to inspect sandbox image %s: %s", local_image, exc)
                 if docker_info["error"] is None:
@@ -147,6 +309,8 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
             else:
                 entry["local_tag_present"] = True
                 size_bytes = _extract_image_size(img)
+                if local_image == _SANDBOX_BASE_IMAGE:
+                    known_sandbox_base_present = True
 
             if published_image == local_image:
                 entry["published_tag_present"] = entry["local_tag_present"]
@@ -182,12 +346,21 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
                     )
             profiles.append(entry)
 
+        web_runtimes = _probe_sandbox_web_runtimes(
+            client, known_base_image_present=known_sandbox_base_present
+        )
+        if web_runtimes["status"] == "degraded":
+            missing_list = ", ".join(web_runtimes["missing"])
+            recommendations.append(
+                f"Rebuild {_SANDBOX_BASE_IMAGE} to include missing web runtimes: {missing_list}."
+            )
+
         counts = get_managed_sandbox_counts(client=client)
         docker_info["managed_containers"] = int(counts.get("managed_containers", 0))
         docker_info["managed_volumes"] = int(counts.get("managed_volumes", 0))
         docker_info["managed_networks"] = int(counts.get("managed_networks", 0))
 
-        return docker_info, profiles, recommendations
+        return docker_info, profiles, web_runtimes, recommendations
     except Exception as exc:
         docker_info["available"] = False
         docker_info["status"] = "NOT_AVAILABLE"
@@ -196,7 +369,12 @@ def _probe_docker_and_profiles() -> tuple[dict[str, Any], list[dict[str, Any]], 
         recommendations.append(
             "Start the Docker daemon or configure DOCKER_HOST to enable sandboxed analysis profiles."
         )
-        return docker_info, profiles, recommendations
+        return (
+            docker_info,
+            profiles,
+            _web_runtimes_unavailable("docker_unavailable", image_present=False),
+            recommendations,
+        )
     finally:
         if client is not None:
             try:
@@ -328,11 +506,12 @@ def _collect_semantic_cache_stats() -> dict[str, Any]:
 
 def collect_runtime_health() -> dict[str, Any]:
     """Collect runtime health diagnostics for Docker, sandbox profiles, CLI tools, packs, and cache."""
-    docker_info, profiles, docker_recs = _probe_docker_and_profiles()
+    docker_info, profiles, sandbox_web_runtimes, docker_recs = _probe_docker_and_profiles()
     cli_tools, cli_recs = _probe_cli_tools()
     extension_pack, pack_recs = _collect_extension_pack_summary()
     analysis_cache = _collect_analysis_cache_stats()
     semantic_cache = _collect_semantic_cache_stats()
+    llm_provider_summary = _collect_llm_provider_summary()
 
     profiles_ready = all(profile["status"] == "READY" for profile in profiles)
     cli_ready = all(tool["status"] == "READY" for tool in cli_tools)
@@ -348,6 +527,8 @@ def collect_runtime_health() -> dict[str, Any]:
         "managed_volumes": int(docker_info.get("managed_volumes", 0)),
         "managed_networks": int(docker_info.get("managed_networks", 0)),
         "sandbox_profiles": profiles,
+        "sandbox_web_runtimes": sandbox_web_runtimes,
+        "llm_provider_summary": llm_provider_summary,
         "cli_tools": cli_tools,
         "extension_pack": extension_pack,
         "analysis_cache": analysis_cache,
