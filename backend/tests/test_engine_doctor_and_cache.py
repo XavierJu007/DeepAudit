@@ -285,7 +285,7 @@ def test_runtime_doctor_health_and_redacted_export(tmp_path, monkeypatch):
     assert health["docker"]["server_version"] == "27.1.1"
     assert health["docker"]["cpus"] == 4
     by_profile = {item["profile"]: item for item in health["sandbox_profiles"]}
-    assert set(by_profile.keys()) == {"base", "jvm-go", "native", "deep"}
+    assert set(by_profile.keys()) == {"base", "jvm-go", "native", "deep", "browser"}
     assert by_profile["base"]["status"] == "READY"
     assert by_profile["base"]["size_bytes"] == 500_000_000
     assert by_profile["jvm-go"]["status"] == "NOT_BUILT"
