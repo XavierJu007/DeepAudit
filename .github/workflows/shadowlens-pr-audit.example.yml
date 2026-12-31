@@ -142,12 +142,59 @@ jobs:
           fi
           exit 0
 
-      - name: Render Sticky PR Audit Summary
+      - name: Render PR Audit Comment, Inline Annotations & SARIF
         if: always()
+        id: pr_audit
         env:
           GATE_STATUS: ${{ steps.gate.outputs.gate_status }}
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.base_ref || '' }}
+          HEAD_REF: ${{ github.event.pull_request.head.sha || github.sha || '' }}
         shell: bash
         run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          def load_json(path: str) -> dict:
+              p = Path(path)
+              return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+          task = load_json("shadowlens-task.json")
+          diff = load_json("shadowlens-diff.json")
+          repo_stats = task.get("repo_stats") if isinstance(task.get("repo_stats"), dict) else {}
+          findings = diff.get("new_findings") if isinstance(diff.get("new_findings"), list) else []
+          payload = {
+              "findings": findings,
+              "patch_verification": (
+                  repo_stats.get("patch_verification")
+                  if isinstance(repo_stats.get("patch_verification"), dict)
+                  else {}
+              ),
+          }
+          Path("shadowlens-findings.json").write_text(
+              json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          set +e
+          PR_AUDIT_ARGS=(
+            pr-audit
+            --repo .
+            --findings-json shadowlens-findings.json
+            --markdown-out shadowlens-pr-comment.md
+            --annotations-out shadowlens-annotations.json
+            --sarif-out shadowlens-pr-audit.sarif
+            --fail-on "$FAIL_ON"
+            --json
+          )
+          if [ -n "$BASE_REF" ] && [ -n "$HEAD_REF" ]; then
+            PR_AUDIT_ARGS+=(--base-ref "$BASE_REF" --head-ref "$HEAD_REF")
+          fi
+          python3 scripts/shadowlens_cli.py "${PR_AUDIT_ARGS[@]}" > shadowlens-pr-audit.json
+          PR_AUDIT_EXIT=$?
+          echo "pr_audit_exit=${PR_AUDIT_EXIT}" >> "$GITHUB_OUTPUT"
+
           python3 - <<'PY'
           import json
           import os
@@ -159,40 +206,30 @@ jobs:
 
           task = load_json("shadowlens-task.json")
           diff = load_json("shadowlens-diff.json")
-          sarif_gate = load_json("shadowlens-sarif-gate.json")
           repo_stats = task.get("repo_stats") if isinstance(task.get("repo_stats"), dict) else {}
           recon = repo_stats.get("recon_model") if isinstance(repo_stats.get("recon_model"), dict) else {}
           recon_summary = recon.get("summary") if isinstance(recon.get("summary"), dict) else {}
           high_risk_flows = repo_stats.get("high_risk_flows") if isinstance(repo_stats.get("high_risk_flows"), list) else []
           candidate_paths = recon.get("candidate_paths") if isinstance(recon.get("candidate_paths"), list) else []
-
-          counts = sarif_gate.get("severity_counts") or {
-              "critical": task.get("critical_count", 0),
-              "high": task.get("high_count", 0),
-              "medium": task.get("medium_count", 0),
-              "low": task.get("low_count", 0),
-              "info": 0,
-          }
           diff_summary = diff.get("summary") if isinstance(diff.get("summary"), dict) else {}
           gate_status = os.environ.get("GATE_STATUS") or "FAIL"
           fail_on = os.environ.get("FAIL_ON", "critical,high")
           max_count = os.environ.get("MAX_COUNT", "0")
 
-          lines = [
-              "<!-- shadowlens-pr-audit-bot -->",
-              f"## ShadowLens PR Audit Bot: {gate_status}",
+          comment_path = Path("shadowlens-pr-comment.md")
+          base_md = (
+              comment_path.read_text(encoding="utf-8").rstrip()
+              if comment_path.exists()
+              else "<!-- shadowlens-pr-audit-bot -->\n## ShadowLens PR Audit"
+          )
+          extra = [
               "",
               f"- **Task ID**: `{task.get('id', 'n/a')}` (`{task.get('status', 'unknown')}`)",
               f"- **Regression Gate**: `{gate_status}` (fail on `{fail_on}`, max `{max_count}`)",
-              "",
-              "### Severity Summary",
-              "| Critical | High | Medium | Low | Info | New | Fixed | Persistent |",
-              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
               (
-                  f"| {counts.get('critical', 0)} | {counts.get('high', 0)} | "
-                  f"{counts.get('medium', 0)} | {counts.get('low', 0)} | {counts.get('info', 0)} | "
-                  f"{diff_summary.get('new_count', 0)} | {diff_summary.get('fixed_count', 0)} | "
-                  f"{diff_summary.get('persistent_count', 0)} |"
+                  f"- **Diff Counts**: new=`{diff_summary.get('new_count', 0)}` | "
+                  f"fixed=`{diff_summary.get('fixed_count', 0)}` | "
+                  f"persistent=`{diff_summary.get('persistent_count', 0)}`"
               ),
               "",
               "### Reachable SCA Summary",
@@ -206,14 +243,21 @@ jobs:
               f"- **Traced Candidate Attack Chains**: `{recon_summary.get('candidate_paths_count', len(candidate_paths))}`",
           ]
           for flow in high_risk_flows[:5]:
-              lines.append(f"- {flow}")
+              extra.append(f"- {flow}")
 
           diff_md = Path("shadowlens-diff-summary.md")
           if diff_md.exists():
-              lines.extend(["", "<details><summary>Diff Gate Details</summary>", "", diff_md.read_text(encoding="utf-8").strip(), "", "</details>"])
+              extra.extend(["", "<details><summary>Diff Gate Details</summary>", "", diff_md.read_text(encoding="utf-8").strip(), "", "</details>"])
 
-          Path("shadowlens-pr-comment.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          comment_path.write_text(base_md + "\n" + "\n".join(extra) + "\n", encoding="utf-8")
           PY
+
+      - name: Upload Inline PR Annotations Artifact
+        if: always() && hashFiles('shadowlens-annotations.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadowlens-pr-annotations
+          path: shadowlens-annotations.json
 
       - name: Post or Update Sticky PR Comment
         if: always() && github.event_name == 'pull_request'
@@ -258,9 +302,10 @@ jobs:
         env:
           DIFF_EXIT: ${{ steps.gate.outputs.diff_exit }}
           SARIF_EXIT: ${{ steps.gate.outputs.sarif_exit }}
+          PR_AUDIT_EXIT: ${{ steps.pr_audit.outputs.pr_audit_exit }}
         shell: bash
         run: |
-          if [ "$DIFF_EXIT" != "0" ] || [ "$SARIF_EXIT" != "0" ]; then
-            echo "ShadowLens PR regression gate failed (diff=${DIFF_EXIT}, sarif=${SARIF_EXIT})." >&2
+          if [ "$DIFF_EXIT" != "0" ] || [ "$SARIF_EXIT" != "0" ] || [ "$PR_AUDIT_EXIT" != "0" ]; then
+            echo "ShadowLens PR regression gate failed (diff=${DIFF_EXIT}, sarif=${SARIF_EXIT}, pr_audit=${PR_AUDIT_EXIT})." >&2
             exit 2
           fi
