@@ -125,10 +125,13 @@ _IF_NODE_TYPES = frozenset({"if_statement", "if_expression"})
 _EARLY_EXIT_TYPES = frozenset(
     {
         "return_statement",
+        "return_expression",
         "raise_statement",
         "throw_statement",
         "break_statement",
+        "break_expression",
         "continue_statement",
+        "continue_expression",
     }
 )
 
@@ -437,7 +440,65 @@ _PHP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "unlink": ("path_io", (0,)),
 }
 
-_PHP_SUPERGLOBALS = frozenset({"$_GET", "$_POST", "$_REQUEST", "$_COOKIE", "$_FILES"})
+_PHP_SUPERGLOBALS = frozenset({"$_GET", "$_POST", "$_REQUEST", "$_COOKIE", "$_SERVER", "$_FILES"})
+_PHP_INT_CAST_TYPES = frozenset({"int", "integer", "float", "double", "real", "bool", "boolean"})
+_PHP_INCLUDE_NODE_TYPES = frozenset(
+    {
+        "include_expression",
+        "include_once_expression",
+        "require_expression",
+        "require_once_expression",
+        "eval_expression",
+    }
+)
+_PHP_SQL_METHODS = frozenset(
+    {"select", "raw", "statement", "unprepared", "whereRaw", "selectRaw", "orderByRaw", "havingRaw"}
+)
+_PHP_REQUEST_METHODS = frozenset({"input", "query", "get"})
+_PHP_NAMED_PLACEHOLDER_RE = re.compile(r"(?<!:):[A-Za-z_]\w*")
+_RUST_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
+    "sqlx::query": ("sql_exec", (0,)),
+    "sqlx::query_as": ("sql_exec", (0,)),
+    "sqlx::query_scalar": ("sql_exec", (0,)),
+    "diesel::sql_query": ("sql_exec", (0,)),
+    "reqwest::get": ("ssrf", (0,)),
+    "reqwest::blocking::get": ("ssrf", (0,)),
+    "std::fs::read": ("path_io", (0,)),
+    "std::fs::read_to_string": ("path_io", (0,)),
+    "std::fs::write": ("path_io", (0,)),
+    "fs::read": ("path_io", (0,)),
+    "fs::read_to_string": ("path_io", (0,)),
+    "fs::write": ("path_io", (0,)),
+    "std::fs::File::open": ("path_io", (0,)),
+    "fs::File::open": ("path_io", (0,)),
+    "File::open": ("path_io", (0,)),
+}
+_RUST_EXTRACTOR_TYPES = frozenset({"Query", "Path", "Json", "Form"})
+_RUST_NUMERIC_TYPES = frozenset(
+    {
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "usize",
+        "f32",
+        "f64",
+        "bool",
+    }
+)
+_RUST_INLINE_FMT_VAR_RE = re.compile(r"(?<!\{)\{([A-Za-z_]\w*)(?::[^}]*)?\}(?!\})")
+_RUST_ARRAY_ALLOWLIST_RE = re.compile(r"""\[[^\]]*["'][^"']+["'][^\]]*\]\.contains\s*\(""")
+_RUST_ROUTE_ATTR_RE = re.compile(
+    r"#\[\s*(?:(?:actix_web|rocket)::)?(?:get|post|put|patch|delete|head|options|route)\s*\(",
+    re.I,
+)
 _PY_REQUEST_ATTRS = frozenset(
     {
         "args",
@@ -628,27 +689,80 @@ def _node_text(node: Node | None) -> str:
     return node.text.decode("utf-8", errors="replace")
 
 
+def _split_sig_params(param_text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in param_text:
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_rust_extractor_bindings(pattern_text: str) -> list[str]:
+    cleaned = pattern_text.strip()
+    m = re.match(
+        r"^(?:[A-Za-z_]\w*::)*(?:Query|Path|Json|Form)\s*\((.*)\)\s*$",
+        cleaned,
+        re.S,
+    )
+    if not m:
+        return []
+    inner = m.group(1).strip()
+    if inner.startswith("(") and inner.endswith(")"):
+        inner = inner[1:-1]
+    return [
+        ident
+        for tok in _split_sig_params(inner)
+        if re.match(r"^[A-Za-z_]\w*$", (ident := tok.strip().removeprefix("mut ").strip()))
+    ]
+
+
 def _extract_params_from_sig(signature: str) -> list[str]:
     m = re.search(r"func\s*\([^)]*\)\s*[A-Za-z_]\w*\s*\(([^)]*)\)", signature)
     if not m:
         # Skip leading Java/Kotlin annotations and C# attributes with parens.
         cleaned = re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", signature)
         cleaned = _CS_ATTR_STRIP_RE.sub("", cleaned)
-        m = re.search(r"\(([^)]*)\)", cleaned)
+        m = re.search(r"\((.*)\)", cleaned, re.S)
     if not m:
         return []
     params: list[str] = []
-    for raw in m.group(1).split(","):
+    for raw in _split_sig_params(m.group(1)):
         tok = raw.strip()
         if not tok or tok in {"*", "/", "void", "..."}:
             continue
         if "=" in tok:
             tok = tok.split("=", 1)[0].strip()
         tok = re.sub(r"\[[^\]]*\]$", "", tok).strip()
-        if ":" in tok:
-            name = tok.split(":", 1)[0].strip().lstrip("*&").split()[-1]
-        elif tok.startswith("$"):
-            name = tok.split()[0]
+        if ":" in tok and "::" not in tok.split(":", 1)[0]:
+            lhs = tok.split(":", 1)[0].strip()
+            extracted = _extract_rust_extractor_bindings(lhs)
+            if extracted:
+                params.extend(extracted)
+                continue
+            name = lhs.lstrip("*&").split()[-1]
+        elif ":" in tok:
+            lhs = re.split(r"(?<!:):(?!:)", tok, maxsplit=1)[0].strip()
+            extracted = _extract_rust_extractor_bindings(lhs)
+            if extracted:
+                params.extend(extracted)
+                continue
+            name = lhs.lstrip("*&").split()[-1]
+        elif php_var := re.search(r"\$[A-Za-z_]\w*", tok):
+            name = php_var.group(0)
         else:
             parts = tok.split()
             if not parts:
@@ -895,6 +1009,8 @@ def _call_target_and_args(
                         args_node = sub
                         break
 
+    if func is not None and func.type == "generic_function" and lang == "rust":
+        func = func.child_by_field_name("function") or func
     if func is not None and func.type in {
         "attribute",
         "member_expression",
@@ -910,7 +1026,10 @@ def _call_target_and_args(
             or func.child_by_field_name("expression")
             or (func.named_children[0] if func.named_children else None)
         )
-    callee = re.sub(r"\s+", "", _node_text(func)) if func is not None else ""
+    callee_node = node.child_by_field_name("function") or (
+        node.named_children[0] if node.named_children else None
+    )
+    callee = re.sub(r"\s+", "", _node_text(callee_node)) if callee_node is not None else ""
     if lang == "rust":
         callee = re.sub(r"::<[^>]*>", "", callee)
 
@@ -945,11 +1064,13 @@ def _extract_rust_command_chain(node: Node) -> tuple[str | None, bool, list[Node
             return cmd_bin, has_dash_c, arg_nodes
         if bare in {"arg", "args"} and recv is not None:
             for a in args:
-                val = _string_literal_value(a, "rust")
-                if val in {"-c", "/c", "/C", "-Command"}:
-                    has_dash_c = True
-                else:
-                    arg_nodes.append(a)
+                items = a.named_children if a.type == "array_expression" else [a]
+                for item in items:
+                    val = _string_literal_value(item, "rust")
+                    if val in {"-c", "/c", "/C", "-Command"}:
+                        has_dash_c = True
+                    else:
+                        arg_nodes.append(item)
             cur = recv
             continue
         break
@@ -957,7 +1078,7 @@ def _extract_rust_command_chain(node: Node) -> tuple[str | None, bool, list[Node
 
 
 def _extract_rust_sqlx_chain(node: Node) -> tuple[bool, Node | None]:
-    """Return ``(has_bind, sqlx_query_node)`` if ``node`` is a ``sqlx::query(...).bind(...)`` chain."""
+    """Return ``(has_bind, query_node)`` if ``node`` is a ``sqlx::query`` or ``diesel::sql_query`` chain."""
     has_bind = False
     cur: Node | None = node
     while cur is not None and cur.type == "call_expression":
@@ -967,10 +1088,27 @@ def _extract_rust_sqlx_chain(node: Node) -> tuple[bool, Node | None]:
             has_bind = True
             cur = recv
             continue
-        if bare in {"query", "query_as", "query_scalar"} and "sqlx" in callee:
+        if (bare in {"query", "query_as", "query_scalar"} and "sqlx" in callee) or (
+            bare == "sql_query" and ("diesel" in callee or callee == "sql_query")
+        ):
             return has_bind, cur
         break
     return False, None
+
+
+def _rust_parse_numeric_type(call_node: Node) -> str | None:
+    """Return the parsed scalar type if ``call_node`` is ``expr.parse::<T>()`` with numeric ``T``."""
+    func = call_node.child_by_field_name("function")
+    if func is None or func.type != "generic_function":
+        return None
+    inner_fn = func.child_by_field_name("function")
+    type_args = func.child_by_field_name("type_arguments")
+    if inner_fn is None or type_args is None:
+        return None
+    if _node_text(inner_fn).rsplit(".", 1)[-1].strip() != "parse":
+        return None
+    raw_t = _node_text(type_args).strip().strip("<>").strip()
+    return raw_t if raw_t in _RUST_NUMERIC_TYPES else None
 
 
 class _TaintAnalyzer:
@@ -1003,6 +1141,9 @@ class _TaintAnalyzer:
         self.xml_unsafe_resolver_vars: set[str] = set()
         self.binary_formatter_vars: set[str] = set()
         self.http_client_vars: set[str] = set()
+        self.php_request_vars: set[str] = set()
+        self.rust_cmd_vars: dict[str, tuple[str, bool]] = {}
+        self.rust_canonicalized_vars: set[str] = set()
         self.in_unsafe = False
         self.to_sink: dict[str, set[str]] = {}
         self.to_return: set[str] = set()
@@ -1196,6 +1337,17 @@ class _TaintAnalyzer:
             found_sanitizers.append(
                 "Guid.TryParse" if "Guid.TryParse" in cond_text else "int.TryParse"
             )
+        if self.lang == "rust":
+            if "starts_with(" in cond_text and (
+                ".canonicalize(" in cond_text
+                or (
+                    cond_node is not None
+                    and any(v in self.rust_canonicalized_vars for v in self._iter_identifiers(cond_node))
+                )
+            ):
+                found_sanitizers.append("canonicalize")
+            if _RUST_ARRAY_ALLOWLIST_RE.search(cond_text):
+                found_sanitizers.append("allowlist")
         if found_sanitizers and cond_node is not None:
             for sub in self._iter_identifiers(cond_node):
                 if sub in self.env or sub in self.param_lookup:
@@ -1272,14 +1424,30 @@ class _TaintAnalyzer:
         sql_val = _string_literal_value(sql_arg, self.lang)
         has_extra = len(args) > sql_idx + 1
         recv_key = _normalize_var_key(receiver, self.lang) if receiver is not None else None
-        if bare == "execute" and recv_key in self.prepared_vars:
+        if bare in {"execute", "executeQuery"} and receiver is not None and receiver.type in {
+            "call_expression",
+            "member_call_expression",
+            "method_invocation",
+        }:
+            rcallee, _, rargs, _ = _call_target_and_args(receiver, self.lang)
+            rbare = rcallee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
+            if rbare in {"prepare", "prepareStatement"} and rargs and not self._eval_expr(rargs[0]):
+                self._add_unique(self.sanitizers, "parameterized_sql")
+                return set()
+        if bare in {"execute", "executeQuery"} and recv_key in self.prepared_vars:
             self._add_unique(self.sanitizers, "parameterized_sql")
             return set()
-        if (
+        has_placeholder = (
             sql_val is not None
             and has_extra
-            and ("?" in sql_val or "%s" in sql_val or re.search(r"\$\d+", sql_val))
-        ):
+            and (
+                "?" in sql_val
+                or "%s" in sql_val
+                or bool(re.search(r"\$\d+", sql_val))
+                or (self.lang == "php" and bool(_PHP_NAMED_PLACEHOLDER_RE.search(sql_val)))
+            )
+        )
+        if has_placeholder:
             self._add_unique(self.sanitizers, "parameterized_sql")
             return set()
         sql_taint = self._eval_expr(sql_arg)
@@ -1329,8 +1497,27 @@ class _TaintAnalyzer:
         bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
         line = self._line(node)
 
-        # Rust sqlx::query(...).bind(...) chain
+        # Rust sqlx::query / diesel::sql_query, Command::new, parse::<num>(), format!, unsafe ops
         if self.lang == "rust":
+            if (
+                bare in {"execute", "load", "fetch_all", "fetch_one", "fetch_optional", "fetch"}
+                and receiver is not None
+                and receiver.type == "call_expression"
+            ):
+                has_bind, query_node = _extract_rust_sqlx_chain(receiver)
+                if query_node is not None:
+                    q_callee, _, q_args, _ = _call_target_and_args(query_node, "rust")
+                    if q_args:
+                        q_taint = self._eval_expr(q_args[0])
+                        if q_taint:
+                            self._record_sink(
+                                self._line(query_node), q_callee or "sqlx::query", q_taint
+                            )
+                        elif has_bind:
+                            self._add_unique(self.sanitizers, "parameterized_sql")
+                    if has_bind:
+                        self._add_unique(self.sanitizers, "parameterized_sql")
+                    return set()
             has_bind, query_node = _extract_rust_sqlx_chain(node)
             if query_node is not None:
                 q_callee, _, q_args, _ = _call_target_and_args(query_node, "rust")
@@ -1346,6 +1533,20 @@ class _TaintAnalyzer:
                     self._add_unique(self.sanitizers, "parameterized_sql")
                     return set()
                 return set()
+            parsed_num = _rust_parse_numeric_type(node)
+            if parsed_num is not None:
+                self._add_unique(self.sanitizers, f"parse::<{parsed_num}>()")
+                return set()
+            if node.type == "macro_invocation" and callee == "format!":
+                origins: set[str] = set()
+                for a in args:
+                    lit = _string_literal_value(a, "rust")
+                    if lit is not None:
+                        for vname in _RUST_INLINE_FMT_VAR_RE.findall(lit):
+                            origins.update(self._lookup_var(vname))
+                    else:
+                        origins.update(self._eval_expr(a))
+                return origins
             cmd_bin, has_dash_c, cmd_args = _extract_rust_command_chain(node)
             if cmd_bin is not None:
                 is_shell = cmd_bin == "__dynamic__" or cmd_bin in _SHELL_BINS
@@ -1367,6 +1568,32 @@ class _TaintAnalyzer:
                 # Constant non-shell Command::new("echo").arg(x) is safe from shell injection.
                 self._add_unique(self.sanitizers, "constant_argv")
                 return set()
+            if bare in {"arg", "args"} and receiver is not None:
+                recv_key = _normalize_var_key(receiver, "rust")
+                if recv_key and recv_key in self.rust_cmd_vars:
+                    var_bin, var_dash_c = self.rust_cmd_vars[recv_key]
+                    arg_origins: set[str] = set()
+                    for a in args:
+                        items = a.named_children if a.type == "array_expression" else [a]
+                        for item in items:
+                            val = _string_literal_value(item, "rust")
+                            if val in {"-c", "/c", "/C", "-Command"}:
+                                var_dash_c = True
+                            else:
+                                arg_origins.update(self._eval_expr(item))
+                    self.rust_cmd_vars[recv_key] = (var_bin, var_dash_c)
+                    if var_bin == "__dynamic__" or var_bin in _SHELL_BINS:
+                        if arg_origins and (var_bin == "__dynamic__" or var_dash_c):
+                            self._add_unique(
+                                self.unsafe_constructs,
+                                f'Command::new("{var_bin}")'
+                                if var_bin != "__dynamic__"
+                                else "Command::new(var)",
+                            )
+                            self._record_sink(line, "Command::new", arg_origins)
+                        return arg_origins
+                    self._add_unique(self.sanitizers, "constant_argv")
+                    return set()
             if bare == "transmute" and ("mem::transmute" in callee or callee == "transmute"):
                 self._add_unique(self.unsafe_constructs, "transmute")
                 origins = set()
@@ -1590,6 +1817,37 @@ class _TaintAnalyzer:
                 self._add_unique(self.sanitizers, "SafeConstructor")
                 return set()
 
+        # PHP prepared-statement binding, cURL URL propagation, and Laravel/ThinkPHP request sources.
+        if self.lang == "php":
+            if bare in {"bindParam", "bindValue", "bind_param", "mysqli_stmt_bind_param"}:
+                self._add_unique(self.sanitizers, "parameterized_sql")
+                return set()
+            if bare == "curl_setopt" and len(args) >= 3 and "CURLOPT_URL" in _node_text(args[1]):
+                ch_key = _normalize_var_key(args[0], "php")
+                url_taint = self._eval_expr(args[2])
+                if ch_key and url_taint:
+                    self._assign(ch_key, self._lookup_var(ch_key) | url_taint)
+                return url_taint
+            if receiver is None and bare == "input":
+                return {"input()"}
+            if receiver is not None and bare in _PHP_REQUEST_METHODS:
+                recv_key = _normalize_var_key(receiver, "php")
+                recv_low = (recv_key or _node_text(receiver)).strip().lower()
+                if recv_key in self.php_request_vars or recv_low in {
+                    "$request",
+                    "$req",
+                    "request",
+                    "req",
+                }:
+                    existing = self._lookup_var(recv_key) if recv_key else set()
+                    return existing or {f"$request->{bare}"}
+            if bare in _PHP_SQL_METHODS and (
+                "DB::" in callee
+                or "Db::" in callee
+                or bare in {"whereRaw", "selectRaw", "orderByRaw", "havingRaw"}
+            ):
+                return self._eval_sql_call(line, callee or bare, receiver, args)
+
         # PHP safe unserialize(..., ['allowed_classes' => false])
         if (
             self.lang == "php"
@@ -1715,6 +1973,20 @@ class _TaintAnalyzer:
                     or "client" in recv_low
                 ):
                     sink_spec = None
+        elif self.lang == "rust":
+            sink_spec = _RUST_SINKS.get(callee)
+            if sink_spec is None and bare == "open" and "File::" in callee:
+                sink_spec = ("path_io", (0,))
+            elif sink_spec is None and bare == "get" and receiver is not None:
+                recv_key = _normalize_var_key(receiver, "rust")
+                recv_low = _node_text(receiver).lower()
+                if (
+                    (recv_key and recv_key in self.http_client_vars)
+                    or "reqwest" in recv_low
+                    or "http_client" in recv_low
+                    or recv_low == "client"
+                ):
+                    sink_spec = ("ssrf", (0,))
 
         if sink_spec is not None:
             _, arg_idxs = sink_spec
@@ -1825,6 +2097,22 @@ class _TaintAnalyzer:
             if recv is not None and _node_text(recv) not in {"self", "this", "$this"}:
                 return self._eval_expr(recv)
             return set()
+
+        if self.lang == "php" and ntype == "cast_expression":
+            cast_type = _node_text(node.child_by_field_name("type")).strip().lower()
+            if cast_type in _PHP_INT_CAST_TYPES:
+                label = "(int)" if cast_type in {"int", "integer"} else f"({cast_type})"
+                self._add_unique(self.sanitizers, label)
+                return set()
+
+        if self.lang == "php" and ntype in _PHP_INCLUDE_NODE_TYPES:
+            origins = set()
+            for child in node.named_children:
+                origins.update(self._eval_expr(child))
+            if origins:
+                label = ntype.removesuffix("_expression")
+                self._record_sink(self._line(node), label, origins)
+            return origins
 
         if ntype == "unary_expression" and self.lang == "rust":
             op = _node_text(node.children[0]) if node.children else ""
@@ -1963,10 +2251,12 @@ class _TaintAnalyzer:
         if rhs.type in {"call_expression", "method_invocation", "member_call_expression"}:
             rcallee, _, rargs, _ = _call_target_and_args(rhs, self.lang)
             rbare = rcallee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
-            if rbare in {"prepare", "prepareStatement"} and rargs and not self._eval_expr(rargs[0]):
-                lkey = _normalize_var_key(lhs, self.lang)
-                if lkey:
-                    self.prepared_vars.add(lkey)
+            if rbare in {"prepare", "prepareStatement", "mysqli_prepare"} and rargs:
+                sql_idx = 1 if (self.lang == "php" and rbare == "mysqli_prepare" and len(rargs) >= 2) else 0
+                if not self._eval_expr(rargs[sql_idx]):
+                    lkey = _normalize_var_key(lhs, self.lang)
+                    if lkey:
+                        self.prepared_vars.add(lkey)
 
         # Destructuring (JS/TS object_pattern / array_pattern, Python tuple_pattern / list_pattern).
         if lhs.type in {
@@ -1983,6 +2273,24 @@ class _TaintAnalyzer:
 
         # C/C++ `char *p = input;`
         lkey = _normalize_var_key(lhs, self.lang)
+        if self.lang == "rust" and lhs.type == "unary_expression":
+            self._eval_expr(lhs)
+        if self.lang == "rust" and lkey:
+            rhs_txt = _node_text(rhs)
+            if "Client::new" in rhs_txt or "Client::builder" in rhs_txt or "reqwest::Client" in rhs_txt:
+                self.http_client_vars.add(lkey)
+            if ".canonicalize(" in rhs_txt:
+                self.rust_canonicalized_vars.add(lkey)
+            if rhs.type == "call_expression":
+                cmd_bin, var_dash_c, _ = _extract_rust_command_chain(rhs)
+                if cmd_bin is not None:
+                    self.rust_cmd_vars[lkey] = (cmd_bin, var_dash_c)
+            if ntype == "let_declaration":
+                decl_type = _node_text(node.child_by_field_name("type")).strip()
+                if decl_type in _RUST_NUMERIC_TYPES and ".parse(" in rhs_txt:
+                    self._add_unique(self.sanitizers, f"parse::<{decl_type}>()")
+                    self._assign(lkey, set())
+                    return
         rhs_taint = self._eval_expr(rhs)
         if is_aug and lkey:
             rhs_taint = self._lookup_var(lkey) | rhs_taint
@@ -2037,6 +2345,15 @@ class _TaintAnalyzer:
         if ntype == "match_expression" and self.lang == "rust":
             val_node = node.child_by_field_name("value")
             body = node.child_by_field_name("body")
+            if val_node is not None and val_node.type == "call_expression":
+                v_callee, v_recv, _, _ = _call_target_and_args(val_node, "rust")
+                if v_recv is not None and v_callee.rsplit(".", 1)[-1] in {
+                    "as_str",
+                    "as_ref",
+                    "to_string",
+                    "trim",
+                }:
+                    val_node = v_recv
             val_key = _normalize_var_key(val_node, "rust") if val_node else None
             body_txt = _node_text(body)
             if (
@@ -2049,6 +2366,10 @@ class _TaintAnalyzer:
             if body is not None:
                 for child in body.named_children:
                     self._walk_stmt(child)
+            return
+
+        if self.lang == "php" and ntype in _PHP_INCLUDE_NODE_TYPES:
+            self._eval_expr(node)
             return
 
         if ntype == "echo_statement" and self.lang == "php":
@@ -2093,6 +2414,10 @@ class _TaintAnalyzer:
         if ntype == "expression_statement":
             for child in node.named_children:
                 self._walk_stmt(child)
+            return
+
+        if self.lang == "rust" and ntype == "unary_expression":
+            self._eval_expr(node)
             return
 
         if ntype in {
@@ -2227,6 +2552,65 @@ def _collect_csharp_entry_params_and_attrs(root: Node, analyzer: _TaintAnalyzer)
         stack.extend(cur.named_children)
 
 
+def _collect_php_entry_params(root: Node, analyzer: _TaintAnalyzer) -> None:
+    """Track Laravel/ThinkPHP ``Request`` typed parameters."""
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.type in {"method_declaration", "function_definition"}:
+            params_node = cur.child_by_field_name("parameters")
+            if params_node is not None:
+                for pnode in params_node.named_children:
+                    if pnode.type != "simple_parameter":
+                        continue
+                    ptype = _node_text(pnode.child_by_field_name("type")).strip().rsplit("\\", 1)[-1]
+                    pname = _node_text(pnode.child_by_field_name("name")).strip()
+                    if pname and ptype == "Request":
+                        analyzer.php_request_vars.add(pname)
+            continue
+        stack.extend(cur.named_children)
+
+
+def _collect_rust_entry_params_and_attrs(root: Node, analyzer: _TaintAnalyzer) -> None:
+    """Seed Actix/Axum/Rocket extractor params (``Query``, ``Path``, ``Json``, ``Form``)."""
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "attribute_item":
+            attr_txt = _node_text(cur)
+            if _RUST_ROUTE_ATTR_RE.search(attr_txt):
+                analyzer._check_auth_text(attr_txt)
+            continue
+        if cur.type == "function_item":
+            params_node = cur.child_by_field_name("parameters")
+            if params_node is not None:
+                for pnode in params_node.named_children:
+                    if pnode.type != "parameter":
+                        continue
+                    type_node = pnode.child_by_field_name("type")
+                    type_base = re.sub(r"<.*$", "", _node_text(type_node)).strip()
+                    type_leaf = type_base.rsplit("::", 1)[-1].lstrip("&").strip()
+                    pat_node = pnode.child_by_field_name("pattern")
+                    if pat_node is None:
+                        continue
+                    pat_txt = _node_text(pat_node).strip()
+                    bound: list[str] = []
+                    if type_leaf in _RUST_EXTRACTOR_TYPES:
+                        bound = _extract_rust_extractor_bindings(pat_txt)
+                        if not bound:
+                            clean_pat = pat_txt.removeprefix("mut ").strip()
+                            if re.match(r"^[A-Za-z_]\w*$", clean_pat):
+                                bound = [clean_pat]
+                    else:
+                        bound = _extract_rust_extractor_bindings(pat_txt)
+                    for pname in bound:
+                        if pname and pname not in analyzer.env:
+                            analyzer.param_lookup[pname] = pname
+                            analyzer.env[pname] = {pname}
+            continue
+        stack.extend(cur.named_children)
+
+
 def analyze_function_taint(
     language: str,
     source: str,
@@ -2248,6 +2632,10 @@ def analyze_function_taint(
     )
     if lang == "csharp":
         _collect_csharp_entry_params_and_attrs(root, analyzer)
+    elif lang == "php":
+        _collect_php_entry_params(root, analyzer)
+    elif lang == "rust":
+        _collect_rust_entry_params_and_attrs(root, analyzer)
     # Inspect decorators/annotations preceding the body for auth guards.
     for child in root.named_children:
         if child.type in {"decorated_definition", "modifiers", "annotation", "marker_annotation"}:

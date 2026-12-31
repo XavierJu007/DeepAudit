@@ -204,6 +204,7 @@ _SINK_FAMILY_META: dict[str, tuple[str, str]] = {
     "xss": ("CWE-79", "high"),
     "xxe": ("CWE-611", "high"),
     "path_io": ("CWE-22", "high"),
+    "unsafe_mem": ("CWE-119", "high"),
 }
 
 _SAFE_SINK_LINE_RE = re.compile(
@@ -213,7 +214,8 @@ _SAFE_SINK_LINE_RE = re.compile(
 )
 _SAFE_SQL_LITERAL = r"""(?:'[^'{}]*'|"(?:[^"{}$]|\$(?![A-Za-z_{]))*")"""
 _SAFE_SQL_LINE_RE = re.compile(
-    rf"""\b(?:execute|executemany|query|raw|whereRaw|Raw|Query|Exec|QueryRow|SqlCommand|FromSqlRaw|ExecuteSqlRaw(?:Async)?)\s*\(\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
+    rf"""\b(?:execute|executemany|query|raw|whereRaw|Raw|select|Query|Exec|QueryRow|SqlCommand|FromSqlRaw|ExecuteSqlRaw(?:Async)?|sql_query)\s*\(\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
+    rf"""|\bmysqli_query\s*\([^,]+,\s*{_SAFE_SQL_LITERAL}\s*\)"""
     rf"""|\b(?:QueryContext|ExecContext|QueryRowContext)\s*\(\s*[\w.]+(?:\(\s*\))?\s*,\s*{_SAFE_SQL_LITERAL}\s*(?:,|\))"""
 )
 _JINJA_IMPORT_RE = re.compile(r"\b(?:from\s+jinja2\b|import\s+jinja2\b)")
@@ -384,7 +386,44 @@ _JVM_ASYNC_METHOD_REF_RE = re.compile(
 )
 _LARAVEL_ROUTE_RE = re.compile(r"\bRoute::(?:get|post|put|patch|delete|any|match)\s*\(([^;]+)")
 _LARAVEL_MW_RE = re.compile(r"->middleware\s*\(([^)]+)\)")
-_PHP_WEB_SOURCE_RE = re.compile(r"\$_(?:GET|POST|REQUEST|FILES)\b")
+_PHP_WEB_SOURCE_RE = re.compile(
+    r"(?:\$_(?:GET|POST|REQUEST|COOKIE|SERVER|FILES)\b"
+    r"|\$request->(?:input|query|get)\s*\("
+    r"|\binput\s*\()"
+)
+_PHP_CMD_SINK_RE = re.compile(r"\b(?:shell_exec|exec|system|passthru|proc_open|pcntl_exec)\s*\(")
+_PHP_SQL_SINK_RE = re.compile(
+    r"\b(?:DB|Db)::(?:select|raw|statement|unprepared)\s*\(|->whereRaw\s*\(|\bPDO::query\s*\("
+)
+_PHP_INCLUDE_SINK_RE = re.compile(
+    r"\b(?:include|require|include_once|require_once)\b(?:\s*\(|\s+)[^;\n]*\$"
+)
+_RUST_ROUTE_ATTR_RE = re.compile(
+    r"#\[\s*(?:(?:actix_web|rocket)::)?(?:get|post|put|patch|delete|head|options|route)\s*\(",
+    re.I,
+)
+_AXUM_ROUTE_CALL_RE = re.compile(r"\.route\s*\(")
+_AXUM_VERB_HANDLER_RE = re.compile(
+    r"\b(?:(?:axum::routing::)?(?:get|post|put|patch|delete|head|options|any))\s*\(\s*([A-Za-z_][\w:]*)\s*\)"
+)
+_RUST_CMD_CALL_RE = re.compile(r"\bCommand::new\s*\(\s*([^)]*)\)")
+_RUST_SHELL_BINS_RE = re.compile(
+    r"""^["'](?:/(?:usr/)?bin/)?(?:sh|bash|zsh|dash|ksh|cmd(?:\.exe)?|powershell(?:\.exe)?)["']$"""
+)
+_RUST_SQL_SINK_RE = re.compile(r"\bdiesel::sql_query\s*\(")
+_RUST_SSRF_DIRECT_RE = re.compile(r"\breqwest::(?:blocking::)?get\s*\(")
+_RUST_CLIENT_GET_RE = re.compile(r"\b([A-Za-z_][\w:()]*)\s*\.\s*get\s*\(\s*([^)]*)\)")
+_RUST_NON_HTTP_GET_RECVS = frozenset(
+    {"map", "headers", "params", "query", "cache", "env", "args", "state", "form", "data", "config"}
+)
+_RUST_FS_SINK_RE = re.compile(
+    r"\b(?:std::)?fs::(?:read|read_to_string|write|File::open)\s*\(|\bFile::open\s*\("
+)
+_RUST_UNSAFE_MEM_RE = re.compile(
+    r"\b(?:std::mem::)?transmute\s*\(|\b(?:std::slice::)?from_raw_parts(?:_mut)?\s*\("
+)
+_RUST_RAW_PTR_DEREF_RE = re.compile(r"(?<![A-Za-z0-9_&*])\*[A-Za-z_]\w*\b")
+_RUST_RAW_PTR_TYPE_RE = re.compile(r":\s*\*(?:const|mut)\b|\bas\s*\*(?:const|mut)\b")
 _SKIP_JS_CB_CALLEES = frozenset(
     {
         "then",
@@ -672,11 +711,16 @@ def _extract_param_names(signature: str, language: str) -> list[str]:
         cleaned = re.sub(r"@[A-Za-z_]\w*\s*\([^)]*\)", "", signature)
         if language == "csharp":
             cleaned = _CS_ATTR_STRIP_RE.sub("", cleaned)
-        match = re.search(r"\(([^)]*)\)", cleaned)
+        match = re.search(r"\((.*)\)", cleaned, re.S)
     if not match:
         return []
     params: list[str] = []
-    for raw in match.group(1).split(","):
+    raw_items = (
+        _split_top_level_commas(match.group(1))
+        if language == "rust"
+        else match.group(1).split(",")
+    )
+    for raw in raw_items:
         token = raw.strip()
         if not token or token in {"*", "/", "void", "..."}:
             continue
@@ -686,6 +730,23 @@ def _extract_param_names(signature: str, language: str) -> list[str]:
         if language == "go":
             parts = token.split()
             name = parts[0] if parts else ""
+        elif language == "rust":
+            lhs = re.split(r"(?<!:):(?!:)", token, maxsplit=1)[0].strip()
+            ext_m = re.match(
+                r"^(?:[A-Za-z_]\w*::)*(?:Query|Path|Json|Form)\s*\((.*)\)\s*$",
+                lhs,
+                re.S,
+            )
+            if ext_m:
+                inner = ext_m.group(1).strip()
+                if inner.startswith("(") and inner.endswith(")"):
+                    inner = inner[1:-1]
+                for sub in _split_top_level_commas(inner):
+                    ident = sub.strip().removeprefix("mut ").strip()
+                    if re.match(r"^[A-Za-z_]\w*$", ident):
+                        params.append(ident)
+                continue
+            name = lhs.lstrip("*&").split()[-1] if lhs else ""
         else:
             name = token.split(":", 1)[0].strip()
             name = name.lstrip("*&").split()[-1] if name else ""
@@ -1880,6 +1941,34 @@ class CallSupergraph:
                         if m := _RUST_STRUCT_FIELD_RE.match(bline):
                             fname, raw_t = m.groups()
                             record_field(cid, fname, _strip_rust_type(raw_t))
+                for sid in sids:
+                    sym = self.symbols[sid]
+                    if sym.kind in {"function", "method"}:
+                        dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + "\n".join(
+                            lines[max(0, sym.line_start - 4) : max(0, sym.line_start - 1)]
+                        )
+                        if _RUST_ROUTE_ATTR_RE.search(dec_blob):
+                            sym.is_entrypoint = True
+                for rm in _AXUM_ROUTE_CALL_RE.finditer(source):
+                    lineno = source.count("\n", 0, rm.start()) + 1
+                    args_text = _extract_balanced_call_args(source, rm.end() - 1)
+                    encl = self._enclosing_symbol(rel, lineno)
+                    for hm in _AXUM_VERB_HANDLER_RE.finditer(args_text):
+                        handler_ref = hm.group(1)
+                        dst_id = self._resolve_rust_handler_ref(rel, handler_ref)
+                        if dst_id is not None:
+                            self.symbols[dst_id].is_entrypoint = True
+                            if encl is not None and encl.symbol_id != dst_id:
+                                self._add_edge(
+                                    SupergraphEdge(
+                                        src_id=encl.symbol_id,
+                                        dst_id=dst_id,
+                                        edge_kind="direct",
+                                        line=lineno,
+                                        confidence=0.92,
+                                        detail=f"axum_route:{handler_ref}",
+                                    )
+                                )
 
             # Link file-level middleware to routes in same file.
             if mw_by_file.get(rel):
@@ -2258,6 +2347,20 @@ class CallSupergraph:
             if not qualifier:
                 continue
             caller = self.symbols[caller_id]
+            if caller.language == "rust":
+                rust_dst = self._resolve_rust_module_target(caller_file, qualifier, callee_name)
+                if rust_dst is not None and rust_dst != caller_id:
+                    self._add_edge(
+                        SupergraphEdge(
+                            src_id=caller_id,
+                            dst_id=rust_dst,
+                            edge_kind="direct",
+                            line=line,
+                            confidence=0.94,
+                            detail=f"rust_mod:{qualifier}::{callee_name}",
+                        )
+                    )
+                    continue
             _field_name, inferred_types = infer_qualifier_types(caller_id, caller_file, qualifier)
             if inferred_types:
                 self._link_member_call(
@@ -2292,6 +2395,67 @@ class CallSupergraph:
         apply_python_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
         apply_java_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
         apply_cross_service_bridges(self, file_lines=file_lines, syms_by_file=syms_by_file)
+
+    def _resolve_rust_module_target(
+        self, from_file: str, qualifier: str, callee_name: str
+    ) -> str | None:
+        raw_parts = [p.strip() for p in qualifier.split("::") if p.strip()]
+        if not raw_parts:
+            return None
+        from_dir = posixpath.dirname(from_file)
+        candidates: list[str] = []
+        if raw_parts[0] == "crate":
+            rel_parts = raw_parts[1:]
+            bases = [posixpath.join("src", *rel_parts), posixpath.join(*rel_parts)]
+        elif raw_parts[0] == "self":
+            rel_parts = raw_parts[1:]
+            bases = [posixpath.join(from_dir, *rel_parts)] if rel_parts else [from_file]
+        elif raw_parts[0] == "super":
+            base_dir = from_dir
+            idx = 0
+            while idx < len(raw_parts) and raw_parts[idx] == "super":
+                base_dir = posixpath.dirname(base_dir)
+                idx += 1
+            bases = [posixpath.join(base_dir, *raw_parts[idx:])]
+        else:
+            bases = [
+                posixpath.join("src", *raw_parts),
+                posixpath.join(*raw_parts),
+                posixpath.join(from_dir, *raw_parts),
+            ]
+        for base in bases:
+            norm = posixpath.normpath(base)
+            if norm.endswith(".rs"):
+                candidates.append(norm)
+            else:
+                candidates.extend([f"{norm}.rs", posixpath.join(norm, "mod.rs")])
+        matched_files = [
+            f for f in dict.fromkeys(candidates) if f in self.by_file
+        ]
+        if not matched_files:
+            suffix_parts = [p for p in raw_parts if p not in {"crate", "self", "super"}]
+            if suffix_parts:
+                tail = "/".join(suffix_parts)
+                suffixes = (f"/{tail}.rs", f"/{tail}/mod.rs")
+                matched_files = [
+                    rel
+                    for rel in self.by_file
+                    if rel.endswith(".rs")
+                    and (rel in {f"{tail}.rs", f"{tail}/mod.rs"} or rel.endswith(suffixes))
+                ]
+        if len(matched_files) != 1:
+            return None
+        for sid in self.by_file[matched_files[0]]:
+            sym = self.symbols[sid]
+            if sym.name == callee_name and sym.kind in {"function", "method"}:
+                return sid
+        return None
+
+    def _resolve_rust_handler_ref(self, from_file: str, handler_ref: str) -> str | None:
+        if "::" in handler_ref:
+            qual, name = handler_ref.rsplit("::", 1)
+            return self._resolve_rust_module_target(from_file, qual, name)
+        return self._find_preferred_symbol(from_file, handler_ref)
 
     def _find_preferred_symbol(self, from_file: str, name: str) -> str | None:
         cands = self.by_name.get(name, ())
@@ -2504,6 +2668,7 @@ class CallSupergraph:
         seen: set[tuple[str, int, str]] = set()
         has_jinja_by_file: dict[str, bool] = {}
         cs_file_traits: dict[str, tuple[bool, bool]] = {}
+        rs_has_reqwest_by_file: dict[str, bool] = {}
         for sym in self.symbols.values():
             if sym.kind not in {"function", "method", "route"} or TEST_PATH.search(sym.file_path):
                 continue
@@ -2522,14 +2687,36 @@ class CallSupergraph:
                     "BinaryFormatter" in ftext,
                 )
             cs_has_httpclient, cs_has_binfmt = cs_file_traits.get(sym.file_path, (False, False))
+            if sym.language == "rust" and sym.file_path not in rs_has_reqwest_by_file:
+                rs_has_reqwest_by_file[sym.file_path] = "reqwest" in "\n".join(lines)
+            rs_has_reqwest = rs_has_reqwest_by_file.get(sym.file_path, False)
             start_idx = max(0, sym.line_start - 1)
             end_idx = min(len(lines), sym.line_end)
-            sym_body_text = "\n".join(lines[start_idx:end_idx]) if sym.language == "csharp" else ""
+            sym_body_text = (
+                "\n".join(lines[start_idx:end_idx]) if sym.language in {"csharp", "rust"} else ""
+            )
             sym_has_xmldoc = sym.language == "csharp" and "XmlDocument" in sym_body_text
+            rust_unsafe_depth = 0
             for lineno in range(start_idx + 1, end_idx + 1):
                 line_text = lines[lineno - 1]
                 stripped = line_text.strip()
-                if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                if sym.language == "rust":
+                    if rust_unsafe_depth == 0 and re.search(r"\bunsafe\s*\{", line_text):
+                        rust_unsafe_depth = max(0, line_text.count("{") - line_text.count("}"))
+                        in_rust_unsafe = True
+                    elif rust_unsafe_depth > 0:
+                        in_rust_unsafe = True
+                        rust_unsafe_depth = max(
+                            0, rust_unsafe_depth + line_text.count("{") - line_text.count("}")
+                        )
+                    else:
+                        in_rust_unsafe = False
+                else:
+                    in_rust_unsafe = False
+                if not stripped or stripped.startswith(("#", "//", "/*")) or (
+                    stripped.startswith("*")
+                    and not (in_rust_unsafe and _RUST_RAW_PTR_DEREF_RE.match(stripped))
+                ):
                     continue
                 if _SAFE_SINK_LINE_RE.search(line_text):
                     continue
@@ -2541,6 +2728,50 @@ class CallSupergraph:
                 if file_has_jinja and _JINJA_BARE_TEMPLATE_RE.search(line_text):
                     if "ssti" not in matched_families:
                         matched_families.append("ssti")
+                if sym.language == "php":
+                    if _PHP_CMD_SINK_RE.search(line_text):
+                        if "cmd_exec" not in matched_families:
+                            matched_families.append("cmd_exec")
+                        if "code_eval" in matched_families and "eval(" not in line_text.replace(" ", ""):
+                            matched_families.remove("code_eval")
+                    if _PHP_SQL_SINK_RE.search(line_text) and "sql_exec" not in matched_families:
+                        matched_families.append("sql_exec")
+                    if _PHP_INCLUDE_SINK_RE.search(line_text) and "path_io" not in matched_families:
+                        matched_families.append("path_io")
+                if sym.language == "rust":
+                    if cmd_m := _RUST_CMD_CALL_RE.search(line_text):
+                        arg0 = cmd_m.group(1).split(",", 1)[0].strip()
+                        is_const_non_shell = bool(
+                            re.match(r"""^["'][^"']+["']$""", arg0)
+                        ) and not _RUST_SHELL_BINS_RE.match(arg0)
+                        if not is_const_non_shell and "cmd_exec" not in matched_families:
+                            matched_families.append("cmd_exec")
+                    if _RUST_SQL_SINK_RE.search(line_text) and "sql_exec" not in matched_families:
+                        matched_families.append("sql_exec")
+                    if _RUST_SSRF_DIRECT_RE.search(line_text) and "ssrf" not in matched_families:
+                        matched_families.append("ssrf")
+                    elif rs_has_reqwest and "ssrf" not in matched_families:
+                        for gm in _RUST_CLIENT_GET_RE.finditer(line_text):
+                            recv_tok = gm.group(1).rsplit("::", 1)[-1].lower()
+                            arg0 = gm.group(2).strip()
+                            if (
+                                recv_tok not in _RUST_NON_HTTP_GET_RECVS
+                                and not re.match(r"""^["']https?://[^"']+["']$""", arg0)
+                                and ("client" in recv_tok or "reqwest" in gm.group(1).lower())
+                            ):
+                                matched_families.append("ssrf")
+                                break
+                    if _RUST_FS_SINK_RE.search(line_text) and "path_io" not in matched_families:
+                        matched_families.append("path_io")
+                    if (
+                        _RUST_UNSAFE_MEM_RE.search(line_text)
+                        or (
+                            in_rust_unsafe
+                            and not _RUST_RAW_PTR_TYPE_RE.search(line_text)
+                            and _RUST_RAW_PTR_DEREF_RE.search(line_text)
+                        )
+                    ) and "unsafe_mem" not in matched_families:
+                        matched_families.append("unsafe_mem")
                 if sym.language == "csharp":
                     if (
                         cs_has_httpclient
