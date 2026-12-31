@@ -5,6 +5,7 @@
 	"scripts": {
 		"dev": "vite",
 		"build": "vite build",
+		"check:dist-cycles": "node scripts/check_dist_cycles.mjs",
 		"preview": "vite preview --strictPort --port 5173",
 		"lint": "tsgo -p tsconfig.check.json; biome lint --only=correctness/noUndeclaredDependencies; ast-grep scan",
 		"lint:fix": "biome check --apply .",

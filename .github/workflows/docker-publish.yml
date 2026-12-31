@@ -2,6 +2,9 @@ name: Docker Publish
 
 # 只构建并推送 Docker 镜像，不创建 Release 或 Tag
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -30,6 +33,11 @@ jobs:
     name: 构建并推送镜像
     runs-on: ubuntu-latest
     outputs:
+      owner: ${{ steps.meta.outputs.owner }}
+      tag: ${{ steps.meta.outputs.tag }}
+      build_frontend: ${{ steps.meta.outputs.build_frontend }}
+      build_backend: ${{ steps.meta.outputs.build_backend }}
+      build_sandbox: ${{ steps.meta.outputs.build_sandbox }}
       sandbox_digest: ${{ steps.sandbox.outputs.digest }}
 
     permissions:
@@ -37,32 +45,68 @@ jobs:
       packages: write
 
     steps:
+      - name: 解析镜像元数据
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUILD_FRONTEND: ${{ inputs.build_frontend }}
+          INPUT_BUILD_BACKEND: ${{ inputs.build_backend }}
+          INPUT_BUILD_SANDBOX: ${{ inputs.build_sandbox }}
+        run: |
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-latest}"
+            BUILD_FRONTEND="${INPUT_BUILD_FRONTEND:-true}"
+            BUILD_BACKEND="${INPUT_BUILD_BACKEND:-true}"
+            BUILD_SANDBOX="${INPUT_BUILD_SANDBOX:-true}"
+          else
+            TAG="$REF_NAME"
+            BUILD_FRONTEND="true"
+            BUILD_BACKEND="true"
+            BUILD_SANDBOX="true"
+          fi
+          {
+            echo "owner=$OWNER"
+            echo "tag=$TAG"
+            echo "build_frontend=$BUILD_FRONTEND"
+            echo "build_backend=$BUILD_BACKEND"
+            echo "build_sandbox=$BUILD_SANDBOX"
+          } >> "$GITHUB_OUTPUT"
+
       - name: 检出代码
         uses: actions/checkout@v4
 
       - name: 设置 Node.js
-        if: ${{ github.event.inputs.build_frontend == 'true' }}
+        if: ${{ steps.meta.outputs.build_frontend == 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
       - name: 安装 pnpm
-        if: ${{ github.event.inputs.build_frontend == 'true' }}
+        if: ${{ steps.meta.outputs.build_frontend == 'true' }}
         uses: pnpm/action-setup@v4
         with:
           version: 9
 
       - name: 安装前端依赖
-        if: ${{ github.event.inputs.build_frontend == 'true' }}
+        if: ${{ steps.meta.outputs.build_frontend == 'true' }}
         working-directory: ./frontend
         run: pnpm install --frozen-lockfile
 
       - name: 构建前端项目
-        if: ${{ github.event.inputs.build_frontend == 'true' }}
+        if: ${{ steps.meta.outputs.build_frontend == 'true' }}
         working-directory: ./frontend
         run: pnpm build
         env:
           VITE_USE_LOCAL_DB: 'true'
+
+      - name: 校验前端产物无循环依赖与阻塞字体
+        if: ${{ steps.meta.outputs.build_frontend == 'true' }}
+        working-directory: ./frontend
+        run: pnpm run check:dist-cycles
 
       - name: 登录到 GitHub Container Registry
         uses: docker/login-action@v3
@@ -78,7 +122,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: 构建并推送前端 Docker 镜像
-        if: ${{ github.event.inputs.build_frontend == 'true' }}
+        if: ${{ steps.meta.outputs.build_frontend == 'true' }}
         uses: docker/build-push-action@v5
         with:
           context: ./frontend
@@ -86,12 +130,12 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/deepaudit-frontend:${{ github.event.inputs.tag }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/deepaudit-frontend:${{ steps.meta.outputs.tag }}
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
 
       - name: 构建并推送后端 Docker 镜像
-        if: ${{ github.event.inputs.build_backend == 'true' }}
+        if: ${{ steps.meta.outputs.build_backend == 'true' }}
         uses: docker/build-push-action@v5
         with:
           context: ./backend
@@ -99,13 +143,13 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/deepaudit-backend:${{ github.event.inputs.tag }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/deepaudit-backend:${{ steps.meta.outputs.tag }}
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
 
       - name: 构建并推送沙箱 Docker 镜像
         id: sandbox
-        if: ${{ github.event.inputs.build_sandbox == 'true' }}
+        if: ${{ steps.meta.outputs.build_sandbox == 'true' }}
         uses: docker/build-push-action@v5
         with:
           context: ./docker/sandbox
@@ -113,31 +157,37 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/deepaudit-sandbox:${{ github.event.inputs.tag }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/deepaudit-sandbox:${{ steps.meta.outputs.tag }}
           cache-from: type=gha,scope=sandbox
           cache-to: type=gha,mode=max,scope=sandbox
 
       - name: 输出镜像信息
+        env:
+          OWNER: ${{ steps.meta.outputs.owner }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_FRONTEND: ${{ steps.meta.outputs.build_frontend }}
+          BUILD_BACKEND: ${{ steps.meta.outputs.build_backend }}
+          BUILD_SANDBOX: ${{ steps.meta.outputs.build_sandbox }}
         run: |
-          echo "## 镜像已推送到 GHCR" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ "${{ github.event.inputs.build_frontend }}" == "true" ]; then
-            echo "- \`ghcr.io/${{ github.repository_owner }}/deepaudit-frontend:${{ github.event.inputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "## 镜像已推送到 GHCR" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$BUILD_FRONTEND" = "true" ]; then
+            echo "- \`ghcr.io/${OWNER}/deepaudit-frontend:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "${{ github.event.inputs.build_backend }}" == "true" ]; then
-            echo "- \`ghcr.io/${{ github.repository_owner }}/deepaudit-backend:${{ github.event.inputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          if [ "$BUILD_BACKEND" = "true" ]; then
+            echo "- \`ghcr.io/${OWNER}/deepaudit-backend:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "${{ github.event.inputs.build_sandbox }}" == "true" ]; then
-            echo "- \`ghcr.io/${{ github.repository_owner }}/deepaudit-sandbox:${{ github.event.inputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          if [ "$BUILD_SANDBOX" = "true" ]; then
+            echo "- \`ghcr.io/${OWNER}/deepaudit-sandbox:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   sandbox-extensions:
     needs: build-and-push
-    if: inputs.build_sandbox
+    if: ${{ needs.build-and-push.outputs.build_sandbox == 'true' }}
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/sandbox-extensions.yml
     with:
       base_digest: ${{ needs.build-and-push.outputs.sandbox_digest }}
-      tag: ${{ inputs.tag }}
+      tag: ${{ needs.build-and-push.outputs.tag }}

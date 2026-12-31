@@ -106,3 +106,6 @@ jobs:
 
       - name: Build frontend
         run: pnpm build
+
+      - name: Check dist chunks for circular imports and external fonts
+        run: pnpm run check:dist-cycles

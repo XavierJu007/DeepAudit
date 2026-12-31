@@ -21,53 +21,7 @@ export default defineConfig({
     },
   },
   build: {
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          const marker = "node_modules/";
-          const lastIdx = id.lastIndexOf(marker);
-          if (lastIdx === -1) return undefined;
-          const pkgPath = id.slice(lastIdx + marker.length);
-          const pkgName = pkgPath.startsWith("@")
-            ? pkgPath.split("/").slice(0, 2).join("/")
-            : pkgPath.split("/")[0];
-
-          if (
-            pkgName === "react" ||
-            pkgName === "react-dom" ||
-            pkgName === "react-router" ||
-            pkgName === "react-router-dom" ||
-            pkgName === "scheduler"
-          ) {
-            return "vendor-react";
-          }
-          if (
-            pkgName === "recharts" ||
-            pkgName.startsWith("d3-") ||
-            pkgName === "victory-vendor"
-          ) {
-            return "vendor-charts";
-          }
-          if (pkgName.startsWith("@radix-ui/")) {
-            return "vendor-radix";
-          }
-          if (pkgName === "lucide-react") {
-            return "vendor-icons";
-          }
-          if (pkgName === "i18next" || pkgName === "react-i18next") {
-            return "vendor-i18n";
-          }
-          if (
-            pkgName === "clsx" ||
-            pkgName === "tailwind-merge" ||
-            pkgName === "sonner"
-          ) {
-            return "utils";
-          }
-          return undefined;
-        },
-      },
-    },
+    // Let Rollup auto-split chunks so CJS helpers and React-dependent packages never form circular ESM cycles.
     chunkSizeWarningLimit: 1000,
     sourcemap: false,
     minify: 'terser',

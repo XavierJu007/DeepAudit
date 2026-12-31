@@ -33,17 +33,87 @@
       } catch (e) {}
     })();
   </script>
-
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap"
-    rel="stylesheet"
-  />
 </head>
 
 <body>
   <div id="root"></div>
+  <script>
+    (function () {
+      var shown = false;
+      function showBootFallback(rawMessage) {
+        var root = document.getElementById("root");
+        if (shown || !root || root.childNodes.length > 0) return;
+        shown = true;
+        var isLight = document.documentElement.getAttribute("data-theme") === "daylight";
+        var msg = String(rawMessage || "Unknown startup error").slice(0, 400);
+
+        var wrap = document.createElement("div");
+        wrap.setAttribute("role", "alert");
+        wrap.style.cssText =
+          "min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;" +
+          "font-family:system-ui,-apple-system,sans-serif;" +
+          "color:" + (isLight ? "#141413" : "#f5eee2") + ";";
+
+        var card = document.createElement("div");
+        card.style.cssText =
+          "max-width:520px;width:100%;padding:24px;border-radius:10px;border:1px solid " +
+          (isLight ? "#e0d9ce" : "#3a3128") + ";background:" +
+          (isLight ? "#ffffff" : "#161310") + ";box-shadow:0 16px 40px rgba(0,0,0,0.35);";
+
+        var title = document.createElement("h1");
+        title.textContent = "ShadowLens 启动失败 / Failed to load UI";
+        title.style.cssText = "margin:0 0 10px;font-size:18px;font-weight:600;";
+
+        var hint = document.createElement("p");
+        hint.textContent = "前端资源初始化异常，请尝试刷新页面或清理浏览器缓存后重试。若持续出现，请查看浏览器控制台报错信息。";
+        hint.style.cssText =
+          "margin:0 0 14px;font-size:13px;line-height:1.5;color:" +
+          (isLight ? "#5f5b52" : "#b8aa95") + ";";
+
+        var detail = document.createElement("pre");
+        detail.textContent = msg;
+        detail.style.cssText =
+          "margin:0 0 18px;padding:12px;border-radius:6px;overflow:auto;max-height:140px;" +
+          "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;white-space:pre-wrap;" +
+          "background:" + (isLight ? "#f4f1ea" : "#0e0c0a") + ";border:1px solid " +
+          (isLight ? "#e0d9ce" : "#2b241d") + ";";
+
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "重新加载 / Reload";
+        btn.style.cssText =
+          "padding:8px 16px;border-radius:6px;border:none;cursor:pointer;font-size:13px;font-weight:600;" +
+          "background:" + (isLight ? "#b85d3d" : "#f8761f") + ";color:" +
+          (isLight ? "#ffffff" : "#1a110b") + ";";
+        btn.onclick = function () { window.location.reload(); };
+
+        card.appendChild(title);
+        card.appendChild(hint);
+        card.appendChild(detail);
+        card.appendChild(btn);
+        wrap.appendChild(card);
+        root.appendChild(wrap);
+      }
+
+      window.addEventListener("error", function (event) {
+        var target = event && event.target;
+        if (target && target !== window) {
+          if (target.tagName === "SCRIPT") {
+            showBootFallback("Failed to load script: " + (target.src || "module script"));
+          }
+          return;
+        }
+        var err = event && event.error;
+        showBootFallback((event && event.message) || (err && err.message) || "Runtime error");
+      }, true);
+
+      window.addEventListener("unhandledrejection", function (event) {
+        var reason = event && event.reason;
+        var msg = reason && (reason.message || reason.stack) ? (reason.message || reason.stack) : reason;
+        showBootFallback(msg || "Unhandled promise rejection");
+      });
+    })();
+  </script>
   <script type="module" src="/src/app/main.tsx"></script>
 </body>
 

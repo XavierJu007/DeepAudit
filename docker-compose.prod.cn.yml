@@ -2,7 +2,7 @@
 # DeepAudit v4.0.5 生产环境一键部署配置（国内加速版）
 # =============================================
 # 使用南京大学镜像站加速拉取 GHCR 镜像
-# 部署命令: curl -fsSL https://raw.githubusercontent.com/lintsinghua/DeepAudit/master/docker-compose.prod.cn.yml | docker compose -f - up -d
+# 部署命令: curl -fsSL https://raw.githubusercontent.com/XavierJu007/DeepAudit/master/docker-compose.prod.cn.yml | docker compose -f - up -d
 # 镜像加速说明：
 # - 原始地址：ghcr.io
 # - 加速地址：ghcr.nju.edu.cn（南京大学开源镜像站）
@@ -42,7 +42,7 @@ services:
       - deepaudit-network
 
   backend:
-    image: ghcr.nju.edu.cn/lintsinghua/deepaudit-backend:latest
+    image: ghcr.nju.edu.cn/${SHADOWLENS_IMAGE_OWNER:-xavierju007}/deepaudit-backend:latest
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -57,7 +57,7 @@ services:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - AGENT_ENABLED=true
       - SANDBOX_ENABLED=true
-      - SANDBOX_IMAGE=ghcr.nju.edu.cn/lintsinghua/deepaudit-sandbox:latest
+      - SANDBOX_IMAGE=ghcr.nju.edu.cn/${SHADOWLENS_IMAGE_OWNER:-xavierju007}/deepaudit-sandbox:latest
       - SECRET_KEY=${SECRET_KEY:?Set a persistent SECRET_KEY for this deployment}
       - BOOTSTRAP_ADMIN_EMAIL
       - BOOTSTRAP_ADMIN_PASSWORD
@@ -106,7 +106,7 @@ services:
 
   # 数据库迁移服务 - 在后端启动前自动执行
   db-migrate:
-    image: ghcr.nju.edu.cn/lintsinghua/deepaudit-backend:latest
+    image: ghcr.nju.edu.cn/${SHADOWLENS_IMAGE_OWNER:-xavierju007}/deepaudit-backend:latest
     restart: "no"
     environment:
       - SECRET_KEY=${SECRET_KEY:?Set a persistent SECRET_KEY for this deployment}
@@ -119,7 +119,7 @@ services:
       - deepaudit-network
 
   frontend:
-    image: ghcr.nju.edu.cn/lintsinghua/deepaudit-frontend:latest
+    image: ghcr.nju.edu.cn/${SHADOWLENS_IMAGE_OWNER:-xavierju007}/deepaudit-frontend:latest
     restart: unless-stopped
     ports:
       - "3000:80"
@@ -137,7 +137,7 @@ services:
 
   # 预拉取沙箱镜像（后端会按需调用）
   sandbox-pull:
-    image: ghcr.nju.edu.cn/lintsinghua/deepaudit-sandbox:latest
+    image: ghcr.nju.edu.cn/${SHADOWLENS_IMAGE_OWNER:-xavierju007}/deepaudit-sandbox:latest
     restart: "no"
     command: echo "Sandbox image ready"
 
