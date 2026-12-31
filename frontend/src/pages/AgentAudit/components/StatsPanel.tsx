@@ -1,10 +1,33 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowRight, Check, Clock3, Coins, GitCommitHorizontal, Layers3, ListChecks, ShieldCheck } from "lucide-react";
+import { ArrowRight, Check, Clock3, Coins, Filter, GitCommitHorizontal, Layers3, ListChecks, Radio, ShieldCheck } from "lucide-react";
 import type { AgentFinding, AgentTask } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { auditTokens, elapsedTime, findingGroup, isV2Task, percent, phases } from "../workbench";
 import { isTaskRunning } from "../utils";
+
+interface SharedLiveAppStatus {
+  status: string;
+  framework?: string;
+  entrypoint?: string;
+  routes_hint?: string[];
+  error?: string;
+}
+
+function parseSharedLiveApp(raw: unknown): SharedLiveAppStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.status !== "string" || !rec.status.trim()) return null;
+  return {
+    status: rec.status.trim().toLowerCase(),
+    framework: typeof rec.framework === "string" && rec.framework.trim() ? rec.framework.trim() : undefined,
+    entrypoint: typeof rec.entrypoint === "string" && rec.entrypoint.trim() ? rec.entrypoint.trim() : undefined,
+    routes_hint: Array.isArray(rec.routes_hint)
+      ? rec.routes_hint.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+      : undefined,
+    error: typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : undefined,
+  };
+}
 
 function Metric({ label, icon, children, foot, value }: {
   label: string; icon: ReactNode; children: ReactNode; foot?: ReactNode; value?: number | null;
@@ -51,6 +74,16 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
     if (typeof task.provenance.masking_enabled === "boolean") provenanceItems.push(task.provenance.masking_enabled ? "masked" : "unmasked");
   }
   const hasProvenance = Boolean(task.commit_sha || task.diff_base || provenanceItems.length);
+  const stageTelemetry = task.repo_stats?.stage_telemetry ?? null;
+  const criticFunnel = stageTelemetry?.critic_funnel ?? null;
+  const verifierBreakdown = stageTelemetry?.verification_breakdown ?? null;
+  const sharedLiveApp = parseSharedLiveApp(task.repo_stats?.shared_live_app);
+  const liveAppStyle =
+    sharedLiveApp?.status === "ready"
+      ? { dot: "bg-success", text: "text-success", labelKey: "agent:sharedLiveAppReady" }
+      : sharedLiveApp?.status === "unavailable"
+        ? { dot: "bg-severity-critical", text: "text-severity-critical", labelKey: "agent:sharedLiveAppUnavailable" }
+        : { dot: "bg-muted-foreground/60", text: "text-muted-foreground", labelKey: "agent:sharedLiveAppNotDetected" };
   return <section aria-label={translate("common:auditProgress")} className="custom-scrollbar shrink-0 divide-y divide-border/50 bg-card px-3.5 py-1.5 leading-tight lg:max-h-[54%] lg:overflow-y-auto">
     <div className="flex items-center gap-2.5 pb-2">
       <div role="progressbar" aria-label={translate("agent:taskProgress")} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} className="relative grid size-11 shrink-0 place-items-center">
@@ -112,6 +145,100 @@ export function StatsPanel({ task, findings, onFindings }: { task: AgentTask; fi
             {(task.commit_sha || task.diff_base) && <span aria-hidden="true" className="mr-2 text-muted-foreground">·</span>}
             {provenanceItems.join(" · ")}
           </span>
+        )}
+      </div>
+    )}
+    {(criticFunnel || verifierBreakdown) && (
+      <div data-stage-telemetry-funnel="" className="space-y-1.5 py-2 text-[10px]">
+        <div className="flex items-center gap-1.5 font-semibold text-foreground">
+          <Filter className="size-2.5 text-primary" />
+          <span>{translate("agent:stageTelemetryHeading")}</span>
+        </div>
+        {criticFunnel && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums text-muted-foreground">
+            <span className="text-foreground">
+              {translate("agent:stageTelemetryCandidates")} {criticFunnel.candidates}
+            </span>
+            <span aria-hidden="true">→</span>
+            <span>
+              {translate("agent:stageTelemetryHardGate")} {criticFunnel.hard_gate_passed}
+            </span>
+            <span aria-hidden="true">→</span>
+            <span className="text-success">
+              {translate("agent:stageTelemetryAccepted")} {criticFunnel.accepted}
+            </span>
+            <span className="text-warning">
+              {translate("agent:stageTelemetryDowngraded")} {criticFunnel.downgraded}
+            </span>
+            <span className="text-brand-secondary">
+              {translate("agent:stageTelemetryRejected")} {criticFunnel.rejected_fp}
+            </span>
+            {criticFunnel.arbitrated > 0 && (
+              <span>
+                {translate("agent:stageTelemetryArbitrated")} {criticFunnel.arbitrated}
+              </span>
+            )}
+          </div>
+        )}
+        {verifierBreakdown && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums text-muted-foreground">
+            <span className="font-sans text-[10px] text-muted-foreground/80">
+              {translate("agent:stageTelemetryVerifierLabel")}:
+            </span>
+            {typeof verifierBreakdown.tier_a_live_verified === "number" && (
+              <span className="text-success">
+                {translate("agent:stageTelemetryTierLive")} {verifierBreakdown.tier_a_live_verified}
+              </span>
+            )}
+            <span>
+              {translate("agent:stageTelemetryTierPoc")} {verifierBreakdown.tier_a_poc}
+            </span>
+            <span>
+              {translate("agent:stageTelemetryTierScript")} {verifierBreakdown.tier_b_script}
+            </span>
+            <span>
+              {translate("agent:stageTelemetryTierStatic")} {verifierBreakdown.tier_c_static}
+            </span>
+            {typeof verifierBreakdown.unreproducible === "number" && verifierBreakdown.unreproducible > 0 && (
+              <span className="text-severity-critical">
+                {translate("agent:stageTelemetryTierUnrepro")} {verifierBreakdown.unreproducible}
+              </span>
+            )}
+            <span>
+              {translate("agent:stageTelemetryTierUnverified")} {verifierBreakdown.unverified}
+            </span>
+          </div>
+        )}
+      </div>
+    )}
+    {sharedLiveApp && (
+      <div data-shared-live-app="" className="space-y-1 py-2 text-[10px]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+            <Radio className="size-2.5 text-primary" />
+            {translate("agent:sharedLiveAppHeading")}
+          </span>
+          <span
+            data-shared-live-app-status={sharedLiveApp.status}
+            className={cn("inline-flex items-center gap-1 font-mono font-medium", liveAppStyle.text)}
+          >
+            <span aria-hidden="true" className={cn("size-1.5 rounded-full", liveAppStyle.dot)} />
+            {translate(liveAppStyle.labelKey)}
+          </span>
+        </div>
+        {(sharedLiveApp.framework || sharedLiveApp.entrypoint || (sharedLiveApp.routes_hint?.length ?? 0) > 0) && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-muted-foreground">
+            {sharedLiveApp.framework && <span className="text-foreground">{sharedLiveApp.framework}</span>}
+            {sharedLiveApp.entrypoint && <span className="break-all">{sharedLiveApp.entrypoint}</span>}
+            {sharedLiveApp.routes_hint && sharedLiveApp.routes_hint.length > 0 && (
+              <span className="tabular-nums">
+                {translate("agent:sharedLiveAppRoutes", { count: sharedLiveApp.routes_hint.length })}
+              </span>
+            )}
+          </div>
+        )}
+        {sharedLiveApp.status === "unavailable" && sharedLiveApp.error && (
+          <p className="break-words font-mono text-severity-critical/90">{sharedLiveApp.error}</p>
         )}
       </div>
     )}

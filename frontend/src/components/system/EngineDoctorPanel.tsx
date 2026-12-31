@@ -6,8 +6,10 @@ import {
   Check,
   Container,
   Copy,
+  Cpu,
   Database,
   Download,
+  Globe,
   HardDrive,
   Lightbulb,
   Puzzle,
@@ -33,7 +35,8 @@ type AnyStatus =
   | OverallRuntimeStatus
   | DockerHealthStatus
   | SandboxProfileStatus
-  | CliToolStatus;
+  | CliToolStatus
+  | "UNAVAILABLE";
 
 const STATUS_STYLES: Record<AnyStatus, { dot: string; text: string; labelKey: string }> = {
   READY: {
@@ -50,6 +53,11 @@ const STATUS_STYLES: Record<AnyStatus, { dot: string; text: string; labelKey: st
     dot: "bg-rose-500",
     text: "text-rose-700 dark:text-rose-400",
     labelKey: "system:engineDoctorStatusNotAvailable",
+  },
+  UNAVAILABLE: {
+    dot: "bg-rose-500",
+    text: "text-rose-700 dark:text-rose-400",
+    labelKey: "system:engineDoctorStatusUnavailable",
   },
   DOCKER_UNAVAILABLE: {
     dot: "bg-rose-500",
@@ -298,12 +306,24 @@ export function EngineDoctorPanel() {
   const {
     docker,
     sandbox_profiles,
+    sandbox_web_runtimes,
+    llm_provider_summary,
     cli_tools,
     extension_pack,
     analysis_cache,
     semantic_cache,
     recommendations,
   } = report;
+  const webRuntimeStatus: AnyStatus | null = sandbox_web_runtimes
+    ? sandbox_web_runtimes.status === "ready"
+      ? "READY"
+      : sandbox_web_runtimes.status === "degraded"
+        ? "DEGRADED"
+        : "UNAVAILABLE"
+    : null;
+  const webRuntimeEntries = sandbox_web_runtimes
+    ? Object.entries(sandbox_web_runtimes.runtimes ?? {})
+    : [];
   const managedContainers =
     typeof report.managed_containers === "number"
       ? report.managed_containers
@@ -573,6 +593,87 @@ export function EngineDoctorPanel() {
         </div>
       </section>
 
+      {/* 3b. Sandbox Web Runtimes (optional, backward-compatible) */}
+      {sandbox_web_runtimes && webRuntimeStatus && (
+        <section data-sandbox-web-runtimes="" className="py-6 space-y-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Globe className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+            <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">
+              {translate("system:engineDoctorWebRuntimesTitle")}
+            </h4>
+            <span className="font-mono text-xs text-muted-foreground break-all">
+              {sandbox_web_runtimes.image}
+            </span>
+            <div className="ml-auto">
+              <StatusDot status={webRuntimeStatus} />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-muted-foreground">
+            <span>
+              {translate("system:engineDoctorWebRuntimesImage")}:{" "}
+              <span
+                className={
+                  sandbox_web_runtimes.image_present
+                    ? "text-emerald-700 dark:text-emerald-400"
+                    : "text-muted-foreground"
+                }
+              >
+                {sandbox_web_runtimes.image_present
+                  ? translate("system:engineDoctorWebRuntimesPresent")
+                  : translate("system:engineDoctorWebRuntimesAbsent")}
+              </span>
+            </span>
+            {sandbox_web_runtimes.missing.length > 0 && (
+              <span className="text-amber-700 dark:text-amber-400">
+                {translate("system:engineDoctorWebRuntimesMissingList", {
+                  items: sandbox_web_runtimes.missing.join(", "),
+                })}
+              </span>
+            )}
+          </div>
+
+          {webRuntimeEntries.length > 0 && (
+            <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+              {webRuntimeEntries.map(([name, available]) => (
+                <li
+                  key={name}
+                  data-web-runtime={name}
+                  className="flex items-center justify-between gap-2 border border-border/60 px-2.5 py-2 font-mono text-xs"
+                >
+                  <span className="text-foreground">{name}</span>
+                  <span
+                    className={`inline-flex items-center gap-1 ${
+                      available
+                        ? "text-emerald-700 dark:text-emerald-400"
+                        : "text-muted-foreground"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        available ? "bg-emerald-500" : "bg-muted-foreground/50"
+                      }`}
+                    />
+                    {available
+                      ? translate("system:engineDoctorWebRuntimesAvailable")
+                      : translate("system:engineDoctorWebRuntimesMissingLabel")}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {sandbox_web_runtimes.error && (
+            <div className="border-l-2 border-amber-500/60 bg-amber-500/5 px-4 py-2">
+              <p className="font-mono text-xs text-amber-800 dark:text-amber-300/90 break-words">
+                {sandbox_web_runtimes.error}
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* 4. CLI Tools */}
       <section className="py-6 space-y-4">
         <div className="flex items-center gap-2.5">
@@ -601,6 +702,104 @@ export function EngineDoctorPanel() {
           ))}
         </ul>
       </section>
+
+      {/* 4b. LLM Provider Readiness Summary (optional, non-secret booleans only) */}
+      {llm_provider_summary && (
+        <section data-llm-provider-summary="" className="py-6 space-y-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Cpu className="w-4 h-4 text-primary shrink-0" />
+            <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">
+              {translate("system:engineDoctorLlmTitle")}
+            </h4>
+            <div className="ml-auto">
+              <StatusDot
+                status={
+                  llm_provider_summary.api_key_configured ||
+                  llm_provider_summary.ollama_endpoint_configured
+                    ? "READY"
+                    : "DEGRADED"
+                }
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 sm:gap-y-0 sm:divide-x sm:divide-border/60">
+            <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+              <p className="text-xs text-muted-foreground">
+                {translate("system:engineDoctorLlmProvider")}
+              </p>
+              <p className="font-mono text-sm font-medium text-foreground mt-1 break-all">
+                {llm_provider_summary.provider || "—"}
+              </p>
+            </div>
+            <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+              <p className="text-xs text-muted-foreground">
+                {translate("system:engineDoctorLlmModel")}
+              </p>
+              <p className="font-mono text-sm font-medium text-foreground mt-1 break-all">
+                {llm_provider_summary.model ?? "—"}
+              </p>
+            </div>
+            <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+              <p className="text-xs text-muted-foreground">
+                {translate("system:engineDoctorLlmApiKey")}
+              </p>
+              <p
+                className={`font-mono text-xs font-medium mt-1.5 ${
+                  llm_provider_summary.api_key_configured
+                    ? "text-emerald-700 dark:text-emerald-400"
+                    : "text-amber-700 dark:text-amber-400"
+                }`}
+              >
+                {llm_provider_summary.api_key_configured
+                  ? translate("system:engineDoctorLlmConfigured")
+                  : translate("system:engineDoctorLlmNotConfigured")}
+              </p>
+            </div>
+            <div className="pr-4 sm:px-5 sm:first:pl-0 sm:last:pr-0">
+              <p className="text-xs text-muted-foreground">
+                {translate("system:engineDoctorLlmCustomEndpoint")}
+              </p>
+              <p className="font-mono text-xs font-medium text-foreground mt-1.5">
+                {llm_provider_summary.custom_endpoint_configured
+                  ? translate("system:engineDoctorLlmConfigured")
+                  : translate("system:engineDoctorLlmNotConfigured")}
+                {" · "}
+                {llm_provider_summary.allow_custom_endpoints
+                  ? translate("system:engineDoctorLlmAllowed")
+                  : translate("system:engineDoctorLlmBlocked")}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border/50 pt-3 font-mono text-xs text-muted-foreground">
+            <span>
+              {translate("system:engineDoctorLlmAllowlist")}:{" "}
+              <span className="text-foreground">
+                {llm_provider_summary.endpoint_allowlist_configured
+                  ? translate("system:engineDoctorLlmConfigured")
+                  : translate("system:engineDoctorLlmNotConfigured")}
+              </span>
+            </span>
+            <span>
+              {translate("system:engineDoctorLlmOllama")}:{" "}
+              <span className="text-foreground">
+                {llm_provider_summary.ollama_endpoint_configured
+                  ? translate("system:engineDoctorLlmConfigured")
+                  : translate("system:engineDoctorLlmNotConfigured")}
+              </span>
+            </span>
+            <span>
+              {translate("system:engineDoctorLlmConfiguredKeys")}:{" "}
+              <span className="text-foreground">
+                {llm_provider_summary.configured_provider_keys.length > 0
+                  ? llm_provider_summary.configured_provider_keys.join(", ")
+                  : translate("system:engineDoctorLlmNoKeys")}
+              </span>
+            </span>
+          </div>
+        </section>
+      )}
 
       {/* 5. Extension Pack */}
       <section className="py-6 space-y-4">

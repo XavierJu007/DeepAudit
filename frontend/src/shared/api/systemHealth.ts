@@ -75,6 +75,29 @@ export interface SemanticCacheHealth {
   db_path?: string;
 }
 
+export type SandboxWebRuntimesStatus = "ready" | "degraded" | "unavailable";
+
+export interface SandboxWebRuntimesHealth {
+  image: string;
+  status: SandboxWebRuntimesStatus | string;
+  image_present: boolean;
+  runtimes: Record<string, boolean>;
+  missing: string[];
+  error: string | null;
+}
+
+export interface LlmProviderSummaryHealth {
+  provider: string;
+  model: string | null;
+  model_configured: boolean;
+  api_key_configured: boolean;
+  custom_endpoint_configured: boolean;
+  allow_custom_endpoints: boolean;
+  endpoint_allowlist_configured: boolean;
+  ollama_endpoint_configured: boolean;
+  configured_provider_keys: string[];
+}
+
 export interface RuntimeHealthReport {
   checked_at: string;
   overall_status: OverallRuntimeStatus;
@@ -83,6 +106,8 @@ export interface RuntimeHealthReport {
   managed_volumes?: number;
   managed_networks?: number;
   sandbox_profiles: SandboxProfileHealth[];
+  sandbox_web_runtimes?: SandboxWebRuntimesHealth;
+  llm_provider_summary?: LlmProviderSummaryHealth;
   cli_tools: CliToolHealth[];
   extension_pack: ExtensionPackHealth;
   analysis_cache: AnalysisCacheHealth;
