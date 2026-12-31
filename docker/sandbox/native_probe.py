@@ -21,6 +21,12 @@ Supported modes:
   Input fields: ``pattern``, ``pump``, ``prefix``, ``suffix``, ``lengths``,
   ``match_func`` ("search" | "match" | "fullmatch"), ``per_length_timeout_s``,
   ``total_timeout_s``.
+- ``libfuzzer_c_cpp``: compiles C/C++ ``source_code`` with Clang libFuzzer + ASan/UBSan
+  in ``/tmp/sl_native_<rand>``, runs coverage-guided fuzzing with optional seed corpus,
+  and optionally minimizes any discovered crash artifact.
+  Input fields: ``source_code``, ``language`` ("c" | "cpp"), ``seeds`` (list[str],
+  UTF-8 or ``"hex:<bytes>"``), ``max_time_s`` (<= 15), ``max_runs`` (<= 200000),
+  ``max_len`` (<= 4096), ``minimize`` (bool, default True), ``std`` (allowlisted).
 """
 
 from __future__ import annotations
@@ -52,10 +58,16 @@ MAX_PATTERN_LEN = 4096
 MAX_LENGTHS = 12
 MAX_REDOS_LEN = 20_000
 MAX_PUMP_LEN = 256
+MAX_FUZZ_TIME_S = 15.0
+MAX_FUZZ_RUNS = 200_000
+MAX_FUZZ_LEN = 4096
+MAX_FUZZ_SEEDS = 32
+MAX_MINIMIZE_TIME_S = 3
+MAX_CRASH_PREVIEW_BYTES = 256
 WORK_ROOT = "/tmp"
 WORK_PREFIX = "sl_native_"
 
-VALID_MODES = frozenset({"c_cpp_asan", "rust_check", "redos_probe"})
+VALID_MODES = frozenset({"c_cpp_asan", "rust_check", "redos_probe", "libfuzzer_c_cpp"})
 VALID_INPUT_MODES = frozenset({"stdin", "argv"})
 VALID_MATCH_FUNCS = frozenset({"search", "match", "fullmatch"})
 C_STDS = frozenset({"c89", "c99", "c11", "c17"})
@@ -69,6 +81,11 @@ _ASAN_ERROR_RE = re.compile(
 )
 _UBSAN_RUNTIME_RE = re.compile(r"(runtime error:\s*[^\n]+)")
 _FRAME_RE = re.compile(r"^\s*#\d+\s+0x[0-9a-fA-F]+.*$")
+_LF_STATS_EXEC_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
+_LF_ITER_RE = re.compile(r"^#(\d+)\s+(?:INITED|NEW|REDUCE|PULSE|DONE|RELOAD)\b", re.M)
+_LF_COV_RE = re.compile(r"\bcov:\s*(\d+)")
+_LF_ERROR_RE = re.compile(r"ERROR:\s+libFuzzer:\s*([^\n]+)")
+_ARTIFACT_PREFIXES: tuple[str, ...] = ("crash-", "oom-", "timeout-")
 _RUST_FRAME_RE = re.compile(r"^\s*(?:\d+:\s+.*|at\s+\S+:\d+(?::\d+)?)$")
 _RUST_PANIC_RE = re.compile(r"thread\s+'[^']*'\s+panicked at\s+([^\n]+)")
 _RUST_ERR_KINDS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -610,6 +627,298 @@ def _run_rust_check(job: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _decode_fuzz_seed(raw_seed: Any, max_len: int) -> bytes:
+    if isinstance(raw_seed, str):
+        if raw_seed.startswith("hex:"):
+            try:
+                data = bytes.fromhex(raw_seed[4:].strip())
+            except ValueError as exc:
+                raise ValueError("invalid_hex_seed") from exc
+        else:
+            data = raw_seed.encode("utf-8", errors="replace")
+    else:
+        data = str(raw_seed).encode("utf-8", errors="replace")
+    return data[:max_len]
+
+
+def _safe_ascii_preview(data: bytes, max_bytes: int = MAX_CRASH_PREVIEW_BYTES) -> str:
+    clipped = data[:max_bytes]
+    parts: list[str] = []
+    for byte in clipped:
+        if byte == 0x5C:
+            parts.append("\\\\")
+        elif 32 <= byte <= 126:
+            parts.append(chr(byte))
+        elif byte == 0x0A:
+            parts.append("\\n")
+        elif byte == 0x0D:
+            parts.append("\\r")
+        elif byte == 0x09:
+            parts.append("\\t")
+        else:
+            parts.append(f"\\x{byte:02x}")
+    if len(data) > max_bytes:
+        parts.append("...")
+    return "".join(parts)
+
+
+def _decode_proc_stream(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _parse_libfuzzer_stats(stderr: str) -> tuple[int, int]:
+    executions = 0
+    for match in _LF_STATS_EXEC_RE.finditer(stderr):
+        executions = max(executions, int(match.group(1)))
+    for match in _LF_ITER_RE.finditer(stderr):
+        executions = max(executions, int(match.group(1)))
+    coverage_edges = 0
+    for match in _LF_COV_RE.finditer(stderr):
+        coverage_edges = max(coverage_edges, int(match.group(1)))
+    return executions, coverage_edges
+
+
+def _find_crash_artifact(workdir: Path) -> Path | None:
+    for prefix in _ARTIFACT_PREFIXES:
+        matches = sorted(
+            path
+            for path in workdir.iterdir()
+            if path.is_file() and path.name.startswith(prefix)
+        )
+        if matches:
+            return matches[0]
+    return None
+
+
+def _parse_libfuzzer_failure(
+    stderr: str, exit_code: int, artifact: Path | None
+) -> tuple[str | None, str | None, list[str]]:
+    sanitizer, error_type, _summary, frames = _parse_sanitizer_output(stderr, exit_code)
+    if sanitizer in ("asan", "ubsan"):
+        return sanitizer, error_type, frames
+
+    if artifact is not None:
+        if artifact.name.startswith("oom-"):
+            return "libfuzzer", "out-of-memory", frames
+        if artifact.name.startswith("timeout-"):
+            return "libfuzzer", "timeout", frames
+
+    if sanitizer == "signal":
+        return sanitizer, error_type, frames
+
+    lf_match = _LF_ERROR_RE.search(stderr)
+    if lf_match:
+        detail = lf_match.group(1).strip().lower()
+        if "out-of-memory" in detail:
+            err_kind = "out-of-memory"
+        elif "timeout" in detail:
+            err_kind = "timeout"
+        elif "deadly signal" in detail:
+            err_kind = "deadly-signal"
+        else:
+            err_kind = _truncate(detail.split("(")[0].strip() or "crash", 128)
+        return "libfuzzer", err_kind, frames
+
+    if artifact is not None:
+        return "libfuzzer", "crash", frames
+    return None, None, frames
+
+
+def _run_libfuzzer_c_cpp(job: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    source = job.get("source_code")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("missing_source_code")
+    if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
+        raise ValueError("source_too_large")
+
+    lang = str(job.get("language") or "c").strip().lower()
+    is_cpp = lang in CPP_ALIASES
+    suffix = ".cpp" if is_cpp else ".c"
+    std = str(job.get("std") or "").strip().lower()
+    allowed_stds = CPP_STDS if is_cpp else C_STDS
+    if std and std not in allowed_stds:
+        raise ValueError(f"unsupported_std:{std}")
+
+    compiler = "clang++" if is_cpp else "clang"
+    if not shutil.which(compiler):
+        raise RuntimeError(f"no_compiler_available:{compiler}")
+
+    max_time_s = _clamp_float(job.get("max_time_s"), default=6.0, low=0.5, high=MAX_FUZZ_TIME_S)
+    max_time_int = max(1, int(round(max_time_s)))
+    max_runs = _clamp_int(job.get("max_runs"), default=50_000, low=1, high=MAX_FUZZ_RUNS)
+    max_len = _clamp_int(job.get("max_len"), default=1024, low=1, high=MAX_FUZZ_LEN)
+    minimize = bool(job.get("minimize", True))
+    compile_timeout_s = _clamp_float(job.get("compile_timeout_s"), default=20.0, low=1.0, high=30.0)
+
+    raw_seeds = job.get("seeds")
+    decoded_seeds: list[bytes] = []
+    if isinstance(raw_seeds, list):
+        for item in raw_seeds[:MAX_FUZZ_SEEDS]:
+            decoded_seeds.append(_decode_fuzz_seed(item, max_len))
+
+    workdir = _make_workdir()
+    try:
+        src_path = workdir / f"fuzz_target{suffix}"
+        bin_path = workdir / "fuzz_bin"
+        corpus_dir = workdir / "corpus"
+        corpus_dir.mkdir(mode=0o700, exist_ok=True)
+        src_path.write_text(source, encoding="utf-8")
+
+        for idx, seed_bytes in enumerate(decoded_seeds):
+            (corpus_dir / f"seed_{idx}").write_bytes(seed_bytes)
+
+        compile_cmd = [
+            compiler,
+            "-O1",
+            "-g",
+            "-fsanitize=fuzzer,address,undefined",
+            "-fno-omit-frame-pointer",
+        ]
+        if std:
+            compile_cmd.append(f"-std={std}")
+        compile_cmd.extend(["-o", str(bin_path), str(src_path)])
+
+        compile_proc = subprocess.run(
+            compile_cmd,
+            cwd=str(workdir),
+            env=_isolated_env(workdir),
+            capture_output=True,
+            text=True,
+            timeout=compile_timeout_s,
+            check=False,
+        )
+        if compile_proc.returncode != 0 or not bin_path.is_file():
+            return {
+                "mode": "libfuzzer_c_cpp",
+                "compiled": False,
+                "compiler": compiler,
+                "compile_error": _truncate(compile_proc.stderr or compile_proc.stdout),
+                "triggered": False,
+                "sanitizer": None,
+                "error_type": None,
+                "crash_input_hex": None,
+                "crash_input_preview": None,
+                "minimized_len": None,
+                "original_len": None,
+                "executions": 0,
+                "coverage_edges": 0,
+                "crash_frames": [],
+                "stdout_preview": "",
+                "stderr_preview": "",
+                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                "error": "compile_failed",
+            }
+
+        run_env = _isolated_env(
+            workdir,
+            extra={
+                "ASAN_OPTIONS": f"detect_leaks=0:exitcode={ASAN_EXIT_CODE}",
+                "UBSAN_OPTIONS": f"print_stacktrace=1:exitcode={UBSAN_EXIT_CODE}",
+            },
+        )
+        fuzz_cmd = [
+            str(bin_path),
+            f"-artifact_prefix={workdir}/",
+            f"-max_total_time={max_time_int}",
+            f"-runs={max_runs}",
+            f"-max_len={max_len}",
+            "-use_value_profile=1",
+            "-print_final_stats=1",
+            str(corpus_dir),
+        ]
+        try:
+            run_proc = subprocess.run(
+                fuzz_cmd,
+                cwd=str(workdir),
+                env=run_env,
+                capture_output=True,
+                timeout=max_time_int + 10.0,
+                check=False,
+            )
+            stdout_text = _decode_proc_stream(run_proc.stdout)
+            stderr_text = _decode_proc_stream(run_proc.stderr)
+            exit_code = run_proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout_text = _decode_proc_stream(exc.stdout)
+            stderr_text = _decode_proc_stream(exc.stderr)
+            exit_code = -signal.SIGKILL
+
+        executions, coverage_edges = _parse_libfuzzer_stats(stderr_text)
+        crash_artifact = _find_crash_artifact(workdir)
+        sanitizer, error_type, frames = _parse_libfuzzer_failure(
+            stderr_text, exit_code, crash_artifact
+        )
+        triggered = crash_artifact is not None or sanitizer is not None
+
+        original_len: int | None = None
+        minimized_len: int | None = None
+        crash_input_hex: str | None = None
+        crash_input_preview: str | None = None
+
+        if crash_artifact is not None:
+            original_bytes = crash_artifact.read_bytes()
+            original_len = len(original_bytes)
+            final_bytes = original_bytes
+            if minimize:
+                min_path = workdir / "min_crash"
+                min_cmd = [
+                    str(bin_path),
+                    "-minimize_crash=1",
+                    f"-exact_artifact_path={min_path}",
+                    f"-max_total_time={MAX_MINIMIZE_TIME_S}",
+                    str(crash_artifact),
+                ]
+                try:
+                    subprocess.run(
+                        min_cmd,
+                        cwd=str(workdir),
+                        env=run_env,
+                        capture_output=True,
+                        timeout=MAX_MINIMIZE_TIME_S + 4.0,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    pass
+                if min_path.is_file():
+                    candidate_bytes = min_path.read_bytes()
+                    if len(candidate_bytes) <= original_len:
+                        final_bytes = candidate_bytes
+            minimized_len = len(final_bytes)
+            crash_input_hex = final_bytes[:MAX_FUZZ_LEN].hex()
+            crash_input_preview = _safe_ascii_preview(final_bytes)
+
+        if triggered and executions == 0:
+            executions = 1
+
+        return {
+            "mode": "libfuzzer_c_cpp",
+            "compiled": True,
+            "compiler": compiler,
+            "compile_error": None,
+            "triggered": triggered,
+            "sanitizer": sanitizer,
+            "error_type": error_type,
+            "crash_input_hex": crash_input_hex,
+            "crash_input_preview": crash_input_preview,
+            "minimized_len": minimized_len,
+            "original_len": original_len,
+            "executions": executions,
+            "coverage_edges": coverage_edges,
+            "crash_frames": frames,
+            "stdout_preview": _truncate(stdout_text),
+            "stderr_preview": _truncate(stderr_text),
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "error": None,
+        }
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def _run_redos_probe(job: dict[str, Any]) -> dict[str, Any]:
     pattern = job.get("pattern")
     if not isinstance(pattern, str) or not pattern:
@@ -747,6 +1056,8 @@ def main() -> int:
             result = _run_c_cpp_asan(job)
         elif mode == "rust_check":
             result = _run_rust_check(job)
+        elif mode == "libfuzzer_c_cpp":
+            result = _run_libfuzzer_c_cpp(job)
         else:
             result = _run_redos_probe(job)
     except Exception as exc:
