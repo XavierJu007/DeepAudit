@@ -8,9 +8,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DatabaseManager } from "@/components/database/DatabaseManager";
 import { EngineDoctorPanel } from "@/components/system/EngineDoctorPanel";
 import { MCPConfigPanel } from "@/components/system/MCPConfigPanel";
+import { NornelleIntegrationPanel } from "@/components/system/NornelleIntegrationPanel";
 import { SystemConfig } from "@/components/system/SystemConfig";
 import { RoleModelRoutingCard } from "@/components/settings/RoleModelRoutingCard";
-import { Settings, Database, Terminal, Stethoscope, Plug } from "lucide-react";
+import { Settings, Database, Terminal, Stethoscope, Plug, Link2 } from "lucide-react";
 
 export default function SettingsPage() {
   const { t: translate } = useTranslation();
@@ -57,6 +58,13 @@ export default function SettingsPage() {
               <Plug className="w-3.5 h-3.5" />
               {translate("system:mcpServer")}
             </TabsTrigger>
+            <TabsTrigger
+              value="nornelle"
+              className="flex-none h-auto rounded-none border-0 border-b-2 border-transparent -mb-px pb-2.5 pt-1 px-1 text-xs font-medium text-muted-foreground hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none whitespace-normal flex items-center gap-2"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              {translate("system:nornelleBridge")}
+            </TabsTrigger>
           </TabsList>
 
           {/* System Config */}
@@ -78,6 +86,11 @@ export default function SettingsPage() {
           {/* MCP Server */}
           <TabsContent value="mcp" className="space-y-6">
             <MCPConfigPanel />
+          </TabsContent>
+
+          {/* Nornelle Bridge */}
+          <TabsContent value="nornelle" className="space-y-6">
+            <NornelleIntegrationPanel />
           </TabsContent>
         </Tabs>
       </div>
