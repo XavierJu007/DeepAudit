@@ -1,8 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
-import { Ban, Check, ChevronDown, Download, Eye, FileCode2, GitCompare, GitPullRequest, Languages, Loader2, RotateCcw, Send, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Ban, Check, ChevronDown, Download, Eye, FileCode2, GitCompare, GitPullRequest, Globe, Languages, Loader2, RotateCcw, Send, ShieldAlert, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
 import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
@@ -50,7 +50,10 @@ import { cn, downloadBlob } from "@/shared/utils/utils";
 import { formatTitle } from "../utils";
 import { Empty, EvidenceCode, FilterSelect, Severity, Tag } from "./WorkbenchUI";
 import {
+  extractBrowserLiveProof,
+  extractExternalVerification,
   extractPatchSummary,
+  extractSanitizerProof,
   isStaticVerificationTemplate,
   patchStatusMeta,
   resolveConfirmationState,
@@ -1255,6 +1258,9 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         const confState = legacy ? "rejected_fp" : resolveConfirmationState(item);
         const patchSummary = isSecurityDomain ? extractPatchSummary(item) : null;
         const patchMeta = patchSummary ? patchStatusMeta(patchSummary.patch_status, translate) : null;
+        const externalVerification = isSecurityDomain ? extractExternalVerification(item) : null;
+        const browserLiveProof = isSecurityDomain ? extractBrowserLiveProof(item) : null;
+        const sanitizerProof = isSecurityDomain ? extractSanitizerProof(item) : null;
         return <article key={item.id} ref={item.id === focused?.id ? linked : undefined} className={cn("min-w-0 overflow-hidden rounded-lg border border-border bg-card", open && "border-primary/35")}>
           <div className="flex w-full items-start gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
             <div className="min-w-0 flex-1 space-y-1.5">
@@ -1319,6 +1325,47 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                     )}
                   </span>
                 )}
+                {browserLiveProof && (
+                  <span
+                    data-finding-browser-live-proof={browserLiveProof.mode ?? "browser"}
+                    className={cn(
+                      "inline-flex items-center gap-1 border px-1.5 py-0.5 text-[11px] font-medium",
+                      browserLiveProof.confirmed
+                        ? "border-success/45 bg-success/10 text-success"
+                        : "border-warning/45 bg-warning/10 text-warning",
+                    )}
+                  >
+                    <Globe aria-hidden="true" className="size-3" />
+                    <span>{translate("agent:browserLiveProofLabel")}</span>
+                    {browserLiveProof.mode && (
+                      <code className="font-mono text-[10px] opacity-90">
+                        {browserLiveProof.mode}
+                      </code>
+                    )}
+                  </span>
+                )}
+                {sanitizerProof && (
+                  <span
+                    data-finding-sanitizer-proof={sanitizerProof.verdict}
+                    className={cn(
+                      "inline-flex items-center gap-1 border px-1.5 py-0.5 text-[11px] font-medium",
+                      sanitizerProof.verdict === "bypassable"
+                        ? "border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                        : "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                    )}
+                  >
+                    {sanitizerProof.verdict === "bypassable" ? (
+                      <ShieldAlert aria-hidden="true" className="size-3" />
+                    ) : (
+                      <ShieldCheck aria-hidden="true" className="size-3" />
+                    )}
+                    <span>
+                      {sanitizerProof.verdict === "bypassable"
+                        ? translate("agent:sanitizerBypassProvenLabel")
+                        : translate("agent:sanitizerSoundLabel")}
+                    </span>
+                  </span>
+                )}
                 {item.historical_review && (
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
@@ -1352,6 +1399,28 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
                   )
                 )}
                 {isSecurityDomain && <span>{tierLabel(item.verification_tier, legacy)}</span>}
+                {externalVerification && (
+                  <span
+                    data-finding-external-verification={externalVerification.source}
+                    className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-primary"
+                  >
+                    <Link
+                      to="/settings?tab=nornelle"
+                      className="inline-flex items-center gap-1 font-medium underline-offset-2 hover:underline"
+                    >
+                      {externalVerification.isNornelle
+                        ? translate("agent:nornelleVerifyPackLabel")
+                        : translate("agent:externalVerifyPackLabel", {
+                            source: externalVerification.source,
+                          })}
+                    </Link>
+                    {externalVerification.verifypackId && (
+                      <code className="font-mono text-foreground/85">
+                        {externalVerification.verifypackId}
+                      </code>
+                    )}
+                  </span>
+                )}
                 {item.ensemble_meta && (
                   <span
                     title={item.ensemble_meta.models?.join(", ") || undefined}

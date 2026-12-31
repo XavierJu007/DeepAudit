@@ -4,6 +4,7 @@
  */
 
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router-dom";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DatabaseManager } from "@/components/database/DatabaseManager";
 import { EngineDoctorPanel } from "@/components/system/EngineDoctorPanel";
@@ -13,8 +14,29 @@ import { SystemConfig } from "@/components/system/SystemConfig";
 import { RoleModelRoutingCard } from "@/components/settings/RoleModelRoutingCard";
 import { Settings, Database, Terminal, Stethoscope, Plug, Link2 } from "lucide-react";
 
+const VALID_SETTINGS_TABS = new Set(["config", "data", "doctor", "mcp", "nornelle"] as const);
+type SettingsTab = "config" | "data" | "doctor" | "mcp" | "nornelle";
+
 export default function SettingsPage() {
   const { t: translate } = useTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get("tab") ?? "";
+  const activeTab: SettingsTab = VALID_SETTINGS_TABS.has(rawTab as SettingsTab)
+    ? (rawTab as SettingsTab)
+    : "config";
+
+  function handleTabChange(next: string) {
+    if (!VALID_SETTINGS_TABS.has(next as SettingsTab)) return;
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.set("tab", next);
+        return params;
+      },
+      { replace: true },
+    );
+  }
+
   return (
     <div className="space-y-6 p-6 cyber-bg-elevated min-h-screen relative">
       {/* Grid background */}
@@ -28,7 +50,7 @@ export default function SettingsPage() {
         </div>
 
         {/* Main Content Tabs */}
-        <Tabs defaultValue="config" className="w-full">
+        <Tabs value={activeTab} onValueChange={handleTabChange} className="w-full">
           <TabsList className="flex w-full items-center justify-start gap-6 border-0 border-b border-border bg-transparent p-0 h-auto rounded-none mb-6">
             <TabsTrigger
               value="config"

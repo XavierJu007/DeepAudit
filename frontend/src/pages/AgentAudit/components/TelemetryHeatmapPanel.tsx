@@ -13,9 +13,17 @@ import {
   type TaskTelemetryHeatmap,
 } from "@/shared/api/observabilityLab";
 import { cn } from "@/shared/utils/utils";
+import {
+  KvCacheSavingsReadout,
+  PhaseTimingWaterfall,
+  parseKvCacheTelemetry,
+  parsePhaseTimingsMs,
+} from "./StatsPanel";
 
 export interface TelemetryHeatmapPanelProps {
   taskId: string;
+  phaseTimingsMs?: Record<string, number> | null;
+  kvCacheTelemetry?: Record<string, unknown> | null;
   defaultExpanded?: boolean;
   className?: string;
 }
@@ -58,6 +66,8 @@ function priorityTone(priority: string): string {
 
 export function TelemetryHeatmapPanel({
   taskId,
+  phaseTimingsMs,
+  kvCacheTelemetry,
   defaultExpanded = false,
   className,
 }: TelemetryHeatmapPanelProps) {
@@ -68,6 +78,14 @@ export function TelemetryHeatmapPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const parsedPhaseTimings = useMemo(
+    () => parsePhaseTimingsMs(phaseTimingsMs),
+    [phaseTimingsMs],
+  );
+  const parsedKvCache = useMemo(
+    () => parseKvCacheTelemetry(kvCacheTelemetry),
+    [kvCacheTelemetry],
+  );
 
   const stageLabel = useCallback(
     (stage: string): string => {
@@ -250,6 +268,12 @@ export function TelemetryHeatmapPanel({
       {/* Expanded lazy-loaded body */}
       {expanded && (
         <div className="space-y-5">
+          {(parsedPhaseTimings || parsedKvCache) && (
+            <div className="grid grid-cols-1 gap-4 border-y border-border/60 py-3 lg:grid-cols-2">
+              {parsedPhaseTimings && <PhaseTimingWaterfall timings={parsedPhaseTimings} className="text-xs" />}
+              {parsedKvCache && <KvCacheSavingsReadout telemetry={parsedKvCache} className="text-xs" />}
+            </div>
+          )}
           {loading && !data ? (
             <div
               role="status"

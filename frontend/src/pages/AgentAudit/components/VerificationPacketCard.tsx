@@ -1,17 +1,22 @@
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { isAxiosError } from "axios";
 import {
   AlertTriangle,
   Check,
   Copy,
   Crosshair,
+  Download,
+  ExternalLink,
+  Globe,
   Info,
   Loader2,
   PackageCheck,
   Play,
   Plus,
   Radar,
+  ShieldAlert,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -41,11 +46,545 @@ import {
   type RoleCredentialSlot,
 } from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
-import { cn, copyToClipboard } from "@/shared/utils/utils";
+import { cn, copyToClipboard, downloadBlob } from "@/shared/utils/utils";
 import { tierLabel } from "../workbench";
 import { EvidenceCode } from "./WorkbenchUI";
 import { PocReplayWorkshop } from "./PocReplayWorkshop";
 import { VariantSweepDialog } from "./VariantSweepDialog";
+
+export interface ResolvedExternalVerification {
+  source: string;
+  isNornelle: boolean;
+  verifypackId: string | null;
+  summary: string | null;
+  verdict: string | null;
+}
+
+export interface ResolvedBrowserLiveProof {
+  confirmed: boolean;
+  mode: string | null;
+  evidenceSummary: string | null;
+  durationMs: number | null;
+  probeDetails: Array<{ kind: "canary" | "dialog" | "dom"; value: string }>;
+}
+
+export interface ResolvedSanitizerPayload {
+  payload: string;
+  reason: string | null;
+}
+
+export interface ResolvedSanitizerProof {
+  verdict: "bypassable" | "sound";
+  functionName: string | null;
+  sinkKind: string | null;
+  reasoning: string | null;
+  testedPayloadsCount: number | null;
+  survivingPayloads: ResolvedSanitizerPayload[];
+}
+
+export type DiffRowKind = "header" | "hunk" | "context" | "add" | "remove" | "meta";
+
+export interface UnifiedDiffRow {
+  kind: DiffRowKind;
+  text: string;
+  oldLine: number | null;
+  newLine: number | null;
+}
+
+export type SplitDiffRow =
+  | { kind: "header" | "hunk" | "meta"; text: string }
+  | {
+      kind: "pair";
+      left: { line: number | null; text: string; type: "context" | "remove" } | null;
+      right: { line: number | null; text: string; type: "context" | "add" } | null;
+    };
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export function extractExternalVerification(
+  finding: Partial<Pick<AgentFinding, "finding_metadata">>,
+): ResolvedExternalVerification | null {
+  const meta = asPlainRecord(finding.finding_metadata);
+  const ext = asPlainRecord(meta?.external_verification);
+  if (!ext) return null;
+  const source = asNonEmptyString(ext.source);
+  if (!source) return null;
+  return {
+    source,
+    isNornelle: source.toLowerCase() === "nornelle",
+    verifypackId: asNonEmptyString(ext.verifypack_id),
+    summary: asNonEmptyString(ext.summary),
+    verdict: asNonEmptyString(ext.verdict),
+  };
+}
+
+function stringifyProbeValue(value: unknown): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return null;
+}
+
+export function extractBrowserLiveProof(
+  finding: Partial<Pick<AgentFinding, "verification_artifact">>,
+): ResolvedBrowserLiveProof | null {
+  const artifact = asPlainRecord(finding.verification_artifact);
+  if (!artifact) return null;
+  const raw = asPlainRecord(artifact.browser_live_proof);
+  const isMode = artifact.verification_mode === "browser_live_proof";
+  if (!isMode && !raw) return null;
+
+  const probe = asPlainRecord(raw?.probe_output);
+  const probeDetails: ResolvedBrowserLiveProof["probeDetails"] = [];
+  if (probe) {
+    const canary = stringifyProbeValue(probe.canary ?? probe.canary_token ?? probe.marker);
+    if (canary) probeDetails.push({ kind: "canary", value: canary });
+    const dialog = stringifyProbeValue(probe.dialog ?? probe.dialog_message ?? probe.alert_text);
+    if (dialog) probeDetails.push({ kind: "dialog", value: dialog });
+    const domMatch = stringifyProbeValue(
+      probe.dom_match ?? probe.matched_selector ?? probe.sink_match,
+    );
+    if (domMatch) probeDetails.push({ kind: "dom", value: domMatch });
+  }
+
+  const durationRaw = raw?.duration_ms;
+  const durationMs =
+    typeof durationRaw === "number" && Number.isFinite(durationRaw) && durationRaw >= 0
+      ? durationRaw
+      : null;
+
+  return {
+    confirmed: typeof raw?.confirmed === "boolean" ? raw.confirmed : isMode,
+    mode: asNonEmptyString(raw?.mode),
+    evidenceSummary:
+      asNonEmptyString(raw?.evidence_summary) ??
+      (isMode ? asNonEmptyString(artifact.evidence_summary) : null),
+    durationMs,
+    probeDetails,
+  };
+}
+
+export function extractSanitizerProof(
+  finding: Partial<Pick<AgentFinding, "verification_artifact" | "finding_metadata">>,
+): ResolvedSanitizerProof | null {
+  const artifact = asPlainRecord(finding.verification_artifact);
+  const meta = asPlainRecord(finding.finding_metadata);
+  const raw = asPlainRecord(artifact?.sanitizer_proof ?? meta?.sanitizer_proof);
+  if (!raw) return null;
+
+  const verdict = (asNonEmptyString(raw.verdict) ?? "").toLowerCase();
+  if (verdict !== "bypassable" && verdict !== "sound") return null;
+
+  const survivingPayloads: ResolvedSanitizerPayload[] = [];
+  if (Array.isArray(raw.surviving_payloads)) {
+    for (const item of raw.surviving_payloads) {
+      if (typeof item === "string" && item.trim()) {
+        survivingPayloads.push({ payload: item.trim(), reason: null });
+        continue;
+      }
+      const rec = asPlainRecord(item);
+      if (!rec) continue;
+      const payload = asNonEmptyString(rec.payload ?? rec.input ?? rec.witness ?? rec.value);
+      if (!payload) continue;
+      survivingPayloads.push({
+        payload,
+        reason: asNonEmptyString(rec.reason ?? rec.note ?? rec.sink_effect),
+      });
+    }
+  }
+
+  const countRaw = raw.tested_payloads_count;
+  const testedPayloadsCount =
+    typeof countRaw === "number" && Number.isFinite(countRaw) && countRaw >= 0 ? countRaw : null;
+
+  return {
+    verdict,
+    functionName: asNonEmptyString(raw.function_name),
+    sinkKind: asNonEmptyString(raw.sink_kind),
+    reasoning: asNonEmptyString(raw.reasoning ?? raw.summary),
+    testedPayloadsCount,
+    survivingPayloads,
+  };
+}
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+
+export function isUnifiedDiff(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return (
+    HUNK_HEADER_RE.test(trimmed) ||
+    /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m.test(trimmed) ||
+    (/^---\s+/m.test(trimmed) && /^\+\+\+\s+/m.test(trimmed))
+  );
+}
+
+export function parseUnifiedDiff(raw: string): UnifiedDiffRow[] {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const rows: UnifiedDiffRow[] = [];
+  let oldLine: number | null = null;
+  let newLine: number | null = null;
+  let inHunk = false;
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ") || line.startsWith("index ")) {
+      inHunk = false;
+      rows.push({ kind: "header", text: line, oldLine: null, newLine: null });
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+      inHunk = false;
+      rows.push({ kind: "header", text: line, oldLine: null, newLine: null });
+      continue;
+    }
+    const hunkMatch = HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      oldLine = Number(hunkMatch[1]);
+      newLine = Number(hunkMatch[2]);
+      inHunk = true;
+      rows.push({ kind: "hunk", text: line, oldLine: null, newLine: null });
+      continue;
+    }
+    if (line.startsWith("\\ No newline")) {
+      rows.push({ kind: "meta", text: line, oldLine: null, newLine: null });
+      continue;
+    }
+    if (line.startsWith("+")) {
+      rows.push({
+        kind: "add",
+        text: line.slice(1),
+        oldLine: null,
+        newLine: inHunk && newLine !== null ? newLine++ : null,
+      });
+      continue;
+    }
+    if (line.startsWith("-")) {
+      rows.push({
+        kind: "remove",
+        text: line.slice(1),
+        oldLine: inHunk && oldLine !== null ? oldLine++ : null,
+        newLine: null,
+      });
+      continue;
+    }
+    rows.push({
+      kind: "context",
+      text: line.startsWith(" ") ? line.slice(1) : line,
+      oldLine: inHunk && oldLine !== null ? oldLine++ : null,
+      newLine: inHunk && newLine !== null ? newLine++ : null,
+    });
+  }
+  return rows;
+}
+
+export function buildSplitDiffRows(rows: UnifiedDiffRow[]): SplitDiffRow[] {
+  const result: SplitDiffRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const row = rows[i];
+    if (row.kind === "header" || row.kind === "hunk" || row.kind === "meta") {
+      result.push({ kind: row.kind, text: row.text });
+      i += 1;
+      continue;
+    }
+    if (row.kind === "context") {
+      result.push({
+        kind: "pair",
+        left: { line: row.oldLine, text: row.text, type: "context" },
+        right: { line: row.newLine, text: row.text, type: "context" },
+      });
+      i += 1;
+      continue;
+    }
+    const removes: UnifiedDiffRow[] = [];
+    const adds: UnifiedDiffRow[] = [];
+    while (i < rows.length && rows[i].kind === "remove") {
+      removes.push(rows[i]);
+      i += 1;
+    }
+    while (i < rows.length && rows[i].kind === "add") {
+      adds.push(rows[i]);
+      i += 1;
+    }
+    const maxLen = Math.max(removes.length, adds.length);
+    for (let j = 0; j < maxLen; j += 1) {
+      const rem = removes[j];
+      const add = adds[j];
+      result.push({
+        kind: "pair",
+        left: rem ? { line: rem.oldLine, text: rem.text, type: "remove" } : null,
+        right: add ? { line: add.newLine, text: add.text, type: "add" } : null,
+      });
+    }
+  }
+  return result;
+}
+
+function sanitizePatchFilename(findingId?: string, filePath?: string | null): string {
+  const base =
+    (findingId || filePath?.split(/[\\/]/).pop() || "fix")
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .slice(0, 64) || "fix";
+  return `shadowlens-${base}.patch`;
+}
+
+function VerifiedPatchDiffViewer({
+  rawDiff,
+  findingId,
+  filePath,
+  patchVerified,
+  copied,
+  onCopy,
+}: {
+  rawDiff: string;
+  findingId?: string;
+  filePath?: string | null;
+  patchVerified: boolean;
+  copied: boolean;
+  onCopy: () => void;
+}) {
+  const { t: translate } = useTranslation();
+  const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
+  const rows = parseUnifiedDiff(rawDiff);
+  const splitRows = viewMode === "split" ? buildSplitDiffRows(rows) : [];
+
+  function handleDownload() {
+    const content = rawDiff.endsWith("\n") ? rawDiff : `${rawDiff}\n`;
+    downloadBlob(
+      new Blob([content], { type: "text/x-patch;charset=utf-8" }),
+      sanitizePatchFilename(findingId, filePath),
+    );
+  }
+
+  return (
+    <div data-patch-diff-viewer="" className="space-y-1.5 border-t border-border/60 pt-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-foreground">{translate("agent:patchDiffTitle")}</span>
+          {patchVerified && (
+            <span
+              data-patch-diff-verified="true"
+              className="inline-flex items-center gap-1 border border-success/45 bg-success/10 px-1.5 py-0.5 text-[11px] font-medium text-success"
+            >
+              <ShieldCheck className="size-3" />
+              {translate("agent:patchStatusVerified")}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            role="tablist"
+            aria-label={translate("agent:patchDiffViewAria")}
+            className="inline-flex items-center border-b border-border/70 text-[11px]"
+          >
+            {(["unified", "split"] as const).map((mode) => {
+              const selected = viewMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setViewMode(mode)}
+                  className={cn(
+                    "-mb-px border-b-2 px-2 pb-1 font-mono transition-colors",
+                    selected
+                      ? "border-primary font-semibold text-foreground"
+                      : "border-transparent text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {translate(
+                    mode === "unified" ? "agent:patchDiffModeUnified" : "agent:patchDiffModeSplit",
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-6 gap-1 border-border/70 bg-transparent px-2 text-[11px]"
+            onClick={onCopy}
+          >
+            {copied ? (
+              <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Copy className="size-3" />
+            )}
+            {copied ? translate("agent:patchDiffCopied") : translate("agent:patchDiffCopy")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-6 gap-1 border-border/70 bg-transparent px-2 text-[11px]"
+            onClick={handleDownload}
+          >
+            <Download className="size-3" />
+            {translate("agent:patchDiffDownload")}
+          </Button>
+        </div>
+      </div>
+
+      {viewMode === "unified" ? (
+        <div
+          data-patch-diff-mode="unified"
+          className="custom-scrollbar max-h-72 overflow-auto border-y border-border/60 bg-surface-sunken/70 font-mono text-[11px] leading-5"
+        >
+          <table className="w-full border-collapse">
+            <tbody>
+              {rows.map((row, idx) => {
+                if (row.kind === "header" || row.kind === "hunk" || row.kind === "meta") {
+                  return (
+                    <tr
+                      key={idx}
+                      className={cn(
+                        row.kind === "hunk"
+                          ? "bg-primary/10 text-primary"
+                          : "bg-muted/40 text-muted-foreground",
+                      )}
+                    >
+                      <td colSpan={3} className="whitespace-pre px-2.5 py-0.5">
+                        {row.text}
+                      </td>
+                    </tr>
+                  );
+                }
+                const marker = row.kind === "add" ? "+" : row.kind === "remove" ? "-" : " ";
+                return (
+                  <tr
+                    key={idx}
+                    className={cn(
+                      row.kind === "add" &&
+                        "bg-[hsl(var(--diff-add-bg))] text-emerald-800 dark:text-emerald-300",
+                      row.kind === "remove" &&
+                        "bg-[hsl(var(--diff-remove-bg))] text-rose-800 dark:text-rose-300",
+                      row.kind === "context" && "text-foreground/85",
+                    )}
+                  >
+                    <td className="w-9 select-none border-r border-border/40 px-1.5 text-right tabular-nums text-muted-foreground/75">
+                      {row.oldLine ?? ""}
+                    </td>
+                    <td className="w-9 select-none border-r border-border/40 px-1.5 text-right tabular-nums text-muted-foreground/75">
+                      {row.newLine ?? ""}
+                    </td>
+                    <td
+                      className={cn(
+                        "whitespace-pre px-2",
+                        row.kind === "add" && "border-l-2 border-[hsl(var(--diff-add))]",
+                        row.kind === "remove" && "border-l-2 border-[hsl(var(--diff-remove))]",
+                      )}
+                    >
+                      <span className="mr-1.5 inline-block w-2 select-none opacity-75">
+                        {marker}
+                      </span>
+                      {row.text}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div
+          data-patch-diff-mode="split"
+          className="custom-scrollbar max-h-72 overflow-auto border-y border-border/60 bg-surface-sunken/70 font-mono text-[11px] leading-5"
+        >
+          <table className="w-full min-w-[34rem] table-fixed border-collapse">
+            <thead>
+              <tr className="border-b border-border/50 text-[10px] text-muted-foreground">
+                <th scope="col" className="w-9 px-1.5 py-0.5 text-right font-normal">
+                  #
+                </th>
+                <th scope="col" className="border-r border-border/60 px-2 py-0.5 text-left font-medium">
+                  {translate("agent:patchDiffOriginalCol")}
+                </th>
+                <th scope="col" className="w-9 px-1.5 py-0.5 text-right font-normal">
+                  #
+                </th>
+                <th scope="col" className="px-2 py-0.5 text-left font-medium">
+                  {translate("agent:patchDiffPatchedCol")}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {splitRows.map((row, idx) => {
+                if (row.kind !== "pair") {
+                  return (
+                    <tr
+                      key={idx}
+                      className={cn(
+                        row.kind === "hunk"
+                          ? "bg-primary/10 text-primary"
+                          : "bg-muted/40 text-muted-foreground",
+                      )}
+                    >
+                      <td colSpan={4} className="whitespace-pre px-2.5 py-0.5">
+                        {row.text}
+                      </td>
+                    </tr>
+                  );
+                }
+                const leftRem = row.left?.type === "remove";
+                const rightAdd = row.right?.type === "add";
+                return (
+                  <tr key={idx}>
+                    <td
+                      className={cn(
+                        "select-none border-r border-border/30 px-1.5 text-right tabular-nums text-muted-foreground/75",
+                        leftRem && "bg-[hsl(var(--diff-remove-bg))]",
+                      )}
+                    >
+                      {row.left?.line ?? ""}
+                    </td>
+                    <td
+                      className={cn(
+                        "overflow-x-auto whitespace-pre border-r border-border/60 px-2",
+                        leftRem
+                          ? "border-l-2 border-l-[hsl(var(--diff-remove))] bg-[hsl(var(--diff-remove-bg))] text-rose-800 dark:text-rose-300"
+                          : "text-foreground/85",
+                      )}
+                    >
+                      {row.left ? row.left.text : ""}
+                    </td>
+                    <td
+                      className={cn(
+                        "select-none border-r border-border/30 px-1.5 text-right tabular-nums text-muted-foreground/75",
+                        rightAdd && "bg-[hsl(var(--diff-add-bg))]",
+                      )}
+                    >
+                      {row.right?.line ?? ""}
+                    </td>
+                    <td
+                      className={cn(
+                        "overflow-x-auto whitespace-pre px-2",
+                        rightAdd
+                          ? "border-l-2 border-l-[hsl(var(--diff-add))] bg-[hsl(var(--diff-add-bg))] text-emerald-800 dark:text-emerald-300"
+                          : "text-foreground/85",
+                      )}
+                    >
+                      {row.right ? row.right.text : ""}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export type VerificationFindingLike = Partial<
   Pick<
@@ -1256,6 +1795,13 @@ export function VerificationPacketCard({
   const showFrameworkCaveat = hasFrameworkCaveat(effectiveFinding);
   const isStatic = isStaticVerificationTemplate(effectiveFinding);
   const isSandbox = isSandboxExecutedFinding(effectiveFinding);
+  const externalVerification = extractExternalVerification(effectiveFinding);
+  const browserLiveProof = extractBrowserLiveProof(effectiveFinding);
+  const sanitizerProof = extractSanitizerProof(effectiveFinding);
+  const patchDiffRaw =
+    typeof effectiveFinding.fix_code === "string" && isUnifiedDiff(effectiveFinding.fix_code)
+      ? effectiveFinding.fix_code.trim()
+      : null;
   const artifact = effectiveFinding.verification_artifact ?? null;
   const artifactRecord =
     artifact && typeof artifact === "object"
@@ -1337,6 +1883,10 @@ export function VerificationPacketCard({
       hasLiveProofBlock ||
       blindRepro ||
       patchInfo ||
+      externalVerification ||
+      browserLiveProof ||
+      sanitizerProof ||
+      patchDiffRaw ||
       showCardConfiguredRoles ||
       (!legacy && confirmationState !== "rejected_fp") ||
       isLiveVerified ||
@@ -1427,6 +1977,9 @@ export function VerificationPacketCard({
       isReportIncomplete ||
       isStatic ||
       isSandbox ||
+      externalVerification ||
+      browserLiveProof ||
+      sanitizerProof ||
       provenanceMeta.length > 0 ||
       curlCommand ||
       httpRaw ||
@@ -1495,6 +2048,68 @@ export function VerificationPacketCard({
             >
               <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warning" />
               {translate("agent:verificationProvenanceReportIncomplete")}
+            </span>
+          )}
+
+          {externalVerification && (
+            <span
+              data-external-verification-source={externalVerification.source}
+              className="inline-flex items-center gap-1.5 border border-primary/40 bg-primary/5 px-2 py-0.5 font-medium text-primary"
+            >
+              <ExternalLink aria-hidden="true" className="size-3" />
+              <span>
+                {externalVerification.isNornelle
+                  ? translate("agent:nornelleVerifyPackLabel")
+                  : translate("agent:externalVerifyPackLabel", {
+                      source: externalVerification.source,
+                    })}
+              </span>
+              {externalVerification.verifypackId && (
+                <code className="font-mono text-[11px] text-foreground/85">
+                  {externalVerification.verifypackId}
+                </code>
+              )}
+            </span>
+          )}
+
+          {browserLiveProof && (
+            <span
+              data-browser-live-proof={browserLiveProof.mode ?? "browser"}
+              className={cn(
+                "inline-flex items-center gap-1.5 border px-2 py-0.5 font-medium",
+                browserLiveProof.confirmed
+                  ? "border-success/45 bg-success/10 text-success"
+                  : "border-warning/45 bg-warning/10 text-warning",
+              )}
+            >
+              <Globe aria-hidden="true" className="size-3" />
+              <span>{translate("agent:browserLiveProofLabel")}</span>
+              {browserLiveProof.mode && (
+                <code className="font-mono text-[11px] opacity-90">{browserLiveProof.mode}</code>
+              )}
+            </span>
+          )}
+
+          {sanitizerProof && (
+            <span
+              data-sanitizer-proof={sanitizerProof.verdict}
+              className={cn(
+                "inline-flex items-center gap-1.5 border px-2 py-0.5 font-medium",
+                sanitizerProof.verdict === "bypassable"
+                  ? "border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                  : "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+              )}
+            >
+              {sanitizerProof.verdict === "bypassable" ? (
+                <ShieldAlert aria-hidden="true" className="size-3" />
+              ) : (
+                <ShieldCheck aria-hidden="true" className="size-3" />
+              )}
+              <span>
+                {sanitizerProof.verdict === "bypassable"
+                  ? translate("agent:sanitizerBypassProvenLabel")
+                  : translate("agent:sanitizerSoundLabel")}
+              </span>
             </span>
           )}
 
@@ -1581,6 +2196,183 @@ export function VerificationPacketCard({
       )}
 
       {/* tier_a_live_verified HTTP proof block with one-click curl copy & collapsible Burp Repeater */}
+      {externalVerification && (
+        <div
+          data-external-verification-detail=""
+          className="space-y-1 border-l-2 border-primary/60 bg-primary/5 px-3 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+              <span className="font-semibold text-primary">
+                {externalVerification.isNornelle
+                  ? translate("agent:nornelleVerifyPackLabel")
+                  : translate("agent:externalVerifyPackLabel", {
+                      source: externalVerification.source,
+                    })}
+              </span>
+              {externalVerification.verifypackId && (
+                <code className="font-mono text-[11px] text-foreground">
+                  {externalVerification.verifypackId}
+                </code>
+              )}
+              {externalVerification.verdict && (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {translate("agent:externalVerificationVerdict")}: {externalVerification.verdict}
+                </span>
+              )}
+            </div>
+            <Link
+              to="/settings?tab=nornelle"
+              className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-primary underline-offset-2 hover:underline"
+            >
+              {translate("agent:nornelleSettingsLink")}
+              <ExternalLink aria-hidden="true" className="size-3" />
+            </Link>
+          </div>
+          {externalVerification.summary && (
+            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-foreground/90">
+              {externalVerification.summary}
+            </p>
+          )}
+        </div>
+      )}
+
+      {browserLiveProof && (
+        <div
+          data-browser-live-proof-detail=""
+          className={cn(
+            "space-y-1 border-l-2 px-3 py-2 text-xs",
+            browserLiveProof.confirmed
+              ? "border-success/70 bg-success/5"
+              : "border-warning/70 bg-warning/5",
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span
+              className={cn(
+                "font-semibold",
+                browserLiveProof.confirmed ? "text-success" : "text-warning",
+              )}
+            >
+              {translate("agent:browserLiveProofLabel")}
+            </span>
+            {browserLiveProof.mode && (
+              <code className="font-mono text-[11px] text-foreground">
+                {browserLiveProof.mode}
+              </code>
+            )}
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {browserLiveProof.confirmed
+                ? translate("agent:browserLiveProofConfirmed")
+                : translate("agent:browserLiveProofUnconfirmed")}
+            </span>
+            {browserLiveProof.durationMs !== null && (
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {Math.round(browserLiveProof.durationMs)} ms
+              </span>
+            )}
+          </div>
+          {browserLiveProof.evidenceSummary && (
+            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-foreground/90">
+              {browserLiveProof.evidenceSummary}
+            </p>
+          )}
+          {browserLiveProof.probeDetails.length > 0 && (
+            <dl className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]">
+              {browserLiveProof.probeDetails.map((item) => (
+                <div key={item.kind} className="inline-flex min-w-0 items-baseline gap-1.5">
+                  <dt className="text-muted-foreground">
+                    {translate(
+                      item.kind === "canary"
+                        ? "agent:browserLiveProofCanary"
+                        : item.kind === "dialog"
+                          ? "agent:browserLiveProofDialog"
+                          : "agent:browserLiveProofDomMatch",
+                    )}
+                    :
+                  </dt>
+                  <dd className="break-all text-foreground">{item.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </div>
+      )}
+
+      {sanitizerProof && (
+        <div
+          data-sanitizer-proof-detail={sanitizerProof.verdict}
+          className={cn(
+            "space-y-1.5 border-l-2 px-3 py-2 text-xs",
+            sanitizerProof.verdict === "bypassable"
+              ? "border-rose-500/70 bg-rose-500/5"
+              : "border-emerald-500/70 bg-emerald-500/5",
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span
+              className={cn(
+                "font-semibold",
+                sanitizerProof.verdict === "bypassable"
+                  ? "text-rose-700 dark:text-rose-300"
+                  : "text-emerald-700 dark:text-emerald-300",
+              )}
+            >
+              {sanitizerProof.verdict === "bypassable"
+                ? translate("agent:sanitizerBypassProvenLabel")
+                : translate("agent:sanitizerSoundLabel")}
+            </span>
+            {sanitizerProof.functionName && (
+              <code className="font-mono text-[11px] text-foreground">
+                {sanitizerProof.functionName}
+              </code>
+            )}
+            {sanitizerProof.sinkKind && (
+              <span className="font-mono text-[11px] text-muted-foreground">
+                {sanitizerProof.sinkKind}
+              </span>
+            )}
+            {sanitizerProof.testedPayloadsCount !== null && (
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {translate("agent:sanitizerTestedPayloads", {
+                  count: sanitizerProof.testedPayloadsCount,
+                })}
+              </span>
+            )}
+          </div>
+          {sanitizerProof.reasoning && (
+            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-foreground/90">
+              {sanitizerProof.reasoning}
+            </p>
+          )}
+          {sanitizerProof.verdict === "bypassable" &&
+            sanitizerProof.survivingPayloads.length > 0 && (
+              <div className="space-y-1">
+                <p className="text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                  {translate("agent:sanitizerSurvivingPayloads", {
+                    count: sanitizerProof.survivingPayloads.length,
+                  })}
+                </p>
+                <ul className="space-y-1">
+                  {sanitizerProof.survivingPayloads.map((entry, idx) => (
+                    <li
+                      key={idx}
+                      className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px]"
+                    >
+                      <code className="break-all rounded bg-surface-sunken/80 px-1.5 py-0.5 font-mono text-rose-700 dark:text-rose-300">
+                        {entry.payload}
+                      </code>
+                      {entry.reason && (
+                        <span className="break-words text-muted-foreground">{entry.reason}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+        </div>
+      )}
+
       {hasLiveProofBlock && (
         <div
           data-live-http-proof=""
@@ -1875,6 +2667,17 @@ export function VerificationPacketCard({
           </div>
         );
       })()}
+
+      {patchDiffRaw && (
+        <VerifiedPatchDiffViewer
+          rawDiff={patchDiffRaw}
+          findingId={effectiveFinding.id}
+          filePath={effectiveFinding.file_path}
+          patchVerified={patchInfo?.patch_status === "patch_verified"}
+          copied={copiedKey === "patch_diff"}
+          onCopy={() => void handleCopy("patch_diff", patchDiffRaw, "agent:patchDiffCopied")}
+        />
+      )}
 
       {patchError && (
         <p role="alert" className="text-[11px] text-severity-critical">
