@@ -63,6 +63,10 @@ import {
   type VerificationPacketCardProps,
 } from "./verification-packet/proofExtractors";
 import {
+  CoverageFuzzerProofCard,
+  extractCoverageFuzzerProof,
+  extractMicroserviceTopologyProof,
+  MicroserviceTopologyProofCard,
   NativeCrashProofCard,
   OastProofCard,
   RedosCurveProofCard,
@@ -173,6 +177,8 @@ export function VerificationPacketCard({
   const symbolicProof = extractSymbolicProof(effectiveFinding);
   const nativeCrashProof = extractNativeCrashProof(effectiveFinding);
   const redosProof = extractRedosProof(effectiveFinding);
+  const fuzzProof = extractCoverageFuzzerProof(effectiveFinding);
+  const topologyProof = extractMicroserviceTopologyProof(effectiveFinding);
   const patchDiffRaw =
     typeof effectiveFinding.fix_code === "string" && isUnifiedDiff(effectiveFinding.fix_code)
       ? effectiveFinding.fix_code.trim()
@@ -265,6 +271,8 @@ export function VerificationPacketCard({
       symbolicProof ||
       nativeCrashProof ||
       redosProof ||
+      fuzzProof ||
+      topologyProof ||
       patchDiffRaw ||
       showCardConfiguredRoles ||
       (!legacy && confirmationState !== "rejected_fp") ||
@@ -988,6 +996,8 @@ export function VerificationPacketCard({
       {symbolicProof && <SymbolicProofCard proof={symbolicProof} />}
       {nativeCrashProof && <NativeCrashProofCard proof={nativeCrashProof} />}
       {redosProof && <RedosCurveProofCard proof={redosProof} />}
+      {fuzzProof && <CoverageFuzzerProofCard proof={fuzzProof} />}
+      {topologyProof && <MicroserviceTopologyProofCard proof={topologyProof} />}
 
       {/* Live blind reproduction summary & collapsible sanitized HTTP transcript */}
       {blindRepro && <BlindReproSummaryBlock result={blindRepro} />}

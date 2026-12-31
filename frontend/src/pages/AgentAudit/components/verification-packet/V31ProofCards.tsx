@@ -1,11 +1,14 @@
 import { useTranslation } from "react-i18next";
-import { Activity, Binary, Bug, Radio, ShieldAlert, ShieldCheck, Timer } from "lucide-react";
+import { Activity, Binary, Bug, Lock, Network, Radio, ShieldAlert, ShieldCheck, Timer } from "lucide-react";
+import type { AgentFinding } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
-import type {
-  ResolvedNativeCrashProof,
-  ResolvedOastProof,
-  ResolvedRedosProof,
-  ResolvedSymbolicProof,
+import {
+  asNonEmptyString,
+  asPlainRecord,
+  type ResolvedNativeCrashProof,
+  type ResolvedOastProof,
+  type ResolvedRedosProof,
+  type ResolvedSymbolicProof,
 } from "./proofExtractors";
 
 export function OastProofCard({ proof }: { proof: ResolvedOastProof }) {
@@ -321,6 +324,453 @@ export function RedosCurveProofCard({ proof }: { proof: ResolvedRedosProof }) {
               </div>
             );
           })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export interface ResolvedCoverageFuzzerProof {
+  verified: boolean | null;
+  tier: string | null;
+  engine: string | null;
+  sanitizer: string | null;
+  errorType: string | null;
+  crashInputPreview: string | null;
+  crashInputHex: string | null;
+  minimizedLen: number | null;
+  executions: number | null;
+  coverageEdges: number | null;
+  crashFrames: string[];
+}
+
+export interface ResolvedTopologyEvidenceEntry {
+  key: string;
+  value: string;
+}
+
+export interface ResolvedMicroserviceTopologyProof {
+  verified: boolean | null;
+  tier: string | null;
+  scenario: string | null;
+  servicesStarted: string[];
+  networkIsolated: boolean | null;
+  evidence: ResolvedTopologyEvidenceEntry[];
+  observations: string[];
+}
+
+function asNonNegInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
+}
+
+function formatEvidenceValue(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value.toLocaleString() : null;
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) =>
+        typeof item === "string" || typeof item === "number" || typeof item === "boolean"
+          ? String(item).trim()
+          : "",
+      )
+      .filter((s) => s.length > 0);
+    return parts.length > 0 ? parts.slice(0, 8).join(", ") : null;
+  }
+  const obj = asPlainRecord(value);
+  if (obj) {
+    const pairs = Object.entries(obj)
+      .filter(
+        ([, v]) =>
+          typeof v === "string" ||
+          (typeof v === "number" && Number.isFinite(v)) ||
+          typeof v === "boolean",
+      )
+      .slice(0, 8)
+      .map(([k, v]) => `${k}: ${String(v)}`);
+    return pairs.length > 0 ? pairs.join(", ") : null;
+  }
+  return null;
+}
+
+export function extractCoverageFuzzerProof(
+  finding: Partial<Pick<AgentFinding, "verification_artifact" | "finding_metadata" | "verification_tier">>,
+): ResolvedCoverageFuzzerProof | null {
+  const artifact = asPlainRecord(finding.verification_artifact);
+  const meta = asPlainRecord(finding.finding_metadata);
+  const raw = asPlainRecord(artifact?.fuzz_proof ?? meta?.fuzz_proof);
+  if (!raw) return null;
+
+  const verified =
+    typeof raw.verified === "boolean"
+      ? raw.verified
+      : typeof raw.triggered === "boolean"
+        ? raw.triggered
+        : null;
+  const engine = asNonEmptyString(raw.engine);
+  const sanitizer = asNonEmptyString(raw.sanitizer);
+  const errorType = asNonEmptyString(raw.error_type);
+  const crashInputPreview = asNonEmptyString(raw.crash_input_preview);
+  const crashInputHex = asNonEmptyString(raw.crash_input_hex);
+  const minimizedLen = asNonNegInt(raw.minimized_len);
+  const executions = asNonNegInt(raw.executions);
+  const coverageEdges = asNonNegInt(raw.coverage_edges);
+
+  const crashFrames: string[] = [];
+  const rawFrames = Array.isArray(raw.crash_frames)
+    ? raw.crash_frames
+    : Array.isArray(raw.frames)
+      ? raw.frames
+      : [];
+  for (const frame of rawFrames) {
+    const s = asNonEmptyString(frame);
+    if (s) crashFrames.push(s);
+  }
+
+  if (
+    verified === null &&
+    !engine &&
+    !sanitizer &&
+    !errorType &&
+    !crashInputPreview &&
+    !crashInputHex &&
+    minimizedLen === null &&
+    executions === null &&
+    coverageEdges === null &&
+    crashFrames.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    verified,
+    tier: asNonEmptyString(raw.tier ?? raw.verification_tier) ?? asNonEmptyString(finding.verification_tier),
+    engine,
+    sanitizer,
+    errorType,
+    crashInputPreview,
+    crashInputHex,
+    minimizedLen,
+    executions,
+    coverageEdges,
+    crashFrames,
+  };
+}
+
+export function extractMicroserviceTopologyProof(
+  finding: Partial<Pick<AgentFinding, "verification_artifact" | "finding_metadata" | "verification_tier">>,
+): ResolvedMicroserviceTopologyProof | null {
+  const artifact = asPlainRecord(finding.verification_artifact);
+  const meta = asPlainRecord(finding.finding_metadata);
+  const raw = asPlainRecord(artifact?.topology_proof ?? meta?.topology_proof);
+  if (!raw) return null;
+
+  const verified = typeof raw.verified === "boolean" ? raw.verified : null;
+  const scenario = asNonEmptyString(raw.scenario);
+  const networkIsolated =
+    typeof raw.network_isolated === "boolean" ? raw.network_isolated : null;
+
+  const servicesStarted: string[] = [];
+  if (Array.isArray(raw.services_started)) {
+    for (const svc of raw.services_started) {
+      const s = asNonEmptyString(svc);
+      if (s) servicesStarted.push(s);
+    }
+  }
+
+  const evidence: ResolvedTopologyEvidenceEntry[] = [];
+  const rawEvidence = asPlainRecord(raw.evidence);
+  if (rawEvidence) {
+    for (const [key, val] of Object.entries(rawEvidence)) {
+      if (evidence.length >= 12) break;
+      const formatted = formatEvidenceValue(val);
+      if (formatted) evidence.push({ key, value: formatted });
+    }
+  }
+
+  const observations: string[] = [];
+  if (Array.isArray(raw.observations)) {
+    for (const obs of raw.observations) {
+      const s = asNonEmptyString(obs);
+      if (s) observations.push(s);
+    }
+  }
+
+  if (
+    verified === null &&
+    !scenario &&
+    networkIsolated === null &&
+    servicesStarted.length === 0 &&
+    evidence.length === 0 &&
+    observations.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    verified,
+    tier: asNonEmptyString(raw.tier ?? raw.verification_tier) ?? asNonEmptyString(finding.verification_tier),
+    scenario,
+    servicesStarted,
+    networkIsolated,
+    evidence,
+    observations,
+  };
+}
+
+export function CoverageFuzzerProofCard({ proof }: { proof: ResolvedCoverageFuzzerProof }) {
+  const { t } = useTranslation();
+  const isLiveTier = proof.tier === "tier_a_live_verified";
+  const isVerified = isLiveTier || proof.verified === true;
+  const hasMetrics =
+    proof.minimizedLen !== null || proof.executions !== null || proof.coverageEdges !== null;
+
+  return (
+    <section
+      data-v32-fuzz-proof={proof.sanitizer ?? proof.engine ?? "fuzz"}
+      aria-label={t("agent:v32FuzzProofTitle", "Coverage-Guided Fuzzing Proof")}
+      className="space-y-2 rounded-md border border-border bg-card/60 p-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Bug
+            aria-hidden="true"
+            className={cn(
+              "size-3.5",
+              isVerified ? "text-rose-600 dark:text-rose-400" : "text-primary",
+            )}
+          />
+          <h4 className="font-semibold text-foreground">
+            {t("agent:v32FuzzProofTitle", "Coverage-Guided Fuzzing Proof")}
+          </h4>
+          {(isVerified || proof.verified === false) && (
+            <span
+              data-v32-fuzz-verified={isVerified ? "true" : "false"}
+              className={cn(
+                "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                isVerified
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-border bg-muted/60 text-muted-foreground",
+              )}
+            >
+              {isVerified && <ShieldCheck aria-hidden="true" className="size-3" />}
+              {isLiveTier
+                ? t("agent:v31OastTierVerified", "tier_a_live_verified")
+                : isVerified
+                  ? t("agent:replayProofVerified", "Verified")
+                  : t("agent:replayProofNotVerified", "Not verified")}
+            </span>
+          )}
+          {proof.engine && (
+            <span
+              data-v32-fuzz-engine={proof.engine}
+              className="rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary"
+            >
+              {proof.engine}
+            </span>
+          )}
+          {proof.sanitizer && (
+            <span
+              data-v32-fuzz-sanitizer={proof.sanitizer}
+              className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-rose-700 dark:text-rose-300"
+            >
+              {proof.sanitizer}
+            </span>
+          )}
+        </div>
+        {proof.errorType && (
+          <span className="break-all font-mono text-[11px] text-muted-foreground">
+            {t("agent:v31NativeErrorTypeLabel", "Error Type")}:{" "}
+            <span className="text-foreground">{proof.errorType}</span>
+          </span>
+        )}
+      </div>
+
+      {hasMetrics && (
+        <dl className="grid grid-cols-1 gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums sm:grid-cols-3">
+          {proof.minimizedLen !== null && (
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <dt className="shrink-0 font-sans text-muted-foreground">
+                {t("agent:replayFuzzMinimizedLen", "Minimized length")}:
+              </dt>
+              <dd className="text-foreground">{proof.minimizedLen} B</dd>
+            </div>
+          )}
+          {proof.executions !== null && (
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <dt className="shrink-0 font-sans text-muted-foreground">
+                {t("agent:replayFuzzExecutions", "Executions")}:
+              </dt>
+              <dd className="text-foreground">{proof.executions.toLocaleString()}</dd>
+            </div>
+          )}
+          {proof.coverageEdges !== null && (
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <dt className="shrink-0 font-sans text-muted-foreground">
+                {t("agent:replayFuzzCoverageEdges", "Coverage edges")}:
+              </dt>
+              <dd className="text-foreground">{proof.coverageEdges.toLocaleString()}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+
+      {proof.crashInputPreview && (
+        <div className="space-y-1">
+          <p className="text-[11px] text-muted-foreground">
+            {t("agent:replayFuzzCrashInputPreview", "Crash input preview")}
+          </p>
+          <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-all rounded border border-border/70 bg-surface-sunken px-2.5 py-1.5 font-mono text-[11px] text-foreground">
+            {proof.crashInputPreview}
+          </pre>
+        </div>
+      )}
+
+      {proof.crashInputHex && (
+        <div className="space-y-1">
+          <p className="text-[11px] text-muted-foreground">
+            {t("agent:replayFuzzCrashInputHex", "Crash input (hex)")}
+          </p>
+          <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded border border-border/70 bg-surface-sunken px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+            {proof.crashInputHex}
+          </pre>
+        </div>
+      )}
+
+      {proof.crashFrames.length > 0 && (
+        <div className="space-y-1">
+          <p className="text-[11px] text-muted-foreground">
+            {t("agent:replayFuzzCrashFrames", "Crash frames")}
+          </p>
+          <ol className="max-h-36 space-y-0.5 overflow-auto rounded border border-border/70 bg-surface-sunken px-2.5 py-1.5 font-mono text-[11px] text-foreground">
+            {proof.crashFrames.slice(0, 12).map((frame, idx) => (
+              <li key={`${frame}-${idx}`} className="break-all">
+                <span className="mr-2 select-none text-muted-foreground">#{idx}</span>
+                {frame}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function MicroserviceTopologyProofCard({
+  proof,
+}: {
+  proof: ResolvedMicroserviceTopologyProof;
+}) {
+  const { t } = useTranslation();
+  const isLiveTier = proof.tier === "tier_a_live_verified";
+  const isVerified = isLiveTier || proof.verified === true;
+
+  return (
+    <section
+      data-v32-topology-proof={proof.scenario ?? "topology"}
+      aria-label={t("agent:v32TopologyProofTitle", "Microservice Topology Proof")}
+      className="space-y-2 rounded-md border border-border bg-card/60 p-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Network aria-hidden="true" className="size-3.5 text-primary" />
+          <h4 className="font-semibold text-foreground">
+            {t("agent:v32TopologyProofTitle", "Microservice Topology Proof")}
+          </h4>
+          {(isVerified || proof.verified === false) && (
+            <span
+              data-v32-topology-verified={isVerified ? "true" : "false"}
+              className={cn(
+                "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                isVerified
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-border bg-muted/60 text-muted-foreground",
+              )}
+            >
+              {isVerified && <ShieldCheck aria-hidden="true" className="size-3" />}
+              {isLiveTier
+                ? t("agent:v31OastTierVerified", "tier_a_live_verified")
+                : isVerified
+                  ? t("agent:replayProofVerified", "Verified")
+                  : t("agent:replayProofNotVerified", "Not verified")}
+            </span>
+          )}
+          {proof.networkIsolated === true && (
+            <span
+              data-v32-topology-isolated="true"
+              className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-300"
+            >
+              <Lock aria-hidden="true" className="size-3" />
+              {t("agent:replayNetworkIsolated", "Network isolated")}
+            </span>
+          )}
+        </div>
+        {proof.scenario && (
+          <span className="break-all font-mono text-[11px] text-muted-foreground">
+            {t("agent:replayTopologyScenario", "Scenario")}:{" "}
+            <span className="text-foreground">{proof.scenario}</span>
+          </span>
+        )}
+      </div>
+
+      {proof.servicesStarted.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] text-muted-foreground">
+            {t("agent:replayTopologyServices", "Services started")}:
+          </span>
+          {proof.servicesStarted.map((svc) => (
+            <span
+              key={svc}
+              data-v32-topology-service={svc}
+              className="rounded border border-border/70 bg-surface-sunken px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground"
+            >
+              {svc}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {proof.evidence.length > 0 && (
+        <div className="space-y-1">
+          <p className="text-[11px] text-muted-foreground">
+            {t("agent:v32TopologyEvidenceLabel", "Evidence")}
+          </p>
+          <dl className="grid grid-cols-1 gap-x-4 gap-y-1 rounded border border-border/70 bg-surface-sunken px-2.5 py-1.5 font-mono text-[11px] sm:grid-cols-2">
+            {proof.evidence.map((entry) => (
+              <div key={entry.key} className="flex min-w-0 items-baseline gap-1.5">
+                <dt className="shrink-0 text-muted-foreground">{entry.key}:</dt>
+                <dd className="break-all tabular-nums text-foreground">{entry.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+
+      {proof.observations.length > 0 && (
+        <div className="space-y-1 border-t border-border/50 pt-2">
+          <p className="text-[11px] text-muted-foreground">
+            {t("agent:replayTopologyObservations", "Observations")}
+          </p>
+          <ul className="space-y-1 font-mono text-[11px]">
+            {proof.observations.slice(0, 8).map((obs, idx) => (
+              <li
+                key={`${obs}-${idx}`}
+                className="flex items-baseline gap-2 break-all text-foreground"
+              >
+                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary" />
+                <span>{obs}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </section>

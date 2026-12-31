@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { Database, Filter, GitCommitHorizontal } from "lucide-react";
+import { Cpu, Database, Filter, GitCommitHorizontal, PackageSearch } from "lucide-react";
 import { cn } from "@/shared/utils/utils";
 import { asObjectRecord } from "./helpers";
 
@@ -8,6 +8,32 @@ interface IndexCacheData {
   reusedFiles: number | null;
   reparsedFiles: number | null;
   elapsedMs: number | null;
+}
+
+type ArtifactKind = "jvm" | "python" | "wasm" | "dockerfile";
+
+const ARTIFACT_KINDS: readonly ArtifactKind[] = ["jvm", "python", "wasm", "dockerfile"];
+
+const ARTIFACT_KIND_LABEL_KEY: Record<ArtifactKind, string> = {
+  jvm: "agent:v32ArtifactKindJvm",
+  python: "agent:v32ArtifactKindPython",
+  wasm: "agent:v32ArtifactKindWasm",
+  dockerfile: "agent:v32ArtifactKindDockerfile",
+};
+
+interface ArtifactAuditData {
+  artifactsScanned: number | null;
+  findingsCount: number | null;
+  critical: number | null;
+  high: number | null;
+  byKind: Array<{ kind: ArtifactKind; count: number }>;
+}
+
+interface SliceSemanticCacheData {
+  hits: number | null;
+  misses: number | null;
+  hitRatio: number | null;
+  enabled: boolean | null;
 }
 
 function asFiniteNumber(value: unknown): number | null {
@@ -25,6 +51,56 @@ function extractIndexCache(repoStats: Record<string, unknown> | null): IndexCach
     return null;
   }
   return { hitRatio, reusedFiles, reparsedFiles, elapsedMs };
+}
+
+function extractArtifactAudit(repoStats: Record<string, unknown> | null): ArtifactAuditData | null {
+  const container = asObjectRecord(repoStats?.artifact_audit);
+  if (!container) return null;
+  const raw = asObjectRecord(container.summary) ?? container;
+  const artifactsScanned = asFiniteNumber(raw.artifacts_scanned);
+  const findingsCount = asFiniteNumber(raw.findings_count);
+  const critical = asFiniteNumber(raw.critical);
+  const high = asFiniteNumber(raw.high);
+  const byKindRaw = asObjectRecord(raw.by_kind);
+  const byKind: ArtifactAuditData["byKind"] = [];
+  if (byKindRaw) {
+    for (const kind of ARTIFACT_KINDS) {
+      const count = asFiniteNumber(byKindRaw[kind]);
+      if (count !== null && count > 0) {
+        byKind.push({ kind, count });
+      }
+    }
+  }
+  if (
+    artifactsScanned === null &&
+    findingsCount === null &&
+    critical === null &&
+    high === null &&
+    byKind.length === 0
+  ) {
+    return null;
+  }
+  return { artifactsScanned, findingsCount, critical, high, byKind };
+}
+
+function extractSliceSemanticCache(
+  repoStats: Record<string, unknown> | null,
+): SliceSemanticCacheData | null {
+  const raw = asObjectRecord(repoStats?.slice_semantic_cache);
+  if (!raw) return null;
+  const hits = asFiniteNumber(raw.hits);
+  const misses = asFiniteNumber(raw.misses);
+  const hitRatio = asFiniteNumber(raw.hit_ratio);
+  const enabled = typeof raw.enabled === "boolean" ? raw.enabled : null;
+  if (hits === null && misses === null && hitRatio === null && enabled === null) {
+    return null;
+  }
+  return { hits, misses, hitRatio, enabled };
+}
+
+function toHitPct(ratio: number | null | undefined): number | null {
+  if (ratio === null || ratio === undefined) return null;
+  return ratio <= 1 ? ratio * 100 : Math.min(100, ratio);
 }
 
 function extractCompactEntries(
@@ -54,21 +130,25 @@ export function IncrementalIndexStrip({
   const { t } = useTranslation();
   const statsRecord = asObjectRecord(repoStats);
   const indexCache = extractIndexCache(statsRecord);
+  const artifactAudit = extractArtifactAudit(statsRecord);
+  const sliceSemanticCache = extractSliceSemanticCache(statsRecord);
   const funnelEntries = extractCompactEntries(asObjectRecord(statsRecord?.funnel_telemetry));
   const incrementalEntries = extractCompactEntries(
     asObjectRecord(statsRecord?.incremental_summary),
   );
 
-  if (!indexCache && funnelEntries.length === 0 && incrementalEntries.length === 0) {
+  if (
+    !indexCache &&
+    !artifactAudit &&
+    !sliceSemanticCache &&
+    funnelEntries.length === 0 &&
+    incrementalEntries.length === 0
+  ) {
     return null;
   }
 
-  const hitPct =
-    indexCache?.hitRatio !== null && indexCache?.hitRatio !== undefined
-      ? indexCache.hitRatio <= 1
-        ? indexCache.hitRatio * 100
-        : Math.min(100, indexCache.hitRatio)
-      : null;
+  const hitPct = toHitPct(indexCache?.hitRatio);
+  const sliceHitPct = toHitPct(sliceSemanticCache?.hitRatio);
 
   return (
     <section
@@ -136,6 +216,95 @@ export function IncrementalIndexStrip({
             <span className="text-muted-foreground">
               <span className="font-sans">{t("agent:v31IndexElapsed", "Elapsed")}:</span>{" "}
               <span className="text-foreground">{Math.round(indexCache.elapsedMs)} ms</span>
+            </span>
+          )}
+        </div>
+      )}
+
+      {artifactAudit && (
+        <div
+          data-v32-artifact-audit=""
+          className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground"
+        >
+          <span className="inline-flex items-center gap-1.5 font-sans text-xs font-medium text-muted-foreground">
+            <PackageSearch aria-hidden="true" className="size-3.5 text-primary" />
+            {t("agent:v32ArtifactAuditTitle", "Artifact Audit")}
+          </span>
+          {artifactAudit.artifactsScanned !== null && (
+            <span>
+              <span className="font-sans">{t("agent:v32ArtifactScanned", "Scanned")}:</span>{" "}
+              <span className="text-foreground">{artifactAudit.artifactsScanned.toLocaleString()}</span>
+            </span>
+          )}
+          {artifactAudit.findingsCount !== null && (
+            <span>
+              <span className="font-sans">{t("agent:v32ArtifactFindings", "Findings")}:</span>{" "}
+              <span className="text-foreground">{artifactAudit.findingsCount.toLocaleString()}</span>
+            </span>
+          )}
+          {artifactAudit.critical !== null && artifactAudit.critical > 0 && (
+            <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-300">
+              {t("agent:v32ArtifactCritical", "Critical")}: {artifactAudit.critical.toLocaleString()}
+            </span>
+          )}
+          {artifactAudit.high !== null && artifactAudit.high > 0 && (
+            <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+              {t("agent:v32ArtifactHigh", "High")}: {artifactAudit.high.toLocaleString()}
+            </span>
+          )}
+          {artifactAudit.byKind.map(({ kind, count }) => (
+            <span
+              key={kind}
+              data-v32-artifact-kind={kind}
+              className="rounded border border-border/70 bg-surface-sunken px-1.5 py-0.5 text-[10px] text-foreground"
+            >
+              {t(ARTIFACT_KIND_LABEL_KEY[kind], kind)} {count.toLocaleString()}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {sliceSemanticCache && (
+        <div
+          data-v32-slice-semantic-cache=""
+          className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground"
+        >
+          <span className="inline-flex items-center gap-1.5 font-sans text-xs font-medium text-muted-foreground">
+            <Cpu aria-hidden="true" className="size-3.5 text-primary" />
+            {t("agent:v32SliceCacheTitle", "Slice Semantic Cache")}
+          </span>
+          {sliceSemanticCache.enabled === false && (
+            <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 font-sans text-[10px] font-medium text-muted-foreground">
+              {t("agent:v32SliceCacheDisabled", "Disabled")}
+            </span>
+          )}
+          {sliceHitPct !== null && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="font-sans">{t("agent:v32SliceCacheHitRatio", "Hit Ratio")}</span>
+              <span
+                className={cn(
+                  "font-semibold",
+                  sliceHitPct >= 70
+                    ? "text-emerald-700 dark:text-emerald-300"
+                    : sliceHitPct >= 30
+                      ? "text-amber-700 dark:text-amber-300"
+                      : "text-foreground",
+                )}
+              >
+                {sliceHitPct.toFixed(1)}%
+              </span>
+            </span>
+          )}
+          {sliceSemanticCache.hits !== null && (
+            <span>
+              <span className="font-sans">{t("agent:v32SliceCacheHits", "Hits")}:</span>{" "}
+              <span className="text-foreground">{sliceSemanticCache.hits.toLocaleString()}</span>
+            </span>
+          )}
+          {sliceSemanticCache.misses !== null && (
+            <span>
+              <span className="font-sans">{t("agent:v32SliceCacheMisses", "Misses")}:</span>{" "}
+              <span className="text-foreground">{sliceSemanticCache.misses.toLocaleString()}</span>
             </span>
           )}
         </div>
