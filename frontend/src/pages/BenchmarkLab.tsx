@@ -30,6 +30,38 @@ import { cn } from "@/shared/utils/utils";
 
 const PREFERRED_LANG_ORDER = ["go", "java", "php", "python", "typescript"];
 
+export interface V31FrontierMetric {
+  passed?: boolean;
+  status?: string;
+  recall?: number;
+  precision?: number;
+  fp_rate?: number;
+  neg_control_fp_rate?: number;
+  speedup?: number;
+  speedup_ratio?: number;
+  hit_ratio?: number;
+  elapsed_ms?: number;
+  cases_passed?: number;
+  cases_total?: number;
+  sat_proven?: number;
+  unsat_proven?: number;
+  detail?: string;
+}
+
+export interface V31FrontierSuite {
+  passed?: boolean;
+  field_sensitive_taint?: V31FrontierMetric;
+  virtual_dispatch_di?: V31FrontierMetric;
+  closure_taint?: V31FrontierMetric;
+  z3_compound_proof?: V31FrontierMetric;
+  redos_timing_prover?: V31FrontierMetric;
+  incremental_index_speedup?: V31FrontierMetric;
+}
+
+interface BenchmarkRunWithV31 extends OfflineBenchmarkRun {
+  v31_frontier?: V31FrontierSuite | null;
+}
+
 function formatPct(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   const pct = value <= 1 && value >= 0 ? value * 100 : value;
@@ -263,6 +295,57 @@ export default function BenchmarkLabPage() {
     }
     return runs[0];
   }, [runs, selectedRunId]);
+
+  const v31Frontier = (activeRun as BenchmarkRunWithV31 | null)?.v31_frontier ?? null;
+  const v31FrontierCards = useMemo(() => {
+    if (!v31Frontier) return [];
+    const defs: Array<{
+      key: keyof Omit<V31FrontierSuite, "passed">;
+      title: string;
+    }> = [
+      {
+        key: "field_sensitive_taint",
+        title: translate("agent:benchmarkV31FieldSensitive", {
+          defaultValue: "Field-Sensitive Taint + Sibling Neg Control",
+        }),
+      },
+      {
+        key: "virtual_dispatch_di",
+        title: translate("agent:benchmarkV31VirtualDispatch", {
+          defaultValue: "Virtual Dispatch / DI",
+        }),
+      },
+      {
+        key: "closure_taint",
+        title: translate("agent:benchmarkV31ClosureTaint", {
+          defaultValue: "Closure Taint",
+        }),
+      },
+      {
+        key: "z3_compound_proof",
+        title: translate("agent:benchmarkV31Z3Compound", {
+          defaultValue: "Z3 Compound Bypass & Unsat Proof",
+        }),
+      },
+      {
+        key: "redos_timing_prover",
+        title: translate("agent:benchmarkV31RedosProver", {
+          defaultValue: "ReDoS Timing Prover",
+        }),
+      },
+      {
+        key: "incremental_index_speedup",
+        title: translate("agent:benchmarkV31IncrementalSpeedup", {
+          defaultValue: "Incremental CodeIndex Speedup",
+        }),
+      },
+    ];
+    return defs.flatMap((def) => {
+      const metric = v31Frontier[def.key];
+      if (!metric || typeof metric !== "object") return [];
+      return [{ ...def, metric }];
+    });
+  }, [v31Frontier, translate]);
 
   const sortedLanguages = useMemo(() => {
     const perLanguage = activeRun?.call_chain?.per_language;
@@ -502,6 +585,181 @@ export default function BenchmarkLabPage() {
               </div>
             ) : (
               <div className="space-y-6">
+                {/* v31 Frontier Suite Card Grid (gracefully omitted when absent) */}
+                {v31FrontierCards.length > 0 && (
+                  <section
+                    data-v31-frontier=""
+                    aria-label={translate("agent:benchmarkV31FrontierTitle", {
+                      defaultValue: "v31 Frontier Suite",
+                    })}
+                    className="space-y-3"
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "size-2 shrink-0 rounded-full",
+                              v31Frontier?.passed === false ? "bg-severity-critical" : "bg-success",
+                            )}
+                          />
+                          <h3 className="text-sm font-semibold text-foreground">
+                            {translate("agent:benchmarkV31FrontierTitle", {
+                              defaultValue: "v31 Frontier Suite",
+                            })}
+                          </h3>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          {translate("agent:benchmarkV31FrontierSubtitle", {
+                            defaultValue:
+                              "Precision taint, dispatch/closure propagation, Z3 symbolic proofs, ReDoS timing, and incremental index cache metrics.",
+                          })}
+                        </p>
+                      </div>
+                      {typeof v31Frontier?.passed === "boolean" && (
+                        <span
+                          className={cn(
+                            "font-mono text-[11px] font-semibold",
+                            v31Frontier.passed ? "text-success" : "text-severity-critical",
+                          )}
+                        >
+                          {v31Frontier.passed
+                            ? translate("agent:benchmarkStatusPass", { defaultValue: "PASS" })
+                            : translate("agent:benchmarkStatusFail", { defaultValue: "FAIL" })}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {v31FrontierCards.map(({ key, title, metric }) => {
+                        const isPassed =
+                          typeof metric.passed === "boolean"
+                            ? metric.passed
+                            : metric.status
+                              ? metric.status.toLowerCase() === "passed" ||
+                                metric.status.toLowerCase() === "pass"
+                              : null;
+                        const negFp = metric.neg_control_fp_rate ?? metric.fp_rate;
+                        const speedup = metric.speedup ?? metric.speedup_ratio;
+                        return (
+                          <article
+                            key={key}
+                            data-v31-frontier-card={key}
+                            className="space-y-2 rounded-md border border-border/70 bg-card/70 p-3 text-xs"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <h4 className="font-medium leading-snug text-foreground">{title}</h4>
+                              {isPassed !== null && (
+                                <span
+                                  className={cn(
+                                    "inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-semibold",
+                                    isPassed ? "text-success" : "text-severity-critical",
+                                  )}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={cn(
+                                      "size-1.5 rounded-full",
+                                      isPassed ? "bg-success" : "bg-severity-critical",
+                                    )}
+                                  />
+                                  {isPassed
+                                    ? translate("agent:benchmarkStatusPass", { defaultValue: "PASS" })
+                                    : translate("agent:benchmarkStatusFail", { defaultValue: "FAIL" })}
+                                </span>
+                              )}
+                            </div>
+
+                            <dl className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                              {typeof metric.recall === "number" && (
+                                <div>
+                                  <dt className="font-sans text-[10px]">
+                                    {translate("agent:benchmarkMetricRecall", { defaultValue: "Recall" })}
+                                  </dt>
+                                  <dd className="text-foreground">{formatPct(metric.recall)}</dd>
+                                </div>
+                              )}
+                              {typeof metric.precision === "number" && (
+                                <div>
+                                  <dt className="font-sans text-[10px]">
+                                    {translate("agent:benchmarkMetricPrecision", { defaultValue: "Precision" })}
+                                  </dt>
+                                  <dd className="text-foreground">{formatPct(metric.precision)}</dd>
+                                </div>
+                              )}
+                              {typeof negFp === "number" && (
+                                <div>
+                                  <dt className="font-sans text-[10px]">
+                                    {translate("agent:benchmarkV31NegCtrlFp", { defaultValue: "Neg Ctrl FP" })}
+                                  </dt>
+                                  <dd
+                                    className={cn(
+                                      negFp === 0 ? "text-success" : "text-severity-critical",
+                                    )}
+                                  >
+                                    {formatPct(negFp)}
+                                  </dd>
+                                </div>
+                              )}
+                              {typeof speedup === "number" && (
+                                <div>
+                                  <dt className="font-sans text-[10px]">
+                                    {translate("agent:benchmarkV31Speedup", { defaultValue: "Speedup" })}
+                                  </dt>
+                                  <dd className="text-primary">{speedup.toFixed(1)}×</dd>
+                                </div>
+                              )}
+                              {typeof metric.hit_ratio === "number" && (
+                                <div>
+                                  <dt className="font-sans text-[10px]">
+                                    {translate("agent:benchmarkV31HitRatio", { defaultValue: "Hit Ratio" })}
+                                  </dt>
+                                  <dd className="text-foreground">{formatPct(metric.hit_ratio)}</dd>
+                                </div>
+                              )}
+                              {typeof metric.elapsed_ms === "number" && (
+                                <div>
+                                  <dt className="font-sans text-[10px]">
+                                    {translate("agent:benchmarkColRuntime", { defaultValue: "耗时" })}
+                                  </dt>
+                                  <dd className="text-foreground">{formatDurationMs(metric.elapsed_ms)}</dd>
+                                </div>
+                              )}
+                            </dl>
+
+                            {(typeof metric.sat_proven === "number" ||
+                              typeof metric.unsat_proven === "number") && (
+                              <p className="font-mono text-[11px] tabular-nums text-foreground">
+                                {translate("agent:benchmarkV31SatUnsat", {
+                                  sat: metric.sat_proven ?? 0,
+                                  unsat: metric.unsat_proven ?? 0,
+                                  defaultValue: "SAT {{sat}} / UNSAT {{unsat}}",
+                                })}
+                              </p>
+                            )}
+
+                            {typeof metric.cases_passed === "number" &&
+                              typeof metric.cases_total === "number" && (
+                                <p className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                                  {translate("agent:benchmarkV31Cases", {
+                                    passed: metric.cases_passed,
+                                    total: metric.cases_total,
+                                    defaultValue: "{{passed}}/{{total}} cases",
+                                  })}
+                                </p>
+                              )}
+
+                            {metric.detail && (
+                              <p className="text-[11px] text-muted-foreground">{metric.detail}</p>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
                 {/* v26 Adversarial Multi-Domain Scorecard (Focal Comparison Section) */}
                 {activeRun.v26_adversarial && (
                   <section

@@ -599,6 +599,62 @@ export interface AgentTaskDiffResponse {
   [key: string]: unknown;
 }
 
+export interface RegressionComparisonItem {
+  fingerprint: string;
+  id: string;
+  title: string;
+  vulnerability_type: string;
+  severity: string;
+  cwe_id?: string | null;
+  file_path?: string | null;
+  line_start?: number | null;
+  verification_tier?: string | null;
+  status?: string | null;
+  has_verified_patch: boolean;
+  inherited_from_task_id?: string | null;
+}
+
+export interface TaskComparisonResponse {
+  project_id: string;
+  base_task_id: string;
+  target_task_id: string;
+  snapshot_id: string | null;
+  summary: {
+    new_count: number;
+    fixed_count: number;
+    persisted_count: number;
+    reopened_count: number;
+    verified_patch_count: number;
+    reused_slices: number;
+    impacted_slices: number;
+    by_severity: Record<string, number>;
+    by_cwe: Record<string, number>;
+  };
+  new: RegressionComparisonItem[];
+  fixed: RegressionComparisonItem[];
+  persisted: RegressionComparisonItem[];
+  reopened: RegressionComparisonItem[];
+}
+
+export interface RegressionSnapshotSummary {
+  id: string;
+  base_task_id: string;
+  target_task_id: string;
+  new_count: number;
+  fixed_count: number;
+  persisted_count: number;
+  reopened_count: number;
+  verified_patch_count: number;
+  summary: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ProjectRegressionsResponse {
+  project_id: string;
+  items: RegressionSnapshotSummary[];
+  total: number;
+}
+
 export interface VerifyChainLiveResponse {
   chain_id?: string;
   verification_status?: "live_verified" | "static_hypothesis" | string | null;
@@ -1264,6 +1320,35 @@ export async function getAgentTaskDiff(
       params: baselineTaskId ? { baseline_task_id: baselineTaskId } : undefined,
       signal,
     },
+  );
+  return response.data;
+}
+
+/**
+ * 对比目标任务与基线任务的漏洞回归状态 (v31)
+ */
+export async function compareAgentTasks(
+  taskId: string,
+  baselineTaskId: string,
+  signal?: AbortSignal,
+): Promise<TaskComparisonResponse> {
+  const response = await apiClient.get<TaskComparisonResponse>(
+    `/agent-tasks/${encodeURIComponent(taskId)}/compare/${encodeURIComponent(baselineTaskId)}`,
+    { signal },
+  );
+  return response.data;
+}
+
+/**
+ * 获取项目历史回归快照列表 (v31)
+ */
+export async function listProjectRegressions(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectRegressionsResponse> {
+  const response = await apiClient.get<ProjectRegressionsResponse>(
+    `/agent-tasks/projects/${encodeURIComponent(projectId)}/regressions`,
+    { signal },
   );
   return response.data;
 }

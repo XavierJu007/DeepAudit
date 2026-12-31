@@ -1,8 +1,8 @@
 import { useTranslation } from "react-i18next";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { isAxiosError } from "axios";
-import { AlertTriangle, ChevronDown, Fingerprint, Layers, ListFilter, ShieldCheck, Sparkles, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, Fingerprint, GitCompare, Layers, ListFilter, ShieldCheck, Sparkles, Terminal, X } from "lucide-react";
 import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cancelAgentTask, resumeAgentTask, type AgentFinding, type AgentTask } from "@/shared/api/agentTasks";
@@ -24,8 +24,9 @@ import ReportExportDialog from "./components/LazyReportExportDialog";
 import { StagePipelineHeader, type StageKey } from "./components/StagePipelineHeader";
 import { StageBaselineView } from "./components/StageBaselineView";
 import { StageArchitectView } from "./components/StageArchitectView";
-import { SourceCodeDrawer, type SourceCodeCopilotContext } from "./components/SourceCodeDrawer";
-import { AuditCopilotDrawer, type CopilotContextTarget } from "./components/AuditCopilotDrawer";
+import { KeyboardShortcutsPopover } from "./components/KeyboardShortcutsPopover";
+import type { SourceCodeCopilotContext, TaintStepLocation } from "./components/SourceCodeDrawer";
+import type { CopilotContextTarget } from "./components/AuditCopilotDrawer";
 import {
   StageCriticView,
   StageHuntingView,
@@ -36,10 +37,72 @@ import { LiveActivityRail } from "./components/LiveActivityRail";
 import { useAuth } from "@/shared/context/AuthContext";
 import { useTaskPermissions } from "@/shared/utils/permissions";
 import { useAgentAuditState, type AgentAuditStateHook } from "./hooks/useAgentAuditState";
+import { useWorkbenchShortcuts } from "./hooks/useWorkbenchShortcuts";
 import type { TraceState } from "./trace";
-import { extractInterruptionReasons, statusLabels } from "./workbench";
+import { extractInterruptionReasons, orderedEvidence, statusLabels } from "./workbench";
 import { formatTitle } from "./utils";
 import "./workbench.css";
+
+const LazySourceCodeDrawer = lazy(() =>
+  import("./components/SourceCodeDrawer").then((mod) => ({ default: mod.SourceCodeDrawer })),
+);
+const LazyAuditCopilotDrawer = lazy(() =>
+  import("./components/AuditCopilotDrawer").then((mod) => ({ default: mod.AuditCopilotDrawer })),
+);
+const LazyRegressionComparePanel = lazy(() => import("./components/RegressionComparePanel"));
+
+function normalizeTaintStep(raw: unknown): TaintStepLocation | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const file =
+    typeof rec.file === "string" && rec.file.trim()
+      ? rec.file.trim()
+      : typeof rec.file_path === "string" && rec.file_path.trim()
+        ? rec.file_path.trim()
+        : "";
+  const lineRaw = rec.line ?? rec.line_start;
+  const line = typeof lineRaw === "number" && Number.isFinite(lineRaw) && lineRaw > 0 ? Math.floor(lineRaw) : 0;
+  if (!file || line <= 0) return null;
+  const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "propagator";
+  return {
+    file,
+    line,
+    role,
+    symbol: typeof rec.symbol === "string" && rec.symbol.trim() ? rec.symbol.trim() : undefined,
+    access_path: typeof rec.access_path === "string" && rec.access_path.trim() ? rec.access_path.trim() : null,
+    dispatch_kind: typeof rec.dispatch_kind === "string" && rec.dispatch_kind.trim() ? rec.dispatch_kind.trim() : null,
+    snippet:
+      typeof rec.snippet === "string"
+        ? rec.snippet
+        : typeof rec.code_snippet === "string"
+          ? rec.code_snippet
+          : null,
+  };
+}
+
+function extractTaintSteps(finding: AgentFinding | undefined): TaintStepLocation[] {
+  if (!finding) return [];
+  const artifact = finding.verification_artifact as unknown as Record<string, unknown> | null | undefined;
+  const metadata = finding.finding_metadata as unknown as Record<string, unknown> | null | undefined;
+  const candidates: unknown[] = [
+    artifact?.step_locations,
+    metadata?.step_locations,
+    finding.dataflow_path,
+  ];
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate) || candidate.length === 0) continue;
+    const normalized = candidate
+      .map(normalizeTaintStep)
+      .filter((item): item is TaintStepLocation => item !== null);
+    if (normalized.length > 0) return normalized;
+  }
+  if (Array.isArray(finding.evidence_chain) && finding.evidence_chain.length > 0) {
+    return orderedEvidence(finding.evidence_chain)
+      .map(normalizeTaintStep)
+      .filter((item): item is TaintStepLocation => item !== null);
+  }
+  return [];
+}
 
 const LEGACY_PARTIAL_MSG = "审计尚未完整完成，可点击断点续跑继续审计。";
 
@@ -149,8 +212,11 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const [resuming, setResuming] = useState(false);
   const [showInterruptDetails, setShowInterruptDetails] = useState(false);
   const [sourcePreview, setSourcePreview] = useState<SourceLocationTarget | null>(null);
+  const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [copilotContext, setCopilotContext] = useState<CopilotContextTarget | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const setViewMode = useCallback((next: "stages" | "debug") => {
     setViewModeState(next);
@@ -221,9 +287,28 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
     }
   }, [audit.v2, findingsById, refreshFindings, viewMode]);
 
+  const navigableFindings = useMemo(
+    () => (findings ?? []).filter((f) => !audit.v2 || f.critic_verdict !== "rejected_fp"),
+    [findings, audit.v2],
+  );
+
+  const focusedFinding = focusId ? findingsById.get(focusId) : undefined;
+  const focusedTaintSteps = useMemo(() => extractTaintSteps(focusedFinding), [focusedFinding]);
+
+  const drawerTaintSteps = useMemo(() => {
+    if (!sourcePreview || focusedTaintSteps.length === 0) return undefined;
+    const matchesStep = focusedTaintSteps.some((step) => step.file === sourcePreview.filePath);
+    const matchesFindingFile = Boolean(focusedFinding?.file_path && focusedFinding.file_path === sourcePreview.filePath);
+    return matchesStep || matchesFindingFile ? focusedTaintSteps : undefined;
+  }, [sourcePreview, focusedTaintSteps, focusedFinding]);
+
   const openSourcePreview = useCallback((loc: SourceLocationTarget) => {
     setSourcePreview(loc);
-  }, []);
+    const matchIndex = focusedTaintSteps.findIndex(
+      (step) => step.file === loc.filePath && (!loc.lineStart || step.line === loc.lineStart),
+    );
+    setActiveStepIndex(matchIndex >= 0 ? matchIndex : 0);
+  }, [focusedTaintSteps]);
 
   const handleAskCopilotFromSource = useCallback((ctx: SourceCodeCopilotContext) => {
     setCopilotContext(ctx);
@@ -234,8 +319,73 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const handleSelectFindingFromDrawer = useCallback((id: string) => {
     setSourcePreview(null);
     setCopilotOpen(false);
+    setCompareOpen(false);
     selectFinding(id);
   }, [selectFinding]);
+
+  const stepFindingBy = useCallback(
+    (delta: 1 | -1) => {
+      if (navigableFindings.length === 0) return;
+      const currentIdx = focusId ? navigableFindings.findIndex((f) => f.id === focusId) : -1;
+      const nextIdx =
+        currentIdx === -1
+          ? delta === 1
+            ? 0
+            : navigableFindings.length - 1
+          : (currentIdx + delta + navigableFindings.length) % navigableFindings.length;
+      selectFinding(navigableFindings[nextIdx].id);
+    },
+    [navigableFindings, focusId, selectFinding],
+  );
+
+  const stepHopBy = useCallback(
+    (delta: 1 | -1) => {
+      if (!drawerTaintSteps || drawerTaintSteps.length === 0) return;
+      setActiveStepIndex((prev) =>
+        Math.min(Math.max(prev + delta, 0), drawerTaintSteps.length - 1),
+      );
+    },
+    [drawerTaintSteps],
+  );
+
+  const focusFindingsSearch = useCallback(() => {
+    const existing = document.querySelector<HTMLInputElement>('input[type="search"]');
+    if (existing) {
+      existing.focus();
+      return;
+    }
+    if (audit.v2 && viewMode === "stages") {
+      setManualStage("reporting");
+    } else {
+      setTab("findings");
+    }
+    window.setTimeout(() => {
+      document.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
+    }, 0);
+  }, [audit.v2, viewMode]);
+
+  const handleShortcutClose = useCallback(() => {
+    if (shortcutsOpen) {
+      setShortcutsOpen(false);
+      return;
+    }
+    if (compareOpen && !sourcePreview && !copilotOpen) {
+      setCompareOpen(false);
+    }
+  }, [shortcutsOpen, compareOpen, sourcePreview, copilotOpen]);
+
+  useWorkbenchShortcuts({
+    onNextFinding: navigableFindings.length > 0 ? () => stepFindingBy(1) : undefined,
+    onPrevFinding: navigableFindings.length > 0 ? () => stepFindingBy(-1) : undefined,
+    onNextHop: drawerTaintSteps && drawerTaintSteps.length > 0 ? () => stepHopBy(1) : undefined,
+    onPrevHop: drawerTaintSteps && drawerTaintSteps.length > 0 ? () => stepHopBy(-1) : undefined,
+    onFocusSearch: focusFindingsSearch,
+    onToggleHelp: () => setShortcutsOpen((prev) => !prev),
+    onClose:
+      shortcutsOpen || (compareOpen && !sourcePreview && !copilotOpen)
+        ? handleShortcutClose
+        : undefined,
+  });
 
   async function cancel() {
     if (!canCancel || !audit.v2 || cancelling) return;
@@ -306,6 +456,22 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
           canResume={canResume} isResuming={resuming} onResume={resume} onExport={() => setExportOpen(true)} onNewAudit={onNew} />
         {audit.v2 && (
           <div className="flex shrink-0 items-center justify-end gap-2 border-b border-border/50 bg-card/60 px-4 py-1.5 lg:px-5">
+            <button
+              type="button"
+              onClick={() => setCompareOpen(prev => !prev)}
+              aria-expanded={compareOpen}
+              aria-controls="regression-compare-drawer"
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors",
+                compareOpen
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border/70 bg-transparent text-muted-foreground hover:border-primary/60 hover:bg-surface-hover hover:text-foreground",
+              )}
+            >
+              <GitCompare className="size-3.5 text-primary" />
+              <span>{translate("agent:compareButtonLabel", { defaultValue: "Compare" })}</span>
+            </button>
+            <KeyboardShortcutsPopover open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
             <button
               type="button"
               onClick={() => setCopilotOpen(prev => !prev)}
@@ -513,24 +679,90 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
         {exportOpen && <ReportExportDialog open={exportOpen} onOpenChange={setExportOpen} task={task} findings={audit.findings.data ?? []} />}
         {audit.v2 && (
           <>
-            <AuditCopilotDrawer
-              taskId={taskId}
-              open={copilotOpen}
-              onClose={() => setCopilotOpen(false)}
-              context={copilotContext}
-              onClearContext={() => setCopilotContext(null)}
-              onOpenSource={openSourcePreview}
-              onSelectFinding={handleSelectFindingFromDrawer}
-              onFindingsPromoted={() => audit.findings.refresh()}
-              disableEscape={Boolean(sourcePreview)}
-            />
-            <SourceCodeDrawer
-              taskId={taskId}
-              target={sourcePreview}
-              onClose={() => setSourcePreview(null)}
-              onAskCopilot={handleAskCopilotFromSource}
-              onSelectFinding={handleSelectFindingFromDrawer}
-            />
+            {compareOpen && (
+              <div className="fixed inset-0 z-40 flex justify-end">
+                <div
+                  aria-hidden="true"
+                  onClick={() => setCompareOpen(false)}
+                  className="fixed inset-0 bg-background/50 backdrop-blur-[1px]"
+                />
+                <aside
+                  id="regression-compare-drawer"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={translate("agent:compareDrawerTitle", {
+                    defaultValue: "Regression Compare Workbench",
+                  })}
+                  className="relative z-10 flex h-full w-full max-w-3xl flex-col border-l border-border bg-card text-foreground shadow-xl"
+                >
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 py-3">
+                    <div className="flex items-center gap-2">
+                      <GitCompare className="size-4 text-primary" />
+                      <h2 className="text-sm font-semibold">
+                        {translate("agent:compareDrawerTitle", {
+                          defaultValue: "Regression Compare Workbench",
+                        })}
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={translate("agent:compareDrawerClose", {
+                        defaultValue: "Close regression compare",
+                      })}
+                      onClick={() => setCompareOpen(false)}
+                      className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </div>
+                  <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
+                    <Suspense
+                      fallback={
+                        <div role="status" className="py-8 text-center text-xs text-muted-foreground">
+                          {translate("common:uiLoading")}
+                        </div>
+                      }
+                    >
+                      <LazyRegressionComparePanel
+                        taskId={taskId}
+                        projectId={task.project_id}
+                        onSelectFinding={handleSelectFindingFromDrawer}
+                        onOpenSource={openSourcePreview}
+                      />
+                    </Suspense>
+                  </div>
+                </aside>
+              </div>
+            )}
+            {copilotOpen && (
+              <Suspense fallback={null}>
+                <LazyAuditCopilotDrawer
+                  taskId={taskId}
+                  open={copilotOpen}
+                  onClose={() => setCopilotOpen(false)}
+                  context={copilotContext}
+                  onClearContext={() => setCopilotContext(null)}
+                  onOpenSource={openSourcePreview}
+                  onSelectFinding={handleSelectFindingFromDrawer}
+                  onFindingsPromoted={() => audit.findings.refresh()}
+                  disableEscape={Boolean(sourcePreview || shortcutsOpen)}
+                />
+              </Suspense>
+            )}
+            {sourcePreview && (
+              <Suspense fallback={null}>
+                <LazySourceCodeDrawer
+                  taskId={taskId}
+                  target={sourcePreview}
+                  onClose={() => setSourcePreview(null)}
+                  onAskCopilot={handleAskCopilotFromSource}
+                  onSelectFinding={handleSelectFindingFromDrawer}
+                  taintSteps={drawerTaintSteps}
+                  activeStepIndex={drawerTaintSteps ? activeStepIndex : undefined}
+                  onActiveStepChange={drawerTaintSteps ? setActiveStepIndex : undefined}
+                />
+              </Suspense>
+            )}
           </>
         )}
       </>;
