@@ -397,7 +397,7 @@ def run_browser_live_verification(
 
     job = build_browser_probe_job(finding, target_base_url=target_base_url)
     mode = job["mode"]
-    job_bytes = json.dumps(job, ensure_ascii=True).encode("utf-8")
+    job_bytes = json.dumps(job, ensure_ascii=True).encode("utf-8") + b"\n"
     bounded_timeout = max(1, int(timeout_seconds))
     started = time.monotonic()
 

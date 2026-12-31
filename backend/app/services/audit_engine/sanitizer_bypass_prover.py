@@ -568,7 +568,7 @@ _STRUCT_GO_UNANCHORED_RE = re.compile(
     r"""\bregexp\.MatchString\s*\(\s*[`"'](?!\^|\\A)[^`"']+[`"']"""
 )
 _STRUCT_SQL_CONCAT_RE = re.compile(
-    r"""(?is)(?:SELECT|INSERT|UPDATE|DELETE)\b[^;\n]*(?:\+\s*[A-Za-z_$]|\.\s*\$|\$\{|\{[A-Za-z_]|["']\s*%\s*[A-Za-z_(])"""
+    r"""(?is)(?:SELECT|INSERT|UPDATE|DELETE)\b[^;\n]*(?:\+\s*[A-Za-z_$]|\.\s*\$|\$\{|\{[A-Za-z_0-9]*\}|["']\s*%\s*[A-Za-z_(])"""
 )
 _STRUCT_CMD_CONCAT_RE = re.compile(
     r"""(?:\b(?:exec|execSync|system|popen|Runtime\.getRuntime\(\)\.exec|shell_exec|passthru)\s*\([^)]*(?:\+|\.\s*\$|\$\{|f["']))"""

@@ -491,8 +491,8 @@ def run_probe(job: dict[str, Any]) -> dict[str, Any]:
 def main() -> int:
     mode = ""
     try:
-        raw = sys.stdin.buffer.read(MAX_JOB_BYTES + 1)
-        job = _load_and_validate_job(raw)
+        raw = sys.stdin.buffer.readline(MAX_JOB_BYTES + 1)
+        job = _load_and_validate_job(raw.rstrip(b"\r\n"))
         mode = job["mode"]
         result = run_probe(job)
     except Exception as exc:

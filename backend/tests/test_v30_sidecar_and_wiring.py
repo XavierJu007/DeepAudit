@@ -737,3 +737,95 @@ def test_nornelle_whitebox_enriches_reverse_slice_without_warm_cache_overhead(
     assert not any("app/safe.py" in s for s in res1["sinks"])
     assert "Interproc taint hints" in res1["summary"]
     assert str(tmp_path) not in res1["summary"]
+
+
+def _live_sidecar_prereqs_ready() -> bool:
+    try:
+        from app.services.audit_engine.sandbox.client import create_docker_client
+
+        client = create_docker_client(timeout=5)
+        try:
+            client.ping()
+            img = resolve_local_postgres_image(client)
+            client.images.get(img)
+            client.images.get("redis:7-alpine")
+            return True
+        finally:
+            client.close()
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(
+    not _live_sidecar_prereqs_ready(),
+    reason="Docker or cached postgres/redis alpine images not available",
+)
+def test_live_docker_postgres_and_redis_sidecars_with_sql_seed_tar_stream(tmp_path: Path) -> None:
+    """Real-Docker proof: safe SQL seed tar-stream + Postgres + Redis on internal=True network."""
+    import time
+    import uuid
+
+    from app.services.audit_engine.sandbox.client import create_docker_client
+
+    (tmp_path / "schema.sql").write_text(
+        "CREATE TABLE v30_items (id INT PRIMARY KEY, name TEXT NOT NULL);\n"
+        "INSERT INTO v30_items (id, name) VALUES (1, 'seeded-from-tar-stream');\n",
+        encoding="utf-8",
+    )
+    seeds = discover_safe_sql_seeds(tmp_path)
+    assert seeds == ["schema.sql"]
+
+    suffix = uuid.uuid4().hex[:8]
+    bp = StackBlueprint(
+        language="python",
+        framework="fastapi",
+        app_port=8000,
+        needs_postgres=True,
+        needs_redis=True,
+        sql_init_files=seeds,
+        db_name="app",
+    )
+    client = create_docker_client(timeout=30)
+    stack = ManagedLiveStack(
+        bp,
+        tmp_path,
+        task_id=f"v30-sidecar-{suffix}",
+        stack_id=f"v30sc-{suffix}",
+        client=client,
+        startup_timeout=45.0,
+    )
+    try:
+        stack._create_internal_network(client)
+        assert stack.network_name
+        stack._start_postgres_sidecar(client)
+        stack._start_redis_sidecar(client)
+
+        pg_c, redis_c = stack._containers[0], stack._containers[1]
+        deadline = time.monotonic() + 20.0
+        row_out = b""
+        while time.monotonic() < deadline:
+            res = pg_c.exec_run(
+                [
+                    "psql",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "app",
+                    "-tAc",
+                    "SELECT name FROM v30_items WHERE id = 1;",
+                ]
+            )
+            if res.exit_code == 0 and b"seeded-from-tar-stream" in (res.output or b""):
+                row_out = res.output or b""
+                break
+            time.sleep(0.5)
+        assert b"seeded-from-tar-stream" in row_out
+
+        rc_set, _ = redis_c.exec_run(["redis-cli", "SET", "v30_probe", "ok"])
+        assert rc_set == 0
+        rc_get, out_get = redis_c.exec_run(["redis-cli", "GET", "v30_probe"])
+        assert rc_get == 0 and b"ok" in (out_get or b"")
+    finally:
+        stack._close_sync()
+        client.close()
+

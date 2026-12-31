@@ -155,6 +155,9 @@ _EXTRA_GO_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "os.RemoveAll": ("path_io", (0,)),
     "http.Head": ("ssrf", (0,)),
     "http.PostForm": ("ssrf", (0,)),
+    "Raw": ("sql_exec", (0,)),
+    "db.Raw": ("sql_exec", (0,)),
+    "gorm.DB.Raw": ("sql_exec", (0,)),
 }
 
 _EXTRA_CSHARP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
