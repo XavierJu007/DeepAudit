@@ -958,6 +958,7 @@ class HunterStageMixin:
                         f"{getattr(rec, 'symbol_key', '')}:{getattr(rec, 'callee_summary_sha256', '')}"
                     )
         callee_signatures = "\n".join(sorted(callee_parts))
+        project_scope = str(getattr(self.config, "project_id", None) or resolved_root)
         return compute_slice_semantic_key(
             slice_.target_files,
             file_texts,
@@ -965,6 +966,7 @@ class HunterStageMixin:
             ruleset_digest=ruleset_digest,
             model_id=model_id,
             prompt_digest=prompt_digest,
+            project_scope=project_scope,
         )
 
     async def _try_reuse_slice_from_semantic_cache(

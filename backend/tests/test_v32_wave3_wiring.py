@@ -312,7 +312,7 @@ async def test_live_verify_coverage_fuzz_python_and_c_promotion(
     )
     py_proof = await run_coverage_fuzz_verification_for_finding(
         py_finding,
-        use_docker=False,
+        use_docker=True,
         max_iters=40,
         timeout_s=5.0,
     )

@@ -530,7 +530,7 @@ export function extractMicroserviceTopologyProof(
 export function CoverageFuzzerProofCard({ proof }: { proof: ResolvedCoverageFuzzerProof }) {
   const { t } = useTranslation();
   const isLiveTier = proof.tier === "tier_a_live_verified";
-  const isVerified = isLiveTier || proof.verified === true;
+  const isVerified = proof.verified === true || (proof.verified !== false && isLiveTier);
   const hasMetrics =
     proof.minimizedLen !== null || proof.executions !== null || proof.coverageEdges !== null;
 
@@ -563,7 +563,7 @@ export function CoverageFuzzerProofCard({ proof }: { proof: ResolvedCoverageFuzz
               )}
             >
               {isVerified && <ShieldCheck aria-hidden="true" className="size-3" />}
-              {isLiveTier
+              {isVerified && isLiveTier
                 ? t("agent:v31OastTierVerified", "tier_a_live_verified")
                 : isVerified
                   ? t("agent:replayProofVerified", "Verified")
@@ -672,7 +672,7 @@ export function MicroserviceTopologyProofCard({
 }) {
   const { t } = useTranslation();
   const isLiveTier = proof.tier === "tier_a_live_verified";
-  const isVerified = isLiveTier || proof.verified === true;
+  const isVerified = proof.verified === true || (proof.verified !== false && isLiveTier);
 
   return (
     <section
@@ -697,7 +697,7 @@ export function MicroserviceTopologyProofCard({
               )}
             >
               {isVerified && <ShieldCheck aria-hidden="true" className="size-3" />}
-              {isLiveTier
+              {isVerified && isLiveTier
                 ? t("agent:v31OastTierVerified", "tier_a_live_verified")
                 : isVerified
                   ? t("agent:replayProofVerified", "Verified")

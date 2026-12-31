@@ -836,6 +836,8 @@ async def run_coverage_fuzz_verification_for_finding(
                 docker_client_factory=docker_client_factory,
             )
         elif suffix == ".py" or isinstance(art.get("fuzz_python_source"), str):
+            if not use_docker and docker_client_factory is None:
+                return None
             py_source, inferred_func = _extract_python_fuzz_source(finding, project_root)
             if not py_source:
                 return None
@@ -847,6 +849,7 @@ async def run_coverage_fuzz_verification_for_finding(
                 sink_kind=resolved_sink,
                 max_iters=max_iters,
                 timeout_s=min(float(timeout_s), 15.0),
+                docker_client_factory=docker_client_factory,
             )
         else:
             return None

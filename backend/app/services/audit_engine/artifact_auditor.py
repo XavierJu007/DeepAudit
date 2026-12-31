@@ -19,7 +19,7 @@ import struct
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.utils.redaction import redact_secrets
 
@@ -230,8 +230,21 @@ def _read_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, remaining_budget
     return b"".join(chunks)
 
 
+def _open_regular_nofollow(path: Path) -> BinaryIO:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not_regular_file")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _read_regular_bytes(path: Path, max_bytes: int) -> bytes | None:
-    with path.open("rb") as fh:
+    with _open_regular_nofollow(path) as fh:
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
         return None
@@ -565,7 +578,7 @@ def _scan_jvm_archive(path: Path, rel_path: str) -> tuple[list[dict[str, Any]], 
     skipped = 0
     total_read = 0
     try:
-        with zipfile.ZipFile(path, "r") as zf:
+        with _open_regular_nofollow(path) as fh, zipfile.ZipFile(fh, "r") as zf:
             infos = zf.infolist()
             if len(infos) > MAX_ENTRIES:
                 return [], 1
@@ -712,7 +725,7 @@ def _scan_wheel_archive(path: Path, rel_path: str) -> tuple[list[dict[str, Any]]
     skipped = 0
     total_read = 0
     try:
-        with zipfile.ZipFile(path, "r") as zf:
+        with _open_regular_nofollow(path) as fh, zipfile.ZipFile(fh, "r") as zf:
             infos = zf.infolist()
             if len(infos) > MAX_ENTRIES:
                 return [], 1

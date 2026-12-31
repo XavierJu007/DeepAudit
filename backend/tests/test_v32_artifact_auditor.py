@@ -282,6 +282,17 @@ def test_wasm_risky_imports_and_clean_negative_control(tmp_path: Path) -> None:
     assert [f for f in report["findings"] if f["artifact_path"] == "math.wasm"] == []
 
 
+def test_open_regular_nofollow_rejects_symlink(tmp_path: Path) -> None:
+    from app.services.audit_engine.artifact_auditor import _read_regular_bytes
+
+    real = tmp_path / "real.bin"
+    real.write_bytes(b"hello")
+    link = tmp_path / "link.bin"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        _read_regular_bytes(link, 1024)
+
+
 def test_dockerfile_findings_redaction_and_hardened_negative_control(tmp_path: Path) -> None:
     secret_val = "s3cr3t_db_pw_998877"
     token_val = "sk-test1234567890abcdef"

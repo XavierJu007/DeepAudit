@@ -156,6 +156,27 @@ def test_context_dimensions_invalidate_semantic_key() -> None:
         )
         != base
     )
+    # Cross-project scope must prevent cache collisions on identical slice files.
+    assert (
+        compute_slice_semantic_key(
+            ["app/a.py", "app/b.py"],
+            files,
+            callee_signatures="g()->int",
+            ruleset_digest="rs-1",
+            model_id="m-1",
+            prompt_digest="p-1",
+            project_scope="project-a",
+        )
+        != compute_slice_semantic_key(
+            ["app/a.py", "app/b.py"],
+            files,
+            callee_signatures="g()->int",
+            ruleset_digest="rs-1",
+            model_id="m-1",
+            prompt_digest="p-1",
+            project_scope="project-b",
+        )
+    )
 
 
 def test_slice_semantic_cache_lru_entry_and_byte_caps_and_symlink_refusal(tmp_path: Path) -> None:

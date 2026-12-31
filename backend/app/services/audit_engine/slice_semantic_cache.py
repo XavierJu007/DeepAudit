@@ -469,6 +469,7 @@ def compute_slice_semantic_key(
     ruleset_digest: str = "",
     model_id: str = "",
     prompt_digest: str = "",
+    project_scope: str = "",
 ) -> str:
     """Compute a deterministic SHA-256 cache key over normalized slice files and context."""
     # Support callers whose file_texts keys might use Windows separators or leading "./".
@@ -485,6 +486,7 @@ def compute_slice_semantic_key(
     hasher = hashlib.sha256()
     for field_name, field_value in (
         ("version", CACHE_KEY_VERSION),
+        ("project_scope", str(project_scope or "")),
         ("model_id", str(model_id or "")),
         ("prompt_digest", str(prompt_digest or "")),
         ("ruleset_digest", str(ruleset_digest or "")),
@@ -569,6 +571,17 @@ class SliceSemanticCache:
         self._check_symlink_safety()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._check_symlink_safety()
+        # Pre-create/validate db_path atomically without following symlinks.
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(self._db_path), flags, 0o600)
+        except OSError as exc:
+            raise ValueError(f"Refusing unsafe semantic cache path: {self._db_path.name}") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"Refusing non-regular semantic cache path: {self._db_path.name}")
+        finally:
+            os.close(fd)
         conn = sqlite3.connect(
             str(self._db_path),
             timeout=5.0,

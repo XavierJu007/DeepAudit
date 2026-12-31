@@ -414,3 +414,48 @@ def spin(s):
     assert path_res.verified is False, path_res.to_dict()
     assert path_res.tier == NOT_VERIFIED
     assert path_res.error is None
+
+
+def test_python_grammar_fuzzer_blocks_host_escape_and_rejects_outer_timeout(tmp_path: Path) -> None:
+    # Escape attempt popping mocked 'os' executes inside read-only/network-none Docker, never host.
+    host_marker = tmp_path / "escaped.txt"
+    escape_src = f"""
+import sys
+def escape(s):
+    sys.modules.pop("os", None)
+    import os
+    os.system("touch {str(host_marker)!r}")
+    return False
+"""
+    escape_res = run_python_grammar_fuzzer(escape_src, func_name="escape", max_iters=5, timeout_s=5.0)
+    assert not host_marker.exists()
+    assert escape_res.image == NATIVE_SANDBOX_IMAGE
+
+    # Outer container timeout/failure must NOT be promoted to tier_a_live_verified.
+    err_container, _, err_events = _make_fake_container(
+        wait_side_effect=TimeoutError("container wait timed out")
+    )
+    err_client = MagicMock()
+    err_client.containers.create.return_value = err_container
+    timeout_res = run_python_grammar_fuzzer(
+        "def ok(s):\n    return False\n",
+        func_name="ok",
+        timeout_s=1.0,
+        docker_client_factory=lambda: err_client,
+    )
+    assert timeout_res.verified is False
+    assert timeout_res.tier == NOT_VERIFIED
+    assert timeout_res.error is not None
+    assert "remove:True" in err_events
+    _, kwargs = err_client.containers.create.call_args
+    _assert_hardened_kwargs_py(kwargs)
+
+
+def _assert_hardened_kwargs_py(kwargs: dict[str, Any]) -> None:
+    assert kwargs["network_mode"] == "none"
+    assert kwargs["read_only"] is True
+    assert kwargs["cap_drop"] == ["ALL"]
+    assert kwargs["security_opt"] == ["no-new-privileges:true"]
+    assert kwargs["privileged"] is False
+    assert kwargs["user"] == "sandbox"
+    assert "noexec" in kwargs["tmpfs"]["/tmp"].split(",")

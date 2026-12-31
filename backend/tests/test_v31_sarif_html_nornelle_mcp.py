@@ -755,3 +755,58 @@ def test_v31_frontier_benchmark_metrics() -> None:
     assert metrics["symbolic_accuracy"] == 1.0
     assert metrics["redos_catastrophic_detected"] is True
     assert metrics["incremental_hit_ratio"] >= 0.99
+
+
+def test_sarif_rejects_traversal_and_tracks_patch_verification_status() -> None:
+    task = {"id": "t-sarif-sec"}
+    items = [
+        {
+            "id": "f-trav",
+            "title": "Traversal path",
+            "severity": "high",
+            "file_path": "../../outside.py",
+            "line_start": 5,
+            "fix_code": "safe()",
+            "verification_artifact": {
+                "step_locations": [{"file": "../secret.py", "line": 1, "symbol": "leak"}]
+            },
+        },
+        {
+            "id": "f-failed-patch",
+            "title": "Failed patch omitted",
+            "severity": "high",
+            "file_path": "app/a.py",
+            "line_start": 10,
+            "fix_code": "broken()",
+            "verification_artifact": {
+                "patch_verification": {"patch_status": "patch_failed", "applied_diff": "--- a/a.py"}
+            },
+        },
+        {
+            "id": "f-verified",
+            "title": "Verified patch",
+            "severity": "high",
+            "file_path": "app/b.py",
+            "line_start": 12,
+            "verification_artifact": {
+                "patch_verification": {"patch_status": "patch_verified", "applied_diff": "+ok()"}
+            },
+        },
+        {
+            "id": "f-legacy",
+            "title": "Legacy unverified suggestion",
+            "severity": "medium",
+            "file_path": "app/c.py",
+            "line_start": 3,
+            "fix_code": "legacy()",
+        },
+    ]
+    sarif = export_task_sarif(task, items, kind="agent")
+    results = sarif["runs"][0]["results"]
+    assert "locations" not in results[0]
+    assert "physicalLocation" not in results[0]["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]
+    assert "../secret.py" not in json.dumps(results[0])
+    assert "fixes" not in results[0]
+    assert "fixes" not in results[1]
+    assert results[2]["fixes"][0]["properties"]["patch_verified"] is True
+    assert results[3]["fixes"][0]["properties"]["patch_verified"] is False

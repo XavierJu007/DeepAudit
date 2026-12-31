@@ -3,25 +3,20 @@
 Dispatches ``libfuzzer_c_cpp`` jobs to ephemeral, network-isolated, read-only
 ``deepaudit/sandbox-native:latest`` containers via the hardened runner in
 ``native_live_verifier.py``. Runs Python grammar fuzzing strictly inside an
-isolated ``python -I -S`` subprocess with safe sink mocks, resource limits, and
-hard wall-clock timeouts (never calling ``eval`` or ``exec`` on the host).
+ephemeral, network-isolated, read-only ``python3 -I -S`` container with safe
+sink mocks, resource limits, and hard wall-clock timeouts (never calling
+``eval`` or ``exec`` on the host).
 """
 
 from __future__ import annotations
 
 import ast
 import inspect
-import json
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
 import textwrap
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from .native_live_verifier import (
@@ -41,7 +36,7 @@ from .native_live_verifier import (
 
 ENGINE_LIBFUZZER = "libfuzzer"
 ENGINE_PYTHON_GRAMMAR = "python_grammar"
-PYTHON_ISOLATED_IMAGE = "python-isolated-subprocess"
+PYTHON_ISOLATED_IMAGE = NATIVE_SANDBOX_IMAGE
 
 MAX_FUZZ_TIME_S = 15.0
 MAX_FUZZ_RUNS = 200_000
@@ -988,8 +983,9 @@ def run_python_grammar_fuzzer(
     sink_kind: str = "generic",
     max_iters: int = 300,
     timeout_s: float = 4.0,
+    docker_client_factory: Callable[[], Any] | None = None,
 ) -> FuzzProofResult:
-    """Run grammar-aware fuzzing inside an isolated ``python -I -S`` subprocess."""
+    """Run grammar-aware fuzzing inside an ephemeral hardened ``sandbox-native`` container."""
     source, inferred_name = _extract_python_source(code_or_validator)
     target_name = func_name if func_name is not None else inferred_name
     norm_sink = str(sink_kind or "generic").strip().lower()
@@ -1010,57 +1006,49 @@ def run_python_grammar_fuzzer(
             error=_sanitize_text(f"syntax_error: {exc}", MAX_ERROR_LEN),
         )
 
-    job = json.dumps(
-        {
-            "source": source,
-            "func_name": target_name,
-            "sink_kind": norm_sink,
-            "max_iters": bounded_iters,
-            "per_input_timeout_s": min(0.25, max(0.05, bounded_timeout / 4.0)),
-        },
-        ensure_ascii=True,
-    )
+    job = {
+        "source": source,
+        "func_name": target_name,
+        "sink_kind": norm_sink,
+        "max_iters": bounded_iters,
+        "per_input_timeout_s": min(0.25, max(0.05, bounded_timeout / 4.0)),
+    }
 
     started = time.monotonic()
-    workdir = Path(tempfile.mkdtemp(prefix="sl_pyfuzz_"))
-    try:
-        env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "HOME": str(workdir),
-            "TMPDIR": str(workdir),
+    stdout_text, stderr_text, run_error = _run_ephemeral_container(
+        image=NATIVE_SANDBOX_IMAGE,
+        command=["python3", "-I", "-S", "-c", _PYTHON_GRAMMAR_WORKER],
+        job=job,
+        wait_timeout_s=bounded_timeout + 5.0,
+        role="python_grammar_fuzzer",
+        mem_limit="384m",
+        pids_limit=64,
+        tmpfs={"/tmp": "rw,noexec,nosuid,nodev,mode=1777,size=64m"},
+        environment={
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-S", "-c", _PYTHON_GRAMMAR_WORKER],
-                cwd=str(workdir),
-                env=env,
-                input=job,
-                capture_output=True,
-                text=True,
-                timeout=bounded_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-            return FuzzProofResult(
-                verified=True,
-                tier=TIER_A_LIVE_VERIFIED,
-                engine=ENGINE_PYTHON_GRAMMAR,
-                sanitizer="python_hang_watchdog",
-                error_type="subprocess-timeout",
-                crash_frames=[f"Subprocess exceeded {bounded_timeout:.2f}s wall timeout"],
-                elapsed_ms=elapsed_ms,
-                image=PYTHON_ISOLATED_IMAGE,
-            )
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-
+        },
+        docker_client_factory=docker_client_factory,
+    )
     elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-    bounded_stdout = (proc.stdout or "")[:MAX_PYTHON_OUTPUT_BYTES]
-    bounded_stderr = (proc.stderr or "")[:MAX_PYTHON_OUTPUT_BYTES]
+
+    # Outer container timeout/failure is never proof of a target vulnerability.
+    if run_error is not None:
+        return FuzzProofResult(
+            verified=False,
+            tier=NOT_VERIFIED,
+            engine=ENGINE_PYTHON_GRAMMAR,
+            elapsed_ms=elapsed_ms,
+            image=PYTHON_ISOLATED_IMAGE,
+            error=run_error,
+        )
+
+    bounded_stdout = (stdout_text or "")[:MAX_PYTHON_OUTPUT_BYTES]
+    bounded_stderr = (stderr_text or "")[:MAX_PYTHON_OUTPUT_BYTES]
     parsed = _parse_last_json_object(bounded_stdout)
     if parsed is None:
         return FuzzProofResult(
@@ -1069,9 +1057,7 @@ def run_python_grammar_fuzzer(
             engine=ENGINE_PYTHON_GRAMMAR,
             elapsed_ms=elapsed_ms,
             image=PYTHON_ISOLATED_IMAGE,
-            error=_sanitize_text(
-                bounded_stderr or f"worker_failed_rc_{proc.returncode}", MAX_ERROR_LEN
-            ),
+            error=_sanitize_text(bounded_stderr or "worker_failed", MAX_ERROR_LEN),
         )
 
     triggered = bool(parsed.get("triggered", False))

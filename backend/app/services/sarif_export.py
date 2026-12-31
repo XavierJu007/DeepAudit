@@ -21,6 +21,21 @@ _SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 _SARIF_VERSION = "2.1.0"
 _INFORMATION_URI = "https://github.com/XavierJu007/DeepAudit"
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _safe_sarif_rel_path(raw: Any) -> str:
+    if not raw:
+        return ""
+    text = str(raw).strip().replace("\\", "/")
+    if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return ""
+    if _WINDOWS_DRIVE_RE.match(text):
+        return ""
+    norm = normalize_rel_path(text)
+    if not norm or norm == ".." or norm.startswith("../") or "/../" in norm:
+        return ""
+    return norm
 
 _SEVERITY_TO_LEVEL = {
     "critical": "error",
@@ -76,7 +91,7 @@ def _extract_step_locations(item: Any) -> list[dict[str, Any]]:
     for entry in _parse_sequence_field(raw_steps):
         if not isinstance(entry, Mapping):
             continue
-        rel_file = normalize_rel_path(entry.get("file") or entry.get("file_path"))
+        rel_file = _safe_sarif_rel_path(entry.get("file") or entry.get("file_path"))
         line = _positive_int(entry.get("line") or entry.get("line_start"))
         symbol = str(entry.get("symbol") or entry.get("name") or entry.get("symbol_id") or "").strip()
         role = str(entry.get("role") or "").strip()
@@ -130,7 +145,7 @@ def _build_code_flows(steps: list[dict[str, Any]]) -> list[dict[str, Any]] | Non
     return [{"threadFlows": [{"locations": thread_locations}]}]
 
 
-def _extract_verified_fix_payload(item: Any) -> tuple[str | None, str]:
+def _extract_verified_fix_payload(item: Any) -> tuple[str | None, str, bool]:
     pv = _extract_meta(item, "patch_verification")
     vr = get_field(item, "verification_result")
     if not isinstance(pv, Mapping) and isinstance(vr, Mapping):
@@ -141,14 +156,16 @@ def _extract_verified_fix_payload(item: Any) -> tuple[str | None, str]:
         pv_status = str(pv.get("patch_status") or pv.get("status") or "").strip().lower()
         applied_diff = pv.get("applied_diff") or pv.get("fix_diff")
         if pv_status == "patch_verified" and isinstance(applied_diff, str) and applied_diff.strip():
-            return applied_diff.strip(), "Verified patch unified diff"
+            return applied_diff.strip(), "Verified patch unified diff", True
+        if pv_status:
+            return None, "", False
     fix_diff = get_field(item, "fix_diff")
     if isinstance(fix_diff, str) and fix_diff.strip():
-        return fix_diff.strip(), ""
+        return fix_diff.strip(), "", False
     fix_code = get_field(item, "fix_code")
     if isinstance(fix_code, str) and fix_code.strip():
-        return fix_code, ""
-    return None, ""
+        return fix_code, "", False
+    return None, "", False
 
 
 _V31_PROOF_KEYS: tuple[str, ...] = (
@@ -304,7 +321,7 @@ def export_task_sarif(
                 }
             )
 
-        rel_path = normalize_rel_path(get_field(item, "file_path"))
+        rel_path = _safe_sarif_rel_path(get_field(item, "file_path"))
         category = (
             get_field(item, "vulnerability_type")
             if kind == "agent"
@@ -372,7 +389,7 @@ def export_task_sarif(
         if code_flows is not None:
             result["codeFlows"] = code_flows
 
-        fix_payload, verified_label = _extract_verified_fix_payload(item)
+        fix_payload, verified_label, is_fix_verified = _extract_verified_fix_payload(item)
         if fix_payload and rel_path:
             fix_desc = str(
                 get_field(item, "fix_description") or get_field(item, "suggestion") or verified_label
@@ -386,6 +403,7 @@ def export_task_sarif(
             result["fixes"] = [
                 {
                     "description": {"text": desc_text},
+                    "properties": {"patch_verified": is_fix_verified},
                     "artifactChanges": [
                         {
                             "artifactLocation": {"uri": rel_path},

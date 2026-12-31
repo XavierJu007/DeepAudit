@@ -140,6 +140,40 @@ def _truncate(value: Any, limit: int = MAX_OUTPUT_LEN) -> str:
     return text[:limit]
 
 
+def _run_bounded(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout: float,
+    input_data: str | bytes | None = None,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    """Run an untrusted command in its own process group and SIGKILL descendants on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        exc.stdout = stdout
+        exc.stderr = stderr
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _clamp_float(value: Any, default: float, low: float, high: float) -> float:
     try:
         num = float(value)
@@ -419,15 +453,13 @@ def _run_c_cpp_asan(job: dict[str, Any]) -> dict[str, Any]:
                 stdin_data = ""
             iterations_run += 1
             try:
-                proc = subprocess.run(
+                proc = _run_bounded(
                     cmd,
                     cwd=str(workdir),
                     env=run_env,
-                    input=stdin_data,
-                    capture_output=True,
-                    text=True,
+                    input_data=stdin_data,
                     timeout=min(run_timeout_s, remaining),
-                    check=False,
+                    text=True,
                 )
             except subprocess.TimeoutExpired:
                 last_exit = None
@@ -567,15 +599,13 @@ def _run_rust_check(job: dict[str, Any]) -> dict[str, Any]:
                 stdin_data = ""
             iterations_run += 1
             try:
-                proc = subprocess.run(
+                proc = _run_bounded(
                     cmd,
                     cwd=str(workdir),
                     env=run_env,
-                    input=stdin_data,
-                    capture_output=True,
-                    text=True,
+                    input_data=stdin_data,
                     timeout=min(run_timeout_s, remaining),
-                    check=False,
+                    text=True,
                 )
             except subprocess.TimeoutExpired:
                 last_exit = None
@@ -832,13 +862,12 @@ def _run_libfuzzer_c_cpp(job: dict[str, Any]) -> dict[str, Any]:
             str(corpus_dir),
         ]
         try:
-            run_proc = subprocess.run(
+            run_proc = _run_bounded(
                 fuzz_cmd,
                 cwd=str(workdir),
                 env=run_env,
-                capture_output=True,
                 timeout=max_time_int + 10.0,
-                check=False,
+                text=False,
             )
             stdout_text = _decode_proc_stream(run_proc.stdout)
             stderr_text = _decode_proc_stream(run_proc.stderr)
@@ -874,13 +903,12 @@ def _run_libfuzzer_c_cpp(job: dict[str, Any]) -> dict[str, Any]:
                     str(crash_artifact),
                 ]
                 try:
-                    subprocess.run(
+                    _run_bounded(
                         min_cmd,
                         cwd=str(workdir),
                         env=run_env,
-                        capture_output=True,
                         timeout=MAX_MINIMIZE_TIME_S + 4.0,
-                        check=False,
+                        text=False,
                     )
                 except subprocess.TimeoutExpired:
                     pass

@@ -152,6 +152,35 @@ describe("v32 proof cards (CoverageFuzzer & MicroserviceTopology)", () => {
     expect(document.querySelector("[data-v32-fuzz-proof]")).toBeNull();
     expect(document.querySelector("[data-v32-topology-proof]")).toBeNull();
   });
+
+  it("treats explicit verified=false as unverified even when tier is tier_a_live_verified", () => {
+    const contradictory = findingFixture({
+      id: "f-v32-contradictory",
+      verification_tier: "tier_a_live_verified",
+      verification_artifact: {
+        fuzz_proof: {
+          verified: false,
+          tier: "tier_a_live_verified",
+          engine: "libfuzzer",
+          sanitizer: "asan",
+        },
+        topology_proof: {
+          verified: false,
+          tier: "tier_a_live_verified",
+          scenario: "cross_service_ssrf",
+          services_started: ["gateway", "internal"],
+        },
+      } as unknown as AgentFinding["verification_artifact"],
+    });
+    render(
+      <MemoryRouter>
+        <VerificationPacketCard finding={contradictory} taskId="task-v32" />
+      </MemoryRouter>,
+    );
+    expect(document.querySelector('[data-v32-fuzz-verified="false"]')).toBeInTheDocument();
+    expect(document.querySelector('[data-v32-topology-verified="false"]')).toBeInTheDocument();
+    expect(screen.queryByText("tier_a_live_verified")).toBeNull();
+  });
 });
 
 describe("v32 IncrementalIndexStrip artifact_audit & slice_semantic_cache", () => {
