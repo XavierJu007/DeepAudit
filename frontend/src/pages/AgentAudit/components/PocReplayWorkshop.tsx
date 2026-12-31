@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { isAxiosError } from "axios";
 import {
   AlertTriangle,
+  Bug,
   Check,
   Copy,
   Download,
@@ -10,8 +11,11 @@ import {
   Globe,
   Info,
   Loader2,
+  Network,
   PackageCheck,
   Play,
+  Radio,
+  ShieldCheck,
   Terminal,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -47,6 +51,223 @@ type ScriptLanguage = (typeof SCRIPT_LANGUAGES)[number];
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
 type HttpMethod = (typeof HTTP_METHODS)[number];
+
+type WorkshopTab = PocReplayMode | "oast_proof" | "fuzz_proof" | "topology_proof";
+
+interface OastPreviewEvent {
+  protocol: string | null;
+  peer: string | null;
+  timestamp: string | null;
+  detail: string | null;
+}
+
+interface OastPreviewProof {
+  verified: boolean | null;
+  tier: string | null;
+  vulnKind: string | null;
+  token: string | null;
+  protocols: string[];
+  hitCount: number;
+  elapsedMs: number | null;
+  networkIsolated: boolean | null;
+  events: OastPreviewEvent[];
+  error: string | null;
+}
+
+interface FuzzPreviewProof {
+  triggered: boolean | null;
+  engine: string | null;
+  sanitizer: string | null;
+  errorType: string | null;
+  crashInputHex: string | null;
+  crashInputPreview: string | null;
+  minimizedLen: number | null;
+  executions: number | null;
+  coverageEdges: number | null;
+  elapsedMs: number | null;
+  frames: string[];
+  error: string | null;
+}
+
+interface TopologyPreviewProof {
+  verified: boolean | null;
+  tier: string | null;
+  scenario: string | null;
+  servicesStarted: string[];
+  statusCounts: Array<{ label: string; value: string }>;
+  evidenceEntries: Array<{ label: string; value: string }>;
+  observations: string[];
+  networkIsolated: boolean | null;
+  elapsedMs: number | null;
+  error: string | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function extractProofRecord(finding: AgentFinding, key: string): Record<string, unknown> | null {
+  const artifact = asRecord(finding.verification_artifact);
+  const metadata = asRecord(finding.finding_metadata);
+  return asRecord(artifact?.[key]) ?? asRecord(metadata?.[key]);
+}
+
+function extractOastPreview(finding: AgentFinding): OastPreviewProof | null {
+  const raw = extractProofRecord(finding, "oast_proof");
+  if (!raw) return null;
+
+  const events: OastPreviewEvent[] = [];
+  if (Array.isArray(raw.events)) {
+    for (const item of raw.events) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      events.push({
+        protocol: asText(rec.protocol)?.toUpperCase() ?? null,
+        peer: asText(rec.peer ?? rec.remote_addr ?? rec.source_ip),
+        timestamp: asText(rec.timestamp ?? rec.at ?? rec.received_at),
+        detail: asText(rec.path ?? rec.query ?? rec.qname ?? rec.detail),
+      });
+    }
+  }
+
+  const protocolSet = new Set<string>();
+  const singleProto = asText(raw.protocol);
+  if (singleProto) protocolSet.add(singleProto.toUpperCase());
+  for (const listCandidate of [raw.protocols_observed, raw.protocols]) {
+    if (!Array.isArray(listCandidate)) continue;
+    for (const proto of listCandidate) {
+      const text = asText(proto);
+      if (text) protocolSet.add(text.toUpperCase());
+    }
+  }
+  for (const evt of events) {
+    if (evt.protocol) protocolSet.add(evt.protocol);
+  }
+
+  const rawHits = asNumber(raw.hit_count ?? raw.hits);
+  const hitCount = rawHits !== null && rawHits >= 0 ? Math.floor(rawHits) : events.length;
+
+  return {
+    verified: typeof raw.verified === "boolean" ? raw.verified : null,
+    tier: asText(raw.tier ?? raw.verification_tier) ?? asText(finding.verification_tier),
+    vulnKind: asText(raw.vuln_kind),
+    token: asText(raw.token ?? raw.canary),
+    protocols: [...protocolSet],
+    hitCount,
+    elapsedMs: asNumber(raw.elapsed_ms),
+    networkIsolated: typeof raw.network_isolated === "boolean" ? raw.network_isolated : null,
+    events,
+    error: asText(raw.error),
+  };
+}
+
+function extractFuzzPreview(finding: AgentFinding): FuzzPreviewProof | null {
+  const fuzz = extractProofRecord(finding, "fuzz_proof");
+  const native = extractProofRecord(finding, "native_crash_proof");
+  if (!fuzz && !native) return null;
+
+  const frames: string[] = [];
+  const seenFrames = new Set<string>();
+  for (const source of [fuzz, native]) {
+    if (!source) continue;
+    const rawFrames = Array.isArray(source.crash_frames)
+      ? source.crash_frames
+      : Array.isArray(source.frames)
+        ? source.frames
+        : [];
+    for (const item of rawFrames) {
+      const text = asText(item);
+      if (text && !seenFrames.has(text)) {
+        seenFrames.add(text);
+        frames.push(text);
+      }
+    }
+  }
+
+  const triggered =
+    typeof fuzz?.triggered === "boolean"
+      ? fuzz.triggered
+      : typeof fuzz?.verified === "boolean"
+        ? fuzz.verified
+        : typeof native?.verified === "boolean"
+          ? native.verified
+          : typeof native?.triggered === "boolean"
+            ? native.triggered
+            : null;
+
+  return {
+    triggered,
+    engine: asText(fuzz?.engine ?? native?.engine),
+    sanitizer: asText(fuzz?.sanitizer ?? native?.sanitizer),
+    errorType: asText(fuzz?.error_type ?? native?.error_type),
+    crashInputHex: asText(fuzz?.crash_input_hex ?? native?.crash_input_hex),
+    crashInputPreview: asText(fuzz?.crash_input_preview ?? native?.crash_input_preview),
+    minimizedLen: asNumber(fuzz?.minimized_len ?? native?.minimized_len),
+    executions: asNumber(fuzz?.executions ?? native?.executions),
+    coverageEdges: asNumber(fuzz?.coverage_edges ?? native?.coverage_edges),
+    elapsedMs: asNumber(fuzz?.elapsed_ms ?? native?.elapsed_ms),
+    frames,
+    error: asText(fuzz?.error ?? native?.error),
+  };
+}
+
+function extractTopologyPreview(finding: AgentFinding): TopologyPreviewProof | null {
+  const raw = extractProofRecord(finding, "topology_proof");
+  if (!raw) return null;
+
+  const servicesStarted = Array.isArray(raw.services_started)
+    ? raw.services_started.map(asText).filter((s): s is string => s !== null)
+    : [];
+  const observations = Array.isArray(raw.observations)
+    ? raw.observations.map(asText).filter((s): s is string => s !== null)
+    : [];
+
+  const statusCounts: Array<{ label: string; value: string }> = [];
+  const evidenceEntries: Array<{ label: string; value: string }> = [];
+  const evidence = asRecord(raw.evidence);
+  if (evidence) {
+    const countsObj = asRecord(evidence.status_counts ?? evidence.concurrent_status_counts);
+    if (countsObj) {
+      for (const [k, v] of Object.entries(countsObj)) {
+        if (typeof v === "number" || typeof v === "string") {
+          statusCounts.push({ label: k, value: String(v) });
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(evidence)) {
+      if (k === "status_counts" || k === "concurrent_status_counts") continue;
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        const text = String(v).trim();
+        if (text) evidenceEntries.push({ label: k, value: text });
+      }
+    }
+  }
+
+  return {
+    verified: typeof raw.verified === "boolean" ? raw.verified : null,
+    tier: asText(raw.tier),
+    scenario: asText(raw.scenario),
+    servicesStarted,
+    statusCounts,
+    evidenceEntries,
+    observations,
+    networkIsolated: typeof raw.network_isolated === "boolean" ? raw.network_isolated : null,
+    elapsedMs: asNumber(raw.elapsed_ms),
+    error: asText(raw.error),
+  };
+}
 
 export interface PocReplayWorkshopProps {
   open: boolean;
@@ -252,6 +473,9 @@ export function PocReplayWorkshop({
 
   const isStatic = isStaticVerificationTemplate(finding);
   const templates = useMemo(() => extractVerificationTemplates(finding), [finding]);
+  const oastProof = useMemo(() => extractOastPreview(finding), [finding]);
+  const fuzzProof = useMemo(() => extractFuzzPreview(finding), [finding]);
+  const topologyProof = useMemo(() => extractTopologyPreview(finding), [finding]);
 
   // Never pre-populate a static curl template into the isolated sandbox script runner.
   const initialExecutableScript = useMemo(() => {
@@ -265,7 +489,13 @@ export function PocReplayWorkshop({
     return { method: "GET", url: "", headersText: "", body: "" };
   }, [templates.curlCommand, templates.httpRaw]);
 
-  const [activeTab, setActiveTab] = useState<PocReplayMode>(initialTab ?? "sandbox");
+  const [activeTab, setActiveTab] = useState<WorkshopTab>(initialTab ?? "sandbox");
+  const effectiveTab: WorkshopTab =
+    (activeTab === "oast_proof" && !oastProof) ||
+    (activeTab === "fuzz_proof" && !fuzzProof) ||
+    (activeTab === "topology_proof" && !topologyProof)
+      ? "sandbox"
+      : activeTab;
   const [scriptLanguage, setScriptLanguage] = useState<ScriptLanguage>(() =>
     inferScriptLanguage(initialExecutableScript),
   );
@@ -535,14 +765,14 @@ export function PocReplayWorkshop({
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === "sandbox"}
+              aria-selected={effectiveTab === "sandbox"}
               onClick={() => {
                 setActiveTab("sandbox");
                 setReplayError(null);
               }}
               className={cn(
                 "-mb-px inline-flex items-center gap-1.5 border-b-2 pb-2 font-medium transition-colors",
-                activeTab === "sandbox"
+                effectiveTab === "sandbox"
                   ? "border-primary text-foreground"
                   : "border-transparent text-muted-foreground hover:text-foreground",
               )}
@@ -555,14 +785,14 @@ export function PocReplayWorkshop({
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === "http_target"}
+              aria-selected={effectiveTab === "http_target"}
               onClick={() => {
                 setActiveTab("http_target");
                 setReplayError(null);
               }}
               className={cn(
                 "-mb-px inline-flex items-center gap-1.5 border-b-2 pb-2 font-medium transition-colors",
-                activeTab === "http_target"
+                effectiveTab === "http_target"
                   ? "border-primary text-foreground"
                   : "border-transparent text-muted-foreground hover:text-foreground",
               )}
@@ -570,10 +800,72 @@ export function PocReplayWorkshop({
               <Globe className="size-3.5" />
               {translate("agent:replayTabHttpTarget", { defaultValue: "HTTP 目标重放" })}
             </button>
+            {oastProof && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "oast_proof"}
+                onClick={() => {
+                  setActiveTab("oast_proof");
+                  setReplayError(null);
+                }}
+                className={cn(
+                  "-mb-px inline-flex items-center gap-1.5 border-b-2 pb-2 font-medium transition-colors",
+                  effectiveTab === "oast_proof"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Radio className="size-3.5" />
+                {translate("agent:replayTabOastProof", { defaultValue: "OAST Multi-Protocol" })}
+              </button>
+            )}
+            {fuzzProof && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "fuzz_proof"}
+                onClick={() => {
+                  setActiveTab("fuzz_proof");
+                  setReplayError(null);
+                }}
+                className={cn(
+                  "-mb-px inline-flex items-center gap-1.5 border-b-2 pb-2 font-medium transition-colors",
+                  effectiveTab === "fuzz_proof"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Bug className="size-3.5" />
+                {translate("agent:replayTabFuzzProof", { defaultValue: "libFuzzer / ASan" })}
+              </button>
+            )}
+            {topologyProof && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === "topology_proof"}
+                onClick={() => {
+                  setActiveTab("topology_proof");
+                  setReplayError(null);
+                }}
+                className={cn(
+                  "-mb-px inline-flex items-center gap-1.5 border-b-2 pb-2 font-medium transition-colors",
+                  effectiveTab === "topology_proof"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Network className="size-3.5" />
+                {translate("agent:replayTabTopologyProof", {
+                  defaultValue: "Microservice Race / Chain",
+                })}
+              </button>
+            )}
           </div>
 
           {/* Sandbox tab */}
-          {activeTab === "sandbox" && (
+          {effectiveTab === "sandbox" && (
             <div className="space-y-3">
               {isStatic && (
                 <div
@@ -658,7 +950,7 @@ export function PocReplayWorkshop({
           )}
 
           {/* HTTP target replay tab */}
-          {activeTab === "http_target" && (
+          {effectiveTab === "http_target" && (
             <div className="space-y-3.5">
               {/* Explicit amber hairline authorized-target / SSRF reminder strip */}
               <div
@@ -834,6 +1126,434 @@ export function PocReplayWorkshop({
             </div>
           )}
 
+          {/* OAST Multi-Protocol live proof preview tab */}
+          {effectiveTab === "oast_proof" && oastProof && (
+            <section
+              data-testid="replay-oast-proof-panel"
+              aria-label={translate("agent:replayTabOastProof", {
+                defaultValue: "OAST Multi-Protocol",
+              })}
+              className="space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {oastProof.verified !== null && (
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                        oastProof.verified
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border bg-muted/60 text-muted-foreground",
+                      )}
+                    >
+                      <ShieldCheck aria-hidden="true" className="size-3" />
+                      {oastProof.verified
+                        ? translate("agent:replayProofVerified", { defaultValue: "Verified" })
+                        : translate("agent:replayProofNotVerified", {
+                            defaultValue: "Not verified",
+                          })}
+                    </span>
+                  )}
+                  {oastProof.networkIsolated && (
+                    <span
+                      data-testid="oast-network-isolated-badge"
+                      className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                    >
+                      {translate("agent:replayNetworkIsolated", {
+                        defaultValue: "Network isolated",
+                      })}
+                    </span>
+                  )}
+                  {oastProof.vulnKind && (
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {oastProof.vulnKind}
+                    </span>
+                  )}
+                </div>
+                {oastProof.elapsedMs !== null && (
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {translate("agent:replayElapsedMs", {
+                      ms: oastProof.elapsedMs,
+                      defaultValue: `耗时 ${oastProof.elapsedMs} ms`,
+                    })}
+                  </span>
+                )}
+              </div>
+
+              <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-y border-border/60 py-2.5 font-mono text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="font-sans text-[11px] text-muted-foreground">
+                    {translate("agent:replayOastToken", { defaultValue: "Token" })}
+                  </dt>
+                  <dd className="break-all text-foreground">{oastProof.token ?? "—"}</dd>
+                </div>
+                <div>
+                  <dt className="font-sans text-[11px] text-muted-foreground">
+                    {translate("agent:replayOastHits", { defaultValue: "Hits" })}
+                  </dt>
+                  <dd className="tabular-nums text-foreground">{oastProof.hitCount}</dd>
+                </div>
+                <div>
+                  <dt className="font-sans text-[11px] text-muted-foreground">
+                    {translate("agent:replayOastProtocols", { defaultValue: "Protocols" })}
+                  </dt>
+                  <dd className="flex flex-wrap gap-1 pt-0.5">
+                    {oastProof.protocols.length > 0 ? (
+                      oastProof.protocols.map((proto) => (
+                        <span
+                          key={proto}
+                          data-oast-protocol={proto}
+                          className="rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-primary"
+                        >
+                          {proto}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
+                  </dd>
+                </div>
+              </dl>
+
+              {oastProof.error && (
+                <p role="alert" className="border-l-2 border-destructive bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  {oastProof.error}
+                </p>
+              )}
+
+              <div className="space-y-1.5">
+                <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  {translate("agent:replayOastTimeline", { defaultValue: "Callback hit timeline" })}
+                </h4>
+                {oastProof.events.length > 0 ? (
+                  <ol className="divide-y divide-border/50 border border-border/70 bg-surface-sunken px-3 py-1 font-mono text-[11px]">
+                    {oastProof.events.map((evt, idx) => (
+                      <li
+                        key={`${evt.protocol ?? "evt"}-${evt.timestamp ?? idx}-${idx}`}
+                        className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 py-1.5"
+                      >
+                        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary" />
+                        {evt.protocol && (
+                          <span className="font-semibold uppercase text-foreground">
+                            {evt.protocol}
+                          </span>
+                        )}
+                        {evt.peer && <span className="break-all text-foreground/85">{evt.peer}</span>}
+                        {evt.detail && (
+                          <span className="break-all text-muted-foreground">{evt.detail}</span>
+                        )}
+                        {evt.timestamp && (
+                          <span className="ml-auto tabular-nums text-muted-foreground">
+                            {evt.timestamp}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="border border-dashed border-border/60 px-3 py-3 text-center text-xs text-muted-foreground">
+                    {translate("agent:replayOastNoEvents", {
+                      defaultValue: "No callback events recorded.",
+                    })}
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* libFuzzer / ASan proof preview tab */}
+          {effectiveTab === "fuzz_proof" && fuzzProof && (
+            <section
+              data-testid="replay-fuzz-proof-panel"
+              aria-label={translate("agent:replayTabFuzzProof", {
+                defaultValue: "libFuzzer / ASan",
+              })}
+              className="space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {fuzzProof.triggered !== null && (
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                        fuzzProof.triggered
+                          ? "border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                          : "border-border bg-muted/60 text-muted-foreground",
+                      )}
+                    >
+                      {fuzzProof.triggered
+                        ? translate("agent:replayProofVerified", { defaultValue: "Verified" })
+                        : translate("agent:replayProofNotVerified", {
+                            defaultValue: "Not verified",
+                          })}
+                    </span>
+                  )}
+                  {(fuzzProof.sanitizer || fuzzProof.engine) && (
+                    <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-rose-700 dark:text-rose-300">
+                      {fuzzProof.sanitizer ?? fuzzProof.engine}
+                    </span>
+                  )}
+                  {fuzzProof.errorType && (
+                    <span className="break-all font-mono text-[11px] text-foreground">
+                      {fuzzProof.errorType}
+                    </span>
+                  )}
+                </div>
+                {fuzzProof.elapsedMs !== null && (
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {translate("agent:replayElapsedMs", {
+                      ms: fuzzProof.elapsedMs,
+                      defaultValue: `耗时 ${fuzzProof.elapsedMs} ms`,
+                    })}
+                  </span>
+                )}
+              </div>
+
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 border-y border-border/60 py-2.5 font-mono text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="font-sans text-[11px] text-muted-foreground">
+                    {translate("agent:replayFuzzMinimizedLen", {
+                      defaultValue: "Minimized length",
+                    })}
+                  </dt>
+                  <dd className="tabular-nums text-foreground">
+                    {fuzzProof.minimizedLen !== null ? `${fuzzProof.minimizedLen} B` : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="font-sans text-[11px] text-muted-foreground">
+                    {translate("agent:replayFuzzExecutions", { defaultValue: "Executions" })}
+                  </dt>
+                  <dd className="tabular-nums text-foreground">
+                    {fuzzProof.executions !== null ? fuzzProof.executions : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="font-sans text-[11px] text-muted-foreground">
+                    {translate("agent:replayFuzzCoverageEdges", { defaultValue: "Coverage edges" })}
+                  </dt>
+                  <dd className="tabular-nums text-foreground">
+                    {fuzzProof.coverageEdges !== null ? fuzzProof.coverageEdges : "—"}
+                  </dd>
+                </div>
+              </dl>
+
+              {fuzzProof.error && (
+                <p role="alert" className="border-l-2 border-destructive bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  {fuzzProof.error}
+                </p>
+              )}
+
+              {fuzzProof.crashInputPreview && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="font-mono text-[11px] font-medium text-muted-foreground">
+                      {translate("agent:replayFuzzCrashInputPreview", {
+                        defaultValue: "Crash input preview",
+                      })}
+                    </h4>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 gap-1 border-border/70 bg-transparent px-2 text-[11px]"
+                      onClick={() =>
+                        void handleCopyText(
+                          "fuzz-input-preview",
+                          fuzzProof.crashInputPreview!,
+                          translate("agent:copied", { defaultValue: "Copied" }),
+                        )
+                      }
+                    >
+                      {copiedKey === "fuzz-input-preview" ? (
+                        <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="size-3" />
+                      )}
+                      {translate("agent:replayFuzzCopyInput", { defaultValue: "Copy crash input" })}
+                    </Button>
+                  </div>
+                  <pre className="custom-scrollbar max-h-36 overflow-auto whitespace-pre-wrap break-all border border-border/70 bg-surface-sunken p-3 font-mono text-xs text-foreground">
+                    {fuzzProof.crashInputPreview}
+                  </pre>
+                </div>
+              )}
+
+              {fuzzProof.crashInputHex && (
+                <div className="space-y-1">
+                  <h4 className="font-mono text-[11px] font-medium text-muted-foreground">
+                    {translate("agent:replayFuzzCrashInputHex", {
+                      defaultValue: "Crash input (hex)",
+                    })}
+                  </h4>
+                  <pre className="custom-scrollbar max-h-32 overflow-auto whitespace-pre-wrap break-all border border-border/70 bg-surface-sunken p-3 font-mono text-[11px] text-foreground">
+                    {fuzzProof.crashInputHex}
+                  </pre>
+                </div>
+              )}
+
+              {fuzzProof.frames.length > 0 && (
+                <div className="space-y-1">
+                  <h4 className="font-mono text-[11px] font-medium text-muted-foreground">
+                    {translate("agent:replayFuzzCrashFrames", { defaultValue: "Crash frames" })}
+                  </h4>
+                  <ol className="custom-scrollbar max-h-44 space-y-0.5 overflow-auto border border-border/70 bg-surface-sunken px-3 py-2 font-mono text-[11px] text-foreground">
+                    {fuzzProof.frames.map((frame, idx) => (
+                      <li key={`${frame}-${idx}`} className="break-all">
+                        <span className="mr-2 select-none text-muted-foreground">#{idx}</span>
+                        {frame}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              {!fuzzProof.crashInputPreview &&
+                !fuzzProof.crashInputHex &&
+                fuzzProof.frames.length === 0 &&
+                !fuzzProof.error && (
+                  <p className="border border-dashed border-border/60 px-3 py-3 text-center text-xs text-muted-foreground">
+                    {translate("agent:replayFuzzNoDetails", {
+                      defaultValue: "No crash input or stack frames recorded.",
+                    })}
+                  </p>
+                )}
+            </section>
+          )}
+
+          {/* Microservice Race / Chain topology proof preview tab */}
+          {effectiveTab === "topology_proof" && topologyProof && (
+            <section
+              data-testid="replay-topology-proof-panel"
+              aria-label={translate("agent:replayTabTopologyProof", {
+                defaultValue: "Microservice Race / Chain",
+              })}
+              className="space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {topologyProof.verified !== null && (
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                        topologyProof.verified
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border bg-muted/60 text-muted-foreground",
+                      )}
+                    >
+                      <ShieldCheck aria-hidden="true" className="size-3" />
+                      {topologyProof.verified
+                        ? translate("agent:replayProofVerified", { defaultValue: "Verified" })
+                        : translate("agent:replayProofNotVerified", {
+                            defaultValue: "Not verified",
+                          })}
+                    </span>
+                  )}
+                  {topologyProof.networkIsolated && (
+                    <span className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                      {translate("agent:replayNetworkIsolated", {
+                        defaultValue: "Network isolated",
+                      })}
+                    </span>
+                  )}
+                  {topologyProof.scenario && (
+                    <span className="font-mono text-[11px] text-foreground">
+                      {translate("agent:replayTopologyScenario", { defaultValue: "Scenario" })}:{" "}
+                      {topologyProof.scenario}
+                    </span>
+                  )}
+                </div>
+                {topologyProof.elapsedMs !== null && (
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {translate("agent:replayElapsedMs", {
+                      ms: topologyProof.elapsedMs,
+                      defaultValue: `耗时 ${topologyProof.elapsedMs} ms`,
+                    })}
+                  </span>
+                )}
+              </div>
+
+              {topologyProof.servicesStarted.length > 0 && (
+                <div className="space-y-1">
+                  <h4 className="font-mono text-[11px] font-medium text-muted-foreground">
+                    {translate("agent:replayTopologyServices", {
+                      defaultValue: "Services started",
+                    })}
+                  </h4>
+                  <div className="flex flex-wrap gap-1.5">
+                    {topologyProof.servicesStarted.map((svc) => (
+                      <span
+                        key={svc}
+                        className="rounded border border-border/70 bg-surface-sunken px-2 py-0.5 font-mono text-[11px] text-foreground"
+                      >
+                        {svc}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {topologyProof.statusCounts.length > 0 && (
+                <div className="space-y-1">
+                  <h4 className="font-mono text-[11px] font-medium text-muted-foreground">
+                    {translate("agent:replayTopologyStatusCounts", {
+                      defaultValue: "Concurrent status counts",
+                    })}
+                  </h4>
+                  <dl className="flex flex-wrap gap-3 border-y border-border/60 py-2 font-mono text-xs">
+                    {topologyProof.statusCounts.map((entry) => (
+                      <div key={entry.label} className="inline-flex items-baseline gap-1.5">
+                        <dt className="text-muted-foreground">{entry.label}:</dt>
+                        <dd className="font-semibold tabular-nums text-foreground">{entry.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )}
+
+              {topologyProof.evidenceEntries.length > 0 && (
+                <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 border-y border-border/60 py-2 font-mono text-[11px] sm:grid-cols-2">
+                  {topologyProof.evidenceEntries.map((entry) => (
+                    <div key={entry.label} className="flex min-w-0 items-baseline gap-1.5">
+                      <dt className="shrink-0 text-muted-foreground">{entry.label}:</dt>
+                      <dd className="break-all text-foreground">{entry.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+
+              {topologyProof.error && (
+                <p role="alert" className="border-l-2 border-destructive bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  {topologyProof.error}
+                </p>
+              )}
+
+              <div className="space-y-1.5">
+                <h4 className="font-mono text-[11px] font-medium text-muted-foreground">
+                  {translate("agent:replayTopologyObservations", {
+                    defaultValue: "Observations",
+                  })}
+                </h4>
+                {topologyProof.observations.length > 0 ? (
+                  <ul className="space-y-1 border border-border/70 bg-surface-sunken px-3 py-2 font-mono text-[11px] text-foreground">
+                    {topologyProof.observations.map((obs, idx) => (
+                      <li key={`${obs}-${idx}`} className="flex items-baseline gap-2 break-all">
+                        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary" />
+                        <span>{obs}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="border border-dashed border-border/60 px-3 py-3 text-center text-xs text-muted-foreground">
+                    {translate("agent:replayTopologyNoObservations", {
+                      defaultValue: "No topology observations recorded.",
+                    })}
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
           {replayError && (
             <div
               role="alert"
@@ -844,7 +1564,7 @@ export function PocReplayWorkshop({
           )}
 
           {/* Real Replay Output Section */}
-          {replayResult && (
+          {(effectiveTab === "sandbox" || effectiveTab === "http_target") && replayResult && (
             <section className="space-y-3 border-t border-border/70 pt-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">

@@ -1076,9 +1076,10 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     ? ["confirmed", "review", ...(groups.suppressed.length > 0 ? ["suppressed" as const] : [])]
     : ["confirmed", "review", "rejected", "suppressed"];
   const activeTabCandidates: FindingsTabGroup[] = legacy ? ["confirmed", "review"] : ["confirmed", "review", "rejected"];
+  const focusedTab = focused ? available.find(key => groups[key].includes(focused)) : undefined;
   const group: FindingsTabGroup =
     chosenGroup ??
-    (focused && available.find(key => groups[key].includes(focused))) ??
+    focusedTab ??
     activeTabCandidates.find(key => groups[key].length) ??
     "confirmed";
   const items = groups[group];

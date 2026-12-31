@@ -23,6 +23,7 @@ import {
   type RegressionComparisonItem,
   type RegressionSnapshotSummary,
   type TaskComparisonResponse,
+  type VerificationTier,
 } from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { cn } from "@/shared/utils/utils";
@@ -42,6 +43,20 @@ export interface RegressionComparePanelProps {
 interface BaselineOption {
   id: string;
   label: string;
+}
+
+const VERIFICATION_TIERS = new Set<string>([
+  "tier_a_live_verified",
+  "tier_a_poc",
+  "tier_b_script",
+  "tier_c_static",
+  "legacy_verified",
+  "unreproducible",
+  "unverified",
+]);
+
+function isVerificationTier(value: string): value is VerificationTier {
+  return VERIFICATION_TIERS.has(value);
 }
 
 function shortTaskId(id: string): string {
@@ -600,7 +615,11 @@ export function RegressionComparePanel({
                             <span>{loc}</span>
                           ))}
                         {item.verification_tier && (
-                          <span>{tierLabel(item.verification_tier)}</span>
+                          <span>
+                            {isVerificationTier(item.verification_tier)
+                              ? tierLabel(item.verification_tier)
+                              : item.verification_tier}
+                          </span>
                         )}
                         {item.status && (
                           <span>{statusLabels[item.status] ?? item.status}</span>

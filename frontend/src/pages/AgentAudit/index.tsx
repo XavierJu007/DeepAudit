@@ -25,6 +25,7 @@ import { StagePipelineHeader, type StageKey } from "./components/StagePipelineHe
 import { StageBaselineView } from "./components/StageBaselineView";
 import { StageArchitectView } from "./components/StageArchitectView";
 import { KeyboardShortcutsPopover } from "./components/KeyboardShortcutsPopover";
+import { AttackPathHopSourceProvider } from "./components/AttackPathGraph";
 import type { SourceCodeCopilotContext, TaintStepLocation } from "./components/SourceCodeDrawer";
 import type { CopilotContextTarget } from "./components/AuditCopilotDrawer";
 import {
@@ -212,6 +213,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const [resuming, setResuming] = useState(false);
   const [showInterruptDetails, setShowInterruptDetails] = useState(false);
   const [sourcePreview, setSourcePreview] = useState<SourceLocationTarget | null>(null);
+  const [overrideTaintSteps, setOverrideTaintSteps] = useState<TaintStepLocation[] | null>(null);
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [copilotContext, setCopilotContext] = useState<CopilotContextTarget | null>(null);
@@ -296,13 +298,16 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
   const focusedTaintSteps = useMemo(() => extractTaintSteps(focusedFinding), [focusedFinding]);
 
   const drawerTaintSteps = useMemo(() => {
-    if (!sourcePreview || focusedTaintSteps.length === 0) return undefined;
+    if (!sourcePreview) return undefined;
+    if (overrideTaintSteps && overrideTaintSteps.length > 0) return overrideTaintSteps;
+    if (focusedTaintSteps.length === 0) return undefined;
     const matchesStep = focusedTaintSteps.some((step) => step.file === sourcePreview.filePath);
     const matchesFindingFile = Boolean(focusedFinding?.file_path && focusedFinding.file_path === sourcePreview.filePath);
     return matchesStep || matchesFindingFile ? focusedTaintSteps : undefined;
-  }, [sourcePreview, focusedTaintSteps, focusedFinding]);
+  }, [sourcePreview, overrideTaintSteps, focusedTaintSteps, focusedFinding]);
 
   const openSourcePreview = useCallback((loc: SourceLocationTarget) => {
+    setOverrideTaintSteps(null);
     setSourcePreview(loc);
     const matchIndex = focusedTaintSteps.findIndex(
       (step) => step.file === loc.filePath && (!loc.lineStart || step.line === loc.lineStart),
@@ -310,18 +315,34 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
     setActiveStepIndex(matchIndex >= 0 ? matchIndex : 0);
   }, [focusedTaintSteps]);
 
-  const handleAskCopilotFromSource = useCallback((ctx: SourceCodeCopilotContext) => {
-    setCopilotContext(ctx);
+  const handleOpenHopSource = useCallback(
+    (step: TaintStepLocation, allSteps: TaintStepLocation[], stepIndex: number) => {
+      const resolvedSteps = allSteps.length > 0 ? allSteps : [step];
+      const clamped = stepIndex >= 0 && stepIndex < resolvedSteps.length ? stepIndex : 0;
+      setOverrideTaintSteps(resolvedSteps);
+      setActiveStepIndex(clamped);
+      setSourcePreview({ filePath: step.file, lineStart: step.line, lineEnd: step.line });
+    },
+    [],
+  );
+
+  const closeSourcePreview = useCallback(() => {
     setSourcePreview(null);
-    setCopilotOpen(true);
+    setOverrideTaintSteps(null);
   }, []);
 
+  const handleAskCopilotFromSource = useCallback((ctx: SourceCodeCopilotContext) => {
+    setCopilotContext(ctx);
+    closeSourcePreview();
+    setCopilotOpen(true);
+  }, [closeSourcePreview]);
+
   const handleSelectFindingFromDrawer = useCallback((id: string) => {
-    setSourcePreview(null);
+    closeSourcePreview();
     setCopilotOpen(false);
     setCompareOpen(false);
     selectFinding(id);
-  }, [selectFinding]);
+  }, [closeSourcePreview, selectFinding]);
 
   const stepFindingBy = useCallback(
     (delta: 1 | -1) => {
@@ -546,7 +567,8 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
             onRefresh={audit.task.refresh}
           />
         )}
-        {effectiveViewMode === "stages" ? (
+        <AttackPathHopSourceProvider value={handleOpenHopSource}>
+          {effectiveViewMode === "stages" ? (
           <>
             <StageHeaderBridge
               trace={audit.trace}
@@ -676,6 +698,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
             </aside>
           </div>
         )}
+        </AttackPathHopSourceProvider>
         {exportOpen && <ReportExportDialog open={exportOpen} onOpenChange={setExportOpen} task={task} findings={audit.findings.data ?? []} />}
         {audit.v2 && (
           <>
@@ -754,7 +777,7 @@ function Workbench({ taskId, onNew }: { taskId: string; onNew: () => void }) {
                 <LazySourceCodeDrawer
                   taskId={taskId}
                   target={sourcePreview}
-                  onClose={() => setSourcePreview(null)}
+                  onClose={closeSourcePreview}
                   onAskCopilot={handleAskCopilotFromSource}
                   onSelectFinding={handleSelectFindingFromDrawer}
                   taintSteps={drawerTaintSteps}

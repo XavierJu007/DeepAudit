@@ -692,7 +692,7 @@ export default function InstantAnalysis() {
                       ...(deterministicCount > 0
                         ? [
                             {
-                              key: "deterministic",
+                              key: "deterministic" as const,
                               label: translate("audit:instantSourceDeterministic", {
                                 count: deterministicCount,
                               }),

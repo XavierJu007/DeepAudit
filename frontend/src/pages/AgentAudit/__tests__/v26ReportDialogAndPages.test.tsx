@@ -15,7 +15,14 @@ import * as utils from "@/shared/utils/utils";
 import InstantAnalysis from "@/pages/InstantAnalysis";
 import BenchmarkLabPage from "@/pages/BenchmarkLab";
 import ReportExportDialog from "../components/ReportExportDialog";
-import { task } from "./fixtures";
+import {
+  AttackPathGraph,
+  AttackPathHopSourceProvider,
+  type CallChainItem,
+} from "../components/AttackPathGraph";
+import { PocReplayWorkshop } from "../components/PocReplayWorkshop";
+import type { AgentFinding } from "@/shared/api/agentTasks";
+import { finding, task } from "./fixtures";
 
 function extractPlaceholders(template: string): string[] {
   return [...new Set(template.match(/\{\{[^}]+\}\}/g) ?? [])].sort();
@@ -412,7 +419,6 @@ describe("v26 instant JSON export preserves deterministic findings", () => {
             maintainability: 80,
             security: 70,
             performance: 90,
-            reliability: 80,
           },
           audit_domain: "quality",
           deterministic_findings: [
@@ -441,5 +447,190 @@ describe("v26 instant JSON export preserves deterministic findings", () => {
       URL.revokeObjectURL = origRevoke;
       clickSpy.mockRestore();
     }
+  });
+});
+
+const V32_TEST_CHAIN: CallChainItem[] = [
+  {
+    chain_id: "v32-chain-1",
+    entrypoint_label: "POST /api/import",
+    sink_label: "os.system",
+    severity: "critical",
+    hops: [
+      { symbol_id: "h1", symbol: "importRoute", file_path: "app/routes.py", line: 12, edge_kind: "entrypoint" },
+      { symbol_id: "h2", symbol: "authCheck", file_path: "app/auth.py", line: 27, edge_kind: "middleware" },
+      { symbol_id: "h3", symbol: "NoFileSymbol", edge_kind: "direct" },
+      { symbol_id: "h4", symbol: "runShell", file_path: "app/exec.py", line: 64, edge_kind: "di_binding" },
+    ],
+  },
+];
+
+describe("v32 AttackPathGraph bidirectional hop source linking", () => {
+  it("invokes onOpenHopSource with full taintSteps and stepIndex from SVG node, inspector button, step trail, and context provider", async () => {
+    const user = userEvent.setup();
+    const onOpenHopSource = vi.fn();
+
+    render(
+      <AttackPathHopSourceProvider value={onOpenHopSource}>
+        <AttackPathGraph chains={V32_TEST_CHAIN} />
+      </AttackPathHopSourceProvider>,
+    );
+
+    const trail = screen.getByTestId("attack-graph-step-trail");
+    const stepButtons = within(trail).getAllByRole("button");
+    expect(stepButtons).toHaveLength(3);
+
+    await user.click(stepButtons[1]);
+    expect(onOpenHopSource).toHaveBeenCalledTimes(1);
+    const [step, allSteps, stepIndex] = onOpenHopSource.mock.calls[0];
+    expect(stepIndex).toBe(1);
+    expect(step).toMatchObject({ file: "app/auth.py", line: 27, role: "guard", dispatch_kind: "middleware" });
+    expect(allSteps).toEqual([
+      { file: "app/routes.py", line: 12, symbol: "importRoute", role: "source", dispatch_kind: null },
+      { file: "app/auth.py", line: 27, symbol: "authCheck", role: "guard", dispatch_kind: "middleware" },
+      { file: "app/exec.py", line: 64, symbol: "runShell", role: "sink", dispatch_kind: "di_binding" },
+    ]);
+
+    const inspector = screen.getByRole("region", { name: "Node inspector" });
+    await user.click(within(inspector).getByRole("button", { name: "Open source" }));
+    expect(onOpenHopSource).toHaveBeenCalledTimes(2);
+    expect(onOpenHopSource.mock.calls[1][2]).toBe(1);
+
+    const svg = screen.getByRole("img", { name: "Attack path DAG" });
+    const sinkNode = svg.querySelector('[data-node-id="v32-chain-1::h4"]')!;
+    await user.click(sinkNode);
+    expect(onOpenHopSource).toHaveBeenCalledTimes(3);
+    expect(onOpenHopSource.mock.calls[2][0]).toMatchObject({
+      file: "app/exec.py",
+      line: 64,
+      role: "sink",
+      dispatch_kind: "di_binding",
+    });
+    expect(onOpenHopSource.mock.calls[2][2]).toBe(2);
+  });
+});
+
+describe("v32 PocReplayWorkshop proof preview tabs", () => {
+  it("hides optional proof tabs when finding carries no live proof artifacts", () => {
+    render(
+      <PocReplayWorkshop
+        open
+        onOpenChange={vi.fn()}
+        taskId="task-v32"
+        finding={finding({ id: "f-plain", task_id: "task-v32" })}
+      />,
+    );
+
+    expect(screen.queryByRole("tab", { name: "OAST Multi-Protocol" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "libFuzzer / ASan" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Microservice Race / Chain" })).toBeNull();
+  });
+
+  it("renders OAST Multi-Protocol, libFuzzer / ASan, and Microservice Race / Chain tabs cleanly", async () => {
+    const user = userEvent.setup();
+    render(
+      <PocReplayWorkshop
+        open
+        onOpenChange={vi.fn()}
+        taskId="task-v32"
+        finding={finding({
+          id: "f-v32-proofs",
+          task_id: "task-v32",
+          verification_artifact: {
+            oast_proof: {
+              verified: true,
+              tier: "tier_a_live_verified",
+              token: "oast-deadbeef0123",
+              protocols_observed: ["dns", "http", "ldap", "rmi", "tcp-smtp"],
+              hit_count: 2,
+              network_isolated: true,
+              elapsed_ms: 145,
+              events: [
+                { protocol: "dns", peer: "10.0.0.5", timestamp: "2026-12-31T05:00:01Z" },
+                { protocol: "ldap", peer: "10.0.0.5", timestamp: "2026-12-31T05:00:02Z", path: "/Exploit" },
+              ],
+            },
+            fuzz_proof: {
+              triggered: true,
+              engine: "libfuzzer",
+              sanitizer: "asan",
+              error_type: "heap-buffer-overflow",
+              crash_input_preview: "AAAA%s%s",
+              crash_input_hex: "4141414125732573",
+              minimized_len: 8,
+              executions: 4096,
+              coverage_edges: 184,
+              elapsed_ms: 820,
+              crash_frames: ["#0 parse_header src/parser.c:41"],
+            },
+            topology_proof: {
+              verified: true,
+              scenario: "toctou_coupon_race",
+              services_started: ["api", "worker", "redis"],
+              network_isolated: true,
+              evidence: {
+                concurrent_status_counts: { "200": 3, "409": 7 },
+                double_spends: 2,
+              },
+              observations: ["3 concurrent requests returned HTTP 200"],
+              elapsed_ms: 610,
+            },
+          } as unknown as AgentFinding["verification_artifact"],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "OAST Multi-Protocol" }));
+    const oastPanel = screen.getByTestId("replay-oast-proof-panel");
+    expect(within(oastPanel).getByTestId("oast-network-isolated-badge")).toBeVisible();
+    expect(within(oastPanel).getByText("oast-deadbeef0123")).toBeVisible();
+    expect(within(oastPanel).getByText(/tcp-smtp/i)).toBeVisible();
+    expect(within(oastPanel).getByText("/Exploit")).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "libFuzzer / ASan" }));
+    const fuzzPanel = screen.getByTestId("replay-fuzz-proof-panel");
+    expect(within(fuzzPanel).getByText("heap-buffer-overflow")).toBeVisible();
+    expect(within(fuzzPanel).getByText("8 B")).toBeVisible();
+    expect(within(fuzzPanel).getByText("4096")).toBeVisible();
+    expect(within(fuzzPanel).getByText("184")).toBeVisible();
+    expect(within(fuzzPanel).getByText("4141414125732573")).toBeVisible();
+    expect(within(fuzzPanel).getByText("#0 parse_header src/parser.c:41")).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "Microservice Race / Chain" }));
+    const topoPanel = screen.getByTestId("replay-topology-proof-panel");
+    expect(within(topoPanel).getByText(/toctou_coupon_race/)).toBeVisible();
+    expect(within(topoPanel).getByText("worker")).toBeVisible();
+    expect(within(topoPanel).getByText("200:")).toBeVisible();
+    expect(within(topoPanel).getByText("3")).toBeVisible();
+    expect(within(topoPanel).getByText("3 concurrent requests returned HTTP 200")).toBeVisible();
+  });
+
+  it("shows compact empty hints when optional proof objects lack events, frames, or observations", async () => {
+    const user = userEvent.setup();
+    render(
+      <PocReplayWorkshop
+        open
+        onOpenChange={vi.fn()}
+        taskId="task-v32"
+        finding={finding({
+          id: "f-v32-empty-proofs",
+          task_id: "task-v32",
+          finding_metadata: {
+            oast_proof: { verified: false, events: [] },
+            native_crash_proof: { verified: false, crash_frames: [] },
+            topology_proof: { verified: false, observations: [] },
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "OAST Multi-Protocol" }));
+    expect(screen.getByText("No callback events recorded.")).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "libFuzzer / ASan" }));
+    expect(screen.getByText("No crash input or stack frames recorded.")).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "Microservice Race / Chain" }));
+    expect(screen.getByText("No topology observations recorded.")).toBeVisible();
   });
 });

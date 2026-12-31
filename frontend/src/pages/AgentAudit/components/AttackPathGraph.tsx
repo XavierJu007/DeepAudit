@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -6,6 +6,7 @@ import {
   ArrowUpRight,
   Check,
   Copy,
+  FileCode2,
   Link2,
   Minus,
   Plus,
@@ -19,7 +20,20 @@ import { ThemedSelect } from "@/components/ui/ThemedSelect";
 import type { ComposedAttackChain } from "@/shared/api/agentTasks";
 import { cn, copyToClipboard } from "@/shared/utils/utils";
 import { locationLabel } from "../workbench";
+import type { TaintStepLocation } from "./SourceCodeDrawer";
 import { Severity, Tag } from "./WorkbenchUI";
+
+export type { TaintStepLocation };
+
+export type AttackPathHopSourceHandler = (
+  step: TaintStepLocation,
+  allSteps: TaintStepLocation[],
+  stepIndex: number,
+) => void;
+
+const AttackPathHopSourceContext = createContext<AttackPathHopSourceHandler | undefined>(undefined);
+
+export const AttackPathHopSourceProvider = AttackPathHopSourceContext.Provider;
 
 export interface CallChainHopItem {
   symbol_id?: string;
@@ -523,10 +537,24 @@ function GuardLine({ guard }: { guard: string | CallChainGuardItem }) {
   );
 }
 
+function nodeRoleToTaintRole(role: AttackGraphNodeRole): TaintStepLocation["role"] {
+  switch (role) {
+    case "entrypoint":
+      return "source";
+    case "guard":
+      return "guard";
+    case "sink":
+      return "sink";
+    default:
+      return "propagator";
+  }
+}
+
 export interface AttackPathGraphProps {
   chains: CallChainItem[];
   compositionalSummaries?: Record<string, unknown>;
   onSelectNode?: (node: AttackGraphNode) => void;
+  onOpenHopSource?: AttackPathHopSourceHandler;
   className?: string;
 }
 
@@ -534,9 +562,12 @@ export function AttackPathGraph({
   chains,
   compositionalSummaries,
   onSelectNode,
+  onOpenHopSource,
   className,
 }: AttackPathGraphProps) {
   const { t: translate } = useTranslation();
+  const contextOnOpenHopSource = useContext(AttackPathHopSourceContext);
+  const resolvedOnOpenHopSource = onOpenHopSource ?? contextOnOpenHopSource;
   const [selectedChainIdx, setSelectedChainIdx] = useState(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -564,6 +595,49 @@ export function AttackPathGraph({
     if (!layout || !selectedNodeId) return null;
     return layout.nodes.find((node) => node.id === selectedNodeId) ?? null;
   }, [layout, selectedNodeId]);
+
+  const { taintSteps, nodeStepIndex, stepNodeIds } = useMemo(() => {
+    if (!layout) {
+      return {
+        taintSteps: [] as TaintStepLocation[],
+        nodeStepIndex: new Map<string, number>(),
+        stepNodeIds: [] as string[],
+      };
+    }
+    const steps: TaintStepLocation[] = [];
+    const indexMap = new Map<string, number>();
+    const nodeIds: string[] = [];
+    for (const node of layout.nodes) {
+      if (!node.file_path) continue;
+      indexMap.set(node.id, steps.length);
+      nodeIds.push(node.id);
+      steps.push({
+        file: node.file_path,
+        line: typeof node.line_start === "number" && node.line_start > 0 ? Math.floor(node.line_start) : 1,
+        symbol: node.symbol || node.label,
+        role: nodeRoleToTaintRole(node.role),
+        dispatch_kind:
+          node.incoming_edge_kind &&
+          node.incoming_edge_kind !== "entrypoint" &&
+          node.incoming_edge_kind !== "direct"
+            ? node.incoming_edge_kind
+            : null,
+      });
+    }
+    return { taintSteps: steps, nodeStepIndex: indexMap, stepNodeIds: nodeIds };
+  }, [layout]);
+
+  const openHopForNode = useCallback(
+    (nodeId: string) => {
+      if (!resolvedOnOpenHopSource) return;
+      const idx = nodeStepIndex.get(nodeId);
+      if (idx === undefined) return;
+      const step = taintSteps[idx];
+      if (!step) return;
+      resolvedOnOpenHopSource(step, taintSteps, idx);
+    },
+    [resolvedOnOpenHopSource, nodeStepIndex, taintSteps],
+  );
 
   const chainOptions = useMemo(
     () =>
@@ -634,15 +708,17 @@ export function AttackPathGraph({
     }
     setSelectedNodeId(node.id);
     setCopiedLoc(false);
-  }, []);
+    openHopForNode(node.id);
+  }, [openHopForNode]);
 
   const handleNodeKeyDown = useCallback((event: ReactKeyboardEvent<SVGGElement>, node: AttackGraphNode) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       setSelectedNodeId(node.id);
       setCopiedLoc(false);
+      openHopForNode(node.id);
     }
-  }, []);
+  }, [openHopForNode]);
 
   const handleCopyLocation = useCallback(async (loc: string) => {
     if (!loc) return;
@@ -968,6 +1044,46 @@ export function AttackPathGraph({
         )}
       </div>
 
+      {/* Ordered clickable call-chain step trail when source linking is enabled */}
+      {resolvedOnOpenHopSource && taintSteps.length > 0 && (
+        <ol
+          aria-label={translate("agent:attackGraphStepTrail", { defaultValue: "Call-chain steps" })}
+          data-testid="attack-graph-step-trail"
+          className="flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2 text-[11px]"
+        >
+          {taintSteps.map((step, idx) => {
+            const nodeId = stepNodeIds[idx];
+            const isActive = selectedNodeId === nodeId;
+            return (
+              <li key={`${nodeId}-${idx}`} className="inline-flex items-center gap-1.5">
+                {idx > 0 && <span aria-hidden="true" className="text-muted-foreground">→</span>}
+                <button
+                  type="button"
+                  data-step-index={idx}
+                  data-step-role={step.role}
+                  aria-pressed={isActive}
+                  onClick={() => {
+                    setSelectedNodeId(nodeId);
+                    setCopiedLoc(false);
+                    resolvedOnOpenHopSource(step, taintSteps, idx);
+                  }}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono transition-colors",
+                    isActive
+                      ? "border-primary bg-primary/10 text-foreground"
+                      : "border-border/70 text-muted-foreground hover:border-primary/50 hover:text-foreground",
+                  )}
+                >
+                  <span className="tabular-nums">{idx + 1}.</span>
+                  <span className="break-all">{step.symbol || step.file}</span>
+                  <span className="tabular-nums text-muted-foreground">:{step.line}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+
       {/* Inline Node Inspector panel */}
       {selectedNode && (
         <section
@@ -999,6 +1115,18 @@ export function AttackPathGraph({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {resolvedOnOpenHopSource && selectedNode.file_path && nodeStepIndex.has(selectedNode.id) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1.5 border-border/70 bg-transparent px-2.5 text-[11px]"
+                  onClick={() => openHopForNode(selectedNode.id)}
+                >
+                  <FileCode2 className="h-3 w-3 text-primary" />
+                  {translate("agent:attackGraphOpenSource", { defaultValue: "Open source" })}
+                </Button>
+              )}
               {selectedLoc && (
                 <Button
                   type="button"
