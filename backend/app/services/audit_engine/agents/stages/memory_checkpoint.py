@@ -918,12 +918,23 @@ class MemoryCheckpointMixin:
             self._last_progress_signature = progress_sig
             self._last_progress_at = datetime.now(UTC).isoformat()
 
+        critic_candidates = [
+            f for f in findings if f.get("author_agent_id") != "artifact-auditor"
+        ]
         critic_funnel = {
-            "candidates": len(findings),
-            "hard_gate_passed": sum(1 for f in findings if bool(f.get("hard_gate_passed"))),
-            "accepted": sum(1 for f in findings if f.get("critic_verdict") == "accepted"),
-            "downgraded": sum(1 for f in findings if f.get("critic_verdict") == "downgraded"),
-            "rejected_fp": sum(1 for f in findings if f.get("critic_verdict") == "rejected_fp"),
+            "candidates": len(critic_candidates),
+            "hard_gate_passed": sum(
+                1 for f in critic_candidates if bool(f.get("hard_gate_passed"))
+            ),
+            "accepted": sum(
+                1 for f in critic_candidates if f.get("critic_verdict") == "accepted"
+            ),
+            "downgraded": sum(
+                1 for f in critic_candidates if f.get("critic_verdict") == "downgraded"
+            ),
+            "rejected_fp": sum(
+                1 for f in critic_candidates if f.get("critic_verdict") == "rejected_fp"
+            ),
             "arbitrated": len(arbitrations),
         }
 

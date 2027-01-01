@@ -1489,6 +1489,8 @@ class HunterStageMixin:
                 if critic_tasks:
                     self.phase = "critic"
                     await self._event("progress", "critic")
+                    if self.on_state_sync:
+                        await self._sync()
                 for _ in critic_tasks:
                     await critic_queue.put(None)
                 await asyncio.gather(*critic_tasks)

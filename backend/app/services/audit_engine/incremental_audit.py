@@ -8,6 +8,7 @@ import posixpath
 import re
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -377,6 +378,7 @@ async def persist_regression_snapshot(
         verified_patch_count=int(summary.get("verified_patch_count") or 0),
         summary_json=json.dumps(summary, ensure_ascii=False, sort_keys=True),
         diff_payload_json=json.dumps(payload, ensure_ascii=False),
+        created_at=datetime.now(UTC),
     )
     db.add(snapshot)
     await db.commit()

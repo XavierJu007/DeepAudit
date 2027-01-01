@@ -120,6 +120,7 @@ _VULN_ALIASES = {
     "cors_misconfiguration": "cors_misconfiguration",
     "wildcard_cors": "cors_misconfiguration",
 }
+_SLUG_VULN_TYPE_RE = re.compile(r"^[a-z0-9_]+$")
 _DISTINCT_CANONICAL_KINDS: frozenset[str] = frozenset(_VULN_ALIASES.values()) | {
     "authz",
     "authn",
@@ -130,6 +131,10 @@ _DISTINCT_CANONICAL_KINDS: frozenset[str] = frozenset(_VULN_ALIASES.values()) | 
     "redos",
     "toctou",
 }
+
+
+def _is_slug_vuln_type(raw: str | None) -> bool:
+    return bool(_SLUG_VULN_TYPE_RE.match((raw or "").strip()))
 _PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)|（[^）]*）")
 _GENERIC_BARE_KINDS = frozenset(
     {
@@ -347,10 +352,15 @@ class AuditBlackboard:
                         if other.critic_verdict == "rejected_fp":
                             continue
                         other_kind = _normalized_kind(other)
-                        if (
-                            cand_kind != other_kind
-                            and cand_kind in _DISTINCT_CANONICAL_KINDS
-                            and other_kind in _DISTINCT_CANONICAL_KINDS
+                        if cand_kind != other_kind and (
+                            (
+                                _is_slug_vuln_type(finding.vulnerability_type)
+                                and _is_slug_vuln_type(other.vulnerability_type)
+                            )
+                            or (
+                                cand_kind in _DISTINCT_CANONICAL_KINDS
+                                and other_kind in _DISTINCT_CANONICAL_KINDS
+                            )
                         ):
                             continue
                         other_start = int(other.line_start or 0)

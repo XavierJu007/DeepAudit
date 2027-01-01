@@ -63,7 +63,7 @@ _ALLOWED_TOPOLOGY_IMAGES = frozenset(
     }
 )
 _ALLOWED_SANDBOX_IMAGE_RE = re.compile(
-    r"^deepaudit/sandbox-[a-z0-9-]+(?::[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?$"
+    r"^deepaudit/sandbox(?:-[a-z0-9-]+)?(?::[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?$"
 )
 _ALLOWED_NODE_ROLES = frozenset(
     {"gateway", "auth", "backend", "worker", "db_postgres", "redis", "oast"}
