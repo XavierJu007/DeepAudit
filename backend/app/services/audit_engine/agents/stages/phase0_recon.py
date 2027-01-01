@@ -691,7 +691,7 @@ class Phase0ReconMixin:
                 ("PY-PYC-DESER-", "CWE-502"),
                 ("PY-SETUP-HOOK-", "CWE-94"),
             )
-            seen_keys: set[tuple[str, str]] = set()
+            seen_keys: set[tuple[str, str, int, str]] = set()
             promoted = 0
             for item in safe_artifact_findings:
                 if promoted >= 12 or not isinstance(item, Mapping):
@@ -701,7 +701,9 @@ class Phase0ReconMixin:
                     continue
                 art_path = str(item.get("artifact_path") or "").strip()
                 rule_id = str(item.get("rule_id") or "ARTIFACT-RULE").strip()
-                dedup_key = (art_path, rule_id)
+                line_start = max(1, int(item.get("line_start") or 1))
+                indicator = str(item.get("indicator") or "").strip()
+                dedup_key = (art_path, rule_id, line_start, indicator)
                 if not art_path or dedup_key in seen_keys:
                     continue
                 seen_keys.add(dedup_key)
@@ -709,13 +711,13 @@ class Phase0ReconMixin:
                     (cwe for prefix, cwe in cwe_by_prefix if rule_id.upper().startswith(prefix)),
                     "",
                 )
-                line_start = max(1, int(item.get("line_start") or 1))
-                indicator = str(item.get("indicator") or "").strip()
                 title = str(item.get("title") or f"{rule_id} in {art_path}").strip()
                 desc = str(item.get("description") or item.get("detail") or title).strip()
                 if indicator and indicator not in title:
                     title = f"{title} ({indicator})"
-                fid_hash = hashlib.sha256(f"{art_path}:{rule_id}".encode()).hexdigest()[:12]
+                fid_hash = hashlib.sha256(
+                    f"{art_path}:{rule_id}:{line_start}:{indicator}".encode()
+                ).hexdigest()[:12]
                 cand = CandidateFinding(
                     finding_id=f"artifact-{fid_hash}",
                     slice_id=None,

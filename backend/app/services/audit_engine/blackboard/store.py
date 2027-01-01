@@ -120,6 +120,16 @@ _VULN_ALIASES = {
     "cors_misconfiguration": "cors_misconfiguration",
     "wildcard_cors": "cors_misconfiguration",
 }
+_DISTINCT_CANONICAL_KINDS: frozenset[str] = frozenset(_VULN_ALIASES.values()) | {
+    "authz",
+    "authn",
+    "csrf",
+    "xxe",
+    "deserialization",
+    "ssti",
+    "redos",
+    "toctou",
+}
 _PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)|（[^）]*）")
 _GENERIC_BARE_KINDS = frozenset(
     {
@@ -327,19 +337,37 @@ class AuditBlackboard:
                 # Merge duplicate findings on the same file/line-window/CWE even when
                 # free-text vulnerability_type labels differ across hunters.
                 cand_cwe = canonical_cwe(finding.cwe_id, finding.title)
+                cand_kind = _normalized_kind(finding)
                 cand_file = _normalized_file(finding.file_path) if finding.file_path else ""
                 cand_line = int(finding.line_start or 0)
                 cand_sym = _canonical_symbol(finding.symbol_name)
                 if cand_cwe and cand_file and cand_line > 0:
+                    cand_end = max(cand_line, int(finding.line_end or cand_line))
                     for other_id, other in findings.items():
                         if other.critic_verdict == "rejected_fp":
                             continue
+                        other_kind = _normalized_kind(other)
+                        if (
+                            cand_kind != other_kind
+                            and cand_kind in _DISTINCT_CANONICAL_KINDS
+                            and other_kind in _DISTINCT_CANONICAL_KINDS
+                        ):
+                            continue
+                        other_start = int(other.line_start or 0)
+                        other_end = max(other_start, int(other.line_end or other_start))
+                        other_sym = _canonical_symbol(other.symbol_name)
+                        same_sym = bool(cand_sym) and other_sym == cand_sym
+                        overlapping_empty_sym = (
+                            not cand_sym
+                            and not other_sym
+                            and max(other_start, cand_line) <= min(other_end, cand_end)
+                        )
                         if (
                             canonical_cwe(other.cwe_id, other.title) == cand_cwe
                             and _normalized_file(other.file_path) == cand_file
-                            and int(other.line_start or 0) > 0
-                            and abs(int(other.line_start or 0) - cand_line) <= 3
-                            and _canonical_symbol(other.symbol_name) == cand_sym
+                            and other_start > 0
+                            and abs(other_start - cand_line) <= 3
+                            and (same_sym or overlapping_empty_sym)
                         ):
                             stable_id = other_id
                             existing = other

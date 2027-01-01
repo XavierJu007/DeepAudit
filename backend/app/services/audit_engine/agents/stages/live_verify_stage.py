@@ -215,11 +215,16 @@ class _ManagedToHttpxTransport(httpx.AsyncBaseTransport):
             request=request,
         )
 
-def _safe_url_port(parsed: urllib.parse.SplitResult) -> int | None:
+def _try_url_port(parsed: urllib.parse.SplitResult) -> tuple[bool, int | None]:
     try:
-        return parsed.port
+        return True, parsed.port
     except ValueError:
-        return None
+        return False, None
+
+
+def _safe_url_port(parsed: urllib.parse.SplitResult) -> int | None:
+    ok, port = _try_url_port(parsed)
+    return port if ok else None
 
 
 async def _run_modern_protocol_live_probes(
@@ -288,9 +293,10 @@ async def _run_modern_protocol_live_probes(
                     {"endpoint": ep, "error": redact_secrets(str(exc))[:200]}
                 )
 
-    if has_ws and host_reachable and parsed.hostname:
+    ws_port_ok, ws_explicit_port = _try_url_port(parsed)
+    if has_ws and host_reachable and parsed.hostname and ws_port_ok:
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-        port = _safe_url_port(parsed) or (443 if ws_scheme == "wss" else 80)
+        port = ws_explicit_port or (443 if ws_scheme == "wss" else 80)
         ws_paths: list[str] = []
         for item in ws.get("endpoints") or ():
             target = str(item.get("target") or "") if isinstance(item, Mapping) else ""

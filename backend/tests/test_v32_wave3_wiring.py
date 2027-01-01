@@ -978,3 +978,125 @@ async def test_blind_repro_stream_reasoning_loop_error_jitters_and_caps() -> Non
     assert len(temps) == 2
     assert temps[0] == 0.0
     assert temps[1] > 0.0
+
+
+@pytest.mark.asyncio
+async def test_blackboard_does_not_merge_distinct_empty_symbol_findings_within_3_lines(
+    tmp_path: Path,
+) -> None:
+    board = AuditBlackboard("t-empty-sym", tmp_path / "b")
+    f1 = CandidateFinding(
+        finding_id="sql-1",
+        slice_id="s-1",
+        author_agent_id="hunter-1",
+        title="SQL injection at query A",
+        vulnerability_type="sql_injection",
+        cwe_id="CWE-89",
+        severity="high",
+        file_path="app/service.py",
+        line_start=100,
+        line_end=100,
+        symbol_name="",
+    )
+    f2 = CandidateFinding(
+        finding_id="sql-2",
+        slice_id="s-1",
+        author_agent_id="hunter-2",
+        title="SQL injection at query B",
+        vulnerability_type="sql_injection",
+        cwe_id="CWE-89",
+        severity="high",
+        file_path="app/service.py",
+        line_start=103,
+        line_end=103,
+        symbol_name="",
+    )
+    res1 = await board.add_finding(f1)
+    res2 = await board.add_finding(f2)
+    assert res1.finding_id != res2.finding_id
+    snap = await board.to_snapshot()
+    assert len(snap["findings"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_phase0_artifact_promotion_preserves_distinct_locations_for_same_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.audit_engine.artifact_auditor as art_mod
+    from app.services.audit_engine.agents.stages.phase0_recon import Phase0ReconMixin
+
+    class _Stub(Phase0ReconMixin):
+        def __init__(self) -> None:
+            self.root = tmp_path
+            self.board = AuditBlackboard("t-art", tmp_path / "t-art")
+            self.repo_stats: dict[str, Any] = {}
+            self.events: list[str] = []
+
+        async def _event(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def _warn(self, msg: str) -> None:
+            self.events.append(msg)
+
+    monkeypatch.setattr(
+        art_mod,
+        "audit_compiled_artifacts",
+        lambda _root: {
+            "enabled": True,
+            "summary": {"total": 2},
+            "findings": [
+                {
+                    "artifact_path": "Dockerfile",
+                    "rule_id": "DOCKER-PIPE-SH-001",
+                    "severity": "high",
+                    "line_start": 4,
+                    "indicator": "curl https://a | sh",
+                    "title": "Pipe to shell A",
+                },
+                {
+                    "artifact_path": "Dockerfile",
+                    "rule_id": "DOCKER-PIPE-SH-001",
+                    "severity": "high",
+                    "line_start": 12,
+                    "indicator": "wget https://b | sh",
+                    "title": "Pipe to shell B",
+                },
+            ],
+        },
+    )
+
+    stub = _Stub()
+    await stub._run_artifact_audit()
+    snap = await stub.board.to_snapshot()
+    assert len(snap["findings"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_modern_protocol_ws_probe_skips_malformed_explicit_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.audit_engine.agents.stages.live_verify_stage as lvs
+
+    ws_called = False
+
+    async def _fake_ws_probe(_url: str, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal ws_called
+        ws_called = True
+        return {"ok": True}
+
+    monkeypatch.setattr(lvs, "probe_websocket_live", _fake_ws_probe)
+
+    class _BadPortTransport:
+        base_url = "http://127.0.0.1:bad"
+
+    report = await lvs._run_modern_protocol_live_probes(
+        tmp_path,
+        {"modern_protocols": {"websocket": {"endpoints": [{"target": "/ws"}]}}},
+        _BadPortTransport(),
+        mode="managed_stack",
+    )
+    assert report is not None
+    assert report["websocket"] == []
+    assert not ws_called
