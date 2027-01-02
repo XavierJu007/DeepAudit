@@ -440,13 +440,15 @@ def _route_path_matches(candidate: str, probe_route: str, probe_path: str) -> bo
     return False
 
 
-def extract_confirmed_authz_direct_pass(probe_result: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None, findings: Sequence[Any] | None=None) -> list[dict[str, Any]]:
+def extract_confirmed_authz_direct_pass(probe_result: Mapping[str, Any] | Sequence[Any] | None, findings: Sequence[Any] | None=None) -> list[dict[str, Any]]:
     """Extract deterministic, redacted direct-pass evidence dicts for confirmed authz findings."""
     if probe_result is None:
         return []
     if isinstance(probe_result, Mapping):
         raw_records = probe_result.get('findings') or []
-    elif isinstance(probe_result, Sequence) and (not isinstance(probe_result, (str, bytes))):
+        if not isinstance(raw_records, Sequence) or isinstance(raw_records, (str, bytes, bytearray)):
+            return []
+    elif isinstance(probe_result, Sequence) and not isinstance(probe_result, (str, bytes, bytearray)):
         raw_records = probe_result
     else:
         return []

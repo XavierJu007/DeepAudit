@@ -42,7 +42,7 @@ def _cap_sql_sites(sites: list[SqlBindingSite]) -> list[SqlBindingSite]:
     return sorted(kept, key=lambda s: (s.file_path, s.line_start, s.kind))
 
 
-def extract_framework_truth(repo_root: Path) -> FrameworkTruthTable:
+def extract_framework_truth(repo_root: Path | str) -> FrameworkTruthTable:
     """Extract a deterministic, secret-redacted FrameworkTruthTable from ``repo_root``."""
     table = _ft_attr("FrameworkTruthTable", FrameworkTruthTable)()
     if not isinstance(repo_root, Path):

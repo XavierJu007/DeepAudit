@@ -888,7 +888,7 @@ async def probe_grpc_reflection_live(
 # ---------------------------------------------------------------------------
 
 
-def _audit_live_tools(tools: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _audit_live_tools(tools: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     risky_tools: list[dict[str, Any]] = []
     poisoning_alerts: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []

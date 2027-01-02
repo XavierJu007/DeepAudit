@@ -320,7 +320,7 @@ def _resolve_confined_source(project_root: Path, raw_path: str) -> tuple[str, Pa
 
 
 def _extract_citations(
-    counter_evidence: Sequence[Any] | str | None,
+    counter_evidence: object,
 ) -> list[tuple[str, int, int]]:
     """Extract (raw_path, start_line, end_line) citations from str, list[str], or list[dict]."""
     if not counter_evidence:
@@ -348,7 +348,9 @@ def _extract_citations(
     items: Sequence[Any]
     if isinstance(counter_evidence, str):
         items = (counter_evidence,)
-    elif isinstance(counter_evidence, Sequence):
+    elif isinstance(counter_evidence, Sequence) and not isinstance(
+        counter_evidence, (bytes, bytearray)
+    ):
         items = counter_evidence
     else:
         return []

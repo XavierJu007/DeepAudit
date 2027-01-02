@@ -334,7 +334,7 @@ def compare_versions(version_a: str, version_b: str) -> int | None:
     return 0
 
 
-def is_version_affected(version: str, affected_ranges: list[dict[str, Any]]) -> bool:
+def is_version_affected(version: str, affected_ranges: list[Any]) -> bool:
     """Return True if ``version`` falls inside any affected range entry."""
     if not affected_ranges:
         return False

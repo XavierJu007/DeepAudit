@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +63,7 @@ def _matched_workflow_action(method: str, path: str, handler: str) -> str | None
 
 def analyze_business_logic_anomalies(
     root: Path,
-    routes: list[dict[str, Any]],
+    routes: list[Any],
     code_index: Any = None,
     *,
     max_anomalies: int = 40,
@@ -327,9 +328,9 @@ def analyze_business_logic_anomalies(
     return bounded
 
 
-def build_business_logic_slice_seeds(report: dict[str, Any]) -> list[dict[str, Any]]:
+def build_business_logic_slice_seeds(report: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     """Emit deterministic ``business_logic`` slice seeds from an analyzer/recon report dict."""
-    if not isinstance(report, dict):
+    if not isinstance(report, Mapping):
         return []
     raw_anomalies = (
         report.get("business_logic_anomalies")

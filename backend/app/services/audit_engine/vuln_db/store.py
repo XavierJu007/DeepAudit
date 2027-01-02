@@ -753,7 +753,7 @@ def _parse_bundle_payload(payload: bytes, filename: str) -> tuple[list[dict[str,
 
 
 def _load_pattern_list(
-    raw_items: list[dict[str, Any]], *, source: RecordSource
+    raw_items: list[Any], *, source: RecordSource
 ) -> list[dict[str, Any]]:
     loaded: list[dict[str, Any]] = []
     for item in raw_items:
