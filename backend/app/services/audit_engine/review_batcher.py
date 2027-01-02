@@ -251,8 +251,6 @@ def group_findings_for_critic(
     open_batches: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
 
     for finding in findings:
-        if not isinstance(finding, dict):
-            continue
         domain = effective_finding_domain(finding, audit_domain=audit_domain)
         severity = str(finding.get("severity") or "").strip().lower()
         slice_key = str(finding.get("slice_id") or "").strip()

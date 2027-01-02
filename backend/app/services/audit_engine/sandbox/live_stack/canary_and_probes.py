@@ -329,7 +329,7 @@ if __name__ == "__main__":
 """
 
 
-def _validate_and_lock_probe_url(base_url: str, raw_path: str) -> tuple[str | None, str | None]:
+def _validate_and_lock_probe_url(base_url: str, raw_path: object) -> tuple[str | None, str | None]:
     """Validate and lock a probe path strictly to ``base_url`` (``http://app:<port>``).
 
     Returns ``(locked_path_or_url, error_message)``.

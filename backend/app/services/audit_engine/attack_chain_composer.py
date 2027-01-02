@@ -703,8 +703,6 @@ def _extract_route_prefixes(
             if s
         }
         for route in route_matrix:
-            if not isinstance(route, Mapping):
-                continue
             r_file = _norm_path(route.get("file_path"))
             if not r_file or r_file not in f_files:
                 continue

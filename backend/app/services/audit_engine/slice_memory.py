@@ -400,7 +400,7 @@ def _contains_unsafe_value(value: Any, *, key_name: str = "") -> bool:
     return False
 
 
-def validate_cached_slice_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def validate_cached_slice_findings(findings: object) -> list[dict[str, Any]]:
     """Filter cached findings, rejecting non-dict entries, path traversal, and host paths."""
     if not isinstance(findings, list):
         return []

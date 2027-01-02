@@ -1,5 +1,7 @@
 """Run inside the Linux sandbox. Closing Docker exec's stdin cancels this command."""
 
+from __future__ import annotations
+
 import ctypes
 import os
 import select
@@ -7,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -44,12 +47,13 @@ def run(timeout: float, argv: list[str]) -> int:
         print(exc, file=sys.stderr)
         return 127 if isinstance(exc, FileNotFoundError) else 126
     deadline = time.monotonic() + timeout
-    pidfd = None
+    pidfd: int | None = None
     try:
         # Older kernels can use a bounded poll interval instead of a pidfd.
-        with suppress(AttributeError, OSError):
-            if sys.platform == "linux":
-                pidfd = os.pidfd_open(child.pid)
+        pidfd_open: Callable[[int], int] | None = getattr(os, "pidfd_open", None)
+        if pidfd_open is not None:
+            with suppress(OSError):
+                pidfd = pidfd_open(child.pid)
                 poller.register(pidfd, select.POLLIN)
         while (status := child.poll()) is None:
             remaining = deadline - time.monotonic()

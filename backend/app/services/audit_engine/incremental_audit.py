@@ -117,7 +117,7 @@ def _slice_target_files(slice_obj: Any) -> list[str]:
 def partition_incremental_slices(
     slices: Sequence[Any],
     impacted_files: Iterable[str],
-    baseline_findings_by_slice: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    baseline_findings_by_slice: Mapping[str, Sequence[object]] | None = None,
 ) -> tuple[list[Any], list[Any], list[dict[str, Any]]]:
     """Split slices into impacted (must re-audit) vs reusable (untouched) with inherited findings."""
     impacted_set = {rel for raw in impacted_files if (rel := _norm_rel_path(raw))}
