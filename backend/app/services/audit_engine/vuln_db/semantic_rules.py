@@ -78,6 +78,9 @@ from .rules_packs.deser_and_rce import _RAG_VECTOR_CALL_RE as _RAG_VECTOR_CALL_R
 from .rules_packs.deser_and_rce import _SSRF_GUARD_RE as _SSRF_GUARD_RE
 from .rules_packs.deser_and_rce import _scan_deser_and_templates as _scan_deser_and_templates
 from .rules_packs.deser_and_rce import _scan_mcp_and_llm as _scan_mcp_and_llm
+from .rules_packs.dotnet_ruby_rust_native import (
+    scan_dotnet_ruby_rust_rules as scan_dotnet_ruby_rust_rules,
+)
 from .rules_packs.memory_and_crypto import _ALG_NONE_REJECT_RE as _ALG_NONE_REJECT_RE
 from .rules_packs.memory_and_crypto import _AUTH_TOKEN_CTX_RE as _AUTH_TOKEN_CTX_RE
 from .rules_packs.memory_and_crypto import _CSPRNG_SAFE_RE as _CSPRNG_SAFE_RE
@@ -96,6 +99,9 @@ from .rules_packs.memory_and_crypto import _WEAK_RANDOM_PATTERNS as _WEAK_RANDOM
 from .rules_packs.memory_and_crypto import _scan_deep_lang_sinks as _scan_deep_lang_sinks
 from .rules_packs.memory_and_crypto import _scan_jwt as _scan_jwt
 from .rules_packs.memory_and_crypto import _scan_weak_random_tokens as _scan_weak_random_tokens
+from .rules_packs.modern_frameworks_rce_auth import (
+    scan_modern_frameworks_rules as scan_modern_frameworks_rules,
+)
 from .rules_packs.web_injection import _CSHARP_CERT_ALWAYS_TRUE_RE as _CSHARP_CERT_ALWAYS_TRUE_RE
 from .rules_packs.web_injection import _CSHARP_CERT_CALLBACK_RE as _CSHARP_CERT_CALLBACK_RE
 from .rules_packs.web_injection import _CSHARP_CERT_VALIDATED_RE as _CSHARP_CERT_VALIDATED_RE
@@ -111,6 +117,23 @@ from .rules_packs.web_injection import _GRAPHQL_LIMIT_RE as _GRAPHQL_LIMIT_RE
 from .rules_packs.web_injection import _GRAPHQL_MUTATION_WRITE_RE as _GRAPHQL_MUTATION_WRITE_RE
 from .rules_packs.web_injection import _scan_csharp as _scan_csharp
 from .rules_packs.web_injection import _scan_graphql as _scan_graphql
+
+
+def _append_dedup(
+    hits: list[dict[str, Any]],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    for hit in hits:
+        key = (
+            str(hit.get("file_path") or ""),
+            int(hit.get("line") or 0),
+            str(hit.get("cwe_id") or hit.get("pattern_id") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
 
 
 def scan_semantic_rules(
@@ -149,5 +172,19 @@ def scan_semantic_rules(
     _sr_attr("_scan_graphql", _scan_graphql)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
     _sr_attr("_scan_mcp_and_llm", _scan_mcp_and_llm)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
     _sr_attr("_scan_deep_lang_sinks", _scan_deep_lang_sinks)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
+    _append_dedup(
+        _sr_attr("scan_modern_frameworks_rules", scan_modern_frameworks_rules)(
+            file_path, norm_lang, text, orig_lines, clean
+        ),
+        out,
+        seen,
+    )
+    _append_dedup(
+        _sr_attr("scan_dotnet_ruby_rust_rules", scan_dotnet_ruby_rust_rules)(
+            file_path, norm_lang, text, orig_lines, clean
+        ),
+        out,
+        seen,
+    )
 
     return out

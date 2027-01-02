@@ -234,7 +234,7 @@ _SECRET_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str], int], ...] = (
 )
 
 _ENTROPY_ASSIGN_RE = re.compile(
-    r"""(?i)\b([A-Za-z_][A-Za-z0-9_.-]*(?:secret|token|password|passwd|api_?key|access_?key|private_?key|auth_?token|client_?secret|credential)[A-Za-z0-9_.-]*)\s*[:=]\s*["']([^"'\s]{20,160})["']"""
+    r"""(?i)\b([A-Za-z_][A-Za-z0-9_.-]{0,48}(?:secret|token|password|passwd|api_?key|access_?key|private_?key|auth_?token|client_?secret|credential)[A-Za-z0-9_.-]{0,48})[ \t]*[:=][ \t]*["']([^"'\s]{20,160})["']"""
 )
 _PLACEHOLDER_RE = re.compile(
     r"(?i)(?:example|placeholder|your[_-]|dummy|changeme|replace[_-]|sample|fake|xxxx|00000000|1234567890|test[_-]?key|\$\{|\{\{)"
@@ -1323,16 +1323,28 @@ def _scan_gha(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen:
     has_pr_target = False
     pr_target_line = 0
     checkout_ref_line = 0
+    run_block_indent = -1
     for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        indent = len(line) - len(line.lstrip(" "))
+        if run_block_indent >= 0 and indent <= run_block_indent:
+            run_block_indent = -1
+        run_m = re.match(r"^\s*(?:-\s+)?(?:run|script)\s*:(.*)$", line)
+        if run_m:
+            in_run = True
+            rhs = run_m.group(1).strip()
+            if not rhs or rhs.startswith(("|", ">")):
+                run_block_indent = indent
+        else:
+            in_run = run_block_indent >= 0 and indent > run_block_indent
         if _GHA_PR_TARGET_RE.search(line) and not has_pr_target:
             has_pr_target = True
             pr_target_line = lineno
         if _GHA_CHECKOUT_REF_RE.search(line) and checkout_ref_line == 0:
             checkout_ref_line = lineno
-        if _GHA_UNTRUSTED_EXPR_RE.search(line):
+        if in_run and _GHA_UNTRUSTED_EXPR_RE.search(line):
             _add_iac(
                 out,
                 seen,
@@ -1757,6 +1769,20 @@ def scan_iac_and_secrets(
                 _scan_dotenv(rel_posix, lines, iac_findings, iac_seen)
             elif iac_kind == "helm_values":
                 _scan_helm_values(rel_posix, lines, iac_findings, iac_seen)
+
+        from .rules_packs.cloud_cicd_and_supply_chain import scan_cloud_cicd_rules
+
+        for cicd_hit in scan_cloud_cicd_rules(rel_posix, text):
+            rule_id = str(cicd_hit.get("rule_id") or cicd_hit.get("pattern_id") or "")
+            line_no = int(cicd_hit.get("line") or 0)
+            key = (rel_posix, line_no, rule_id)
+            if key in iac_seen:
+                continue
+            iac_seen.add(key)
+            normalized = dict(cicd_hit)
+            normalized.setdefault("rule_id", rule_id)
+            normalized.setdefault("severity", "medium")
+            iac_findings.append(normalized)
 
         filename = PurePosixPath(rel_posix).name
         if filename not in _LOCKFILES:

@@ -2785,6 +2785,7 @@ patterns:
   references:
   - https://cwe.mitre.org/data/definitions/120.html
 - id: c-mem-memcpy-unchecked-len
+  knowledge_only: true
   title: C/C++ memcpy/memmove with potentially untrusted length
   title_zh: C/C++ memcpy/memmove 长度未校验缓冲区溢出
   cwe_id: CWE-120
@@ -7022,6 +7023,7 @@ patterns:
   - https://cwe.mitre.org/data/definitions/89.html
   source: builtin
 - id: cs-xss-razor-html-raw
+  knowledge_only: true
   title: ASP.NET Razor XSS via Html.Raw
   title_zh: ASP.NET Razor 使用 Html.Raw 导致 XSS
   cwe_id: CWE-79
@@ -10433,6 +10435,7 @@ patterns:
   - https://cwe.mitre.org/data/definitions/94.html
   source: builtin
 - id: ai-rag-missing-tenant-filter
+  knowledge_only: true
   title: RAG vector similarity search omitting tenant isolation filter
   title_zh: RAG 向量检索缺少强制 tenant_id/namespace 租户过滤条件
   cwe_id: CWE-284

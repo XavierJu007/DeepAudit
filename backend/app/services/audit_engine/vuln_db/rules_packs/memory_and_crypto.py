@@ -115,7 +115,9 @@ _WEAK_RANDOM_PATTERNS: dict[str, re.Pattern[str]] = {
     "php": re.compile(r"\b(?:rand|mt_rand|uniqid|str_shuffle)\s*\("),
 }
 
-_GO_MATH_RAND_IMPORT_RE = re.compile(r"""(?:(?P<alias>[A-Za-z_]\w*)\s+)?["']math/rand(?:/v2)?["']""")
+_GO_MATH_RAND_IMPORT_RE = re.compile(
+    r"""(?:(?P<alias>[A-Za-z_]\w{0,48})[ \t]+)?["']math/rand(?:/v2)?["']"""
+)
 
 _UNSAFE_RAW_PTR_GUARD_RE = re.compile(
     r"(?:\.is_null\s*\(\s*\)|ptr::null\w*\s*\(\s*\)|NonNull|\.as_ref\s*\(\s*\)|\.as_mut\s*\(\s*\))"
@@ -135,34 +137,39 @@ def _scan_jwt(
     seen: set[tuple[str, int, str]],
 ) -> None:
     # 1. alg: none / algorithms=["none"] / SigningMethodNone
-    for m in _sr_attr("_JWT_ALG_NONE_RE", _JWT_ALG_NONE_RE).finditer(clean):
-        lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-        line_txt = clean_lines[lineno - 1]
-        if _sr_attr("_ALG_NONE_REJECT_RE", _ALG_NONE_REJECT_RE).search(line_txt) and "SigningMethodNone" not in m.group(0):
-            continue
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="sem-jwt-alg-none",
-            title="JWT accepts unsigned 'none' algorithm",
-            title_zh="JWT 允许未签名 none 算法绕过认证",
-            description=(
-                "JWT configuration permits the unsigned 'none' algorithm, allowing attackers "
-                "to forge arbitrary claims without a signing key."
-            ),
-            cwe_id="CWE-347",
-            severity="critical",
-            category="auth",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation=(
-                "Reject alg='none' explicitly and pin verification to an allowlist of strong "
-                "signing algorithms (e.g. RS256, ES256)."
-            ),
-        )
+    clean_lower = clean.lower()
+    if "none" in clean_lower or "SigningMethodNone" in clean:
+        for m in _sr_attr("_JWT_ALG_NONE_RE", _JWT_ALG_NONE_RE).finditer(clean):
+            lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
+            line_txt = clean_lines[lineno - 1]
+            if (
+                _sr_attr("_ALG_NONE_REJECT_RE", _ALG_NONE_REJECT_RE).search(line_txt)
+                and "SigningMethodNone" not in m.group(0)
+            ):
+                continue
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="sem-jwt-alg-none",
+                title="JWT accepts unsigned 'none' algorithm",
+                title_zh="JWT 允许未签名 none 算法绕过认证",
+                description=(
+                    "JWT configuration permits the unsigned 'none' algorithm, allowing attackers "
+                    "to forge arbitrary claims without a signing key."
+                ),
+                cwe_id="CWE-347",
+                severity="critical",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Reject alg='none' explicitly and pin verification to an allowlist of strong "
+                    "signing algorithms (e.g. RS256, ES256)."
+                ),
+            )
 
     # 2. Signature verification disabled / unverified parsing
     for m in _sr_attr("re", re).finditer(
@@ -395,6 +402,8 @@ def _scan_jwt(
                 )
 
     # 4. JWT kid header passed into file path or SQL query
+    if "kid" not in clean and "getKeyId" not in clean:
+        return
     kid_vars: list[tuple[str, int]] = []
     for m in _sr_attr("_KID_ASSIGN_RE", _KID_ASSIGN_RE).finditer(clean):
         var_name = m.group("var")
@@ -487,6 +496,8 @@ def _scan_weak_random_tokens(
 ) -> None:
     pattern: re.Pattern[str] | None = None
     if lang == "go":
+        if "math/rand" not in clean:
+            return
         aliases = [
             alias if (alias := m.group("alias")) and alias != "import" else "rand"
             for m in _sr_attr("_GO_MATH_RAND_IMPORT_RE", _GO_MATH_RAND_IMPORT_RE).finditer(clean)

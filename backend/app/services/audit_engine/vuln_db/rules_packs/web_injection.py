@@ -1775,6 +1775,12 @@ def _scan_redos_ssrf_zipslip(
         for m in _SSRF_HTTP_CALL_RE.finditer(clean):
             if m.group(0).startswith("urlopen") and "urllib" not in clean:
                 continue
+            if m.group(0).startswith("fetch"):
+                if lang not in {"javascript", "typescript"}:
+                    continue
+                line_start = clean.rfind("\n", 0, m.start()) + 1
+                if re_mod.search(r"\b(?:function|fn|def)\s+$", clean[line_start : m.start()]):
+                    continue
             args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
                 clean, m.end() - 1
             )

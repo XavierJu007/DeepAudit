@@ -167,6 +167,18 @@ def _scan_oauth(
     out: list[dict[str, Any]],
     seen: set[tuple[str, int, str]],
 ) -> None:
+    clean_lower = clean.lower()
+    if not any(
+        kw in clean_lower
+        for kw in (
+            "oauth",
+            "authorize",
+            "callback",
+            "redirect",
+            "state",
+        )
+    ):
+        return
     has_oauth_ctx = bool(_sr_attr("_OAUTH_CTX_RE", _OAUTH_CTX_RE).search(clean))
     if not has_oauth_ctx:
         return
@@ -306,6 +318,17 @@ def _scan_saml(
     out: list[dict[str, Any]],
     seen: set[tuple[str, int, str]],
 ) -> None:
+    clean_lower = clean.lower()
+    if not any(
+        kw in clean_lower
+        for kw in (
+            "saml",
+            "assertion",
+            "want_assertions",
+            "wantassertions",
+        )
+    ):
+        return
     if not _sr_attr("_SAML_CONTEXT_RE", _SAML_CONTEXT_RE).search(clean):
         return
 

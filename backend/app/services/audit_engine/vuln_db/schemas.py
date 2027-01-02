@@ -33,6 +33,7 @@ class CodePatternRecord(BaseModel):
     remediation: str = ""
     fix_example: str = ""
     references: list[str] = Field(default_factory=list)
+    knowledge_only: bool = False
     source: RecordSource = "builtin"
 
 

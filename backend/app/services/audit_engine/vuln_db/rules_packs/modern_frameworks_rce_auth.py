@@ -568,7 +568,21 @@ def _scan_php_and_blade(ctx: _ScanCtx) -> None:
         for m in _RX["php_unser"].finditer(clean):
             args = ctx.call_args(m.end() - 1)
             if args and not _is_php_static(args[0]):
-                if not (len(args) >= 2 and _RX["php_acl"].search(args[1])):
+                safe_opts = False
+                if len(args) >= 2:
+                    opt_arg = args[1].strip()
+                    if _RX["php_acl"].search(opt_arg):
+                        safe_opts = True
+                    elif re.fullmatch(r"\$[A-Za-z_]\w*", opt_arg):
+                        win = ctx.win(ctx.line_of(m.start()), 8, 0)
+                        safe_opts = bool(
+                            re.search(
+                                rf"{re.escape(opt_arg)}\s*=\s*[^\n;]*allowed_classes[^\n;]*=>\s*false\b",
+                                win,
+                                re.I,
+                            )
+                        )
+                if not safe_opts:
                     ctx.emit("v34-fw-laravel-unsafe-unserialize", ctx.line_of(m.start()))
 
     if "{!!" in clean:

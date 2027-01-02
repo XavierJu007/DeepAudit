@@ -323,6 +323,8 @@ def _scan_k8s_workload(kind: str, parsed: list[tuple[int, int, str]], emit: _Emi
             if s.startswith("-") and (ctr_ind < 0 or ind == ctr_ind):
                 ctr_ind = ind
                 ctrs.append([ln, 0, 0])
+            if ctrs and re.search(r"\breadOnlyRootFilesystem\s*:\s*true\b", s, re.I):
+                ctrs[-1][1] = 1
             if ctrs and (am := _RX["k8s_ape"].search(s)):
                 if am.group(1).lower() == "false":
                     ctrs[-1][1] = 1

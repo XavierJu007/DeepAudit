@@ -505,6 +505,33 @@ def _scan_mcp_and_llm(
     out: list[dict[str, Any]],
     seen: set[tuple[str, int, str]],
 ) -> None:
+    clean_lower = clean.lower()
+    if not any(
+        kw in clean_lower
+        for kw in (
+            "mcp",
+            "tool",
+            "resource",
+            "llm",
+            "openai",
+            "anthropic",
+            "chat",
+            "completion",
+            "prompt",
+            "similarity_search",
+            "vector",
+            "fetch_url",
+            "web_fetch",
+            "browse_url",
+            "scrape_url",
+            "agent",
+            "model_output",
+            "ai_response",
+            "generated_code",
+            "generated_sql",
+        )
+    ):
+        return
     is_mcp_tool = bool(_sr_attr("_MCP_TOOL_CTX_RE", _MCP_TOOL_CTX_RE).search(clean))
     is_mcp_resource = bool(_sr_attr("_MCP_RESOURCE_CTX_RE", _MCP_RESOURCE_CTX_RE).search(clean))
     is_agent_fetch = bool(_sr_attr("_AGENT_FETCH_CTX_RE", _AGENT_FETCH_CTX_RE).search(clean))
