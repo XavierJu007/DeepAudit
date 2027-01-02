@@ -361,7 +361,7 @@ class LLMGateway:
                                     "authentication": 401,
                                     "quota_exceeded": 402,
                                     "permission_denied": 403,
-                                }.get(chunk.get("error_type"), status)
+                                }.get(str(chunk.get("error_type") or ""), status)
                             fatal = FatalLLMError.from_provider(
                                 chunk.get("user_message") or chunk.get("error") or "",
                                 config,

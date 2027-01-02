@@ -61,19 +61,14 @@ def test_v33_wave3_and_wave4_facades_and_subpackages_pass_mypy() -> None:
     mypy_bin = str(mypy_candidate) if mypy_candidate.is_file() else shutil.which("mypy")
     assert mypy_bin, "mypy executable not found in active Python environment"
 
-    targets: list[str] = []
-    for facade_path, subpkg_dir in _ALL_DECOMPOSITIONS:
-        targets.append(str(facade_path.relative_to(_BACKEND_ROOT)))
-        targets.append(str(subpkg_dir.relative_to(_BACKEND_ROOT)))
-
     proc = subprocess.run(
-        [mypy_bin, "--follow-imports=silent", *targets],
+        [mypy_bin, "--follow-imports=silent", "app"],
         cwd=str(_BACKEND_ROOT),
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, (
-        f"mypy failed on v33 Wave 3/4 modules (exit {proc.returncode}):\n"
+        f"full-repo mypy failed on backend/app (exit {proc.returncode}):\n"
         f"{proc.stdout}\n{proc.stderr}"
     )

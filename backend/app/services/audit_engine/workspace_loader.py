@@ -620,7 +620,7 @@ async def load_project_workspace(
                             break
                         last_error = res.get("message", "SSH 克隆失败")
                     else:
-                        res = await prepare_in_thread(
+                        clone_res = await prepare_in_thread(
                             git_clone_fn,
                             [
                                 *git_command,
@@ -636,10 +636,10 @@ async def load_project_workspace(
                             env=git_env,
                             timeout=120,
                         )
-                        if res.returncode == 0:
+                        if clone_res.returncode == 0:
                             download_success = True
                             break
-                        last_error = res.stderr or ""
+                        last_error = clone_res.stderr or ""
                 except subprocess.TimeoutExpired:
                     last_error = f"克隆分支 {branch} 超时"
                 except asyncio.CancelledError:
@@ -663,16 +663,16 @@ async def load_project_workspace(
                         else:
                             last_error = res.get("message", "SSH 克隆失败")
                     else:
-                        res = await prepare_in_thread(
+                        clone_res = await prepare_in_thread(
                             git_clone_fn,
                             [*git_command, "clone", "--depth", "1", "--", repo_url, base_path],
                             env=git_env,
                             timeout=120,
                         )
-                        if res.returncode == 0:
+                        if clone_res.returncode == 0:
                             download_success = True
                         else:
-                            last_error = res.stderr or ""
+                            last_error = clone_res.stderr or ""
                 except subprocess.TimeoutExpired:
                     last_error = "克隆超时"
                 except asyncio.CancelledError:
