@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import (
     _PATH_ALLOWLIST_GUARD_RE,
@@ -494,6 +494,8 @@ def _scan_deser_and_templates(
                     remediation="Keep autoescape enabled (autoescape: true).",
                 )
 
+    _scan_expanded_deser_rce(file_path, clean, clean_lines, orig_lines, lang, out, seen)
+
 def _scan_mcp_and_llm(
     file_path: str,
     clean: str,
@@ -832,3 +834,672 @@ def _scan_mcp_and_llm(
                 orig_lines=orig_lines,
                 remediation="Enforce authenticated tenant_id/org_id metadata filters or isolated per-tenant namespaces on every RAG retrieval.",
             )
+
+
+class _RuleSpec(NamedTuple):
+    rule_id: str
+    title: str
+    title_zh: str
+    description: str
+    cwe_id: str
+    severity: str
+    category: str
+    remediation: str
+
+
+class _ScanCtx(NamedTuple):
+    file_path: str
+    clean: str
+    clean_lines: list[str]
+    orig_lines: list[str]
+    lang: str
+    out: list[dict[str, Any]]
+    seen: set[tuple[str, int, str]]
+
+
+# Compact metadata table for expanded v34 deserialization / RCE / SSTI rules (15 rules).
+_V34_RCE_RULES: dict[str, _RuleSpec] = {
+    row[0]: _RuleSpec(*row)
+    for row in (
+        (
+            "v34-rce-java-jndi-lookup",
+            "Java JNDI lookup with dynamic name (RCE risk)",
+            "Java JNDI InitialContext.lookup 动态名称注入风险",
+            "JNDI lookup() receives a dynamic name without allowlist or java:comp/env/ restriction.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Restrict JNDI lookup names to static literals, an explicit allowlist, or java:comp/env/.",
+        ),
+        (
+            "v34-rce-java-script-engine-eval",
+            "Java ScriptEngine evaluates dynamic script expression",
+            "Java ScriptEngineManager 执行动态脚本存在代码注入风险",
+            "ScriptEngine.eval() executes a non-static script expression, allowing arbitrary JVM RCE.",
+            "CWE-94",
+            "critical",
+            "code_injection",
+            "Avoid passing untrusted input to ScriptEngine.eval(); use static scripts or data parsers.",
+        ),
+        (
+            "v34-rce-java-runtime-process-shell",
+            "Java Runtime.exec or ProcessBuilder executes dynamic shell command",
+            "Java Runtime.exec / ProcessBuilder 动态命令执行存在命令注入风险",
+            "Runtime.getRuntime().exec() or shell ProcessBuilder (-c / /c) runs a dynamic command.",
+            "CWE-78",
+            "critical",
+            "command_injection",
+            "Use ProcessBuilder with a fixed non-shell executable and discrete argv list without -c.",
+        ),
+        (
+            "v34-rce-java-velocity-ssti",
+            "Apache Velocity evaluates dynamic template string (SSTI)",
+            "Apache Velocity.evaluate 编译动态模板存在 SSTI 风险",
+            "Velocity.evaluate() renders a dynamic template without SecureUberspector restriction.",
+            "CWE-1336",
+            "critical",
+            "ssti",
+            "Render static .vm templates with context variables or enable SecureUberspector.",
+        ),
+        (
+            "v34-rce-java-snakeyaml-load",
+            "SnakeYAML Yaml.load() invoked without SafeConstructor",
+            "SnakeYAML 未使用 SafeConstructor 反序列化存在 RCE 风险",
+            "SnakeYAML loads dynamic YAML without SafeConstructor or TagInspector allowlist.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Instantiate Yaml with new SafeConstructor(new LoaderOptions()) or configure TagInspector.",
+        ),
+        (
+            "v34-rce-java-xstream-deser",
+            "XStream.fromXML() lacks NoTypePermission / allowTypes allowlist",
+            "XStream.fromXML() 未配置 NoTypePermission/allowTypes 白名单",
+            "XStream deserializes XML without NoTypePermission.NONE and explicit allowTypes allowlist.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Call xstream.addPermission(NoTypePermission.NONE) and allowlist DTOs via allowTypes().",
+        ),
+        (
+            "v34-rce-java-kryo-deser",
+            "Kryo deserialization allows unregistered arbitrary classes",
+            "Kryo 未强制类注册或禁用 registrationRequired 存在反序列化风险",
+            "Kryo disables registrationRequired or calls readClassAndObject() without mandatory registration.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Enable kryo.setRegistrationRequired(true) and explicitly register trusted DTO classes.",
+        ),
+        (
+            "v34-rce-java-hessian-burlap-deser",
+            "Hessian/Burlap deserialization without class whitelist",
+            "HessianInput/BurlapInput 未启用类白名单存在反序列化 RCE 风险",
+            "HessianInput/Hessian2Input/BurlapInput deserializes streams without ClassFactory whitelist.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Enable serializerFactory.getClassFactory().setWhitelist(true) with allow() or use JSON.",
+        ),
+        (
+            "v34-rce-py-joblib-deser",
+            "Python joblib.load() deserializes dynamic path via pickle",
+            "Python joblib.load() 反序列化动态路径存在 RCE 风险",
+            "joblib.load() uses pickle internally and can execute arbitrary code on untrusted artifacts.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Use safetensors, ONNX, or skops.io.load() with an explicit trusted type allowlist.",
+        ),
+        (
+            "v34-rce-py-yaml-load",
+            "Python PyYAML unsafe_load/load without SafeLoader",
+            "Python PyYAML 未使用 SafeLoader 存在反序列化 RCE 风险",
+            "yaml.unsafe_load/full_load or yaml.load() without SafeLoader can construct arbitrary objects.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Use yaml.safe_load() / yaml.safe_load_all() or pass Loader=yaml.SafeLoader explicitly.",
+        ),
+        (
+            "v34-rce-py-subprocess-shell",
+            "Python subprocess executes dynamic command with shell=True",
+            "Python subprocess 启用 shell=True 执行动态命令存在注入风险",
+            "subprocess with shell=True (or getoutput) on a dynamic command enables shell injection.",
+            "CWE-78",
+            "critical",
+            "command_injection",
+            "Pass an argv list with shell=False (the default) and avoid invoking a shell interpreter.",
+        ),
+        (
+            "v34-rce-php-phar-deser",
+            "PHP phar:// stream wrapper or unguarded file op triggers deserialization",
+            "PHP phar:// 流封装或未校验文件操作可触发反序列化漏洞",
+            "Passing a dynamic phar:// URI or unvalidated user input to PHP file ops deserializes Phar metadata.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Reject phar:// / stream wrappers, use basename() with a fixed base directory, or unregister phar.",
+        ),
+        (
+            "v34-rce-php-unserialize",
+            "PHP unserialize() called without allowed_classes => false",
+            "PHP unserialize() 未设置 allowed_classes => false 存在反序列化风险",
+            "unserialize() instantiates arbitrary PHP classes unless ['allowed_classes' => false] is passed.",
+            "CWE-502",
+            "critical",
+            "deserialization",
+            "Prefer json_decode() or pass ['allowed_classes' => false] to unserialize().",
+        ),
+        (
+            "v34-rce-js-vm2-exec",
+            "Node.js vm2 NodeVM/VM executes dynamic code (known sandbox escapes)",
+            "Node.js vm2 NodeVM/VM 执行动态代码存在沙箱逃逸风险",
+            "The discontinued vm2 package has critical sandbox escape vulnerabilities on untrusted code.",
+            "CWE-94",
+            "critical",
+            "code_injection",
+            "Remove vm2 and isolate untrusted code with isolated-vm, WebAssembly, or OS sandboxes.",
+        ),
+        (
+            "v34-rce-js-new-function",
+            "JavaScript new Function() compiles dynamic code string",
+            "JavaScript new Function() 动态编译代码存在代码注入风险",
+            "Constructing a Function with dynamic input evaluates attacker-controlled JavaScript code.",
+            "CWE-94",
+            "critical",
+            "code_injection",
+            "Eliminate new Function() on dynamic strings; use structured parsers or allowlisted dispatch.",
+        ),
+    )
+}
+
+_JNDI_CTX_RE = re.compile(
+    r"\b(?:InitialContext|InitialDirContext|DirContext|javax\.naming|jakarta\.naming|JndiTemplate)\b"
+)
+_JNDI_GUARD_RE = re.compile(
+    r"\b(?:ALLOWED_JNDI|JNDI_ALLOWLIST|allowedJndi|jndiAllowlist|validateJndi\w*|isSafeJndi\w*)\b"
+    r"|\b(?:ALLOWED_\w+|ALLOWLIST)\.(?:contains|containsKey|get)\s*\("
+    r"""|\.startsWith\s*\(\s*["']java:comp/env/["']\s*\)"""
+)
+_JNDI_LOOKUP_RE = re.compile(r"\.(?:doLookup|lookup)\s*\(")
+_SCRIPT_ENGINE_CTX_RE = re.compile(r"\b(?:ScriptEngineManager|ScriptEngine|javax\.script)\b")
+_DOT_EVAL_RE = re.compile(r"\.eval\s*\(")
+_JAVA_RUNTIME_EXEC_RE = re.compile(r"\bRuntime\.getRuntime\s*\(\s*\)\s*\.exec\s*\(")
+_JAVA_RUNTIME_ASSIGN_RE = re.compile(r"\b([A-Za-z_]\w*)[ \t]*=[ \t]*Runtime\.getRuntime\s*\(\s*\)")
+_JAVA_DOT_EXEC_RE = re.compile(r"\.exec\s*\(")
+_JAVA_PB_NEW_RE = re.compile(r"\b(?:new\s+)?ProcessBuilder\s*\(")
+_JAVA_PB_CMD_RE = re.compile(r"\.command\s*\(")
+_JAVA_SHELL_BIN_RE = re.compile(
+    r"""^["'](?:(?:/usr)?/bin/)?(?:sh|bash|zsh|dash|ksh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)["']$""",
+    re.IGNORECASE,
+)
+_JAVA_SHELL_FLAG_RE = re.compile(r"""^["'](?:-c|/c|-command)["']$""", re.IGNORECASE)
+_VELOCITY_CTX_RE = re.compile(
+    r"\b(?:org\.apache\.velocity|VelocityEngine|VelocityContext|Velocity\.evaluate|Velocity\.init)\b"
+)
+_VELOCITY_EVAL_RE = re.compile(r"\.evaluate\s*\(")
+_VELOCITY_SAFE_RE = re.compile(r"\bSecureUberspector\b")
+_SNAKEYAML_CTX_RE = re.compile(r"\b(?:org\.yaml\.snakeyaml|new\s+Yaml\s*\(|Yaml[ \t]+[A-Za-z_]\w*)")
+_SNAKEYAML_NEW_RE = re.compile(r"\bnew\s+Yaml\s*\(")
+_SNAKEYAML_DECL_RE = re.compile(r"\bYaml[ \t]+([A-Za-z_]\w*)\b")
+_SNAKEYAML_LOAD_RE = re.compile(r"\.load(?:All|As)?\s*\(")
+_SNAKEYAML_SAFE_RE = re.compile(r"\b(?:SafeConstructor|setTagInspector)\b")
+_XSTREAM_CTX_RE = re.compile(r"\b(?:XStream|com\.thoughtworks\.xstream)\b")
+_XSTREAM_FROMXML_RE = re.compile(r"\.fromXML\s*\(")
+_XSTREAM_SAFE_RE = re.compile(
+    r"\b(?:NoTypePermission|allowTypes|allowTypesByWildcard|allowTypesByRegExp|allowTypeHierarchy)\b"
+)
+_KRYO_CTX_RE = re.compile(r"\b(?:com\.esotericsoftware\.kryo|Kryo)\b")
+_KRYO_UNSAFE_REG_RE = re.compile(r"\bsetRegistrationRequired\s*\(\s*false\s*\)")
+_KRYO_SAFE_REG_RE = re.compile(r"\bsetRegistrationRequired\s*\(\s*true\s*\)")
+_KRYO_READ_OBJ_RE = re.compile(r"\.readClassAndObject\s*\(")
+_HESSIAN_NEW_RE = re.compile(r"\bnew\s+(?:HessianInput|Hessian2Input|BurlapInput)\s*\(")
+_HESSIAN_SAFE_RE = re.compile(r"\bsetWhitelist\s*\(\s*true\s*\)")
+_PY_JOBLIB_LOAD_RE = re.compile(r"\bjoblib\.load\s*\(")
+_PY_YAML_LOAD_RE = re.compile(
+    r"\byaml\.(unsafe_load(?:_all)?|full_load(?:_all)?|load(?:_all)?)\s*\("
+)
+_PY_YAML_SAFE_LOADER_RE = re.compile(r"\b(?:yaml\.)?(?:C?SafeLoader|C?BaseLoader)\b")
+_PY_SUBPROCESS_RE = re.compile(
+    r"\bsubprocess\.(run|Popen|call|check_output|check_call|getoutput|getstatusoutput)\s*\("
+)
+_PY_SHELL_TRUE_RE = re.compile(r"\bshell\s*=\s*True\b")
+_PHP_FILE_OP_RE = re.compile(
+    r"\b(?:file_exists|is_file|is_dir|is_readable|is_writable|is_link|getimagesize|fopen|"
+    r"file_get_contents|file_put_contents|filesize|filemtime|filetype|stat|lstat|"
+    r"md5_file|sha1_file|copy|unlink|rename|readfile|exif_read_data|mime_content_type|"
+    r"parse_ini_file)\s*\(|\bnew\s+SplFile(?:Info|Object)\s*\(",
+    re.IGNORECASE,
+)
+_PHP_PHAR_SCHEME_RE = re.compile(r"phar://", re.IGNORECASE)
+_PHP_SUPERGLOBAL_RE = re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b")
+_PHP_PHAR_GUARD_RE = re.compile(
+    r"""\bstream_wrapper_unregister\s*\(\s*["']phar["']\s*\)"""
+    r"|\b(?:basename|realpath)\s*\("
+    r"|\b(?:stripos|strpos|str_starts_with|str_contains|preg_match)\s*\([^)\n]{0,160}(?:phar://|://)",
+    re.IGNORECASE,
+)
+_PHP_SAFE_PREFIX_RE = re.compile(r"""^(?:["'][^"']*["']|__DIR__|[A-Z][A-Z0-9_]+)\s*\.""")
+_PHP_UNSERIALIZE_RE = re.compile(r"(?<![\w>:])\\?unserialize\s*\(", re.IGNORECASE)
+_PHP_ALLOWED_CLASSES_FALSE_RE = re.compile(
+    r"""["']allowed_classes["']\s*=>\s*false\b""", re.IGNORECASE
+)
+_VM2_IMPORT_RE = re.compile(r"""(?:require\s*\(\s*["']vm2["']\s*\)|\bfrom\s+["']vm2["'])""")
+_VM2_STATIC_CALL_RE = re.compile(r"\bNodeVM\.(?:code|file)\s*\(")
+_VM2_NEW_RE = re.compile(r"\bnew\s+(NodeVM|VM)\s*\(")
+_VM2_RUN_CALL_RE = re.compile(r"\.run(?:File)?\s*\(")
+_JS_NEW_FUNCTION_RE = re.compile(
+    r"\b(?:new\s+Function|(?:window|global|globalThis)\.Function)\s*\("
+)
+
+
+def _emit_v34(ctx: _ScanCtx, rule_id: str, lineno: int) -> None:
+    spec = _V34_RCE_RULES[rule_id]
+    _sr_attr("_emit", _emit)(
+        ctx.out,
+        ctx.seen,
+        rule_id=spec.rule_id,
+        title=spec.title,
+        title_zh=spec.title_zh,
+        description=spec.description,
+        cwe_id=spec.cwe_id,
+        severity=spec.severity,
+        category=spec.category,
+        language=ctx.lang,
+        confidence="high",
+        file_path=ctx.file_path,
+        line=lineno,
+        orig_lines=ctx.orig_lines,
+        remediation=spec.remediation,
+    )
+
+
+def _bounded_parens(text: str, open_idx: int, limit: int = 512) -> tuple[str, int]:
+    end_bound = min(len(text), open_idx + limit)
+    close_hint = text.find(")", open_idx + 1, end_bound)
+    if close_hint == -1:
+        return "", open_idx
+    extract_fn = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)
+    if extract_fn is _extract_balanced_parens:
+        seg = text[open_idx + 1 : close_hint]
+        if "(" not in seg and "'" not in seg and '"' not in seg and "`" not in seg:
+            return seg, close_hint
+    inner, rel_end = extract_fn(text[open_idx:end_bound], 0)
+    return str(inner), open_idx + int(rel_end)
+
+
+def _extract_java_cmd_elements(expr: str) -> list[str] | None:
+    s = expr.strip()
+    arr_m = re.match(r"^new\s+String\s*\[\s*\]\s*\{", s)
+    if arr_m and s.endswith("}"):
+        return list(_sr_attr("_split_top_level_args", _split_top_level_args)(s[arr_m.end() : -1]))
+    list_m = re.match(r"^(?:Arrays\.asList|List\.of|Collections\.singletonList)\s*\(", s)
+    if list_m:
+        inner, _ = _bounded_parens(s, list_m.end() - 1)
+        return list(_sr_attr("_split_top_level_args", _split_top_level_args)(inner))
+    return None
+
+
+def _is_java_shell_cmd(elems: list[str], lang: str) -> bool:
+    if len(elems) < 3 or not _JAVA_SHELL_BIN_RE.match(elems[0].strip()):
+        return False
+    if not _JAVA_SHELL_FLAG_RE.match(elems[1].strip()):
+        return False
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+    return any(not is_static(arg, lang) for arg in elems[2:])
+
+
+def _is_java_runtime_exec_vuln(args: list[str], lang: str) -> bool:
+    if not args:
+        return False
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+    elems = _extract_java_cmd_elements(args[0])
+    if elems is not None:
+        return bool(elems) and (_is_java_shell_cmd(elems, lang) or not is_static(elems[0], lang))
+    return not bool(is_static(args[0], lang))
+
+
+def _is_static_py_seq(expr: str) -> bool:
+    s = expr.strip()
+    if len(s) < 2 or not ((s[0] == "[" and s[-1] == "]") or (s[0] == "(" and s[-1] == ")")):
+        return False
+    items = _sr_attr("_split_top_level_args", _split_top_level_args)(s[1:-1])
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+    return bool(items) and all(is_static(item, "python") for item in items)
+
+
+def _is_static_php_expr(expr: str) -> bool:
+    s = expr.strip()
+    if not s or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(s, "php"):
+        return True
+    if "$" in s or "(" in s:
+        return False
+    parts = [p.strip() for p in s.split(".") if p.strip()]
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+    return bool(parts) and all(is_static(p, "php") for p in parts)
+
+
+def _prev_ident(text: str, pos: int) -> str:
+    m = re.search(r"([A-Za-z_$]\w*)[ \t]*$", text[max(0, pos - 40) : pos])
+    return m.group(1) if m else ""
+
+
+def _line_assigned_var(text: str, pos: int) -> str:
+    line_start = max(text.rfind("\n", 0, pos) + 1, pos - 120)
+    prefix = text[line_start:pos]
+    m = re.search(r"\b([A-Za-z_$]\w*)(?:[ \t]*:[ \t]*[A-Za-z_$]\w*)?[ \t]*=[ \t]*$", prefix)
+    return m.group(1) if m else ""
+
+
+def _scan_java_deser_rce(ctx: _ScanCtx) -> None:
+    clean, clean_lines, lang = ctx.clean, ctx.clean_lines, ctx.lang
+    line_of = _sr_attr("_line_of_offset", _line_of_offset)
+    split_args = _sr_attr("_split_top_level_args", _split_top_level_args)
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+    enclosing = _sr_attr("_find_enclosing_window", _find_enclosing_window)
+
+    if _JNDI_CTX_RE.search(clean):
+        for m in _JNDI_LOOKUP_RE.finditer(clean):
+            args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+            if not args or is_static(args[0], lang):
+                continue
+            lineno = line_of(clean, m.start())
+            ws, we = enclosing(clean_lines, lineno, lang, max_before=15, max_after=2)
+            if not _JNDI_GUARD_RE.search("\n".join(clean_lines[ws:we])):
+                _emit_v34(ctx, "v34-rce-java-jndi-lookup", lineno)
+
+    if _SCRIPT_ENGINE_CTX_RE.search(clean):
+        for m in _DOT_EVAL_RE.finditer(clean):
+            if _prev_ident(clean, m.start()) in {"MVEL", "Ognl"}:
+                continue
+            args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+            if args and not is_static(args[0], lang):
+                _emit_v34(ctx, "v34-rce-java-script-engine-eval", line_of(clean, m.start()))
+
+    if "Runtime.getRuntime" in clean:
+        for m in _JAVA_RUNTIME_EXEC_RE.finditer(clean):
+            if _is_java_runtime_exec_vuln(split_args(_bounded_parens(clean, m.end() - 1)[0]), lang):
+                _emit_v34(ctx, "v34-rce-java-runtime-process-shell", line_of(clean, m.start()))
+        rt_vars = set(_JAVA_RUNTIME_ASSIGN_RE.findall(clean))
+        if rt_vars:
+            for m in _JAVA_DOT_EXEC_RE.finditer(clean):
+                if _prev_ident(clean, m.start()) in rt_vars and _is_java_runtime_exec_vuln(
+                    split_args(_bounded_parens(clean, m.end() - 1)[0]), lang
+                ):
+                    _emit_v34(ctx, "v34-rce-java-runtime-process-shell", line_of(clean, m.start()))
+
+    if "ProcessBuilder" in clean:
+        for rx in (_JAVA_PB_NEW_RE, _JAVA_PB_CMD_RE):
+            for m in rx.finditer(clean):
+                args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+                if len(args) == 1:
+                    unwrapped = _extract_java_cmd_elements(args[0])
+                    if unwrapped is not None:
+                        args = unwrapped
+                if _is_java_shell_cmd(args, lang):
+                    _emit_v34(ctx, "v34-rce-java-runtime-process-shell", line_of(clean, m.start()))
+
+    if _VELOCITY_CTX_RE.search(clean) and not _VELOCITY_SAFE_RE.search(clean):
+        for m in _VELOCITY_EVAL_RE.finditer(clean):
+            args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+            if len(args) < 4:
+                continue
+            tpl_arg = args[3]
+            sr_m = re.search(r"\bnew\s+StringReader\s*\(", tpl_arg)
+            if sr_m:
+                tpl_arg = _bounded_parens(tpl_arg, sr_m.end() - 1)[0]
+            if not is_static(tpl_arg, lang):
+                _emit_v34(ctx, "v34-rce-java-velocity-ssti", line_of(clean, m.start()))
+
+    if _SNAKEYAML_CTX_RE.search(clean):
+        safe_yaml_vars: set[str] = set()
+        unsafe_yaml_vars: set[str] = set()
+        for m in _SNAKEYAML_NEW_RE.finditer(clean):
+            ctor_args, close_idx = _bounded_parens(clean, m.end() - 1)
+            ctor_trimmed = ctor_args.strip()
+            is_safe_ctor = "SafeConstructor" in ctor_trimmed
+            if not is_safe_ctor and re.fullmatch(r"[A-Za-z_]\w*", ctor_trimmed):
+                lineno = line_of(clean, m.start())
+                ws, _ = enclosing(clean_lines, lineno, lang, max_before=12, max_after=0)
+                pre_win = "\n".join(clean_lines[ws : max(ws, lineno - 1)])
+                esc = re.escape(ctor_trimmed)
+                is_safe_ctor = bool(
+                    re.search(rf"\b{esc}\b[ \t]*=[ \t]*[^\n;]*\bSafeConstructor\b", pre_win)
+                    or re.search(rf"\b{esc}\s*\.setTagInspector\s*\(", pre_win)
+                )
+            chained_m = (
+                re.match(r"^\s*\.load(?:All|As)?\s*\(", clean[close_idx + 1 : close_idx + 40])
+                if close_idx < len(clean) and clean[close_idx] == ")"
+                else None
+            )
+            if chained_m:
+                if not is_safe_ctor:
+                    load_args = split_args(_bounded_parens(clean, close_idx + chained_m.end())[0])
+                    if load_args and not is_static(load_args[0], lang):
+                        _emit_v34(ctx, "v34-rce-java-snakeyaml-load", line_of(clean, m.start()))
+            else:
+                var = _line_assigned_var(clean, m.start())
+                if var:
+                    (safe_yaml_vars if is_safe_ctor else unsafe_yaml_vars).add(var)
+
+        yaml_params = set(_SNAKEYAML_DECL_RE.findall(clean)) - safe_yaml_vars - unsafe_yaml_vars
+        tracked_yaml = unsafe_yaml_vars | yaml_params
+        if tracked_yaml:
+            for m in _SNAKEYAML_LOAD_RE.finditer(clean):
+                recv = _prev_ident(clean, m.start())
+                if recv not in tracked_yaml:
+                    continue
+                args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+                if not args or is_static(args[0], lang):
+                    continue
+                if recv in yaml_params and _SNAKEYAML_SAFE_RE.search(clean):
+                    continue
+                _emit_v34(ctx, "v34-rce-java-snakeyaml-load", line_of(clean, m.start()))
+
+    if _XSTREAM_CTX_RE.search(clean):
+        for m in _XSTREAM_FROMXML_RE.finditer(clean):
+            args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+            if not args or is_static(args[0], lang):
+                continue
+            lineno = line_of(clean, m.start())
+            ws, we = enclosing(clean_lines, lineno, lang, max_before=25, max_after=5)
+            window = "\n".join(clean_lines[ws:we])
+            scope = window if "new XStream" in window else clean
+            if not (_XSTREAM_SAFE_RE.search(scope) and "AnyTypePermission" not in scope):
+                _emit_v34(ctx, "v34-rce-java-xstream-deser", lineno)
+
+    if _KRYO_CTX_RE.search(clean):
+        for m in _KRYO_UNSAFE_REG_RE.finditer(clean):
+            _emit_v34(ctx, "v34-rce-java-kryo-deser", line_of(clean, m.start()))
+        for m in _KRYO_READ_OBJ_RE.finditer(clean):
+            lineno = line_of(clean, m.start())
+            ws, we = enclosing(clean_lines, lineno, lang, max_before=20, max_after=4)
+            window = "\n".join(clean_lines[ws:we])
+            scope = window if "new Kryo" in window else clean
+            if not (_KRYO_SAFE_REG_RE.search(scope) and not _KRYO_UNSAFE_REG_RE.search(scope)):
+                _emit_v34(ctx, "v34-rce-java-kryo-deser", lineno)
+
+    for m in _HESSIAN_NEW_RE.finditer(clean):
+        lineno = line_of(clean, m.start())
+        ws, we = enclosing(clean_lines, lineno, lang, max_before=20, max_after=8)
+        window = "\n".join(clean_lines[ws:we])
+        scope = window if "SerializerFactory" in window else clean
+        if not _HESSIAN_SAFE_RE.search(scope):
+            _emit_v34(ctx, "v34-rce-java-hessian-burlap-deser", lineno)
+
+
+def _scan_python_deser_rce(ctx: _ScanCtx) -> None:
+    clean, lang = ctx.clean, ctx.lang
+    line_of = _sr_attr("_line_of_offset", _line_of_offset)
+    split_args = _sr_attr("_split_top_level_args", _split_top_level_args)
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+
+    for m in _PY_JOBLIB_LOAD_RE.finditer(clean):
+        args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+        if args and not is_static(args[0], lang):
+            _emit_v34(ctx, "v34-rce-py-joblib-deser", line_of(clean, m.start()))
+
+    for m in _PY_YAML_LOAD_RE.finditer(clean):
+        args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+        if not args or is_static(args[0], lang):
+            continue
+        if m.group(1) in {"load", "load_all"} and _PY_YAML_SAFE_LOADER_RE.search(
+            " ".join(args[1:])
+        ):
+            continue
+        _emit_v34(ctx, "v34-rce-py-yaml-load", line_of(clean, m.start()))
+
+    if not _sr_attr("_MCP_TOOL_CTX_RE", _MCP_TOOL_CTX_RE).search(clean):
+        llm_var_rx = _sr_attr("_LLM_VAR_NAME_RE", _LLM_VAR_NAME_RE)
+        llm_src_rx = _sr_attr("_LLM_SOURCE_EXPR_RE", _LLM_SOURCE_EXPR_RE)
+        for m in _PY_SUBPROCESS_RE.finditer(clean):
+            args_str, _ = _bounded_parens(clean, m.end() - 1)
+            args = split_args(args_str)
+            if not args:
+                continue
+            if m.group(1) not in {"getoutput", "getstatusoutput"} and not _PY_SHELL_TRUE_RE.search(
+                args_str
+            ):
+                continue
+            if llm_var_rx.search(args_str) or llm_src_rx.search(args_str):
+                continue
+            cmd_arg = next(
+                (a.split("=", 1)[1].strip() for a in args if re.match(r"^args\s*=", a)), args[0]
+            )
+            if not is_static(cmd_arg, lang) and not _is_static_py_seq(cmd_arg):
+                _emit_v34(ctx, "v34-rce-py-subprocess-shell", line_of(clean, m.start()))
+
+
+def _scan_php_deser_rce(ctx: _ScanCtx) -> None:
+    clean, clean_lines, lang = ctx.clean, ctx.clean_lines, ctx.lang
+    line_of = _sr_attr("_line_of_offset", _line_of_offset)
+    split_args = _sr_attr("_split_top_level_args", _split_top_level_args)
+    enclosing = _sr_attr("_find_enclosing_window", _find_enclosing_window)
+
+    phar_vars: set[str] = set()
+    if _PHP_PHAR_SCHEME_RE.search(clean):
+        for raw_line in clean_lines:
+            if "=" not in raw_line or not _PHP_PHAR_SCHEME_RE.search(raw_line):
+                continue
+            am = re.search(r"(\$[A-Za-z_]\w*)[ \t]*=[ \t]*([^;\n]+)", raw_line)
+            if (
+                am
+                and not _is_static_php_expr(am.group(2))
+                and not re.search(
+                    r"\b(?:str_replace|preg_replace|stripos|strpos|str_starts_with|str_contains|preg_match)\s*\(",
+                    am.group(2),
+                    re.IGNORECASE,
+                )
+            ):
+                phar_vars.add(am.group(1))
+
+    for m in _PHP_FILE_OP_RE.finditer(clean):
+        args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+        if not args or _is_static_php_expr(args[0]):
+            continue
+        arg0 = args[0]
+        lineno = line_of(clean, m.start())
+        if _PHP_PHAR_SCHEME_RE.search(arg0) or any(
+            re.search(rf"{re.escape(v)}\b", arg0) for v in phar_vars
+        ):
+            _emit_v34(ctx, "v34-rce-php-phar-deser", lineno)
+            continue
+        if _PHP_SUPERGLOBAL_RE.search(arg0):
+            if _PHP_SAFE_PREFIX_RE.match(arg0) or re.search(
+                r"\b(?:basename|realpath)\s*\(", arg0, re.IGNORECASE
+            ):
+                continue
+            ws, we = enclosing(clean_lines, lineno, lang, max_before=15, max_after=2)
+            if not _PHP_PHAR_GUARD_RE.search("\n".join(clean_lines[ws:we])):
+                _emit_v34(ctx, "v34-rce-php-phar-deser", lineno)
+
+    for m in _PHP_UNSERIALIZE_RE.finditer(clean):
+        args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+        if not args or _is_static_php_expr(args[0]):
+            continue
+        lineno = line_of(clean, m.start())
+        if len(args) >= 2:
+            if _PHP_ALLOWED_CLASSES_FALSE_RE.search(args[1]):
+                continue
+            if re.fullmatch(r"\$[A-Za-z_]\w*", args[1]):
+                ws, we = enclosing(clean_lines, lineno, lang, max_before=12, max_after=1)
+                var_rx = re.compile(
+                    rf"{re.escape(args[1])}[ \t]*=[ \t]*[^;\n]*[\"']allowed_classes[\"']\s*=>\s*false\b",
+                    re.IGNORECASE,
+                )
+                if var_rx.search("\n".join(clean_lines[ws:we])):
+                    continue
+        _emit_v34(ctx, "v34-rce-php-unserialize", lineno)
+
+
+def _scan_js_deser_rce(ctx: _ScanCtx) -> None:
+    clean, lang = ctx.clean, ctx.lang
+    line_of = _sr_attr("_line_of_offset", _line_of_offset)
+    split_args = _sr_attr("_split_top_level_args", _split_top_level_args)
+    is_static = _sr_attr("_is_static_literal_expr", _is_static_literal_expr)
+
+    has_vm2_import = bool(_VM2_IMPORT_RE.search(clean))
+    for m in _VM2_STATIC_CALL_RE.finditer(clean):
+        args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+        if args and not is_static(args[0], lang):
+            _emit_v34(ctx, "v34-rce-js-vm2-exec", line_of(clean, m.start()))
+
+    vm2_vars: set[str] = set()
+    for m in _VM2_NEW_RE.finditer(clean):
+        if m.group(1) == "VM" and not has_vm2_import:
+            continue
+        _, close_idx = _bounded_parens(clean, m.end() - 1)
+        chained_m = (
+            re.match(r"^\s*\.run(?:File)?\s*\(", clean[close_idx + 1 : close_idx + 40])
+            if close_idx < len(clean) and clean[close_idx] == ")"
+            else None
+        )
+        if chained_m:
+            run_args = split_args(_bounded_parens(clean, close_idx + chained_m.end())[0])
+            if run_args and not is_static(run_args[0], lang):
+                _emit_v34(ctx, "v34-rce-js-vm2-exec", line_of(clean, m.start()))
+        else:
+            var = _line_assigned_var(clean, m.start())
+            if var:
+                vm2_vars.add(var)
+
+    if vm2_vars:
+        for m in _VM2_RUN_CALL_RE.finditer(clean):
+            if _prev_ident(clean, m.start()) not in vm2_vars:
+                continue
+            args = split_args(_bounded_parens(clean, m.end() - 1)[0])
+            if args and not is_static(args[0], lang):
+                _emit_v34(ctx, "v34-rce-js-vm2-exec", line_of(clean, m.start()))
+
+    if not _sr_attr("_MCP_TOOL_CTX_RE", _MCP_TOOL_CTX_RE).search(clean):
+        llm_var_rx = _sr_attr("_LLM_VAR_NAME_RE", _LLM_VAR_NAME_RE)
+        llm_src_rx = _sr_attr("_LLM_SOURCE_EXPR_RE", _LLM_SOURCE_EXPR_RE)
+        for m in _JS_NEW_FUNCTION_RE.finditer(clean):
+            args_str, _ = _bounded_parens(clean, m.end() - 1)
+            args = split_args(args_str)
+            if not args or all(is_static(a, lang) for a in args):
+                continue
+            if llm_var_rx.search(args_str) or llm_src_rx.search(args_str):
+                continue
+            _emit_v34(ctx, "v34-rce-js-new-function", line_of(clean, m.start()))
+
+
+def _scan_expanded_deser_rce(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    ctx = _ScanCtx(file_path, clean, clean_lines, orig_lines, lang, out, seen)
+    if lang in {"java", "kotlin"}:
+        _scan_java_deser_rce(ctx)
+    elif lang == "python":
+        _scan_python_deser_rce(ctx)
+    elif lang == "php":
+        _scan_php_deser_rce(ctx)
+    elif lang in {"javascript", "typescript"}:
+        _scan_js_deser_rce(ctx)
