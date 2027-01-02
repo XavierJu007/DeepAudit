@@ -81,10 +81,20 @@ class Settings(BaseSettings):
         from sqlalchemy.engine import URL
 
         values = info.data
-        server = str(values.get("POSTGRES_SERVER") or "")
+        server = str(values.get("POSTGRES_SERVER") or "").strip()
         host: str | None = server or None
         port: int | None = None
-        if server and ":" in server and not server.startswith("["):
+        if server.startswith("["):
+            bracket_end = server.find("]")
+            if bracket_end != -1:
+                inner_host = server[1:bracket_end]
+                rest = server[bracket_end + 1 :]
+                if not rest:
+                    host = inner_host or None
+                elif rest.startswith(":") and rest[1:].isdigit():
+                    host = inner_host or None
+                    port = int(rest[1:])
+        elif server.count(":") == 1:
             h, _, p = server.rpartition(":")
             if p.isdigit():
                 host = h

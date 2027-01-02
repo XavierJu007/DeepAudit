@@ -105,6 +105,12 @@ _LOCAL_REPLAY_SUFFIXES: tuple[str, ...] = (
     ".home.arpa",
 )
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_EMBEDDED_IPV4_PREFIXES: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),
+)
 
 
 class _ReplaySSRFBlockedError(Exception):
@@ -112,13 +118,40 @@ class _ReplaySSRFBlockedError(Exception):
 
 
 def _normalize_replay_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if "%" in raw:
+        raise ValueError("IPv6 zone identifiers are not allowed")
     ip = ipaddress.ip_address(raw)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         return ip.ipv4_mapped
     return ip
 
 
+def _embedded_ipv4_addresses(ip: ipaddress.IPv6Address) -> tuple[ipaddress.IPv4Address, ...]:
+    embedded: list[ipaddress.IPv4Address] = []
+    if ip.ipv4_mapped is not None:
+        embedded.append(ip.ipv4_mapped)
+    if any(ip in net for net in _EMBEDDED_IPV4_PREFIXES):
+        embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    if ip.sixtofour is not None:
+        embedded.append(ip.sixtofour)
+    if ip.teredo is not None:
+        embedded.extend(ip.teredo)
+    return tuple(embedded)
+
+
+def _is_cloud_metadata_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if str(ip).lower() in _CLOUD_METADATA_HOSTS:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        return any(str(v4) in _CLOUD_METADATA_HOSTS for v4 in _embedded_ipv4_addresses(ip))
+    return False
+
+
 def _is_non_public_replay_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and any(
+        _is_non_public_replay_ip(v4) for v4 in _embedded_ipv4_addresses(ip)
+    ):
+        return True
     return (
         (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK)
         or not ip.is_global
@@ -145,6 +178,8 @@ def _validate_and_resolve_replay_url_sync(
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("目标 URL 不允许包含内嵌凭据")
     host = parsed.hostname.strip().lower().rstrip(".")
+    if "%" in host:
+        raise _ReplaySSRFBlockedError("目标 URL 不允许包含 IPv6 区域标识符")
     if host in _CLOUD_METADATA_HOSTS:
         raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
 
@@ -154,7 +189,7 @@ def _validate_and_resolve_replay_url_sync(
         literal_ip = None
 
     if literal_ip is not None:
-        if str(literal_ip).lower() in _CLOUD_METADATA_HOSTS:
+        if _is_cloud_metadata_ip(literal_ip):
             raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
         if _is_non_public_replay_ip(literal_ip) and not allow_private:
             raise _ReplaySSRFBlockedError(
@@ -184,12 +219,14 @@ def _validate_and_resolve_replay_url_sync(
         raw_ip = sockaddr[0] if sockaddr else None
         if not isinstance(raw_ip, str) or not raw_ip:
             continue
+        if "%" in raw_ip:
+            raise _ReplaySSRFBlockedError("目标域名解析到包含区域标识符的 IPv6 地址，已拒绝访问")
         try:
             ip = _normalize_replay_ip(raw_ip)
         except ValueError:
             continue
         ip_str = str(ip)
-        if ip_str.lower() in _CLOUD_METADATA_HOSTS:
+        if _is_cloud_metadata_ip(ip):
             raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
         if _is_non_public_replay_ip(ip) and not allow_private:
             raise _ReplaySSRFBlockedError(
@@ -214,7 +251,9 @@ class _PinnedReplayTransport(httpx.AsyncBaseTransport):
         self._allow_private = allow_private
         self._owns_inner = inner is None
         self._inner: httpx.AsyncBaseTransport = (
-            inner if inner is not None else httpx.AsyncHTTPTransport()
+            inner
+            if inner is not None
+            else httpx.AsyncHTTPTransport(limits=httpx.Limits(max_keepalive_connections=0))
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -225,21 +264,36 @@ class _PinnedReplayTransport(httpx.AsyncBaseTransport):
             allow_private=self._allow_private,
             resolve_dns=self._owns_inner,
         )
-        if self._owns_inner and resolved_ips:
-            orig_host = (request.url.host or "").strip().lower().rstrip(".")
-            try:
-                ipaddress.ip_address(orig_host)
-                is_literal = True
-            except ValueError:
-                is_literal = False
-            if not is_literal:
-                pinned_ip = resolved_ips[0]
-                if "host" not in {k.lower() for k in request.headers}:
-                    request.headers["Host"] = request.url.netloc.decode("ascii")
-                if request.url.scheme == "https":
-                    request.extensions["sni_hostname"] = orig_host.encode("idna").decode("ascii")
-                request.url = request.url.copy_with(host=pinned_ip)
-        return await self._inner.handle_async_request(request)
+        orig_host = (request.url.host or "").strip().lower().rstrip(".")
+        try:
+            ipaddress.ip_address(orig_host)
+            is_literal = True
+        except ValueError:
+            is_literal = False
+
+        target_url = request.url
+        headers = request.headers.copy()
+        extensions = dict(request.extensions)
+        if self._owns_inner and resolved_ips and not is_literal:
+            pinned_ip = resolved_ips[0]
+            if "host" not in headers:
+                headers["Host"] = request.url.netloc.decode("ascii")
+            if request.url.scheme == "https":
+                extensions["sni_hostname"] = orig_host.encode("idna").decode("ascii")
+            else:
+                extensions.pop("sni_hostname", None)
+            target_url = request.url.copy_with(host=pinned_ip)
+        elif is_literal or request.url.scheme != "https":
+            extensions.pop("sni_hostname", None)
+
+        pinned_request = httpx.Request(
+            request.method,
+            target_url,
+            headers=headers,
+            stream=request.stream,
+            extensions=extensions,
+        )
+        return await self._inner.handle_async_request(pinned_request)
 
     async def aclose(self) -> None:
         if self._owns_inner:

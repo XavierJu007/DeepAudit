@@ -2,6 +2,7 @@
 用户配置API端点
 """
 
+import asyncio
 import json
 from typing import Annotated, Any, Literal
 
@@ -83,6 +84,9 @@ ROLE_MODEL_KEYS: tuple[str, ...] = (
 )
 
 
+_ROLE_MODEL_API_KEY_FIELDS: tuple[str, ...] = ("apiKey", "api_key", "llmApiKey")
+
+
 def _encrypt_role_models(role_models: Any) -> Any:
     if not isinstance(role_models, dict):
         return role_models
@@ -92,7 +96,7 @@ def _encrypt_role_models(role_models: Any) -> Any:
             encrypted[role] = spec
             continue
         copied = dict(spec)
-        for key_field in ("apiKey", "api_key"):
+        for key_field in _ROLE_MODEL_API_KEY_FIELDS:
             raw = copied.get(key_field)
             if isinstance(raw, str) and raw.strip():
                 copied[key_field] = encrypt_sensitive_data(raw.strip())
@@ -109,7 +113,7 @@ def _decrypt_role_models(role_models: Any) -> Any:
             decrypted[role] = spec
             continue
         copied = dict(spec)
-        for key_field in ("apiKey", "api_key"):
+        for key_field in _ROLE_MODEL_API_KEY_FIELDS:
             raw = copied.get(key_field)
             if isinstance(raw, str) and raw:
                 copied[key_field] = decrypt_sensitive_data(raw)
@@ -1077,7 +1081,8 @@ async def preview_masking_endpoint(
         saved_other = json.loads(config.other_config) if config and config.other_config else {}
         raw_cfg = saved_other.get("maskingConfig")
 
-    return preview_masking(payload.text, raw_cfg).model_dump(by_alias=True)
+    preview = await asyncio.to_thread(preview_masking, payload.text, raw_cfg)
+    return preview.model_dump(by_alias=True)
 
 
 @router.get("/llm-providers")

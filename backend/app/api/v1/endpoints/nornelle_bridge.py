@@ -92,9 +92,12 @@ async def project_reverse_slice(
         raise HTTPException(status_code=422, detail=_format_validation_errors(exc)) from exc
 
     started = time.perf_counter()
-    result, cache_hit = await compute_project_reverse_slice_with_meta(
-        db, project, current_user, req_model, source="shadowlens_rest"
-    )
+    try:
+        result, cache_hit = await compute_project_reverse_slice_with_meta(
+            db, project, current_user, req_model, source="shadowlens_rest"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     nornelle_stream_hub.record_reverse_slice(
         project_id=project_id, latency_ms=elapsed_ms, cache_hit=bool(cache_hit)
@@ -130,7 +133,12 @@ async def project_diff_cone(
         raise HTTPException(status_code=422, detail=_format_validation_errors(exc)) from exc
 
     started = time.perf_counter()
-    result, cache_hit = await compute_project_diff_cone_with_meta(db, project, current_user, req_model)
+    try:
+        result, cache_hit = await compute_project_diff_cone_with_meta(
+            db, project, current_user, req_model
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     nornelle_stream_hub.record_diff_cone(
         project_id=project_id, latency_ms=elapsed_ms, cache_hit=bool(cache_hit)
@@ -153,14 +161,17 @@ async def project_call_graph(
     )
     from app.services.nornelle_whitebox import export_project_call_graph
 
-    return await export_project_call_graph(
-        db,
-        project,
-        current_user,
-        branch=branch,
-        max_symbols=max_symbols,
-        max_edges=max_edges,
-    )
+    try:
+        return await export_project_call_graph(
+            db,
+            project,
+            current_user,
+            branch=branch,
+            max_symbols=max_symbols,
+            max_edges=max_edges,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/integrations/nornelle/status")

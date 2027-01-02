@@ -53,6 +53,48 @@ MAX_IMPORT_BYTES = 50 * 1024 * 1024  # 50 MiB upload cap for JSON backup imports
 _IMPORT_CHUNK_BYTES = 64 * 1024
 
 
+_ROLE_MODEL_FIELD_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("provider", ("provider", "llmProvider")),
+    ("model", ("model", "llmModel")),
+    ("baseUrl", ("baseUrl", "base_url", "llmBaseUrl")),
+    ("apiKey", ("apiKey", "api_key", "llmApiKey")),
+    ("reasoningEffort", ("reasoningEffort", "reasoning_effort", "llmReasoningEffort")),
+)
+_ROLE_MODEL_API_KEY_FIELDS: tuple[str, ...] = ("apiKey", "api_key", "llmApiKey")
+
+
+def _canonicalize_role_models_for_import(role_models: Any) -> Any:
+    if not isinstance(role_models, dict):
+        return role_models
+    canonicalized: dict[str, Any] = {}
+    for role, spec in role_models.items():
+        if not isinstance(spec, dict):
+            canonicalized[role] = spec
+            continue
+        entry: dict[str, Any] = {}
+        for canonical, aliases in _ROLE_MODEL_FIELD_ALIASES:
+            found = False
+            chosen: Any = None
+            for alias in aliases:
+                if alias not in spec:
+                    continue
+                val = spec[alias]
+                if not found:
+                    found = True
+                    chosen = val
+                if isinstance(val, str):
+                    if val.strip():
+                        chosen = val
+                        break
+                elif val is not None:
+                    chosen = val
+                    break
+            if found:
+                entry[canonical] = chosen
+        canonicalized[role] = entry
+    return canonicalized
+
+
 def _protect_role_models_for_import(llm_cfg: dict[str, Any]) -> dict[str, Any]:
     role_models = llm_cfg.get("roleModels")
     if not isinstance(role_models, dict):
@@ -63,7 +105,7 @@ def _protect_role_models_for_import(llm_cfg: dict[str, Any]) -> dict[str, Any]:
             protected_roles[role] = spec
             continue
         copied = dict(spec)
-        for key_field in ("apiKey", "api_key"):
+        for key_field in _ROLE_MODEL_API_KEY_FIELDS:
             raw = copied.get(key_field)
             if isinstance(raw, str) and raw.strip():
                 copied[key_field] = reencrypt_value(raw.strip())
@@ -73,17 +115,31 @@ def _protect_role_models_for_import(llm_cfg: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_imported_user_config(
     incoming_llm: dict[str, Any], incoming_other: dict[str, Any]
-) -> None:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     llm_for_validation = dict(incoming_llm)
+    if "roleModels" in llm_for_validation:
+        llm_for_validation["roleModels"] = _canonicalize_role_models_for_import(
+            llm_for_validation["roleModels"]
+        )
     raw_headers = llm_for_validation.get("llmCustomHeaders")
+    encrypted_headers: str | None = None
     if isinstance(raw_headers, str) and raw_headers.startswith("gAAAAA"):
         # Already-encrypted Fernet header blob from an export; rotated below via reencrypt_value.
+        encrypted_headers = raw_headers
         llm_for_validation.pop("llmCustomHeaders", None)
     try:
-        LLMConfigSchema.model_validate(llm_for_validation)
-        OtherConfigSchema.model_validate(incoming_other)
+        validated_llm = LLMConfigSchema.model_validate(llm_for_validation)
+        validated_other = OtherConfigSchema.model_validate(incoming_other)
     except (ValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"备份中的用户配置无效: {exc}") from None
+
+    cleaned_llm = validated_llm.model_dump(exclude_unset=True)
+    if encrypted_headers is not None:
+        cleaned_llm["llmCustomHeaders"] = encrypted_headers
+
+    cleaned_other = dict(incoming_other)
+    cleaned_other.update(validated_other.model_dump(exclude_unset=True))
+    return cleaned_llm, cleaned_other
 
 
 def _validate_import_programming_languages(raw: Any) -> list[str]:
@@ -751,10 +807,12 @@ async def import_database(
             incoming_other = data["user_config"].get("other_config", {})
             if not isinstance(incoming_llm, dict) or not isinstance(incoming_other, dict):
                 raise HTTPException(status_code=400, detail="备份中的用户配置无效")
-            _validate_imported_user_config(incoming_llm, incoming_other)
-            existing_llm.update(incoming_llm)
+            validated_llm, validated_other = _validate_imported_user_config(
+                incoming_llm, incoming_other
+            )
+            existing_llm.update(validated_llm)
             saved = existing_other.get("embedding_config") or {}
-            incoming = incoming_other.get("embedding_config")
+            incoming = validated_other.get("embedding_config")
             if (
                 isinstance(incoming, dict)
                 and "api_key" not in incoming
@@ -762,8 +820,8 @@ async def import_database(
                 and incoming.get("base_url") == saved.get("base_url")
                 and saved.get("api_key")
             ):
-                incoming["api_key"] = saved["api_key"]
-            existing_other.update(incoming_other)
+                validated_other["embedding_config"] = {**incoming, "api_key": saved["api_key"]}
+            existing_other.update(validated_other)
             protected_llm = _protect_role_models_for_import(
                 encrypt_config(existing_llm, SENSITIVE_LLM_FIELDS, accept_encrypted=True)
             )
