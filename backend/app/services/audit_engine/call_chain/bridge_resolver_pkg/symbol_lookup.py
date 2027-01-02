@@ -44,6 +44,32 @@ class _BridgeHost(Protocol):
 
     def _add_edge(self, edge: SupergraphEdge) -> bool: ...
 
+    def add_bridge_edge(
+        self,
+        src_id: str,
+        dst_id: str,
+        edge_kind: EdgeKind,
+        line: int,
+        *,
+        confidence: float = 0.85,
+        detail: str = "",
+        evidence: str = "",
+        approximate: bool = False,
+        upgrade_direct: bool = False,
+        record_middleware: bool | None = None,
+    ) -> bool: ...
+
+    def add_bridge_guard(
+        self,
+        symbol_id: str,
+        *,
+        kind: str,
+        file_path: str,
+        line: int,
+        symbol: str = "",
+        detail: str = "",
+    ) -> None: ...
+
     def _upgrade_or_add_edge(
         self,
         src_id: str,

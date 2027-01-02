@@ -482,12 +482,13 @@ class _Bridges:
 
     def _tr(self, sid: str, impls: Any, mn: str, ln: int, pfx: str, cf: float = 0.88) -> None:
         for sn, im in impls[: self._cap]:
-            if mid := im.get(mn):
+            if (mid := im.get(mn)) and mid not in self._via:
                 self.edge(sid, mid, "polymorphic_impl", ln, f"{pfx}->{sn}", cf)
 
     def traits(self) -> None:
-        g, seen_p = self.g, set[tuple[str, str]]()
+        g, seen_p, self._via = self.g, set[tuple[str, str]](), set[str]()
         timpls: dict[str, list[tuple[str, dict[str, str]]]] = defaultdict(list)
+        tmid_impls: dict[str, set[str]] = defaultdict(set)
         ftraits: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         for c in self.files:
             src, ls, n = c.src, c.lines, len(c.src)
@@ -522,6 +523,7 @@ class _Bridges:
                     if mid := im.get(mn):
                         det, ln = f"rust_trait_impl:{tn}::{mn}->{sn}", g.symbols[mid].line_start
                         for tmid in tmids:
+                            tmid_impls[tmid].add(mid)
                             self.edge(tmid, mid, "polymorphic_impl", ln, det)
         di_by_tid: dict[str, list[tuple[str, Sequence[str]]]] = defaultdict(list)
         for (tid, fn), fts in g._di_field_types.items() if timpls else ():
@@ -552,6 +554,8 @@ class _Bridges:
                     for cid in g._resolve_type_ids(c.rel, sp, "rust"):
                         for fn, fts in di_by_tid.get(cid, ()):
                             _uniq(otr[fn], [t for t in fts if t in timpls])
+                edges = getattr(g, "out_edges", {}).get(sid, ())
+                self._via = {m for e in edges for m in tmid_impls.get(e.dst_id, ())}
                 for mm in _METHOD_RE.finditer(src, bo, hi) if vtr or otr else ():
                     rv, mn = mm.groups()
                     if mn not in _SKIP:
@@ -568,8 +572,8 @@ class _Bridges:
                 for cm in _CALL_RE.finditer(src, bo, hi):
                     q, mn = cm.groups()
                     if q and mn not in _SKIP and (tn := _strip(q)) in timpls:
-                        ln, pfx = _bl(ls, cm.start()), f"rust_trait_ufcs:{tn}::{mn}"
-                        self._tr(sid, timpls[tn], mn, ln, pfx, 0.86)
+                        pfx = f"rust_trait_ufcs:{tn}::{mn}"
+                        self._tr(sid, timpls[tn], mn, _bl(ls, cm.start()), pfx, 0.86)
 
 
 def apply_rust_bridges(

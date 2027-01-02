@@ -1010,12 +1010,14 @@ def test_w11b_concrete_sandbox_unknown_sink_and_lone_surrogates(
     """Bug 7: Unknown sink_kind and lone surrogates fail cleanly without KeyError/UnicodeEncodeError/proc leak."""
     # Unknown sink_kind handled cleanly in both _run_concrete_probes and prove_sanitizer_strength.
     unknown_run = concrete_sandbox._run_concrete_probes(
-        "def f(s): return s", "f", "xxe", "def f(s): return s"
+        "def f(s): return s", "f", "unknown_sink_kind_v34", "def f(s): return s"
     )
     assert unknown_run["status"] == "error"
-    assert "xxe" in unknown_run["reason"]
+    assert "unknown_sink_kind_v34" in unknown_run["reason"]
 
-    unknown_proof = prove_sanitizer_strength("def f(s): return s", sink_kind="xxe", lang="python")
+    unknown_proof = prove_sanitizer_strength(
+        "def f(s): return s", sink_kind="unknown_sink_kind_v34", lang="python"
+    )
     assert unknown_proof.verdict == "inconclusive"
     assert unknown_proof.static_assessment["execution_mode"] == "sandbox_error"
     assert unknown_proof.tested_payloads_count == 0

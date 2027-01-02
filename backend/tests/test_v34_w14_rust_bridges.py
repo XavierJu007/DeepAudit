@@ -601,7 +601,16 @@ def test_trait_impl_dispatch_generics_dyn_fields_ufcs_and_negative_controls(
     assert ("Gateway::charge", "Unrelated::charge") not in new_poly
     assert all("fmt" not in dst for _, dst in new_poly)
 
-    # All trait dispatch styles
+    # Trait-bound dispatch preserves either direct polymorphic_impl or 2-hop trait -> impl provenance.
+    all_edges = (
+        _real_edges_by_owner(graph, "di_binding") | _real_edges_by_owner(graph, "direct") | poly
+    )
+
+    def _reaches(caller: str, target: str, trait_m: str) -> bool:
+        return (caller, target) in poly or (
+            (caller, trait_m) in all_edges and (trait_m, target) in poly
+        )
+
     for caller in (
         "CheckoutService::run_field",
         "via_dyn",
@@ -613,15 +622,19 @@ def test_trait_impl_dispatch_generics_dyn_fields_ufcs_and_negative_controls(
         "via_trait_ufcs",
         "with_lifetimes",
     ):
-        assert (caller, "Stripe::charge") in poly, f"missing Stripe dispatch for {caller}"
-        assert (caller, "Paypal::charge") in poly, f"missing Paypal dispatch for {caller}"
+        assert _reaches(caller, "Stripe::charge", "Gateway::charge"), (
+            f"missing Stripe dispatch for {caller}"
+        )
+        assert _reaches(caller, "Paypal::charge", "Gateway::charge"), (
+            f"missing Paypal dispatch for {caller}"
+        )
         assert (caller, "Unrelated::charge") not in poly
 
     # Exact UFCS <Stripe as Gateway>::charge MUST dispatch ONLY to Stripe, NOT Paypal!
     assert ("via_exact_ufcs", "Stripe::charge") in poly
     assert ("via_exact_ufcs", "Paypal::charge") not in poly
     # Generic impl<T: Send> Repo<Vec<T>> for PgRepo<T>
-    assert ("via_repo", "PgRepo::load") in poly
+    assert _reaches("via_repo", "PgRepo::load", "Repo::load")
 
 
 def test_duck_typed_fake_graph_string_ids_and_non_rs_ignored() -> None:

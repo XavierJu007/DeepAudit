@@ -15,7 +15,13 @@ from ..call_chain_bridges import (
     apply_cross_service_bridges as apply_cross_service_bridges,
 )
 from ..call_chain_bridges import (
+    apply_csharp_bridges as apply_csharp_bridges,
+)
+from ..call_chain_bridges import (
     apply_go_bridges as apply_go_bridges,
+)
+from ..call_chain_bridges import (
+    apply_graphql_trpc_ws_bridges as apply_graphql_trpc_ws_bridges,
 )
 from ..call_chain_bridges import (
     apply_java_bridges as apply_java_bridges,
@@ -25,6 +31,12 @@ from ..call_chain_bridges import (
 )
 from ..call_chain_bridges import (
     apply_python_bridges as apply_python_bridges,
+)
+from ..call_chain_bridges import (
+    apply_ruby_bridges as apply_ruby_bridges,
+)
+from ..call_chain_bridges import (
+    apply_rust_bridges as apply_rust_bridges,
 )
 from . import _cc_attr as _cc_attr
 from .bridge_resolver_pkg import _br_attr as _br_attr

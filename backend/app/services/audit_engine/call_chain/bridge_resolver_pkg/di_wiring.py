@@ -8,10 +8,14 @@ from typing import TYPE_CHECKING
 
 from ...call_chain_bridges import (
     apply_cross_service_bridges,
+    apply_csharp_bridges,
     apply_go_bridges,
+    apply_graphql_trpc_ws_bridges,
     apply_java_bridges,
     apply_node_php_bridges,
     apply_python_bridges,
+    apply_ruby_bridges,
+    apply_rust_bridges,
 )
 from ..models import (
     _GO_RECV_RE,
@@ -225,6 +229,10 @@ def build_di_middleware_and_events(
     node_php_bridges_fn = _br_attr("apply_node_php_bridges", apply_node_php_bridges)
     java_bridges_fn = _br_attr("apply_java_bridges", apply_java_bridges)
     xs_bridges_fn = _br_attr("apply_cross_service_bridges", apply_cross_service_bridges)
+    csharp_bridges_fn = _br_attr("apply_csharp_bridges", apply_csharp_bridges)
+    ruby_bridges_fn = _br_attr("apply_ruby_bridges", apply_ruby_bridges)
+    rust_bridges_fn = _br_attr("apply_rust_bridges", apply_rust_bridges)
+    proto_bridges_fn = _br_attr("apply_graphql_trpc_ws_bridges", apply_graphql_trpc_ws_bridges)
     strip_generics_fn = _br_attr("_strip_generics", _strip_generics)
 
     host._max_impls_per_interface = max_impls_per_interface
@@ -378,9 +386,14 @@ def build_di_middleware_and_events(
                 edge.edge_kind = "di_binding"
                 edge.detail = f"di:{field_name}->{','.join(inferred_types[:2])}"
 
-    # Delegate Go, Python, Java, and cross-service RPC/MQ/K8s bridges after DI wiring so
-    # closures, views, AOP aspects, Quartz jobs, and microservice bridges observe resolved edges.
+    # Delegate language and cross-service RPC/MQ/K8s bridges after DI wiring so
+    # closures, views, AOP aspects, Quartz jobs, modern web frameworks, and microservice
+    # bridges observe resolved edges.
     go_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
     py_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
     java_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
+    csharp_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
+    ruby_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
+    rust_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
+    proto_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
     xs_bridges_fn(host, file_lines=file_lines, syms_by_file=syms_by_file)
