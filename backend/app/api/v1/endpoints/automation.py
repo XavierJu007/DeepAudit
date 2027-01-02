@@ -97,7 +97,7 @@ class WebhookCreateRequest(BaseModel):
     pr_token: str | None = Field(default=None, max_length=512)
     auto_comment_pr: bool = False
     enabled: bool = True
-    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = AuditProfile.STANDARD
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = "standard"
     audit_domain: AuditDomain = "security"
     target_branch: str | None = Field(default=None, max_length=128)
 
@@ -141,7 +141,7 @@ class ScheduleCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     cron_expr: str = Field(..., min_length=9, max_length=64)
     branch: str | None = Field(default=None, max_length=128)
-    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = AuditProfile.STANDARD
+    audit_profile: Literal["quick", "standard", "deep", "ensemble"] = "standard"
     audit_domain: AuditDomain = "security"
     enabled: bool = True
 
@@ -173,14 +173,22 @@ class ScheduleResponse(BaseModel):
     updated_at: datetime | None
 
 
+def _default_alert_events() -> list[AlertEvent]:
+    return ["audit_completed"]
+
+
+def _default_alert_domains() -> list[AuditDomain]:
+    return ["all"]
+
+
 class AlertChannelCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     provider: AlertProvider
     url: str = Field(..., min_length=1, max_length=2048)
     secret: str | None = Field(default=None, max_length=512)
     enabled: bool = True
-    events: list[AlertEvent] = Field(default_factory=lambda: ["audit_completed"])
-    domains: list[AuditDomain] = Field(default_factory=lambda: ["all"])
+    events: list[AlertEvent] = Field(default_factory=_default_alert_events)
+    domains: list[AuditDomain] = Field(default_factory=_default_alert_domains)
     min_severity: AlertSeverity = "high"
     only_if_new_findings: bool = False
 

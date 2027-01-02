@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import ValidationError
+from pydantic_core import ErrorDetails
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,7 +45,7 @@ _BRIDGE_CAPABILITIES: tuple[str, ...] = (
 )
 
 
-def _format_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+def _format_validation_errors(exc: ValidationError) -> list[ErrorDetails]:
     return exc.errors(include_input=False, include_url=False)
 
 

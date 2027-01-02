@@ -5,7 +5,7 @@ import uuid
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import (
     APIRouter,
@@ -97,9 +97,16 @@ from app.utils.repo_utils import repository_token
 
 router = APIRouter()
 
+if TYPE_CHECKING:
+    _OptionalRequest = Request | None
+    _OptionalResponse = Response | None
+else:
+    _OptionalRequest = Request
+    _OptionalResponse = Response
+
 
 async def _require_git_url(url: str | None, repo_type: str | None) -> None:
-    if not await asyncio.to_thread(validate_git_url, url, repo_type):
+    if not url or not await asyncio.to_thread(validate_git_url, url, repo_type):
         raise HTTPException(status_code=400, detail="无效或未获授权的仓库 URL")
 
 
@@ -233,7 +240,7 @@ async def read_projects(
     current_user: User = Depends(deps.get_current_user),
     search: Annotated[str | None, Query()] = None,
     source_type: Annotated[str | None, Query()] = None,
-    response: Response = None,
+    response: _OptionalResponse = None,
     scope: Annotated[Literal["mine", "all"], Query()] = "all",
 ) -> Any:
     """
@@ -273,7 +280,7 @@ async def read_projects(
     )
     result = await db.execute(query)
     projects = result.scalars().all()
-    member_roles = {}
+    member_roles: dict[str, str] = {}
     shared_ids = [p.id for p in projects if p.owner_id != current_user.id]
     if shared_ids and not is_system_admin(current_user):
         memberships = await db.execute(
@@ -281,7 +288,8 @@ async def read_projects(
                 ProjectMember.project_id.in_(shared_ids), ProjectMember.user_id == current_user.id
             )
         )
-        member_roles = dict(iter(memberships))
+        for project_id, role in memberships:
+            member_roles[project_id] = role
     return [
         _serialize_project(p, resolve_project_role(p, current_user, member_roles.get(p.id)))
         for p in projects
@@ -635,35 +643,44 @@ async def get_project_files(
                 token = repository_token(
                     repo_type, other_config, is_superuser=is_system_admin(current_user)
                 )
+                scanner_token: Any = token
 
-                if repo_type == "github":
-                    # 传入用户自定义排除模式
-                    repo_files = await get_github_files(
-                        project.repository_url, target_branch, token, parsed_exclude_patterns
+                if repo_type == "gitblit":
+                    gitblit_files = await get_gitblit_files(
+                        project.repository_url, target_branch, scanner_token, parsed_exclude_patterns
                     )
-                elif repo_type == "gitlab":
-                    # 传入用户自定义排除模式
-                    repo_files = await get_gitlab_files(
-                        project.repository_url, target_branch, token, parsed_exclude_patterns
-                    )
-                elif repo_type == "gitea":
-                    repo_files = await get_gitea_files(
-                        project.repository_url, target_branch, token, parsed_exclude_patterns
-                    )
-                elif repo_type == "bitbucket":
-                    repo_files = await get_bitbucket_files(
-                        project.repository_url, target_branch, token, parsed_exclude_patterns
-                    )
-                elif repo_type == "gitblit":
-                    repo_files = await get_gitblit_files(
-                        project.repository_url, target_branch, token, parsed_exclude_patterns
-                    )
+                    files = [{"path": f["path"], "size": f["size"]} for f in gitblit_files]
                 else:
-                    raise HTTPException(status_code=400, detail="不支持的仓库类型")
-                files = [
-                    {"path": f["path"], "size": f["size"] if repo_type == "gitblit" else 0}
-                    for f in repo_files
-                ]
+                    if repo_type == "github":
+                        # 传入用户自定义排除模式
+                        repo_files = await get_github_files(
+                            project.repository_url,
+                            target_branch,
+                            scanner_token,
+                            parsed_exclude_patterns,
+                        )
+                    elif repo_type == "gitlab":
+                        # 传入用户自定义排除模式
+                        repo_files = await get_gitlab_files(
+                            project.repository_url,
+                            target_branch,
+                            scanner_token,
+                            parsed_exclude_patterns,
+                        )
+                    elif repo_type == "gitea":
+                        repo_files = await get_gitea_files(
+                            project.repository_url,
+                            target_branch,
+                            scanner_token,
+                            parsed_exclude_patterns,
+                        )
+                    elif repo_type == "bitbucket":
+                        repo_files = await get_bitbucket_files(
+                            project.repository_url, target_branch, token, parsed_exclude_patterns
+                        )
+                    else:
+                        raise HTTPException(status_code=400, detail="不支持的仓库类型")
+                    files = [{"path": f["path"], "size": 0} for f in repo_files]
         except HTTPException:
             raise
         except Exception as e:
@@ -745,7 +762,10 @@ async def get_project_route_matrix(
                 ssh_private_key=ssh_private_key,
                 workspace_id=workspace_id,
             )
-            matrix = await asyncio.to_thread(extract_route_matrix, Path(workspace_path))
+            workspace_dir = (
+                workspace_path[0] if isinstance(workspace_path, tuple) else workspace_path
+            )
+            matrix = await asyncio.to_thread(extract_route_matrix, Path(workspace_dir))
         except HTTPException:
             raise
         except RuntimeError as exc:
@@ -901,7 +921,8 @@ async def get_project_sbom(
             if "/tmp/" in detail:
                 detail = "无法拉取仓库以生成 SBOM"
             raise HTTPException(status_code=502, detail=detail) from None
-        bom = await asyncio.to_thread(generate_cyclonedx_sbom, Path(workspace_path), project.name)
+        workspace_dir = workspace_path[0] if isinstance(workspace_path, tuple) else workspace_path
+        bom = await asyncio.to_thread(generate_cyclonedx_sbom, Path(workspace_dir), project.name)
     except HTTPException:
         raise
     except Exception as exc:
@@ -1066,7 +1087,7 @@ async def upload_project_zip(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
-    request: Request = None,
+    request: _OptionalRequest = None,
 ) -> Any:
     """
     上传或更新项目ZIP文件
@@ -1185,8 +1206,10 @@ async def get_project_branches(
     await _require_git_url(project.repository_url, project.repository_type)
 
     # 获取用户配置的 Token
-    config = await db.execute(select(UserConfig).where(UserConfig.user_id == current_user.id))
-    config = config.scalar_one_or_none()
+    config_result = await db.execute(
+        select(UserConfig).where(UserConfig.user_id == current_user.id)
+    )
+    config = config_result.scalar_one_or_none()
 
     other_config = {}
     if config and config.other_config:
@@ -1194,6 +1217,7 @@ async def get_project_branches(
 
     repo_type = project.repository_type or "other"
     token = repository_token(repo_type, other_config, is_superuser=is_system_admin(current_user))
+    scanner_token: Any = token
 
     # 详细日志
     print(f"[Branch] 项目: {project.name}, 类型: {repo_type}")
@@ -1202,15 +1226,15 @@ async def get_project_branches(
         if repo_type == "github":
             if not token:
                 print("[Branch] 警告: GitHub Token 未配置，可能会遇到 API 限制")
-            branches = await get_github_branches(project.repository_url, token)
+            branches = await get_github_branches(project.repository_url, scanner_token)
         elif repo_type == "gitlab":
             if not token:
                 print("[Branch] 警告: GitLab Token 未配置，可能无法访问私有仓库")
-            branches = await get_gitlab_branches(project.repository_url, token)
+            branches = await get_gitlab_branches(project.repository_url, scanner_token)
         elif repo_type == "gitea":
             if not token:
                 print("[Branch] 警告: Gitea Token 未配置，可能无法访问私有仓库")
-            branches = await get_gitea_branches(project.repository_url, token)
+            branches = await get_gitea_branches(project.repository_url, scanner_token)
         elif repo_type == "bitbucket":
             branches = await get_bitbucket_branches(project.repository_url, token)
         elif repo_type == "gitblit":
@@ -1218,7 +1242,7 @@ async def get_project_branches(
                 key = decrypt_sensitive_data(other_config.get("sshPrivateKey", ""))
                 branches = await get_gitblit_branches(project.repository_url, ssh_private_key=key)
             else:
-                branches = await get_gitblit_branches(project.repository_url, token)
+                branches = await get_gitblit_branches(project.repository_url, scanner_token)
         else:
             # 对于其他类型，返回默认分支
             print(f"[Branch] 仓库类型 '{repo_type}' 不支持获取分支，返回默认分支")

@@ -216,11 +216,11 @@ async def test_ssh_key(
             }
 
         # 测试SSH连接
-        result = await asyncio.to_thread(
+        test_result = await asyncio.to_thread(
             GitSSHOperations.test_ssh_key, test_request.repo_url, private_key
         )
 
-        return result
+        return test_result
 
     except HTTPException:
         raise

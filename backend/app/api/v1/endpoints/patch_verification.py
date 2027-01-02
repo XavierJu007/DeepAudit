@@ -438,7 +438,9 @@ async def _run_with_project_workspace(
                 ssh_private_key=ssh_private_key,
                 workspace_id=workspace_id,
             )
-            return await runner(Path(workspace_path))
+            return await runner(
+                Path(workspace_path[0] if isinstance(workspace_path, tuple) else workspace_path)
+            )
         except HTTPException:
             raise
         except ValueError as exc:
@@ -569,7 +571,9 @@ async def export_task_patch_bundle(
         candidates = [f for f in candidates if f.id in verified_set]
 
     try:
-        bundle = build_unified_patch_bundle([(f.id, f.fix_code) for f in candidates])
+        bundle = build_unified_patch_bundle(
+            [(f.id, f.fix_code) for f in candidates if f.fix_code]
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))[:200]) from None
 

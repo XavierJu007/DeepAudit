@@ -4,7 +4,7 @@ from datetime import timedelta
 from math import ceil
 from threading import Lock
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
@@ -24,6 +24,11 @@ from app.schemas.user import _validate_password, normalize_username
 from app.services.audit_log_service import record_audit_event
 
 router = APIRouter()
+
+if TYPE_CHECKING:
+    _OptionalRequest = Request | None
+else:
+    _OptionalRequest = Request
 
 _login_attempts: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
 _ip_login_attempts: OrderedDict[str, deque[float]] = OrderedDict()
@@ -112,7 +117,7 @@ class RegisterRequest(BaseModel):
 async def login(
     db: AsyncSession = Depends(get_db),
     form_data: OAuth2PasswordRequestForm = Depends(),
-    request: Request = None,
+    request: _OptionalRequest = None,
 ) -> Any:
     """
     OAuth2 compatible token login, get an access token for future requests.

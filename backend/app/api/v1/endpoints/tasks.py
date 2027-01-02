@@ -250,8 +250,9 @@ async def get_task_stats(
         .where(accessible_projects_filter(current_user))
         .group_by(AuditIssue.issue_type)
     )
-    # Result exposes keys(), so pass its row iterator to dict().
-    issues_by_type: dict[str, int] = dict(iter(counts))
+    issues_by_type: dict[str, int] = {}
+    for issue_type, count in counts:
+        issues_by_type[issue_type] = count
 
     agent_rows = await db.execute(
         select(AgentFinding.vulnerability_type, AgentFinding.finding_metadata)

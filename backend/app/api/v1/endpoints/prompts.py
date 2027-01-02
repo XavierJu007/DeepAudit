@@ -62,7 +62,7 @@ async def list_prompt_templates(
 
     # 计数
     count_query = select(sql_func.count()).select_from(query.subquery())
-    total = (await db.execute(count_query)).scalar()
+    total = (await db.execute(count_query)).scalar() or 0
 
     # 分页
     query = query.offset(skip).limit(limit)

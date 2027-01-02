@@ -181,10 +181,11 @@ def _validate_and_resolve_replay_url_sync(
     resolved_ips: list[str] = []
     for record in records:
         sockaddr = record[4]
-        if not sockaddr or not sockaddr[0]:
+        raw_ip = sockaddr[0] if sockaddr else None
+        if not isinstance(raw_ip, str) or not raw_ip:
             continue
         try:
-            ip = _normalize_replay_ip(sockaddr[0])
+            ip = _normalize_replay_ip(raw_ip)
         except ValueError:
             continue
         ip_str = str(ip)
@@ -532,7 +533,7 @@ async def open_project_workspace(
                 ssh_private_key=ssh_private_key,
                 workspace_id=workspace_id,
             )
-            yield Path(workspace_path)
+            yield Path(workspace_path[0] if isinstance(workspace_path, tuple) else workspace_path)
             return
         except RuntimeError as exc:
             detail = redact_secrets(str(exc)).replace(workspace_id, "<workspace>")[:200]

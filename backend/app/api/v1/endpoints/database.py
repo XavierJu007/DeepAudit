@@ -5,6 +5,7 @@
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -12,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import DateTime
+from sqlalchemy import DateTime, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
@@ -143,7 +144,7 @@ def _remapped_backup_id(table: str, parent_id: str, row_id: str) -> str:
 
 
 def _validate_agent_id(row_id: Any, detail: str = "无效的 Agent 记录 ID") -> str:
-    if not is_valid_project_id(row_id) or len(row_id) > 36:
+    if not isinstance(row_id, str) or not is_valid_project_id(row_id) or len(row_id) > 36:
         raise HTTPException(status_code=400, detail=detail)
     return row_id
 
@@ -187,7 +188,7 @@ async def _restore_agent_row(
             _restore_timestamp(value) if isinstance(column.type, DateTime) else value
         )
     # A Core INSERT preserves explicit NULLs, including unlimited task budgets with ORM defaults.
-    await db.execute(model.__table__.insert().values(**values))
+    await db.execute(insert(model).values(**values))
     return row_id, True
 
 
@@ -228,7 +229,7 @@ async def _resolve_scoped_target_id(
         return None
     ref_id = _validate_agent_id(raw_ref_id)
     target = await db.get(model, remapped_ids.get(ref_id, ref_id))
-    if target is None:
+    if not isinstance(target, (AuditSlice, AuditSastSignal, AgentFinding)):
         return None
     if target.task_id != task_id:
         raise HTTPException(status_code=403, detail="无权关联其他任务的数据")
@@ -246,7 +247,10 @@ async def _import_agent_records(
     ):
         rows = data.get(section, [])
         if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or not is_valid_project_id(row.get(parent)) for row in rows
+            not isinstance(row, dict)
+            or not isinstance((parent_id := row.get(parent)), str)
+            or not is_valid_project_id(parent_id)
+            for row in rows
         ):
             raise HTTPException(status_code=400, detail=f"无效的备份记录 {section}")
 
@@ -380,7 +384,7 @@ async def export_database(
 
         # 3. 获取用户的所有问题（通过任务关联）
         task_ids = [task.id for task in tasks]
-        issues = []
+        issues: Sequence[AuditIssue] = []
         if task_ids:
             issues_result = await db.execute(
                 select(AuditIssue).where(AuditIssue.task_id.in_(task_ids))
@@ -408,9 +412,10 @@ async def export_database(
         members = members_result.scalars().all()
 
         # 7. 构建导出数据
-        export_data = {
+        export_date = datetime.now(UTC).isoformat()
+        export_data: dict[str, Any] = {
             "version": "2.0",
-            "export_date": datetime.now(UTC).isoformat(),
+            "export_date": export_date,
             "user": {
                 "id": current_user.id,
                 "email": current_user.email,
@@ -522,7 +527,7 @@ async def export_database(
         }
 
         return DatabaseExportResponse(
-            export_date=export_data["export_date"], user_id=current_user.id, data=export_data
+            export_date=export_date, user_id=current_user.id, data=export_data
         )
 
     except Exception:
@@ -573,7 +578,7 @@ async def import_database(
 
         # 1. 导入项目（跳过已存在的）
         new_projects = []
-        remapped_ids = {}
+        remapped_ids: dict[str, str] = {}
         if "projects" in data:
             for p_data in data["projects"]:
                 original_id = p_data.get("id")
@@ -633,17 +638,17 @@ async def import_database(
                 task_id = t_data.get("id")
                 if task_id is not None and not is_valid_project_id(task_id):
                     raise HTTPException(status_code=400, detail="无效的任务 ID")
-                existing = await db.get(AuditTask, task_id) if task_id is not None else None
-                if not existing:
+                existing_task = await db.get(AuditTask, task_id) if task_id is not None else None
+                if not existing_task:
                     # 检查项目是否存在
                     original_id = t_data.get("project_id")
-                    project = await db.get(Project, remapped_ids.get(original_id, original_id))
-                    if project and project.owner_id != current_user.id:
+                    task_project = await db.get(Project, remapped_ids.get(original_id, original_id))
+                    if task_project and task_project.owner_id != current_user.id:
                         raise HTTPException(status_code=403, detail="无权向此项目导入任务")
-                    if project:
+                    if task_project:
                         task = AuditTask(
                             id=task_id,
-                            project_id=project.id,
+                            project_id=task_project.id,
                             created_by=current_user.id,
                             task_type=t_data.get("task_type"),
                             status=t_data.get("status", "pending"),
@@ -667,16 +672,18 @@ async def import_database(
                 issue_id = i_data.get("id")
                 if issue_id is not None and not is_valid_project_id(issue_id):
                     raise HTTPException(status_code=400, detail="无效的问题 ID")
-                existing = await db.get(AuditIssue, issue_id) if issue_id is not None else None
-                if not existing:
+                existing_issue = (
+                    await db.get(AuditIssue, issue_id) if issue_id is not None else None
+                )
+                if not existing_issue:
                     # 检查任务是否存在
-                    task = await db.get(AuditTask, i_data.get("task_id"))
-                    if task:
-                        project = await db.get(Project, task.project_id)
+                    issue_task = await db.get(AuditTask, i_data.get("task_id"))
+                    if issue_task:
+                        issue_project = await db.get(Project, issue_task.project_id)
                         if (
-                            task.created_by != current_user.id
-                            or not project
-                            or project.owner_id != current_user.id
+                            issue_task.created_by != current_user.id
+                            or not issue_project
+                            or issue_project.owner_id != current_user.id
                         ):
                             raise HTTPException(status_code=403, detail="无权向此任务导入问题")
                         issue = AuditIssue(
@@ -708,10 +715,10 @@ async def import_database(
                 analysis_id = a_data.get("id")
                 if analysis_id is not None and not is_valid_project_id(analysis_id):
                     raise HTTPException(status_code=400, detail="无效的即时分析 ID")
-                existing = (
+                existing_analysis = (
                     await db.get(InstantAnalysis, analysis_id) if analysis_id is not None else None
                 )
-                if not existing:
+                if not existing_analysis:
                     analysis = InstantAnalysis(
                         id=analysis_id,
                         user_id=current_user.id,
@@ -1091,8 +1098,8 @@ async def check_database_health(
                     issues_list = issues_result.scalars().all()
                     orphan_issues = 0
                     for issue in issues_list:
-                        task = await db.get(AuditTask, issue.task_id)
-                        if not task:
+                        issue_task = await db.get(AuditTask, issue.task_id)
+                        if not issue_task:
                             orphan_issues += 1
 
                     if orphan_issues > 0:

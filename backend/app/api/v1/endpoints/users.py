@@ -361,13 +361,15 @@ async def _remove_personal_data(db: AsyncSession, user_id: str) -> None:
         AuditRuleSet.created_by == user_id, AuditRuleSet.is_system.is_(False)
     )
     await db.execute(delete(AuditRule).where(AuditRule.rule_set_id.in_(private_sets)))
-    for model in (PromptTemplate, AuditRuleSet):
+    for owned_model in (PromptTemplate, AuditRuleSet):
         await db.execute(
-            delete(model).where(model.created_by == user_id, model.is_system.is_(False))
+            delete(owned_model).where(
+                owned_model.created_by == user_id, owned_model.is_system.is_(False)
+            )
         )
         await db.execute(
-            update(model)
-            .where(model.created_by == user_id, model.is_system.is_(True))
+            update(owned_model)
+            .where(owned_model.created_by == user_id, owned_model.is_system.is_(True))
             .values(created_by=None)
         )
     await db.execute(

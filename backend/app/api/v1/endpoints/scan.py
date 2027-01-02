@@ -6,6 +6,8 @@ import re
 import shutil
 import tempfile
 import zipfile
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -108,13 +110,15 @@ def normalize_path(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def _read_zip_text(path, *, cancel_check):
+def _read_zip_text(path: Path, *, cancel_check: Callable[[], bool]) -> str:
     if cancel_check():
         raise asyncio.CancelledError
     return path.read_text(errors="replace")
 
 
-def _zip_issue_fields(issue, _lines, _line):
+def _zip_issue_fields(
+    issue: dict[str, Any], _lines: list[str], _line: int | None
+) -> dict[str, Any]:
     return {
         "message": issue.get("title", "Issue"),
         "description": issue.get("description"),
@@ -124,8 +128,11 @@ def _zip_issue_fields(issue, _lines, _line):
 
 
 async def process_zip_task(
-    task_id: str, file_path: str, db_session_factory, user_config: dict = None
-):
+    task_id: str,
+    file_path: str,
+    db_session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    user_config: dict[str, Any] | None = None,
+) -> None:
     """后台ZIP文件处理任务"""
     async with db_session_factory() as db:
         task = await db.get(AuditTask, task_id, with_for_update=True)
@@ -148,14 +155,14 @@ async def process_zip_task(
             )
             if not allowed:
                 raise ScanInputError("无权读取此项目的 ZIP 文件")
-            file_path = await load_project_zip(project.id, owner_id=project.owner_id)
-            if not file_path:
+            stored_zip_path = await load_project_zip(project.id, owner_id=project.owner_id)
+            if not stored_zip_path:
                 raise ScanInputError("项目没有已存储的 ZIP 文件")
 
             llm_service = LLMService(user_config=user_config or {})
             extract_dir = Path(tempfile.mkdtemp(prefix="deepaudit-zip-"))
 
-            with zipfile.ZipFile(file_path, "r") as zip_ref:
+            with zipfile.ZipFile(stored_zip_path, "r") as zip_ref:
                 await prepare_in_thread(
                     extract_zip,
                     zip_ref,
@@ -212,8 +219,9 @@ async def process_zip_task(
             task.total_files = len(files_to_scan)
             await db.commit()
 
-            async def load_content(file_info):
-                return await prepare_in_thread(_read_zip_text, file_info["source"])
+            async def load_content(file_info: dict[str, Any]) -> str:
+                content: str = await prepare_in_thread(_read_zip_text, file_info["source"])
+                return content
 
             await run_file_scan(
                 db,

@@ -131,7 +131,7 @@ def _decrypt_llm_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return decrypted
 
 
-def _header_string(value):
+def _header_string(value: Any) -> Any:
     headers = parse_custom_headers(value)
     return json.dumps(headers, ensure_ascii=False) if isinstance(value, dict) else value
 
@@ -183,7 +183,7 @@ class LLMConfigSchema(BaseModel):
 
     @field_validator("llmProvider")
     @classmethod
-    def validate_provider(cls, value):
+    def validate_provider(cls, value: str | None) -> str | None:
         return LLMService._parse_provider(value).value if value else value
 
     @field_validator("roleModels")
@@ -876,7 +876,7 @@ async def test_llm_connection(
     saved_max_files = saved_other_config.get("maxAnalyzeFiles", settings.MAX_ANALYZE_FILES)
     saved_output_lang = saved_other_config.get("outputLanguage", settings.OUTPUT_LANGUAGE)
 
-    debug_info = {
+    debug_info: dict[str, Any] = {
         "provider": request.provider,
         "model_requested": request.model,
         "base_url_requested": request.baseUrl,
@@ -893,7 +893,7 @@ async def test_llm_connection(
         },
     }
 
-    secrets = (request.apiKey,)
+    secrets: tuple[str | None, ...] = (request.apiKey,)
     try:
         try:
             provider, effective = _resolve_effective_llm_config(

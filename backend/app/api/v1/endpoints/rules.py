@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
+from sqlalchemy import ColumnElement
 from sqlalchemy import func as sql_func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -48,7 +49,7 @@ async def list_rule_sets(
     query = select(AuditRuleSet).options(selectinload(AuditRuleSet.rules))
 
     # 过滤条件：系统规则集 + 当前用户创建的规则集
-    filters = [
+    filters: list[ColumnElement[bool]] = [
         (AuditRuleSet.is_system.is_(True)) | (AuditRuleSet.created_by == current_user.id)
     ]
     if language:
@@ -72,7 +73,7 @@ async def list_rule_sets(
     count_query = select(sql_func.count()).select_from(
         select(AuditRuleSet.id).where(*filters).subquery()
     )
-    total = (await db.execute(count_query)).scalar()
+    total = (await db.execute(count_query)).scalar() or 0
 
     # 分页
     query = query.offset(skip).limit(limit)
@@ -617,10 +618,10 @@ async def update_rule(
     if rule_set.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="无权修改此规则集")
 
-    result = await db.execute(
+    rule_result = await db.execute(
         select(AuditRule).where(AuditRule.id == rule_id, AuditRule.rule_set_id == rule_set_id)
     )
-    rule = result.scalar_one_or_none()
+    rule = rule_result.scalar_one_or_none()
 
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
@@ -670,10 +671,10 @@ async def delete_rule(
     if rule_set.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="无权修改此规则集")
 
-    result = await db.execute(
+    rule_result = await db.execute(
         select(AuditRule).where(AuditRule.id == rule_id, AuditRule.rule_set_id == rule_set_id)
     )
-    rule = result.scalar_one_or_none()
+    rule = rule_result.scalar_one_or_none()
 
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
@@ -703,10 +704,10 @@ async def toggle_rule(
     if not rule_set.is_system and rule_set.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="无权修改此规则集")
 
-    result = await db.execute(
+    rule_result = await db.execute(
         select(AuditRule).where(AuditRule.id == rule_id, AuditRule.rule_set_id == rule_set_id)
     )
-    rule = result.scalar_one_or_none()
+    rule = rule_result.scalar_one_or_none()
 
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
