@@ -61,6 +61,41 @@ export function throttle<T extends (...args: any[]) => any>(
   };
 }
 
+export function isSafeHttpUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function extractApiErrorDetail(data: unknown): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const record = data as { detail?: unknown; message?: unknown };
+  if (typeof record.detail === "string") {
+    const trimmed = record.detail.trim();
+    if (trimmed) return trimmed;
+  } else if (Array.isArray(record.detail)) {
+    const messages = record.detail
+      .map((item) =>
+        item && typeof item === "object" && typeof (item as { msg?: unknown }).msg === "string"
+          ? (item as { msg: string }).msg.trim()
+          : ""
+      )
+      .filter(Boolean);
+    if (messages.length > 0) return messages.join("; ");
+  }
+  if (typeof record.message === "string") {
+    const trimmed = record.message.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
 export function isValidEmail(email: string): boolean {
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   return emailRegex.test(email);

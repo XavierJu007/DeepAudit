@@ -37,15 +37,15 @@ export async function createUser(input: CreateUserInput) {
 }
 
 export async function updateUser(id: string, input: Partial<CreateUserInput>) {
-  return (await apiClient.put<UserRecord>(`/users/${id}`, input)).data;
+  return (await apiClient.put<UserRecord>(`/users/${encodeURIComponent(id)}`, input)).data;
 }
 
 export async function toggleUserStatus(id: string) {
-  return (await apiClient.post<UserRecord>(`/users/${id}/toggle-status`)).data;
+  return (await apiClient.post<UserRecord>(`/users/${encodeURIComponent(id)}/toggle-status`)).data;
 }
 
 export async function deleteUser(id: string, reassignTo?: string) {
-  const path = `/users/${id}`;
+  const path = `/users/${encodeURIComponent(id)}`;
   const response = reassignTo
     ? await apiClient.delete<{ message: string }>(path, { params: { reassign_to: reassignTo } })
     : await apiClient.delete<{ message: string }>(path);

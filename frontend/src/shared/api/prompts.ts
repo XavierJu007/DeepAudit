@@ -82,7 +82,7 @@ export async function getPromptTemplates(params?: {
 
 // 获取单个提示词模板
 export async function getPromptTemplate(id: string): Promise<PromptTemplate> {
-  const response = await apiClient.get(`/prompts/${id}`);
+  const response = await apiClient.get(`/prompts/${encodeURIComponent(id)}`);
   return response.data;
 }
 
@@ -94,13 +94,13 @@ export async function createPromptTemplate(data: PromptTemplateCreate): Promise<
 
 // 更新提示词模板
 export async function updatePromptTemplate(id: string, data: PromptTemplateUpdate): Promise<PromptTemplate> {
-  const response = await apiClient.put(`/prompts/${id}`, data);
+  const response = await apiClient.put(`/prompts/${encodeURIComponent(id)}`, data);
   return response.data;
 }
 
 // 删除提示词模板
 export async function deletePromptTemplate(id: string): Promise<void> {
-  await apiClient.delete(`/prompts/${id}`);
+  await apiClient.delete(`/prompts/${encodeURIComponent(id)}`);
 }
 
 // 测试提示词
@@ -111,5 +111,5 @@ export async function testPromptTemplate(data: PromptTestRequest): Promise<Promp
 
 // 设置默认模板
 export async function setDefaultPromptTemplate(id: string): Promise<void> {
-  await apiClient.post(`/prompts/${id}/set-default`);
+  await apiClient.post(`/prompts/${encodeURIComponent(id)}/set-default`);
 }

@@ -9,7 +9,7 @@ import type {
   UserConfigUpdate,
 } from "./llmConfig";
 import { isAxiosError } from "axios";
-import i18n, { uiLocale } from "@/i18n";
+import { uiLocale } from "@/i18n";
 import { apiClient } from "./serverClient";
 import type {
   Project,
@@ -113,40 +113,33 @@ export const api = {
 
   async getProjectById(id: string): Promise<Project | null> {
     try {
-      const res = await apiClient.get(`/projects/${id}`);
+      const res = await apiClient.get(`/projects/${encodeURIComponent(id)}`);
       return res.data;
-    } catch (e) {
-      return null;
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 404) return null;
+      throw error;
     }
   },
 
   async getProjectFiles(id: string, branch?: string, excludePatterns?: string[]): Promise<Array<{ path: string; size: number }>> {
-    try {
-      const params: Record<string, string> = {};
-      if (branch) params.branch = branch;
-      if (excludePatterns && excludePatterns.length > 0) {
-        params.exclude_patterns = JSON.stringify(excludePatterns);
-      }
-      const res = await apiClient.get(`/projects/${id}/files`, { params });
-      return res.data;
-    } catch (e) {
-      return [];
+    const params: Record<string, string> = {};
+    if (branch) params.branch = branch;
+    if (excludePatterns && excludePatterns.length > 0) {
+      params.exclude_patterns = JSON.stringify(excludePatterns);
     }
+    const res = await apiClient.get(`/projects/${encodeURIComponent(id)}/files`, { params });
+    return res.data;
   },
 
   async getProjectBranches(id: string): Promise<{ branches: string[]; default_branch: string; error?: string }> {
-    try {
-      const res = await apiClient.get(`/projects/${id}/branches`);
-      return res.data;
-    } catch (e) {
-      return { branches: ["main"], default_branch: "main", error: String(e) };
-    }
+    const res = await apiClient.get(`/projects/${encodeURIComponent(id)}/branches`);
+    return res.data;
   },
 
   async uploadProjectZip(id: string, file: File): Promise<{ message: string; original_filename: string; file_size: number }> {
     const formData = new FormData();
     formData.append('file', file);
-    const res = await apiClient.post(`/projects/${id}/zip`, formData, {
+    const res = await apiClient.post(`/projects/${encodeURIComponent(id)}/zip`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' }
     });
     return res.data;
@@ -166,12 +159,12 @@ export const api = {
   },
 
   async updateProject(id: string, updates: Partial<CreateProjectForm>): Promise<Project> {
-    const res = await apiClient.put(`/projects/${id}`, updates);
+    const res = await apiClient.put(`/projects/${encodeURIComponent(id)}`, updates);
     return res.data;
   },
 
   async deleteProject(id: string): Promise<void> {
-    await apiClient.delete(`/projects/${id}`);
+    await apiClient.delete(`/projects/${encodeURIComponent(id)}`);
   },
 
   async getDeletedProjects(): Promise<Project[]> {
@@ -180,11 +173,11 @@ export const api = {
   },
 
   async restoreProject(id: string): Promise<void> {
-    await apiClient.post(`/projects/${id}/restore`);
+    await apiClient.post(`/projects/${encodeURIComponent(id)}/restore`);
   },
 
   async permanentlyDeleteProject(id: string): Promise<void> {
-    await apiClient.delete(`/projects/${id}/permanent`);
+    await apiClient.delete(`/projects/${encodeURIComponent(id)}/permanent`);
   },
 
   // ==================== AuditTask 相关方法 ====================
@@ -197,10 +190,11 @@ export const api = {
 
   async getAuditTaskById(id: string): Promise<AuditTask | null> {
     try {
-      const res = await apiClient.get(`/tasks/${id}`);
+      const res = await apiClient.get(`/tasks/${encodeURIComponent(id)}`);
       return res.data;
-    } catch (e) {
-      return null;
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 404) return null;
+      throw error;
     }
   },
 
@@ -216,20 +210,20 @@ export const api = {
       rule_set_id: task.scan_config?.rule_set_id,
       prompt_template_id: task.scan_config?.prompt_template_id,
     };
-    const res = await apiClient.post(`/projects/${task.project_id}/scan`, scanRequest);
+    const res = await apiClient.post(`/projects/${encodeURIComponent(task.project_id)}/scan`, scanRequest);
     // Fetch the created task
-    const taskRes = await apiClient.get(`/tasks/${res.data.task_id}`);
+    const taskRes = await apiClient.get(`/tasks/${encodeURIComponent(res.data.task_id)}`);
     return taskRes.data;
   },
 
   async cancelAuditTask(id: string): Promise<void> {
-    await apiClient.post(`/tasks/${id}/cancel`);
+    await apiClient.post(`/tasks/${encodeURIComponent(id)}/cancel`);
   },
 
   // ==================== AuditIssue 相关方法 ====================
 
   async getAuditIssues(taskId: string): Promise<AuditIssue[]> {
-    const res = await apiClient.get(`/tasks/${taskId}/issues`);
+    const res = await apiClient.get(`/tasks/${encodeURIComponent(taskId)}/issues`);
     return res.data;
   },
 
@@ -238,12 +232,12 @@ export const api = {
     issueId: string,
     updates: Partial<AuditIssue> & { note?: string }
   ): Promise<AuditIssue> {
-    const res = await apiClient.patch(`/tasks/${taskId}/issues/${issueId}`, updates);
+    const res = await apiClient.patch(`/tasks/${encodeURIComponent(taskId)}/issues/${encodeURIComponent(issueId)}`, updates);
     return res.data;
   },
 
   async getAuditIssueReviews(taskId: string, issueId: string): Promise<FindingReview[]> {
-    const res = await apiClient.get<FindingReview[]>(`/tasks/${taskId}/issues/${issueId}/reviews`);
+    const res = await apiClient.get<FindingReview[]>(`/tasks/${encodeURIComponent(taskId)}/issues/${encodeURIComponent(issueId)}/reviews`);
     return res.data;
   },
 
@@ -265,16 +259,12 @@ export const api = {
   },
 
   async getInstantAnalyses(_userId?: string): Promise<InstantAnalysis[]> {
-    try {
-      const res = await apiClient.get('/scan/instant/history');
-      return res.data;
-    } catch (e) {
-      return [];
-    }
+    const res = await apiClient.get('/scan/instant/history');
+    return res.data;
   },
 
   async deleteInstantAnalysis(analysisId: string): Promise<void> {
-    await apiClient.delete(`/scan/instant/history/${analysisId}`);
+    await apiClient.delete(`/scan/instant/history/${encodeURIComponent(analysisId)}`);
   },
 
   async deleteAllInstantAnalyses(): Promise<void> {
@@ -292,7 +282,7 @@ export const api = {
   },
 
   async exportTaskReportPDF(taskId: string): Promise<Blob> {
-    const res = await apiClient.get(`/tasks/${taskId}/report/pdf`, {
+    const res = await apiClient.get(`/tasks/${encodeURIComponent(taskId)}/report/pdf`, {
       params: { locale: uiLocale() },
       responseType: 'blob'
     });
@@ -300,7 +290,7 @@ export const api = {
   },
 
   async exportInstantReportPDF(analysisId: string): Promise<Blob> {
-    const res = await apiClient.get(`/scan/instant/history/${analysisId}/report/pdf`, {
+    const res = await apiClient.get(`/scan/instant/history/${encodeURIComponent(analysisId)}/report/pdf`, {
       params: { locale: uiLocale() },
       responseType: 'blob'
     });
@@ -328,22 +318,10 @@ export const api = {
     resolved_issues: number;
     avg_quality_score: number;
   }> {
-    try {
-      const res = scope
-        ? await apiClient.get('/projects/stats', { params: { scope } })
-        : await apiClient.get('/projects/stats');
-      return res.data;
-    } catch (e) {
-      return {
-        total_projects: 0,
-        active_projects: 0,
-        total_tasks: 0,
-        completed_tasks: 0,
-        total_issues: 0,
-        resolved_issues: 0,
-        avg_quality_score: 0
-      };
-    }
+    const res = scope
+      ? await apiClient.get('/projects/stats', { params: { scope } })
+      : await apiClient.get('/projects/stats');
+    return res.data;
   },
 
   // ==================== 用户配置相关方法 ====================
@@ -355,9 +333,9 @@ export const api = {
     try {
       const res = await apiClient.get('/config/defaults');
       return res.data;
-    } catch (e) {
-      console.error('Failed to get default config:', e);
-      return null;
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 404) return null;
+      throw error;
     }
   },
 
@@ -501,30 +479,8 @@ export const api = {
     total_members: number;
     has_config: boolean;
   }> {
-    try {
-      const res = await apiClient.get('/database/stats');
-      return res.data;
-    } catch (e) {
-      return {
-        total_projects: 0,
-        active_projects: 0,
-        total_tasks: 0,
-        completed_tasks: 0,
-        pending_tasks: 0,
-        running_tasks: 0,
-        failed_tasks: 0,
-        total_issues: 0,
-        open_issues: 0,
-        resolved_issues: 0,
-        critical_issues: 0,
-        high_issues: 0,
-        medium_issues: 0,
-        low_issues: 0,
-        total_analyses: 0,
-        total_members: 0,
-        has_config: false,
-      };
-    }
+    const res = await apiClient.get('/database/stats');
+    return res.data;
   },
 
   async checkDatabaseHealth(): Promise<{
@@ -535,18 +491,7 @@ export const api = {
     issues: string[];
     warnings: string[];
   }> {
-    try {
-      const res = await apiClient.get('/database/health');
-      return res.data;
-    } catch (e) {
-      return {
-        status: 'error',
-        database_connected: false,
-        total_records: 0,
-        last_backup_date: null,
-        issues: [i18n.t("system:couldNotConnectToTheDatabase")],
-        warnings: [],
-      };
-    }
+    const res = await apiClient.get('/database/health');
+    return res.data;
   }
 };

@@ -5,6 +5,7 @@
 
 import i18n from "@/i18n";
 import { apiClient } from '@/shared/api/serverClient';
+import { extractApiErrorDetail } from './utils';
 
 export interface ZipFileMeta {
   has_file: boolean;
@@ -18,7 +19,7 @@ export interface ZipFileMeta {
  */
 export async function getZipFileInfo(projectId: string): Promise<ZipFileMeta> {
   try {
-    const response = await apiClient.get(`/projects/${projectId}/zip`);
+    const response = await apiClient.get(`/projects/${encodeURIComponent(projectId)}/zip`);
     return response.data;
   } catch (error) {
     console.error('Could not fetch ZIP details:', error);
@@ -39,7 +40,7 @@ export async function uploadZipFile(projectId: string, file: File): Promise<{
   formData.append('file', file);
 
   try {
-    const response = await apiClient.post(`/projects/${projectId}/zip`, formData, {
+    const response = await apiClient.post(`/projects/${encodeURIComponent(projectId)}/zip`, formData, {
       headers: {
         'Content-Type': 'multipart/form-data',
       },
@@ -54,7 +55,7 @@ export async function uploadZipFile(projectId: string, file: File): Promise<{
     console.error('Could not upload ZIP file:', error);
     return {
       success: false,
-      message: error.response?.data?.detail || i18n.t("common:uploadFailed"),
+      message: extractApiErrorDetail(error?.response?.data) || i18n.t("common:uploadFailed"),
     };
   }
 }
@@ -64,7 +65,7 @@ export async function uploadZipFile(projectId: string, file: File): Promise<{
  */
 export async function deleteZipFile(projectId: string): Promise<boolean> {
   try {
-    await apiClient.delete(`/projects/${projectId}/zip`);
+    await apiClient.delete(`/projects/${encodeURIComponent(projectId)}/zip`);
     return true;
   } catch (error) {
     console.error('Could not delete ZIP file:', error);

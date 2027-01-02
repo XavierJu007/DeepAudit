@@ -5,6 +5,11 @@
 
 import { sanitizeLogData, sanitizeLogUrl } from './logRedaction';
 
+function escapeCsvCell(value: string): string {
+    const neutralized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+    return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
 export enum LogLevel {
     DEBUG = 'DEBUG',
     INFO = 'INFO',
@@ -338,7 +343,7 @@ class Logger {
 
         return [
             headers.join(','),
-            ...rows.map(row => row.map(cell => `"${cell}"`).join(',')),
+            ...rows.map(row => row.map(cell => escapeCsvCell(String(cell))).join(',')),
         ].join('\n');
     }
 

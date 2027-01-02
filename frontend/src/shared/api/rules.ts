@@ -114,7 +114,7 @@ export async function getRuleSets(params?: {
 
 // 获取单个规则集
 export async function getRuleSet(id: string): Promise<AuditRuleSet> {
-  const response = await apiClient.get(`/rules/${id}`);
+  const response = await apiClient.get(`/rules/${encodeURIComponent(id)}`);
   return response.data;
 }
 
@@ -126,18 +126,18 @@ export async function createRuleSet(data: AuditRuleSetCreate): Promise<AuditRule
 
 // 更新规则集
 export async function updateRuleSet(id: string, data: AuditRuleSetUpdate): Promise<AuditRuleSet> {
-  const response = await apiClient.put(`/rules/${id}`, data);
+  const response = await apiClient.put(`/rules/${encodeURIComponent(id)}`, data);
   return response.data;
 }
 
 // 删除规则集
 export async function deleteRuleSet(id: string): Promise<void> {
-  await apiClient.delete(`/rules/${id}`);
+  await apiClient.delete(`/rules/${encodeURIComponent(id)}`);
 }
 
 // 导出规则集
 export async function exportRuleSet(id: string): Promise<Blob> {
-  const response = await apiClient.get(`/rules/${id}/export`, {
+  const response = await apiClient.get(`/rules/${encodeURIComponent(id)}/export`, {
     responseType: 'blob',
   });
   return response.data;
@@ -158,23 +158,23 @@ export async function importRuleSet(data: {
 
 // 添加规则到规则集
 export async function addRuleToSet(ruleSetId: string, data: AuditRuleCreate): Promise<AuditRule> {
-  const response = await apiClient.post(`/rules/${ruleSetId}/rules`, data);
+  const response = await apiClient.post(`/rules/${encodeURIComponent(ruleSetId)}/rules`, data);
   return response.data;
 }
 
 // 更新规则
 export async function updateRule(ruleSetId: string, ruleId: string, data: AuditRuleUpdate): Promise<AuditRule> {
-  const response = await apiClient.put(`/rules/${ruleSetId}/rules/${ruleId}`, data);
+  const response = await apiClient.put(`/rules/${encodeURIComponent(ruleSetId)}/rules/${encodeURIComponent(ruleId)}`, data);
   return response.data;
 }
 
 // 删除规则
 export async function deleteRule(ruleSetId: string, ruleId: string): Promise<void> {
-  await apiClient.delete(`/rules/${ruleSetId}/rules/${ruleId}`);
+  await apiClient.delete(`/rules/${encodeURIComponent(ruleSetId)}/rules/${encodeURIComponent(ruleId)}`);
 }
 
 // 切换规则启用状态
 export async function toggleRule(ruleSetId: string, ruleId: string): Promise<{ enabled: boolean; message: string }> {
-  const response = await apiClient.put(`/rules/${ruleSetId}/rules/${ruleId}/toggle`);
+  const response = await apiClient.put(`/rules/${encodeURIComponent(ruleSetId)}/rules/${encodeURIComponent(ruleId)}/toggle`);
   return response.data;
 }

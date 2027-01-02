@@ -1037,7 +1037,7 @@ export async function localizeAgentFindings(
   body?: { locale?: string; finding_ids?: string[]; force?: boolean }
 ): Promise<LocalizeFindingsResponse> {
   const response = await apiClient.post<LocalizeFindingsResponse>(
-    `/agent-tasks/${taskId}/findings/localize`,
+    `/agent-tasks/${encodeURIComponent(taskId)}/findings/localize`,
     body ?? {}
   );
   return response.data;
@@ -1060,7 +1060,7 @@ export async function getAgentTasks(params?: {
  * 获取 Agent 任务详情
  */
 export async function getAgentTask(taskId: string): Promise<AgentTask> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}`);
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}`);
   return response.data;
 }
 
@@ -1068,14 +1068,14 @@ export async function getAgentTask(taskId: string): Promise<AgentTask> {
  * 启动 Agent 任务
  */
 export async function startAgentTask(taskId: string): Promise<{ message: string; task_id: string }> {
-  const response = await apiClient.post(`/agent-tasks/${taskId}/start`);
+  const response = await apiClient.post(`/agent-tasks/${encodeURIComponent(taskId)}/start`);
   return response.data;
 }
 
 export async function resumeAgentTask(taskId: string, body?: {
   checkpoint_id?: string; token_budget?: number; additional_token_budget?: number; timeout_seconds?: number;
 }): Promise<{ message: string; task_id: string; token_budget?: number | null }> {
-  const response = await apiClient.post(`/agent-tasks/${taskId}/resume`, body);
+  const response = await apiClient.post(`/agent-tasks/${encodeURIComponent(taskId)}/resume`, body);
   return response.data;
 }
 
@@ -1096,7 +1096,7 @@ export async function expandAgentTaskSlices(
   body: ExpandAgentTaskSlicesRequest,
 ): Promise<ExpandAgentTaskSlicesResponse> {
   const response = await apiClient.post<ExpandAgentTaskSlicesResponse>(
-    `/agent-tasks/${taskId}/expand-slices`,
+    `/agent-tasks/${encodeURIComponent(taskId)}/expand-slices`,
     body,
   );
   return response.data;
@@ -1106,7 +1106,7 @@ export async function expandAgentTaskSlices(
  * 取消 Agent 任务
  */
 export async function cancelAgentTask(taskId: string): Promise<{ message: string; task_id: string }> {
-  const response = await apiClient.post(`/agent-tasks/${taskId}/cancel`);
+  const response = await apiClient.post(`/agent-tasks/${encodeURIComponent(taskId)}/cancel`);
   return response.data;
 }
 
@@ -1118,7 +1118,7 @@ export async function listAgentEvents(
   params?: { after_sequence?: number; before_sequence?: number; limit?: number },
   signal?: AbortSignal,
 ): Promise<AgentEvent[]> {
-  const response = await apiClient.get<AgentEvent[]>(`/agent-tasks/${taskId}/events/list`, {
+  const response = await apiClient.get<AgentEvent[]>(`/agent-tasks/${encodeURIComponent(taskId)}/events/list`, {
     params, signal,
     // The live journal holds its oldest page in place for the duration of a backward read.
     ...(params?.before_sequence && !params.after_sequence && { timeout: 30_000 }),
@@ -1129,7 +1129,7 @@ export async function listAgentEvents(
 export async function exportAgentEvents(
   taskId: string, format: "json" | "markdown", agentId?: string,
 ): Promise<Blob> {
-  const response = await apiClient.get<Blob>(`/agent-tasks/${taskId}/events/export`, {
+  const response = await apiClient.get<Blob>(`/agent-tasks/${encodeURIComponent(taskId)}/events/export`, {
     params: { format, agent_id: agentId },
     responseType: "blob",
   });
@@ -1155,12 +1155,12 @@ export async function getAgentFindings(
     limit?: number;
   }
 ): Promise<AgentFinding[]> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/findings`, { params });
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/findings`, { params });
   return response.data;
 }
 
 export async function getAgentSlices(taskId: string): Promise<AuditSlice[]> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/slices`);
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/slices`);
   return response.data;
 }
 
@@ -1171,12 +1171,12 @@ export async function getAgentSignals(taskId: string, params?: {
   skip?: number;
   limit?: number;
 }): Promise<AuditSastSignal[]> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/signals`, { params });
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/signals`, { params });
   return response.data;
 }
 
 export async function getAgentBlackboard(taskId: string, noteType?: string): Promise<AuditBlackboardNote[]> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/blackboard`, {
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/blackboard`, {
     params: noteType ? { note_type: noteType } : undefined,
   });
   return response.data;
@@ -1186,7 +1186,7 @@ export async function getAgentBlackboard(taskId: string, noteType?: string): Pro
  * 获取单个发现详情
  */
 export async function getAgentFinding(taskId: string, findingId: string): Promise<AgentFinding> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/findings/${findingId}`);
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}`);
   return response.data;
 }
 
@@ -1208,7 +1208,7 @@ export async function updateAgentFinding(
     suppression_expires_at?: string | null;
   }
 ): Promise<AgentFinding | { finding_id: string; status: string; message?: string }> {
-  const url = `/agent-tasks/${taskId}/findings/${findingId}`;
+  const url = `/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}`;
   try {
     return (await apiClient.patch(url, data)).data;
   } catch (error) {
@@ -1227,7 +1227,7 @@ export async function getAgentFindingReviews(
   findingId: string
 ): Promise<FindingReview[]> {
   const response = await apiClient.get<FindingReview[]>(
-    `/agent-tasks/${taskId}/findings/${findingId}/reviews`
+    `/agent-tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/reviews`
   );
   return response.data;
 }
@@ -1357,14 +1357,14 @@ export async function listProjectRegressions(
  * 获取任务摘要
  */
 export async function getAgentTaskSummary(taskId: string): Promise<AgentTaskSummary> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/summary`);
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/summary`);
   return response.data;
 }
 
 export const SSE_IDLE_TIMEOUT_MS = 45_000;
 
 function eventStreamUrl(taskId: string, afterSequence: number) {
-  return apiClient.getUri({ url: `/agent-tasks/${taskId}/events`, params: { after_sequence: afterSequence } });
+  return apiClient.getUri({ url: `/agent-tasks/${encodeURIComponent(taskId)}/events`, params: { after_sequence: afterSequence } });
 }
 
 /**
@@ -1505,10 +1505,10 @@ export interface CheckpointDetail extends AgentCheckpoint {
  */
 export async function getAgentTree(taskId: string, legacy = false): Promise<AgentTreeResponse> {
   try {
-    return (await apiClient.get(`/agent-tasks/${taskId}/tree`)).data;
+    return (await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/tree`)).data;
   } catch (error) {
     if (!legacy || !isAxiosError(error) || error.response?.status !== 404) throw error;
-    return (await apiClient.get(`/agent-tasks/${taskId}/agent-tree`)).data;
+    return (await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/agent-tree`)).data;
   }
 }
 
@@ -1519,7 +1519,7 @@ export async function getAgentCheckpoints(
   taskId: string,
   params?: { agent_id?: string; limit?: number }
 ): Promise<AgentCheckpoint[]> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/checkpoints`, { params });
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/checkpoints`, { params });
   return response.data;
 }
 
@@ -1530,7 +1530,7 @@ export async function getCheckpointDetail(
   taskId: string,
   checkpointId: string
 ): Promise<CheckpointDetail> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/checkpoints/${checkpointId}`);
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/checkpoints/${encodeURIComponent(checkpointId)}`);
   return response.data;
 }
 
@@ -1539,7 +1539,7 @@ export async function getCheckpointDetail(
  * 下载 Agent 任务报告
  */
 export async function downloadAgentReport(taskId: string, format: "markdown" | "json" = "markdown"): Promise<void> {
-  const response = await apiClient.get(`/agent-tasks/${taskId}/report`, {
+  const response = await apiClient.get(`/agent-tasks/${encodeURIComponent(taskId)}/report`, {
     params: { format, locale: uiLocale() },
     responseType: 'blob',
   });
