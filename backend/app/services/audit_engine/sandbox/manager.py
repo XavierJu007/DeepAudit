@@ -1138,7 +1138,7 @@ class LocalProcessSandbox:
 
     def __init__(self, project_root: Path | None = None):
         self._root = project_root
-        self._temp: tempfile.TemporaryDirectory | None = None
+        self._temp: tempfile.TemporaryDirectory[str] | None = None
         self._processes: set[asyncio.subprocess.Process] = set()
         self._lifecycle = asyncio.Lock()
 

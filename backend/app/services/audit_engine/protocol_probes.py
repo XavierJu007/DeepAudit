@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -479,7 +480,7 @@ async def _ws_handshake(
     try:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         expected_accept = base64.b64encode(
-            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+            hashlib.sha1((key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
         ).decode("ascii")
         host_hdr = f"{host}:{port}" if port not in {80, 443} else host
         req_lines = [
@@ -500,7 +501,9 @@ async def _ws_handshake(
         raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
         lines = raw_hdr.decode("latin-1", errors="replace").split("\r\n")
         status_parts = lines[0].split(" ", 2)
-        status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+        status_code = (
+            int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+        )
         headers: dict[str, str] = {}
         for line in lines[1:]:
             if ":" in line:
@@ -759,7 +762,11 @@ async def _run_grpcurl_list(
         proc.kill()
         await proc.wait()
         return -1, "", "grpcurl timed out"
-    return proc.returncode or 0, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+    return (
+        proc.returncode or 0,
+        out.decode("utf-8", errors="replace"),
+        err.decode("utf-8", errors="replace"),
+    )
 
 
 async def probe_grpc_reflection_live(
@@ -824,7 +831,7 @@ async def probe_grpc_reflection_live(
                 verdict["error"] = redact_secrets(err.strip())[:240]
         else:
             # Pure-Python fallback via grpc.aio + raw protobuf bytes (no google.protobuf required)
-            import grpc  # type: ignore[import-untyped]
+            grpc: Any = importlib.import_module("grpc")
 
             target = f"{clean_host}:{port}"
             if tls_enabled:
@@ -874,7 +881,10 @@ async def probe_grpc_reflection_live(
                     "GRPC-LIVE-REFLECTION",
                     "medium",
                     "gRPC server reflection enabled and lists services without auth",
-                    {"services": verdict["services"][:15], "version": verdict["reflection_version"]},
+                    {
+                        "services": verdict["services"][:15],
+                        "version": verdict["reflection_version"],
+                    },
                     "CWE-200",
                 )
             )
@@ -888,7 +898,9 @@ async def probe_grpc_reflection_live(
 # ---------------------------------------------------------------------------
 
 
-def _audit_live_tools(tools: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _audit_live_tools(
+    tools: list[Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     risky_tools: list[dict[str, Any]] = []
     poisoning_alerts: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
@@ -1094,7 +1106,9 @@ def _run_mcp_docker_sync(
                     else:
                         if len(stdout_buf) < _MAX_MCP_READ_BYTES:
                             stdout_buf.extend(chunk[: _MAX_MCP_READ_BYTES - len(stdout_buf)])
-                        parsed_now = _parse_jsonrpc_lines(stdout_buf.decode("utf-8", errors="replace"))
+                        parsed_now = _parse_jsonrpc_lines(
+                            stdout_buf.decode("utf-8", errors="replace")
+                        )
                         if 1 in parsed_now and 2 in parsed_now:
                             break
         else:
@@ -1138,7 +1152,9 @@ def _run_mcp_docker_sync(
                 workdir="/workspace",
                 demux=True,
             )
-            out_b, err_b = exec_res.output if isinstance(exec_res.output, tuple) else (exec_res.output, b"")
+            out_b, err_b = (
+                exec_res.output if isinstance(exec_res.output, tuple) else (exec_res.output, b"")
+            )
             if out_b:
                 stdout_buf.extend(out_b[:_MAX_MCP_READ_BYTES])
             if err_b:

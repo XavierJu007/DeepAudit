@@ -6,6 +6,7 @@ import json
 import logging
 import posixpath
 import re
+import shutil
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -53,9 +54,7 @@ def compute_changed_files_from_trees(
     target_hashes: Mapping[str, str],
 ) -> list[str]:
     """Return sorted relative paths added, modified, or removed between two hash maps."""
-    norm_base = {
-        rel: str(val) for key, val in base_hashes.items() if (rel := _norm_rel_path(key))
-    }
+    norm_base = {rel: str(val) for key, val in base_hashes.items() if (rel := _norm_rel_path(key))}
     norm_target = {
         rel: str(val) for key, val in target_hashes.items() if (rel := _norm_rel_path(key))
     }
@@ -82,9 +81,13 @@ def compute_changed_files_from_git(
     root = Path(repo_root)
     if not (root / ".git").exists():
         return []
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        logger.debug("Git executable not found in PATH for diff %s..%s", base, target)
+        return []
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-only", f"{base}..{target}", "--"],
+            [git_bin, "-C", str(root), "diff", "--name-only", f"{base}..{target}", "--"],
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -201,7 +204,9 @@ def _serialize_regression_item(item: Any) -> dict[str, Any]:
     return {
         "fingerprint": fingerprint,
         "id": str(raw_id) if raw_id is not None else None,
-        "title": str(get_field(item, "title", "") or get_field(item, "vulnerability_type", "") or ""),
+        "title": str(
+            get_field(item, "title", "") or get_field(item, "vulnerability_type", "") or ""
+        ),
         "vulnerability_type": (
             str(get_field(item, "vulnerability_type", "") or get_field(item, "category", ""))
             or None
@@ -256,9 +261,7 @@ def compare_task_findings_regression(
     """Compare baseline and target findings and classify new/fixed/persisted/reopened."""
     base_map = _index_by_fingerprint(base_findings)
     target_map = _index_by_fingerprint(target_findings)
-    prior_fixed = {
-        str(fp).strip() for fp in (prior_fixed_fingerprints or ()) if str(fp).strip()
-    }
+    prior_fixed = {str(fp).strip() for fp in (prior_fixed_fingerprints or ()) if str(fp).strip()}
 
     cone_files: set[str] | None = None
     if isinstance(impact_cone, Mapping):

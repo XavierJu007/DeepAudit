@@ -27,7 +27,8 @@ from app.services.git_ssh_service import (
     run_git_remote,
 )
 from app.utils.async_utils import prepare_in_thread
-from app.utils.git_transport import git_http_client, gitblit_http_remote, validate_git_url
+from app.utils.git_transport import git_http_client, gitblit_http_remote
+from app.utils.git_transport import validate_git_url as validate_git_url
 from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import basic_auth_header, bitbucket_git_credentials, parse_repository_url
 
@@ -155,9 +156,12 @@ def resolve_git_commit_sha(root: Path) -> str | None:
     """Return the full HEAD commit SHA when root contains git metadata, else None."""
     if not (root / ".git").exists():
         return None
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), *_HARDENED_GIT_FLAGS, "rev-parse", "--verify", "HEAD"],
+            [git_bin, "-C", str(root), *_HARDENED_GIT_FLAGS, "rev-parse", "--verify", "HEAD"],
             check=False,
             capture_output=True,
             text=True,
@@ -186,8 +190,11 @@ def resolve_git_diff_scope(root: Path, diff_base: str) -> DiffScope:
         )
 
     def _run_git(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        git_bin = shutil.which("git")
+        if git_bin is None:
+            raise FileNotFoundError("git executable not found")
         return subprocess.run(
-            ["git", "-C", str(root), *_HARDENED_GIT_FLAGS, *args],
+            [git_bin, "-C", str(root), *_HARDENED_GIT_FLAGS, *args],
             check=False,
             capture_output=True,
             text=True,
@@ -367,11 +374,24 @@ def _extract_workspace(
     return digest.hexdigest() if with_fingerprint else None
 
 
+def _extract_workspace_path(
+    zip_path: str,
+    destination: str,
+    *,
+    cancel_check: Callable[[], bool],
+) -> str | None:
+    with open(zip_path, "rb") as archive:
+        return _extract_workspace(archive, destination, False, cancel_check=cancel_check)
+
+
 def workspace_fingerprint(root: Path) -> str:
     """Identify a checkout, or the contents of a directory supplied by a custom loader."""
     if (root / ".git").exists():
+        git_bin = shutil.which("git")
+        if git_bin is None:
+            raise FileNotFoundError("git executable not found")
         head = subprocess.run(
-            ["git", "-C", str(root), *_HARDENED_GIT_FLAGS, "rev-parse", "--verify", "HEAD"],
+            [git_bin, "-C", str(root), *_HARDENED_GIT_FLAGS, "rev-parse", "--verify", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
@@ -415,7 +435,7 @@ async def load_project_workspace(
     gitblit_token: str | None = None,
     ssh_private_key: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
-    git_clone_fn: Callable[..., subprocess.CompletedProcess] = run_git_clone,
+    git_clone_fn: Callable[..., subprocess.CompletedProcess[str]] = run_git_clone,
     with_fingerprint: bool = False,
     workspace_id: str | None = None,
 ) -> str | tuple[str, str]:
@@ -548,20 +568,25 @@ async def load_project_workspace(
                                 last_error = f"HTTP {resp.status_code}"
                                 continue
                             received = 0
-                            with open(zip_temp_path, "wb") as target:
+                            target = await asyncio.to_thread(open, zip_temp_path, "wb")
+                            try:
                                 async for chunk in resp.aiter_bytes(64 * 1024):
                                     received += len(chunk)
                                     if received > MAX_ARCHIVE_BYTES:
                                         raise ArchiveError("仓库压缩包超过 500 MB 上限")
-                                    target.write(chunk)
+                                    await asyncio.to_thread(target.write, chunk)
+                            finally:
+                                await asyncio.to_thread(target.close)
                         finally:
                             await resp.aclose()
 
                     check_cancelled()
-                    with open(zip_temp_path, "rb") as archive:
-                        await prepare_in_thread(
-                            _extract_workspace, archive, base_path, False, cancel_check=cancel_check
-                        )
+                    await prepare_in_thread(
+                        _extract_workspace_path,
+                        zip_temp_path,
+                        base_path,
+                        cancel_check=cancel_check,
+                    )
                     download_success = True
                     break
                 except (ArchiveError, asyncio.CancelledError):

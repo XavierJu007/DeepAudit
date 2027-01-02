@@ -119,11 +119,7 @@ def _is_deterministic_origin(raw: Any) -> bool:
     origin = raw.strip().lower()
     if not origin or "llm" in origin or "unverified" in origin:
         return False
-    return (
-        "deterministic" in origin
-        or "ast" in origin
-        or origin in _DETERMINISTIC_ORIGIN_TOKENS
-    )
+    return "deterministic" in origin or "ast" in origin or origin in _DETERMINISTIC_ORIGIN_TOKENS
 
 
 def _has_deterministic_phase0_grounding(finding: Mapping[str, Any]) -> bool:
@@ -206,11 +202,7 @@ def effective_finding_domain(
 ) -> str:
     """Resolve a finding's effective issue domain without guessing over explicit values."""
     raw_issue = finding.get("issue_domain")
-    normalized_issue = (
-        normalize_audit_domain(raw_issue, "")  # type: ignore[arg-type]
-        if raw_issue is not None
-        else ""
-    )
+    normalized_issue = normalize_audit_domain(raw_issue, "all") if raw_issue is not None else ""
     if normalized_issue in _EXPLICIT_DOMAINS:
         return normalized_issue
     normalized_audit = normalize_audit_domain(audit_domain, "security")

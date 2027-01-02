@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -77,7 +77,12 @@ _EXTRA_LANGUAGE_BY_SUFFIX: dict[str, str] = {
     ".env": "dotenv",
 }
 _VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info"})
-_VALID_EVIDENCE_ROLES = frozenset({"source", "propagator", "sanitizer_bypass", "sink"})
+_EVIDENCE_ROLE_MAP: dict[str, Literal["source", "propagator", "sanitizer_bypass", "sink"]] = {
+    "source": "source",
+    "propagator": "propagator",
+    "sanitizer_bypass": "sanitizer_bypass",
+    "sink": "sink",
+}
 
 
 class CopilotUnavailableError(RuntimeError):
@@ -530,7 +535,9 @@ def _clip_tool_text(text: str, limit: int) -> str:
     return text[: limit - 16].rstrip() + "\n... [truncated]"
 
 
-def _serialize_tool_output(tool_out: dict[str, Any], max_chars: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
+def _serialize_tool_output(
+    tool_out: dict[str, Any], max_chars: int = _MAX_TOOL_OUTPUT_CHARS
+) -> str:
     """Serialize tool output within ``max_chars`` while keeping valid JSON and intact fences."""
     encoded = json.dumps(tool_out, ensure_ascii=False)
     if len(encoded) <= max_chars:
@@ -585,7 +592,9 @@ def _serialize_tool_output(tool_out: dict[str, Any], max_chars: int = _MAX_TOOL_
         if len(encoded) <= max_chars:
             return encoded
 
-    return json.dumps({"error": "Tool output exceeded budget", "truncated": True}, ensure_ascii=False)
+    return json.dumps(
+        {"error": "Tool output exceeded budget", "truncated": True}, ensure_ascii=False
+    )
 
 
 async def _handle_propose_finding(
@@ -614,9 +623,8 @@ async def _handle_propose_finding(
                 None,
                 f"Rejected: {err[0]}",
             )
-        role = str(item.get("role") or "sink").strip().lower()
-        if role not in _VALID_EVIDENCE_ROLES:
-            role = "sink"
+        role_raw = str(item.get("role") or "sink").strip().lower()
+        role = _EVIDENCE_ROLE_MAP.get(role_raw, "sink")
         try:
             line_start = int(item.get("line_start") or 0)
             line_end = int(item.get("line_end") or line_start)
@@ -624,7 +632,7 @@ async def _handle_propose_finding(
             steps.append(
                 EvidenceStep(
                     step=step_num,
-                    role=role,  # type: ignore[arg-type]
+                    role=role,
                     file_path=str(item.get("file_path") or "").strip(),
                     line_start=line_start,
                     line_end=line_end,
@@ -980,8 +988,13 @@ async def ask_copilot(
             if not symbol_name:
                 return {"error": "symbol_name is required"}, "Missing symbol_name"
             rel_file = str(args.get("file_path") or "").strip() or None
-            direction = str(args.get("direction") or "both")
-            if direction not in {"incoming", "outgoing", "both"}:
+            raw_direction = str(args.get("direction") or "both")
+            direction: Literal["incoming", "outgoing", "both"]
+            if raw_direction == "incoming":
+                direction = "incoming"
+            elif raw_direction == "outgoing":
+                direction = "outgoing"
+            else:
                 direction = "both"
             try:
                 raw_hops = args.get("max_hops")
@@ -996,7 +1009,7 @@ async def ask_copilot(
                 return graph.trace_symbol(
                     symbol_name,
                     rel_file,
-                    direction=direction,  # type: ignore[arg-type]
+                    direction=direction,
                     max_hops=max_hops,
                     max_nodes=40,
                 )

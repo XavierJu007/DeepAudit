@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import aclosing
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 from pydantic import BaseModel, Field
@@ -68,7 +68,6 @@ def _extract_salient_tokens(text: str) -> list[str]:
     return list(dict.fromkeys(tokens))
 
 
-
 def _response_search_haystack(step: dict[str, Any]) -> tuple[str, str]:
     """Return (body_text, header_text) for deterministic corroboration checks."""
     body = str(step.get("body_preview") or "")
@@ -86,7 +85,6 @@ def _response_search_haystack(step: dict[str, Any]) -> tuple[str, str]:
         for sc in set_cookies:
             header_parts.append(f"Set-Cookie: {sc}")
     return body, "\n".join(header_parts)
-
 
 
 def validate_live_repro_verdict(
@@ -247,7 +245,6 @@ def validate_live_repro_verdict(
     )
 
 
-
 class BlindReproResult(BaseModel):
     """Structured result of zero-source blind live reproduction for one finding."""
 
@@ -287,7 +284,6 @@ class BlindReproResult(BaseModel):
             }
         )
         return redact_blind_repro_payload(data) or data
-
 
 
 def build_direct_pass_repro_result(
@@ -376,9 +372,9 @@ def build_direct_pass_repro_result(
                 if isinstance(step.get("headers"), Mapping)
                 else {},
                 "set_cookies": list(step.get("set_cookies") or []),
-                "body_preview": str(
-                    step.get("body_preview") or step.get("response_snippet") or ""
-                )[:_MAX_BODY_PREVIEW_CHARS],
+                "body_preview": str(step.get("body_preview") or step.get("response_snippet") or "")[
+                    :_MAX_BODY_PREVIEW_CHARS
+                ],
                 "duration_ms": int(step.get("duration_ms") or 0),
                 "error": step.get("error"),
             }
@@ -441,7 +437,6 @@ def build_direct_pass_repro_result(
     )
 
 
-
 def resolve_blind_repro_transition(
     previous_tier: str | None,
     previous_status: str | None,
@@ -481,7 +476,6 @@ def resolve_blind_repro_transition(
     return prev_tier, None, prev_finding_status, bool(previous_is_verified)
 
 
-
 def apply_blind_repro_to_candidate(cand: CandidateFinding, result: BlindReproResult) -> None:
     """Apply a BlindReproResult onto an in-memory CandidateFinding in place."""
     prev_tier = cand.verification_tier
@@ -502,19 +496,18 @@ def apply_blind_repro_to_candidate(cand: CandidateFinding, result: BlindReproRes
         cand.expected_observation = result.enriched_expected_observation
 
     if result.verdict == "live_reproduced":
-        cand.verification_tier = VerificationTier.TIER_A_LIVE_VERIFIED  # type: ignore[assignment]
+        cand.verification_tier = "tier_a_live_verified"
         cand.verification_status = "live_confirmed"
         if result.evidence_summary:
             cand.poc_output = result.evidence_summary
     elif result.verdict == "unreproducible_likely_fp":
-        cand.verification_tier = VerificationTier.UNREPRODUCIBLE  # type: ignore[assignment]
+        cand.verification_tier = "unreproducible"
         cand.verification_status = "unreproducible"
     elif result.verdict == "report_incomplete":
         cand.verification_status = "report_incomplete"
     # env_error / skipped preserve verification_tier and verification_status.
 
     cand.blind_repro = result.to_public_dict()
-
 
 
 def apply_blind_repro_to_finding_row(finding: Any, result: BlindReproResult) -> None:
@@ -575,7 +568,6 @@ def apply_blind_repro_to_finding_row(finding: Any, result: BlindReproResult) -> 
     finding.verification_result = vr
 
 
-
 def _resolve_confined_file(project_root: Path, raw_path: str) -> tuple[str, Path] | None:
     text = str(raw_path or "").strip().replace("\\", "/")
     if not text or any(ch in text for ch in ("\x00", "\r", "\n")):
@@ -614,7 +606,6 @@ def _resolve_confined_file(project_root: Path, raw_path: str) -> tuple[str, Path
     return norm, resolved
 
 
-
 def _is_auth_or_route_config(filename: str) -> bool:
     low = filename.lower()
     if low in _IGNORED_UNTRUSTED_INFRA:
@@ -635,7 +626,6 @@ def _is_auth_or_route_config(filename: str) -> bool:
     ):
         return True
     return False
-
 
 
 def _collect_enrichment_files(
@@ -710,13 +700,10 @@ def _collect_enrichment_files(
     return contents
 
 
-
 _PERMANENT_LLM_STATUS_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404, 422})
 
 
-
 _TRANSIENT_LLM_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
-
 
 
 _PERMANENT_LLM_ERROR_RE = re.compile(
@@ -726,7 +713,6 @@ _PERMANENT_LLM_ERROR_RE = re.compile(
     r"|permission[_ ]denied|permissiondeniederror",
     re.IGNORECASE,
 )
-
 
 
 _TRANSIENT_LLM_ERROR_RE = re.compile(
@@ -741,13 +727,13 @@ _TRANSIENT_LLM_ERROR_RE = re.compile(
 )
 
 
-
 def _extract_llm_error_status(exc: BaseException) -> int | None:
     status_code = getattr(exc, "status_code", None)
     if status_code is None:
         status_code = getattr(getattr(exc, "response", None), "status_code", None)
-    return status_code if isinstance(status_code, int) and not isinstance(status_code, bool) else None
-
+    return (
+        status_code if isinstance(status_code, int) and not isinstance(status_code, bool) else None
+    )
 
 
 def _is_transient_blind_llm_error(exc: BaseException) -> bool:
@@ -799,7 +785,6 @@ def _is_transient_blind_llm_error(exc: BaseException) -> bool:
     return False
 
 
-
 async def _call_llm_prefer_stream(llm_service: Any, kwargs: dict[str, Any]) -> Any:
     stream_fn = getattr(llm_service, "chat_completion_stream", None)
     if not callable(stream_fn):
@@ -826,7 +811,7 @@ async def _call_llm_prefer_stream(llm_service: Any, kwargs: dict[str, Any]) -> A
                     status_code=chunk.get("status_code"),
                     api_response=chunk.get("api_response") or chunk.get("error"),
                 )
-                err.error_type = chunk.get("error_type")  # type: ignore[attr-defined]
+                cast(Any, err).error_type = chunk.get("error_type")
                 raise err
     raise LLMError("Empty completion stream")
 
@@ -893,7 +878,6 @@ async def _invoke_llm_with_retry(
             attempt += 1
 
 
-
 async def _chat_completion_with_retry(
     llm_service: Any,
     *,
@@ -939,7 +923,6 @@ async def _chat_completion_with_retry(
             max_attempts=max_attempts,
             base_delay=base_delay,
         )
-
 
 
 async def enrich_finding_report_for_repro(
@@ -1034,4 +1017,3 @@ async def enrich_finding_report_for_repro(
         if pre:
             enriched["attack_preconditions"] = pre
     return enriched
-

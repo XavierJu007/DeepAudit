@@ -212,7 +212,7 @@ def _norm_rel(raw: str | Path) -> str:
 def _default_path_str(item: object) -> str:
     if isinstance(item, tuple) and item:
         return _norm_rel(item[0])
-    return _norm_rel(item)  # type: ignore[arg-type]
+    return _norm_rel(str(item))
 
 
 def _path_risk_score(

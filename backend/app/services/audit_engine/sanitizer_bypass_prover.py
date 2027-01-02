@@ -15,6 +15,7 @@ import subprocess as subprocess
 import sys as sys
 import tempfile as tempfile
 import unicodedata as unicodedata
+import urllib as urllib
 from dataclasses import dataclass as dataclass
 from pathlib import Path as Path
 from typing import Any as Any
@@ -51,7 +52,6 @@ from .sanitizer_prover_pkg.concrete_sandbox import (
     _strip_single_quoted_posix as _strip_single_quoted_posix,
 )
 from .sanitizer_prover_pkg.concrete_sandbox import _strip_sql_comments as _strip_sql_comments
-from .sanitizer_prover_pkg.concrete_sandbox import urllib as urllib
 from .sanitizer_prover_pkg.models import _CONCRETE_TIMEOUT_SEC as _CONCRETE_TIMEOUT_SEC
 from .sanitizer_prover_pkg.models import _HOST_PATH_RE as _HOST_PATH_RE
 from .sanitizer_prover_pkg.models import _MAX_FIELD_CHARS as _MAX_FIELD_CHARS
