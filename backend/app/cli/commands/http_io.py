@@ -244,8 +244,6 @@ def _attach_patch_verification(
         return findings
     enriched: list[dict[str, Any]] = []
     for item in findings:
-        if not isinstance(item, dict):
-            continue
         raw_meta = item.get("finding_metadata")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         if not isinstance(item.get("patch_verification"), dict) and not isinstance(

@@ -737,7 +737,7 @@ def deserialize_live_verification_from_storage(
 
 
 def sanitize_live_verification_for_response(
-    raw: dict[str, Any] | LiveVerificationConfig | None,
+    raw: object,
 ) -> dict[str, Any] | None:
     """Return a response-safe live_verification dict with all credentials stripped."""
     if raw is None:

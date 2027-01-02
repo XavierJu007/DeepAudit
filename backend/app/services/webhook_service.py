@@ -92,7 +92,7 @@ def mask_webhook_credential(encrypted_value: str | None) -> str | None:
 
 
 def parse_pr_webhook_payload(
-    provider: str, event_header: str | None, payload: dict[str, Any]
+    provider: str, event_header: str | None, payload: object
 ) -> ParsedPREvent | None:
     """Extract normalized PR/MR details for supported GitHub and GitLab webhook events."""
     normalized_provider = (provider or "").strip().lower()

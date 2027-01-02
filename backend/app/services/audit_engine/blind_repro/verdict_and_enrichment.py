@@ -484,7 +484,7 @@ def resolve_blind_repro_transition(
 
 def apply_blind_repro_to_candidate(cand: CandidateFinding, result: BlindReproResult) -> None:
     """Apply a BlindReproResult onto an in-memory CandidateFinding in place."""
-    prev_tier = cand.verification_tier or VerificationTier.UNVERIFIED
+    prev_tier = cand.verification_tier
     next_tier, next_v_status, _finding_status, _is_verified = resolve_blind_repro_transition(
         prev_tier,
         None,

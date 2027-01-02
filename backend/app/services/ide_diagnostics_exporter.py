@@ -571,7 +571,7 @@ def export_ide_diagnostics(
     source_name: str = "ShadowLens",
 ) -> dict[str, Any]:
     """Export findings as redacted LSP Diagnostics/CodeActions or VS Code problem matcher entries."""
-    fmt = str(format or "").strip().lower()
+    fmt = str(format).strip().lower()
     if fmt == "lsp":
         return _export_lsp(findings, task_id=task_id, source_name=source_name)
     if fmt == "vscode_matcher":

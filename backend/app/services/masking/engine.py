@@ -293,15 +293,15 @@ def _mask_json_value(
 
 
 def _mask_tool_calls(
-    tool_calls: list[dict[str, Any]],
+    tool_calls: list[Any],
     policy: MaskingPolicy,
     scope: MaskingScope,
     *,
     forced_secrets: bool,
     forced_pii: bool,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[Any], int]:
     total = 0
-    out_calls: list[dict[str, Any]] = []
+    out_calls: list[Any] = []
     for tc in tool_calls:
         if not isinstance(tc, dict):
             out_calls.append(tc)

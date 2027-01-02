@@ -49,7 +49,9 @@ def _strip_diff_prefix(raw_path: str) -> str:
     return cleaned
 
 
-def unified_diff_to_suggestion(fix_diff: str, target_file: str) -> tuple[int, int, str] | None:
+def unified_diff_to_suggestion(
+    fix_diff: str | None, target_file: str | None
+) -> tuple[int, int, str] | None:
     """Parse a single-file, single-hunk unified diff into (start_line, end_line, replacement).
 
     Returns None for multi-file diffs, multi-hunk diffs, file creation/deletion,
