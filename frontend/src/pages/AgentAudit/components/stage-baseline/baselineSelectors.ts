@@ -17,21 +17,21 @@ import {
   asDependencyCves,
   asObjectRecord,
   asPoisoningAlerts,
+  type BusinessLogicAnomalyLike,
+  type DependencyCveLike,
   dirOfPath,
   looksLikeSourceFilePath,
   normalizeReachability,
-  REACHABILITY_RANK,
-  readSummaryCount,
-  SEVERITY_RANK,
-  type BusinessLogicAnomalyLike,
-  type DependencyCveLike,
   type PoisoningAlertLike,
+  REACHABILITY_RANK,
   type ReconModelLike,
   type ReconOfflineHitLike,
   type ReconSummaryLike,
+  readSummaryCount,
   type ScanBreakdownDangerousOp,
   type ScanBreakdownEntryDir,
   type ScanBreakdownSignalRule,
+  SEVERITY_RANK,
 } from "./helpers";
 
 export interface ScaSummaryMetrics {
@@ -39,6 +39,151 @@ export interface ScaSummaryMetrics {
   importedOnly: number;
   unreachable: number;
   total: number;
+}
+
+export interface QualityPerfBaselineSummary {
+  nPlusOneCount: number;
+  blockingAsyncCount: number;
+  sqlOrmCount: number;
+  redosCount: number;
+  quadraticCount: number;
+  performanceTotal: number;
+  performanceHotspotFiles: number;
+  cloneClusterCount: number;
+  circularDependencyCount: number;
+  architectureSmellCount: number;
+  maxCyclomaticComplexity: number;
+  maxCognitiveComplexity: number;
+  qualityTotal: number;
+  qualityHotspotFiles: number;
+  hasPerformanceData: boolean;
+  hasQualityData: boolean;
+}
+
+const SQL_ORM_CATEGORY_KEYS = new Set([
+  "sql_orm",
+  "sql_performance",
+  "sql_antipattern",
+  "unbounded_query",
+]);
+
+const ARCHITECTURE_SMELL_CATEGORY_KEYS = new Set([
+  "architecture_smell",
+  "architecture",
+  "layer_inversion",
+  "god_module",
+  "missing_timeout",
+  "silent_exception",
+]);
+
+function readNonNegativeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
+}
+
+function readCategorySum(
+  byCategory: Record<string, unknown> | null,
+  keys: ReadonlySet<string>,
+): number {
+  if (!byCategory) return 0;
+  let total = 0;
+  for (const [key, value] of Object.entries(byCategory)) {
+    if (!keys.has(key.trim().toLowerCase())) continue;
+    total += readNonNegativeInt(value) ?? 0;
+  }
+  return total;
+}
+
+function readHotspotMeta(
+  attackSurfaceSummary: AgentTask["attack_surface_summary"],
+  repoStats: AgentTask["repo_stats"],
+  key: "quality_hotspots" | "performance_hotspots",
+) {
+  const repoRecon = asObjectRecord(repoStats?.recon_model);
+  const summaryRecon = asObjectRecord(attackSurfaceSummary?.recon_model);
+  const raw =
+    asObjectRecord(repoStats?.[key]) ??
+    asObjectRecord(repoRecon?.[key]) ??
+    asObjectRecord(attackSurfaceSummary?.[key]) ??
+    asObjectRecord(summaryRecon?.[key]);
+  const summary = asObjectRecord(raw?.metrics_summary);
+  const files = Object.values(asObjectRecord(raw?.hotspots) ?? {}).filter(
+    (score) => readNonNegativeInt(score) !== null,
+  ).length;
+  return { summary, categories: asObjectRecord(summary?.by_category), files };
+}
+
+export function deriveQualityPerfBaseline(
+  attackSurfaceSummary: AgentTask["attack_surface_summary"],
+  repoStats: AgentTask["repo_stats"],
+  auditDomain?: string | null,
+): QualityPerfBaselineSummary | null {
+  if (auditDomain?.trim().toLowerCase() === "security") return null;
+  const perf = readHotspotMeta(attackSurfaceSummary, repoStats, "performance_hotspots");
+  const qual = readHotspotMeta(attackSurfaceSummary, repoStats, "quality_hotspots");
+
+  const nPlusOneCount = readNonNegativeInt(perf.summary?.n_plus_one_count) ?? 0;
+  const blockingAsyncCount = readNonNegativeInt(perf.summary?.blocking_async_count) ?? 0;
+  const sqlOrmCount =
+    readNonNegativeInt(perf.summary?.sql_orm_count) ??
+    readCategorySum(perf.categories, SQL_ORM_CATEGORY_KEYS);
+  const redosCount = readNonNegativeInt(perf.summary?.redos_count) ?? 0;
+  const quadraticCount = readNonNegativeInt(perf.summary?.quadratic_count) ?? 0;
+  const performanceTotal = readNonNegativeInt(perf.summary?.total_findings) ?? 0;
+
+  const cloneClusterCount = readNonNegativeInt(qual.summary?.clone_cluster_count) ?? 0;
+  const circularDependencyCount =
+    readNonNegativeInt(qual.summary?.circular_dependency_count) ?? 0;
+  const architectureSmellCount =
+    readNonNegativeInt(qual.summary?.architecture_smell_count) ??
+    readCategorySum(qual.categories, ARCHITECTURE_SMELL_CATEGORY_KEYS);
+  const maxCyclomaticComplexity =
+    readNonNegativeInt(qual.summary?.max_cyclomatic_complexity) ?? 0;
+  const maxCognitiveComplexity =
+    readNonNegativeInt(qual.summary?.max_cognitive_complexity) ?? 0;
+  const qualityTotal = readNonNegativeInt(qual.summary?.total_findings) ?? 0;
+
+  const hasPerformanceData = [
+    nPlusOneCount,
+    blockingAsyncCount,
+    sqlOrmCount,
+    redosCount,
+    quadraticCount,
+    performanceTotal,
+    perf.files,
+  ].some((n) => n > 0);
+
+  const hasQualityData = [
+    cloneClusterCount,
+    circularDependencyCount,
+    architectureSmellCount,
+    maxCyclomaticComplexity,
+    maxCognitiveComplexity,
+    qualityTotal,
+    qual.files,
+  ].some((n) => n > 0);
+
+  if (!hasPerformanceData && !hasQualityData) return null;
+
+  return {
+    nPlusOneCount,
+    blockingAsyncCount,
+    sqlOrmCount,
+    redosCount,
+    quadraticCount,
+    performanceTotal,
+    performanceHotspotFiles: perf.files,
+    cloneClusterCount,
+    circularDependencyCount,
+    architectureSmellCount,
+    maxCyclomaticComplexity,
+    maxCognitiveComplexity,
+    qualityTotal,
+    qualityHotspotFiles: qual.files,
+    hasPerformanceData,
+    hasQualityData,
+  };
 }
 
 function readBaselinePanelRecord(

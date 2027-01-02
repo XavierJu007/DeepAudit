@@ -1,7 +1,16 @@
-import { useTranslation } from "react-i18next";
 import { ArrowUpRight } from "lucide-react";
+import { Fragment } from "react";
+import { useTranslation } from "react-i18next";
 import type { ProjectCodeStats, ProjectCodeStatsLanguage } from "@/shared/api/projects";
 import { cn } from "@/shared/utils/utils";
+import type { QualityPerfBaselineSummary } from "./baselineSelectors";
+
+interface BaselineMetricChip {
+  key: string;
+  label: string;
+  toneClass: string;
+  dotClass?: string;
+}
 
 export interface BaselineSummarySectionProps {
   isBaselineRunning: boolean;
@@ -18,6 +27,7 @@ export interface BaselineSummarySectionProps {
   multiHopChainsCount: number;
   codeStats: ProjectCodeStats | null;
   topCodeLanguages: ProjectCodeStatsLanguage[];
+  qualityPerfMetrics?: QualityPerfBaselineSummary | null;
 }
 
 export function BaselineSummarySection({
@@ -35,8 +45,167 @@ export function BaselineSummarySection({
   multiHopChainsCount,
   codeStats,
   topCodeLanguages,
+  qualityPerfMetrics = null,
 }: BaselineSummarySectionProps) {
   const { t: translate } = useTranslation();
+
+  const perfItems: BaselineMetricChip[] = [];
+  if (qualityPerfMetrics?.hasPerformanceData) {
+    if (qualityPerfMetrics.nPlusOneCount > 0) {
+      perfItems.push({
+        key: "n_plus_one",
+        label: translate("agent:hotspotNPlusOne", {
+          value: qualityPerfMetrics.nPlusOneCount,
+          defaultValue: "N+1 {{value}}",
+        }),
+        toneClass: "text-severity-high",
+        dotClass: "bg-severity-high",
+      });
+    }
+    if (qualityPerfMetrics.blockingAsyncCount > 0) {
+      perfItems.push({
+        key: "blocking_async",
+        label: translate("agent:hotspotBlockingAsync", {
+          value: qualityPerfMetrics.blockingAsyncCount,
+          defaultValue: "异步阻塞 {{value}}",
+        }),
+        toneClass: "text-severity-high",
+        dotClass: "bg-severity-high",
+      });
+    }
+    if (qualityPerfMetrics.sqlOrmCount > 0) {
+      perfItems.push({
+        key: "sql_orm",
+        label: translate("agent:stageBaselineMetricSqlOrm", {
+          value: qualityPerfMetrics.sqlOrmCount,
+          defaultValue: "SQL/ORM {{value}}",
+        }),
+        toneClass: "text-severity-medium",
+        dotClass: "bg-severity-medium",
+      });
+    }
+    if (qualityPerfMetrics.redosCount > 0) {
+      perfItems.push({
+        key: "redos",
+        label: translate("agent:hotspotRedos", {
+          value: qualityPerfMetrics.redosCount,
+          defaultValue: "ReDoS {{value}}",
+        }),
+        toneClass: "text-muted-foreground",
+        dotClass: "bg-severity-medium",
+      });
+    }
+    if (qualityPerfMetrics.quadraticCount > 0) {
+      perfItems.push({
+        key: "quadratic",
+        label: translate("agent:hotspotQuadratic", {
+          value: qualityPerfMetrics.quadraticCount,
+          defaultValue: "O(N²) {{value}}",
+        }),
+        toneClass: "text-muted-foreground",
+        dotClass: "bg-severity-low",
+      });
+    }
+    if (perfItems.length === 0) {
+      if (qualityPerfMetrics.performanceTotal > 0) {
+        perfItems.push({
+          key: "perf_total",
+          label: translate("agent:hotspotTotalFindings", {
+            value: qualityPerfMetrics.performanceTotal,
+            defaultValue: "{{value}} 项热点",
+          }),
+          toneClass: "text-foreground",
+        });
+      } else if (qualityPerfMetrics.performanceHotspotFiles > 0) {
+        perfItems.push({
+          key: "perf_files",
+          label: translate("agent:stageBaselineHotspotFiles", {
+            value: qualityPerfMetrics.performanceHotspotFiles,
+            defaultValue: "{{value}} 个热点文件",
+          }),
+          toneClass: "text-muted-foreground",
+        });
+      }
+    }
+  }
+
+  const qualityItems: BaselineMetricChip[] = [];
+  if (qualityPerfMetrics?.hasQualityData) {
+    if (qualityPerfMetrics.cloneClusterCount > 0) {
+      qualityItems.push({
+        key: "clones",
+        label: translate("agent:hotspotClones", {
+          value: qualityPerfMetrics.cloneClusterCount,
+          defaultValue: "克隆簇 {{value}}",
+        }),
+        toneClass: "text-primary",
+        dotClass: "bg-primary",
+      });
+    }
+    if (qualityPerfMetrics.circularDependencyCount > 0) {
+      qualityItems.push({
+        key: "cycles",
+        label: translate("agent:hotspotCycles", {
+          value: qualityPerfMetrics.circularDependencyCount,
+          defaultValue: "循环依赖 {{value}}",
+        }),
+        toneClass: "text-severity-high",
+        dotClass: "bg-severity-high",
+      });
+    }
+    if (qualityPerfMetrics.architectureSmellCount > 0) {
+      qualityItems.push({
+        key: "architecture_smells",
+        label: translate("agent:stageBaselineMetricArchSmells", {
+          value: qualityPerfMetrics.architectureSmellCount,
+          defaultValue: "架构异味 {{value}}",
+        }),
+        toneClass: "text-severity-medium",
+        dotClass: "bg-severity-medium",
+      });
+    }
+    if (qualityPerfMetrics.maxCyclomaticComplexity > 0) {
+      qualityItems.push({
+        key: "max_cc",
+        label: translate("agent:hotspotMaxCc", {
+          value: qualityPerfMetrics.maxCyclomaticComplexity,
+          defaultValue: "最大 CC {{value}}",
+        }),
+        toneClass: "text-muted-foreground",
+      });
+    }
+    if (qualityPerfMetrics.maxCognitiveComplexity > 0) {
+      qualityItems.push({
+        key: "max_cog",
+        label: translate("agent:hotspotMaxCog", {
+          value: qualityPerfMetrics.maxCognitiveComplexity,
+          defaultValue: "最大认知 {{value}}",
+        }),
+        toneClass: "text-muted-foreground",
+      });
+    }
+    if (qualityItems.length === 0) {
+      if (qualityPerfMetrics.qualityTotal > 0) {
+        qualityItems.push({
+          key: "quality_total",
+          label: translate("agent:hotspotTotalFindings", {
+            value: qualityPerfMetrics.qualityTotal,
+            defaultValue: "{{value}} 项热点",
+          }),
+          toneClass: "text-foreground",
+        });
+      } else if (qualityPerfMetrics.qualityHotspotFiles > 0) {
+        qualityItems.push({
+          key: "quality_files",
+          label: translate("agent:stageBaselineHotspotFiles", {
+            value: qualityPerfMetrics.qualityHotspotFiles,
+            defaultValue: "{{value}} 个热点文件",
+          }),
+          toneClass: "text-muted-foreground",
+        });
+      }
+    }
+  }
 
   return (
     <>
@@ -191,6 +360,86 @@ export function BaselineSummarySection({
                   <span className="text-foreground/90">{item.language}</span>{" "}
                   {item.percentage.toFixed(1)}%
                 </span>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+      {/* Quality & Performance baseline hairline strip (hidden on security-only audits) */}
+      {(perfItems.length > 0 || qualityItems.length > 0) && (
+        <section
+          data-quality-perf-strip=""
+          aria-label={translate("agent:stageBaselineQualityPerfTitle", {
+            defaultValue: "质量与性能基线",
+          })}
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/50 pb-3.5 text-xs"
+        >
+          {perfItems.length > 0 && (
+            <div
+              data-qp-group="performance"
+              className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono tabular-nums"
+            >
+              <span className="font-sans font-medium text-muted-foreground">
+                {translate("agent:stageBaselinePerfLabel", { defaultValue: "性能" })}
+              </span>
+              {perfItems.map((item, idx) => (
+                <Fragment key={item.key}>
+                  {idx > 0 && (
+                    <span aria-hidden="true" className="text-border-strong">
+                      ·
+                    </span>
+                  )}
+                  <span
+                    data-qp-metric={item.key}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 whitespace-nowrap",
+                      item.toneClass,
+                    )}
+                  >
+                    {item.dotClass && (
+                      <span
+                        aria-hidden="true"
+                        className={cn("size-1.5 shrink-0 rounded-full", item.dotClass)}
+                      />
+                    )}
+                    {item.label}
+                  </span>
+                </Fragment>
+              ))}
+            </div>
+          )}
+
+          {qualityItems.length > 0 && (
+            <div
+              data-qp-group="quality"
+              className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono tabular-nums"
+            >
+              <span className="font-sans font-medium text-muted-foreground">
+                {translate("agent:stageBaselineQualityLabel", { defaultValue: "质量" })}
+              </span>
+              {qualityItems.map((item, idx) => (
+                <Fragment key={item.key}>
+                  {idx > 0 && (
+                    <span aria-hidden="true" className="text-border-strong">
+                      ·
+                    </span>
+                  )}
+                  <span
+                    data-qp-metric={item.key}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 whitespace-nowrap",
+                      item.toneClass,
+                    )}
+                  >
+                    {item.dotClass && (
+                      <span
+                        aria-hidden="true"
+                        className={cn("size-1.5 shrink-0 rounded-full", item.dotClass)}
+                      />
+                    )}
+                    {item.label}
+                  </span>
+                </Fragment>
               ))}
             </div>
           )}
