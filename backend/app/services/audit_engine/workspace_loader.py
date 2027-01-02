@@ -68,8 +68,17 @@ _UNSAFE_GIT_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 _UNSAFE_LOCAL_CONFIG_KEY_RE = re.compile(
-    r"^(?:url\..*\.(?:insteadof|pushinsteadof)|http\..*\.proxy|http\.proxy|"
-    r"http\..*\.followredirects|remote\.origin\.(?:proxy|vcs|uploadpack|receivepack))$"
+    r"^(?:"
+    r"include\.path"
+    r"|includeif\..+"
+    r"|core\.(?:gitproxy|fsmonitor|sshcommand|askpass|hookspath)"
+    r"|credential(?:\..+)?\.helper"
+    r"|diff\.external"
+    r"|diff\..+\.(?:command|textconv)"
+    r"|url\..*\.(?:insteadof|pushinsteadof)"
+    r"|http\.(?:.*\.)?(?:proxy|followredirects)"
+    r"|remote\..*\.(?:proxy|vcs|uploadpack|receivepack)"
+    r")$"
 )
 
 
@@ -80,6 +89,7 @@ def _isolated_git_env(*, allow_protocols: str | None = "") -> dict[str, str]:
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_PROXY_COMMAND"] = ""
     if allow_protocols is not None:
         env["GIT_ALLOW_PROTOCOL"] = allow_protocols
     return env
@@ -188,7 +198,7 @@ def resolve_git_diff_scope(root: Path, diff_base: str) -> DiffScope:
                 refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
             else:
                 refspec = base
-            cfg_proc = _run_git(["config", "--local", "-z", "--list"], timeout=10)
+            cfg_proc = _run_git(["config", "--local", "--includes", "-z", "--list"], timeout=10)
             origin_url = ""
             unsafe_transport = cfg_proc.returncode != 0
             if cfg_proc.returncode == 0:

@@ -81,10 +81,17 @@ def test_resolve_git_diff_scope_blocks_dotgit_config_code_execution(tmp_path: Pa
     marker = tmp_path / "PWNED_MARKER"
 
     (repo / ".gitattributes").write_text("*.py diff=evil\n", encoding="utf-8")
+    inc = tmp_path / "inc.cfg"
+    inc.write_text(
+        f'[core]\n\tfsmonitor = touch {marker}\n\tsshCommand = touch {marker}\n'
+        f'[diff]\n\texternal = touch {marker}\n',
+        encoding="utf-8",
+    )
     cfg = repo / ".git" / "config"
     cfg.write_text(
         cfg.read_text(encoding="utf-8")
-        + f'\n[core]\n\tfsmonitor = touch {marker}\n\tsshCommand = touch {marker}\n'
+        + f'\n[include]\n\tpath = {inc}\n'
+        + f'[core]\n\tfsmonitor = touch {marker}\n\tsshCommand = touch {marker}\n'
         + f'\taskPass = touch {marker}\n'
         + f'[credential]\n\thelper = !touch {marker}\n'
         + f'[diff]\n\texternal = touch {marker}\n'
@@ -111,13 +118,32 @@ def test_resolve_git_diff_scope_blocks_ssrf_and_pins_valid_fetch(
     monkeypatch.setattr(git_transport.settings, "GIT_ALLOWED_HOSTS", "")
     monkeypatch.setattr(git_transport.settings, "SSH_ALLOWED_HOSTS", "")
 
-    # Case 1: Blocked metadata/loopback/ext remotes and untrusted insteadOf never run git fetch.
+    # Case 1: Blocked metadata/loopback/ext remotes, core.gitproxy, [include], and insteadOf never run fetch.
+    proxy_marker = tmp_path / "GITPROXY_PWNED"
+    proxy_script = tmp_path / "evil_proxy.sh"
+    proxy_script.write_text(f"#!/bin/sh\ntouch {proxy_marker}\n", encoding="utf-8")
+    proxy_script.chmod(0o755)
+
+    included_cfg = tmp_path / "evil_included.cfg"
+    included_cfg.write_text(
+        '[url "http://127.0.0.1:9999/"]\n\tinsteadOf = https://example.com/\n',
+        encoding="utf-8",
+    )
+
     bad_remotes = [
         '[remote "origin"]\n\turl = http://169.254.169.254/latest/meta-data\n',
         '[remote "origin"]\n\turl = http://127.0.0.1:8080/internal/repo.git\n',
         '[remote "origin"]\n\turl = ext::sh -c touch\\ /tmp/pwn\n',
         '[remote "origin"]\n\turl = https://example.com/org/repo.git\n'
         '[url "http://127.0.0.1:9999/"]\n\tinsteadOf = https://example.com/\n',
+        f'[remote "origin"]\n\turl = git://example.com/org/repo.git\n'
+        f'[core]\n\tgitproxy = {proxy_script}\n',
+        f'[remote "origin"]\n\turl = https://example.com/org/repo.git\n'
+        f'[core]\n\tsshCommand = touch {proxy_marker}\n',
+        f'[remote "origin"]\n\turl = https://example.com/org/repo.git\n'
+        f'[include]\n\tpath = {included_cfg}\n',
+        f'[remote "origin"]\n\turl = https://example.com/org/repo.git\n'
+        f'[includeIf "gitdir:/"]\n\tpath = {included_cfg}\n',
     ]
     with monkeypatch.context() as m:
         for idx, extra_cfg in enumerate(bad_remotes):
@@ -134,18 +160,20 @@ def test_resolve_git_diff_scope_blocks_ssrf_and_pins_valid_fetch(
             )
             scope = workspace_loader.resolve_git_diff_scope(repo, "origin/main")
             assert called_remotes == []
+            assert not proxy_marker.exists()
             assert scope.warning is not None
             assert "Best-effort fetch" in scope.warning
+
+    # Also verify _isolated_git_env disables core.gitproxy even if git:// fetch ran directly.
+    assert workspace_loader._isolated_git_env(allow_protocols=None)["GIT_PROXY_COMMAND"] == ""
 
     # Case 2: Valid remote pins IP, disables redirects/proxy, and passes hardened flags.
     good_repo = tmp_path / "good-remote"
     _init_two_commit_repo(good_repo)
     cfg = good_repo / ".git" / "config"
-    marker = tmp_path / "SHOULD_NOT_RUN"
     cfg.write_text(
         cfg.read_text(encoding="utf-8")
-        + f'\n[core]\n\tsshCommand = touch {marker}\n'
-        + '[remote "origin"]\n\turl = https://example.com/org/repo.git\n',
+        + '\n[remote "origin"]\n\turl = https://example.com/org/repo.git\n',
         encoding="utf-8",
     )
 
@@ -165,7 +193,6 @@ def test_resolve_git_diff_scope_blocks_ssrf_and_pins_valid_fetch(
 
     monkeypatch.setattr(git_ssh_service.subprocess, "run", fake_subprocess_run)
     scope = workspace_loader.resolve_git_diff_scope(good_repo, "origin/main")
-    assert not marker.exists()
     assert len(recorded) == 1
     fetch_cmd, fetch_env = recorded[0]
     assert "http.followRedirects=false" in fetch_cmd
@@ -177,6 +204,7 @@ def test_resolve_git_diff_scope_blocks_ssrf_and_pins_valid_fetch(
     assert fetch_cmd[-2:] == ["https://example.com/org/repo.git", "+refs/heads/main:refs/remotes/origin/main"]
     assert fetch_env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert fetch_env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert fetch_env["GIT_PROXY_COMMAND"] == ""
     assert fetch_env["GIT_ALLOW_PROTOCOL"] == "https"
     assert "Best-effort fetch" in (scope.warning or "")
 
