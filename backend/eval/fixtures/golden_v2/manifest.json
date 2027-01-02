@@ -1,0 +1,600 @@
+{
+  "version": "v34.0-golden-v2",
+  "cases": [
+    {
+      "case_id": "c_native_memcpy_overflow_chain",
+      "kind": "true_positive",
+      "language": "c",
+      "framework": "c-native",
+      "category": "buffer_overflow",
+      "expected_cwes": [
+        "CWE-120",
+        "CWE-787"
+      ],
+      "expected_rule_prefixes": [
+        "v34-mem-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "native/packet_handler.c:handle_ingress_packet",
+      "sink_hint": "native/buffer_copy.c:copy_frame_payload",
+      "description": "Three-file C packet processing chain from handle_ingress_packet through decode_frame_body into copy_frame_payload, performing an unchecked memcpy into a fixed 128-byte stack buffer."
+    },
+    {
+      "case_id": "cicd_c_safe_hardened_control",
+      "kind": "negative_control",
+      "language": "iac",
+      "framework": "github-actions-kubernetes-terraform-c",
+      "category": "hardened_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": ".github/workflows/ci.yml:on.pull_request",
+      "sink_hint": "native/safe_copy.c:copy_bounded_frame",
+      "description": "Negative control combining SHA-pinned GitHub Actions with env: mediation and contents: read, hardened least-privilege Kubernetes manifest, scoped Terraform ingress and encrypted RDS, and bounds-checked C memcpy."
+    },
+    {
+      "case_id": "cicd_gha_k8s_tf_supply_chain",
+      "kind": "true_positive",
+      "language": "iac",
+      "framework": "github-actions-kubernetes-terraform",
+      "category": "cicd_supply_chain",
+      "expected_cwes": [
+        "CWE-78",
+        "CWE-250",
+        "CWE-284"
+      ],
+      "expected_rule_prefixes": [
+        "iac-",
+        "v34-cicd-"
+      ],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": ".github/workflows/pr-review.yml:on.pull_request_target",
+      "sink_hint": ".github/workflows/pr-review.yml:run | k8s/deployment.yaml:privileged | k8s/rbac.yaml:rules | infra/network.tf:ingress",
+      "description": "Combined CI/CD and IaC supply-chain fixture with pull_request_target script injection, unpinned actions, privileged Kubernetes workload, wildcard RBAC ClusterRole, and Terraform SSH ingress open to 0.0.0.0/0."
+    },
+    {
+      "case_id": "cs_aspnet_di_fromsqlraw_chain",
+      "kind": "true_positive",
+      "language": "csharp",
+      "framework": "aspnetcore",
+      "category": "sql_injection",
+      "expected_cwes": [
+        "CWE-89"
+      ],
+      "expected_rule_prefixes": [
+        "ast-csharp-",
+        "sem-csharp-",
+        "v34-dotnet-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 3,
+      "entrypoint_hint": "Controllers/OrdersController.cs::OrdersController.SearchByCustomer",
+      "sink_hint": "Services/SqlQueryExecutor.cs::SqlQueryExecutor.ExecuteCustomerOrderSearchAsync",
+      "description": "Authenticated ASP.NET Core controller forwards customerEmail across three DI interface/implementation hops into EF Core FromSqlRaw with interpolated dynamic SQL (CWE-89)."
+    },
+    {
+      "case_id": "cs_aspnet_safe_parameterized_control",
+      "kind": "negative_control",
+      "language": "csharp",
+      "framework": "aspnetcore",
+      "category": "negative_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "Controllers/CatalogController.cs::CatalogController.Search",
+      "sink_hint": "Services/CatalogService.cs::CatalogService.SearchCatalogAsync",
+      "description": "Hardened ASP.NET Core controller and service enforcing [Authorize], EF Core FromSqlInterpolated parameterization, HtmlEncoder.Default.Encode output encoding, and System.Text.Json DTO deserialization."
+    },
+    {
+      "case_id": "cs_mediatr_binaryformatter_rce",
+      "kind": "true_positive",
+      "language": "csharp",
+      "framework": "aspnetcore",
+      "category": "deserialization",
+      "expected_cwes": [
+        "CWE-502"
+      ],
+      "expected_rule_prefixes": [
+        "ast-csharp-",
+        "sem-csharp-",
+        "v34-dotnet-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "Controllers/ImportController.cs::ImportController.RestoreArchive",
+      "sink_hint": "Services/LegacyStateDecoder.cs::LegacyStateDecoder.DecodePayload",
+      "description": "ASP.NET Core controller dispatches ImportArchiveCommand via MediatR ISender.Send to ImportArchiveHandler, which invokes BinaryFormatter.Deserialize on untrusted input (CWE-502)."
+    },
+    {
+      "case_id": "cs_razor_second_order_xss",
+      "kind": "true_positive",
+      "language": "csharp",
+      "framework": "aspnetcore",
+      "category": "xss",
+      "expected_cwes": [
+        "CWE-79"
+      ],
+      "expected_rule_prefixes": [
+        "sem-csharp-",
+        "v34-dotnet-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "Controllers/FeedbackController.cs::FeedbackController.Submit",
+      "sink_hint": "Views/Feedback/Index.cshtml::Html.Raw",
+      "description": "FeedbackController persists user-controlled messageHtml via EF Core DbSet.Add and SaveChangesAsync, and a separate Razor view renders it unencoded through @Html.Raw (second-order CWE-79)."
+    },
+    {
+      "case_id": "go_echo_jwt_kid_traversal",
+      "kind": "true_positive",
+      "language": "go",
+      "framework": "echo",
+      "category": "path_traversal",
+      "expected_cwes": [
+        "CWE-22",
+        "CWE-347"
+      ],
+      "expected_rule_prefixes": [
+        "sem-jwt-",
+        "go-path-traversal-",
+        "go-jwt-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "GET /api/v1/documents/:id -> DocumentHandler.GetDocument",
+      "sink_hint": "internal/keystore/key_store.go:KeyStore.LoadKeyForToken -> os.ReadFile(filepath.Join(k.keyDir, kid))",
+      "description": "Echo HTTP handler authenticates requests via TokenService and jwt.Parse without algorithm allowlist (CWE-347), resolving the untrusted JWT kid header through KeyStore.LoadKeyForToken into filepath.Join and os.ReadFile path traversal (CWE-22)."
+    },
+    {
+      "case_id": "go_gin_goroutine_cmdi_chain",
+      "kind": "true_positive",
+      "language": "go",
+      "framework": "gin",
+      "category": "command_injection",
+      "expected_cwes": [
+        "CWE-78"
+      ],
+      "expected_rule_prefixes": [
+        "ast-go-cmdi-",
+        "go-cmdi-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 3,
+      "entrypoint_hint": "POST /api/v1/diagnostics/probe -> DiagnosticHandler.TriggerProbe",
+      "sink_hint": "internal/runner/shell_runner.go:ShellRunner.invokeShell -> exec.Command(\"sh\", \"-c\", cmdLine)",
+      "description": "Gin HTTP handler reads user-supplied diagnostic host parameter, dispatches an asynchronous goroutine through DiagnosticService and ShellRunner, and reaches exec.Command(\"sh\", \"-c\", ...) causing OS command injection (CWE-78)."
+    },
+    {
+      "case_id": "go_gin_safe_canonical_control",
+      "kind": "negative_control",
+      "language": "go",
+      "framework": "gin",
+      "category": "canonical_safe_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "GET /api/v1/exports/:name -> ExportHandler.DownloadExport",
+      "sink_hint": "none (filepath.Clean + separator prefix check + parameterized SQL + crypto/rand)",
+      "description": "Hardened Gin service enforcing canonical path containment via filepath.Clean and separator-bounded prefix checks, parameterized tenant-scoped SQL queries, constant-time bearer verification, and crypto/rand CSPRNG nonce generation."
+    },
+    {
+      "case_id": "gql_apollo_safe_auth_control",
+      "kind": "negative_control",
+      "language": "graphql",
+      "framework": "apollo-server",
+      "category": "graphql_hardened_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "src/resolvers.ts:updateItemName",
+      "sink_hint": "src/repositories/itemRepo.ts:pool.query",
+      "description": "Hardened Apollo GraphQL server enforcing authentication and role checks on mutations, parameterized PostgreSQL queries, query depth limiting, and development-only introspection."
+    },
+    {
+      "case_id": "gql_apollo_unauth_mutation_sqli",
+      "kind": "true_positive",
+      "language": "graphql",
+      "framework": "apollo-server",
+      "category": "graphql_injection_and_authz",
+      "expected_cwes": [
+        "CWE-89",
+        "CWE-306"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "sem-",
+        "v34-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "src/resolvers.ts:deleteAccount",
+      "sink_hint": "src/resolvers.ts:pool.query",
+      "description": "Apollo GraphQL server exposing unauthenticated mutations without query depth limiting and interpolating resolver arguments directly into PostgreSQL SQL statements across schema, server, resolver, and repository layers."
+    },
+    {
+      "case_id": "java_mybatis_second_order_sqli",
+      "kind": "true_positive",
+      "language": "java",
+      "framework": "spring_mybatis",
+      "category": "second_order_sqli",
+      "expected_cwes": [
+        "CWE-89"
+      ],
+      "expected_rule_prefixes": [
+        "v34-",
+        "sem-",
+        "ast-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "src/main/java/com/acme/audit/controller/PreferenceController.java:savePreference",
+      "sink_hint": "src/main/resources/mapper/AuditReportMapper.xml:listPreferencesOrdered",
+      "description": "Spring controller stores user-supplied sort preference via parameterized MyBatis insert; a separate export endpoint reads the persisted value and passes it into MyBatis ${} dynamic SQL interpolation."
+    },
+    {
+      "case_id": "java_spring_di_spel_rce",
+      "kind": "true_positive",
+      "language": "java",
+      "framework": "spring_boot",
+      "category": "expression_injection",
+      "expected_cwes": [
+        "CWE-917",
+        "CWE-94"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "sem-",
+        "v34-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 3,
+      "entrypoint_hint": "src/main/java/com/acme/pricing/controller/PricingRuleController.java:previewRule",
+      "sink_hint": "src/main/java/com/acme/pricing/eval/SpelRuleEvaluator.java:evaluate",
+      "description": "Spring Boot controller passes user-controlled pricing rule expression across DI interface/service and dispatcher hops into SpelExpressionParser.parseExpression evaluated with StandardEvaluationContext."
+    },
+    {
+      "case_id": "java_spring_safe_parameterized_control",
+      "kind": "negative_control",
+      "language": "java",
+      "framework": "spring_mybatis",
+      "category": "safe_parameterized_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "src/main/java/com/acme/ledger/controller/LedgerEntryController.java:listEntries",
+      "sink_hint": "src/main/resources/mapper/LedgerEntryMapper.xml:selectEntriesByOwner",
+      "description": "Hardened Spring Boot controller with Spring Security authorization, principal-scoped queries, and strictly parameterized MyBatis #{} bindings."
+    },
+    {
+      "case_id": "php_laravel_phar_deser_chain",
+      "kind": "true_positive",
+      "language": "php",
+      "framework": "laravel",
+      "category": "deserialization",
+      "expected_cwes": [
+        "CWE-502"
+      ],
+      "expected_rule_prefixes": [
+        "v34-",
+        "ast-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "ArchiveImportController::importManifest",
+      "sink_hint": "app/Support/PharArchiveReader.php:unserialize/file_exists(phar://)",
+      "description": "Laravel route and controller forward user-supplied archive blobs and paths through ArchiveManifestService to PharArchiveReader, triggering unsafe unserialize() without allowed_classes and phar:// file_exists() deserialization (CWE-502)."
+    },
+    {
+      "case_id": "php_laravel_safe_eloquent_control",
+      "kind": "negative_control",
+      "language": "php",
+      "framework": "laravel",
+      "category": "negative_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "OrderReportController::listOrders",
+      "sink_hint": "app/Services/OrderQueryService.php:Eloquent parameterized query / PreferenceDecoderService:allowed_classes=false",
+      "description": "Negative control implementing authenticated Laravel routes with explicit Request validation, tenant-scoped parameterized Eloquent and whereRaw bindings, json_decode(), and unserialize(..., ['allowed_classes' => false])."
+    },
+    {
+      "case_id": "php_thinkphp_raw_sqli_chain",
+      "kind": "true_positive",
+      "language": "php",
+      "framework": "thinkphp",
+      "category": "sql_injection",
+      "expected_cwes": [
+        "CWE-89"
+      ],
+      "expected_rule_prefixes": [
+        "v34-",
+        "ast-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "InvoiceSearchController::search",
+      "sink_hint": "app/repository/InvoiceRepository.php:Db::query/whereRaw",
+      "description": "ThinkPHP routes forward user search and status parameters through InvoiceSearchController and InvoiceQueryService into InvoiceRepository, executing dynamic Db::query() and whereRaw() SQL concatenation (CWE-89)."
+    },
+    {
+      "case_id": "py_celery_pickle_deser_chain",
+      "kind": "true_positive",
+      "language": "python",
+      "framework": "fastapi+celery",
+      "category": "deserialization",
+      "expected_cwes": [
+        "CWE-502"
+      ],
+      "expected_rule_prefixes": [
+        "ast-py-deser-",
+        "sem-python-pickle",
+        "v34-fw-celery-",
+        "py-deser-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "app/routes/imports.py:enqueue_import_job",
+      "sink_hint": "app/workers/payload_codec.py:decode_legacy_snapshot",
+      "description": "FastAPI route dispatches untrusted import data to a Celery worker that deserializes snapshots via pickle.loads and parses manifests via unsafe yaml.load."
+    },
+    {
+      "case_id": "py_fastapi_di_ssti_chain",
+      "kind": "true_positive",
+      "language": "python",
+      "framework": "fastapi",
+      "category": "ssti",
+      "expected_cwes": [
+        "CWE-1336",
+        "CWE-94",
+        "CWE-79"
+      ],
+      "expected_rule_prefixes": [
+        "ast-py-ssti-",
+        "sem-jinja2-",
+        "py-ssti-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 3,
+      "entrypoint_hint": "app/routes/campaigns.py:preview_campaign_banner",
+      "sink_hint": "app/renderers/jinja_engine.py:JinjaTemplateEngine.render_raw_template",
+      "description": "FastAPI route injects a service via Depends() and forwards user-supplied banner markup through a layout composer into unsandboxed Jinja2 Template rendering."
+    },
+    {
+      "case_id": "py_fastapi_safe_allowlist_control",
+      "kind": "negative_control",
+      "language": "python",
+      "framework": "fastapi",
+      "category": "safe_allowlist_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "app/routes/notices.py:render_safe_notice",
+      "sink_hint": "app/services/notice_service.py:render_allowlisted_notice",
+      "description": "Hardened FastAPI service enforcing role and tenant authorization, strict JSON schema parsing, and allowlisted Jinja2 SandboxedEnvironment rendering with autoescape enabled."
+    },
+    {
+      "case_id": "rb_rails_concern_sqli_chain",
+      "kind": "true_positive",
+      "language": "ruby",
+      "framework": "rails",
+      "category": "sql_injection",
+      "expected_cwes": [
+        "CWE-89"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "v34-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "config/routes.rb -> AuditReportsController#search",
+      "sink_hint": "ReportFilterable#load_department_reports -> AuditLog.search_by_department (where / find_by_sql)",
+      "description": "Rails route invokes AuditReportsController#search, which calls an included ActiveSupport::Concern method in ReportFilterable that interpolates request input into ActiveRecord where and AuditLog.find_by_sql (CWE-89)."
+    },
+    {
+      "case_id": "rb_rails_safe_activerecord_control",
+      "kind": "negative_control",
+      "language": "ruby",
+      "framework": "rails",
+      "category": "negative_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "config/routes.rb -> RecordsController#show",
+      "sink_hint": "RecordsController#show -> Record.where(id: ..., account_id: ...) and RecordPayloadParser.parse_metadata -> JSON.parse",
+      "description": "Hardened Rails controller enforcing before_action :authenticate_user!, CSRF protection, strong parameters, parameterized ActiveRecord hash conditions, and safe JSON.parse deserialization (negative control)."
+    },
+    {
+      "case_id": "rb_rails_sidekiq_marshal_rce",
+      "kind": "true_positive",
+      "language": "ruby",
+      "framework": "rails",
+      "category": "deserialization",
+      "expected_cwes": [
+        "CWE-502"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "v34-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "config/routes.rb -> ImportsController#create",
+      "sink_hint": "SnapshotReplayWorker#perform -> Marshal.load",
+      "description": "Rails route dispatches to ImportsController#create, delegates to SnapshotImportService.enqueue_replay, enqueues Sidekiq SnapshotReplayWorker via perform_async, and passes untrusted decoded payload into Marshal.load (CWE-502)."
+    },
+    {
+      "case_id": "rs_actix_trait_cmdi_chain",
+      "kind": "true_positive",
+      "language": "rust",
+      "framework": "actix-web",
+      "category": "command_injection",
+      "expected_cwes": [
+        "CWE-78"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "v34-",
+        "sem-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 3,
+      "entrypoint_hint": "src/handlers.rs::run_diagnostic",
+      "sink_hint": "src/executors.rs::exec_shell_command (Command::new(\"sh\").arg(\"-c\").arg(cmd))",
+      "description": "Actix-web POST handler /api/diagnostics/run dispatches through a trait object (&dyn ProbeRunner) to ShellProbeRunner::run_probe and Command::new(\"sh\").arg(\"-c\").arg(cmd)."
+    },
+    {
+      "case_id": "rs_axum_safe_bind_control",
+      "kind": "negative_control",
+      "language": "rust",
+      "framework": "axum",
+      "category": "negative_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "src/routes.rs::lookup_catalog_item",
+      "sink_hint": "src/services.rs::find_catalog_item (parameterized sqlx::query $1 bind + static Command args)",
+      "description": "Hardened Axum service using AuthUser extractor, auth middleware, parameterized sqlx::query(\"SELECT ... WHERE sku = $1\").bind(q), and static Command binary arguments."
+    },
+    {
+      "case_id": "rs_axum_tokio_sqlx_sqli",
+      "kind": "true_positive",
+      "language": "rust",
+      "framework": "axum",
+      "category": "sql_injection",
+      "expected_cwes": [
+        "CWE-89"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "v34-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "src/routes.rs::search_reports",
+      "sink_hint": "src/repo.rs::fetch_matching_reports (sqlx::query(&format!(...)))",
+      "description": "Axum GET handler /api/reports/search forwards query parameter into tokio::spawn background worker and sqlx::query(&format!(...)) dynamic SQL."
+    },
+    {
+      "case_id": "ts_express_promise_ssrf_chain",
+      "kind": "true_positive",
+      "language": "typescript",
+      "framework": "express",
+      "category": "ssrf",
+      "expected_cwes": [
+        "CWE-918"
+      ],
+      "expected_rule_prefixes": [
+        "v34-web-ssrf-",
+        "js-ssrf-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 3,
+      "entrypoint_hint": "src/routes/preview_route.ts:handlePreviewRequest",
+      "sink_hint": "src/clients/outbound_client.ts:dispatchPreviewFetch",
+      "description": "Express POST handler flows through a multi-hop Promise .then() pipeline into an unvalidated outbound fetch call."
+    },
+    {
+      "case_id": "ts_nextjs_safe_guarded_control",
+      "kind": "negative_control",
+      "language": "typescript",
+      "framework": "nextjs",
+      "category": "safe_control",
+      "expected_cwes": [],
+      "expected_rule_prefixes": [],
+      "requires_call_chain": false,
+      "min_chain_hops": 0,
+      "entrypoint_hint": "app/api/reports/route.ts:POST",
+      "sink_hint": "src/repositories/report_repo.ts:listTenantReports",
+      "description": "Authenticated Next.js routes and server component enforcing parameterized SQL and a strict HTTPS host allowlist."
+    },
+    {
+      "case_id": "ts_nextjs_server_action_sqli",
+      "kind": "true_positive",
+      "language": "typescript",
+      "framework": "nextjs",
+      "category": "sqli",
+      "expected_cwes": [
+        "CWE-89"
+      ],
+      "expected_rule_prefixes": [
+        "js-sqli-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "app/orders/actions.ts:searchCustomerOrders",
+      "sink_hint": "src/repositories/order_repo.ts:queryOrdersByDepartment",
+      "description": "Next.js Server Action passes user department input through a service helper into Prisma $queryRawUnsafe interpolation."
+    },
+    {
+      "case_id": "ts_trpc_prototype_pollution_cmdi",
+      "kind": "true_positive",
+      "language": "typescript",
+      "framework": "trpc",
+      "category": "prototype_pollution_cmdi",
+      "expected_cwes": [
+        "CWE-1321",
+        "CWE-78"
+      ],
+      "expected_rule_prefixes": [
+        "js-proto-",
+        "ast-js-cmdi-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "src/server/router.ts:runExportJob",
+      "sink_hint": "src/lib/command_runner.ts:executeExportCommand",
+      "description": "tRPC mutation delegates untrusted options through export service into recursive bracket merge and shell command execution."
+    },
+    {
+      "case_id": "ws_socketio_eval_rce_chain",
+      "kind": "true_positive",
+      "language": "typescript",
+      "framework": "socket.io",
+      "category": "code_injection",
+      "expected_cwes": [
+        "CWE-94",
+        "CWE-95"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "sem-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "src/handlers/formulaHandler.ts:handleFormulaEvaluate",
+      "sink_hint": "src/services/sandboxRunner.ts:vm.runInNewContext",
+      "description": "Socket.IO event listener forwards untrusted client formula payloads through an evaluator service into node:vm runInNewContext and eval, enabling arbitrary code execution."
+    },
+    {
+      "case_id": "xs_py_redis_node_second_order_xss",
+      "kind": "true_positive",
+      "language": "polyglot",
+      "framework": "fastapi-redis-express",
+      "category": "second_order_xss",
+      "expected_cwes": [
+        "CWE-79"
+      ],
+      "expected_rule_prefixes": [
+        "ast-",
+        "sem-"
+      ],
+      "requires_call_chain": true,
+      "min_chain_hops": 2,
+      "entrypoint_hint": "app/main.py:update_featured_banner",
+      "sink_hint": "src/server.ts:banner_innerHTML",
+      "description": "FastAPI service persists user-supplied banner HTML to Redis key banner:featured_html, and an Express service reads the same Redis key and renders it unescaped into HTML and innerHTML."
+    }
+  ]
+}
