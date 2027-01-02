@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.acme.audit.mapper.AuditReportMapper">
+    <insert id="insertPreference" parameterType="com.acme.audit.model.ReportPreference">
+        INSERT INTO report_preferences (owner_dept, sort_clause)
+        VALUES (#{ownerDept}, #{sortClause})
+    </insert>
+
+    <select id="findLatestSortClause" resultType="java.lang.String">
+        SELECT sort_clause
+        FROM report_preferences
+        WHERE owner_dept = #{ownerDept}
+        ORDER BY id DESC
+        LIMIT 1
+    </select>
+
+    <select id="listPreferencesOrdered" resultType="com.acme.audit.model.ReportPreference">
+        SELECT id, owner_dept, sort_clause
+        FROM report_preferences
+        ORDER BY ${sortClause}
+    </select>
+</mapper>

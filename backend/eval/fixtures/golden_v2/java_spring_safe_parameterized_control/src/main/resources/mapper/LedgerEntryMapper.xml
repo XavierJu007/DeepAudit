@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.acme.ledger.mapper.LedgerEntryMapper">
+    <insert id="insertEntry" parameterType="com.acme.ledger.model.LedgerEntry">
+        INSERT INTO ledger_entries (owner_username, account_code, memo)
+        VALUES (#{ownerUsername}, #{accountCode}, #{memo})
+    </insert>
+
+    <select id="selectEntriesByOwner" resultType="com.acme.ledger.model.LedgerEntry">
+        SELECT id, owner_username, account_code, memo
+        FROM ledger_entries
+        WHERE owner_username = #{ownerUsername}
+          AND account_code = #{accountCode}
+        ORDER BY id DESC
+    </select>
+</mapper>

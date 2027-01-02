@@ -1,0 +1,14 @@
+{
+  "case_id": "java_spring_di_spel_rce",
+  "kind": "true_positive",
+  "language": "java",
+  "framework": "spring_boot",
+  "category": "expression_injection",
+  "expected_cwes": ["CWE-917", "CWE-94"],
+  "expected_rule_prefixes": ["ast-", "sem-", "v34-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 3,
+  "entrypoint_hint": "src/main/java/com/acme/pricing/controller/PricingRuleController.java:previewRule",
+  "sink_hint": "src/main/java/com/acme/pricing/eval/SpelRuleEvaluator.java:evaluate",
+  "description": "Spring Boot controller passes user-controlled pricing rule expression across DI interface/service and dispatcher hops into SpelExpressionParser.parseExpression evaluated with StandardEvaluationContext."
+}

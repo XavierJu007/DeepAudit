@@ -1,0 +1,14 @@
+{
+  "case_id": "java_mybatis_second_order_sqli",
+  "kind": "true_positive",
+  "language": "java",
+  "framework": "spring_mybatis",
+  "category": "second_order_sqli",
+  "expected_cwes": ["CWE-89"],
+  "expected_rule_prefixes": ["v34-", "sem-", "ast-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "src/main/java/com/acme/audit/controller/PreferenceController.java:savePreference",
+  "sink_hint": "src/main/resources/mapper/AuditReportMapper.xml:listPreferencesOrdered",
+  "description": "Spring controller stores user-supplied sort preference via parameterized MyBatis insert; a separate export endpoint reads the persisted value and passes it into MyBatis ${} dynamic SQL interpolation."
+}

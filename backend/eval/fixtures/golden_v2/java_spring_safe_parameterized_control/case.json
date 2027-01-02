@@ -1,0 +1,14 @@
+{
+  "case_id": "java_spring_safe_parameterized_control",
+  "kind": "negative_control",
+  "language": "java",
+  "framework": "spring_mybatis",
+  "category": "safe_parameterized_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "src/main/java/com/acme/ledger/controller/LedgerEntryController.java:listEntries",
+  "sink_hint": "src/main/resources/mapper/LedgerEntryMapper.xml:selectEntriesByOwner",
+  "description": "Hardened Spring Boot controller with Spring Security authorization, principal-scoped queries, and strictly parameterized MyBatis #{} bindings."
+}
