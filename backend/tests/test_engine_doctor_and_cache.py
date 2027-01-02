@@ -386,7 +386,7 @@ async def test_system_health_api_auth_export_and_cache_purge(api_client_and_sess
     assert purge_all.status_code == 200
     assert purge_all.json()["deleted_entries"] == 1
     assert purge_all.json()["scope"] == "all"
-    assert os.listdir(cache_root) == []
+    assert [p for p in os.listdir(cache_root) if p != ".locks"] == []
 
     async with sessions() as db:
         logs = (

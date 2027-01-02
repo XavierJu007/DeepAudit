@@ -16,6 +16,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import logging
 import os
 import random
 import subprocess
@@ -969,3 +970,257 @@ def test_analysis_cache_60_threads_lock_state_and_multiprocess_flock(tmp_path: P
     leaked_for_root = [k for k in analysis_cache_mod._KEY_LOCKS if k[0] == cache_root.resolve()]
     assert leaked_for_root == []
     assert time.monotonic() > 0
+
+
+def test_analysis_cache_concurrent_purge_all_preserves_locks_and_staging(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug 1 regression: purge_all_cache acquires key locks, preserves .locks & active staging."""
+    cache_root = tmp_path / "analysis_cache_bug1"
+    mgr = AnalysisCacheManager(cache_root=cache_root, ttl_days=7)
+
+    shared_entry = mgr.store_bytes(
+        "joern",
+        "2.0.0",
+        "shared-tree",
+        b"payload-seed",
+        filename="seed.bin",
+        project_id="proj-shared",
+    )
+    lock_dir = cache_root / ".locks"
+    lock_file = lock_dir / f"{shared_entry.key}.lock"
+    assert lock_file.is_file()
+    lock_dir_inode = lock_dir.stat().st_ino
+    lock_file_inode = lock_file.stat().st_ino
+
+    # Backdate shared entry dir mtime so its .old-* backup would look old if not refreshed.
+    old_ts = time.time() - 7200
+    os.utime(cache_root / shared_entry.key, (old_ts, old_ts))
+
+    # Plant truly stale orphaned staging dirs that purge_all_cache SHOULD reap.
+    stale_tmp = cache_root / ".tmp-stale-orphan"
+    stale_old = cache_root / ".old-stale-orphan"
+    stale_tmp.mkdir()
+    stale_old.mkdir()
+    (stale_tmp / "leftover.bin").write_bytes(b"stale")
+    (stale_old / "leftover.bin").write_bytes(b"stale")
+    os.utime(stale_tmp, (old_ts, old_ts))
+    os.utime(stale_old, (old_ts, old_ts))
+
+    with caplog.at_level(logging.WARNING, logger=analysis_cache_mod.logger.name):
+
+        def worker(tid: int) -> None:
+            local_mgr = AnalysisCacheManager(cache_root=cache_root, ttl_days=7)
+            if tid < 3:
+                for _ in range(6):
+                    res = local_mgr.purge_all_cache()
+                    assert res["deleted_entries"] >= 0
+                    assert res["freed_bytes"] >= 0
+                    time.sleep(0.001)
+            elif tid < 15:
+                for rnd in range(6):
+                    t_hash = "shared-tree" if tid % 2 == 0 else f"distinct-{tid}-{rnd}"
+                    proj = "proj-shared" if tid % 2 == 0 else f"proj-{tid}"
+                    payload = f"payload-{tid}-{rnd}".encode()
+                    local_mgr.store_bytes(
+                        "joern",
+                        "2.0.0",
+                        t_hash,
+                        payload,
+                        filename=f"cpg_{tid}_{rnd}.bin",
+                        project_id=proj,
+                    )
+                    hit = local_mgr.lookup("joern", "2.0.0", t_hash, project_id=proj)
+                    if hit is not None:
+                        data = hit.read_bytes()
+                        assert len(data) == hit.entry.size_bytes
+                        assert hashlib.sha256(data).hexdigest() == hit.entry.content_sha256
+                        assert data.startswith(b"payload-")
+            else:
+                for _ in range(8):
+                    hit = local_mgr.lookup(
+                        "joern", "2.0.0", "shared-tree", project_id="proj-shared"
+                    )
+                    if hit is not None:
+                        data = hit.read_bytes()
+                        assert len(data) == hit.entry.size_bytes
+                        assert hashlib.sha256(data).hexdigest() == hit.entry.content_sha256
+                        assert data.startswith(b"payload-")
+
+        errs = _run_threads_with_barrier(20, worker)
+        assert errs == []
+
+    assert not any(
+        "Removing corrupt or expired analysis cache entry" in rec.message for rec in caplog.records
+    )
+    assert lock_dir.is_dir()
+    assert lock_dir.stat().st_ino == lock_dir_inode
+    assert lock_file.is_file()
+    assert lock_file.stat().st_ino == lock_file_inode
+    assert not stale_tmp.exists()
+    assert not stale_old.exists()
+    assert not any(p.name.startswith((".tmp-", ".old-")) for p in cache_root.iterdir())
+
+
+def test_analysis_cache_concurrent_cache_stats_zero_false_corrupt(tmp_path: Path) -> None:
+    """Bug 2 regression: cache_stats acquires per-key locks so live swaps never report corrupt."""
+    cache_root = tmp_path / "analysis_cache_bug2"
+    mgr = AnalysisCacheManager(cache_root=cache_root, ttl_days=7)
+    mgr.store_bytes(
+        "codeql",
+        "2.19.0",
+        "hot-stats-tree",
+        b"seed-payload",
+        filename="bundle_0.tar.gz",
+        project_id="proj-hot",
+    )
+
+    observed_stats: list[dict[str, Any]] = []
+    stats_lock = threading.Lock()
+
+    def worker(tid: int) -> None:
+        local_mgr = AnalysisCacheManager(cache_root=cache_root, ttl_days=7)
+        if tid < 12:
+            for rnd in range(15):
+                local_mgr.store_bytes(
+                    "codeql",
+                    "2.19.0",
+                    "hot-stats-tree",
+                    f"hot-writer-{tid}-{rnd}".encode(),
+                    filename=f"bundle_{rnd % 3}.tar.gz",
+                    project_id="proj-hot",
+                )
+        elif tid < 18:
+            for rnd in range(8):
+                local_mgr.store_bytes(
+                    "joern",
+                    "2.0.0",
+                    f"churn-{tid}-{rnd}",
+                    f"churn-bytes-{tid}-{rnd}".encode(),
+                    filename="cpg.bin",
+                    project_id="proj-churn",
+                )
+                local_mgr.purge_project_cache("proj-churn")
+        else:
+            for _ in range(25):
+                st = local_mgr.cache_stats()
+                with stats_lock:
+                    observed_stats.append(st)
+
+    errs = _run_threads_with_barrier(24, worker)
+    assert errs == []
+    assert len(observed_stats) == 150
+    for st in observed_stats:
+        assert st["corrupt_entries"] == 0
+        assert st["ready_entries"] == st["total_entries"]
+        assert st["total_entries"] >= 1
+
+
+def test_analysis_cache_concurrent_purges_and_hit_read_bytes_integrity(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug 3 regression: locked purges and snapshotted CacheHit.read_bytes preserve SHA-256."""
+    cache_root = tmp_path / "analysis_cache_bug3"
+    mgr = AnalysisCacheManager(cache_root=cache_root, ttl_days=7)
+
+    mgr.store_bytes(
+        "joern",
+        "2.0.0",
+        "overwritten-tree",
+        b"payload-init",
+        filename="init.bin",
+        project_id="proj-keep",
+    )
+    mgr.store_bytes(
+        "joern",
+        "2.0.0",
+        "ephemeral-tree",
+        b"ephemeral-init",
+        filename="eph_0.bin",
+        project_id="proj-ephemeral",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=analysis_cache_mod.logger.name):
+
+        def worker(tid: int) -> None:
+            local_mgr = AnalysisCacheManager(cache_root=cache_root, ttl_days=7)
+            if tid < 8:
+                for rnd in range(12):
+                    local_mgr.store_bytes(
+                        "joern",
+                        "2.0.0",
+                        "overwritten-tree",
+                        f"payload-{tid}-{rnd}".encode(),
+                        filename=f"cpg_{tid}_{rnd}.bin",
+                        project_id="proj-keep",
+                    )
+                    if tid % 2 == 0:
+                        local_mgr.store_bytes(
+                            "joern",
+                            "2.0.0",
+                            "ephemeral-tree",
+                            f"ephemeral-{tid}-{rnd}".encode(),
+                            filename=f"eph_{tid}_{rnd}.bin",
+                            project_id="proj-ephemeral",
+                        )
+            elif tid < 12:
+                for _ in range(10):
+                    local_mgr.purge_project_cache("proj-ephemeral")
+                    local_mgr.purge_expired(ttl_days=7)
+                    time.sleep(0.001)
+            else:
+                for rnd in range(16):
+                    for t_hash, proj, prefix in (
+                        ("overwritten-tree", "proj-keep", b"payload-"),
+                        ("ephemeral-tree", "proj-ephemeral", b"ephemeral-"),
+                    ):
+                        hit = local_mgr.lookup("joern", "2.0.0", t_hash, project_id=proj)
+                        if hit is not None:
+                            if rnd % 3 == 0:
+                                # Widen race window between lookup() and read_bytes().
+                                time.sleep(0.0005)
+                            data = hit.read_bytes()
+                            assert len(data) == hit.entry.size_bytes
+                            assert hashlib.sha256(data).hexdigest() == hit.entry.content_sha256
+                            assert data.startswith(prefix)
+
+        errs = _run_threads_with_barrier(24, worker)
+        assert errs == []
+
+    assert not any(
+        "Removing corrupt or expired analysis cache entry" in rec.message for rec in caplog.records
+    )
+
+    # Concurrent purge_expired removes truly expired entries under key lock without corrupting active ones.
+    exp_entry = mgr.store_bytes(
+        "codeql",
+        "2.19.0",
+        "expired-tree",
+        b"expired-payload",
+        filename="exp.tgz",
+        project_id="proj-exp",
+    )
+    exp_manifest = cache_root / exp_entry.key / "manifest.json"
+    manifest_data = json.loads(exp_manifest.read_text(encoding="utf-8"))
+    manifest_data["created_at"] = time.time() - 10 * 86400
+    exp_manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    purged = mgr.purge_expired(ttl_days=7)
+    assert purged["deleted_entries"] == 1
+    assert mgr.lookup("codeql", "2.19.0", "expired-tree", project_id="proj-exp") is None
+    keep_hit = mgr.lookup("joern", "2.0.0", "overwritten-tree", project_id="proj-keep")
+    assert keep_hit is not None
+    keep_bytes = keep_hit.read_bytes()
+    assert hashlib.sha256(keep_bytes).hexdigest() == keep_hit.entry.content_sha256
+
+    # Direct CacheHit without snapshot still verifies SHA-256 and rejects tampered disk bytes.
+    keep_hit.artifact_path.write_bytes(b"tampered-on-disk")
+    direct_hit = analysis_cache_mod.CacheHit(
+        entry=keep_hit.entry,
+        artifact_path=keep_hit.artifact_path,
+        _manager=mgr,
+    )
+    with pytest.raises(ValueError, match="integrity check failed"):
+        direct_hit.read_bytes()

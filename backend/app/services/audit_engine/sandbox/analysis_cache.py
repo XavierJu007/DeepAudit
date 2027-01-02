@@ -33,6 +33,7 @@ _DEFAULT_EXCLUDES: frozenset[str] = frozenset(
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 _MANIFEST_NAME = "manifest.json"
 _HASH_CHUNK_BYTES = 65536
+_ORPHAN_STAGING_MAX_AGE_SECONDS = 3600
 _LOCKS_GUARD = threading.Lock()
 
 
@@ -72,14 +73,22 @@ def _is_excluded(rel_posix: str, name: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
-def _sha256_file(path: Path) -> tuple[int, str]:
+def _hash_and_maybe_read(path: Path, *, capture: bool = False) -> tuple[int, str, bytes | None]:
     hasher = hashlib.sha256()
     total = 0
+    chunks: list[bytes] | None = [] if capture else None
     with path.open("rb") as handle:
         while chunk := handle.read(_HASH_CHUNK_BYTES):
             total += len(chunk)
             hasher.update(chunk)
-    return total, hasher.hexdigest()
+            if chunks is not None:
+                chunks.append(chunk)
+    return total, hasher.hexdigest(), (b"".join(chunks) if chunks is not None else None)
+
+
+def _sha256_file(path: Path) -> tuple[int, str]:
+    total, digest, _ = _hash_and_maybe_read(path, capture=False)
+    return total, digest
 
 
 def _safe_filename(filename: str) -> str:
@@ -202,12 +211,22 @@ class CacheHit:
     entry: CacheEntry
     artifact_path: Path
     _manager: AnalysisCacheManager | None = field(default=None, repr=False, compare=False)
+    _payload: bytes | None = field(default=None, repr=False, compare=False)
 
     def read_bytes(self) -> bytes:
+        if self._payload is not None:
+            return self._payload
         if self._manager is not None:
             with self._manager._acquire_write_lock(self.entry.key):
-                return self.artifact_path.read_bytes()
-        return self.artifact_path.read_bytes()
+                data = self.artifact_path.read_bytes()
+        else:
+            data = self.artifact_path.read_bytes()
+        if (
+            len(data) != self.entry.size_bytes
+            or hashlib.sha256(data).hexdigest() != self.entry.content_sha256
+        ):
+            raise ValueError("Cached artifact integrity check failed")
+        return data
 
 
 class AnalysisCacheManager:
@@ -248,39 +267,49 @@ class AnalysisCacheManager:
     def _iter_entry_dirs(self) -> list[Path]:
         if not self._root.is_dir():
             return []
-        entries: list[Path] = []
         try:
-            children = sorted(self._root.iterdir(), key=lambda p: p.name)
+            children = list(self._root.iterdir())
         except OSError:
             return []
+        keys: set[str] = set()
         for child in children:
-            if child.is_symlink() or not child.is_dir() or not _KEY_RE.match(child.name):
+            if child.is_symlink():
                 continue
-            resolved = child.resolve()
-            if resolved != self._root and resolved.is_relative_to(self._root):
-                entries.append(resolved)
+            name = child.name
+            if _KEY_RE.match(name):
+                keys.add(name)
+            elif name.startswith((".tmp-", ".old-")) and len(name) > 5 + 64 and name[5 + 64] == "-":
+                candidate_key = name[5 : 5 + 64]
+                if _KEY_RE.match(candidate_key):
+                    keys.add(candidate_key)
+        entries: list[Path] = []
+        for key in sorted(keys):
+            candidate = self._root / key
+            if not candidate.is_symlink():
+                entries.append(candidate)
         return entries
 
-    def _load_and_validate_entry(
+    def _validate_entry_dir(
         self,
         entry_dir: Path,
         *,
         ttl_days: int | None = None,
-    ) -> tuple[CacheEntry | None, Path | None, str | None, bool]:
-        """Return (entry, artifact_path, engine_hint, is_expired)."""
+        capture_payload: bool = False,
+    ) -> tuple[CacheEntry | None, Path | None, str | None, bool, bytes | None]:
+        """Return (entry, artifact_path, engine_hint, is_expired, payload)."""
         manifest_path = entry_dir / _MANIFEST_NAME
         if not manifest_path.is_file() or manifest_path.is_symlink():
-            return None, None, None, False
+            return None, None, None, False, None
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError):
-            return None, None, None, False
+            return None, None, None, False, None
         if not isinstance(raw, dict):
-            return None, None, None, False
+            return None, None, None, False, None
 
         engine_hint = raw.get("engine") if isinstance(raw.get("engine"), str) else None
         if raw.get("status") != "READY":
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
 
         required_strs = (
             "key",
@@ -293,7 +322,7 @@ class AnalysisCacheManager:
             "content_sha256",
         )
         if not all(isinstance(raw.get(field), str) for field in required_strs):
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
         created_at = raw.get("created_at")
         size_bytes = raw.get("size_bytes")
         if (
@@ -303,29 +332,31 @@ class AnalysisCacheManager:
             or not isinstance(size_bytes, int)
             or size_bytes < 0
         ):
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
 
         filename = raw["filename"]
         if filename != _safe_filename(filename):
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
 
         effective_ttl = self.ttl_days if ttl_days is None else ttl_days
         if time.time() - float(created_at) > effective_ttl * 86400:
-            return None, None, engine_hint, True
+            return None, None, engine_hint, True, None
 
         artifact_path = entry_dir / filename
         if artifact_path.is_symlink() or not artifact_path.is_file():
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
         resolved_artifact = artifact_path.resolve()
         if not resolved_artifact.is_relative_to(entry_dir):
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
 
         try:
-            actual_size, actual_sha = _sha256_file(resolved_artifact)
+            actual_size, actual_sha, payload = _hash_and_maybe_read(
+                resolved_artifact, capture=capture_payload
+            )
         except OSError:
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
         if actual_size != size_bytes or actual_sha != raw["content_sha256"]:
-            return None, None, engine_hint, False
+            return None, None, engine_hint, False, None
 
         entry = CacheEntry(
             key=raw["key"],
@@ -340,10 +371,24 @@ class AnalysisCacheManager:
             created_at=float(created_at),
             status="READY",
         )
-        return entry, resolved_artifact, entry.engine, False
+        return entry, resolved_artifact, entry.engine, False, payload
+
+    def _load_and_validate_entry(
+        self,
+        entry_dir: Path,
+        *,
+        ttl_days: int | None = None,
+    ) -> tuple[CacheEntry | None, Path | None, str | None, bool]:
+        """Return (entry, artifact_path, engine_hint, is_expired)."""
+        entry, artifact_path, engine_hint, is_expired, _ = self._validate_entry_dir(
+            entry_dir, ttl_days=ttl_days, capture_payload=False
+        )
+        return entry, artifact_path, engine_hint, is_expired
 
     @contextmanager
     def _acquire_write_lock(self, key: str) -> Iterator[None]:
+        if not _KEY_RE.match(key):
+            raise ValueError("Invalid analysis cache key")
         lock_key = (self._root, key)
         with _LOCKS_GUARD:
             holder = _KEY_LOCKS.get(lock_key)
@@ -400,12 +445,20 @@ class AnalysisCacheManager:
     ) -> CacheHit | None:
         key = self._build_key(engine, engine_version, source_tree_hash, query_pack_hash, project_id)
         entry_dir = self._entry_dir(key)
-        if not entry_dir.is_dir() or entry_dir.is_symlink():
+        lock_path = self._root / ".locks" / f"{key}.lock"
+        if (
+            fcntl is not None
+            and not entry_dir.is_dir()
+            and not entry_dir.is_symlink()
+            and not lock_path.exists()
+        ):
             return None
         with self._acquire_write_lock(key):
             if not entry_dir.is_dir() or entry_dir.is_symlink():
                 return None
-            entry, artifact_path, _, _ = self._load_and_validate_entry(entry_dir)
+            entry, artifact_path, _, _, payload = self._validate_entry_dir(
+                entry_dir, capture_payload=True
+            )
             if self._is_valid_entry_for(
                 entry,
                 artifact_path,
@@ -416,8 +469,10 @@ class AnalysisCacheManager:
                 query_pack_hash=query_pack_hash,
                 project_id=project_id,
             ):
-                assert entry is not None and artifact_path is not None
-                return CacheHit(entry=entry, artifact_path=artifact_path, _manager=self)
+                assert entry is not None and artifact_path is not None and payload is not None
+                return CacheHit(
+                    entry=entry, artifact_path=artifact_path, _manager=self, _payload=payload
+                )
             logger.warning("Removing corrupt or expired analysis cache entry %s", key[:12])
             shutil.rmtree(entry_dir, ignore_errors=True)
             return None
@@ -440,7 +495,7 @@ class AnalysisCacheManager:
         safe_name = _safe_filename(filename)
 
         with self._acquire_write_lock(key):
-            staging_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=self._root))
+            staging_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{key}-", dir=self._root))
             backup_dir: Path | None = None
             try:
                 staged_artifact = staging_dir / safe_name
@@ -467,8 +522,13 @@ class AnalysisCacheManager:
                     encoding="utf-8",
                 )
                 # On POSIX, os.replace cannot overwrite a non-empty directory; move existing aside first.
+                # Refresh mtime before renaming to .old-* so stale-orphan cleanup never deletes live backups.
                 if final_dir.exists() or final_dir.is_symlink():
-                    backup_dir = self._root / f".old-{uuid4().hex}"
+                    try:
+                        os.utime(final_dir, None, follow_symlinks=False)
+                    except OSError:
+                        pass
+                    backup_dir = self._root / f".old-{key}-{uuid4().hex}"
                     try:
                         os.replace(final_dir, backup_dir)
                     except FileNotFoundError:
@@ -530,34 +590,61 @@ class AnalysisCacheManager:
             payload=payload,
         )
 
+    def _purge_stale_staging_dirs(self, orphan_cutoff: float) -> int:
+        freed_bytes = 0
+        if not self._root.is_dir():
+            return 0
+        try:
+            children = list(self._root.iterdir())
+        except OSError:
+            return 0
+        for child in children:
+            if not child.name.startswith((".tmp-", ".old-")):
+                continue
+            try:
+                st = child.lstat()
+            except OSError:
+                continue
+            if st.st_mtime < orphan_cutoff:
+                if not child.is_symlink() and child.is_dir():
+                    freed_bytes += _dir_size_bytes(child)
+                _cleanup_path(child)
+        return freed_bytes
+
     def purge_project_cache(self, project_id: str) -> dict[str, int]:
         deleted_entries = 0
         freed_bytes = 0
         if not project_id:
             return {"deleted_entries": 0, "freed_bytes": 0}
         for entry_dir in self._iter_entry_dirs():
-            manifest_path = entry_dir / _MANIFEST_NAME
-            try:
-                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
-                continue
-            if isinstance(raw, dict) and raw.get("project_id") == project_id:
-                freed_bytes += _dir_size_bytes(entry_dir)
-                shutil.rmtree(entry_dir, ignore_errors=True)
-                deleted_entries += 1
+            with self._acquire_write_lock(entry_dir.name):
+                if not entry_dir.is_dir() or entry_dir.is_symlink():
+                    continue
+                manifest_path = entry_dir / _MANIFEST_NAME
+                if not manifest_path.is_file() or manifest_path.is_symlink():
+                    continue
+                try:
+                    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(raw, dict) and raw.get("project_id") == project_id:
+                    freed_bytes += _dir_size_bytes(entry_dir)
+                    shutil.rmtree(entry_dir, ignore_errors=True)
+                    deleted_entries += 1
         return {"deleted_entries": deleted_entries, "freed_bytes": freed_bytes}
 
     def purge_all_cache(self) -> dict[str, int]:
         deleted_entries = 0
         freed_bytes = 0
         for entry_dir in self._iter_entry_dirs():
-            freed_bytes += _dir_size_bytes(entry_dir)
-            shutil.rmtree(entry_dir, ignore_errors=True)
-            deleted_entries += 1
-        if self._root.is_dir():
-            for child in self._root.iterdir():
-                if child.name.startswith((".tmp-", ".old-")) or child.name == ".locks":
-                    _cleanup_path(child)
+            with self._acquire_write_lock(entry_dir.name):
+                if not entry_dir.is_dir() or entry_dir.is_symlink():
+                    continue
+                freed_bytes += _dir_size_bytes(entry_dir)
+                shutil.rmtree(entry_dir, ignore_errors=True)
+                deleted_entries += 1
+        # Keep .locks intact for flock inode stability; only reap stale orphaned staging dirs.
+        freed_bytes += self._purge_stale_staging_dirs(time.time() - _ORPHAN_STAGING_MAX_AGE_SECONDS)
         return {"deleted_entries": deleted_entries, "freed_bytes": freed_bytes}
 
     def purge_expired(self, ttl_days: int | None = None) -> dict[str, int]:
@@ -568,35 +655,30 @@ class AnalysisCacheManager:
         deleted_entries = 0
         freed_bytes = 0
         for entry_dir in self._iter_entry_dirs():
-            manifest_path = entry_dir / _MANIFEST_NAME
-            created_at: float | None = None
-            try:
-                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-                val = raw.get("created_at") if isinstance(raw, dict) else None
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    created_at = float(val)
-            except (OSError, UnicodeDecodeError, ValueError):
-                pass
-            if created_at is None:
-                try:
-                    created_at = entry_dir.stat().st_mtime
-                except OSError:
+            with self._acquire_write_lock(entry_dir.name):
+                if not entry_dir.is_dir() or entry_dir.is_symlink():
                     continue
-            if created_at < cutoff:
-                freed_bytes += _dir_size_bytes(entry_dir)
-                shutil.rmtree(entry_dir, ignore_errors=True)
-                deleted_entries += 1
-        if self._root.is_dir():
-            orphan_cutoff = min(cutoff, time.time() - 3600)
-            for child in self._root.iterdir():
-                if not child.name.startswith((".tmp-", ".old-")):
-                    continue
-                try:
-                    if child.stat().st_mtime < orphan_cutoff:
-                        freed_bytes += _dir_size_bytes(child) if child.is_dir() else 0
-                        _cleanup_path(child)
-                except OSError:
-                    continue
+                manifest_path = entry_dir / _MANIFEST_NAME
+                created_at: float | None = None
+                if manifest_path.is_file() and not manifest_path.is_symlink():
+                    try:
+                        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        val = raw.get("created_at") if isinstance(raw, dict) else None
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            created_at = float(val)
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        pass
+                if created_at is None:
+                    try:
+                        created_at = entry_dir.lstat().st_mtime
+                    except OSError:
+                        continue
+                if created_at < cutoff:
+                    freed_bytes += _dir_size_bytes(entry_dir)
+                    shutil.rmtree(entry_dir, ignore_errors=True)
+                    deleted_entries += 1
+        orphan_cutoff = min(cutoff, time.time() - _ORPHAN_STAGING_MAX_AGE_SECONDS)
+        freed_bytes += self._purge_stale_staging_dirs(orphan_cutoff)
         return {"deleted_entries": deleted_entries, "freed_bytes": freed_bytes}
 
     def cache_stats(self) -> dict[str, Any]:
@@ -607,10 +689,15 @@ class AnalysisCacheManager:
         by_engine: dict[str, dict[str, int]] = {}
 
         for entry_dir in self._iter_entry_dirs():
+            with self._acquire_write_lock(entry_dir.name):
+                if not entry_dir.is_dir() or entry_dir.is_symlink():
+                    continue
+                size = _dir_size_bytes(entry_dir)
+                entry, _, engine_hint, _, _ = self._validate_entry_dir(
+                    entry_dir, capture_payload=False
+                )
             total_entries += 1
-            size = _dir_size_bytes(entry_dir)
             total_bytes += size
-            entry, _, engine_hint, _ = self._load_and_validate_entry(entry_dir)
             if entry is not None:
                 ready_entries += 1
             else:
