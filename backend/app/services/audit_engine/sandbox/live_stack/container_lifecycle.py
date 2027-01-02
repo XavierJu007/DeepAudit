@@ -254,7 +254,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
         effective_mem = mem_limit or self._mem_limit
         effective_pids = pids_limit or self._pids_limit
         default_tmpfs = {'/tmp': 'rw,nosuid,nodev,mode=1777,size=256m', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}
-        kwargs: dict[str, Any] = {'image': image, 'name': f'shadowlens-{self._stack_id}-{role}', 'command': command, 'detach': True, 'init': True, 'labels': self._stack_labels(role), 'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'], 'privileged': False, 'devices': [], 'ipc_mode': 'private', 'read_only': read_only, 'tmpfs': tmpfs if tmpfs is not None else default_tmpfs, 'mem_limit': effective_mem, 'memswap_limit': effective_mem, 'pids_limit': effective_pids, 'ulimits': _ls_attr('_stack_ulimits', _stack_ulimits)(), 'user': user, 'environment': environment or {}}
+        kwargs: dict[str, Any] = {'image': image, 'name': f'shadowlens-{self._stack_id}-{role}', 'command': command, 'detach': True, 'init': True, 'labels': self._stack_labels(role, ephemeral=True), 'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'], 'privileged': False, 'devices': [], 'ipc_mode': 'private', 'read_only': read_only, 'tmpfs': tmpfs if tmpfs is not None else default_tmpfs, 'mem_limit': effective_mem, 'memswap_limit': effective_mem, 'pids_limit': effective_pids, 'ulimits': _ls_attr('_stack_ulimits', _stack_ulimits)(), 'user': user, 'environment': environment or {}}
         if nano_cpus is not None:
             kwargs['nano_cpus'] = int(nano_cpus)
         if volumes:
@@ -274,6 +274,8 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
             kwargs['network_mode'] = network_mode
         if attach_internal_network and self._network is None:
             raise RuntimeError('Internal stack network has not been created')
+        if attach_internal_network:
+            kwargs['network_mode'] = self._network.name
         container = client.containers.create(**kwargs)
         self._containers.append(container)
         if attach_internal_network:
@@ -285,7 +287,12 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
                     if net_name != self._network.name:
                         client.networks.get(net_name).disconnect(container, force=True)
                 aliases = [alias] if alias else None
-                self._network.connect(container, aliases=aliases)
+                if self._network.name in existing_nets:
+                    if aliases:
+                        self._network.disconnect(container, force=True)
+                        self._network.connect(container, aliases=aliases)
+                else:
+                    self._network.connect(container, aliases=aliases)
                 container.reload()
                 post_attrs = getattr(container, 'attrs', None) or {}
                 post_networks = (post_attrs.get('NetworkSettings') or {}).get('Networks')
@@ -452,7 +459,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
             for attempt in range(1, _ls_attr('_BUILD_RETRY_MAX_ATTEMPTS', _BUILD_RETRY_MAX_ATTEMPTS) + 1):
                 retry_cleanup_cmd = f"find {m2_local} -name '*.lastUpdated' -delete 2>/dev/null || true; " if attempt > 1 and self._allow_dependency_cache else ''
                 build_script = f'{base_build_script_head}{retry_cleanup_cmd}{build_script_tail}'
-                builder = self._create_hardened_container(client, role='maven-build', image=self._blueprint.build_image or _ls_attr('DEFAULT_MAVEN_BUILD_IMAGE', DEFAULT_MAVEN_BUILD_IMAGE), entrypoint=[], command=['sh', '-ec', build_script], alias=None, mem_limit='2g', pids_limit=256, read_only=True, user='65534:65534', environment=mvn_env, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=1g', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode=build_network_mode)
+                builder = self._create_hardened_container(client, role='maven-build', image=self._blueprint.build_image or _ls_attr('DEFAULT_MAVEN_BUILD_IMAGE', DEFAULT_MAVEN_BUILD_IMAGE), entrypoint=[''], command=['sh', '-ec', build_script], alias=None, mem_limit='2g', pids_limit=256, read_only=True, user='65534:65534', environment=mvn_env, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=1g', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode=build_network_mode)
                 try:
                     if attempt == 1:
                         self._upload_project_source(builder, '/src')
@@ -549,7 +556,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
 
     def _run_offline_probe_container(self, client: docker.DockerClient, *, role: str, image: str, command: list[str], timeout: float=15.0) -> tuple[int, str]:
         """Run a short-lived zero-network hardened probe command inside ``image``."""
-        probe = self._create_hardened_container(client, role=role, image=image, entrypoint=[], command=command, alias=None, mem_limit='128m', pids_limit=32, nano_cpus=1000000000, read_only=True, user='65534:65534', tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=32m'}, attach_internal_network=False, network_mode='none')
+        probe = self._create_hardened_container(client, role=role, image=image, entrypoint=[''], command=command, alias=None, mem_limit='128m', pids_limit=32, nano_cpus=1000000000, read_only=True, user='65534:65534', tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=32m'}, attach_internal_network=False, network_mode='none')
         try:
             probe.start()
             wait_res = probe.wait(timeout=timeout)
@@ -607,7 +614,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
             command = ['sh', '-ec', 'mkdir -p /tmp/pip-cache && python3 -m pip install --no-cache-dir --disable-pip-version-check --target /deps/pkg -r /src/requirements.txt && chmod -R a+rX /deps/pkg']
         try:
             for attempt in range(1, _ls_attr('_BUILD_RETRY_MAX_ATTEMPTS', _BUILD_RETRY_MAX_ATTEMPTS) + 1):
-                builder = self._create_hardened_container(client, role='py-deps-build', image=image, entrypoint=[], command=command, alias=None, mem_limit='1536m', pids_limit=256, nano_cpus=2000000000, read_only=True, user='65534:65534', environment={'HOME': '/tmp', 'TMPDIR': '/tmp', 'PIP_CACHE_DIR': '/tmp/pip-cache'}, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=512m', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode='bridge')
+                builder = self._create_hardened_container(client, role='py-deps-build', image=image, entrypoint=[''], command=command, alias=None, mem_limit='1536m', pids_limit=256, nano_cpus=2000000000, read_only=True, user='65534:65534', environment={'HOME': '/tmp', 'TMPDIR': '/tmp', 'PIP_CACHE_DIR': '/tmp/pip-cache'}, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=512m', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode='bridge')
                 try:
                     if attempt == 1:
                         if not builder.put_archive('/deps', _ls_attr('_make_writable_subdir_tar', _make_writable_subdir_tar)('pkg')):
@@ -773,7 +780,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
         build_script = 'set -e; mkdir -p /tmp/build /tmp/gocache /tmp/gopath /gomodcache/cache && cp -r /src/. /tmp/build/ && chmod -R u+w /tmp/build && cd /tmp/build && go build -o /out/bin/server "$1" && chmod 0555 /out/bin/server'
         try:
             for attempt in range(1, _ls_attr('_BUILD_RETRY_MAX_ATTEMPTS', _BUILD_RETRY_MAX_ATTEMPTS) + 1):
-                builder = self._create_hardened_container(client, role='go-build', image=effective_build_image, entrypoint=[], command=['sh', '-ec', build_script, '--', main_pkg], alias=None, mem_limit='2g', pids_limit=256, nano_cpus=2000000000, read_only=True, user='65534:65534', environment=go_env, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=1g', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode='bridge')
+                builder = self._create_hardened_container(client, role='go-build', image=effective_build_image, entrypoint=[''], command=['sh', '-ec', build_script, '--', main_pkg], alias=None, mem_limit='2g', pids_limit=256, nano_cpus=2000000000, read_only=True, user='65534:65534', environment=go_env, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=1g', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode='bridge')
                 try:
                     if attempt == 1:
                         if not builder.put_archive('/out', _ls_attr('_make_writable_subdir_tar', _make_writable_subdir_tar)('bin')):
@@ -883,7 +890,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
         build_script = f'set -e; mkdir -p /tmp/node-build /tmp/npm-cache; {seed_npm_cmd}cp /src/package.json /tmp/node-build/ && if [ -f /src/package-lock.json ]; then cp /src/package-lock.json /tmp/node-build/; fi && cd /tmp/node-build && {install_cmd} && cp -r /tmp/node-build/node_modules/. /deps/node_modules/ && chmod -R a+rX /deps/node_modules'
         try:
             for attempt in range(1, _ls_attr('_BUILD_RETRY_MAX_ATTEMPTS', _BUILD_RETRY_MAX_ATTEMPTS) + 1):
-                builder = self._create_hardened_container(client, role='node-deps-build', image=npm_image, entrypoint=[], command=['sh', '-ec', build_script], alias=None, mem_limit='1536m', pids_limit=256, nano_cpus=2000000000, read_only=True, user='65534:65534', environment=npm_env, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=512m', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode='bridge')
+                builder = self._create_hardened_container(client, role='node-deps-build', image=npm_image, entrypoint=[''], command=['sh', '-ec', build_script], alias=None, mem_limit='1536m', pids_limit=256, nano_cpus=2000000000, read_only=True, user='65534:65534', environment=npm_env, volumes=volumes, tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=512m', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=256m'}, attach_internal_network=False, network_mode='bridge')
                 try:
                     if attempt == 1:
                         if not builder.put_archive('/deps', _ls_attr('_make_writable_subdir_tar', _make_writable_subdir_tar)('node_modules')):

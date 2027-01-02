@@ -44,6 +44,7 @@ from app.models.prompt_template import PromptTemplate
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import MAX_ARCHIVE_BYTES, ArchiveError, extract_zip
+from app.services.audit_engine.workspace_loader import _strip_untrusted_git_metadata
 from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.llm.service import LLMService
 from app.services.llm.types import sanitized_llm_detail
@@ -169,6 +170,7 @@ async def process_zip_task(
                     str(extract_dir),
                     cancel_check=lambda: task_control.is_cancelled(task_id),
                 )
+            await asyncio.to_thread(_strip_untrusted_git_metadata, extract_dir)
 
             # 获取用户自定义排除模式
             scan_config = (user_config or {}).get("scan_config", {})

@@ -117,7 +117,7 @@ class TestPatchVerificationHardening:
         assert outcome == OUTCOME_TESTS_PASSED and exit_code == 0
         run_kwargs = fake_client.containers.run.call_args.kwargs
         assert run_kwargs["network_mode"] == "none"
-        assert run_kwargs["entrypoint"] == []
+        assert run_kwargs["entrypoint"] == [""]
         fake_client.images.get.assert_called_once_with("python:3.12-slim-bookworm")
 
         # Full service path ignores persisted profile.network_disabled=False.
@@ -156,7 +156,7 @@ class TestPatchVerificationHardening:
                 assert run.outcome == OUTCOME_TESTS_PASSED
                 kwargs = fake_client.containers.run.call_args.kwargs
                 assert kwargs["network_mode"] == "none"
-                assert kwargs["entrypoint"] == []
+                assert kwargs["entrypoint"] == [""]
         finally:
             await engine.dispose()
 

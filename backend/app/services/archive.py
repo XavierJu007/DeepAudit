@@ -55,6 +55,12 @@ def validate_zip(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     return entries
 
 
+def _should_skip_zip_entry(path: PurePosixPath) -> bool:
+    if path.parts and path.parts[0] == "__MACOSX":
+        return True
+    return any(part.casefold() == ".git" for part in path.parts)
+
+
 def extract_zip(
     archive: zipfile.ZipFile,
     destination: str,
@@ -66,23 +72,32 @@ def extract_zip(
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ArchiveError("ZIP destination must be empty")
-    useful = [e for e in entries if not e.filename.startswith("__MACOSX/")]
     # Stage writes so a corrupt archive, quota violation or cancellation leaves no partial tree.
     with tempfile.TemporaryDirectory(prefix=".extract-", dir=root.parent) as staging:
         stage = Path(staging)
         total = 0
-        for entry in useful:
+        for entry in entries:
             if cancel_check and cancel_check():
                 raise asyncio.CancelledError("ZIP extraction cancelled")
-            path = PurePosixPath(entry.filename.replace("\\", "/"))
-            target = stage.joinpath(*path.parts)
-            if entry.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
+            normalized = entry.filename.replace("\\", "/")
+            path = PurePosixPath(normalized)
+            if _should_skip_zip_entry(path):
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
+            target = stage.joinpath(*path.parts)
+            if entry.is_dir() or normalized.endswith("/"):
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
+                    raise ArchiveError("ZIP contains conflicting file and directory paths") from exc
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                output_ctx = target.open("xb")
+            except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
+                raise ArchiveError("ZIP contains conflicting file and directory paths") from exc
             max_ratio_bytes = max(entry.compress_size, 1) * settings.ZIP_MAX_COMPRESSION_RATIO
             written = 0
-            with archive.open(entry) as source, target.open("xb") as output:
+            with archive.open(entry) as source, output_ctx as output:
                 while chunk := source.read(64 * 1024):
                     if cancel_check and cancel_check():
                         raise asyncio.CancelledError("ZIP extraction cancelled")

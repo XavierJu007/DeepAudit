@@ -276,16 +276,33 @@ def apply_unified_patch_strict(workspace_dir: Path, patch_text: str) -> tuple[bo
     try:
         file_patches = parse_diff(patch_text)
         planned_writes: list[tuple[Path, str | None]] = []
+        planned_files: set[Path] = set()
+        planned_dirs: set[Path] = set()
+        planned_deletions: set[Path] = set()
 
         for fpatch in file_patches:
             target = safe_resolve(root_resolved, fpatch.target_path)
 
             if fpatch.old_path is None:
-                # Creating a new file
-                if target.exists():
+                # Creating a new file: validate ancestor non-directory & intra-patch collisions.
+                ancestors: list[Path] = []
+                cur = target.parent
+                while cur != root_resolved:
+                    ancestors.append(cur)
+                    cur = cur.parent
+                for anc in reversed(ancestors):
+                    if anc in planned_files:
+                        raise ValueError("Patch parent path collides with a patched file")
+                    if anc.exists() and not anc.is_dir() and anc not in planned_deletions:
+                        raise ValueError("Patch parent path collides with an existing non-directory")
+                if target in planned_dirs:
+                    raise ValueError("Patch target path collides with a required parent directory")
+                if target.exists() and target not in planned_deletions:
                     raise ValueError("Target file already exists for new-file patch")
                 new_lines, new_trailing_nl = apply_hunks([], False, fpatch.hunks)
                 content = "\n".join(new_lines) + ("\n" if (new_lines and new_trailing_nl) else "")
+                planned_dirs.update(ancestors)
+                planned_files.add(target)
                 planned_writes.append((target, content))
                 continue
 
@@ -312,11 +329,15 @@ def apply_unified_patch_strict(workspace_dir: Path, patch_text: str) -> tuple[bo
             if fpatch.new_path is None:
                 if updated_lines:
                     raise ValueError("Delete-file patch did not remove full file content")
+                planned_deletions.add(target)
                 planned_writes.append((target, None))
             else:
+                if target in planned_dirs:
+                    raise ValueError("Patch target path collides with a required parent directory")
                 content = line_sep.join(updated_lines) + (
                     line_sep if (updated_lines and updated_trailing_nl) else ""
                 )
+                planned_files.add(target)
                 planned_writes.append((target, content))
     except (UnicodeDecodeError, ValueError) as exc:
         return False, redact_secrets(str(exc))[:240]

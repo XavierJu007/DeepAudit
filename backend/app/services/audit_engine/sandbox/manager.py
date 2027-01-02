@@ -43,7 +43,12 @@ _MANAGED_LABELS: tuple[tuple[str, str], ...] = (
 )
 _TASK_ID_LABELS: tuple[str, ...] = ("deepaudit.task_id", "shadowlens.task_id")
 _TEMP_CLEANUP_ROOT = Path("/tmp")
-_TEMP_DIR_PREFIXES: tuple[str, ...] = ("deepaudit-", "shadowlens-patch-")
+_TEMP_DIR_PREFIXES: tuple[str, ...] = (
+    "deepaudit-",
+    "shadowlens-patch-",
+    "shadowlens-pv-",
+    "shadowlens-dp-",
+)
 _ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
 _SANDBOX_MAX_FSIZE_BYTES = 268_435_456  # 256 MiB max single file size
 _SANDBOX_MAX_NOFILE = 1024

@@ -241,9 +241,14 @@ def test_work_files_rejects_symlinks_fifos_and_hardlinks(tmp_path: Path):
 
 
 def test_patch_verification_safe_copy_and_hardened_container_kwargs(tmp_path: Path):
-    # Verify zero symlinks=True remains in patch_verification_service.py
-    svc_source = Path(patch_verification_service.__file__).read_text(encoding="utf-8")
-    assert "symlinks=True" not in svc_source
+    # Verify zero symlinks=True remains in patch_verification_service.py or patch_verify_service_pkg/*.py
+    svc_file = Path(patch_verification_service.__file__)
+    pkg_files = sorted(svc_file.with_name("patch_verify_service_pkg").rglob("*.py"))
+    assert pkg_files, "Expected patch_verify_service_pkg/*.py modules"
+    for source_path in [svc_file, *pkg_files]:
+        assert "symlinks=True" not in source_path.read_text(encoding="utf-8"), (
+            f"Forbidden symlinks=True found in {source_path}"
+        )
 
     # Verify _copy_workspace skips symlinks, dir symlinks, dangling symlinks, FIFOs, and .git
     src = tmp_path / "src"

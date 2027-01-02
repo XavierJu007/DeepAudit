@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import tempfile
 import uuid
 import zipfile
@@ -53,6 +54,7 @@ from app.services.patch_verification_service import (
     validate_working_subdir,
 )
 from app.services.zip_storage import open_project_zip
+from app.utils.async_utils import prepare_in_thread
 from app.utils.git_transport import validate_git_url
 from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import repository_token
@@ -167,9 +169,14 @@ def _client_ip(request: Request) -> str | None:
     return request.client.host if request.client else None
 
 
-def _extract_archive_file(archive_file: Any, dest_dir: str) -> Path:
+def _extract_archive_file(
+    archive_file: Any,
+    dest_dir: str,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
     with zipfile.ZipFile(archive_file, "r") as zf:
-        extract_zip(zf, dest_dir)
+        extract_zip(zf, dest_dir, cancel_check=cancel_check)
     return _unwrap_single_root(dest_dir)
 
 
@@ -376,16 +383,16 @@ async def _run_with_project_workspace(
     runner: Callable[[Path], Awaitable[Any]],
 ) -> Any:
     if project.source_type == "zip":
+        src_tmp = tempfile.mkdtemp(prefix="shadowlens-pv-src-")
         try:
-            with tempfile.TemporaryDirectory(prefix="shadowlens-pv-src-") as src_tmp:
-                async with open_project_zip(project.id, project.owner_id) as archive:
-                    workspace_dir = await asyncio.to_thread(_extract_archive_file, archive, src_tmp)
-                try:
-                    return await runner(workspace_dir)
-                except ValueError as exc:
-                    raise HTTPException(
-                        status_code=400, detail=redact_secrets(str(exc))[:200]
-                    ) from None
+            async with open_project_zip(project.id, project.owner_id) as archive:
+                workspace_dir = await prepare_in_thread(_extract_archive_file, archive, src_tmp)
+            try:
+                return await runner(workspace_dir)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=redact_secrets(str(exc))[:200]
+                ) from None
         except HTTPException:
             raise
         except FileNotFoundError:
@@ -395,6 +402,8 @@ async def _run_with_project_workspace(
                 status_code=400,
                 detail=f"ZIP 文件无效或包含不安全内容: {redact_secrets(str(exc))[:160]}",
             ) from None
+        finally:
+            await asyncio.to_thread(shutil.rmtree, src_tmp, True)
 
     if project.source_type == "repository" and project.repository_url:
         if not await asyncio.to_thread(
