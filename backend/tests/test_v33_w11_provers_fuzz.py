@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,12 @@ from typing import Any
 import pytest
 import z3
 
+from app.services.audit_engine import sanitizer_bypass_prover
 from app.services.audit_engine.sanitizer_bypass_prover import (
     SanitizerProof,
     prove_sanitizer_strength,
 )
+from app.services.audit_engine.sanitizer_prover_pkg import concrete_sandbox
 from app.services.audit_engine.sanitizer_prover_pkg.ast_validator import _prepare_python_target
 from app.services.audit_engine.symbolic_constraint_prover import (
     ConstraintPredicate,
@@ -829,3 +832,273 @@ def test_fuzz_sanitizer_non_ascii_identifiers_and_unicode() -> None:
     assert sym_res.status == "sat_bypass_proven"
     assert isinstance(sym_res.witness_input, str)
     assert " " not in sym_res.witness_input and len(sym_res.witness_input) <= 16
+
+
+# ===========================================================================
+# 3. Wave 11b targeted regressions (all 7 confirmed bugs)
+# ===========================================================================
+
+
+def test_w11b_regex_quantifier_zero_and_nullable_lower_bound_parity() -> None:
+    """Bugs 1 & 2: {0}/{0,0} compiles to empty in Z3, and {lo,} reaches lo on nullable atoms."""
+    # Bug 1: {0} / {0,0} must only match empty string in Z3 and fallback.
+    for pat in (r"^.{0}$", r"^.{0,0}$", r"^(?:;id){0}$"):
+        code = f'import re\ndef f(x: str) -> bool:\n    return bool(re.fullmatch(r"{pat}", x))\n'
+        for fb in (False, True):
+            res = prove_code_path_constraints(code, "command_injection", force_fallback=fb)
+            assert res.status == "unsat_guarded", (pat, fb, res)
+            _assert_json_roundtrip(res)
+
+    for pat in (r"^(?:ab){0};id$", r"^a{0,0};id$"):
+        code = f'import re\ndef f(x: str) -> bool:\n    return bool(re.fullmatch(r"{pat}", x))\n'
+        for fb in (False, True):
+            res = prove_code_path_constraints(code, "command_injection", force_fallback=fb)
+            assert res.status == "sat_bypass_proven", (pat, fb, res)
+            assert res.witness_input == ";id"
+
+    z3_zero = _compile_regex_pred_z3(
+        z3, ConstraintPredicate("z0", "regex_fullmatch", "x", r"^a{0}$"), "python"
+    )
+    for sample, expected in (("", True), ("a", False), ("aa", False)):
+        s = z3.Solver()
+        s.add(z3.InRe(z3.StringVal(sample), z3_zero))
+        assert (s.check() == z3.sat) is expected
+
+    # Bug 2: {lo,} on nullable atoms must reach lo without early exit or step blowup.
+    nullable_cases = (
+        (r"(a?){2,}", ("", "a", "aa", "aaa")),
+        (r"(a?){5,}", ("", "a", "aa", "aaaaaa")),
+        (r"(?:a|b?){6,}", ("", "a", "b", "ab", "ba", ";id")),
+        (r"((a?){64,}){64,}", ("", "a", "aa")),
+    )
+    for pat, samples in nullable_cases:
+        pred = ConstraintPredicate("nl", "regex_fullmatch", "x", pat)
+        parsed = _parse_regex_predicate(pred, "python")
+        z3_re = _compile_regex_pred_z3(z3, pred, "python")
+        rx = re.compile(rf"\A(?:{pat})\Z")
+        for sample in samples:
+            expected = bool(rx.fullmatch(sample))
+            assert _eval_parsed_regex(parsed, "regex_fullmatch", sample) is expected
+            sol = z3.Solver()
+            sol.set("timeout", 250)
+            sol.add(z3.InRe(z3.StringVal(sample), z3_re))
+            assert (sol.check() == z3.sat) is expected
+
+    # Non-nullable {lo,} still requires at least lo repetitions.
+    non_null_pred = ConstraintPredicate("nn", "regex_fullmatch", "x", r"a{5,}")
+    non_null_parsed = _parse_regex_predicate(non_null_pred, "python")
+    assert _eval_parsed_regex(non_null_parsed, "regex_fullmatch", "aa") is False
+    assert _eval_parsed_regex(non_null_parsed, "regex_fullmatch", "aaaaa") is True
+
+    # End-to-end (a?){5,};id parity across Z3 and python_fallback.
+    bypass_code = (
+        'import re\ndef f(x: str) -> bool:\n    return bool(re.fullmatch(r"(a?){5,};id", x))\n'
+    )
+    for fb in (False, True):
+        res = prove_code_path_constraints(bypass_code, "command_injection", force_fallback=fb)
+        assert res.status == "sat_bypass_proven", fb
+        assert res.witness_input == ";id"
+
+
+def test_w11b_z3_ignorecase_mixed_ranges_and_unicode_classes() -> None:
+    """Bugs 3 & 4: Z3 handles mixed-boundary ignorecase ranges and Unicode > 0xff in . / [^...]."""
+    # Bug 3: mixed-boundary ranges [A-_], [Z-a], [@-b], and negated [^A-_] under ignorecase.
+    range_cases = (
+        ("[A-_]", ("A", "a", "Z", "z", "[", "_", "`", "0")),
+        ("[Z-a]", ("Z", "z", "a", "A", "[", "`", "B", "b", "Y", "y")),
+        ("[@-b]", ("@", "A", "a", "B", "b", "Z", "z", "C", "c")),
+        ("[^A-_]", ("a", "z", "A", "_", "`", "!", "0")),
+    )
+    for pat, chars in range_cases:
+        pred = ConstraintPredicate("ic", "regex_fullmatch", "x", pat, flags="i")
+        parsed = _parse_regex_predicate(pred, "python")
+        z3_re = _compile_regex_pred_z3(z3, pred, "python")
+        rx = re.compile(pat, re.IGNORECASE)
+        for ch in chars:
+            expected = bool(rx.fullmatch(ch))
+            assert _eval_parsed_regex(parsed, "regex_fullmatch", ch) is expected, (pat, ch)
+            sol = z3.Solver()
+            sol.set("timeout", 250)
+            sol.add(z3.InRe(z3.StringVal(ch), z3_re))
+            assert (sol.check() == z3.sat) is expected, (pat, ch)
+
+    # Bug 4: '.' and negated classes allow Unicode > 0xff while '.' still excludes '\n' unless DOTALL.
+    unicode_cases = (
+        (r"^[^<>]+$", "", False, ("\uff1c", "\u0100", "\U0001f600", "<", ">", "abc")),
+        (r"^.$", "", False, ("\u0100", "\uff1c", "\U0001f600", "a", "\n")),
+        (r"^.$", "s", False, ("\u0100", "\n", "a")),
+        (r"^\D+$", "", True, ("\u0100", "\uff1c", "0", "a")),
+        (r"^\W+$", "", True, ("\u0100", "!", "a")),
+        (r"^\S+$", "", True, ("\u0100", "a", " ")),
+    )
+    for pat, flags, ascii_classes, samples in unicode_cases:
+        pred = ConstraintPredicate("uc", "regex_fullmatch", "x", pat, flags=flags)
+        parsed = _parse_regex_predicate(pred, "python")
+        z3_re = _compile_regex_pred_z3(z3, pred, "python")
+        re_flags = (re.DOTALL if "s" in flags else 0) | (re.ASCII if ascii_classes else 0)
+        rx = re.compile(pat, re_flags)
+        for sample in samples:
+            expected = bool(rx.fullmatch(sample))
+            assert _eval_parsed_regex(parsed, "regex_fullmatch", sample) is expected, (
+                pat,
+                flags,
+                sample,
+            )
+            sol = z3.Solver()
+            sol.set("timeout", 250)
+            sol.add(z3.InRe(z3.StringVal(sample), z3_re))
+            assert (sol.check() == z3.sat) is expected, (pat, flags, sample)
+
+
+def test_w11b_sink_required_triggers_no_false_unsat() -> None:
+    """Bug 5: _SINK_REQUIRED_TRIGGERS includes '=' for xss and '.' for open_redirect."""
+    xss_code = 'import re\ndef f(x: str) -> bool:\n    return bool(re.fullmatch(r"^[a-z=]+$", x))\n'
+    xss_z3 = prove_code_path_constraints(xss_code, "xss", force_fallback=False)
+    xss_fb = prove_code_path_constraints(xss_code, "xss", force_fallback=True)
+    assert xss_z3.status == "sat_bypass_proven"
+    assert isinstance(xss_z3.witness_input, str) and "=" in xss_z3.witness_input
+    assert xss_fb.status != "unsat_guarded"
+
+    redir_code = (
+        'import re\ndef f(x: str) -> bool:\n    return bool(re.fullmatch(r"^[a-z.]+$", x))\n'
+    )
+    redir_z3 = prove_code_path_constraints(redir_code, "open_redirect", force_fallback=False)
+    redir_fb = prove_code_path_constraints(redir_code, "open_redirect", force_fallback=True)
+    assert redir_z3.status == "sat_bypass_proven"
+    assert isinstance(redir_z3.witness_input, str) and "evil.com" in redir_z3.witness_input
+    assert redir_fb.status != "unsat_guarded"
+
+    # Strict alnum allowlists remain unsat_guarded on both backends.
+    strict_code = (
+        'import re\ndef f(x: str) -> bool:\n    return bool(re.fullmatch(r"^[a-z]+$", x))\n'
+    )
+    for sink in ("xss", "open_redirect"):
+        for fb in (False, True):
+            res = prove_code_path_constraints(strict_code, sink, force_fallback=fb)
+            assert res.status == "unsat_guarded", (sink, fb, res)
+
+
+def test_w11b_deep_ast_recursion_error_guards() -> None:
+    """Bug 6: Deep valid AST chains guard traversal and ast.unparse against RecursionError."""
+    deep_cases = (
+        "def f(s):\n    return " + " + ".join(["s"] * 300),
+        "def f(s):\n    return " + " + ".join(["s"] * 500),
+        "def f(s):\n    return " + " + ".join(["s"] * 1200),
+        "def f(s):\n    return s" + ".strip()" * 250,
+        "s" + ".strip()" * 250,
+        "def f(s):\n    return " + "not " * 1200 + "bool(s)",
+    )
+    for snippet in deep_cases:
+        code, fn, reason = _prepare_python_target(snippet, "")
+        assert (code is not None and fn is not None and reason is None) or (
+            code is None and fn is None and isinstance(reason, str) and bool(reason)
+        )
+        proof = prove_sanitizer_strength(snippet, sink_kind="xss", lang="python")
+        assert isinstance(proof, SanitizerProof)
+        _assert_json_roundtrip(proof)
+
+        for fb in (False, True):
+            sym_res = prove_code_path_constraints(snippet, "command_injection", force_fallback=fb)
+            assert isinstance(sym_res, SymbolicProofResult)
+            assert sym_res.status in {"unknown", "sat_bypass_proven"}
+            _assert_json_roundtrip(sym_res)
+
+
+def test_w11b_concrete_sandbox_unknown_sink_and_lone_surrogates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug 7: Unknown sink_kind and lone surrogates fail cleanly without KeyError/UnicodeEncodeError/proc leak."""
+    # Unknown sink_kind handled cleanly in both _run_concrete_probes and prove_sanitizer_strength.
+    unknown_run = concrete_sandbox._run_concrete_probes(
+        "def f(s): return s", "f", "xxe", "def f(s): return s"
+    )
+    assert unknown_run["status"] == "error"
+    assert "xxe" in unknown_run["reason"]
+
+    unknown_proof = prove_sanitizer_strength("def f(s): return s", sink_kind="xxe", lang="python")
+    assert unknown_proof.verdict == "inconclusive"
+    assert unknown_proof.static_assessment["execution_mode"] == "sandbox_error"
+    assert unknown_proof.tested_payloads_count == 0
+    _assert_json_roundtrip(unknown_proof)
+
+    # Lone surrogate snippet fails cleanly across AST validator, prover, symbolic extractor, and sandbox.
+    surrogate_snippet = "def f(s): return '\ud800' + s"
+    code, fn, reason = _prepare_python_target(surrogate_snippet, "")
+    assert code is None and fn is None and isinstance(reason, str) and reason
+
+    surrogate_proof = prove_sanitizer_strength(surrogate_snippet, sink_kind="xss", lang="python")
+    assert surrogate_proof.verdict == "inconclusive"
+    assert surrogate_proof.static_assessment["execution_mode"] == "ast_rejected"
+    assert surrogate_proof.tested_payloads_count == 0
+    _assert_json_roundtrip(surrogate_proof)
+
+    surrogate_sym = prove_code_path_constraints(surrogate_snippet, "xss")
+    assert surrogate_sym.status == "unknown"
+    _assert_json_roundtrip(surrogate_sym)
+
+    direct_run = concrete_sandbox._run_concrete_probes(
+        surrogate_snippet, "f", "xss", surrogate_snippet
+    )
+    assert direct_run["status"] == "error"
+
+    # Unescaped lone surrogate from JSON serializer is rejected BEFORE spawning Popen.
+    popen_calls = 0
+
+    def _fail_if_spawned(*_a: Any, **_kw: Any) -> Any:
+        nonlocal popen_calls
+        popen_calls += 1
+        raise AssertionError("Popen should not be called when req_json fails UTF-8 encoding")
+
+    class _RawJson:
+        @staticmethod
+        def dumps(obj: Any) -> str:
+            return json.dumps(obj, ensure_ascii=False)
+
+        @staticmethod
+        def loads(text: str) -> Any:
+            return json.loads(text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sanitizer_bypass_prover, "json", _RawJson)
+        mp.setattr(concrete_sandbox, "json", _RawJson)
+        mp.setattr(concrete_sandbox.subprocess, "Popen", _fail_if_spawned)
+        enc_err = concrete_sandbox._run_concrete_probes(
+            surrogate_snippet, "f", "xss", surrogate_snippet
+        )
+    assert popen_calls == 0
+    assert enc_err["status"] == "error"
+    assert "UnicodeEncodeError" in enc_err["reason"]
+
+    # If communicate() raises UnicodeEncodeError after spawn, child proc is killed and waited in finally.
+    events: list[str] = []
+
+    class _FakeProc:
+        returncode = None
+        _alive = True
+
+        def communicate(
+            self, input: str | None = None, timeout: float | None = None
+        ) -> tuple[str, str]:
+            events.append("communicate")
+            raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+        def poll(self) -> int | None:
+            events.append("poll")
+            return None if self._alive else -9
+
+        def kill(self) -> None:
+            events.append("kill")
+            self._alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append("wait")
+            return -9
+
+    with monkeypatch.context() as mp:
+        mp.setattr(concrete_sandbox.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+        comm_err = concrete_sandbox._run_concrete_probes(
+            "def f(s): return s", "f", "xss", "def f(s): return s"
+        )
+    assert comm_err["status"] == "error"
+    assert "UnicodeEncodeError" in comm_err["reason"]
+    assert events == ["communicate", "poll", "kill", "wait"]

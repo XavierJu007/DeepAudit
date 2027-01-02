@@ -170,9 +170,9 @@ _STRING_CANDIDATES: dict[str, tuple[str, ...]] = {
 _SINK_REQUIRED_TRIGGERS: dict[str, tuple[str, ...]] = {
     "path_traversal": (".", "/", "\\", ";", "\x00"),
     "sql_injection": ("'", ";", "-", "/", "*"),
-    "xss": ("<", ">", ":", '"', "'"),
+    "xss": ("<", ">", ":", '"', "'", "="),
     "command_injection": (";", "&", "|", "$", "`", "\n", "\r", "\x00"),
-    "open_redirect": ("/", "\\", "\r", "\n", ":"),
+    "open_redirect": ("/", "\\", "\r", "\n", ":", "."),
     "ssrf": (".", ":", "/", "0", "l"),
     "ssti": ("{", "}", "$", "#", "<", "%"),
     "regex_validation": ("\n", "\r", ";", "'", "<", ".", "/", "\x00"),
@@ -339,13 +339,17 @@ def _unescape_z3_string(raw: str) -> str:
 
 def _collect_expr_vars(expr: dict[str, Any]) -> list[str]:
     out: list[str] = []
-    if expr.get("t") == "var":
-        out.append(str(expr["v"]))
-    elif expr.get("t") in {"neg", "abs"}:
-        out.extend(_collect_expr_vars(expr["a"]))
-    elif expr.get("t") == "bin":
-        out.extend(_collect_expr_vars(expr["l"]))
-        out.extend(_collect_expr_vars(expr["r"]))
+    stack: list[dict[str, Any]] = [expr]
+    while stack:
+        cur = stack.pop()
+        tag = cur.get("t")
+        if tag == "var":
+            out.append(str(cur["v"]))
+        elif tag in {"neg", "abs"}:
+            stack.append(cur["a"])
+        elif tag == "bin":
+            stack.append(cur["r"])
+            stack.append(cur["l"])
     return out
 
 
@@ -371,7 +375,9 @@ def _numeric_target_and_inputs(constraints: PathConstraintSet) -> tuple[str, lis
         for p in constraints.predicates:
             if p.kind == "int_cmp":
                 if isinstance(p.value, dict):
-                    for vn in _collect_expr_vars(p.value["lhs"]) + _collect_expr_vars(p.value["rhs"]):
+                    for vn in _collect_expr_vars(p.value["lhs"]) + _collect_expr_vars(
+                        p.value["rhs"]
+                    ):
                         if vn not in all_vars:
                             all_vars.append(vn)
                 elif p.var not in all_vars:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from .models import (
     _BIN_OP_MAP,
@@ -24,9 +24,42 @@ from .python_ast_helpers import (
     _is_reject_body,
 )
 
+_MAX_INT_EXPR_DEPTH = 250
+
+
+def _safe_unparse(node: ast.AST) -> str:
+    try:
+        return ast.unparse(node)
+    except RecursionError:
+        return "<deep-ast>"
+
+
+def _expr_exceeds_depth(expr: dict[str, Any], max_depth: int = _MAX_INT_EXPR_DEPTH) -> bool:
+    stack: list[tuple[dict[str, Any], int]] = [(expr, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        tag = cur.get("t")
+        if tag in {"neg", "abs"}:
+            stack.append((cur["a"], depth + 1))
+        elif tag == "bin":
+            stack.append((cur["l"], depth + 1))
+            stack.append((cur["r"], depth + 1))
+    return False
+
 
 def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConstraintSet:
-    tree = ast.parse(code)
+    try:
+        tree = ast.parse(code)
+    except (UnicodeError, RecursionError) as exc:
+        return PathConstraintSet(
+            var_name=var_name or "x",
+            var_type="string",
+            language="python",
+            has_unsupported=True,
+            notes=[f"Python AST parse rejected ({type(exc).__name__})"],
+        )
     compiled_res: dict[str, tuple[str, str]] = {}
     predicates: list[ConstraintPredicate] = []
     transforms: list[ConstraintPredicate] = []
@@ -75,7 +108,11 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
         return False
 
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
             _record_compiled_re(stmt.targets[0].id, stmt.value)
 
     target_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
@@ -94,7 +131,7 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
             if a.arg not in {"self", "cls"}:
                 ssa_ver.setdefault(a.arg, 0)
                 if a.annotation is not None:
-                    ann = ast.unparse(a.annotation).strip()
+                    ann = _safe_unparse(a.annotation).strip()
                     if ann in {"int", "float"}:
                         _track_num(a.arg)
     else:
@@ -103,7 +140,11 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
     def _extract_replace_chain(expr: ast.AST, dest_var: str) -> bool:
         if not isinstance(expr, ast.Call):
             return False
-        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "replace" and len(expr.args) in (2, 3):
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "replace"
+            and len(expr.args) in (2, 3)
+        ):
             old = _ast_const_str(expr.args[0])
             new = _ast_const_str(expr.args[1])
             if old is None or new is None or not old:
@@ -118,7 +159,9 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
             kind = "replace_once" if count == 1 else "replace_all"
             if count is not None and count not in (0, 1, -1):
                 kind = "replace_all"
-                notes.append(f"replace count={count} approximated as non-recursive single-pass replace_all")
+                notes.append(
+                    f"replace count={count} approximated as non-recursive single-pass replace_all"
+                )
             transforms.append(
                 ConstraintPredicate(
                     pred_id=_next_id(kind),
@@ -143,7 +186,11 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                 if re.fullmatch(r"(?:\\.|[^\\^$*+?{}\[\]|()])+", pat):
                     literal_old = re.sub(r"\\(.)", r"\1", pat)
                     count_kw = next((kw.value for kw in expr.keywords if kw.arg == "count"), None)
-                    count = _ast_const_int(expr.args[3]) if len(expr.args) > 3 else (_ast_const_int(count_kw) if count_kw else None)
+                    count = (
+                        _ast_const_int(expr.args[3])
+                        if len(expr.args) > 3
+                        else (_ast_const_int(count_kw) if count_kw else None)
+                    )
                     kind = "replace_once" if count == 1 else "replace_all"
                     transforms.append(
                         ConstraintPredicate(
@@ -161,7 +208,12 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
         nonlocal has_unsupported
         if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
             return _extract_guard_expr(expr.operand, negated=not negated)
-        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "bool" and len(expr.args) == 1:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "bool"
+            and len(expr.args) == 1
+        ):
             return _extract_guard_expr(expr.args[0], negated=negated)
         if isinstance(expr, ast.BoolOp):
             is_and = isinstance(expr.op, ast.And)
@@ -173,13 +225,17 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                 if effective_and:
                     parts.extend(sub)
                 elif sub:
-                    parts.append(sub[0] if len(sub) == 1 else ConstraintPredicate(
-                        pred_id=_next_id("and_group"),
-                        kind="and_group",
-                        var=primary_var,
-                        value=[p.to_dict() for p in sub],
-                        raw="and_group",
-                    ))
+                    parts.append(
+                        sub[0]
+                        if len(sub) == 1
+                        else ConstraintPredicate(
+                            pred_id=_next_id("and_group"),
+                            kind="and_group",
+                            var=primary_var,
+                            value=[p.to_dict() for p in sub],
+                            raw="and_group",
+                        )
+                    )
             if effective_and:
                 return parts
             if parts:
@@ -203,7 +259,7 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                     out.append(p)
                 else:
                     has_unsupported = True
-                    notes.append(f"unsupported comparison: {ast.unparse(expr)[:60]}")
+                    notes.append(f"unsupported comparison: {_safe_unparse(expr)[:60]}")
                 left = right
             if negated and len(out) > 1:
                 return [
@@ -222,14 +278,22 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
             if p is not None:
                 return [p]
             has_unsupported = True
-            notes.append(f"unsupported guard call: {ast.unparse(expr)[:60]}")
+            notes.append(f"unsupported guard call: {_safe_unparse(expr)[:60]}")
             return []
 
         return []
 
-    def _extract_single_compare(left: ast.AST, op_node: ast.cmpop, right: ast.AST, *, negated: bool) -> ConstraintPredicate | None:
+    def _extract_single_compare(
+        left: ast.AST, op_node: ast.cmpop, right: ast.AST, *, negated: bool
+    ) -> ConstraintPredicate | None:
         # len(x) <= N (or N >= len(x))
-        len_kind_map = {"<=": "len_le", "<": "len_lt", ">=": "len_ge", ">": "len_gt", "==": "len_eq"}
+        len_kind_map = {
+            "<=": "len_le",
+            "<": "len_lt",
+            ">=": "len_ge",
+            ">": "len_gt",
+            "==": "len_eq",
+        }
         if type(op_node) in _COMPARE_OP_MAP:
             op_sym = _COMPARE_OP_MAP[type(op_node)]
             if negated:
@@ -260,7 +324,9 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                 and isinstance(right.args[0], ast.Name)
             ):
                 bound = _ast_const_int(left)
-                rev_op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}[op_sym]
+                rev_op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}[
+                    op_sym
+                ]
                 if bound is not None and rev_op in len_kind_map:
                     kind = len_kind_map[rev_op]
                     return ConstraintPredicate(
@@ -287,7 +353,9 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                         raw=f"{lhs_expr['v']} {op_sym} {rhs_expr['v']}",
                     )
                 if lhs_expr["t"] == "const" and rhs_expr["t"] == "var":
-                    rev_op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}[op_sym]
+                    rev_op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}[
+                        op_sym
+                    ]
                     _track_num(rhs_expr["v"])
                     return ConstraintPredicate(
                         pred_id=_next_id("int_cmp"),
@@ -298,6 +366,8 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                         raw=f"{rhs_expr['v']} {rev_op} {lhs_expr['v']}",
                     )
                 # General integer expression comparison (e.g., price * qty > 0)
+                if _expr_exceeds_depth(lhs_expr) or _expr_exceeds_depth(rhs_expr):
+                    return None
                 for vn in _collect_expr_vars(lhs_expr) + _collect_expr_vars(rhs_expr):
                     _track_num(vn)
                 return ConstraintPredicate(
@@ -306,7 +376,7 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                     var=primary_var,
                     value={"lhs": lhs_expr, "rhs": rhs_expr},
                     op=op_sym,
-                    raw=f"{ast.unparse(left)} {op_sym} {ast.unparse(right)}",
+                    raw=f"{_safe_unparse(left)} {op_sym} {_safe_unparse(right)}",
                 )
 
         # Membership / substring: " " not in x, "admin" in x, x in ("a", "b")
@@ -339,7 +409,11 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
 
     def _extract_guard_call(call: ast.Call, *, negated: bool) -> ConstraintPredicate | None:
         # x.startswith("...") / x.endswith("...")
-        if isinstance(call.func, ast.Attribute) and call.func.attr in {"startswith", "endswith"} and len(call.args) == 1:
+        if (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr in {"startswith", "endswith"}
+            and len(call.args) == 1
+        ):
             lit = _ast_const_str(call.args[0])
             if lit is not None and isinstance(call.func.value, ast.Name):
                 base_kind = "prefix" if call.func.attr == "startswith" else "suffix"
@@ -362,7 +436,11 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
             pat = _ast_const_str(call.args[0])
             target = call.args[1].id if isinstance(call.args[1], ast.Name) else primary_var
             if pat is not None:
-                flags_node = call.args[2] if len(call.args) > 2 else next((kw.value for kw in call.keywords if kw.arg == "flags"), None)
+                flags_node = (
+                    call.args[2]
+                    if len(call.args) > 2
+                    else next((kw.value for kw in call.keywords if kw.arg == "flags"), None)
+                )
                 flags = _extract_re_flags(flags_node)
                 kind = f"regex_{call.func.attr}"
                 return ConstraintPredicate(
@@ -396,183 +474,180 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
             )
         return None
 
+    def _record_int_expr(
+        target_name: str, num_expr: dict[str, Any], raw_rhs: str, *, ssa: bool = True
+    ) -> None:
+        nonlocal has_unsupported
+        if _expr_exceeds_depth(num_expr):
+            has_unsupported = True
+            notes.append("numeric expression exceeds max AST depth")
+            return
+        var_id = _ssa_write(target_name) if ssa else target_name
+        _track_num(var_id)
+        for vn in _collect_expr_vars(num_expr):
+            _track_num(vn)
+        raw = f"return {raw_rhs}" if target_name == "__return__" else f"{var_id} = {raw_rhs}"
+        transforms.append(
+            ConstraintPredicate(
+                pred_id=_next_id("int_expr_assign"),
+                kind="int_expr_assign",
+                var=var_id,
+                value=num_expr,
+                raw=raw,
+            )
+        )
+
+    def _visit_stmt(stmt: ast.stmt) -> None:
+        nonlocal has_unsupported
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
+            return
+        if isinstance(stmt, ast.Expr):
+            if isinstance(stmt.value, ast.Call):
+                _extract_guard_call(stmt.value, negated=False)
+            return
+        if isinstance(stmt, ast.Assert):
+            predicates.extend(_extract_guard_expr(stmt.test, negated=False))
+            return
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            dest = stmt.targets[0].id
+            if _record_compiled_re(dest, stmt.value) or _extract_replace_chain(stmt.value, dest):
+                return
+            if (
+                isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id == "int"
+                and len(stmt.value.args) == 1
+            ):
+                raw_src = (
+                    stmt.value.args[0].id
+                    if isinstance(stmt.value.args[0], ast.Name)
+                    else primary_var
+                )
+                src = _ssa_read(raw_src)
+                dest_ssa = _ssa_write(dest)
+                _track_num(src)
+                _track_num(dest_ssa)
+                transforms.append(
+                    ConstraintPredicate(
+                        pred_id=_next_id("int_cast"),
+                        kind="int_cast",
+                        var=dest_ssa,
+                        value=src,
+                        raw=f"{dest_ssa} = int({src})",
+                    )
+                )
+                return
+            num_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
+            if num_expr is not None and num_expr["t"] != "var":
+                _record_int_expr(dest, num_expr, _safe_unparse(stmt.value))
+            return
+        if (
+            isinstance(stmt, ast.AugAssign)
+            and isinstance(stmt.target, ast.Name)
+            and type(stmt.op) in _BIN_OP_MAP
+        ):
+            rhs_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
+            if rhs_expr is not None:
+                lhs_ssa = _ssa_read(stmt.target.id)
+                op_sym = _BIN_OP_MAP[type(stmt.op)]
+                num_expr = {
+                    "t": "bin",
+                    "op": op_sym,
+                    "l": {"t": "var", "v": lhs_ssa},
+                    "r": rhs_expr,
+                }
+                _record_int_expr(
+                    stmt.target.id, num_expr, f"{lhs_ssa} {op_sym} {_safe_unparse(stmt.value)}"
+                )
+            return
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            dest = stmt.target.id
+            if not _extract_replace_chain(stmt.value, dest):
+                num_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
+                if num_expr is not None and num_expr["t"] != "var":
+                    _record_int_expr(dest, num_expr, _safe_unparse(stmt.value))
+            return
+        if isinstance(stmt, ast.While):
+            # Detect recursive fixed-point strip: while "../" in x: x = x.replace("../", "")
+            if (
+                isinstance(stmt.test, ast.Compare)
+                and len(stmt.test.ops) == 1
+                and isinstance(stmt.test.ops[0], ast.In)
+                and len(stmt.body) == 1
+                and isinstance(stmt.body[0], ast.Assign)
+                and len(stmt.body[0].targets) == 1
+                and isinstance(stmt.body[0].targets[0], ast.Name)
+                and isinstance(stmt.body[0].value, ast.Call)
+                and isinstance(stmt.body[0].value.func, ast.Attribute)
+                and stmt.body[0].value.func.attr == "replace"
+                and len(stmt.body[0].value.args) == 2
+            ):
+                needle = _ast_const_str(stmt.test.left)
+                old = _ast_const_str(stmt.body[0].value.args[0])
+                new = _ast_const_str(stmt.body[0].value.args[1])
+                if needle and old == needle and new == "":
+                    dest = stmt.body[0].targets[0].id
+                    transforms.append(
+                        ConstraintPredicate(
+                            pred_id=_next_id("replace_recursive"),
+                            kind="replace_recursive",
+                            var=dest,
+                            value={"old": old, "new": new},
+                            raw=f"while {old!r} in {dest}: replace",
+                        )
+                    )
+                    return
+            has_unsupported = True
+            notes.append("unsupported loop construct encountered")
+            return
+        if isinstance(stmt, ast.If):
+            if _is_reject_body(stmt.body):
+                predicates.extend(_extract_guard_expr(stmt.test, negated=True))
+                if stmt.orelse:
+                    _visit_stmts(stmt.orelse)
+            elif _is_accept_body(stmt.body) and stmt.orelse and _is_reject_body(stmt.orelse):
+                predicates.extend(_extract_guard_expr(stmt.test, negated=False))
+            elif _is_accept_body(stmt.body) and not stmt.orelse:
+                predicates.extend(_extract_guard_expr(stmt.test, negated=False))
+            else:
+                _visit_stmts(stmt.body)
+                _visit_stmts(stmt.orelse)
+            return
+        if isinstance(stmt, ast.Return) and stmt.value is not None:
+            if _extract_replace_chain(stmt.value, "__auto__"):
+                return
+            val_num = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
+            if val_num is not None and val_num["t"] == "bin":
+                _record_int_expr("__return__", val_num, _safe_unparse(stmt.value), ssa=False)
+                return
+            predicates.extend(_extract_guard_expr(stmt.value, negated=False))
+
     def _visit_stmts(stmts: list[ast.stmt]) -> None:
         nonlocal has_unsupported
         for stmt in stmts:
-            if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
-                continue
-            if isinstance(stmt, ast.Expr):
-                if isinstance(stmt.value, ast.Constant):
-                    continue
-                if isinstance(stmt.value, ast.Call):
-                    _extract_guard_call(stmt.value, negated=False)
-                continue
-            if isinstance(stmt, ast.Assert):
-                predicates.extend(_extract_guard_expr(stmt.test, negated=False))
-                continue
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                dest = stmt.targets[0].id
-                if _record_compiled_re(dest, stmt.value):
-                    continue
-                if _extract_replace_chain(stmt.value, dest):
-                    continue
-                if (
-                    isinstance(stmt.value, ast.Call)
-                    and isinstance(stmt.value.func, ast.Name)
-                    and stmt.value.func.id == "int"
-                    and len(stmt.value.args) == 1
-                ):
-                    raw_src = stmt.value.args[0].id if isinstance(stmt.value.args[0], ast.Name) else primary_var
-                    src = _ssa_read(raw_src)
-                    dest_ssa = _ssa_write(dest)
-                    _track_num(src)
-                    _track_num(dest_ssa)
-                    transforms.append(
-                        ConstraintPredicate(
-                            pred_id=_next_id("int_cast"),
-                            kind="int_cast",
-                            var=dest_ssa,
-                            value=src,
-                            raw=f"{dest_ssa} = int({src})",
-                        )
-                    )
-                    continue
-                num_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
-                if num_expr is not None and num_expr["t"] != "var":
-                    dest_ssa = _ssa_write(dest)
-                    _track_num(dest_ssa)
-                    for vn in _collect_expr_vars(num_expr):
-                        _track_num(vn)
-                    transforms.append(
-                        ConstraintPredicate(
-                            pred_id=_next_id("int_expr_assign"),
-                            kind="int_expr_assign",
-                            var=dest_ssa,
-                            value=num_expr,
-                            raw=f"{dest_ssa} = {ast.unparse(stmt.value)}",
-                        )
-                    )
-                    continue
-                # Alias assignment or unknown transform
-                if isinstance(stmt.value, ast.Name):
-                    continue
-                continue
-            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and type(stmt.op) in _BIN_OP_MAP:
-                rhs_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
-                if rhs_expr is not None:
-                    lhs_ssa = _ssa_read(stmt.target.id)
-                    num_expr = {
-                        "t": "bin",
-                        "op": _BIN_OP_MAP[type(stmt.op)],
-                        "l": {"t": "var", "v": lhs_ssa},
-                        "r": rhs_expr,
-                    }
-                    dest_ssa = _ssa_write(stmt.target.id)
-                    _track_num(dest_ssa)
-                    for vn in _collect_expr_vars(num_expr):
-                        _track_num(vn)
-                    transforms.append(
-                        ConstraintPredicate(
-                            pred_id=_next_id("int_expr_assign"),
-                            kind="int_expr_assign",
-                            var=dest_ssa,
-                            value=num_expr,
-                            raw=f"{dest_ssa} = {lhs_ssa} {_BIN_OP_MAP[type(stmt.op)]} {ast.unparse(stmt.value)}",
-                        )
-                    )
-                continue
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                dest = stmt.target.id
-                if not _extract_replace_chain(stmt.value, dest):
-                    num_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
-                    if num_expr is not None and num_expr["t"] != "var":
-                        dest_ssa = _ssa_write(dest)
-                        _track_num(dest_ssa)
-                        for vn in _collect_expr_vars(num_expr):
-                            _track_num(vn)
-                        transforms.append(
-                            ConstraintPredicate(
-                                pred_id=_next_id("int_expr_assign"),
-                                kind="int_expr_assign",
-                                var=dest_ssa,
-                                value=num_expr,
-                                raw=f"{dest_ssa} = {ast.unparse(stmt.value)}",
-                            )
-                        )
-                continue
-            if isinstance(stmt, ast.While):
-                # Detect recursive fixed-point strip: while "../" in x: x = x.replace("../", "")
-                if (
-                    isinstance(stmt.test, ast.Compare)
-                    and len(stmt.test.ops) == 1
-                    and isinstance(stmt.test.ops[0], ast.In)
-                    and len(stmt.body) == 1
-                    and isinstance(stmt.body[0], ast.Assign)
-                    and len(stmt.body[0].targets) == 1
-                    and isinstance(stmt.body[0].targets[0], ast.Name)
-                    and isinstance(stmt.body[0].value, ast.Call)
-                    and isinstance(stmt.body[0].value.func, ast.Attribute)
-                    and stmt.body[0].value.func.attr == "replace"
-                    and len(stmt.body[0].value.args) == 2
-                ):
-                    needle = _ast_const_str(stmt.test.left)
-                    old = _ast_const_str(stmt.body[0].value.args[0])
-                    new = _ast_const_str(stmt.body[0].value.args[1])
-                    if needle and old == needle and new == "":
-                        dest = stmt.body[0].targets[0].id
-                        transforms.append(
-                            ConstraintPredicate(
-                                pred_id=_next_id("replace_recursive"),
-                                kind="replace_recursive",
-                                var=dest,
-                                value={"old": old, "new": new},
-                                raw=f"while {old!r} in {dest}: replace",
-                            )
-                        )
-                        continue
+            try:
+                _visit_stmt(stmt)
+            except RecursionError:
                 has_unsupported = True
-                notes.append("unsupported loop construct encountered")
-                continue
-            if isinstance(stmt, ast.If):
-                if _is_reject_body(stmt.body):
-                    predicates.extend(_extract_guard_expr(stmt.test, negated=True))
-                    if stmt.orelse:
-                        _visit_stmts(stmt.orelse)
-                elif _is_accept_body(stmt.body) and stmt.orelse and _is_reject_body(stmt.orelse):
-                    predicates.extend(_extract_guard_expr(stmt.test, negated=False))
-                elif _is_accept_body(stmt.body) and not stmt.orelse:
-                    predicates.extend(_extract_guard_expr(stmt.test, negated=False))
-                else:
-                    _visit_stmts(stmt.body)
-                    _visit_stmts(stmt.orelse)
-                continue
-            if isinstance(stmt, ast.Return) and stmt.value is not None:
-                if _extract_replace_chain(stmt.value, "__auto__"):
-                    continue
-                val_num = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
-                if val_num is not None and val_num["t"] == "bin":
-                    for vn in _collect_expr_vars(val_num):
-                        _track_num(vn)
-                    transforms.append(
-                        ConstraintPredicate(
-                            pred_id=_next_id("int_expr_assign"),
-                            kind="int_expr_assign",
-                            var="__return__",
-                            value=val_num,
-                            raw=f"return {ast.unparse(stmt.value)}",
-                        )
-                    )
-                    continue
-                predicates.extend(_extract_guard_expr(stmt.value, negated=False))
-                continue
+                notes.append("AST traversal exceeded recursion limit")
 
     _visit_stmts(body_stmts)
 
-    has_str = any(
-        p.kind not in {"int_cmp"} for p in predicates
-    ) or any(t.kind in {"replace_once", "replace_all", "replace_recursive"} for t in transforms)
-    has_int = bool(numeric_vars) or any(p.kind == "int_cmp" for p in predicates) or any(
-        t.kind in {"int_expr_assign", "int_cast"} for t in transforms
+    has_str = any(p.kind not in {"int_cmp"} for p in predicates) or any(
+        t.kind in {"replace_once", "replace_all", "replace_recursive"} for t in transforms
+    )
+    has_int = (
+        bool(numeric_vars)
+        or any(p.kind == "int_cmp" for p in predicates)
+        or any(t.kind in {"int_expr_assign", "int_cast"} for t in transforms)
     )
     var_type: Literal["string", "int", "mixed"]
     if has_str and has_int:

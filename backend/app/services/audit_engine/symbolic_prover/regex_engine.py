@@ -20,7 +20,7 @@ from .models import (
 class _ParsedRegex:
     node: tuple[Any, ...]
     start_anchor: str  # "", "^", "A"
-    end_anchor: str    # "", "$", "Z", "z"
+    end_anchor: str  # "", "$", "Z", "z"
     multiline: bool
     ignorecase: bool
     dotall: bool
@@ -72,7 +72,9 @@ def _split_top_level_alt_spans(pat: str, start: int, end: int) -> list[tuple[int
 
 
 class _RegexParser:
-    def __init__(self, pattern: str, *, multiline: bool, ignorecase: bool, dotall: bool, strict_dollar: bool) -> None:
+    def __init__(
+        self, pattern: str, *, multiline: bool, ignorecase: bool, dotall: bool, strict_dollar: bool
+    ) -> None:
         if len(pattern) > _MAX_PATTERN_LEN:
             raise _UnsupportedConstraint("regex pattern exceeds max length")
         self.pat = pattern
@@ -101,10 +103,18 @@ class _RegexParser:
             start += 1
 
         e_anchor = ""
-        if end - start >= 2 and self.pat.endswith("\\z", start, end) and not self._is_escaped(end - 2):
+        if (
+            end - start >= 2
+            and self.pat.endswith("\\z", start, end)
+            and not self._is_escaped(end - 2)
+        ):
             e_anchor = "z"
             end -= 2
-        elif end - start >= 2 and self.pat.endswith("\\Z", start, end) and not self._is_escaped(end - 2):
+        elif (
+            end - start >= 2
+            and self.pat.endswith("\\Z", start, end)
+            and not self._is_escaped(end - 2)
+        ):
             e_anchor = "Z"
             end -= 2
         elif end > start and self.pat[end - 1] == "$" and not self._is_escaped(end - 1):
@@ -249,9 +259,17 @@ class _RegexParser:
         if esc == "W":
             return ("class", True, (("a", "z"), ("A", "Z"), ("0", "9"), ("_", "_")))
         if esc == "s":
-            return ("class", False, ((" ", " "), ("\t", "\t"), ("\n", "\n"), ("\r", "\r"), ("\f", "\f"), ("\v", "\v")))
+            return (
+                "class",
+                False,
+                ((" ", " "), ("\t", "\t"), ("\n", "\n"), ("\r", "\r"), ("\f", "\f"), ("\v", "\v")),
+            )
         if esc == "S":
-            return ("class", True, ((" ", " "), ("\t", "\t"), ("\n", "\n"), ("\r", "\r"), ("\f", "\f"), ("\v", "\v")))
+            return (
+                "class",
+                True,
+                ((" ", " "), ("\t", "\t"), ("\n", "\n"), ("\r", "\r"), ("\f", "\f"), ("\v", "\v")),
+            )
         if esc == "n":
             return ("lit", "\n")
         if esc == "r":
@@ -384,9 +402,9 @@ def _parse_regex_predicate(pred: ConstraintPredicate, language: str) -> _ParsedR
     dotall = "s" in flags
     # In Python, PHP (without /D), and Java regex, '$' matches before a trailing '\n'.
     # In JS and Go RE2 (without multiline), '$' matches strictly at end-of-string.
-    strict_dollar = (lang_norm in {"js", "javascript", "ts", "typescript", "go", "golang"} and not multiline) or (
-        "D" in flags
-    )
+    strict_dollar = (
+        lang_norm in {"js", "javascript", "ts", "typescript", "go", "golang"} and not multiline
+    ) or ("D" in flags)
     return _RegexParser(
         pattern,
         multiline=multiline,
@@ -425,6 +443,8 @@ def _node_allows_char(node: tuple[Any, ...], ch: str, ignorecase: bool) -> bool:
     if tag == "alt":
         return any(_node_allows_char(branch, ch, ignorecase) for branch in node[1])
     if tag == "rep":
+        if node[3] == 0:
+            return False
         return _node_allows_char(node[1], ch, ignorecase)
     if tag == "anchored":
         return _node_allows_char(node[3], ch, ignorecase)
@@ -453,15 +473,20 @@ def _branch_is_strictly_anchored(
 def _regex_is_strictly_anchored(parsed: _ParsedRegex, pred_kind: str) -> bool:
     if pred_kind == "regex_fullmatch":
         return not parsed.multiline
-    if parsed.node[0] == "alt" and parsed.node[1] and all(b[0] == "anchored" for b in parsed.node[1]):
+    if (
+        parsed.node[0] == "alt"
+        and parsed.node[1]
+        and all(b[0] == "anchored" for b in parsed.node[1])
+    ):
         return all(
-            _branch_is_strictly_anchored(b[1], b[2], parsed, pred_kind)
-            for b in parsed.node[1]
+            _branch_is_strictly_anchored(b[1], b[2], parsed, pred_kind) for b in parsed.node[1]
         )
     return _branch_is_strictly_anchored(parsed.start_anchor, parsed.end_anchor, parsed, pred_kind)
 
 
-def _matches_node_positions(node: tuple[Any, ...], text: str, pos: int, ignorecase: bool, steps: list[int]) -> set[int]:
+def _matches_node_positions(
+    node: tuple[Any, ...], text: str, pos: int, ignorecase: bool, steps: list[int]
+) -> set[int]:
     """Bounded NFA-style position matcher avoiding catastrophic regex backtracking."""
     steps[0] += 1
     if steps[0] > 4096:
@@ -505,15 +530,27 @@ def _matches_node_positions(node: tuple[Any, ...], text: str, pos: int, ignoreca
         accepted: set[int] = set()
         if lo == 0:
             accepted.update(cur)
-        limit = hi if hi is not None else len(text) - pos + 1
+        limit = hi if hi is not None else max(lo, len(text) - pos + 1)
+        step_cache: dict[int, set[int]] = {}
         for count in range(1, limit + 1):
-            nxt = set()
+            step_nxt: set[int] = set()
             for p in cur:
-                nxt.update(_matches_node_positions(atom, text, p, ignorecase, steps))
-            nxt -= cur if hi is None and count > lo else set()
-            if not nxt:
+                cached = step_cache.get(p)
+                if cached is None:
+                    cached = _matches_node_positions(atom, text, p, ignorecase, steps)
+                    step_cache[p] = cached
+                step_nxt.update(cached)
+            if not step_nxt:
                 break
-            cur = nxt
+            if step_nxt == cur:
+                if count <= lo:
+                    accepted.update(cur)
+                break
+            if hi is None and count > lo:
+                step_nxt -= accepted
+                if not step_nxt:
+                    break
+            cur = step_nxt
             if count >= lo:
                 accepted.update(cur)
         return accepted
@@ -571,7 +608,11 @@ def _eval_parsed_regex(parsed: _ParsedRegex, pred_kind: str, text: str) -> bool:
     if pred_kind == "regex_fullmatch":
         return len(text) in _matches_node_positions(parsed.node, text, 0, parsed.ignorecase, steps)
 
-    if parsed.node[0] == "alt" and parsed.node[1] and any(b[0] == "anchored" for b in parsed.node[1]):
+    if (
+        parsed.node[0] == "alt"
+        and parsed.node[1]
+        and any(b[0] == "anchored" for b in parsed.node[1])
+    ):
         return any(
             _eval_branch_regex(
                 b[3] if b[0] == "anchored" else b,

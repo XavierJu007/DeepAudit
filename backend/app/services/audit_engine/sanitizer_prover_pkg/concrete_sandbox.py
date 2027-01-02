@@ -440,31 +440,45 @@ def _run_concrete_probes(
     sink_kind: str,
     raw_snippet: str,
 ) -> dict[str, Any]:
-    probes = _sbp_attr("_PROBE_CATALOG", _PROBE_CATALOG)[sink_kind]
-    benign = _sbp_attr("_BENIGN_PROBES", _BENIGN_PROBES)[sink_kind]
+    probe_catalog = _sbp_attr("_PROBE_CATALOG", _PROBE_CATALOG)
+    benign_probes = _sbp_attr("_BENIGN_PROBES", _BENIGN_PROBES)
+    redact_fn = _sbp_attr("_redact_and_cap", _redact_and_cap)
+    max_field = _sbp_attr("_MAX_FIELD_CHARS", _MAX_FIELD_CHARS)
+
+    probes = probe_catalog.get(sink_kind)
+    benign = benign_probes.get(sink_kind)
+    if not probes or benign is None:
+        return {
+            "status": "error",
+            "reason": f"unsupported sink_kind: {redact_fn(sink_kind, max_field)}",
+        }
+
     child_script = _sbp_attr("_CHILD_RUNNER_SCRIPT", _CHILD_RUNNER_SCRIPT)
     timeout_sec = _sbp_attr("_CONCRETE_TIMEOUT_SEC", _CONCRETE_TIMEOUT_SEC)
     max_stdout = _sbp_attr("_MAX_STDOUT_BYTES", _MAX_STDOUT_BYTES)
     max_surviving = _sbp_attr("_MAX_SURVIVING_PAYLOADS", _MAX_SURVIVING_PAYLOADS)
-    max_field = _sbp_attr("_MAX_FIELD_CHARS", _MAX_FIELD_CHARS)
 
     json_mod = _sbp_attr("json", json)
     sys_mod = _sbp_attr("sys", sys)
     tempfile_mod = _sbp_attr("tempfile", tempfile)
     subprocess_mod = _sbp_attr("subprocess", subprocess)
     check_survival_fn = _sbp_attr("_check_probe_survival", _check_probe_survival)
-    redact_fn = _sbp_attr("_redact_and_cap", _redact_and_cap)
 
-    req_json = json_mod.dumps(
-        {
-            "code": code,
-            "func_name": func_name,
-            "benign": benign,
-            "probes": [{"technique": p.technique, "payload": p.payload} for p in probes],
-        }
-    )
+    try:
+        req_json = json_mod.dumps(
+            {
+                "code": code,
+                "func_name": func_name,
+                "benign": benign,
+                "probes": [{"technique": p.technique, "payload": p.payload} for p in probes],
+            }
+        )
+        req_json.encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        return {"status": "error", "reason": f"probe payload encoding failed: {type(exc).__name__}"}
 
     with tempfile_mod.TemporaryDirectory(prefix="sl_probe_") as tmpdir:
+        proc: Any = None
         try:
             proc = subprocess_mod.Popen(
                 [sys_mod.executable, "-I", "-S", "-c", child_script],
@@ -474,25 +488,29 @@ def _run_concrete_probes(
                 env={},
                 cwd=tmpdir,
                 text=True,
+                encoding="utf-8",
             )
-        except OSError as exc:
-            return {"status": "error", "reason": f"subprocess launch failed: {type(exc).__name__}"}
-
-        try:
             stdout_data, _ = proc.communicate(input=req_json, timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+        except subprocess_mod.TimeoutExpired:
+            if proc is not None:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except (subprocess_mod.TimeoutExpired, OSError, UnicodeError):
+                    pass
             return {
                 "status": "timeout",
                 "reason": f"concrete probe exceeded {timeout_sec}s timeout",
             }
-        except OSError as exc:
-            proc.kill()
-            return {"status": "error", "reason": f"subprocess IO failed: {type(exc).__name__}"}
+        except (OSError, UnicodeError, ValueError) as exc:
+            return {"status": "error", "reason": f"subprocess failed: {type(exc).__name__}"}
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except (subprocess_mod.TimeoutExpired, OSError):
+                    pass
 
     if len(stdout_data) > max_stdout:
         return {"status": "error", "reason": "concrete probe stdout exceeded safety cap"}

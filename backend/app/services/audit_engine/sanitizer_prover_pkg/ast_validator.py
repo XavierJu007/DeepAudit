@@ -513,79 +513,88 @@ def _prepare_python_target(
         tree = ast_mod.parse(snippet)
     except SyntaxError:
         return None, None, "snippet failed ast.parse"
+    except UnicodeError:
+        return None, None, "snippet contains invalid Unicode"
+    except RecursionError:
+        return None, None, "snippet AST exceeds recursion limit"
 
     # Reject disallowed imports/calls immediately before attempting expression wrapping.
     validator_cls = _sbp_attr("_SafeASTValidator", _SafeASTValidator)
-    validator = validator_cls()
-    validator.visit(tree)
-    if validator.error is not None:
-        return None, None, validator.error
+    try:
+        validator = validator_cls()
+        validator.visit(tree)
+        if validator.error is not None:
+            return None, None, validator.error
 
-    top_funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-    if top_funcs:
-        if len(validator.func_defs) != 1 and not requested_func_name:
-            return None, None, "expected a single pure sanitizer function"
-        target_fn: ast.FunctionDef | None = None
-        if requested_func_name:
-            for fn in top_funcs:
-                if fn.name == requested_func_name:
-                    target_fn = fn
-                    break
-        if target_fn is None:
-            if len(top_funcs) != 1:
-                return None, None, "multiple functions found and requested name not matched"
-            target_fn = top_funcs[0]
-        if target_fn.args.kwonlyargs:
-            return None, None, "keyword-only parameters are not supported"
-        pos_args = list(target_fn.args.posonlyargs) + list(target_fn.args.args)
-        required_args = len(pos_args) - len(target_fn.args.defaults)
-        if required_args != 1:
-            return None, None, f"expected 1 required parameter, got {required_args}"
-        # Allow only imports, simple constant/regex assignments, and the target function at top level.
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Pass)):
-                continue
-            if stmt is target_fn:
-                continue
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-                continue
-            return None, None, f"disallowed top-level statement: {type(stmt).__name__}"
-        return ast_mod.unparse(tree), target_fn.name, None
+        top_funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+        if top_funcs:
+            if len(validator.func_defs) != 1 and not requested_func_name:
+                return None, None, "expected a single pure sanitizer function"
+            target_fn: ast.FunctionDef | None = None
+            if requested_func_name:
+                for fn in top_funcs:
+                    if fn.name == requested_func_name:
+                        target_fn = fn
+                        break
+            if target_fn is None:
+                if len(top_funcs) != 1:
+                    return None, None, "multiple functions found and requested name not matched"
+                target_fn = top_funcs[0]
+            if target_fn.args.kwonlyargs:
+                return None, None, "keyword-only parameters are not supported"
+            pos_args = list(target_fn.args.posonlyargs) + list(target_fn.args.args)
+            required_args = len(pos_args) - len(target_fn.args.defaults)
+            if required_args != 1:
+                return None, None, f"expected 1 required parameter, got {required_args}"
+            # Allow only imports, simple constant/regex assignments, and the target function at top level.
+            for stmt in tree.body:
+                if isinstance(
+                    stmt, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Pass)
+                ):
+                    continue
+                if stmt is target_fn:
+                    continue
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                    continue
+                return None, None, f"disallowed top-level statement: {type(stmt).__name__}"
+            return ast_mod.unparse(tree), target_fn.name, None
 
-    # Bare expression mode (e.g. `html.escape(s, quote=True)`, `re.match(r"^[a-z]+$", s)`).
-    if len(tree.body) == 1 and isinstance(tree.body[0], ast.Expr):
-        expr = tree.body[0].value
-        free_vars = _sbp_attr("_extract_free_vars", _extract_free_vars)(expr)
-        if len(free_vars) != 1:
-            return (
-                None,
-                None,
-                f"bare expression must reference exactly 1 input variable, found {len(free_vars)}",
+        # Bare expression mode (e.g. `html.escape(s, quote=True)`, `re.match(r"^[a-z]+$", s)`).
+        if len(tree.body) == 1 and isinstance(tree.body[0], ast.Expr):
+            expr = tree.body[0].value
+            free_vars = _sbp_attr("_extract_free_vars", _extract_free_vars)(expr)
+            if len(free_vars) != 1:
+                return (
+                    None,
+                    None,
+                    f"bare expression must reference exactly 1 input variable, found {len(free_vars)}",
+                )
+            param = next(iter(free_vars))
+            imports: list[str] = []
+            used_names = {n.id for n in ast_mod.walk(expr) if isinstance(n, ast.Name)}
+            safe_bare = _sbp_attr("_SAFE_BARE_MODULES", _SAFE_BARE_MODULES)
+            for mod in sorted(safe_bare):
+                if mod in used_names:
+                    imports.append(f"import {mod}")
+            if "urllib" in used_names:
+                imports.append("import urllib.parse")
+            if "os" in used_names:
+                imports.append("import os.path")
+            wrapped = "\n".join(
+                [*imports, f"def __probe_entry({param}):", f"    return {ast_mod.unparse(expr)}"]
             )
-        param = next(iter(free_vars))
-        imports: list[str] = []
-        used_names = {n.id for n in ast_mod.walk(expr) if isinstance(n, ast.Name)}
-        safe_bare = _sbp_attr("_SAFE_BARE_MODULES", _SAFE_BARE_MODULES)
-        for mod in sorted(safe_bare):
-            if mod in used_names:
-                imports.append(f"import {mod}")
-        if "urllib" in used_names:
-            imports.append("import urllib.parse")
-        if "os" in used_names:
-            imports.append("import os.path")
-        wrapped = "\n".join(
-            [*imports, f"def __probe_entry({param}):", f"    return {ast_mod.unparse(expr)}"]
-        )
-        wrapped_tree = ast_mod.parse(wrapped)
-        wrapped_validator = validator_cls()
-        # Allow our internal wrapper function name temporarily.
-        entry_def = wrapped_tree.body[-1]
-        if not isinstance(entry_def, ast.FunctionDef):
-            return None, None, "wrapped expression did not produce a function"
-        entry_def.name = "sanitizer_entry"
-        wrapped_validator.visit(wrapped_tree)
-        if wrapped_validator.error is not None:
-            return None, None, wrapped_validator.error
-        return ast_mod.unparse(wrapped_tree), "sanitizer_entry", None
+            wrapped_tree = ast_mod.parse(wrapped)
+            wrapped_validator = validator_cls()
+            # Allow our internal wrapper function name temporarily.
+            entry_def = wrapped_tree.body[-1]
+            if not isinstance(entry_def, ast.FunctionDef):
+                return None, None, "wrapped expression did not produce a function"
+            entry_def.name = "sanitizer_entry"
+            wrapped_validator.visit(wrapped_tree)
+            if wrapped_validator.error is not None:
+                return None, None, wrapped_validator.error
+            return ast_mod.unparse(wrapped_tree), "sanitizer_entry", None
+    except RecursionError:
+        return None, None, "snippet AST exceeds recursion limit"
 
     return None, None, "snippet does not define a single function or single-input expression"

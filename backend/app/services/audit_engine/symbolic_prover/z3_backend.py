@@ -36,13 +36,38 @@ def _z3_char_set(z3: Any, ranges: tuple[tuple[str, str], ...], ignorecase: bool)
     parts: list[Any] = []
     for lo, hi in ranges:
         parts.append(z3.Re(lo) if lo == hi else z3.Range(lo, hi))
-        if ignorecase and lo == hi and lo.isalpha():
-            alt = lo.upper() if lo.islower() else lo.lower()
-            parts.append(z3.Re(alt))
-        elif ignorecase and lo.islower() and hi.islower():
-            parts.append(z3.Range(lo.upper(), hi.upper()))
-        elif ignorecase and lo.isupper() and hi.isupper():
-            parts.append(z3.Range(lo.lower(), hi.lower()))
+        if not ignorecase:
+            continue
+        if lo == hi:
+            if lo.isalpha():
+                for alt in (lo.lower(), lo.upper()):
+                    if alt != lo and len(alt) == 1:
+                        parts.append(z3.Re(alt))
+            continue
+        lo_ord, hi_ord = ord(lo), ord(hi)
+        u_lo, u_hi = max(lo_ord, 65), min(hi_ord, 90)
+        if u_lo <= u_hi:
+            parts.append(
+                z3.Re(chr(u_lo + 32)) if u_lo == u_hi else z3.Range(chr(u_lo + 32), chr(u_hi + 32))
+            )
+        l_lo, l_hi = max(lo_ord, 97), min(hi_ord, 122)
+        if l_lo <= l_hi:
+            parts.append(
+                z3.Re(chr(l_lo - 32)) if l_lo == l_hi else z3.Range(chr(l_lo - 32), chr(l_hi - 32))
+            )
+        if hi_ord > 127:
+            non_ascii_lo = max(lo_ord, 128)
+            if hi_ord - non_ascii_lo <= 512:
+                for code in range(non_ascii_lo, hi_ord + 1):
+                    ch = chr(code)
+                    if ch.isalpha():
+                        for alt in (ch.lower(), ch.upper()):
+                            if alt != ch and len(alt) == 1:
+                                parts.append(z3.Re(alt))
+            elif lo.islower() and hi.islower():
+                parts.append(z3.Range(lo.upper(), hi.upper()))
+            elif lo.isupper() and hi.isupper():
+                parts.append(z3.Range(lo.lower(), hi.lower()))
     return parts[0] if len(parts) == 1 else z3.Union(*parts)
 
 
@@ -56,14 +81,14 @@ def _compile_regex_node_z3(z3: Any, node: tuple[Any, ...], ignorecase: bool) -> 
             return z3.Union(z3.Re(ch.lower()), z3.Re(ch.upper()))
         return z3.Re(ch)
     if tag == "dot":
-        any_ch = z3.Range("\x00", "\xff")
-        return any_ch if node[1] else z3.Diff(any_ch, z3.Re("\n"))
+        all_ch = z3.AllChar(z3.ReSort(z3.StringSort()))
+        return all_ch if node[1] else z3.Diff(all_ch, z3.Re("\n"))
     if tag == "class":
         negated, ranges = node[1], node[2]
         inner = _z3_char_set(z3, ranges, ignorecase)
         if not negated:
             return inner
-        return z3.Diff(z3.Range("\x00", "\xff"), inner)
+        return z3.Diff(z3.AllChar(z3.ReSort(z3.StringSort())), inner)
     if tag == "seq":
         return z3.Concat(*(_compile_regex_node_z3(z3, item, ignorecase) for item in node[1]))
     if tag == "alt":
@@ -77,6 +102,8 @@ def _compile_regex_node_z3(z3: Any, node: tuple[Any, ...], ignorecase: bool) -> 
             if lo == 1:
                 return z3.Plus(atom_re)
             return z3.Concat(z3.Loop(atom_re, lo, lo), z3.Star(atom_re))
+        if hi == 0:
+            return z3.Re("")
         if lo == 0 and hi == 1:
             return z3.Option(atom_re)
         return z3.Loop(atom_re, lo, hi)
@@ -131,7 +158,11 @@ def _compile_regex_pred_z3(z3: Any, pred: ConstraintPredicate, language: str) ->
     if pred.kind == "regex_fullmatch":
         return _compile_regex_node_z3(z3, parsed.node, parsed.ignorecase)
 
-    if parsed.node[0] == "alt" and parsed.node[1] and any(b[0] == "anchored" for b in parsed.node[1]):
+    if (
+        parsed.node[0] == "alt"
+        and parsed.node[1]
+        and any(b[0] == "anchored" for b in parsed.node[1])
+    ):
         compiled = [
             _compile_anchored_branch_z3(
                 z3,
@@ -188,10 +219,14 @@ def _z3_string_pred(z3: Any, pred: ConstraintPredicate, x: Any, language: str) -
     elif kind in {"regex_fullmatch", "regex_match", "regex_search"}:
         expr = z3.InRe(x, _compile_regex_pred_z3(z3, pred, language))
     elif kind == "or_group":
-        sub = [_z3_string_pred(z3, ConstraintPredicate(**d), x, language) for d in (pred.value or [])]
+        sub = [
+            _z3_string_pred(z3, ConstraintPredicate(**d), x, language) for d in (pred.value or [])
+        ]
         expr = z3.Or(*sub)
     elif kind == "and_group":
-        sub = [_z3_string_pred(z3, ConstraintPredicate(**d), x, language) for d in (pred.value or [])]
+        sub = [
+            _z3_string_pred(z3, ConstraintPredicate(**d), x, language) for d in (pred.value or [])
+        ]
         expr = z3.And(*sub)
     else:
         raise _UnsupportedConstraint(f"unsupported string predicate kind: {kind}")
@@ -351,30 +386,33 @@ def _solve_numeric_with_z3(
     for vn in constraints.numeric_vars:
         _get_var(vn)
 
-    for tr in constraints.transforms:
-        if tr.kind == "int_expr_assign" and isinstance(tr.value, dict):
-            lhs = _get_var(tr.var)
-            rhs = _z3_int_expr(z3, tr.value, zvars)
-            solver.assert_and_track(lhs == rhs, z3.Bool(tr.pred_id))
-            tracked_count += 1
-        elif tr.kind == "int_cast" and isinstance(tr.value, str):
-            solver.assert_and_track(_get_var(tr.var) == _get_var(tr.value), z3.Bool(tr.pred_id))
-            tracked_count += 1
+    try:
+        for tr in constraints.transforms:
+            if tr.kind == "int_expr_assign" and isinstance(tr.value, dict):
+                lhs = _get_var(tr.var)
+                rhs = _z3_int_expr(z3, tr.value, zvars)
+                solver.assert_and_track(lhs == rhs, z3.Bool(tr.pred_id))
+                tracked_count += 1
+            elif tr.kind == "int_cast" and isinstance(tr.value, str):
+                solver.assert_and_track(_get_var(tr.var) == _get_var(tr.value), z3.Bool(tr.pred_id))
+                tracked_count += 1
 
-    for pred in constraints.predicates:
-        if pred.kind != "int_cmp":
-            continue
-        if isinstance(pred.value, dict):
-            lv = _z3_int_expr(z3, pred.value["lhs"], zvars)
-            rv = _z3_int_expr(z3, pred.value["rhs"], zvars)
-        else:
-            lv = _get_var(pred.var)
-            rv = z3.IntVal(int(pred.value))
-        cmp_expr = _z3_int_cmp(lv, pred.op, rv)
-        if pred.negated:
-            cmp_expr = z3.Not(cmp_expr)
-        solver.assert_and_track(cmp_expr, z3.Bool(pred.pred_id))
-        tracked_count += 1
+        for pred in constraints.predicates:
+            if pred.kind != "int_cmp":
+                continue
+            if isinstance(pred.value, dict):
+                lv = _z3_int_expr(z3, pred.value["lhs"], zvars)
+                rv = _z3_int_expr(z3, pred.value["rhs"], zvars)
+            else:
+                lv = _get_var(pred.var)
+                rv = z3.IntVal(int(pred.value))
+            cmp_expr = _z3_int_cmp(lv, pred.op, rv)
+            if pred.negated:
+                cmp_expr = z3.Not(cmp_expr)
+            solver.assert_and_track(cmp_expr, z3.Bool(pred.pred_id))
+            tracked_count += 1
+    except RecursionError as exc:
+        raise _UnsupportedConstraint("numeric expression exceeds recursion limit") from exc
 
     target, inputs = _sp_attr("_numeric_target_and_inputs", _numeric_target_and_inputs)(constraints)
     tvar = _get_var(target)
@@ -455,7 +493,10 @@ def _solve_string_with_z3(
         if tr.kind == "replace_once" and isinstance(tr.value, dict):
             nxt = z3.String(f"{constraints.var_name}_{tr.pred_id}")
             solver.assert_and_track(
-                nxt == z3.Replace(y, z3.StringVal(str(tr.value["old"])), z3.StringVal(str(tr.value["new"]))),
+                nxt
+                == z3.Replace(
+                    y, z3.StringVal(str(tr.value["old"])), z3.StringVal(str(tr.value["new"]))
+                ),
                 z3.Bool(tr.pred_id),
             )
             y = nxt
