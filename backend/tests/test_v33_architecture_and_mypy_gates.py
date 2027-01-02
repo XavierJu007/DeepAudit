@@ -63,10 +63,35 @@ _V33_W9_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
     (_SERVICES / "report_generator.py", _SERVICES / "report_generator_pkg"),
 )
 
+_V34_W19A_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
+    (_AUDIT / "vuln_db" / "ast_rules.py", _AUDIT / "vuln_db" / "ast_rules_pkg"),
+    (_AUDIT / "vuln_db" / "iac_secrets.py", _AUDIT / "vuln_db" / "iac_secrets_pkg"),
+    (_AUDIT / "artifact_auditor.py", _AUDIT / "artifact_auditor_pkg"),
+    (_AUDIT / "attack_chain_composer.py", _AUDIT / "attack_chain_pkg"),
+    (_AUDIT / "interproc_dispatch.py", _AUDIT / "interproc_dispatch_pkg"),
+    (_AUDIT / "agents" / "slicer.py", _AUDIT / "agents" / "slicer_pkg"),
+    (
+        _APP / "api" / "v1" / "endpoints" / "projects.py",
+        _APP / "api" / "v1" / "endpoints" / "projects_pkg",
+    ),
+    (_SERVICES / "reachable_sca.py", _SERVICES / "reachable_sca_service_pkg"),
+    (
+        _APP / "api" / "v1" / "endpoints" / "automation.py",
+        _APP / "api" / "v1" / "endpoints" / "automation_pkg",
+    ),
+    (_AUDIT / "project_security_memory.py", _AUDIT / "project_memory_pkg"),
+    (_AUDIT / "protocol_probes.py", _AUDIT / "protocol_probes_pkg"),
+    (
+        _APP / "api" / "v1" / "endpoints" / "database.py",
+        _APP / "api" / "v1" / "endpoints" / "database_pkg",
+    ),
+)
+
 _ALL_DECOMPOSITIONS = (
     *_V33_W3_DECOMPOSITIONS,
     *_V33_W4_DECOMPOSITIONS,
     *_V33_W9_DECOMPOSITIONS,
+    *_V34_W19A_DECOMPOSITIONS,
 )
 
 
@@ -74,6 +99,7 @@ def test_v33_wave3_and_wave4_facades_and_subpackages_stay_within_loc_budgets() -
     assert len(_V33_W3_DECOMPOSITIONS) == 10
     assert len(_V33_W4_DECOMPOSITIONS) == 10
     assert len(_V33_W9_DECOMPOSITIONS) == 12
+    assert len(_V34_W19A_DECOMPOSITIONS) == 12
     for facade_path, subpkg_dir in _ALL_DECOMPOSITIONS:
         assert facade_path.is_file(), f"Missing facade: {facade_path}"
         assert subpkg_dir.is_dir(), f"Missing subpackage: {subpkg_dir}"
