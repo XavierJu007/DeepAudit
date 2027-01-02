@@ -129,10 +129,18 @@ async def test_observability_lab_v14_suite_endpoints_and_filters(v14_api_client)
         await client.post("/api/v1/benchmark-lab/run-offline?suite=v14_cve_corpus")
     ).status_code == 401
 
-    # Trigger v14_cve_corpus suite
+    # Non-admin rejected with 403
+    assert (
+        await client.post(
+            "/api/v1/benchmark-lab/run-offline?suite=v14_cve_corpus",
+            headers=_auth_headers("member"),
+        )
+    ).status_code == 403
+
+    # Trigger v14_cve_corpus suite as admin
     r_v14 = await client.post(
         "/api/v1/benchmark-lab/run-offline?suite=v14_cve_corpus",
-        headers=_auth_headers("member"),
+        headers=_auth_headers("system_admin"),
     )
     assert r_v14.status_code == 200
     v14_body = r_v14.json()
@@ -146,7 +154,7 @@ async def test_observability_lab_v14_suite_endpoints_and_filters(v14_api_client)
     # Trigger default offline suite -> backward compatible shape, suite="offline"
     r_off = await client.post(
         "/api/v1/benchmark-lab/run-offline",
-        headers=_auth_headers("member"),
+        headers=_auth_headers("system_admin"),
     )
     assert r_off.status_code == 200
     off_body = r_off.json()
@@ -177,7 +185,7 @@ async def test_observability_lab_v14_suite_endpoints_and_filters(v14_api_client)
     # Trigger combined suite="all"
     r_combined = await client.post(
         "/api/v1/benchmark-lab/run-offline?suite=all",
-        headers=_auth_headers("member"),
+        headers=_auth_headers("system_admin"),
     )
     assert r_combined.status_code == 200
     combined_body = r_combined.json()

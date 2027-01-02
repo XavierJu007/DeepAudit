@@ -88,7 +88,7 @@ async def list_agent_findings(task_id: str, severity: str | None=None, vulnerabi
     if critic_verdict:
         stmt = stmt.where(AgentFinding.critic_verdict == critic_verdict)
     sev_rank = case((func.lower(AgentFinding.severity) == 'critical', 1), (func.lower(AgentFinding.severity) == 'high', 2), (func.lower(AgentFinding.severity) == 'medium', 3), (func.lower(AgentFinding.severity) == 'low', 4), else_=5)
-    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc())
+    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc(), AgentFinding.id.desc())
     if not include_suppressed and active_suppression_map:
         all_rows = (await db.execute(stmt)).scalars().all()
         filtered = [row for row in all_rows if _at_attr('compute_finding_fingerprint', compute_finding_fingerprint)(row) not in active_suppression_map]
@@ -106,7 +106,7 @@ async def localize_agent_findings(task_id: str, body: FindingLocalizeRequest, ht
     if body.finding_ids:
         stmt = stmt.where(AgentFinding.id.in_(body.finding_ids))
     sev_rank = case((func.lower(AgentFinding.severity) == 'critical', 1), (func.lower(AgentFinding.severity) == 'high', 2), (func.lower(AgentFinding.severity) == 'medium', 3), (func.lower(AgentFinding.severity) == 'low', 4), else_=5)
-    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc())
+    stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc(), AgentFinding.id.desc())
     rows = list((await db.execute(stmt)).scalars().all())
     if not rows:
         return FindingLocalizeResponse(locale=target_locale, translated_count=0, skipped_count=0, findings=[])
@@ -368,12 +368,19 @@ async def list_project_regressions(
 async def compare_agent_tasks(
     task_id: str,
     baseline_task_id: str,
-    persist: bool = Query(True),
+    persist: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> dict[str, Any]:
-    """Compare target task findings against a baseline task and persist regression snapshot."""
-    task, _ = await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user)
+    """Compare target task findings against a baseline task and optionally persist regression snapshot."""
+    required_perm = (
+        _at_attr('ProjectPermission', ProjectPermission).SCAN
+        if persist
+        else _at_attr('ProjectPermission', ProjectPermission).VIEW
+    )
+    task, _ = await _at_attr('_get_authorized_task', _get_authorized_task)(
+        db, task_id, current_user, permission=required_perm
+    )
     baseline_task = await db.get(AgentTask, baseline_task_id)
     if baseline_task is None or baseline_task.project_id != task.project_id:
         raise HTTPException(status_code=404, detail='基线任务不存在')

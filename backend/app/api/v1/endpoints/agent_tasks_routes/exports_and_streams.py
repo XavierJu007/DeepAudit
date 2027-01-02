@@ -89,7 +89,7 @@ async def list_agent_signals(task_id: str, tool_name: str | None=None, triage_st
         stmt = stmt.where(AuditSastSignal.triage_status == triage_status)
     if severity:
         stmt = stmt.where(func.lower(AuditSastSignal.severity) == severity.lower())
-    stmt = stmt.order_by(AuditSastSignal.created_at.asc()).offset(skip).limit(limit)
+    stmt = stmt.order_by(AuditSastSignal.created_at.asc(), AuditSastSignal.id.asc()).offset(skip).limit(limit)
     return (await db.execute(stmt)).scalars().all()
 
 

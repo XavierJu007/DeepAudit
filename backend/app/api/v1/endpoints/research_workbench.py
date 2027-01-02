@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
+import socket
 import tempfile
 import uuid
 import zipfile
@@ -12,6 +14,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import docker.errors
 import httpx
@@ -39,6 +42,7 @@ from app.models.project import Project
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import ArchiveError, extract_zip
+from app.services.audit_engine.blind_reproducer import is_private_staging_env_allowed
 from app.services.audit_engine.copilot_service import (
     MAX_SOURCE_PREVIEW_LINES,
     CopilotUnavailableError,
@@ -80,6 +84,165 @@ MAX_SIBLING_PROJECTS = 20
 
 # Optional test hook for injecting httpx.MockTransport without monkeypatching httpx globally.
 _http_replay_transport: httpx.AsyncBaseTransport | None = None
+
+_CLOUD_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
+_LOCAL_REPLAY_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home.arpa",
+)
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+class _ReplaySSRFBlockedError(Exception):
+    """Raised when an HTTP replay target or redirect hop violates SSRF policy."""
+
+
+def _normalize_replay_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    ip = ipaddress.ip_address(raw)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_non_public_replay_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK)
+        or not ip.is_global
+        or ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _validate_and_resolve_replay_url_sync(
+    url: str,
+    *,
+    allow_private: bool,
+    resolve_dns: bool = True,
+) -> list[str]:
+    """Validate replay target URL against SSRF policy and return validated IP addresses."""
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("目标 URL 必须是有效的 http:// 或 https:// 地址")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("目标 URL 不允许包含内嵌凭据")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _CLOUD_METADATA_HOSTS:
+        raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
+
+    try:
+        literal_ip = _normalize_replay_ip(host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if str(literal_ip).lower() in _CLOUD_METADATA_HOSTS:
+            raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
+        if _is_non_public_replay_ip(literal_ip) and not allow_private:
+            raise _ReplaySSRFBlockedError(
+                "仅系统管理员或启用 SHADOWLENS_ALLOW_PRIVATE_STAGING=1 的服务实例允许重放本地、内网、链路本地或 CGNAT 目标"
+            )
+        return [str(literal_ip)]
+
+    if (
+        host in {"localhost", "localhost.localdomain"} or host.endswith(_LOCAL_REPLAY_SUFFIXES)
+    ) and not allow_private:
+        raise _ReplaySSRFBlockedError(
+            "仅系统管理员或启用 SHADOWLENS_ALLOW_PRIVATE_STAGING=1 的服务实例允许重放本地或内网目标"
+        )
+
+    if not resolve_dns:
+        return []
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"无法解析目标主机: {host}") from exc
+
+    resolved_ips: list[str] = []
+    for record in records:
+        sockaddr = record[4]
+        if not sockaddr or not sockaddr[0]:
+            continue
+        try:
+            ip = _normalize_replay_ip(sockaddr[0])
+        except ValueError:
+            continue
+        ip_str = str(ip)
+        if ip_str.lower() in _CLOUD_METADATA_HOSTS:
+            raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
+        if _is_non_public_replay_ip(ip) and not allow_private:
+            raise _ReplaySSRFBlockedError(
+                "目标域名解析到受限的本地、内网、链路本地或 CGNAT 地址，已拒绝访问"
+            )
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
+    if not resolved_ips:
+        raise ValueError(f"无法解析目标主机: {host}")
+    return resolved_ips
+
+
+class _PinnedReplayTransport(httpx.AsyncBaseTransport):
+    """SSRF-enforcing, DNS-pinning transport that validates every hop including redirects."""
+
+    def __init__(
+        self,
+        *,
+        allow_private: bool,
+        inner: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._allow_private = allow_private
+        self._owns_inner = inner is None
+        self._inner: httpx.AsyncBaseTransport = (
+            inner if inner is not None else httpx.AsyncHTTPTransport()
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        raw_url = str(request.url)
+        resolved_ips = await asyncio.to_thread(
+            _validate_and_resolve_replay_url_sync,
+            raw_url,
+            allow_private=self._allow_private,
+            resolve_dns=self._owns_inner,
+        )
+        if self._owns_inner and resolved_ips:
+            orig_host = (request.url.host or "").strip().lower().rstrip(".")
+            try:
+                ipaddress.ip_address(orig_host)
+                is_literal = True
+            except ValueError:
+                is_literal = False
+            if not is_literal:
+                pinned_ip = resolved_ips[0]
+                if "host" not in {k.lower() for k in request.headers}:
+                    request.headers["Host"] = request.url.netloc.decode("ascii")
+                if request.url.scheme == "https":
+                    request.extensions["sni_hostname"] = orig_host.encode("idna").decode("ascii")
+                request.url = request.url.copy_with(host=pinned_ip)
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        if self._owns_inner:
+            await self._inner.aclose()
 
 
 # ============ Request & Response Schemas ============
@@ -755,6 +918,19 @@ async def replay_finding_poc(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
+    allow_private_target = is_system_admin(current_user) or is_private_staging_env_allowed()
+    try:
+        await asyncio.to_thread(
+            _validate_and_resolve_replay_url_sync,
+            cleaned_url,
+            allow_private=allow_private_target,
+            resolve_dns=_http_replay_transport is None,
+        )
+    except _ReplaySSRFBlockedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
     redacted_headers = redact_http_headers(cleaned_headers)
     safe_url = redact_secrets(cleaned_url)
     await record_audit_event(
@@ -781,8 +957,12 @@ async def replay_finding_poc(
         commit=True,
     )
 
+    transport = _PinnedReplayTransport(
+        allow_private=allow_private_target,
+        inner=_http_replay_transport,
+    )
     try:
-        return await replay_http_target(
+        result = await replay_http_target(
             method=cleaned_method,
             url=cleaned_url,
             headers=cleaned_headers,
@@ -790,8 +970,10 @@ async def replay_finding_poc(
             baseline_body=payload.baseline_body,
             follow_redirects=payload.follow_redirects,
             timeout_seconds=DEFAULT_HTTP_TIMEOUT_SECONDS,
-            transport=_http_replay_transport,
+            transport=transport,
         )
+    except _ReplaySSRFBlockedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except httpx.HTTPError as exc:
@@ -799,6 +981,15 @@ async def replay_finding_poc(
             status_code=502,
             detail=f"HTTP 目标请求失败: {redact_secrets(str(exc))[:200]}",
         ) from None
+    finally:
+        await transport.aclose()
+
+    result["headers"] = redact_http_headers(result.get("headers") or {})
+    if isinstance(result.get("body"), str):
+        result["body"] = redact_secrets(result["body"])
+    if isinstance(result.get("diff"), str):
+        result["diff"] = redact_secrets(result["diff"])
+    return result
 
 
 @router.post(

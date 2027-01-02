@@ -582,7 +582,7 @@ async def receive_project_webhook(
 
     safe_head_sha = normalize_commit_sha(pr_event.head_sha)
     project = await db.get(Project, project_id)
-    if project is None:
+    if project is None or not project.is_active:
         raise HTTPException(status_code=404, detail="项目不存在")
 
     creator_id = matched.created_by or project.owner_id
@@ -1162,7 +1162,13 @@ async def create_task_pr_review(
             raise HTTPException(status_code=404, detail="基线任务不存在")
         baseline_findings = (
             await db.scalars(
-                select(AgentFinding).where(AgentFinding.task_id == baseline_task.id)
+                select(AgentFinding).where(
+                    AgentFinding.task_id == baseline_task.id,
+                    AgentFinding.critic_verdict.is_(None)
+                    | (AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP),
+                    AgentFinding.status.is_(None)
+                    | AgentFinding.status.not_in((FindingStatus.FALSE_POSITIVE, "rejected_fp")),
+                )
             )
         ).all()
         baseline_fps = {compute_finding_fingerprint(item) for item in baseline_findings}

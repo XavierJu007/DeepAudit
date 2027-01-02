@@ -114,7 +114,7 @@ from . import _at_attr
 logger = logging.getLogger(__name__)
 
 
-_REPO_ROOT = Path(__file__).resolve().parents[5]
+_REPO_ROOT = Path(__file__).resolve().parents[6]
 
 
 _EVENT_REPLAY_BATCH_SIZE = 500
@@ -852,7 +852,7 @@ async def _stage_task_workspace(project: Project, task: AgentTask, current_user:
     other_cfg = user_bundle.get('otherConfig') or {}
     is_admin = _at_attr('is_system_admin', is_system_admin)(current_user)
     ssh_private_key = None
-    if project.repository_type == 'gitblit' and _at_attr('GitSSHOperations', GitSSHOperations).is_ssh_url(project.repository_url or ''):
+    if other_cfg.get('sshPrivateKey') and _at_attr('GitSSHOperations', GitSSHOperations).is_ssh_url(project.repository_url or ''):
         ssh_private_key = _at_attr('decrypt_sensitive_data', decrypt_sensitive_data)(other_cfg.get('sshPrivateKey', ''))
     loaded = await _at_attr('_get_project_root', _get_project_root)(project, task.id, branch_name=task.branch_name, github_token=_at_attr('repository_token', repository_token)('github', other_cfg, is_superuser=is_admin), gitlab_token=_at_attr('repository_token', repository_token)('gitlab', other_cfg, is_superuser=is_admin), gitea_token=_at_attr('repository_token', repository_token)('gitea', other_cfg, is_superuser=is_admin), bitbucket_token=_at_attr('repository_token', repository_token)('bitbucket', other_cfg, is_superuser=is_admin), gitblit_token=_at_attr('repository_token', repository_token)('gitblit', other_cfg, is_superuser=is_admin), ssh_private_key=ssh_private_key, workspace_id=workspace_id)
     return Path(loaded[0] if isinstance(loaded, tuple) else loaded)

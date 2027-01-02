@@ -4,25 +4,30 @@
 """
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import DateTime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
 from app.api import deps
+from app.api.v1.endpoints.config import LLMConfigSchema, OtherConfigSchema
 from app.core.encryption import (
     SENSITIVE_LLM_FIELDS,
     SENSITIVE_OTHER_FIELDS,
     encrypt_config,
     protect_embedding_key,
+    protect_ssh_key,
+    reencrypt_value,
     without_embedding_key,
+    without_ssh_key,
 )
 from app.db.session import get_db
 from app.models.agent_task import AgentFinding, AgentTask, AuditSastSignal, AuditSlice
@@ -31,14 +36,76 @@ from app.models.audit import AuditIssue, AuditTask
 from app.models.project import Project, ProjectMember
 from app.models.user import User
 from app.models.user_config import UserConfig
+from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.retention_service import execute_retention, preview_retention
 from app.services.zip_storage import (
     is_valid_project_id,
     stage_project_zip_deletions,
     zip_id_aliases_existing_files,
 )
+from app.utils.git_transport import parse_git_target
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+MAX_IMPORT_BYTES = 50 * 1024 * 1024  # 50 MiB upload cap for JSON backup imports
+_IMPORT_CHUNK_BYTES = 64 * 1024
+
+
+def _protect_role_models_for_import(llm_cfg: dict[str, Any]) -> dict[str, Any]:
+    role_models = llm_cfg.get("roleModels")
+    if not isinstance(role_models, dict):
+        return llm_cfg
+    protected_roles: dict[str, Any] = {}
+    for role, spec in role_models.items():
+        if not isinstance(spec, dict):
+            protected_roles[role] = spec
+            continue
+        copied = dict(spec)
+        for key_field in ("apiKey", "api_key"):
+            raw = copied.get(key_field)
+            if isinstance(raw, str) and raw.strip():
+                copied[key_field] = reencrypt_value(raw.strip())
+        protected_roles[role] = copied
+    return {**llm_cfg, "roleModels": protected_roles}
+
+
+def _validate_imported_user_config(
+    incoming_llm: dict[str, Any], incoming_other: dict[str, Any]
+) -> None:
+    llm_for_validation = dict(incoming_llm)
+    raw_headers = llm_for_validation.get("llmCustomHeaders")
+    if isinstance(raw_headers, str) and raw_headers.startswith("gAAAAA"):
+        # Already-encrypted Fernet header blob from an export; rotated below via reencrypt_value.
+        llm_for_validation.pop("llmCustomHeaders", None)
+    try:
+        LLMConfigSchema.model_validate(llm_for_validation)
+        OtherConfigSchema.model_validate(incoming_other)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"备份中的用户配置无效: {exc}") from None
+
+
+def _validate_import_programming_languages(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise HTTPException(status_code=400, detail="备份中的 programming_languages 必须为字符串数组")
+    return raw
+
+
+def _validate_import_repository_url(raw_url: Any, repo_type: Any) -> str | None:
+    if raw_url is None:
+        return None
+    if not isinstance(raw_url, str):
+        raise HTTPException(status_code=400, detail="备份中的仓库 URL 格式无效")
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    try:
+        parse_git_target(cleaned, repo_type if isinstance(repo_type, str) else None)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="备份中包含无效或不受支持的仓库 URL") from None
+    return cleaned
 
 _AgentRow = AgentTask | AuditSlice | AuditSastSignal | AgentFinding
 
@@ -434,7 +501,9 @@ async def export_database(
             ],
             "user_config": {
                 "llm_config": json.loads(config.llm_config) if config and config.llm_config else {},
-                "other_config": without_embedding_key(json.loads(config.other_config))
+                "other_config": without_ssh_key(
+                    without_embedding_key(json.loads(config.other_config))
+                )
                 if config and config.other_config
                 else {},
             }
@@ -456,9 +525,9 @@ async def export_database(
             export_date=export_data["export_date"], user_id=current_user.id, data=export_data
         )
 
-    except Exception as e:
-        print(f"导出数据失败: {e}")
-        raise HTTPException(status_code=500, detail=f"导出数据失败: {str(e)}") from e
+    except Exception:
+        logger.exception("导出数据失败")
+        raise HTTPException(status_code=500, detail="导出数据失败") from None
 
 
 @router.post("/import")
@@ -472,8 +541,15 @@ async def import_database(
     注意：导入会合并数据，不会删除现有数据
     """
     try:
-        # 读取文件内容
-        content = await file.read()
+        # 流式分块读取并限制最大大小，避免大文件上传触发 OOM
+        chunks: list[bytes] = []
+        total_read = 0
+        while chunk := await file.read(_IMPORT_CHUNK_BYTES):
+            total_read += len(chunk)
+            if total_read > MAX_IMPORT_BYTES:
+                raise HTTPException(status_code=413, detail="导入文件大小不能超过 50MB")
+            chunks.append(chunk)
+        content = b"".join(chunks)
         import_data = json.loads(content.decode("utf-8"))
 
         if not isinstance(import_data, dict) or not isinstance(import_data.get("data"), dict):
@@ -521,15 +597,23 @@ async def import_database(
                     ):
                         raise HTTPException(status_code=409, detail="导入项目 ID 冲突")
                 if not existing:
+                    source_type = p_data.get("source_type", "repository")
+                    repo_type = p_data.get("repository_type")
+                    repo_url = _validate_import_repository_url(
+                        p_data.get("repository_url"), repo_type
+                    )
+                    prog_langs = _validate_import_programming_languages(
+                        p_data.get("programming_languages", [])
+                    )
                     project = Project(
                         id=project_id,
                         name=p_data.get("name"),
                         description=p_data.get("description"),
-                        source_type=p_data.get("source_type", "repository"),
-                        repository_url=p_data.get("repository_url"),
-                        repository_type=p_data.get("repository_type"),
+                        source_type=source_type,
+                        repository_url=repo_url,
+                        repository_type=repo_type,
                         default_branch=p_data.get("default_branch"),
-                        programming_languages=json.dumps(p_data.get("programming_languages", [])),
+                        programming_languages=json.dumps(prog_langs),
                         owner_id=current_user.id,
                         created_at=_restore_timestamp(p_data.get("created_at")),
                         updated_at=_restore_timestamp(p_data.get("updated_at")),
@@ -546,7 +630,10 @@ async def import_database(
         # 2. 导入任务（需要先有项目）
         if "tasks" in data:
             for t_data in data["tasks"]:
-                existing = await db.get(AuditTask, t_data.get("id"))
+                task_id = t_data.get("id")
+                if task_id is not None and not is_valid_project_id(task_id):
+                    raise HTTPException(status_code=400, detail="无效的任务 ID")
+                existing = await db.get(AuditTask, task_id) if task_id is not None else None
                 if not existing:
                     # 检查项目是否存在
                     original_id = t_data.get("project_id")
@@ -555,7 +642,7 @@ async def import_database(
                         raise HTTPException(status_code=403, detail="无权向此项目导入任务")
                     if project:
                         task = AuditTask(
-                            id=t_data.get("id"),
+                            id=task_id,
                             project_id=project.id,
                             created_by=current_user.id,
                             task_type=t_data.get("task_type"),
@@ -577,7 +664,10 @@ async def import_database(
         # 3. 导入问题（需要先有任务）
         if "issues" in data:
             for i_data in data["issues"]:
-                existing = await db.get(AuditIssue, i_data.get("id"))
+                issue_id = i_data.get("id")
+                if issue_id is not None and not is_valid_project_id(issue_id):
+                    raise HTTPException(status_code=400, detail="无效的问题 ID")
+                existing = await db.get(AuditIssue, issue_id) if issue_id is not None else None
                 if not existing:
                     # 检查任务是否存在
                     task = await db.get(AuditTask, i_data.get("task_id"))
@@ -590,7 +680,7 @@ async def import_database(
                         ):
                             raise HTTPException(status_code=403, detail="无权向此任务导入问题")
                         issue = AuditIssue(
-                            id=i_data.get("id"),
+                            id=issue_id,
                             task_id=i_data.get("task_id"),
                             file_path=i_data.get("file_path"),
                             line_number=i_data.get("line_number"),
@@ -615,10 +705,15 @@ async def import_database(
         # 4. 导入即时分析
         if "instant_analyses" in data:
             for a_data in data["instant_analyses"]:
-                existing = await db.get(InstantAnalysis, a_data.get("id"))
+                analysis_id = a_data.get("id")
+                if analysis_id is not None and not is_valid_project_id(analysis_id):
+                    raise HTTPException(status_code=400, detail="无效的即时分析 ID")
+                existing = (
+                    await db.get(InstantAnalysis, analysis_id) if analysis_id is not None else None
+                )
                 if not existing:
                     analysis = InstantAnalysis(
-                        id=a_data.get("id"),
+                        id=analysis_id,
                         user_id=current_user.id,
                         language=a_data.get("language"),
                         code_content="",
@@ -635,6 +730,7 @@ async def import_database(
 
         # 5. 导入用户配置（合并）
         if "user_config" in data and data["user_config"]:
+            await load_runtime_allowed_endpoints(db)
             config_result = await db.execute(
                 select(UserConfig).where(UserConfig.user_id == current_user.id)
             )
@@ -649,6 +745,7 @@ async def import_database(
             incoming_other = data["user_config"].get("other_config", {})
             if not isinstance(incoming_llm, dict) or not isinstance(incoming_other, dict):
                 raise HTTPException(status_code=400, detail="备份中的用户配置无效")
+            _validate_imported_user_config(incoming_llm, incoming_other)
             existing_llm.update(incoming_llm)
             saved = existing_other.get("embedding_config") or {}
             incoming = incoming_other.get("embedding_config")
@@ -661,16 +758,16 @@ async def import_database(
             ):
                 incoming["api_key"] = saved["api_key"]
             existing_other.update(incoming_other)
-            config.llm_config = json.dumps(
+            protected_llm = _protect_role_models_for_import(
                 encrypt_config(existing_llm, SENSITIVE_LLM_FIELDS, accept_encrypted=True)
             )
-            config.other_config = json.dumps(
-                encrypt_config(
-                    protect_embedding_key(existing_other),
-                    SENSITIVE_OTHER_FIELDS,
-                    accept_encrypted=True,
-                )
+            protected_other = encrypt_config(
+                protect_ssh_key(protect_embedding_key(existing_other)),
+                SENSITIVE_OTHER_FIELDS,
+                accept_encrypted=True,
             )
+            config.llm_config = json.dumps(protected_llm)
+            config.other_config = json.dumps(protected_other)
 
             imported_count["config"] = 1
 
@@ -777,10 +874,10 @@ async def clear_database(
 
         return {"message": "数据已清空", "deleted": deleted_count}
 
-    except Exception as e:
-        print(f"清空数据失败: {e}")
+    except Exception:
+        logger.exception("清空数据失败")
         await db.rollback()
-        raise HTTPException(status_code=500, detail=f"清空数据失败: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="清空数据失败") from None
 
 
 class DatabaseStatsResponse(BaseModel):
@@ -896,9 +993,9 @@ async def get_database_stats(
             has_config=has_config,
         )
 
-    except Exception as e:
-        print(f"获取统计信息失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取统计信息失败: {str(e)}") from e
+    except Exception:
+        logger.exception("获取统计信息失败")
+        raise HTTPException(status_code=500, detail="获取统计信息失败") from None
 
 
 class DatabaseHealthResponse(BaseModel):
@@ -1020,9 +1117,9 @@ async def check_database_health(
             warnings=warnings,
         )
 
-    except Exception as e:
-        print(f"健康检查失败: {e}")
-        raise HTTPException(status_code=500, detail=f"健康检查失败: {str(e)}") from e
+    except Exception:
+        logger.exception("健康检查失败")
+        raise HTTPException(status_code=500, detail="健康检查失败") from None
 
 
 class RetentionPolicyRequest(BaseModel):

@@ -48,16 +48,17 @@ async def list_rule_sets(
     query = select(AuditRuleSet).options(selectinload(AuditRuleSet.rules))
 
     # 过滤条件：系统规则集 + 当前用户创建的规则集
-    query = query.where(
+    filters = [
         (AuditRuleSet.is_system.is_(True)) | (AuditRuleSet.created_by == current_user.id)
-    )
-
+    ]
     if language:
-        query = query.where(AuditRuleSet.language == language)
+        filters.append(AuditRuleSet.language == language)
     if rule_type:
-        query = query.where(AuditRuleSet.rule_type == rule_type)
+        filters.append(AuditRuleSet.rule_type == rule_type)
     if is_active is not None:
-        query = query.where(AuditRuleSet.is_active == is_active)
+        filters.append(AuditRuleSet.is_active == is_active)
+
+    query = query.where(*filters)
 
     # 排序
     query = query.order_by(
@@ -67,11 +68,9 @@ async def list_rule_sets(
         AuditRuleSet.created_at.desc(),
     )
 
-    # 计数
+    # 计数（与列表使用相同过滤条件）
     count_query = select(sql_func.count()).select_from(
-        select(AuditRuleSet)
-        .where((AuditRuleSet.is_system.is_(True)) | (AuditRuleSet.created_by == current_user.id))
-        .subquery()
+        select(AuditRuleSet.id).where(*filters).subquery()
     )
     total = (await db.execute(count_query)).scalar()
 

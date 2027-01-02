@@ -60,6 +60,7 @@ class UserUpdate(UserBase):
     is_superuser: bool | None = None
     is_active: bool | None = None
     password: str | None = None
+    current_password: str | None = None
 
     @field_validator("username")
     @classmethod

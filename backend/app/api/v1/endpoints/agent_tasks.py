@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps as deps
 from app.db.session import async_session_factory as async_session_factory
@@ -61,6 +62,7 @@ from app.services.audit_engine.workspace_loader import (
 from app.services.audit_log_service import record_audit_event as record_audit_event
 from app.services.git_ssh_service import run_git_clone as run_git_clone
 from app.services.llm import LLMService as LLMService
+from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.nornelle_stream_hub import (
     nornelle_stream_hub as nornelle_stream_hub,
 )
@@ -208,9 +210,21 @@ from .agent_tasks_routes.verification_and_patches import (
     verify_composite_chain_live as verify_composite_chain_live,
 )
 
+
+async def _refresh_runtime_allowed_endpoints(db: AsyncSession = Depends(get_db)) -> None:
+    """Refresh runtime endpoint allowlist from DB before AgentTaskCreate body validation."""
+    await load_runtime_allowed_endpoints(db)
+
+
 # Register routes in exact pre-split order (do not reorder).
 router = APIRouter()
-router.add_api_route("/", create_agent_task, methods=["POST"], response_model=AgentTaskResponse)
+router.add_api_route(
+    "/",
+    create_agent_task,
+    methods=["POST"],
+    response_model=AgentTaskResponse,
+    dependencies=[Depends(_refresh_runtime_allowed_endpoints)],
+)
 router.add_api_route("/", list_agent_tasks, methods=["GET"], response_model=list[AgentTaskResponse])
 router.add_api_route("/projects/{project_id}/regressions", list_project_regressions, methods=["GET"])
 router.add_api_route("/{task_id}", get_agent_task, methods=["GET"], response_model=AgentTaskResponse)

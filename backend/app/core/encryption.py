@@ -139,11 +139,21 @@ def reencrypt_value(value: str) -> str:
         return encrypt_sensitive_data(value)
 
 
+def _is_encrypted_with_primary(value: str) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        encryption_service.keyring._fernets[0].decrypt(value.encode("utf-8"))
+        return True
+    except InvalidToken:
+        return False
+
+
 def protect_embedding_key(other_config: dict) -> dict:
-    """Encrypt the embedding credential in a saved configuration or legacy backup."""
+    """Encrypt or rotate the embedding credential onto the primary key."""
     embedding = other_config.get("embedding_config")
     key = embedding.get("api_key") if isinstance(embedding, dict) else None
-    if not key or encryption_service.is_encrypted(key):
+    if not isinstance(key, str) or not key or _is_encrypted_with_primary(key):
         return other_config
     return {**other_config, "embedding_config": {**embedding, "api_key": reencrypt_value(key)}}
 
@@ -156,6 +166,20 @@ def without_embedding_key(other_config: dict) -> dict:
         **other_config,
         "embedding_config": {k: v for k, v in embedding.items() if k != "api_key"},
     }
+
+
+def protect_ssh_key(other_config: dict) -> dict:
+    """Encrypt or rotate sshPrivateKey onto the primary key."""
+    key = other_config.get("sshPrivateKey")
+    if not isinstance(key, str) or not key or _is_encrypted_with_primary(key):
+        return other_config
+    return {**other_config, "sshPrivateKey": reencrypt_value(key)}
+
+
+def without_ssh_key(other_config: dict) -> dict:
+    if "sshPrivateKey" not in other_config:
+        return other_config
+    return {k: v for k, v in other_config.items() if k != "sshPrivateKey"}
 
 
 # 需要加密的敏感字段列表

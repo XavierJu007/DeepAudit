@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 # Schemas
 class SSHKeyGenerateResponse(BaseModel):
     public_key: str
+    fingerprint: str | None = None
     message: str
 
 
@@ -58,8 +59,10 @@ async def generate_ssh_key(
     生成RSA 4096格式的SSH密钥对，私钥加密存储在用户配置中，公钥返回给用户
     """
     try:
-        # 生成SSH密钥对 (RSA 4096)
-        private_key, public_key = SSHKeyService.generate_rsa_key(key_size=4096)
+        # 生成SSH密钥对 (RSA 4096) — 在工作线程中执行以避免阻塞事件循环
+        private_key, public_key = await asyncio.to_thread(
+            SSHKeyService.generate_rsa_key, key_size=4096
+        )
 
         # 获取或创建用户配置
         result = await db.execute(select(UserConfig).where(UserConfig.user_id == current_user.id))

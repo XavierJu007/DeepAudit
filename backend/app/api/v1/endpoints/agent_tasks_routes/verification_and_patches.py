@@ -119,7 +119,7 @@ async def blind_reproduce_agent_finding(task_id: str, finding_id: str, body: Bli
             workspace_id = f'repro-{uuid4().hex[:12]}'
             is_admin = _at_attr('is_system_admin', is_system_admin)(current_user)
             ssh_private_key = None
-            if project.repository_type == 'gitblit' and _at_attr('GitSSHOperations', GitSSHOperations).is_ssh_url(project.repository_url or ''):
+            if other_cfg.get('sshPrivateKey') and _at_attr('GitSSHOperations', GitSSHOperations).is_ssh_url(project.repository_url or ''):
                 ssh_private_key = _at_attr('decrypt_sensitive_data', decrypt_sensitive_data)(other_cfg.get('sshPrivateKey', ''))
             try:
                 loaded = await _at_attr('_get_project_root', _get_project_root)(project, task_id, branch_name=task.branch_name, github_token=_at_attr('repository_token', repository_token)('github', other_cfg, is_superuser=is_admin), gitlab_token=_at_attr('repository_token', repository_token)('gitlab', other_cfg, is_superuser=is_admin), gitea_token=_at_attr('repository_token', repository_token)('gitea', other_cfg, is_superuser=is_admin), bitbucket_token=_at_attr('repository_token', repository_token)('bitbucket', other_cfg, is_superuser=is_admin), gitblit_token=_at_attr('repository_token', repository_token)('gitblit', other_cfg, is_superuser=is_admin), ssh_private_key=ssh_private_key, workspace_id=workspace_id)
@@ -337,8 +337,10 @@ async def verify_composite_chain_live(task_id: str, chain_id: str, body: ChainVe
 
 
 async def distill_agent_finding_rule(task_id: str, finding_id: str, body: DistillRuleRequest, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> dict[str, Any]:
-    """Distill a human-triaged finding into an isolated private-pack YAML rule."""
+    """Distill a human-triaged finding into an isolated private-pack YAML rule (system admin only)."""
     task, _ = await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user, permission=_at_attr('ProjectPermission', ProjectPermission).TRIAGE)
+    if not _at_attr('is_system_admin', is_system_admin)(current_user):
+        raise HTTPException(status_code=403, detail='仅系统管理员可执行规则沉淀')
     finding = await db.get(AgentFinding, finding_id)
     if finding is None or finding.task_id != task_id:
         raise HTTPException(status_code=404, detail='发现不存在')

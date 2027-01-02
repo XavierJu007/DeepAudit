@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -142,11 +142,19 @@ class BenchmarkSmokeCheckItem(BaseModel):
     detail: str = ""
 
 
+class BenchmarkV31FrontierMetrics(BaseModel):
+    version: str = "v31.0"
+    passed: bool = False
+    checks: dict[str, Any] = Field(default_factory=dict)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
 class BenchmarkRunSummary(BaseModel):
     passed_checks: int = 0
     total_checks: int = 0
     smoke_passed: int = 0
     smoke_total: int = 0
+    v31_frontier: BenchmarkV31FrontierMetrics | None = None
     all_passed: bool = False
 
 
@@ -257,6 +265,7 @@ class BenchmarkRunResponse(BaseModel):
     smoke_checks: list[BenchmarkSmokeCheckItem] = Field(default_factory=list)
     v14_corpus: BenchmarkV14CorpusMetrics | None = None
     v26_adversarial: BenchmarkV26AdversarialMetrics | None = None
+    v31_frontier: BenchmarkV31FrontierMetrics | None = None
     summary: BenchmarkRunSummary
 
 
@@ -336,9 +345,9 @@ async def get_benchmark_lab_runs(
 )
 async def trigger_offline_benchmark(
     suite: BenchmarkSuite = Query(default="offline"),
-    current_user: User = Depends(deps.get_current_user),
+    current_user: User = Depends(deps.get_current_admin),
 ) -> BenchmarkRunResponse:
-    """Trigger the deterministic offline benchmark suite (Mode A; HTTP 409 if already running)."""
+    """Trigger the deterministic offline benchmark suite (Mode A, admin only; HTTP 409 if running)."""
     del current_user
     try:
         payload = await run_benchmark_suite_locked(suite=suite)

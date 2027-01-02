@@ -4,7 +4,7 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from fastapi import HTTPException
-from sqlalchemy import exists, or_, select, true
+from sqlalchemy import and_, exists, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -119,6 +119,7 @@ async def require_project_permission(
     *,
     for_update: bool = False,
     load_owner: bool = False,
+    allow_inactive: bool = False,
     detail: str = "无权访问此项目",
 ) -> tuple[Project, str]:
     project = await db.get(
@@ -130,6 +131,8 @@ async def require_project_permission(
     )
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    if getattr(project, "is_active", True) is False and not allow_inactive:
+        raise HTTPException(status_code=403, detail=detail)
     role = await get_project_effective_role(db, project, user)
     if role is None or not has_project_permission(role, permission):
         raise HTTPException(status_code=403, detail=detail)
@@ -139,6 +142,8 @@ async def require_project_permission(
 async def user_has_project_permission_by_id(
     db: AsyncSession, project: Project, user_id: str, permission: ProjectPermission
 ) -> tuple[bool, bool]:
+    if getattr(project, "is_active", True) is False:
+        return False, False
     user = await db.get(User, user_id, populate_existing=True)
     if user is None or not user.is_active:
         return False, False
@@ -169,11 +174,14 @@ def accessible_projects_filter(user: User, *, scope: str = "all"):
         return true()
     return or_(
         Project.owner_id == user.id,
-        exists(
-            select(1).where(
-                ProjectMember.project_id == Project.id,
-                ProjectMember.user_id == user.id,
-                ProjectMember.role.in_(PROJECT_MEMBER_ROLES),
-            )
+        and_(
+            Project.is_active.is_(True),
+            exists(
+                select(1).where(
+                    ProjectMember.project_id == Project.id,
+                    ProjectMember.user_id == user.id,
+                    ProjectMember.role.in_(PROJECT_MEMBER_ROLES),
+                )
+            ),
         ),
     )

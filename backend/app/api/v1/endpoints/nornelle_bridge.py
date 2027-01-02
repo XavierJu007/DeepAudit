@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.core.config import settings
 from app.core.permissions import (
     ProjectPermission,
+    accessible_projects_filter,
     is_system_admin,
     require_project_permission,
 )
 from app.db.session import get_db
+from app.models.project import Project
 from app.models.user import User
 from app.services.nornelle_stream_hub import (
     DEFAULT_STREAM_PATH_GRPC,
@@ -160,11 +164,53 @@ async def project_call_graph(
 
 @router.get("/integrations/nornelle/status")
 async def get_nornelle_status(
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> dict[str, Any]:
-    """Return Nornelle integration endpoints, live stream metrics, and cache stats."""
-    del current_user
+    """Return Nornelle integration endpoints, tenant-scoped stream metrics, and cache stats."""
     from app.services.nornelle_whitebox import get_whitebox_cache_stats
+
+    admin = is_system_admin(current_user)
+    allowed_project_ids: set[str] | None = None
+    if not admin:
+        allowed_project_ids = set(
+            (
+                await db.scalars(
+                    select(Project.id).where(accessible_projects_filter(current_user))
+                )
+            ).all()
+        )
+
+    snap_params = inspect.signature(nornelle_stream_hub.snapshot_status).parameters
+    if "is_admin" in snap_params:
+        stream_status = nornelle_stream_hub.snapshot_status(
+            viewer_user_id=None if admin else current_user.id,
+            allowed_project_ids=allowed_project_ids,
+            is_admin=admin,
+        )
+    else:
+        raw_status = nornelle_stream_hub.snapshot_status()
+        if admin:
+            stream_status = raw_status
+        else:
+            scoped_sessions = [
+                sess
+                for sess in (raw_status.get("sessions") or ())
+                if isinstance(sess, dict) and sess.get("user_id") == current_user.id
+            ]
+            scoped_events = [
+                ev
+                for ev in (raw_status.get("recent_events") or ())
+                if isinstance(ev, dict)
+                and allowed_project_ids is not None
+                and ev.get("project_id") in allowed_project_ids
+            ]
+            stream_status = {
+                **raw_status,
+                "active_connections": len(scoped_sessions),
+                "sessions": scoped_sessions,
+                "recent_events": scoped_events,
+            }
 
     api_prefix = settings.API_V1_STR
     return {
@@ -178,7 +224,7 @@ async def get_nornelle_status(
             "call_graph": f"{api_prefix}/projects/{{id}}/call-graph",
         },
         "capabilities": list(_BRIDGE_CAPABILITIES),
-        "stream": nornelle_stream_hub.snapshot_status(),
+        "stream": stream_status,
         "cache": get_whitebox_cache_stats(),
     }
 

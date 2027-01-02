@@ -20,6 +20,7 @@ from app.core.encryption import (
     encrypt_config,
     encrypt_sensitive_data,
     without_embedding_key,
+    without_ssh_key,
 )
 from app.core.permissions import is_system_admin
 from app.db.session import get_db
@@ -59,6 +60,11 @@ from app.services.masking import (
 )
 
 router = APIRouter()
+
+
+async def _refresh_runtime_allowed_endpoints(db: AsyncSession = Depends(get_db)) -> None:
+    """Refresh runtime endpoint allowlist from DB before Pydantic body validators run."""
+    await load_runtime_allowed_endpoints(db)
 
 ReasoningEffort = Literal["", "none", "low", "medium", "high", "xhigh", "max"]
 OptionalContextWindow = Annotated[
@@ -468,7 +474,7 @@ async def get_my_config(
     merged_llm_config = _merge_llm_defaults(default_config["llmConfig"], user_llm_config)
     merged_other_config = {
         **default_config["otherConfig"],
-        **without_embedding_key(user_other_config),
+        **without_ssh_key(without_embedding_key(user_other_config)),
     }
 
     return UserConfigResponse(
@@ -483,7 +489,11 @@ async def get_my_config(
     )
 
 
-@router.put("/me", response_model=UserConfigResponse)
+@router.put(
+    "/me",
+    response_model=UserConfigResponse,
+    dependencies=[Depends(_refresh_runtime_allowed_endpoints)],
+)
 async def update_my_config(
     config_in: UserConfigRequest,
     db: AsyncSession = Depends(get_db),
@@ -596,7 +606,7 @@ async def update_my_config(
     merged_llm_config = _merge_llm_defaults(default_config["llmConfig"], user_llm_config)
     merged_other_config = {
         **default_config["otherConfig"],
-        **without_embedding_key(user_other_config),
+        **without_ssh_key(without_embedding_key(user_other_config)),
     }
 
     return UserConfigResponse(
@@ -738,7 +748,11 @@ class EndpointAllowlistUpdateRequest(BaseModel):
         return deduped
 
 
-@router.post("/fetch-models", response_model=LLMModelsFetchResponse)
+@router.post(
+    "/fetch-models",
+    response_model=LLMModelsFetchResponse,
+    dependencies=[Depends(_refresh_runtime_allowed_endpoints)],
+)
 async def fetch_llm_models_endpoint(
     request: LLMModelsFetchRequest,
     db: AsyncSession = Depends(get_db),
@@ -823,7 +837,11 @@ async def update_endpoint_allowlist(
     )
 
 
-@router.post("/test-llm", response_model=LLMTestResponse)
+@router.post(
+    "/test-llm",
+    response_model=LLMTestResponse,
+    dependencies=[Depends(_refresh_runtime_allowed_endpoints)],
+)
 async def test_llm_connection(
     request: LLMTestRequest,
     db: AsyncSession = Depends(get_db),

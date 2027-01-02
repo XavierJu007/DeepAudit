@@ -180,8 +180,15 @@ async def test_benchmark_lab_v26_backward_compat_and_delta_vs_prior(v26_api_clie
     assert r_legacy.json()["runs"][0]["run_id"] == "legacy-v10-only"
     assert r_legacy.json()["runs"][0]["v26_adversarial"] is None
 
+    # Non-admin cannot trigger offline benchmark
+    assert (
+        await client.post("/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member"))
+    ).status_code == 403
+
     # First offline run with v26: delta_vs_prior must be None because legacy run has no v26
-    r_first = await client.post("/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member"))
+    r_first = await client.post(
+        "/api/v1/benchmark-lab/run-offline", headers=_auth_headers("system_admin")
+    )
     assert r_first.status_code == 200
     first_body = r_first.json()
     assert first_body["status"] == "passed"
@@ -251,7 +258,7 @@ async def test_benchmark_lab_v26_backward_compat_and_delta_vs_prior(v26_api_clie
     )
 
     r_second = await client.post(
-        "/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member")
+        "/api/v1/benchmark-lab/run-offline", headers=_auth_headers("system_admin")
     )
     assert r_second.status_code == 200
     second_body = r_second.json()
@@ -266,7 +273,7 @@ async def test_benchmark_lab_v26_backward_compat_and_delta_vs_prior(v26_api_clie
 
     # Verify combined suite="all" also computes v26_adversarial and delta_vs_prior
     r_all = await client.post(
-        "/api/v1/benchmark-lab/run-offline?suite=all", headers=_auth_headers("member")
+        "/api/v1/benchmark-lab/run-offline?suite=all", headers=_auth_headers("system_admin")
     )
     assert r_all.status_code == 200
     all_body = r_all.json()

@@ -676,6 +676,17 @@ async def test_replay_http_target_and_sandbox_provenance_and_audit_redaction(
         httpx.MockTransport(_handler),
     )
 
+    # Loopback/private targets are blocked by default for non-admin users (P0-2 SSRF gate).
+    monkeypatch.delenv("SHADOWLENS_ALLOW_PRIVATE_STAGING", raising=False)
+    blocked_loopback = await client.post(
+        f"/api/v1/agent-tasks/{task.id}/findings/{finding.id}/replay",
+        json={"mode": "http_target", "method": "GET", "url": "http://127.0.0.1:8080/ping"},
+    )
+    assert blocked_loopback.status_code == 403
+
+    # Opt-in private staging permits authorized loopback target replay.
+    monkeypatch.setenv("SHADOWLENS_ALLOW_PRIVATE_STAGING", "1")
+
     # 1) Authorized target replay with secrets in headers + baseline diff + localhost warning
     http_resp = await client.post(
         f"/api/v1/agent-tasks/{task.id}/findings/{finding.id}/replay",

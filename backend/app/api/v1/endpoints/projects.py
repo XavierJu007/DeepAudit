@@ -62,6 +62,7 @@ from app.services.code_stats import (
     get_cached_project_code_stats,
 )
 from app.services.git_ssh_service import GitSSHOperations
+from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.sbom_service import (
     build_empty_cyclonedx_sbom,
     generate_cyclonedx_sbom,
@@ -461,7 +462,12 @@ async def restore_project(
     Restore soft-deleted project.
     """
     project, _ = await require_project_permission(
-        db, id, current_user, ProjectPermission.DELETE_PROJECT, detail="无权恢复此项目"
+        db,
+        id,
+        current_user,
+        ProjectPermission.DELETE_PROJECT,
+        allow_inactive=True,
+        detail="无权恢复此项目",
     )
 
     project.is_active = True
@@ -491,17 +497,13 @@ async def permanently_delete_project(
     Permanently delete project.
     """
     project, _ = await require_project_permission(
-        db, id, current_user, ProjectPermission.DELETE_PROJECT, detail="无权永久删除此项目"
+        db,
+        id,
+        current_user,
+        ProjectPermission.DELETE_PROJECT,
+        allow_inactive=True,
+        detail="无权永久删除此项目",
     )
-
-    # 如果是ZIP类型项目，删除关联的ZIP文件和元数据
-    if project.source_type == "zip":
-        _invalidate_cached_code_stats(id)
-        try:
-            await delete_project_zip(id)
-            print(f"[Project] 已删除项目 {id} 的ZIP文件")
-        except Exception as e:
-            print(f"[Warning] 删除ZIP文件失败: {e}")
 
     project_id = project.id
     project_name = project.name
@@ -519,6 +521,15 @@ async def permanently_delete_project(
         commit=False,
     )
     await db.commit()
+
+    # Clean up any attached ZIP archive (including archives left over after a source_type change)
+    # only after the DB deletion has committed.
+    _invalidate_cached_code_stats(project_id)
+    try:
+        await delete_project_zip(project_id)
+    except Exception as e:
+        print(f"[Warning] 删除ZIP文件失败: {e}")
+
     return {"message": "项目已永久删除"}
 
 
@@ -931,6 +942,18 @@ async def scan_project(
 
     if project.source_type == "repository":
         await _require_git_url(project.repository_url, project.repository_type)
+
+    if scan_request:
+        from app.api.v1.endpoints.scan import validate_prompt_and_rule_access
+
+        await validate_prompt_and_rule_access(
+            db,
+            current_user,
+            prompt_template_id=scan_request.prompt_template_id,
+            rule_set_id=scan_request.rule_set_id,
+        )
+
+    await load_runtime_allowed_endpoints(db)
 
     # 获取分支和排除模式
     branch_name = scan_request.branch_name if scan_request else None

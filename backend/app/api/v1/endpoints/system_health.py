@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import os
+import platform
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -11,9 +15,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.agent_task import AgentTask
 from app.models.user import User
+from app.services import runtime_doctor
 from app.services.audit_engine.sandbox import cleanup_managed_sandboxes
 from app.services.audit_log_service import record_audit_event
 from app.services.runtime_doctor import (
@@ -22,26 +28,101 @@ from app.services.runtime_doctor import (
     export_diagnostic_bundle,
     purge_analysis_cache,
 )
+from app.utils.redaction import redact_log_value
 
 router = APIRouter()
+
+RUNTIME_HEALTH_CACHE_TTL_SECONDS = 15.0
+_health_cache_lock: asyncio.Lock | None = None
+_health_cache_lock_loop: asyncio.AbstractEventLoop | None = None
+_health_cache_key: tuple[Any, ...] | None = None
+_health_cache_ts: float = 0.0
+_health_cache_value: dict[str, Any] | None = None
+
+
+def _get_health_cache_lock() -> asyncio.Lock:
+    global _health_cache_lock, _health_cache_lock_loop
+    loop = asyncio.get_running_loop()
+    if _health_cache_lock is None or _health_cache_lock_loop is not loop:
+        _health_cache_lock = asyncio.Lock()
+        _health_cache_lock_loop = loop
+    return _health_cache_lock
+
+
+def _runtime_health_cache_fingerprint() -> tuple[Any, ...]:
+    return (
+        id(collect_runtime_health),
+        id(runtime_doctor.collect_runtime_health),
+        id(runtime_doctor.create_docker_client),
+        id(runtime_doctor.shutil.which),
+        id(getattr(runtime_doctor, "get_managed_sandbox_counts", None)),
+        os.environ.get("SHADOWLENS_ANALYSIS_CACHE_DIR", ""),
+    )
+
+
+def clear_runtime_health_cache() -> None:
+    global _health_cache_key, _health_cache_ts, _health_cache_value
+    _health_cache_key = None
+    _health_cache_ts = 0.0
+    _health_cache_value = None
+
+
+async def _get_cached_runtime_health() -> dict[str, Any]:
+    global _health_cache_key, _health_cache_ts, _health_cache_value
+    key = _runtime_health_cache_fingerprint()
+    now = time.monotonic()
+    if (
+        _health_cache_value is not None
+        and _health_cache_key == key
+        and (now - _health_cache_ts) < RUNTIME_HEALTH_CACHE_TTL_SECONDS
+    ):
+        return copy.deepcopy(_health_cache_value)
+
+    async with _get_health_cache_lock():
+        key = _runtime_health_cache_fingerprint()
+        now = time.monotonic()
+        if (
+            _health_cache_value is not None
+            and _health_cache_key == key
+            and (now - _health_cache_ts) < RUNTIME_HEALTH_CACHE_TTL_SECONDS
+        ):
+            return copy.deepcopy(_health_cache_value)
+        result = await asyncio.to_thread(collect_runtime_health)
+        _health_cache_key = key
+        _health_cache_ts = time.monotonic()
+        _health_cache_value = copy.deepcopy(result)
+        return result
 
 
 @router.get("/runtime-health")
 async def get_runtime_health(
     current_user: User = Depends(deps.get_current_user),
 ) -> Any:
-    """Return Engine Doctor runtime health diagnostics for authenticated users."""
+    """Return Engine Doctor runtime health diagnostics (cached & single-flight coalesced)."""
     del current_user
-    return await asyncio.to_thread(collect_runtime_health)
+    return await _get_cached_runtime_health()
 
 
 @router.get("/runtime-health/export")
 async def export_runtime_health(
     current_user: User = Depends(deps.get_current_user),
 ) -> JSONResponse:
-    """Download a redacted JSON diagnostic bundle."""
+    """Download a redacted JSON diagnostic bundle (reusing single-flight cached health)."""
     del current_user
-    bundle = await asyncio.to_thread(export_diagnostic_bundle)
+    if export_diagnostic_bundle is not runtime_doctor.export_diagnostic_bundle:
+        bundle = await asyncio.to_thread(export_diagnostic_bundle)
+    else:
+        health = await _get_cached_runtime_health()
+        bundle = redact_log_value(
+            {
+                "bundle_version": "1",
+                "app_name": settings.PROJECT_NAME,
+                "app_version": settings.SHADOWLENS_CORE_VERSION,
+                "python_version": platform.python_version(),
+                "platform": f"{platform.system()} {platform.machine()}".strip(),
+                **health,
+            }
+        )
     return JSONResponse(
         content=bundle,
         headers={
@@ -60,6 +141,7 @@ async def delete_analysis_cache(
     """Purge analysis cache entries globally or for a specific project (admin only)."""
     normalized_project = project_id.strip() if project_id else None
     result = await asyncio.to_thread(purge_analysis_cache, normalized_project)
+    clear_runtime_health_cache()
     scope = result["scope"]
     await record_audit_event(
         db,
@@ -79,14 +161,16 @@ async def delete_analysis_cache(
 @router.post("/sandboxes/cleanup")
 async def cleanup_sandboxes(
     request: Request,
-    max_age_seconds: float = Query(7200.0, ge=0.0, le=86400.0 * 30),
+    max_age_seconds: float = Query(7200.0, ge=60.0, le=86400.0 * 30),
     remove_stopped: bool = Query(True),
     cleanup_temp_dirs: bool = Query(True),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_admin),
 ) -> Any:
     """Clean up orphaned managed sandbox containers, volumes, and temp dirs (admin only)."""
-    running_rows = await db.scalars(select(AgentTask.id).where(AgentTask.status == "running"))
+    running_rows = await db.scalars(
+        select(AgentTask.id).where(AgentTask.status.in_(("running", "initializing")))
+    )
     active_task_ids = {str(tid) for tid in running_rows if tid}
     raw_result = await cleanup_managed_sandboxes(
         max_age_seconds=max_age_seconds,
@@ -94,6 +178,7 @@ async def cleanup_sandboxes(
         remove_stopped=remove_stopped,
         cleanup_temp_dirs=cleanup_temp_dirs,
     )
+    clear_runtime_health_cache()
     result = {
         "containers_removed": int(raw_result.get("containers_removed", 0)),
         "volumes_removed": int(raw_result.get("volumes_removed", 0)),

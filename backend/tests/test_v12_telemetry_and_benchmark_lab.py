@@ -694,9 +694,16 @@ async def test_offline_benchmark_suite_end_to_end_persistence_and_no_leaks(v12_a
     assert init_body["running"] is False
     assert init_body["max_history"] == 30
 
-    # Trigger full deterministic offline suite (25-case multi-lang + 4 smoke checks)
+    # Non-admin cannot trigger host-wide offline benchmarks (403)
+    assert (
+        await client.post("/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member"))
+    ).status_code == 403
+
+    # Trigger full deterministic offline suite (25-case multi-lang + 4 smoke checks) as admin
     t0 = time.perf_counter()
-    r_run = await client.post("/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member"))
+    r_run = await client.post(
+        "/api/v1/benchmark-lab/run-offline", headers=_auth_headers("system_admin")
+    )
     elapsed = time.perf_counter() - t0
     assert r_run.status_code == 200
     assert elapsed < 5.0, f"Offline benchmark took {elapsed:.2f}s >= 5.0s budget"
@@ -814,7 +821,7 @@ async def test_offline_benchmark_single_flight_409_and_history_cap(v12_api_clien
     monkeypatch.setattr(benchmark_lab, "_run_offline_suite_sync", _gated_sync_run)
 
     req1 = asyncio.create_task(
-        client.post("/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member"))
+        client.post("/api/v1/benchmark-lab/run-offline", headers=_auth_headers("system_admin"))
     )
     # Wait for first run to acquire the single-flight lock
     for _ in range(50):
@@ -829,7 +836,7 @@ async def test_offline_benchmark_single_flight_409_and_history_cap(v12_api_clien
     assert r_status.json()["running"] is True
 
     r_conflict = await client.post(
-        "/api/v1/benchmark-lab/run-offline", headers=_auth_headers("member")
+        "/api/v1/benchmark-lab/run-offline", headers=_auth_headers("system_admin")
     )
     assert r_conflict.status_code == 409
 

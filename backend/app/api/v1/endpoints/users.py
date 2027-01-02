@@ -216,6 +216,13 @@ async def update_user_me(
     update_data = user_in.model_dump(
         exclude_unset=True, exclude={"role", "is_superuser", "is_active"}
     )
+    current_password = update_data.pop("current_password", None)
+    if current_password is not None:
+        valid = await asyncio.to_thread(
+            security.verify_password, current_password, current_user.hashed_password
+        )
+        if not valid:
+            raise HTTPException(status_code=400, detail="当前密码不正确")
     changed_fields = sorted(update_data.keys())
     await _apply_user_update(db, current_user, update_data)
     await record_audit_event(
@@ -259,7 +266,7 @@ async def update_user(
     current_user: User = Depends(deps.get_current_admin),
 ) -> Any:
     """更新用户信息（仅管理员）"""
-    update_data = user_in.model_dump(exclude_unset=True)
+    update_data = user_in.model_dump(exclude_unset=True, exclude={"current_password"})
     user = await _load_user_for_change(
         db,
         user_id,

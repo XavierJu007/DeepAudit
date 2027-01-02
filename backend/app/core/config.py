@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, EmailStr, Field, SecretStr, field_validator, validator
 from pydantic_settings import BaseSettings
@@ -71,12 +71,27 @@ class Settings(BaseSettings):
     DATABASE_URL: str | None = None
 
     @validator("DATABASE_URL", pre=True)
-    def assemble_db_connection(cls, v: str | None, values: dict[str, any]) -> str:
-        if isinstance(v, str):
-            return v
-        return str(
-            f"postgresql+asyncpg://{values.get('POSTGRES_USER')}:{values.get('POSTGRES_PASSWORD')}@{values.get('POSTGRES_SERVER')}/{values.get('POSTGRES_DB')}"
-        )
+    def assemble_db_connection(cls, v: str | None, values: dict[str, Any]) -> str:
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        from sqlalchemy.engine import URL
+
+        server = str(values.get("POSTGRES_SERVER") or "")
+        host: str | None = server or None
+        port: int | None = None
+        if server and ":" in server and not server.startswith("["):
+            h, _, p = server.rpartition(":")
+            if p.isdigit():
+                host = h
+                port = int(p)
+        return URL.create(
+            "postgresql+asyncpg",
+            username=values.get("POSTGRES_USER"),
+            password=values.get("POSTGRES_PASSWORD"),
+            host=host,
+            port=port,
+            database=values.get("POSTGRES_DB"),
+        ).render_as_string(hide_password=False)
 
     # LLM配置
     LLM_PROVIDER: str = "openai"

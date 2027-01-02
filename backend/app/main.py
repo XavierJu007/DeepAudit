@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from collections.abc import Collection
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -45,7 +45,7 @@ async def check_agent_services():
     issues = []
 
     # 检查 Docker/沙箱服务
-    try:
+    def _probe_docker() -> None:
         from app.services.audit_engine.sandbox.client import create_docker_client
 
         client = create_docker_client()
@@ -53,6 +53,9 @@ async def check_agent_services():
             client.ping()
         finally:
             client.close()
+
+    try:
+        await asyncio.to_thread(_probe_docker)
         logger.info("  - Docker 服务可用")
     except ImportError:
         issues.append("Docker Python 库未安装 (pip install docker)")
@@ -60,14 +63,23 @@ async def check_agent_services():
         issues.append(f"Docker 服务不可用: {e}")
 
     # 检查 Redis 连接（可选警告）
-    try:
-        import os
-
+    def _probe_redis() -> None:
         import redis
 
         redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-        r = redis.from_url(redis_url, password=os.environ.get("REDIS_PASSWORD") or None)
-        r.ping()
+        r = redis.from_url(
+            redis_url,
+            password=os.environ.get("REDIS_PASSWORD") or None,
+            socket_connect_timeout=3,
+            socket_timeout=3,
+        )
+        try:
+            r.ping()
+        finally:
+            r.close()
+
+    try:
+        await asyncio.to_thread(_probe_redis)
         logger.info("  - Redis 服务可用")
     except ImportError:
         logger.warning("  - Redis Python 库未安装，部分功能可能受限")
@@ -226,12 +238,40 @@ async def _auto_resume_recovered_tasks(
             await db.commit()
         logger.info("Auto-resuming interrupted v2 task %s after backend restart", tid)
         resumed.append(tid)
+        child = asyncio.create_task(exec_runner(tid, session_factory, resume=True))
         try:
-            await exec_runner(tid, session_factory, resume=True)
+            await child
         except asyncio.CancelledError:
-            raise
+            if not child.done():
+                child.cancel()
+                await asyncio.gather(child, return_exceptions=True)
+                raise
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            logger.info("Auto-resume task %s was cancelled; continuing remaining tasks", tid)
         except Exception:
             logger.exception("Auto-resume failed for interrupted v2 task %s", tid)
+            try:
+                async with session_factory() as db:
+                    row = await db.get(AgentTask, tid)
+                    if (
+                        row is not None
+                        and row.status == "running"
+                        and not (row.audit_plan or {}).get("run_id")
+                    ):
+                        await db.execute(
+                            update(AgentTask)
+                            .where(AgentTask.id == tid, AgentTask.status == "running")
+                            .values(
+                                status="failed",
+                                completed_at=datetime.now(UTC),
+                                error_message="自动断点续跑启动失败，可点击断点续跑重试",
+                            )
+                        )
+                        await db.commit()
+            except Exception:
+                logger.exception("Failed to reset unclaimed auto-resume task %s", tid)
     return resumed
 
 
@@ -325,14 +365,18 @@ async def lifespan(app: FastAPI):
     scheduler_task: asyncio.Task[None] | None = None
     reaper_task: asyncio.Task[None] | None = None
     resume_task: asyncio.Task[list[str]] | None = None
-    async with AsyncSessionLocal() as db, worker_presence(db) as first_worker:
-        await init_db(db)
-        recovered_ids = await recover_interrupted_v2_tasks(db, first_worker=first_worker)
-        if (
-            os.getenv("SHADOWLENS_DISABLE_SANDBOX_REAPER") != "1"
-            and "PYTEST_CURRENT_TEST" not in os.environ
-        ):
-            running_ids = await _list_running_agent_task_ids(db)
+    async with AsyncExitStack() as stack:
+        running_ids: set[str] | None = None
+        async with AsyncSessionLocal() as db:
+            first_worker = await stack.enter_async_context(worker_presence(db))
+            await init_db(db)
+            recovered_ids = await recover_interrupted_v2_tasks(db, first_worker=first_worker)
+            if (
+                os.getenv("SHADOWLENS_DISABLE_SANDBOX_REAPER") != "1"
+                and "PYTEST_CURRENT_TEST" not in os.environ
+            ):
+                running_ids = await _list_running_agent_task_ids(db)
+        if running_ids is not None:
             await _run_sandbox_gc_sweep(
                 max_age_seconds=300.0,
                 active_task_ids=running_ids,
@@ -398,7 +442,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Total-Count", "Content-Disposition"],
+    expose_headers=[
+        "X-Total-Count",
+        "Content-Disposition",
+        "X-SBOM-Components",
+        "X-SBOM-Vulnerabilities",
+    ],
 )
 app.add_middleware(SecurityHeadersMiddleware)
 

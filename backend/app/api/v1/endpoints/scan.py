@@ -2,14 +2,25 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import shutil
 import tempfile
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -25,12 +36,15 @@ from app.core.permissions import (
 from app.db.session import AsyncSessionLocal, get_db
 from app.models.analysis import InstantAnalysis
 from app.models.audit import AuditTask
+from app.models.audit_rule import AuditRuleSet
 from app.models.project import Project
+from app.models.prompt_template import PromptTemplate
 from app.models.user import User
 from app.models.user_config import UserConfig
 from app.services.archive import MAX_ARCHIVE_BYTES, ArchiveError, extract_zip
 from app.services.llm.allowlist_store import load_runtime_allowed_endpoints
 from app.services.llm.service import LLMService
+from app.services.llm.types import sanitized_llm_detail
 from app.services.scanner import (
     ScanInputError,
     analyze_scan_file,
@@ -45,6 +59,44 @@ from app.services.zip_storage import is_valid_project_id, load_project_zip, save
 from app.utils.async_utils import prepare_in_thread
 
 router = APIRouter()
+
+
+def _extract_llm_secrets(user_config: dict[str, Any]) -> list[str]:
+    llm_cfg = user_config.get("llmConfig") if isinstance(user_config, dict) else None
+    if not isinstance(llm_cfg, dict):
+        return []
+    secrets: list[str] = []
+    for field in SENSITIVE_LLM_FIELDS:
+        val = llm_cfg.get(field)
+        if isinstance(val, str) and val.strip():
+            secrets.append(val)
+    return secrets
+
+
+async def validate_prompt_and_rule_access(
+    db: AsyncSession,
+    current_user: User,
+    *,
+    prompt_template_id: str | None = None,
+    rule_set_id: str | None = None,
+) -> None:
+    """Enforce ownership and active status for user-selected prompt templates and rule sets."""
+    if prompt_template_id:
+        template_id = str(prompt_template_id).strip()
+        if template_id:
+            template = await db.get(PromptTemplate, template_id)
+            if template is None or not template.is_active:
+                raise HTTPException(status_code=404, detail="提示词模板不存在或未启用")
+            if not template.is_system and template.created_by != current_user.id:
+                raise HTTPException(status_code=403, detail="无权使用此提示词模板")
+    if rule_set_id:
+        rs_id = str(rule_set_id).strip()
+        if rs_id:
+            rule_set = await db.get(AuditRuleSet, rs_id)
+            if rule_set is None or not rule_set.is_active:
+                raise HTTPException(status_code=404, detail="审计规则集不存在或未启用")
+            if not rule_set.is_system and rule_set.created_by != current_user.id:
+                raise HTTPException(status_code=403, detail="无权使用此审计规则集")
 
 
 def normalize_path(path: str) -> str:
@@ -226,8 +278,27 @@ async def scan_zip(
     )
 
     # Validate file
-    if not file.filename.lower().endswith(".zip"):
+    filename = file.filename or ""
+    if not filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="请上传ZIP格式文件")
+
+    # Parse & validate scan_config before saving/creating DB rows
+    parsed_scan_config: dict[str, Any] = {}
+    if scan_config:
+        try:
+            loaded = json.loads(scan_config)
+        except json.JSONDecodeError:
+            loaded = {}
+        if not isinstance(loaded, dict):
+            raise HTTPException(status_code=400, detail="无效的 scan_config 格式，必须为 JSON 对象")
+        parsed_scan_config = loaded
+
+    await validate_prompt_and_rule_access(
+        db,
+        current_user,
+        prompt_template_id=parsed_scan_config.get("prompt_template_id"),
+        rule_set_id=parsed_scan_config.get("rule_set_id"),
+    )
 
     with tempfile.TemporaryDirectory(prefix="deepaudit-upload-") as upload_dir:
         upload_path = Path(upload_dir) / "upload.zip"
@@ -239,20 +310,12 @@ async def scan_zip(
                     raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
                 buffer.write(chunk)
         await save_project_zip(
-            project_id, str(upload_path), file.filename, owner_id=project.owner_id
+            project_id, str(upload_path), filename, owner_id=project.owner_id
         )
 
     stored_zip_path = await load_project_zip(project_id, owner_id=project.owner_id)
     if stored_zip_path is None:
         raise HTTPException(status_code=500, detail="无法读取已保存的ZIP文件")
-
-    # Parse scan_config if provided
-    parsed_scan_config = {}
-    if scan_config:
-        try:
-            parsed_scan_config = json.loads(scan_config)
-        except json.JSONDecodeError:
-            pass
 
     # Create Task
     task = AuditTask(
@@ -260,7 +323,7 @@ async def scan_zip(
         created_by=current_user.id,
         task_type="zip_upload",
         status="pending",
-        scan_config=scan_config if scan_config else "{}",
+        scan_config=json.dumps(parsed_scan_config, ensure_ascii=False),
     )
     db.add(task)
     await db.commit()
@@ -313,6 +376,14 @@ async def scan_stored_zip(
     stored_zip_path = await load_project_zip(project_id, owner_id=project.owner_id)
     if not stored_zip_path:
         raise HTTPException(status_code=400, detail="项目没有已存储的ZIP文件，请先上传")
+
+    if scan_request:
+        await validate_prompt_and_rule_access(
+            db,
+            current_user,
+            prompt_template_id=scan_request.prompt_template_id,
+            rule_set_id=scan_request.rule_set_id,
+        )
 
     # Create Task
     task = AuditTask(
@@ -536,6 +607,12 @@ async def instant_analysis(
     """
     Perform instant code analysis.
     """
+    await validate_prompt_and_rule_access(
+        db,
+        current_user,
+        prompt_template_id=req.prompt_template_id,
+    )
+
     # 获取用户配置
     user_config = await get_user_config_dict(db, current_user.id)
 
@@ -561,10 +638,9 @@ async def instant_analysis(
             cross_file_context=guidance_context,
         )
     except Exception as e:
-        # 分析失败，返回错误信息（保持既有错误契约，不掩盖鉴权/配置/LLM 故障）
-        error_msg = str(e)
-        print(f"❌ 即时分析失败: {error_msg}")
-        raise HTTPException(status_code=500, detail=f"代码分析失败: {error_msg}") from e
+        # 分析失败，返回脱敏后的错误信息（保持既有错误契约，不掩盖鉴权/配置/LLM 故障）
+        safe_msg = sanitized_llm_detail(str(e), *_extract_llm_secrets(user_config))
+        raise HTTPException(status_code=500, detail=f"代码分析失败: {safe_msg}") from e
 
     end_time = datetime.now(UTC)
     duration = (end_time - start_time).total_seconds()
@@ -597,7 +673,7 @@ async def instant_analysis(
 async def get_instant_analysis_history(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(deps.get_current_user),
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=200),
 ) -> Any:
     """
     Get user's instant analysis history.
@@ -691,10 +767,23 @@ async def export_instant_report_pdf(
         analysis_result, analysis.language, analysis.analysis_time, **pdf_kwargs
     )
 
-    # 返回 PDF 文件
-    filename = f"instant-analysis-{analysis.language}-{analysis.id[:8]}.pdf"
+    # 返回 PDF 文件（对 language 与 id 做安全净化，防止 Content-Disposition 注入或编码崩溃）
+    safe_lang = (
+        re.sub(r"[^A-Za-z0-9_.-]+", "_", (analysis.language or "unknown").strip()).strip("._")[:32]
+        or "unknown"
+    )
+    safe_id = (
+        re.sub(r"[^A-Za-z0-9_.-]+", "_", (analysis.id or "")[:8]).strip("._") or "report"
+    )
+    filename = f"instant-analysis-{safe_lang}-{safe_id}.pdf"
+    encoded_filename = quote(filename, safe="")
+    disposition = (
+        f'attachment; filename="{filename}"'
+        if encoded_filename == filename
+        else f"attachment; filename*=UTF-8''{encoded_filename}"
+    )
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": disposition},
     )

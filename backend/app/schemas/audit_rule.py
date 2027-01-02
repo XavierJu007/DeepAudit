@@ -3,8 +3,23 @@
 """
 
 from datetime import datetime
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _validate_reference_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("reference_url 不能包含空白或控制字符")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("reference_url 仅支持有效的 http:// 或 https:// 地址")
+    return cleaned
 
 # ==================== 审计规则 ====================
 
@@ -21,6 +36,11 @@ class AuditRuleBase(BaseModel):
     enabled: bool = Field(True, description="是否启用")
     sort_order: int = Field(0, description="排序权重")
 
+    @field_validator("reference_url")
+    @classmethod
+    def check_reference_url(cls, value: str | None) -> str | None:
+        return _validate_reference_url(value)
+
 
 class AuditRuleCreate(AuditRuleBase):
     """创建审计规则"""
@@ -36,9 +56,14 @@ class AuditRuleUpdate(BaseModel):
     severity: str | None = None
     custom_prompt: str | None = None
     fix_suggestion: str | None = None
-    reference_url: str | None = None
+    reference_url: str | None = Field(None, max_length=500)
     enabled: bool | None = None
     sort_order: int | None = None
+
+    @field_validator("reference_url")
+    @classmethod
+    def check_reference_url(cls, value: str | None) -> str | None:
+        return _validate_reference_url(value)
 
 
 class AuditRuleResponse(AuditRuleBase):
@@ -47,6 +72,14 @@ class AuditRuleResponse(AuditRuleBase):
     rule_set_id: str
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @field_validator("reference_url", mode="before")
+    @classmethod
+    def sanitize_response_reference_url(cls, value: str | None) -> str | None:
+        try:
+            return _validate_reference_url(value)
+        except ValueError:
+            return None
 
     class Config:
         from_attributes = True
@@ -109,9 +142,9 @@ class AuditRuleSetListResponse(BaseModel):
 
 class AuditRuleSetImport(BaseModel):
     """规则集导入格式"""
-    name: str
+    name: str = Field(..., min_length=1, max_length=100)
     description: str | None = None
-    language: str = "all"
-    rule_type: str = "custom"
+    language: str = Field("all", min_length=1, max_length=50)
+    rule_type: str = Field("custom", min_length=1, max_length=50)
     severity_weights: dict[str, int] | None = None
-    rules: list[AuditRuleCreate]
+    rules: list[AuditRuleCreate] = Field(default_factory=list, max_length=500)

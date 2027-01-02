@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, field_validator
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -19,39 +20,75 @@ from app.db.session import get_db
 from app.models.user import User
 from app.schemas.token import Token
 from app.schemas.user import User as UserSchema
-from app.schemas.user import normalize_username
+from app.schemas.user import _validate_password, normalize_username
 from app.services.audit_log_service import record_audit_event
 
 router = APIRouter()
 
 _login_attempts: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+_ip_login_attempts: OrderedDict[str, deque[float]] = OrderedDict()
 _login_attempts_lock = Lock()
+_MAX_RATE_LIMIT_BUCKETS = 10_000
+_MAX_IDENTIFIER_KEY_LEN = 256
 
 
 def reset_login_rate_limiter() -> None:
     with _login_attempts_lock:
         _login_attempts.clear()
+        _ip_login_attempts.clear()
 
 
 def _limit_login(client_ip: str, email: str) -> None:
-    key = (client_ip, email.strip().casefold())
+    norm_ip = (client_ip or "unknown")[:128]
+    norm_id = email.strip().casefold()[:_MAX_IDENTIFIER_KEY_LEN]
+    key = (norm_ip, norm_id)
+    ip_limit = max(settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS * 5, 20)
     with _login_attempts_lock:
         now = monotonic()
         cutoff = now - settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
-        # Buckets are ordered by their last admitted attempt, including one-off clients.
+        # Evict expired buckets from both maps
         while _login_attempts and next(iter(_login_attempts.values()))[-1] <= cutoff:
             _login_attempts.popitem(last=False)
-        attempts = _login_attempts.setdefault(key, deque())
-        while attempts and attempts[0] <= cutoff:
-            attempts.popleft()
-        if len(attempts) >= settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="登录尝试过于频繁，请稍后重试",
-                headers={"Retry-After": str(ceil(attempts[0] - cutoff))},
-            )
+        while _ip_login_attempts and next(iter(_ip_login_attempts.values()))[-1] <= cutoff:
+            _ip_login_attempts.popitem(last=False)
+
+        ip_attempts = _ip_login_attempts.get(norm_ip)
+        if ip_attempts is not None:
+            while ip_attempts and ip_attempts[0] <= cutoff:
+                ip_attempts.popleft()
+            if len(ip_attempts) >= ip_limit:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="登录尝试过于频繁，请稍后重试",
+                    headers={"Retry-After": str(ceil(ip_attempts[0] - cutoff))},
+                )
+
+        attempts = _login_attempts.get(key)
+        if attempts is not None:
+            while attempts and attempts[0] <= cutoff:
+                attempts.popleft()
+            if len(attempts) >= settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="登录尝试过于频繁，请稍后重试",
+                    headers={"Retry-After": str(ceil(attempts[0] - cutoff))},
+                )
+        else:
+            if len(_login_attempts) >= _MAX_RATE_LIMIT_BUCKETS:
+                _login_attempts.popitem(last=False)
+            attempts = deque()
+            _login_attempts[key] = attempts
+
+        if ip_attempts is None:
+            if len(_ip_login_attempts) >= _MAX_RATE_LIMIT_BUCKETS:
+                _ip_login_attempts.popitem(last=False)
+            ip_attempts = deque()
+            _ip_login_attempts[norm_ip] = ip_attempts
+
         attempts.append(now)
         _login_attempts.move_to_end(key)
+        ip_attempts.append(now)
+        _ip_login_attempts.move_to_end(norm_ip)
 
 
 class RegisterRequest(BaseModel):
@@ -64,6 +101,11 @@ class RegisterRequest(BaseModel):
     @classmethod
     def validate_username(cls, value: str | None) -> str | None:
         return normalize_username(value)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        return _validate_password(value, minimum=6)
 
 
 @router.post("/login", response_model=Token)
@@ -188,19 +230,23 @@ async def register(
         role="member",
     )
     db.add(db_user)
-    await db.flush()
-    await record_audit_event(
-        db,
-        action="auth.register",
-        resource_type="user",
-        resource_id=db_user.id,
-        actor=db_user,
-        actor_email=db_user.email,
-        status="success",
-        summary=f"新用户注册: {db_user.email}",
-        details={"username": db_user.username} if db_user.username else None,
-        commit=False,
-    )
-    await db.commit()
+    try:
+        await db.flush()
+        await record_audit_event(
+            db,
+            action="auth.register",
+            resource_type="user",
+            resource_id=db_user.id,
+            actor=db_user,
+            actor_email=db_user.email,
+            status="success",
+            summary=f"新用户注册: {db_user.email}",
+            details={"username": db_user.username} if db_user.username else None,
+            commit=False,
+        )
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="该邮箱或用户名已被注册") from None
     await db.refresh(db_user)
     return db_user

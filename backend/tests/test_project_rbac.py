@@ -132,7 +132,8 @@ async def test_projects_scopes_counts_and_capabilities(actor, rbac_client, rbac_
             assert item["capabilities"] == _capabilities(role)
         stats = (await rbac_client.get("/projects/stats", params={"scope": scope})).json()
         assert stats["active_projects"] == len(ids)
-        total = len(ids) + int(actor in VIEW and not (actor == "system_admin" and scope == "mine"))
+        # Non-owner members must never count/see another owner's soft-deleted recycle-bin projects.
+        total = len(ids) + int(actor in DELETE and not (actor == "system_admin" and scope == "mine"))
         assert stats["total_projects"] == total + int(actor == "system_admin")
 
     recycle = (await rbac_client.get("/projects/deleted")).json()

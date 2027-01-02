@@ -3,6 +3,7 @@
 """
 
 import json
+import logging
 import time
 from typing import Any
 
@@ -26,6 +27,7 @@ from app.schemas.prompt_template import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.get("", response_model=PromptTemplateListResponse)
@@ -314,13 +316,19 @@ async def test_prompt_template(
         )
     except Exception as e:
         execution_time = time.time() - start_time
-        import traceback
+        from app.services.llm.types import sanitized_llm_detail
 
-        print(f"❌ 提示词测试失败: {e}")
-        print(traceback.format_exc())
+        llm_cfg = user_config.get("llmConfig") if isinstance(user_config, dict) else {}
+        secrets = [
+            val
+            for field in SENSITIVE_LLM_FIELDS
+            if isinstance(llm_cfg, dict) and isinstance((val := llm_cfg.get(field)), str) and val
+        ]
+        safe_error = sanitized_llm_detail(str(e), *secrets)
+        logger.warning("Prompt template test failed: %s", safe_error)
         return PromptTestResponse(
             success=False,
-            error=str(e),
+            error=safe_error,
             execution_time=round(execution_time, 2),
         )
 

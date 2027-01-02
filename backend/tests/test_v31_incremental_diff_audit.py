@@ -371,8 +371,8 @@ async def test_persist_regression_snapshot_and_rest_routes() -> None:
     app.dependency_overrides[deps.get_current_user] = lambda: active_user["user"]
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Compare endpoint creates snapshot and returns exact pinned contract
-        resp = await client.get("/api/v1/agent-tasks/task-target/compare/task-base")
+        # Compare endpoint creates snapshot when persist=true and returns exact pinned contract
+        resp = await client.get("/api/v1/agent-tasks/task-target/compare/task-base?persist=true")
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["project_id"] == "proj-a"
