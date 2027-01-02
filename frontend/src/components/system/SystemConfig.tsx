@@ -139,7 +139,7 @@ function normalizeAllowlistInput(raw: string): string | null {
 const categories = ["international", "aggregator", "china", "local", "custom"] as const;
 const providerFields = { llmModel: "", llmBaseUrl: "", llmApiKey: "", llmCustomHeaders: "", llmReasoningEffort: "" as LLMSettings["llmReasoningEffort"] };
 
-export function SystemConfig() {
+export function SystemConfig({ onConfigChanged }: { onConfigChanged?: () => void } = {}) {
   const { isAdmin } = useAuth();
   const { t: translate } = useTranslation();
   const [saved, setSaved] = useState({ llm: defaultLlm, other: defaultOther });
@@ -440,6 +440,7 @@ export function SystemConfig() {
         ...(dirtyOther && { otherConfig: other }),
       });
       displayConfig(data);
+      onConfigChanged?.();
       toast.success(translate("system:settingsSaved"));
     } catch (error) {
       toast.error(translate("system:saveFailed", { value1: extractApiErrorMessage(error, translate("common:unknownError")) }));
@@ -455,7 +456,10 @@ export function SystemConfig() {
     try {
       await api.deleteUserConfig();
       drafts.current.clear();
-      if (await loadConfig()) toast.success(translate("system:defaultSettingsRestored"));
+      if (await loadConfig()) {
+        onConfigChanged?.();
+        toast.success(translate("system:defaultSettingsRestored"));
+      }
     } catch (error) {
       toast.error(translate("system:resetFailed", { value1: error instanceof Error ? error.message : translate("common:unknownError") }));
     } finally {

@@ -42,6 +42,34 @@ import ReportExportDialog from "@/pages/AgentAudit/components/LazyReportExportDi
 
 // Zombie task detection config
 const ZOMBIE_TIMEOUT = 180000; // 3 minutes without progress is potentially stuck
+const AGENT_TASKS_PAGE_SIZE = 100;
+const AGENT_FINDINGS_PAGE_SIZE = 500;
+
+async function fetchAllAgentTasks(): Promise<AgentTask[]> {
+  const all: AgentTask[] = [];
+  let skip = 0;
+  while (true) {
+    const page = await getAgentTasks({ skip, limit: AGENT_TASKS_PAGE_SIZE });
+    if (!Array.isArray(page) || page.length === 0) break;
+    all.push(...page);
+    if (page.length < AGENT_TASKS_PAGE_SIZE) break;
+    skip += page.length;
+  }
+  return all;
+}
+
+async function fetchAllAgentFindings(taskId: string): Promise<AgentFinding[]> {
+  const all: AgentFinding[] = [];
+  let skip = 0;
+  while (true) {
+    const page = await getAgentFindings(taskId, { skip, limit: AGENT_FINDINGS_PAGE_SIZE });
+    if (!Array.isArray(page) || page.length === 0) break;
+    all.push(...page);
+    if (page.length < AGENT_FINDINGS_PAGE_SIZE) break;
+    skip += page.length;
+  }
+  return all;
+}
 
 // 任务类型标签
 type TaskTab = "regular" | "agent";
@@ -90,7 +118,7 @@ export default function AuditTasks() {
       if (!silent) {
         setAgentLoading(true);
       }
-      const data = await getAgentTasks();
+      const data = await fetchAllAgentTasks();
       setAgentTasks(data);
     } catch (error) {
       console.error('Failed to load agent tasks:', error);
@@ -238,8 +266,8 @@ export default function AuditTasks() {
   const handleOpenAgentExportDialog = async (task: AgentTask) => {
     try {
       setExportingTaskId(task.id);
-      // 获取任务的 findings 列表
-      const findings = await getAgentFindings(task.id);
+      // 分页拉取完整 findings 列表，避免默认 limit=200 截断导出结果
+      const findings = await fetchAllAgentFindings(task.id);
       setExportAgentTask(task);
       setExportAgentFindings(findings);
       setShowAgentExportDialog(true);

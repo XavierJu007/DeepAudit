@@ -107,6 +107,8 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
   const [onlyNew, setOnlyNew] = useState(false);
 
   const requestIdRef = useRef(0);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   const loadChannels = useCallback(
     async (signal?: AbortSignal) => {
@@ -130,6 +132,10 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
   );
 
   useEffect(() => {
+    setChannels([]);
+    setLoadError(null);
+    setActionError(null);
+    resetForm();
     const controller = new AbortController();
     void loadChannels(controller.signal);
     return () => {
@@ -207,6 +213,7 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
           min_severity: minSeverity,
           only_if_new_findings: onlyNew,
         });
+        if (projectIdRef.current !== projectId) return;
         setChannels((prev) => prev.map((item) => (item.id === editingId ? updated : item)));
         toast.success(translate("projects:automationAlertChannelUpdated"));
       } else {
@@ -221,11 +228,13 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
           min_severity: minSeverity,
           only_if_new_findings: onlyNew,
         });
+        if (projectIdRef.current !== projectId) return;
         setChannels((prev) => [created, ...prev]);
         toast.success(translate("projects:automationAlertChannelCreated"));
       }
       resetForm();
     } catch (err) {
+      if (projectIdRef.current !== projectId) return;
       const msg = extractError(
         err,
         translate(
@@ -237,7 +246,7 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
       setActionError(msg);
       toast.error(msg);
     } finally {
-      setSaving(false);
+      if (projectIdRef.current === projectId) setSaving(false);
     }
   }
 
@@ -249,14 +258,16 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
       const updated = await updateProjectAlertChannel(projectId, channel.id, {
         enabled: !channel.enabled,
       });
+      if (projectIdRef.current !== projectId) return;
       setChannels((prev) => prev.map((item) => (item.id === channel.id ? updated : item)));
       toast.success(translate("projects:automationAlertChannelUpdated"));
     } catch (err) {
+      if (projectIdRef.current !== projectId) return;
       const msg = extractError(err, translate("projects:automationAlertChannelUpdateFailed"));
       setActionError(msg);
       toast.error(msg);
     } finally {
-      setBusyId(null);
+      if (projectIdRef.current === projectId) setBusyId(null);
     }
   }
 
@@ -266,15 +277,17 @@ export function AlertChannelsPanel({ projectId, canManage = true }: AlertChannel
     setActionError(null);
     try {
       await deleteProjectAlertChannel(projectId, channel.id);
+      if (projectIdRef.current !== projectId) return;
       setChannels((prev) => prev.filter((item) => item.id !== channel.id));
       if (editingId === channel.id) resetForm();
       toast.success(translate("projects:automationAlertChannelDeleted"));
     } catch (err) {
+      if (projectIdRef.current !== projectId) return;
       const msg = extractError(err, translate("projects:automationAlertChannelDeleteFailed"));
       setActionError(msg);
       toast.error(msg);
     } finally {
-      setBusyId(null);
+      if (projectIdRef.current === projectId) setBusyId(null);
     }
   }
 

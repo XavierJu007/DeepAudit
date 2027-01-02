@@ -923,18 +923,30 @@ export default function TaskDetail() {
               )}
             </div>
 
-            {task.exclude_patterns && (
-              <div>
-                <p className="text-xs font-medium text-muted-foreground uppercase mb-1.5">{translate("audit:exclusionPatterns")}</p>
-                <div className="flex flex-wrap gap-x-3 gap-y-1">
-                  {JSON.parse(task.exclude_patterns).map((pattern: string) => (
-                    <span key={pattern} className="font-mono text-xs text-muted-foreground">
-                      {pattern}
-                    </span>
-                  ))}
+            {task.exclude_patterns && (() => {
+              let patterns: string[] = [];
+              try {
+                const parsed: unknown = JSON.parse(task.exclude_patterns);
+                if (Array.isArray(parsed)) {
+                  patterns = parsed.filter((p): p is string => typeof p === "string");
+                }
+              } catch {
+                patterns = [];
+              }
+              if (patterns.length === 0) return null;
+              return (
+                <div>
+                  <p className="text-xs font-medium text-muted-foreground uppercase mb-1.5">{translate("audit:exclusionPatterns")}</p>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1">
+                    {patterns.map((pattern) => (
+                      <span key={pattern} className="font-mono text-xs text-muted-foreground">
+                        {pattern}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {task.scan_config && (
               <div>
@@ -952,7 +964,13 @@ export default function TaskDetail() {
                 </button>
                 {scanConfigExpanded && (
                   <pre className="cyber-bg-elevated border border-border p-3 rounded text-xs text-emerald-700 dark:text-emerald-400 font-mono overflow-x-auto">
-                    {JSON.stringify(JSON.parse(task.scan_config), null, 2)}
+                    {(() => {
+                      try {
+                        return JSON.stringify(JSON.parse(task.scan_config), null, 2);
+                      } catch {
+                        return task.scan_config;
+                      }
+                    })()}
                   </pre>
                 )}
               </div>
@@ -990,18 +1008,30 @@ export default function TaskDetail() {
                     <p className="text-sm font-semibold text-foreground">{getRepositoryPlatformLabel(task.project.repository_type)}</p>
                   </div>
                 )}
-                {task.project.programming_languages && (
-                  <div>
-                    <p className="text-xs font-medium text-muted-foreground uppercase mb-1.5">{translate("common:programmingLanguage")}</p>
-                    <div className="flex flex-wrap gap-x-3 gap-y-1">
-                      {JSON.parse(task.project.programming_languages).map((lang: string) => (
-                        <span key={lang} className="text-xs font-medium text-primary">
-                          {lang}
-                        </span>
-                      ))}
+                {task.project.programming_languages && (() => {
+                  let languages: string[] = [];
+                  try {
+                    const parsed: unknown = JSON.parse(task.project.programming_languages);
+                    if (Array.isArray(parsed)) {
+                      languages = parsed.filter((l): l is string => typeof l === "string");
+                    }
+                  } catch {
+                    languages = [];
+                  }
+                  if (languages.length === 0) return null;
+                  return (
+                    <div>
+                      <p className="text-xs font-medium text-muted-foreground uppercase mb-1.5">{translate("common:programmingLanguage")}</p>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
+                        {languages.map((lang) => (
+                          <span key={lang} className="text-xs font-medium text-primary">
+                            {lang}
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </>
             ) : (
               <p className="text-sm text-muted-foreground">{translate("audit:projectDetailsUnavailable")}</p>

@@ -23,6 +23,19 @@ const EXPECTED_TOOLS = [
   "get_task_diff",
   "get_engine_health",
   "submit_finding_review",
+  "shadowlens_project_map",
+  "shadowlens_trace_call_chain",
+  "shadowlens_reachable_sca",
+  "shadowlens_variant_sweep",
+  "shadowlens_export_report",
+  "shadowlens_instant_scan",
+  "shadowlens_governance_overview",
+  "shadowlens_get_verified_patches",
+  "shadowlens_reverse_slice",
+  "shadowlens_diff_cone",
+  "shadowlens_get_call_graph",
+  "shadowlens_compare_tasks",
+  "shadowlens_prove_sanitizer_bypass",
 ];
 
 const EXPECTED_RESOURCES = [
@@ -55,21 +68,21 @@ afterEach(() => {
 });
 
 describe("MCPConfigPanel", () => {
-  it("renders live endpoint URL, exact 7 tools, exact 4 resources, stdio note, and security boundary notice", () => {
+  it("renders live endpoint URL, exact 20 tools, exact 4 resources, stdio note, and security boundary notice", () => {
     const expectedEndpoint = `${window.location.origin}/api/v1/mcp`;
     render(<MCPConfigPanel />);
 
     expect(screen.getByText(expectedEndpoint)).toBeInTheDocument();
 
-    // Exact 7 tools with read/write & permissions
-    expect(screen.getByText("Tool catalog (7)")).toBeInTheDocument();
+    // Exact 20 tools with read/write & permissions
+    expect(screen.getByText("Tool catalog (20)")).toBeInTheDocument();
     for (const toolName of EXPECTED_TOOLS) {
       expect(screen.getByText(toolName)).toBeInTheDocument();
     }
-    expect(screen.getAllByText("read")).toHaveLength(6);
+    expect(screen.getAllByText("read")).toHaveLength(19);
     expect(screen.getAllByText("write")).toHaveLength(1);
     expect(screen.getByText("TRIAGE + optimistic lock")).toBeInTheDocument();
-    expect(screen.getByText("Authenticated")).toBeInTheDocument();
+    expect(screen.getAllByText("Authenticated")).toHaveLength(4);
 
     // Exact 4 resources
     expect(screen.getByText("Resource catalog (4)")).toBeInTheDocument();

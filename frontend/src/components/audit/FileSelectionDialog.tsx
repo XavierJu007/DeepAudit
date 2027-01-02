@@ -4,7 +4,7 @@
  */
 
 import { useTranslation } from "react-i18next";
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
     Dialog,
     DialogContent,
@@ -139,23 +139,33 @@ export default function FileSelectionDialog({
     const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
     const [viewMode, setViewMode] = useState<"tree" | "flat">("tree");
     const [filterType, setFilterType] = useState<string>("");
+    const requestIdRef = useRef(0);
+    const excludeKey = JSON.stringify(excludePatterns ?? []);
 
     useEffect(() => {
         if (open && projectId) {
-            loadFiles();
+            const requestId = ++requestIdRef.current;
+            const patterns = excludeKey ? (JSON.parse(excludeKey) as string[]) : [];
+            void loadFiles(requestId, patterns);
         } else {
+            requestIdRef.current += 1;
             setFiles([]);
             setSelectedFiles(new Set());
             setSearchTerm("");
             setExpandedFolders(new Set());
             setFilterType("");
+            setLoading(false);
         }
-    }, [open, projectId, branch, excludePatterns]);
+        return () => {
+            requestIdRef.current += 1;
+        };
+    }, [open, projectId, branch, excludeKey]);
 
-    const loadFiles = async () => {
+    const loadFiles = async (requestId: number, patterns: string[]) => {
         try {
             setLoading(true);
-            const data = await api.getProjectFiles(projectId, branch, excludePatterns);
+            const data = await api.getProjectFiles(projectId, branch, patterns);
+            if (requestId !== requestIdRef.current) return;
             setFiles(data);
             setSelectedFiles(new Set(data.map((f) => f.path)));
             // 默认展开所有文件夹
@@ -168,10 +178,13 @@ export default function FileSelectionDialog({
             });
             setExpandedFolders(folders);
         } catch (error) {
+            if (requestId !== requestIdRef.current) return;
             console.error("Failed to load files:", error);
             toast.error(translate("audit:couldNotLoadFileList"));
         } finally {
-            setLoading(false);
+            if (requestId === requestIdRef.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -364,15 +377,9 @@ export default function FileSelectionDialog({
                             </button>
                             <div onClick={(e) => e.stopPropagation()}>
                                 <Checkbox
-                                    checked={selectionState === "all"}
-                                    ref={(el) => {
-                                        if (el) {
-                                            (el as HTMLButtonElement).dataset.state =
-                                                selectionState === "some" ? "indeterminate" : selectionState === "all" ? "checked" : "unchecked";
-                                        }
-                                    }}
+                                    checked={selectionState === "some" ? "indeterminate" : selectionState === "all"}
                                     onCheckedChange={() => handleToggleFolder(folder.path)}
-                                    className="border-border data-[state=checked]:bg-primary data-[state=checked]:border-primary data-[state=indeterminate]:bg-background0"
+                                    className="border-border data-[state=checked]:bg-primary data-[state=checked]:border-primary data-[state=indeterminate]:bg-primary/40"
                                 />
                             </div>
                             {isExpanded ? (

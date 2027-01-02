@@ -3,6 +3,7 @@
  * Cyberpunk Terminal Aesthetic
  */
 
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -20,6 +21,7 @@ type SettingsTab = "config" | "data" | "doctor" | "mcp" | "nornelle";
 export default function SettingsPage() {
   const { t: translate } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [configRevision, setConfigRevision] = useState(0);
   const rawTab = searchParams.get("tab") ?? "";
   const activeTab: SettingsTab = VALID_SETTINGS_TABS.has(rawTab as SettingsTab)
     ? (rawTab as SettingsTab)
@@ -91,8 +93,8 @@ export default function SettingsPage() {
 
           {/* System Config */}
           <TabsContent value="config" className="data-[state=active]:flex flex-col gap-6">
-            <SystemConfig />
-            <RoleModelRoutingCard />
+            <SystemConfig onConfigChanged={() => setConfigRevision((rev) => rev + 1)} />
+            <RoleModelRoutingCard refreshKey={configRevision} />
           </TabsContent>
 
           {/* Data Management */}

@@ -91,6 +91,13 @@ export default function TerminalProgressDialog({
         setLogs(prev => [...prev, newLog]);
     }, []);
 
+    const stopPolling = useCallback(() => {
+        if (pollIntervalRef.current !== null) {
+            clearInterval(pollIntervalRef.current);
+            pollIntervalRef.current = null;
+        }
+    }, []);
+
     // 取消任务处理
     const handleCancel = async () => {
         if (!taskId) return;
@@ -102,7 +109,9 @@ export default function TerminalProgressDialog({
         try {
             const { api } = await import("@/shared/config/database");
             await api.cancelAuditTask(taskId);
+            isCancelledRef.current = true;
             setIsCancelled(true);
+            stopPolling();
             addLog("audit:warnUserCancelledTask", "warning");
             toast.success(translate("common:taskCancelled"));
         } catch (error) {
@@ -158,17 +167,17 @@ export default function TerminalProgressDialog({
         let _pollCount = 0;
         let hasDataChange = false;
         let isFirstPoll = true;
+        let inFlight = false;
 
         // 开始轮询
         const pollTask = async () => {
-            // 如果任务已完成或失败，停止轮询
-            if (isCompletedRef.current || isFailedRef.current) {
-                if (pollIntervalRef.current) {
-                    clearInterval(pollIntervalRef.current);
-                    pollIntervalRef.current = null;
-                }
+            // 如果任务已完成、失败或已取消，立即停止轮询
+            if (!active || isCompletedRef.current || isFailedRef.current || isCancelledRef.current) {
+                stopPolling();
                 return;
             }
+            if (inFlight) return;
+            inFlight = true;
 
             try {
                 _pollCount++;
@@ -178,9 +187,9 @@ export default function TerminalProgressDialog({
 
                 // 使用 api.getAuditTaskById 获取任务状态
                 const { api } = await import("@/shared/config/database");
-                if (!active) return;
+                if (!active || isCancelledRef.current) return;
                 const task = await api.getAuditTaskById(taskId);
-                if (!active) return;
+                if (!active || isCancelledRef.current) return;
 
                 const requestDuration = Date.now() - requestStartTime;
 
@@ -265,7 +274,7 @@ export default function TerminalProgressDialog({
                             try {
                                 const { api: apiImport } = await import("@/shared/config/database");
                                 const issues = await apiImport.getAuditIssues(taskId);
-                                if (!active) return;
+                                if (!active || isCancelledRef.current) return;
 
                                 const severityCounts = {
                                     critical: issues.filter(i => i.severity === 'critical').length,
@@ -303,14 +312,13 @@ export default function TerminalProgressDialog({
                             addLog("audit:timeElapsedSeconds", "info", { duration });
                         }
 
+                        isCompletedRef.current = true;
                         setIsCompleted(true);
-                        if (pollIntervalRef.current) {
-                            clearInterval(pollIntervalRef.current);
-                            pollIntervalRef.current = null;
-                        }
+                        stopPolling();
                     }
                 } else if (task.status === "cancelled") {
-                    // 任务被取消
+                    // 任务被取消：无论本地是否已标记取消，都要停止轮询
+                    stopPolling();
                     if (!isCancelledRef.current) {
                         addLog("", "info"); // 空行分隔
                         addLog("audit:stopUserCancelledTask", "warning");
@@ -322,11 +330,8 @@ export default function TerminalProgressDialog({
                         addLog("----------------------------------", "warning");
                         addLog("audit:saveAnalysisResultsSavedToTheDatabase", "success");
 
+                        isCancelledRef.current = true;
                         setIsCancelled(true);
-                        if (pollIntervalRef.current) {
-                            clearInterval(pollIntervalRef.current);
-                            pollIntervalRef.current = null;
-                        }
                     }
                 } else if (task.status === "failed") {
                     // 任务失败
@@ -344,11 +349,9 @@ export default function TerminalProgressDialog({
                         }
                         addLog("audit:logsSearchTheBackendContainerLogsForTaskId", "info", { taskId });
 
+                        isFailedRef.current = true;
                         setIsFailed(true);
-                        if (pollIntervalRef.current) {
-                            clearInterval(pollIntervalRef.current);
-                            pollIntervalRef.current = null;
-                        }
+                        stopPolling();
                     }
                 }
             } catch (error: unknown) {
@@ -356,6 +359,8 @@ export default function TerminalProgressDialog({
                 const errorMessage = error instanceof Error ? error.message : translate("common:unknownError");
                 addLog(`[ERR] ${errorMessage}`, "error");
                 // 不中断轮询，继续尝试
+            } finally {
+                inFlight = false;
             }
         };
 
@@ -368,12 +373,9 @@ export default function TerminalProgressDialog({
         // 清理函数
         return () => {
             active = false;
-            if (pollIntervalRef.current) {
-                clearInterval(pollIntervalRef.current);
-                pollIntervalRef.current = null;
-            }
+            stopPolling();
         };
-    }, [open, taskId, addLog]);
+    }, [open, taskId, addLog, stopPolling]);
 
     // 获取日志颜色
     const getLogColor = (type: LogEntry["type"]) => {

@@ -79,6 +79,8 @@ export function GovernancePanel({ projectId, canTriage = false }: GovernancePane
   const [error, setError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const requestIdRef = useRef(0);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   const loadData = useCallback(
     async (signal?: AbortSignal) => {
@@ -106,6 +108,11 @@ export function GovernancePanel({ projectId, canTriage = false }: GovernancePane
   );
 
   useEffect(() => {
+    setTrend([]);
+    setRules([]);
+    setActiveOnly(false);
+    setError(null);
+    setRevokingId(null);
     const controller = new AbortController();
     void loadData(controller.signal);
     return () => {
@@ -128,16 +135,19 @@ export function GovernancePanel({ projectId, canTriage = false }: GovernancePane
 
   async function handleRevoke(ruleId: string) {
     if (!canTriage || revokingId) return;
+    const activeProject = projectId;
     setRevokingId(ruleId);
     try {
-      await deleteProjectSuppression(projectId, ruleId);
+      await deleteProjectSuppression(activeProject, ruleId);
+      if (projectIdRef.current !== activeProject) return;
       setRules((prev) => prev.filter((item) => item.id !== ruleId));
       toast.success(translate("projects:governanceRuleRevoked"));
       void loadData();
     } catch (err) {
+      if (projectIdRef.current !== activeProject) return;
       toast.error(extractError(err, translate("projects:governanceRuleRevokeFailed")));
     } finally {
-      setRevokingId(null);
+      if (projectIdRef.current === activeProject) setRevokingId(null);
     }
   }
 

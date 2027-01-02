@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { Bot, FolderOpen, GitBranch, Loader2, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
@@ -158,12 +158,16 @@ function Configuration({
   const prevProjectIdRef = useRef<string | undefined>(initialProjectId);
 
   const isStaticOnlyDomain = auditDomain === "quality" || auditDomain === "performance";
+  const excludePatterns = useMemo(() => lines(patterns), [patterns]);
 
   function applyAuditDomain(next: AuditDomain) {
     setAuditDomain(next);
     if (next === "quality" || next === "performance") {
       setLiveMode("disabled");
+      setStagingUrl("");
       setStagingUrlError("");
+      setAllowPrivateStaging(false);
+      setCredentialRows([]);
       setRoleCreds(emptyRoleCredentialInputs());
       setRoleCredsError("");
     }
@@ -218,6 +222,11 @@ function Configuration({
     let active = true;
     if (project && prevProjectIdRef.current !== undefined && project.id !== prevProjectIdRef.current) {
       setFiles("");
+      setLiveMode("disabled");
+      setStagingUrl("");
+      setStagingUrlError("");
+      setAllowPrivateStaging(false);
+      setCredentialRows([]);
       setRoleCreds(emptyRoleCredentialInputs());
       setRoleCredsError("");
     }
@@ -646,6 +655,11 @@ function Configuration({
                   const nextMode = val as LiveVerificationMode;
                   if (nextMode !== liveMode) {
                     setLiveMode(nextMode);
+                    if (nextMode !== "external_staging") {
+                      setStagingUrl("");
+                      setAllowPrivateStaging(false);
+                      setCredentialRows([]);
+                    }
                     setRoleCreds(emptyRoleCredentialInputs());
                     setRoleCredsError("");
                   }
@@ -954,7 +968,7 @@ function Configuration({
           onOpenChange={setFilePicker}
           projectId={projectId}
           branch={repo ? branch : undefined}
-          excludePatterns={lines(patterns)}
+          excludePatterns={excludePatterns}
           onConfirm={paths => setFiles(paths.join("\n"))}
         />
       )}

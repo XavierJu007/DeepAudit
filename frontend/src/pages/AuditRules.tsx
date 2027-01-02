@@ -83,6 +83,15 @@ const RULE_TYPES = [
   { value: 'custom', get label() { return i18n.t("rulesPrompts:customRules"); } },
 ];
 
+function isSafeHref(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export default function AuditRules() {
   const { t: translate } = useTranslation();
   const { isAdmin } = useAuth();
@@ -442,9 +451,15 @@ export default function AuditRules() {
                               </div>
                               {rule.description && <p className="text-xs text-muted-foreground leading-relaxed">{rule.description}</p>}
                               {rule.reference_url && (
-                                <a href={rule.reference_url} target="_blank" rel="noopener noreferrer" className="text-xs text-primary hover:underline inline-flex items-center gap-1 mt-1">
-                                  {translate("rulesPrompts:references")} <ExternalLink className="w-3 h-3" />
-                                </a>
+                                isSafeHref(rule.reference_url) ? (
+                                  <a href={rule.reference_url} target="_blank" rel="noopener noreferrer" className="text-xs text-primary hover:underline inline-flex items-center gap-1 mt-1">
+                                    {translate("rulesPrompts:references")} <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground inline-block mt-1 break-all">
+                                    {rule.reference_url}
+                                  </span>
+                                )
                               )}
                             </div>
                           </div>

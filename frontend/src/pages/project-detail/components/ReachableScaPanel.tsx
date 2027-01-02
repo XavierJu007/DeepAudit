@@ -82,8 +82,15 @@ export function ReachableScaPanel({ projectId }: ReachableScaPanelProps) {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    return () => abortRef.current?.abort();
-  }, []);
+    abortRef.current?.abort();
+    setScanning(false);
+    setError(null);
+    setResult(null);
+    setFilter("all");
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [projectId]);
 
   const runScan = useCallback(async () => {
     abortRef.current?.abort();
@@ -93,13 +100,13 @@ export function ReachableScaPanel({ projectId }: ReachableScaPanelProps) {
     setError(null);
     try {
       const data = await getProjectReachableSca(projectId, onlineOsv, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || abortRef.current !== controller) return;
       setResult(data);
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || abortRef.current !== controller) return;
       setError(extractError(err, translate("projects:reachableScaLoadFailed")));
     } finally {
-      if (!controller.signal.aborted) setScanning(false);
+      if (!controller.signal.aborted && abortRef.current === controller) setScanning(false);
     }
   }, [projectId, onlineOsv, translate]);
 

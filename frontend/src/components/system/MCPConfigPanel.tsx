@@ -15,6 +15,7 @@ interface ToolCatalogItem {
   mode: "read" | "write";
   permission: string;
   noteKey: string;
+  defaultNote?: string;
 }
 
 const MCP_TOOLS: ReadonlyArray<ToolCatalogItem> = [
@@ -29,6 +30,97 @@ const MCP_TOOLS: ReadonlyArray<ToolCatalogItem> = [
     mode: "write",
     permission: "TRIAGE + optimistic lock",
     noteKey: "system:mcpToolSubmitFindingReview",
+  },
+  {
+    name: "shadowlens_project_map",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensProjectMap",
+    defaultNote: "Return project map, entrypoint reconciliation, high-risk flows, and business logic anomalies.",
+  },
+  {
+    name: "shadowlens_trace_call_chain",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensTraceCallChain",
+    defaultNote: "Trace bounded multi-hop call paths across CodeIndex and CallSupergraph.",
+  },
+  {
+    name: "shadowlens_reachable_sca",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensReachableSca",
+    defaultNote: "Return Reachable SCA CVE classifications (reachable, imported_only, unreachable).",
+  },
+  {
+    name: "shadowlens_variant_sweep",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensVariantSweep",
+    defaultNote: "Sweep authorized project archives for sibling vulnerability variants.",
+  },
+  {
+    name: "shadowlens_export_report",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensExportReport",
+    defaultNote: "Export an Agent audit task report (markdown, json, html, slides, csv, pdf, or bundle).",
+  },
+  {
+    name: "shadowlens_instant_scan",
+    mode: "read",
+    permission: "Authenticated",
+    noteKey: "system:mcpToolShadowlensInstantScan",
+    defaultNote: "Run deterministic AST and semantic 3-domain pre-analysis without invoking an LLM.",
+  },
+  {
+    name: "shadowlens_governance_overview",
+    mode: "read",
+    permission: "Authenticated",
+    noteKey: "system:mcpToolShadowlensGovernanceOverview",
+    defaultNote: "Return global security, quality, and performance governance posture for accessible projects.",
+  },
+  {
+    name: "shadowlens_get_verified_patches",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensGetVerifiedPatches",
+    defaultNote: "Return redacted unified diff patches and verification statuses for active findings.",
+  },
+  {
+    name: "shadowlens_reverse_slice",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensReverseSlice",
+    defaultNote: "Compute a deterministic reverse slice (route, handler, guards, sinks) for an HTTP request.",
+  },
+  {
+    name: "shadowlens_diff_cone",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensDiffCone",
+    defaultNote: "Compute the bidirectional impact cone for a unified diff against an authorized project.",
+  },
+  {
+    name: "shadowlens_get_call_graph",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensGetCallGraph",
+    defaultNote: "Export the bounded symbol call graph (symbols, edges, routes, and sinks) for a project.",
+  },
+  {
+    name: "shadowlens_compare_tasks",
+    mode: "read",
+    permission: "VIEW",
+    noteKey: "system:mcpToolShadowlensCompareTasks",
+    defaultNote: "Compare two Agent audit tasks and return regression lifecycle counts and structural diffs.",
+  },
+  {
+    name: "shadowlens_prove_sanitizer_bypass",
+    mode: "read",
+    permission: "Authenticated",
+    noteKey: "system:mcpToolShadowlensProveSanitizerBypass",
+    defaultNote: "Run deterministic symbolic constraint proving (Z3 with AST fallback) for sanitizer bypasses.",
   },
 ];
 
@@ -368,7 +460,9 @@ export function MCPConfigPanel() {
                     {tool.permission}
                   </td>
                   <td className="py-2.5 text-xs text-muted-foreground">
-                    {translate(tool.noteKey)}
+                    {tool.defaultNote
+                      ? translate(tool.noteKey, { defaultValue: tool.defaultNote })
+                      : translate(tool.noteKey)}
                   </td>
                 </tr>
               ))}

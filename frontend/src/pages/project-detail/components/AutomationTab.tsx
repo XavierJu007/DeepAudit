@@ -151,6 +151,8 @@ export function AutomationTab({
   const [scheduleDomain, setScheduleDomain] = useState<AuditDomain>("security");
 
   const requestIdRef = useRef(0);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -201,6 +203,14 @@ export function AutomationTab({
   );
 
   useEffect(() => {
+    setWebhooks([]);
+    setSchedules([]);
+    setWebhooksLoadError(null);
+    setSchedulesLoadError(null);
+    setWebhookActionError(null);
+    setScheduleActionError(null);
+    setSbomError(null);
+    setSbomResult(null);
     const controller = new AbortController();
     void loadAll(controller.signal);
     return () => {
@@ -291,6 +301,7 @@ export function AutomationTab({
         ...(webhookDomain !== "security" ? { audit_domain: webhookDomain } : {}),
         ...(trimmedBranch ? { target_branch: trimmedBranch } : {}),
       });
+      if (projectIdRef.current !== projectId) return;
       setWebhooks((prev) => [created, ...prev]);
       setWebhookName("");
       setWebhookProvider("github");
@@ -302,11 +313,12 @@ export function AutomationTab({
       setAutoCommentPr(false);
       toast.success(translate("projects:automationWebhookCreated"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationWebhookCreateFailed"));
       setWebhookActionError(message);
       toast.error(message);
     } finally {
-      setSavingWebhook(false);
+      if (projectIdRef.current === projectId) setSavingWebhook(false);
     }
   }
 
@@ -318,14 +330,16 @@ export function AutomationTab({
       const updated = await updateProjectWebhook(projectId, webhook.id, {
         enabled: !webhook.enabled,
       });
+      if (projectIdRef.current !== projectId) return;
       setWebhooks((prev) => prev.map((item) => (item.id === webhook.id ? updated : item)));
       toast.success(translate("projects:automationWebhookUpdated"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationWebhookUpdateFailed"));
       setWebhookActionError(message);
       toast.error(message);
     } finally {
-      setBusyWebhookId(null);
+      if (projectIdRef.current === projectId) setBusyWebhookId(null);
     }
   }
 
@@ -335,14 +349,16 @@ export function AutomationTab({
     setWebhookActionError(null);
     try {
       await deleteProjectWebhook(projectId, webhook.id);
+      if (projectIdRef.current !== projectId) return;
       setWebhooks((prev) => prev.filter((item) => item.id !== webhook.id));
       toast.success(translate("projects:automationWebhookDeleted"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationWebhookDeleteFailed"));
       setWebhookActionError(message);
       toast.error(message);
     } finally {
-      setBusyWebhookId(null);
+      if (projectIdRef.current === projectId) setBusyWebhookId(null);
     }
   }
 
@@ -392,6 +408,7 @@ export function AutomationTab({
         ...(scheduleDomain !== "security" ? { audit_domain: scheduleDomain } : {}),
         enabled: true,
       });
+      if (projectIdRef.current !== projectId) return;
       setSchedules((prev) => [created, ...prev]);
       setScheduleName("");
       setSchedulePreset(CRON_PRESETS.daily);
@@ -401,11 +418,12 @@ export function AutomationTab({
       setScheduleDomain("security");
       toast.success(translate("projects:automationScheduleCreated"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationScheduleCreateFailed"));
       setScheduleActionError(message);
       toast.error(message);
     } finally {
-      setSavingSchedule(false);
+      if (projectIdRef.current === projectId) setSavingSchedule(false);
     }
   }
 
@@ -417,14 +435,16 @@ export function AutomationTab({
       const updated = await updateProjectSchedule(projectId, schedule.id, {
         enabled: !schedule.enabled,
       });
+      if (projectIdRef.current !== projectId) return;
       setSchedules((prev) => prev.map((item) => (item.id === schedule.id ? updated : item)));
       toast.success(translate("projects:automationScheduleUpdated"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationScheduleUpdateFailed"));
       setScheduleActionError(message);
       toast.error(message);
     } finally {
-      setBusyScheduleId(null);
+      if (projectIdRef.current === projectId) setBusyScheduleId(null);
     }
   }
 
@@ -434,19 +454,21 @@ export function AutomationTab({
     setScheduleActionError(null);
     try {
       await runProjectScheduleNow(projectId, schedule.id);
+      if (projectIdRef.current !== projectId) return;
       toast.success(translate("projects:automationScheduleTriggered"));
       try {
         const refreshed = await getProjectSchedules(projectId);
-        setSchedules(refreshed);
+        if (projectIdRef.current === projectId) setSchedules(refreshed);
       } catch {
         // Trigger succeeded; keep existing list if refresh fails transiently.
       }
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationScheduleRunFailed"));
       setScheduleActionError(message);
       toast.error(message);
     } finally {
-      setRunningScheduleId(null);
+      if (projectIdRef.current === projectId) setRunningScheduleId(null);
     }
   }
 
@@ -456,14 +478,16 @@ export function AutomationTab({
     setScheduleActionError(null);
     try {
       await deleteProjectSchedule(projectId, schedule.id);
+      if (projectIdRef.current !== projectId) return;
       setSchedules((prev) => prev.filter((item) => item.id !== schedule.id));
       toast.success(translate("projects:automationScheduleDeleted"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       const message = extractErrorMessage(error, translate("projects:automationScheduleDeleteFailed"));
       setScheduleActionError(message);
       toast.error(message);
     } finally {
-      setBusyScheduleId(null);
+      if (projectIdRef.current === projectId) setBusyScheduleId(null);
     }
   }
 

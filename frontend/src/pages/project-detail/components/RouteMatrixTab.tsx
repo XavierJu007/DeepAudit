@@ -110,6 +110,11 @@ export function RouteMatrixTab({ projectId }: { projectId: string }) {
   }, [projectId, translate]);
 
   useEffect(() => {
+    setMatrix(null);
+    setLoadError(null);
+    setSearchQuery("");
+    setGuardFilter("all");
+    setAnomaliesOnly(false);
     void loadMatrix();
     return () => {
       requestIdRef.current += 1;

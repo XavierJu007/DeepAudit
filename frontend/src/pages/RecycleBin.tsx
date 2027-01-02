@@ -21,10 +21,29 @@ import {
   AlertTriangle,
   Inbox,
 } from "lucide-react";
+import { isAxiosError } from "axios";
 import { api } from "@/shared/config/database";
 import type { Project } from "@/shared/types";
 import { toast } from "sonner";
 import { isRepositoryProject, getSourceTypeBadge } from "@/shared/utils/projectUtils";
+
+function isSafeHref(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function logSafeError(context: string, error: unknown): void {
+  const detail = isAxiosError(error)
+    ? (error.response?.status ?? error.code ?? "axios_error")
+    : error instanceof Error
+      ? error.message
+      : "unknown";
+  console.error(context, detail);
+}
 
 export default function RecycleBin() {
   const { t: translate } = useTranslation();
@@ -45,7 +64,7 @@ export default function RecycleBin() {
       const data = await api.getDeletedProjects();
       setDeletedProjects(data);
     } catch (error) {
-      console.error('Failed to load deleted projects:', error);
+      logSafeError('Failed to load deleted projects:', error);
       toast.error(translate("dashboard:couldNotLoadDeletedProjects"));
     } finally {
       setLoading(false);
@@ -72,7 +91,7 @@ export default function RecycleBin() {
       setSelectedProject(null);
       loadDeletedProjects();
     } catch (error) {
-      console.error('Failed to restore project:', error);
+      logSafeError('Failed to restore project:', error);
       toast.error(translate("dashboard:couldNotRestoreProject"));
     }
   };
@@ -88,7 +107,7 @@ export default function RecycleBin() {
       setSelectedProject(null);
       loadDeletedProjects();
     } catch (error) {
-      console.error('Failed to permanently delete project:', error);
+      logSafeError('Failed to permanently delete project:', error);
       toast.error(translate("dashboard:couldNotPermanentlyDeleteProject"));
     }
   };
@@ -181,16 +200,23 @@ export default function RecycleBin() {
 
                     <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-muted-foreground">
                       {isRepo && project.repository_url && (
-                        <a
-                          href={project.repository_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex min-w-0 items-center gap-1.5 hover:text-primary transition-colors"
-                        >
-                          <GitBranch className="w-3.5 h-3.5 shrink-0" />
-                          <span className="break-all">{project.repository_url.replace('https://', '')}</span>
-                          <ExternalLink className="w-3 h-3 shrink-0" />
-                        </a>
+                        isSafeHref(project.repository_url) ? (
+                          <a
+                            href={project.repository_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex min-w-0 items-center gap-1.5 hover:text-primary transition-colors"
+                          >
+                            <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                            <span className="break-all">{project.repository_url.replace('https://', '')}</span>
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
+                        ) : (
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                            <span className="break-all">{project.repository_url}</span>
+                          </span>
+                        )
                       )}
                       <span className="inline-flex items-center gap-1.5">
                         <Calendar className="w-3.5 h-3.5 shrink-0" />

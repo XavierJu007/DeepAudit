@@ -5,7 +5,7 @@
 
 import { uiLocale } from "@/i18n";
 import { useTranslation } from "react-i18next";
-import { useMemo, useState, useEffect } from "react";
+import { useMemo, useState, useEffect, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
@@ -60,6 +60,17 @@ import { TestProfilesSection } from "@/pages/project-detail/components/TestProfi
 import { ProjectTasksTab } from "@/pages/project-detail/components/ProjectTasksTab";
 import type { ProjectCombinedStats } from "@/pages/project-detail/components/ProjectStatsCards";
 
+const AGENT_TASKS_PAGE_SIZE = 100;
+
+function isSafeHref(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export default function ProjectDetail() {
   const { t: translate } = useTranslation();
   const { id } = useParams<{ id: string }>();
@@ -92,6 +103,7 @@ export default function ProjectDetail() {
   const [latestIssues, setLatestIssues] = useState<AggregatedAuditIssue[]>([]);
   const [latestFindings, setLatestFindings] = useState<AggregatedAgentFinding[]>([]);
   const [loadingIssues, setLoadingIssues] = useState(false);
+  const [failedIssueFetches, setFailedIssueFetches] = useState(0);
   const [issuesSummary, setIssuesSummary] = useState<IssuesSummary>({
     completedAuditTasksCount: 0,
     completedAgentTasksCount: 0,
@@ -100,18 +112,40 @@ export default function ProjectDetail() {
     isLimited: false,
     maxTasks: 20
   });
+  const projectReqIdRef = useRef(0);
+  const issuesReqIdRef = useRef(0);
+  const issuesAbortRef = useRef<AbortController | null>(null);
 
   // ============ Helpers ============
 
-  async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-    let timeoutId: number | undefined;
-    const timeoutPromise = new Promise<T>((_resolve, reject) => {
-      timeoutId = window.setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
-    });
+  async function withAbortableTimeout<T>(
+    executor: (signal: AbortSignal) => Promise<T>,
+    timeoutMs: number,
+    parentSignal: AbortSignal,
+    label: string,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     try {
-      return await Promise.race([promise, timeoutPromise]);
+      return await executor(controller.signal);
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`${label} timed out after ${timeoutMs}ms`);
+      }
+      throw err;
     } finally {
-      if (timeoutId != null) window.clearTimeout(timeoutId);
+      window.clearTimeout(timeoutId);
+      parentSignal.removeEventListener("abort", onParentAbort);
     }
   }
 
@@ -141,14 +175,24 @@ export default function ProjectDetail() {
     return results;
   }
 
-  async function fetchAuditIssues(taskId: string): Promise<AuditIssue[]> {
-    // Use apiClient directly so we can control timeout behavior at the call site
-    const res = await withTimeout(apiClient.get(`/tasks/${taskId}/issues`), REQUEST_TIMEOUT_MS, `GET /tasks/${taskId}/issues`);
+  async function fetchAuditIssues(taskId: string, parentSignal: AbortSignal): Promise<AuditIssue[]> {
+    // Use apiClient directly so we can cancel timed-out or stale requests
+    const res = await withAbortableTimeout(
+      (signal) => apiClient.get(`/tasks/${taskId}/issues`, { signal }),
+      REQUEST_TIMEOUT_MS,
+      parentSignal,
+      `GET /tasks/${taskId}/issues`,
+    );
     return res.data;
   }
 
-  async function fetchAgentFindings(taskId: string): Promise<AgentFinding[]> {
-    const res = await withTimeout(apiClient.get(`/agent-tasks/${taskId}/findings`), REQUEST_TIMEOUT_MS, `GET /agent-tasks/${taskId}/findings`);
+  async function fetchAgentFindings(taskId: string, parentSignal: AbortSignal): Promise<AgentFinding[]> {
+    const res = await withAbortableTimeout(
+      (signal) => apiClient.get(`/agent-tasks/${taskId}/findings`, { signal }),
+      REQUEST_TIMEOUT_MS,
+      parentSignal,
+      `GET /agent-tasks/${taskId}/findings`,
+    );
     return res.data;
   }
 
@@ -159,6 +203,11 @@ export default function ProjectDetail() {
   }, [activeTab, auditTasks, agentTasks]);
 
   const loadLatestIssues = async () => {
+    issuesAbortRef.current?.abort();
+    const controller = new AbortController();
+    issuesAbortRef.current = controller;
+    const reqId = ++issuesReqIdRef.current;
+
     const completedAuditTasks = auditTasks
       .filter((t: AuditTask) => t.status === 'completed')
       .sort((a: AuditTask, b: AuditTask) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
@@ -181,14 +230,16 @@ export default function ProjectDetail() {
     if (limitedAuditTasks.length === 0 && limitedAgentTasks.length === 0) {
       setLatestIssues([]);
       setLatestFindings([]);
+      setFailedIssueFetches(0);
       return;
     }
 
-      setLoadingIssues(true);
-      try {
+    setLoadingIssues(true);
+    setFailedIssueFetches(0);
+    try {
       const [issuesResults, findingsResults] = await Promise.all([
         mapWithConcurrency(limitedAuditTasks, ISSUES_FETCH_CONCURRENCY, async (task: AuditTask) => {
-          const issues = await fetchAuditIssues(task.id);
+          const issues = await fetchAuditIssues(task.id, controller.signal);
           const enriched: AggregatedAuditIssue[] = (issues || []).map((issue) => ({
             ...(issue as AuditIssue),
             task_created_at: task.created_at,
@@ -197,7 +248,7 @@ export default function ProjectDetail() {
           return enriched;
         }),
         mapWithConcurrency(limitedAgentTasks, ISSUES_FETCH_CONCURRENCY, async (task: AgentTask) => {
-          const findings = await fetchAgentFindings(task.id);
+          const findings = await fetchAgentFindings(task.id, controller.signal);
           const enriched: AggregatedAgentFinding[] = (findings || []).map((finding) => ({
             ...(finding as AgentFinding),
             task_created_at: task.created_at,
@@ -206,6 +257,16 @@ export default function ProjectDetail() {
           return enriched;
         })
       ]);
+
+      if (controller.signal.aborted || reqId !== issuesReqIdRef.current) return;
+
+      const rejectedIssues = issuesResults.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      const rejectedFindings = findingsResults.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      const totalRejected = rejectedIssues.length + rejectedFindings.length;
+      if (totalRejected > 0) {
+        console.warn('Some project issue/finding fetches failed:', totalRejected);
+      }
+      setFailedIssueFetches(totalRejected);
 
       const flatIssues = issuesResults
         .filter((r: PromiseSettledResult<AggregatedAuditIssue[]>): r is PromiseFulfilledResult<AggregatedAuditIssue[]> => r.status === 'fulfilled')
@@ -244,12 +305,15 @@ export default function ProjectDetail() {
         return taskCreatedAtB - taskCreatedAtA;
       });
       setLatestFindings(flatFindings);
-      } catch (error) {
-        console.error('Failed to load issues:', error);
-        toast.error(translate("projects:couldNotLoadIssues"));
-      } finally {
+    } catch (error) {
+      if (controller.signal.aborted || reqId !== issuesReqIdRef.current) return;
+      console.error('Failed to load issues:', error);
+      toast.error(translate("projects:couldNotLoadIssues"));
+    } finally {
+      if (!controller.signal.aborted && reqId === issuesReqIdRef.current) {
         setLoadingIssues(false);
       }
+    }
   };
 
   const latestProblems: LatestProblem[] = useMemo(() => {
@@ -406,9 +470,33 @@ export default function ProjectDetail() {
   const supportedLanguages = SUPPORTED_LANGUAGES.map(formatLanguageName);
 
   useEffect(() => {
+    issuesAbortRef.current?.abort();
+    issuesReqIdRef.current += 1;
+    setProject(null);
+    setAuditTasks([]);
+    setAgentTasks([]);
+    setLatestIssues([]);
+    setLatestFindings([]);
+    setFailedIssueFetches(0);
+    setIssuesSummary({
+      completedAuditTasksCount: 0,
+      completedAgentTasksCount: 0,
+      fetchedAuditTasksCount: 0,
+      fetchedAgentTasksCount: 0,
+      isLimited: false,
+      maxTasks: ISSUES_MAX_TASKS,
+    });
+    setShowCreateTaskDialog(false);
+    setShowTerminalDialog(false);
+    setCurrentTaskId(null);
     if (id) {
       loadProjectData();
     }
+    return () => {
+      projectReqIdRef.current += 1;
+      issuesReqIdRef.current += 1;
+      issuesAbortRef.current?.abort();
+    };
   }, [id]);
 
   useEffect(() => {
@@ -435,16 +523,33 @@ export default function ProjectDetail() {
     };
   }, [id]);
 
+  async function fetchAllProjectAgentTasks(projectId: string, reqId: number): Promise<AgentTask[]> {
+    const all: AgentTask[] = [];
+    let skip = 0;
+    while (true) {
+      const page = await getAgentTasks({ project_id: projectId, skip, limit: AGENT_TASKS_PAGE_SIZE });
+      if (reqId !== projectReqIdRef.current) return [];
+      if (!Array.isArray(page) || page.length === 0) break;
+      all.push(...page);
+      if (page.length < AGENT_TASKS_PAGE_SIZE) break;
+      skip += page.length;
+    }
+    return all;
+  }
+
   const loadProjectData = async () => {
     if (!id) return;
+    const reqId = ++projectReqIdRef.current;
 
     try {
       setLoading(true);
       const [projectRes, auditTasksRes, agentTasksRes] = await Promise.allSettled([
         api.getProjectById(id),
         api.getAuditTasks(id),
-        getAgentTasks({ project_id: id })
+        fetchAllProjectAgentTasks(id, reqId),
       ]);
+
+      if (reqId !== projectReqIdRef.current) return;
 
       if (projectRes.status === 'fulfilled') {
         setProject(projectRes.value);
@@ -469,10 +574,13 @@ export default function ProjectDetail() {
       }
 
     } catch (error) {
+      if (reqId !== projectReqIdRef.current) return;
       console.error('Failed to load project data:', error);
       toast.error(translate("projects:couldNotLoadProjectData"));
     } finally {
-      setLoading(false);
+      if (reqId === projectReqIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -732,15 +840,19 @@ export default function ProjectDetail() {
                 {project.repository_url && (
                   <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
                     <span className="text-xs text-muted-foreground uppercase tracking-wider">{translate("projects:repositoryUrl")}</span>
-                    <a
-                      href={project.repository_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-sm text-primary hover:underline flex items-center font-medium"
-                    >
-                      {translate("projects:viewRepository")}
-                      <ExternalLink className="w-3 h-3 ml-1" />
-                    </a>
+                    {isSafeHref(project.repository_url) ? (
+                      <a
+                        href={project.repository_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-sm text-primary hover:underline flex items-center font-medium"
+                      >
+                        {translate("projects:viewRepository")}
+                        <ExternalLink className="w-3 h-3 ml-1" />
+                      </a>
+                    ) : (
+                      <span className="text-sm font-mono text-muted-foreground break-all">{project.repository_url}</span>
+                    )}
                   </div>
                 )}
 
@@ -1099,6 +1211,7 @@ export default function ProjectDetail() {
             hasAnyTasks={auditTasks.length > 0 || agentTasks.length > 0}
             issuesSummary={issuesSummary}
             loading={loadingIssues}
+            failedTasksCount={failedIssueFetches}
             latestProblems={latestProblems}
             formatDate={formatDate}
             onStatusChange={caps.can_triage ? handleStatusChange : undefined}
@@ -1106,22 +1219,23 @@ export default function ProjectDetail() {
         </TabsContent>
 
         <TabsContent value="route-matrix" className="data-[state=active]:flex flex-col gap-6 mt-6">
-          <RouteMatrixTab projectId={project.id} />
+          <RouteMatrixTab key={project.id} projectId={project.id} />
         </TabsContent>
 
         <TabsContent value="governance" className="data-[state=active]:flex flex-col gap-6 mt-6">
-          <GovernancePanel projectId={project.id} canTriage={caps.can_triage} />
+          <GovernancePanel key={project.id} projectId={project.id} canTriage={caps.can_triage} />
           <div className="border-t border-border/60 pt-6">
-            <TriageMemoryPanel projectId={project.id} canDelete={caps.can_edit} />
+            <TriageMemoryPanel key={project.id} projectId={project.id} canDelete={caps.can_edit} />
           </div>
         </TabsContent>
 
         <TabsContent value="reachable-sca" className="data-[state=active]:flex flex-col gap-6 mt-6">
-          <ReachableScaPanel projectId={project.id} />
+          <ReachableScaPanel key={project.id} projectId={project.id} />
         </TabsContent>
 
         <TabsContent value="automation" className="data-[state=active]:flex flex-col gap-6 mt-6">
           <AutomationTab
+            key={project.id}
             projectId={project.id}
             canManage={caps.can_edit}
             defaultBranch={project.default_branch}
@@ -1273,7 +1387,7 @@ export default function ProjectDetail() {
               </div>
             </div>
 
-            <TestProfilesSection projectId={project.id} />
+            <TestProfilesSection key={project.id} projectId={project.id} />
           </div>
         </TabsContent>}
       </Tabs>

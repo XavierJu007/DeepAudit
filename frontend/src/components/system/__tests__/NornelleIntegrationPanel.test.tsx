@@ -16,8 +16,14 @@ const toastSpies = vi.hoisted(() => ({
   error: vi.fn(),
 }));
 
+const authState = vi.hoisted(() => ({ isAdmin: true }));
+
 vi.mock("sonner", () => ({
   toast: toastSpies,
+}));
+
+vi.mock("@/shared/context/AuthContext", () => ({
+  useAuth: () => authState,
 }));
 
 function makeStatus(overrides: Partial<NornelleIntegrationStatus> = {}): NornelleIntegrationStatus {
@@ -97,6 +103,7 @@ function extractPlaceholders(template: string): string[] {
 
 beforeEach(async () => {
   await i18n.changeLanguage("en-US");
+  authState.isAdmin = true;
   toastSpies.success.mockClear();
   toastSpies.error.mockClear();
   vi.spyOn(nornelleIntegrationApi, "getStatus").mockResolvedValue(makeStatus());
@@ -215,7 +222,7 @@ describe("NornelleIntegrationPanel", () => {
     expect(toastSpies.success).toHaveBeenCalledWith("Nornelle integration self-check passed");
   });
 
-  it("clears whitebox cache, toasts cleared count, and refreshes status", async () => {
+  it("clears whitebox cache, toasts cleared count, and refreshes status for admins", async () => {
     const user = userEvent.setup();
     render(<NornelleIntegrationPanel />);
     await screen.findByTestId("nornelle-cache-hits-total");
@@ -228,6 +235,13 @@ describe("NornelleIntegrationPanel", () => {
     });
     expect(toastSpies.success).toHaveBeenCalledWith("Cleared 4 whitebox cache entries");
     expect(nornelleIntegrationApi.getStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides global Clear Cache button for non-admin users", async () => {
+    authState.isAdmin = false;
+    render(<NornelleIntegrationPanel />);
+    await screen.findByTestId("nornelle-cache-hits-total");
+    expect(screen.queryByRole("button", { name: "Clear Cache" })).toBeNull();
   });
 
   it("maintains EN/ZH key and placeholder parity for nornelle* keys", () => {

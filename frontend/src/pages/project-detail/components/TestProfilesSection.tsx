@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Loader2, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
@@ -48,6 +48,8 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
   const [workingSubdir, setWorkingSubdir] = useState("");
   const [timeoutSeconds, setTimeoutSeconds] = useState("120");
   const [networkDisabled, setNetworkDisabled] = useState(true);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   const loadProfiles = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -68,6 +70,10 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
   }, [projectId, t]);
 
   useEffect(() => {
+    setPresets([]);
+    setProfiles([]);
+    setLoadError(null);
+    setActionError(null);
     const controller = new AbortController();
     void loadProfiles(controller.signal);
     return () => controller.abort();
@@ -87,13 +93,15 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
         network_disabled: true,
         enabled: true,
       });
+      if (projectIdRef.current !== projectId) return;
       setProfiles(prev => [...prev, created]);
       toast.success(t("projects:testProfilesCreated"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       setActionError(extractDetail(error, t("projects:testProfilesCreateFailed")));
       toast.error(t("projects:testProfilesCreateFailed"));
     } finally {
-      setAddingPreset(null);
+      if (projectIdRef.current === projectId) setAddingPreset(null);
     }
   }
 
@@ -119,6 +127,7 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
         network_disabled: networkDisabled,
         enabled: true,
       });
+      if (projectIdRef.current !== projectId) return;
       setProfiles(prev => [...prev, created]);
       setName("");
       setDockerImage("");
@@ -128,10 +137,11 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
       setNetworkDisabled(true);
       toast.success(t("projects:testProfilesCreated"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       setActionError(extractDetail(error, t("projects:testProfilesCreateFailed")));
       toast.error(t("projects:testProfilesCreateFailed"));
     } finally {
-      setSaving(false);
+      if (projectIdRef.current === projectId) setSaving(false);
     }
   }
 
@@ -141,13 +151,15 @@ export function TestProfilesSection({ projectId }: { projectId: string }) {
     setActionError(null);
     try {
       await deleteProjectTestProfile(projectId, profile.id);
+      if (projectIdRef.current !== projectId) return;
       setProfiles(prev => prev.filter(item => item.id !== profile.id));
       toast.success(t("projects:testProfilesDeleted"));
     } catch (error) {
+      if (projectIdRef.current !== projectId) return;
       setActionError(extractDetail(error, t("projects:testProfilesDeleteFailed")));
       toast.error(t("projects:testProfilesDeleteFailed"));
     } finally {
-      setDeletingId(null);
+      if (projectIdRef.current === projectId) setDeletingId(null);
     }
   }
 

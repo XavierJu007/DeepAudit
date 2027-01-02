@@ -122,6 +122,7 @@ export interface RoleModelRoutingCardProps {
   primaryModel?: string;
   providers?: LLMProvider[];
   disabled?: boolean;
+  refreshKey?: number;
   onChange?: (next: RoleModelRoutingPayload) => void;
   onSave?: (payload: RoleModelRoutingPayload) => Promise<void> | void;
 }
@@ -134,6 +135,7 @@ export function RoleModelRoutingCard({
   primaryModel: primaryModelProp,
   providers: providersProp,
   disabled = false,
+  refreshKey = 0,
   onChange,
   onSave,
 }: RoleModelRoutingCardProps) {
@@ -257,7 +259,7 @@ export function RoleModelRoutingCard({
     return () => {
       active = false;
     };
-  }, [isExternallyManaged, translate]);
+  }, [isExternallyManaged, refreshKey, translate]);
 
   const currentPayload = useMemo<RoleModelRoutingPayload>(
     () => ({

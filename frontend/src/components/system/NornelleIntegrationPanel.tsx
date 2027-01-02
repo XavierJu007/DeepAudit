@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { useAuth } from "@/shared/context/AuthContext";
 import {
   nornelleIntegrationApi,
   type NornelleIntegrationStatus,
@@ -78,6 +79,7 @@ function getCheckTone(status: string): { dot: string; text: string; labelKey: st
 
 export function NornelleIntegrationPanel() {
   const { t: translate } = useTranslation();
+  const { isAdmin } = useAuth();
 
   const [status, setStatus] = useState<NornelleIntegrationStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -186,7 +188,7 @@ export function NornelleIntegrationPanel() {
   };
 
   const handleClearCache = async () => {
-    if (clearingCache) return;
+    if (!isAdmin || clearingCache) return;
     setClearingCache(true);
     try {
       const result = await nornelleIntegrationApi.clearCache();
@@ -369,19 +371,21 @@ export function NornelleIntegrationPanel() {
               <span className="font-mono text-xs text-muted-foreground" data-testid="nornelle-cache-hits-total">
                 {status ? `${cacheHits}/${cacheTotal}` : "—"}
               </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => void handleClearCache()}
-                disabled={clearingCache}
-                className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-              >
-                <Trash2 className="h-3 w-3 mr-1" />
-                {clearingCache
-                  ? translate("system:nornelleClearingCache")
-                  : translate("system:nornelleClearCache")}
-              </Button>
+              {isAdmin && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void handleClearCache()}
+                  disabled={clearingCache}
+                  className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <Trash2 className="h-3 w-3 mr-1" />
+                  {clearingCache
+                    ? translate("system:nornelleClearingCache")
+                    : translate("system:nornelleClearCache")}
+                </Button>
+              )}
             </div>
           </div>
 

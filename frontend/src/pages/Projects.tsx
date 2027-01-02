@@ -57,6 +57,15 @@ import { SUPPORTED_LANGUAGES, REPOSITORY_PLATFORMS } from "@/shared/constants";
 
 const PAGE_SIZE = 24;
 
+function isSafeHref(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export default function Projects() {
   const { t: translate } = useTranslation();
   const repositoryUrlHint = (platform: CreateProjectForm["repository_type"]) => {
@@ -87,7 +96,17 @@ export default function Projects() {
   const currentTaskType = projects.find(project => project.id === selectedProjectForTask)?.source_type === "zip" ? "zip" : "repository";
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
+  const progressIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (progressIntervalRef.current !== null) {
+        clearInterval(progressIntervalRef.current);
+        progressIntervalRef.current = null;
+      }
+    };
+  }, []);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
   const [showEditDialog, setShowEditDialog] = useState(false);
@@ -260,10 +279,16 @@ export default function Projects() {
       setUploading(true);
       setUploadProgress(0);
 
-      const progressInterval = setInterval(() => {
+      if (progressIntervalRef.current !== null) {
+        clearInterval(progressIntervalRef.current);
+      }
+      progressIntervalRef.current = setInterval(() => {
         setUploadProgress(prev => {
           if (prev >= 100) {
-            clearInterval(progressInterval);
+            if (progressIntervalRef.current !== null) {
+              clearInterval(progressIntervalRef.current);
+              progressIntervalRef.current = null;
+            }
             return 100;
           }
           return prev + 20;
@@ -277,13 +302,19 @@ export default function Projects() {
         repository_url: undefined
       } as any);
 
-      try {
-        await uploadZipFile(project.id, selectedFile);
-      } catch (error) {
-        console.error('Could not save ZIP file:', sanitizeLogData(error));
+      const uploadResult = await uploadZipFile(project.id, selectedFile);
+      if (!uploadResult.success) {
+        console.error('Could not save ZIP file:', sanitizeLogData(uploadResult.message));
+        setPage(1);
+        refreshProjects();
+        toast.error(translate("projects:zipUploadFailed", { message: uploadResult.message }));
+        return;
       }
 
-      clearInterval(progressInterval);
+      if (progressIntervalRef.current !== null) {
+        clearInterval(progressIntervalRef.current);
+        progressIntervalRef.current = null;
+      }
       setUploadProgress(100);
 
       import('@/shared/utils/logger').then(({ logger }) => {
@@ -311,6 +342,10 @@ export default function Projects() {
       const errorMessage = error?.message || translate("common:unknownError");
       toast.error(translate("projects:uploadFailed", { errorMessage }));
     } finally {
+      if (progressIntervalRef.current !== null) {
+        clearInterval(progressIntervalRef.current);
+        progressIntervalRef.current = null;
+      }
       setUploading(false);
       setUploadProgress(0);
     }
@@ -378,11 +413,12 @@ export default function Projects() {
 
       if (editCaps.can_manage_source && editZipFile && editForm.source_type === 'zip') {
         const result = await uploadZipFile(projectToEdit.id, editZipFile);
-        if (result.success) {
-          toast.success(translate("projects:zipUpdated", { original_filename: result.original_filename }));
-        } else {
+        if (!result.success) {
           toast.error(translate("projects:zipUploadFailed", { message: result.message }));
+          refreshProjects();
+          return;
         }
+        toast.success(translate("projects:zipUpdated", { original_filename: result.original_filename }));
       }
 
       toast.success(translate("projects:projectUpdated", { name: editForm.name }));
@@ -895,14 +931,18 @@ export default function Projects() {
                   {project.repository_url && (
                     <div className="flex items-center text-xs font-mono text-muted-foreground min-w-0">
                       <GitBranch className="w-3 h-3 mr-1.5 shrink-0 text-muted-foreground" />
-                      <a
-                        href={project.repository_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="hover:text-primary transition-colors truncate"
-                      >
-                        {project.repository_url.replace('https://', '')}
-                      </a>
+                      {isSafeHref(project.repository_url) ? (
+                        <a
+                          href={project.repository_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="hover:text-primary transition-colors truncate"
+                        >
+                          {project.repository_url.replace('https://', '')}
+                        </a>
+                      ) : (
+                        <span className="truncate">{project.repository_url}</span>
+                      )}
                     </div>
                   )}
 

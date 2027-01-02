@@ -48,14 +48,159 @@ export interface V31FrontierMetric {
   detail?: string;
 }
 
+export interface V31FrontierChecks {
+  field_sensitive_taint?: {
+    passed?: boolean;
+    positive_hit?: boolean;
+    sibling_negative_control_clean?: boolean;
+  };
+  virtual_dispatch_di?: {
+    passed?: boolean;
+    hits?: number;
+    total?: number;
+    recall?: number;
+  };
+  closure_async_taint?: {
+    passed?: boolean;
+    hits?: number;
+    total?: number;
+    recall?: number;
+  };
+  symbolic_prover?: {
+    passed?: boolean;
+    compound_bypass_status?: string;
+    compound_bypass_solver?: string;
+    compound_bypass_witness_found?: boolean;
+    anchored_allowlist_status?: string;
+    anchored_allowlist_solver?: string;
+    unsat_core_size?: number;
+    accuracy?: number;
+  };
+  redos_prover?: {
+    passed?: boolean;
+    verified?: boolean;
+    catastrophic?: boolean;
+    growth_ratio?: number;
+    timed_out_at?: number | null;
+    lengths?: number[];
+    timings_ms?: number[];
+  };
+  incremental_index?: {
+    passed?: boolean;
+    total_files?: number;
+    reused_files?: number;
+    reparsed_files?: number;
+    cold_elapsed_ms?: number;
+    warm_elapsed_ms?: number;
+    hit_ratio?: number;
+    speedup?: number;
+  };
+}
+
 export interface V31FrontierSuite {
+  version?: string;
   passed?: boolean;
+  checks?: V31FrontierChecks;
+  metrics?: Record<string, unknown>;
   field_sensitive_taint?: V31FrontierMetric;
   virtual_dispatch_di?: V31FrontierMetric;
   closure_taint?: V31FrontierMetric;
   z3_compound_proof?: V31FrontierMetric;
   redos_timing_prover?: V31FrontierMetric;
   incremental_index_speedup?: V31FrontierMetric;
+}
+
+function normalizeV31FrontierMetrics(
+  suite: V31FrontierSuite,
+): Partial<Record<keyof Pick<V31FrontierSuite, "field_sensitive_taint" | "virtual_dispatch_di" | "closure_taint" | "z3_compound_proof" | "redos_timing_prover" | "incremental_index_speedup">, V31FrontierMetric>> {
+  const checks = suite.checks;
+  if (!checks) return suite;
+
+  const out: Partial<Record<keyof Pick<V31FrontierSuite, "field_sensitive_taint" | "virtual_dispatch_di" | "closure_taint" | "z3_compound_proof" | "redos_timing_prover" | "incremental_index_speedup">, V31FrontierMetric>> = {};
+
+  if (checks.field_sensitive_taint) {
+    const c = checks.field_sensitive_taint;
+    out.field_sensitive_taint = {
+      passed: c.passed,
+      ...(typeof c.positive_hit === "boolean" ? { recall: c.positive_hit ? 1 : 0 } : {}),
+      ...(typeof c.sibling_negative_control_clean === "boolean"
+        ? { neg_control_fp_rate: c.sibling_negative_control_clean ? 0 : 1 }
+        : {}),
+    };
+  }
+  if (checks.virtual_dispatch_di) {
+    const c = checks.virtual_dispatch_di;
+    out.virtual_dispatch_di = {
+      passed: c.passed,
+      recall: c.recall,
+      cases_passed: c.hits,
+      cases_total: c.total,
+    };
+  }
+  if (checks.closure_async_taint) {
+    const c = checks.closure_async_taint;
+    out.closure_taint = {
+      passed: c.passed,
+      recall: c.recall,
+      cases_passed: c.hits,
+      cases_total: c.total,
+    };
+  }
+  if (checks.symbolic_prover) {
+    const c = checks.symbolic_prover;
+    const detailParts = [
+      typeof c.compound_bypass_status === "string"
+        ? `bypass=${c.compound_bypass_status}`
+        : "",
+      typeof c.anchored_allowlist_status === "string"
+        ? `allowlist=${c.anchored_allowlist_status}`
+        : "",
+      typeof c.unsat_core_size === "number" ? `unsat_core=${c.unsat_core_size}` : "",
+    ].filter(Boolean);
+    out.z3_compound_proof = {
+      passed: c.passed,
+      ...(typeof c.accuracy === "number" ? { precision: c.accuracy } : {}),
+      ...(typeof c.compound_bypass_witness_found === "boolean"
+        ? { sat_proven: c.compound_bypass_witness_found ? 1 : 0 }
+        : {}),
+      ...(typeof c.anchored_allowlist_status === "string"
+        ? { unsat_proven: c.anchored_allowlist_status.toLowerCase().includes("unsat") ? 1 : 0 }
+        : {}),
+      ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
+    };
+  }
+  if (checks.redos_prover) {
+    const c = checks.redos_prover;
+    const maxTiming = Array.isArray(c.timings_ms) && c.timings_ms.length > 0
+      ? Math.max(...c.timings_ms.filter((v): v is number => typeof v === "number" && Number.isFinite(v)))
+      : undefined;
+    const detailParts = [
+      typeof c.catastrophic === "boolean" ? `catastrophic=${c.catastrophic}` : "",
+      typeof c.growth_ratio === "number" ? `growth=${c.growth_ratio.toFixed(1)}×` : "",
+      typeof c.timed_out_at === "number" ? `timeout@${c.timed_out_at}` : "",
+    ].filter(Boolean);
+    out.redos_timing_prover = {
+      passed: c.passed,
+      ...(typeof maxTiming === "number" && Number.isFinite(maxTiming) ? { elapsed_ms: maxTiming } : {}),
+      ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
+    };
+  }
+  if (checks.incremental_index) {
+    const c = checks.incremental_index;
+    const detailParts = [
+      typeof c.cold_elapsed_ms === "number" ? `cold=${formatDurationMs(c.cold_elapsed_ms)}` : "",
+      typeof c.warm_elapsed_ms === "number" ? `warm=${formatDurationMs(c.warm_elapsed_ms)}` : "",
+    ].filter(Boolean);
+    out.incremental_index_speedup = {
+      passed: c.passed,
+      speedup: c.speedup,
+      hit_ratio: c.hit_ratio,
+      cases_passed: c.reused_files,
+      cases_total: c.total_files,
+      ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
+    };
+  }
+  return out;
 }
 
 interface BenchmarkRunWithV31 extends OfflineBenchmarkRun {
@@ -299,8 +444,17 @@ export default function BenchmarkLabPage() {
   const v31Frontier = (activeRun as BenchmarkRunWithV31 | null)?.v31_frontier ?? null;
   const v31FrontierCards = useMemo(() => {
     if (!v31Frontier) return [];
+    const normalized = normalizeV31FrontierMetrics(v31Frontier);
     const defs: Array<{
-      key: keyof Omit<V31FrontierSuite, "passed">;
+      key: keyof Pick<
+        V31FrontierSuite,
+        | "field_sensitive_taint"
+        | "virtual_dispatch_di"
+        | "closure_taint"
+        | "z3_compound_proof"
+        | "redos_timing_prover"
+        | "incremental_index_speedup"
+      >;
       title: string;
     }> = [
       {
@@ -341,7 +495,7 @@ export default function BenchmarkLabPage() {
       },
     ];
     return defs.flatMap((def) => {
-      const metric = v31Frontier[def.key];
+      const metric = normalized[def.key];
       if (!metric || typeof metric !== "object") return [];
       return [{ ...def, metric }];
     });

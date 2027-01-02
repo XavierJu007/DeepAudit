@@ -32,6 +32,15 @@ import { USERNAME_PATTERN } from "@/shared/api/users";
 import { useAuth } from "@/shared/context/AuthContext";
 import { toast } from "sonner";
 
+function logSafeError(context: string, error: unknown): void {
+  const detail = isAxiosError(error)
+    ? (error.response?.status ?? error.code ?? "axios_error")
+    : error instanceof Error
+      ? error.message
+      : "unknown";
+  console.error(context, detail);
+}
+
 export default function Account() {
   const { t: translate } = useTranslation();
   const navigate = useNavigate();
@@ -96,7 +105,7 @@ export default function Account() {
       await refreshUser().catch(() => toast.error(translate("auth:couldNotLoadAccount")));
       toast.success(translate("auth:accountUpdated"));
     } catch (error) {
-      console.error('Failed to update profile:', error);
+      logSafeError('Failed to update profile:', error);
       const detail = isAxiosError<{ detail?: unknown }>(error) ? error.response?.data?.detail : undefined;
       toast.error(typeof detail === "string" ? detail : translate("common:updateFailed"));
     } finally {
@@ -125,7 +134,7 @@ export default function Account() {
       logout();
       navigate("/login", { replace: true });
     } catch (error) {
-      console.error('Failed to change password:', error);
+      logSafeError('Failed to change password:', error);
       toast.error(translate("auth:couldNotUpdatePassword"));
     } finally {
       setChangingPassword(false);

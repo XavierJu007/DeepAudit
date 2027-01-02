@@ -26,12 +26,13 @@ export function ProjectIssuesTab(props: {
   hasAnyTasks: boolean;
   issuesSummary: IssuesSummary;
   loading: boolean;
+  failedTasksCount?: number;
   latestProblems: LatestProblem[];
   formatDate: (dateString: string) => string;
   onStatusChange?: (problem: LatestProblem, newStatus: string) => void;
 }) {
   const { t: translate } = useTranslation();
-  const { hasAnyTasks, issuesSummary, loading, latestProblems, formatDate, onStatusChange } = props;
+  const { hasAnyTasks, issuesSummary, loading, failedTasksCount = 0, latestProblems, formatDate, onStatusChange } = props;
 
   return (
     <>
@@ -48,6 +49,21 @@ export function ProjectIssuesTab(props: {
           </p>
         )}
       </div>
+
+      {!loading && failedTasksCount > 0 && (
+        <div
+          role="alert"
+          className="border-l-2 border-amber-500/70 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            {translate("projects:partialIssuesLoadWarning", {
+              count: failedTasksCount,
+              defaultValue: "Failed to load issues from {{count}} task(s). Results may be incomplete.",
+            })}
+          </span>
+        </div>
+      )}
 
       {loading ? (
         <div className="text-center py-12">
@@ -108,6 +124,11 @@ export function ProjectIssuesTab(props: {
               </div>
             );
           })}
+        </div>
+      ) : failedTasksCount > 0 ? (
+        <div className="py-12 text-center">
+          <AlertTriangle className="w-10 h-10 text-amber-600 dark:text-amber-400 mx-auto mb-3" />
+          <p className="text-sm text-muted-foreground font-mono">{translate("projects:couldNotLoadIssues")}</p>
         </div>
       ) : (
         <div className="py-16 text-center">
