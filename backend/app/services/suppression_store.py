@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import threading
+import types
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,13 +16,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
-
 from app.services.audit_engine.audit_domain import normalize_issue_domain
 from app.utils.redaction import redact_secrets
+
+_fcntl: types.ModuleType | None
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
+fcntl = _fcntl
 
 VALID_SUPPRESSION_STATUSES: frozenset[str] = frozenset(
     {"false_positive", "accepted_risk", "wont_fix"}
@@ -190,13 +193,13 @@ def list_suppressions(
         return []
     with _project_lock(path, shared=True):
         records = [
-            r
-            for r in _load_records_unlocked(path)
-            if r.get("project_id") == clean_project_id
+            r for r in _load_records_unlocked(path) if r.get("project_id") == clean_project_id
         ]
     if active_only:
         records = [r for r in records if is_suppression_active(r, now=now)]
-    records.sort(key=lambda r: (str(r.get("updated_at") or ""), str(r.get("id") or "")), reverse=True)
+    records.sort(
+        key=lambda r: (str(r.get("updated_at") or ""), str(r.get("id") or "")), reverse=True
+    )
     return records
 
 

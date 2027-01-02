@@ -27,10 +27,18 @@ from .types import (
 _T = TypeVar("_T")
 
 
+def set_llm_error_type(error: LLMError, error_type: str) -> LLMError:
+    """Attach a classified error_type attribute without altering the LLMError class."""
+    error.__dict__["error_type"] = error_type
+    return error
+
+
 async def _reject_redirect(response: httpx.Response) -> None:
     if response.has_redirect_location:
         # Provider URLs can contain credentials (for example Baidu's OAuth query).
-        raise httpx.HTTPStatusError("Model endpoint returned a redirect", request=response.request, response=response)
+        raise httpx.HTTPStatusError(
+            "Model endpoint returned a redirect", request=response.request, response=response
+        )
 
 
 def model_http_client(
@@ -58,7 +66,9 @@ def model_http_client(
         request.url = url.copy_with(host=addresses[0])
 
     hooks["request"] = [pin_destination]
-    return httpx.AsyncClient(timeout=timeout, follow_redirects=False, event_hooks=hooks, trust_env=False)
+    return httpx.AsyncClient(
+        timeout=timeout, follow_redirects=False, event_hooks=hooks, trust_env=False
+    )
 
 
 class BaseLLMAdapter(ABC):
@@ -95,10 +105,7 @@ class BaseLLMAdapter(ABC):
     async def validate_config(self) -> bool:
         """验证配置是否有效"""
         if not self.config.api_key:
-            raise LLMError(
-                "API Key未配置",
-                self.config.provider
-            )
+            raise LLMError("API Key未配置", self.config.provider)
         return True
 
     async def with_timeout(self, coro: Awaitable[_T], timeout_seconds: int | None = None) -> _T:
@@ -107,10 +114,7 @@ class BaseLLMAdapter(ABC):
         try:
             return await asyncio.wait_for(coro, timeout=timeout)
         except TimeoutError as exc:
-            raise LLMError(
-                f"请求超时 ({timeout}s)",
-                self.config.provider
-            ) from exc
+            raise LLMError(f"请求超时 ({timeout}s)", self.config.provider) from exc
 
     def _error_secrets(self) -> tuple[str | None, ...]:
         return (self.config.api_key, *self.config.custom_headers.values())
@@ -134,7 +138,7 @@ class BaseLLMAdapter(ABC):
 
         # 如果错误本身已经有 api_response，优先使用
         if api_response is None:
-            api_response = getattr(error, 'api_response', None)
+            api_response = getattr(error, "api_response", None)
         if status_code in (401, 402, 403):
             api_response = sanitized_llm_detail(api_response or message, *secrets)
         elif isinstance(api_response, str):
@@ -149,41 +153,41 @@ class BaseLLMAdapter(ABC):
                 error,
                 api_response=api_response,
             )
-            llm_err.error_type = err_type  # type: ignore[attr-defined]
-            raise llm_err
+            raise set_llm_error_type(llm_err, str(err_type))
 
         # 针对不同错误类型提供更详细的信息
         if "超时" in message or "timeout" in message.lower():
-            message = f"请求超时 ({self.config.timeout}s)。建议：\n" \
-                     "1. 检查网络连接是否正常\n" \
-                     "2. 尝试增加超时时间\n" \
-                     "3. 验证API端点是否正确"
+            message = (
+                f"请求超时 ({self.config.timeout}s)。建议：\n"
+                "1. 检查网络连接是否正常\n"
+                "2. 尝试增加超时时间\n"
+                "3. 验证API端点是否正确"
+            )
         elif status_code == 402:
             message = "账户余额不足或配额已用尽，请充值后重试"
         elif status_code == 401 or status_code == 403:
-            message = "API认证失败。建议：\n" \
-                     "1. 检查API Key是否正确配置\n" \
-                     "2. 确认API Key是否有效且未过期\n" \
-                     "3. 验证API Key权限是否充足"
+            message = (
+                "API认证失败。建议：\n"
+                "1. 检查API Key是否正确配置\n"
+                "2. 确认API Key是否有效且未过期\n"
+                "3. 验证API Key权限是否充足"
+            )
         elif status_code == 429:
-            message = "API调用频率超限。建议：\n" \
-                     "1. 等待一段时间后重试\n" \
-                     "2. 降低并发数\n" \
-                     "3. 增加请求间隔"
+            message = (
+                "API调用频率超限。建议：\n1. 等待一段时间后重试\n2. 降低并发数\n3. 增加请求间隔"
+            )
         elif status_code and status_code >= 500:
-            message = f"API服务异常 ({status_code})。建议：\n" \
-                     f"1. 稍后重试\n" \
-                     f"2. 检查服务商状态页面\n" \
-                     f"3. 尝试切换其他LLM提供商"
+            message = (
+                f"API服务异常 ({status_code})。建议：\n"
+                f"1. 稍后重试\n"
+                f"2. 检查服务商状态页面\n"
+                f"3. 尝试切换其他LLM提供商"
+            )
 
         full_message = f"{context}: {message}" if context else message
 
         raise LLMError(
-            full_message,
-            self.config.provider,
-            status_code,
-            error,
-            api_response=api_response
+            full_message, self.config.provider, status_code, error, api_response=api_response
         )
 
     async def retry(
@@ -200,9 +204,12 @@ class BaseLLMAdapter(ABC):
                 fatal = FatalLLMError.from_provider(error, self.config)
                 if fatal is not None:
                     raise fatal from None
-                if getattr(error, "error_type", None) in {"reasoning_loop", "empty_reasoning_reply"}:
+                if getattr(error, "error_type", None) in {
+                    "reasoning_loop",
+                    "empty_reasoning_reply",
+                }:
                     raise error
-                status_code = getattr(error, 'status_code', None)
+                status_code = getattr(error, "status_code", None)
 
                 # 如果是4xx错误（客户端错误），不重试
                 if status_code and 400 <= status_code < 500:
@@ -211,7 +218,7 @@ class BaseLLMAdapter(ABC):
                 # 最后一次尝试时不等待
                 if attempt < max_attempts - 1:
                     # 指数退避
-                    await asyncio.sleep(delay * (2 ** attempt))
+                    await asyncio.sleep(delay * (2**attempt))
 
         if last_error is None:
             raise RuntimeError("retry called with max_attempts <= 0")
@@ -233,9 +240,3 @@ class BaseLLMAdapter(ABC):
         if self._client:
             await self._client.aclose()
             self._client = None
-
-
-
-
-
-

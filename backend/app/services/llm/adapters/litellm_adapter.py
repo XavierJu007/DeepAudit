@@ -21,7 +21,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..base_adapter import BaseLLMAdapter, _reject_redirect, model_http_client
+from ..base_adapter import (
+    BaseLLMAdapter,
+    _reject_redirect,
+    model_http_client,
+    set_llm_error_type,
+)
 from ..prompt_cache import estimate_tokens, prompt_cache_manager
 from ..tokenizer import TokenEstimator
 from ..types import (
@@ -438,10 +443,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
                 kwargs["reasoning_effort"] = effort
                 if self._litellm_model.startswith("openai/") and (
                     self.config.provider != LLMProvider.OPENAI
-                    or (
-                        self._api_base
-                        and self._api_base != DEFAULT_BASE_URLS[LLMProvider.OPENAI]
-                    )
+                    or (self._api_base and self._api_base != DEFAULT_BASE_URLS[LLMProvider.OPENAI])
                 ):
                     kwargs["allowed_openai_params"] = ["reasoning_effort"]
         return kwargs
@@ -485,8 +487,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
                         status_code,
                         api_response=api_response,
                     )
-                    err.error_type = classified[0]  # type: ignore[attr-defined]
-                    raise err from None
+                    raise set_llm_error_type(err, classified[0]) from None
                 raise LLMError(
                     "API 错误", self.config.provider, status_code, api_response=api_response
                 ) from None

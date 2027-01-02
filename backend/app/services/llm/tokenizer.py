@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from tiktoken import Encoding
@@ -42,6 +42,7 @@ def _check_tiktoken_availability(log_result: bool = False) -> bool:
 
     try:
         import tiktoken
+
         tiktoken.get_encoding("cl100k_base")
         _tiktoken_available = True
         if log_result:
@@ -176,16 +177,20 @@ class TokenEstimator:
 
         # 估算公式
         tokens = (
-            ascii_chars / 4.0 +      # 英文约 4 字符/token
-            cjk_chars / 1.5 +        # 中文约 1.5 字符/token
-            other_chars / 2.0        # 其他约 2 字符/token
+            ascii_chars / 4.0  # 英文约 4 字符/token
+            + cjk_chars / 1.5  # 中文约 1.5 字符/token
+            + other_chars / 2.0  # 其他约 2 字符/token
         )
 
         # 至少返回 1
         return max(1, int(tokens + 0.5))
 
     @staticmethod
-    def estimate_messages_tokens(messages: list, model: str = "gpt-4", tools: list | None = None) -> int:
+    def estimate_messages_tokens(
+        messages: list[dict[str, Any]],
+        model: str = "gpt-4",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> int:
         """
         估算消息列表的 token 数量
 

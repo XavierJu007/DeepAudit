@@ -611,8 +611,12 @@ async def publish_pr_review(
     resolver: ResolverFn | None = None,
 ) -> dict[str, Any]:
     """Preview (dry_run=True) or publish PR/MR review comments and optional commit status."""
-    norm_provider = str(provider).strip().lower()
-    if norm_provider not in _DEFAULT_API_BASES:
+    norm_provider_str = str(provider).strip().lower()
+    if norm_provider_str == "github":
+        norm_provider: PRProvider = "github"
+    elif norm_provider_str == "gitlab":
+        norm_provider = "gitlab"
+    else:
         raise ValueError(f"Unsupported PR review provider: {provider!r}")
     if type(pr_number) is not int or pr_number <= 0:
         raise ValueError("pr_number must be a positive integer")
@@ -652,7 +656,7 @@ async def publish_pr_review(
 
     summary_md, requests = _build_requests(
         plan,
-        provider=norm_provider,  # type: ignore[arg-type]
+        provider=norm_provider,
         repo_parts=repo_parts,
         pr_number=pr_number,
         api_base=resolved_api_base,

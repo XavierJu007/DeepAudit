@@ -609,9 +609,11 @@ def delete_alert_channel(project_id: str, channel_id: str) -> bool:
 
 
 def _validate_meta_kind(kind: str) -> AutomationKind:
-    if kind not in ("webhooks", "schedules"):
-        raise ValueError(f"Unsupported automation metadata kind: {kind!r}")
-    return kind  # type: ignore[return-value]
+    if kind == "webhooks":
+        return "webhooks"
+    if kind == "schedules":
+        return "schedules"
+    raise ValueError(f"Unsupported automation metadata kind: {kind!r}")
 
 
 def get_automation_domain(

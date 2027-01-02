@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 from functools import lru_cache
-from typing import Optional
+from typing import Any, Optional
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
@@ -149,7 +149,7 @@ def _is_encrypted_with_primary(value: str) -> bool:
         return False
 
 
-def protect_embedding_key(other_config: dict) -> dict:
+def protect_embedding_key(other_config: dict[str, Any]) -> dict[str, Any]:
     """Encrypt or rotate the embedding credential onto the primary key."""
     embedding = other_config.get("embedding_config")
     if not isinstance(embedding, dict):
@@ -160,7 +160,7 @@ def protect_embedding_key(other_config: dict) -> dict:
     return {**other_config, "embedding_config": {**embedding, "api_key": reencrypt_value(key)}}
 
 
-def without_embedding_key(other_config: dict) -> dict:
+def without_embedding_key(other_config: dict[str, Any]) -> dict[str, Any]:
     embedding = other_config.get("embedding_config")
     if not isinstance(embedding, dict) or "api_key" not in embedding:
         return other_config
@@ -170,7 +170,7 @@ def without_embedding_key(other_config: dict) -> dict:
     }
 
 
-def protect_ssh_key(other_config: dict) -> dict:
+def protect_ssh_key(other_config: dict[str, Any]) -> dict[str, Any]:
     """Encrypt or rotate sshPrivateKey onto the primary key."""
     key = other_config.get("sshPrivateKey")
     if not isinstance(key, str) or not key or _is_encrypted_with_primary(key):
@@ -178,7 +178,7 @@ def protect_ssh_key(other_config: dict) -> dict:
     return {**other_config, "sshPrivateKey": reencrypt_value(key)}
 
 
-def without_ssh_key(other_config: dict) -> dict:
+def without_ssh_key(other_config: dict[str, Any]) -> dict[str, Any]:
     if "sshPrivateKey" not in other_config:
         return other_config
     return {k: v for k, v in other_config.items() if k != "sshPrivateKey"}
@@ -216,7 +216,9 @@ SENSITIVE_OTHER_FIELDS = [
 ]
 
 
-def encrypt_config(config: dict, sensitive_fields: list, *, accept_encrypted: bool = False) -> dict:
+def encrypt_config(
+    config: dict[str, Any], sensitive_fields: list[str], *, accept_encrypted: bool = False
+) -> dict[str, Any]:
     """加密配置中的敏感字段"""
     encrypted = config.copy()
     for field in sensitive_fields:
@@ -230,7 +232,7 @@ def encrypt_config(config: dict, sensitive_fields: list, *, accept_encrypted: bo
     return encrypted
 
 
-def decrypt_config(config: dict, sensitive_fields: list) -> dict:
+def decrypt_config(config: dict[str, Any], sensitive_fields: list[str]) -> dict[str, Any]:
     """解密配置中的敏感字段"""
     decrypted = config.copy()
     for field in sensitive_fields:

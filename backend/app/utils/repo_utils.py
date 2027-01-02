@@ -1,5 +1,6 @@
 import re
 from base64 import b64encode
+from typing import Any
 from urllib.parse import ParseResult, quote, unquote, urlparse
 
 from app.core.config import settings
@@ -25,12 +26,15 @@ def _validate_repo_segments(raw_parts: list[str], repo_type: str) -> list[str]:
     return validated
 
 
-def repository_token(provider: str, other_config: dict, *, is_superuser: bool) -> str | None:
+def repository_token(
+    provider: str, other_config: dict[str, Any], *, is_superuser: bool
+) -> str | None:
     if provider not in ("github", "gitlab", "gitea", "bitbucket", "gitblit"):
         return None
-    return other_config.get(f"{provider}Token") or (
+    token: str | None = other_config.get(f"{provider}Token") or (
         getattr(settings, f"{provider.upper()}_TOKEN") if is_superuser else None
     )
+    return token
 
 
 def trusted_repository_origin(url: str, repo_type: str) -> str:

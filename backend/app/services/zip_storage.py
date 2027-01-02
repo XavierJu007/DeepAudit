@@ -27,9 +27,12 @@ def get_zip_storage_path() -> Path:
 
 def is_valid_project_id(project_id: str) -> bool:
     """兼容旧项目 ID，但仅允许单个文件名组件。"""
-    return (isinstance(project_id, str) and bool(project_id.strip()) and
-            project_id not in (".", "..") and
-            not any(c in "/\\:" or ord(c) < 32 or ord(c) == 127 for c in project_id))
+    return (
+        isinstance(project_id, str)
+        and bool(project_id.strip())
+        and project_id not in (".", "..")
+        and not any(c in "/\\:" or ord(c) < 32 or ord(c) == 127 for c in project_id)
+    )
 
 
 def get_project_zip_path(project_id: str) -> Path:
@@ -44,7 +47,7 @@ def get_project_zip_meta_path(project_id: str) -> Path:
     return get_project_zip_path(project_id).with_suffix(".meta")
 
 
-def _read_metadata(path: Path) -> dict | None:
+def _read_metadata(path: Path) -> dict[str, Any] | None:
     if path.is_symlink() or not path.is_file():
         return None
     try:
@@ -86,7 +89,7 @@ def _save_project_zip_sync(
     file_path: str,
     original_filename: str,
     owner_id: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     target_path = get_project_zip_path(project_id)
     meta_path = get_project_zip_meta_path(project_id)
     if zip_id_aliases_existing_files(project_id):
@@ -120,7 +123,7 @@ async def save_project_zip(
     file_path: str,
     original_filename: str,
     owner_id: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """
     保存项目ZIP文件
 
@@ -153,13 +156,16 @@ async def open_project_zip(project_id: str, owner_id: str) -> AsyncIterator[Bina
     if path.is_symlink() or not path.is_file():
         raise FileNotFoundError("项目没有已存储的 ZIP 文件")
     with path.open("rb") as archive:
-        if (await get_project_zip_meta(project_id, owner_id) is None or
-                not os.path.samestat(os.fstat(archive.fileno()), path.stat(follow_symlinks=False))):
+        if await get_project_zip_meta(project_id, owner_id) is None or not os.path.samestat(
+            os.fstat(archive.fileno()), path.stat(follow_symlinks=False)
+        ):
             raise FileNotFoundError("项目没有已存储的 ZIP 文件")
         yield archive
 
 
-async def get_project_zip_meta(project_id: str, owner_id: str | None = None) -> dict | None:
+async def get_project_zip_meta(
+    project_id: str, owner_id: str | None = None
+) -> dict[str, Any] | None:
     """
     获取项目ZIP文件元数据
 
@@ -202,7 +208,9 @@ def stage_project_zip_deletions(project_ids: Iterable[str]) -> Iterator[None]:
                     if not path.is_file():
                         raise ValueError("无效的项目 ZIP 存储路径")
                 if staging is None:
-                    staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=path.parent)))
+                    staging = Path(
+                        cleanup.enter_context(tempfile.TemporaryDirectory(dir=path.parent))
+                    )
                 backup = staging / path.name
                 path.replace(backup)
                 rollback.callback(backup.replace, path)

@@ -143,11 +143,16 @@ def set_secure_file_permissions(file_path: str) -> None:
     if sys.platform == "win32":
         # Windows系统使用icacls命令设置权限
         try:
+            icacls_path = shutil.which("icacls")
+            if not icacls_path:
+                raise FileNotFoundError("icacls executable not found")
             # 移除所有继承的权限
-            subprocess.run(["icacls", file_path, "/inheritance:r"], capture_output=True, check=True)
+            subprocess.run(
+                [icacls_path, file_path, "/inheritance:r"], capture_output=True, check=True
+            )
             # 只给当前用户完全控制权限
             subprocess.run(
-                ["icacls", file_path, "/grant:r", f"{os.environ.get('USERNAME')}:(F)"],
+                [icacls_path, file_path, "/grant:r", f"{os.environ.get('USERNAME')}:(F)"],
                 capture_output=True,
                 check=True,
             )
@@ -429,9 +434,7 @@ def read_checkout_files(
     for root, dirs, names in os.walk(directory):
         relative_dir = Path(root).relative_to(directory)
         dirs[:] = [
-            d
-            for d in dirs
-            if not should_exclude((relative_dir / d).as_posix() + "/", patterns)
+            d for d in dirs if not should_exclude((relative_dir / d).as_posix() + "/", patterns)
         ]
         for name in names:
             if cancel_check and cancel_check():
