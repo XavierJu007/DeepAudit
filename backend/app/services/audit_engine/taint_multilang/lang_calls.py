@@ -30,6 +30,7 @@ from .sink_tables import (
     _RUBY_REQUEST_SOURCE_RE,
     _RUBY_SANITIZERS,
     _RUBY_SINKS,
+    _RUBY_SOURCE_BARE_NAMES,
     _RUBY_SOURCE_ROOTS,
     _RUBY_SQL_METHODS,
     _RUST_INLINE_FMT_VAR_RE,
@@ -476,14 +477,20 @@ class _LangCallEvalBase(_TaintAnalyzerBase):
                 label = "HttpUtility.HtmlEncode" if "HttpUtility" in recv_txt else "html_escape"
                 self._add_unique(self.sanitizers, label)
                 return set()
-        if bare == "Create" and receiver is not None and len(args) >= 2:
-            if "XmlReader" in _node_text(receiver):
+        if bare == "Create" and receiver is not None and "XmlReader" in _node_text(receiver):
+            if len(args) >= 2:
                 settings_key = _normalize_var_key(args[1], self.lang)
-                if settings_key and settings_key in self.xml_unsafe_resolver_vars:
+                inline_parse = args[
+                    1
+                ].type == "object_creation_expression" and "DtdProcessing.Parse" in _node_text(
+                    args[1]
+                )
+                if inline_parse or (settings_key and settings_key in self.xml_unsafe_resolver_vars):
                     xml_origins = self._eval_expr(args[0])
                     if xml_origins:
                         self._record_sink(line, "XmlReader.Create", xml_origins)
                     return xml_origins
+            return set()
         if bare in {"Load", "LoadXml"} and receiver is not None:
             recv_key = _normalize_var_key(receiver, self.lang)
             inline_unsafe = (
@@ -531,7 +538,7 @@ class _LangCallEvalBase(_TaintAnalyzerBase):
         return None
 
     def _ruby_sql_is_parameterized(self, args: list[Node]) -> bool:
-        if any(a.type == "pair" for a in args):
+        if args[0].type in {"pair", "hash"}:
             return True
         first = (
             args[0].named_children[0]
@@ -560,10 +567,11 @@ class _LangCallEvalBase(_TaintAnalyzerBase):
             bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
         eff_line = self._line(node) if line is None else line
 
-        if not args and receiver is None and bare in _RUBY_SOURCE_ROOTS:
-            return {bare}
-        if _RUBY_REQUEST_SOURCE_RE.search(callee):
-            return {callee}
+        if not args and bare in _RUBY_SOURCE_BARE_NAMES:
+            if receiver is None and bare in _RUBY_SOURCE_ROOTS:
+                return {bare}
+            if _RUBY_REQUEST_SOURCE_RE.search(callee):
+                return {callee}
 
         san_label = _RUBY_SANITIZERS.get(callee) or (
             _RUBY_SANITIZERS.get(bare) if bare in _RUBY_BARE_SANITIZERS else None
@@ -572,7 +580,13 @@ class _LangCallEvalBase(_TaintAnalyzerBase):
             self._add_unique(self.sanitizers, san_label)
             return set()
 
-        if bare in _RUBY_SQL_METHODS:
+        recv_low = _node_text(receiver).strip().lower() if receiver is not None else ""
+        is_db_execute = bare == "execute" and (
+            recv_low in {"connection", "conn", "db"}
+            or recv_low.endswith((".connection", ".conn", ".db"))
+            or "activerecord" in recv_low
+        )
+        if bare in _RUBY_SQL_METHODS or is_db_execute:
             if not args:
                 return set()
             if self._ruby_sql_is_parameterized(args):

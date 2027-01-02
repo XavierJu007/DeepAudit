@@ -286,6 +286,7 @@ _CSHARP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "HttpClient.PostAsync": ("ssrf", (0,)),
     "HttpClient.PutAsync": ("ssrf", (0,)),
     "HttpClient.DeleteAsync": ("ssrf", (0,)),
+    "HttpClient.SendAsync": ("ssrf", (0,)),
     "GetAsync": ("ssrf", (0,)),
     "WebClient.DownloadString": ("ssrf", (0,)),
     "WebClient.DownloadStringAsync": ("ssrf", (0,)),
@@ -293,6 +294,7 @@ _CSHARP_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "WebClient.OpenRead": ("ssrf", (0,)),
     "WebRequest.Create": ("ssrf", (0,)),
     "System.Net.WebRequest.Create": ("ssrf", (0,)),
+    "XmlReader.Create": ("xxe", (0,)),
     "Html.Raw": ("xss", (0,)),
     "HtmlString": ("xss", (0,)),
     "Microsoft.AspNetCore.Html.HtmlString": ("xss", (0,)),
@@ -306,7 +308,7 @@ _CS_HTTP_ATTR_RE = re.compile(r"\[(?:Http(?:Get|Post|Put|Delete|Patch))\b")
 _CS_PARAM_BIND_ATTR_RE = re.compile(r"\[From(?:Query|Body|Route|Header|Form)\b")
 _CS_TRYPARSE_RE = re.compile(r"\b(?:int|Int32|long|Int64|Guid)\.TryParse\s*\(")
 _CS_ATTR_STRIP_RE = re.compile(
-    r"\[[A-Za-z_]\w*(?:\s*\([^)]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^)]*\))?)*\]"
+    r"\[[A-Za-z_]\w*(?:\s*\([^)\[\]]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^)\[\]]*\))?)*\]"
 )
 _CS_SAFE_SANITIZERS = frozenset(
     {
@@ -461,7 +463,7 @@ _RUST_NUMERIC_TYPES = frozenset(
         "bool",
     }
 )
-_RUST_INLINE_FMT_VAR_RE = re.compile(r"(?<!\{)\{([A-Za-z_]\w*)(?::[^}]*)?\}(?!\})")
+_RUST_INLINE_FMT_VAR_RE = re.compile(r"(?<!\{)\{([A-Za-z_]\w*)(?::[^{}]*)?\}(?!\})")
 _RUST_ARRAY_ALLOWLIST_RE = re.compile(
     r"""\[[^\[\]"']*["'][^"'\[\]]+["'][^\[\]]*\]\.contains\s*\("""
 )
@@ -523,7 +525,6 @@ _RUBY_SINKS: dict[str, tuple[str, tuple[int, ...] | None]] = {
     "IO.read": ("path_io", (0,)),
     "IO.binread": ("path_io", (0,)),
     "send_file": ("path_io", (0,)),
-    "send_data": ("path_io", (0,)),
     "URI.open": ("ssrf", (0,)),
     "Net::HTTP.get": ("ssrf", (0,)),
     "Net::HTTP.get_response": ("ssrf", (0,)),
@@ -538,6 +539,18 @@ _RUBY_REQUEST_SOURCE_RE = re.compile(
     r"request\.(?:headers|params|query_parameters|request_parameters|raw_post|body|cookies|env))(?:\.|$)"
 )
 _RUBY_SOURCE_ROOTS = frozenset({"params", "cookies"})
+_RUBY_SOURCE_BARE_NAMES = frozenset(
+    {
+        "params",
+        "cookies",
+        "headers",
+        "query_parameters",
+        "request_parameters",
+        "raw_post",
+        "body",
+        "env",
+    }
+)
 _RUBY_SQL_METHODS = frozenset(
     {
         "where",
@@ -550,7 +563,6 @@ _RUBY_SQL_METHODS = frozenset(
         "pluck",
         "delete_all",
         "update_all",
-        "execute",
     }
 )
 _RUBY_SANITIZERS: dict[str, str] = {

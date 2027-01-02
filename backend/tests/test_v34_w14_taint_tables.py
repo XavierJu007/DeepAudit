@@ -207,9 +207,9 @@ def test_csharp_sources_sinks_positive_and_negative() -> None:
     assert any("PostAsync" in s for s in r_pos.sinks_reached)
     assert any("GetStringAsync" in s for s in r_pos.sinks_reached)
 
-    # Negative controls: safe sanitizers, StreamReader(Request.Body), non-HTTP DeleteAsync, default XmlDocument
+    # Negative controls: safe sanitizers, StreamReader(Request.Body), non-HTTP DeleteAsync, default XmlDocument, safe XmlReader
     neg_src = """
-    public async Task<string> SafeHandler(string rawHtml, string fileName, string id, string cacheKey)
+    public async Task<string> SafeHandler(string rawHtml, string fileName, string id, string cacheKey, Stream xmlStream)
     {
         var safeHtml = Html.Raw(HtmlEncoder.Default.Encode(rawHtml));
         var webSafe = Html.Raw(WebUtility.HtmlEncode(rawHtml));
@@ -219,17 +219,39 @@ def test_csharp_sources_sinks_positive_and_negative() -> None:
         _db.Users.FromSqlRaw("SELECT * FROM Users WHERE Id = {0}", id);
         var doc = new XmlDocument();
         doc.Load(safePath);
+        var safeSettings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit };
+        var reader = XmlReader.Create(xmlStream, safeSettings);
         using var sr = new StreamReader(Request.Body);
         await _cache.DeleteAsync(cacheKey);
         return safeHtml + webSafe + text + sr.ReadToEnd();
     }
     """
-    r_neg = analyze_function_taint("csharp", neg_src, ["rawHtml", "fileName", "id", "cacheKey"])
+    r_neg = analyze_function_taint(
+        "csharp", neg_src, ["rawHtml", "fileName", "id", "cacheKey", "xmlStream"]
+    )
     assert r_neg.tainted_params_to_sink == {}
     assert r_neg.sinks_reached == []
-    assert {"HtmlEncoder", "html_escape", "Path.GetFileName", "FromSqlInterpolated"}.issubset(
-        set(r_neg.sanitizers)
+    assert {
+        "HtmlEncoder",
+        "html_escape",
+        "Path.GetFileName",
+        "FromSqlInterpolated",
+        "DtdProcessing.Prohibit",
+    }.issubset(set(r_neg.sanitizers))
+
+    # Inline XmlReader.Create with DtdProcessing.Parse flags XXE
+    r_xr_inline = analyze_function_taint(
+        "csharp",
+        """
+        public void ParseInline(Stream body)
+        {
+            XmlReader.Create(body, new XmlReaderSettings { DtdProcessing = DtdProcessing.Parse });
+        }
+        """,
+        ["body"],
     )
+    assert "body" in r_xr_inline.tainted_params_to_sink
+    assert any("XmlReader.Create" in s for s in r_xr_inline.sinks_reached)
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +307,10 @@ def show
   YAML.safe_load(params[:cfg])
   User.where("id = ?", params[:id])
   User.where(id: params[:id])
+  User.where({ id: params[:id] })
   User.find_by_sql(["SELECT * FROM users WHERE id = ?", params[:id]])
+  my_service.execute(params[:id])
+  send_data(params[:csv])
   target.send(:to_s)
   target.public_send("name")
   system("git", "status", params[:branch])
@@ -303,6 +328,27 @@ end
         "parameterized_sql",
         "constant_argv",
     }.issubset(set(r_safe.sanitizers))
+
+    # Interpolated SQL followed by kwarg, DB connection.execute, and direct sink calls on request sources
+    edge_rb = """
+def edge
+  User.where("id = #{params[:id]}", limit: 1)
+  ActiveRecord::Base.connection.execute("SELECT * FROM users WHERE name = '" + params[:name] + "'")
+  params.html_safe
+  request.raw_post.html_safe
+  cookies.constantize
+end
+"""
+    r_edge = _RubyTestAnalyzer().run(edge_rb)
+    assert "params" in r_edge.tainted_params_to_sink
+    assert "request.raw_post" in r_edge.tainted_params_to_sink
+    assert "cookies" in r_edge.tainted_params_to_sink
+    assert "parameterized_sql" not in r_edge.sanitizers
+    edge_joined = "\n".join(r_edge.sinks_reached)
+    assert "User.where" in edge_joined
+    assert "ActiveRecord::Base.connection.execute" in edge_joined
+    assert "html_safe" in edge_joined
+    assert "constantize" in edge_joined
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +541,10 @@ def test_sink_table_reexports_and_interproc_mapping_parity() -> None:
     assert _canonical_sink_kind("FromSqlRaw", "csharp") == "sql_exec"
     assert _canonical_sink_kind("BinaryFormatter.Deserialize", "csharp") == "deser"
     assert _canonical_sink_kind("File.WriteAllText", "csharp") == "path_io"
+    assert _canonical_sink_kind("File.Create", "csharp") == "path_io"
+    assert _canonical_sink_kind("XmlReader.Create", "csharp") == "xxe"
     assert _canonical_sink_kind("HttpClient.PostAsync", "csharp") == "ssrf"
+    assert _canonical_sink_kind("HttpClient.SendAsync", "csharp") == "ssrf"
     assert _canonical_sink_kind("createNativeQuery", "kotlin") == "sql_exec"
     assert _canonical_sink_kind("ObjectInputStream", "kotlin") == "deser"
     assert _canonical_sink_kind("readObject", "kotlin") == "deser"
@@ -508,6 +557,7 @@ def test_sink_table_reexports_and_interproc_mapping_parity() -> None:
     assert sink_tables._RUBY_SINKS["Marshal.load"][0] == "deser"
     assert sink_tables._RUBY_SINKS["find_by_sql"][0] == "sql_exec"
     assert sink_tables._RUBY_SINKS["html_safe"][0] == "xss"
+    assert "send_data" not in sink_tables._RUBY_SINKS
 
 
 @pytest.mark.parametrize(
@@ -518,8 +568,10 @@ def test_sink_table_reexports_and_interproc_mapping_parity() -> None:
         (sink_tables._CS_PARAM_BIND_ATTR_RE, "[From" * 13000 + "X"),
         (sink_tables._CS_TRYPARSE_RE, "Int32.TryParse " * 4000),
         (sink_tables._CS_ATTR_STRIP_RE, "[a(x)," * 10000),
+        (sink_tables._CS_ATTR_STRIP_RE, "[a(" * 21845),
         (sink_tables._PHP_NAMED_PLACEHOLDER_RE, ":abc_" * 13000),
         (sink_tables._RUST_INLINE_FMT_VAR_RE, "{abc" * 16000),
+        (sink_tables._RUST_INLINE_FMT_VAR_RE, "{abc:" * 13107),
         (sink_tables._RUST_ARRAY_ALLOWLIST_RE, "[" + '"a",' * 16000),
         (sink_tables._RUST_ARRAY_ALLOWLIST_RE, "[ 'a' " * 10000),
         (sink_tables._RUST_ROUTE_ATTR_RE, "#[get" * 13000),
@@ -537,6 +589,15 @@ def test_regexes_linear_time_under_64kb_adversarial_inputs(
     pattern.search(adversarial)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 50.0, f"Regex {pattern.pattern!r} took {elapsed_ms:.2f}ms on 64KB input"
+
+
+def test_rust_e2e_64kb_format_adversarial_latency() -> None:
+    payload = "{abc:" * 13107
+    src = f'pub fn f(abc: &str) {{ let s = format!("{payload}"); let _ = sqlx::query(&s); }}'
+    t0 = time.perf_counter()
+    analyze_function_taint("rust", src, ["abc"])
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"E2E Rust 64KB format! took {elapsed_ms:.2f}ms"
 
 
 def test_zero_type_ignore_comments_in_owned_modules() -> None:
