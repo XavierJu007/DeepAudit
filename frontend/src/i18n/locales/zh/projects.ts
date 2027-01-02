@@ -90,6 +90,7 @@ export default {
   "other": "其他",
   "owner": "所有者",
   "pageIndicator": "第 {{page}} 页，共 {{totalPages}} 页",
+  "partialIssuesLoadWarning": "未能从 {{count}} 个任务加载问题，结果可能不完整。",
   "projectCreated": "项目创建成功",
   "projectCreationError": "创建项目失败: {{errorMessage}}",
   "projectDeletionError": "删除项目失败: {{errorMessage}}",

@@ -90,6 +90,7 @@ export default {
   "other": "Other",
   "owner": "Owner",
   "pageIndicator": "Page {{page}} of {{totalPages}}",
+  "partialIssuesLoadWarning": "Failed to load issues from {{count}} task(s). Results may be incomplete.",
   "projectCreated": "Project created",
   "projectCreationError": "Could not create project: {{errorMessage}}",
   "projectDeletionError": "Could not delete project: {{errorMessage}}",
