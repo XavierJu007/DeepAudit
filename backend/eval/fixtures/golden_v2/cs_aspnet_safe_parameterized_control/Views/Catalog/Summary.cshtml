@@ -1,0 +1,7 @@
+@using System.Text.Encodings.Web
+@model SafePortal.Services.ProductViewModel
+
+<section class="catalog-summary">
+    <h2>@HtmlEncoder.Default.Encode(Model.Name)</h2>
+    <p>@HtmlEncoder.Default.Encode(Model.EncodedSummary)</p>
+</section>

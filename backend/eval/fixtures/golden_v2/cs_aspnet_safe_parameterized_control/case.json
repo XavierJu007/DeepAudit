@@ -1,0 +1,14 @@
+{
+  "case_id": "cs_aspnet_safe_parameterized_control",
+  "kind": "negative_control",
+  "language": "csharp",
+  "framework": "aspnetcore",
+  "category": "negative_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "Controllers/CatalogController.cs::CatalogController.Search",
+  "sink_hint": "Services/CatalogService.cs::CatalogService.SearchCatalogAsync",
+  "description": "Hardened ASP.NET Core controller and service enforcing [Authorize], EF Core FromSqlInterpolated parameterization, HtmlEncoder.Default.Encode output encoding, and System.Text.Json DTO deserialization."
+}

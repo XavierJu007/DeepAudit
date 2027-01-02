@@ -1,0 +1,14 @@
+{
+  "case_id": "cs_mediatr_binaryformatter_rce",
+  "kind": "true_positive",
+  "language": "csharp",
+  "framework": "aspnetcore",
+  "category": "deserialization",
+  "expected_cwes": ["CWE-502"],
+  "expected_rule_prefixes": ["ast-csharp-", "sem-csharp-", "v34-dotnet-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "Controllers/ImportController.cs::ImportController.RestoreArchive",
+  "sink_hint": "Services/LegacyStateDecoder.cs::LegacyStateDecoder.DecodePayload",
+  "description": "ASP.NET Core controller dispatches ImportArchiveCommand via MediatR ISender.Send to ImportArchiveHandler, which invokes BinaryFormatter.Deserialize on untrusted input (CWE-502)."
+}

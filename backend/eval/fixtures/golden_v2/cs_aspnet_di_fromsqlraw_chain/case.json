@@ -1,0 +1,14 @@
+{
+  "case_id": "cs_aspnet_di_fromsqlraw_chain",
+  "kind": "true_positive",
+  "language": "csharp",
+  "framework": "aspnetcore",
+  "category": "sql_injection",
+  "expected_cwes": ["CWE-89"],
+  "expected_rule_prefixes": ["ast-csharp-", "sem-csharp-", "v34-dotnet-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 3,
+  "entrypoint_hint": "Controllers/OrdersController.cs::OrdersController.SearchByCustomer",
+  "sink_hint": "Services/SqlQueryExecutor.cs::SqlQueryExecutor.ExecuteCustomerOrderSearchAsync",
+  "description": "Authenticated ASP.NET Core controller forwards customerEmail across three DI interface/implementation hops into EF Core FromSqlRaw with interpolated dynamic SQL (CWE-89)."
+}

@@ -1,0 +1,12 @@
+@model IEnumerable<CommunityPortal.Services.FeedbackEntry>
+
+<section class="feedback-board">
+    <h2>Community Feedback</h2>
+    @foreach (var item in Model)
+    {
+        <article class="feedback-item">
+            <h4>@item.AuthorName</h4>
+            <div class="feedback-body">@Html.Raw(item.MessageHtml)</div>
+        </article>
+    }
+</section>

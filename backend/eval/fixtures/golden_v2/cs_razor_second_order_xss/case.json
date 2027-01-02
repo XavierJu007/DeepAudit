@@ -1,0 +1,14 @@
+{
+  "case_id": "cs_razor_second_order_xss",
+  "kind": "true_positive",
+  "language": "csharp",
+  "framework": "aspnetcore",
+  "category": "xss",
+  "expected_cwes": ["CWE-79"],
+  "expected_rule_prefixes": ["sem-csharp-", "v34-dotnet-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "Controllers/FeedbackController.cs::FeedbackController.Submit",
+  "sink_hint": "Views/Feedback/Index.cshtml::Html.Raw",
+  "description": "FeedbackController persists user-controlled messageHtml via EF Core DbSet.Add and SaveChangesAsync, and a separate Razor view renders it unencoded through @Html.Raw (second-order CWE-79)."
+}
