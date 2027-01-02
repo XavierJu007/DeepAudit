@@ -446,6 +446,23 @@ async def _read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
     return opcode, data
 
 
+async def _close_ws_writer(
+    writer: asyncio.StreamWriter,
+    *,
+    send_close: bool = False,
+    timeout_s: float = 0.5,
+) -> None:
+    try:
+        if send_close:
+            with suppress(Exception):
+                writer.write(_build_ws_frame(b"", opcode=0x8))
+                await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+    finally:
+        writer.close()
+    with suppress(Exception):
+        await asyncio.wait_for(writer.wait_closed(), timeout=timeout_s)
+
+
 async def _ws_handshake(
     scheme: str,
     host: str,
@@ -459,42 +476,44 @@ async def _ws_handshake(
         asyncio.open_connection(host, port, ssl=ssl_ctx),
         timeout=timeout_s,
     )
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    expected_accept = base64.b64encode(
-        hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
-    ).decode("ascii")
-    host_hdr = f"{host}:{port}" if port not in {80, 443} else host
-    req_lines = [
-        f"GET {path} HTTP/1.1",
-        f"Host: {host_hdr}",
-        "Upgrade: websocket",
-        "Connection: Upgrade",
-        f"Sec-WebSocket-Key: {key}",
-        "Sec-WebSocket-Version: 13",
-    ]
-    if origin is not None:
-        clean_origin = origin.replace("\r", "").replace("\n", "")
-        req_lines.append(f"Origin: {clean_origin}")
-    req_lines.extend(["", ""])
-    writer.write("\r\n".join(req_lines).encode("latin-1"))
-    await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        host_hdr = f"{host}:{port}" if port not in {80, 443} else host
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_hdr}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if origin is not None:
+            clean_origin = origin.replace("\r", "").replace("\n", "")
+            req_lines.append(f"Origin: {clean_origin}")
+        req_lines.extend(["", ""])
+        writer.write("\r\n".join(req_lines).encode("latin-1"))
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
 
-    raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
-    lines = raw_hdr.decode("latin-1", errors="replace").split("\r\n")
-    status_parts = lines[0].split(" ", 2)
-    status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
-    headers: dict[str, str] = {}
-    for line in lines[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
+        raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
+        lines = raw_hdr.decode("latin-1", errors="replace").split("\r\n")
+        status_parts = lines[0].split(" ", 2)
+        status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
 
-    if status_code == 101 and headers.get("sec-websocket-accept") == expected_accept:
-        return status_code, headers, reader, writer
+        if status_code == 101 and headers.get("sec-websocket-accept") == expected_accept:
+            return status_code, headers, reader, writer
+    except BaseException:
+        await _close_ws_writer(writer)
+        raise
 
-    writer.close()
-    with suppress(Exception):
-        await writer.wait_closed()
+    await _close_ws_writer(writer)
     return status_code, headers, None, None
 
 
@@ -544,12 +563,7 @@ async def probe_websocket_live(
                 if probe_message is not None:
                     await _test_ws_message(reader, writer, probe_message, verdict, timeout_s)
             finally:
-                with suppress(Exception):
-                    writer.write(_build_ws_frame(b"", opcode=0x8))
-                    await writer.drain()
-                writer.close()
-                with suppress(Exception):
-                    await writer.wait_closed()
+                await _close_ws_writer(writer, send_close=True, timeout_s=min(timeout_s, 1.0))
 
         # 2) Optional allowed/default Origin handshake + message probe
         if allowed_origin or (probe_message is not None and not verdict["unauth_message_accepted"]):
@@ -564,12 +578,7 @@ async def probe_websocket_live(
                         if probe_message is not None and not verdict["unauth_message_accepted"]:
                             await _test_ws_message(r2, w2, probe_message, verdict, timeout_s)
                     finally:
-                        with suppress(Exception):
-                            w2.write(_build_ws_frame(b"", opcode=0x8))
-                            await w2.drain()
-                        w2.close()
-                        with suppress(Exception):
-                            await w2.wait_closed()
+                        await _close_ws_writer(w2, send_close=True, timeout_s=min(timeout_s, 1.0))
     except Exception as exc:
         verdict["error"] = redact_secrets(f"{type(exc).__name__}: {exc}")[:240]
     return verdict

@@ -139,7 +139,8 @@ _DEFENSE_FLAG_TOKENS = (
 )
 
 _AUTH_MW_RE = re.compile(
-    r"(?:auth|jwt|oauth|session|login|verify|guard|perm|rbac|acl|protect|credential|token|basic)",
+    r"(?:auth|jwt|oauth|session[-_]?auth|require[-_]?session|check[-_]?session|"
+    r"login|verify|guard|perm|rbac|acl|protect|credential|token|basic)",
     re.IGNORECASE,
 )
 _SHIRO_AUTH_TOKENS = frozenset(
@@ -1419,7 +1420,39 @@ def _parse_go_file(
         frameworks.add("net/http")
 
     if fw is not None:
+        root_vars = set(
+            re.findall(r"\b(\w+)\s*:?=\s*(?:gin\.(?:New|Default)|echo\.New)\s*\(", cleaned)
+        )
+        root_vars.update(re.findall(r"\b(\w+)\s+\*(?:gin\.Engine|echo\.Echo)\b", cleaned))
+        group_params = set(
+            re.findall(r"\b(\w+)\s+\*(?:gin\.RouterGroup|echo\.Group)\b", cleaned)
+        )
+        group_decls = re.findall(
+            r'\b(\w+)\s*:?=\s*(\w+)\.Group\s*\(\s*"([^"]*)"', cleaned
+        )
+        group_prefixes: dict[str, str] = {}
+        for _ in range(4):
+            changed = False
+            for var, parent, seg in group_decls:
+                base = group_prefixes.get(parent, "")
+                joined = f"{base.rstrip('/')}/{seg.lstrip('/')}" if base else seg
+                norm = _normalize_path(joined) if joined else "/"
+                if group_prefixes.get(var) != norm:
+                    group_prefixes[var] = norm
+                    changed = True
+            if not changed:
+                break
+
         for offset, raw_args in _iter_balanced_call_args(cleaned, _GO_USE_CALL_RE):
+            dot_idx = cleaned.find(".", offset)
+            recv = cleaned[offset:dot_idx].strip() if dot_idx > offset else ""
+            pattern: str | None = "/**"
+            if recv in group_prefixes:
+                pfx = group_prefixes[recv]
+                pattern = f"{pfx.rstrip('/')}/**" if pfx != "/" else "/**"
+            elif recv in group_params or (root_vars and recv not in root_vars):
+                pattern = None
+
             search_pos = cleaned.find("(", offset)
             if search_pos >= 0:
                 search_pos += 1
@@ -1432,16 +1465,17 @@ def _parse_go_file(
                     search_pos = mw_pos + len(mw)
                 else:
                     line_no = _line_of_offset(cleaned, offset)
-                table.filter_rules.append(
-                    FilterRule(
-                        pattern="/**",
-                        expression=mw,
-                        auth_required=bool(_AUTH_MW_RE.search(mw)),
-                        file_path=rel_path,
-                        line_start=line_no,
-                        framework=fw,
+                if pattern is not None:
+                    table.filter_rules.append(
+                        FilterRule(
+                            pattern=pattern,
+                            expression=mw,
+                            auth_required=bool(_AUTH_MW_RE.search(mw)),
+                            file_path=rel_path,
+                            line_start=line_no,
+                            framework=fw,
+                        )
                     )
-                )
                 if fw == "echo":
                     if _GO_ECHO_CORS_DEFAULT_RE.search(mw):
                         _record_permissive_cors(
@@ -1649,7 +1683,24 @@ def _parse_js_ts_file(
 
     if is_express:
         frameworks.add("express")
+        express_apps = set(
+            re.findall(
+                r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*express\s*\(\s*\)", cleaned
+            )
+        )
+        express_routers = set(
+            re.findall(
+                r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:express\s*\.\s*)?Router\s*\(",
+                cleaned,
+            )
+        )
+        has_router_ctor = bool(re.search(r"\b(?:express\s*\.\s*)?Router\s*\(", cleaned))
         for offset, arg_str in _iter_balanced_call_args(cleaned, _JS_USE_CALL_RE):
+            dot_idx = cleaned.find(".", offset)
+            recv = cleaned[offset:dot_idx].strip() if dot_idx > offset else ""
+            is_subrouter = recv in express_routers or (
+                recv == "router" and has_router_ctor and recv not in express_apps
+            )
             line_no = _line_of_offset(cleaned, offset)
             pattern = "/**"
             expr = arg_str
@@ -1659,16 +1710,17 @@ def _parse_js_ts_file(
                 expr = path_m.group(2).strip()
             short_expr = re.sub(r"\s+", " ", expr)[:120]
             auth_req = bool(_AUTH_MW_RE.search(short_expr))
-            table.filter_rules.append(
-                FilterRule(
-                    pattern=pattern,
-                    expression=short_expr,
-                    auth_required=auth_req,
-                    file_path=rel_path,
-                    line_start=line_no,
-                    framework="express",
+            if not (is_subrouter and pattern == "/**"):
+                table.filter_rules.append(
+                    FilterRule(
+                        pattern=pattern,
+                        expression=short_expr,
+                        auth_required=auth_req,
+                        file_path=rel_path,
+                        line_start=line_no,
+                        framework="express",
+                    )
                 )
-            )
             lower_expr = short_expr.lower()
             for token, flag_name in (
                 ("helmet", "express.helmet"),
@@ -2003,7 +2055,9 @@ def _is_scope_relevant(
     generic = {"spring", "datasource", "server", "config", "default", "auth", "user", "login"}
     specific = [t for t in tokens if t not in generic]
     if not specific:
-        return True
+        if "datasource" in tokens:
+            return any(kw in claim_lower for kw in ("datasource", "jdbc", "database"))
+        return False
     return any(tok in claim_lower for tok in specific)
 
 

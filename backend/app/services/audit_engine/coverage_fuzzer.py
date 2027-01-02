@@ -97,6 +97,7 @@ _CHAR_PTR_RE = re.compile(
 
 _PYTHON_GRAMMAR_WORKER = r"""
 import ast
+import inspect
 import io
 import json
 import posixpath
@@ -576,6 +577,47 @@ def main():
         )
         return 0
 
+    if (
+        inspect.iscoroutinefunction(target)
+        or inspect.isasyncgenfunction(target)
+        or inspect.isgeneratorfunction(target)
+    ):
+        _emit(
+            {
+                "triggered": False,
+                "sanitizer": None,
+                "error_type": None,
+                "crash_input_hex": None,
+                "crash_input_preview": None,
+                "minimized_len": None,
+                "executions": 0,
+                "coverage_edges": 0,
+                "crash_frames": [],
+                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                "error": "incompatible_signature:async_or_generator",
+            }
+        )
+        return 0
+    try:
+        inspect.signature(target).bind("")
+    except (ValueError, TypeError) as exc:
+        _emit(
+            {
+                "triggered": False,
+                "sanitizer": None,
+                "error_type": None,
+                "crash_input_hex": None,
+                "crash_input_preview": None,
+                "minimized_len": None,
+                "executions": 0,
+                "coverage_edges": 0,
+                "crash_frames": [],
+                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                "error": f"incompatible_signature:{type(exc).__name__}:{str(exc)[:200]}",
+            }
+        )
+        return 0
+
     corpus = _build_corpus(sink_kind, max_iters)
     covered_lines = set()
 
@@ -727,6 +769,15 @@ class FuzzProofResult:
         }
 
 
+_MUT_PTR_CAST_BY_KIND: dict[str, str] = {
+    "mut_uint8_len": "",
+    "mut_uchar_len": "(unsigned char *)",
+    "mut_schar_len": "(signed char *)",
+    "mut_void_len": "(void *)",
+    "mut_char_len": "(char *)",
+}
+
+
 def _classify_c_signature(param_list: str) -> str | None:
     stripped = param_list.strip()
     if not stripped or stripped == "void":
@@ -738,8 +789,20 @@ def _classify_c_signature(param_list: str) -> str | None:
             if first.startswith("const "):
                 if re.match(r"^const\s+(?:uint8_t|unsigned\s+char)\s*\*", first):
                     return "const_bytes_len"
+                if re.match(r"^const\s+signed\s+char\s*\*", first):
+                    return "const_schar_len"
+                if re.match(r"^const\s+void\s*\*", first):
+                    return "const_void_len"
                 return "const_char_len"
-            return "mut_bytes_len"
+            if re.match(r"^uint8_t\s*\*", first):
+                return "mut_uint8_len"
+            if re.match(r"^unsigned\s+char\s*\*", first):
+                return "mut_uchar_len"
+            if re.match(r"^signed\s+char\s*\*", first):
+                return "mut_schar_len"
+            if re.match(r"^void\s*\*", first):
+                return "mut_void_len"
+            return "mut_char_len"
     if len(parts) == 3:
         first, second, third = parts
         if (
@@ -788,14 +851,19 @@ def synthesize_c_libfuzzer_harness(
 
     if matched_kind == "const_bytes_len":
         body = f"    {matched_name}(data, size);\n    return 0;"
+    elif matched_kind == "const_schar_len":
+        body = f"    {matched_name}((const signed char *)data, size);\n    return 0;"
+    elif matched_kind == "const_void_len":
+        body = f"    {matched_name}((const void *)data, size);\n    return 0;"
     elif matched_kind == "const_char_len":
         body = f"    {matched_name}((const char *)data, size);\n    return 0;"
-    elif matched_kind == "mut_bytes_len":
+    elif matched_kind in _MUT_PTR_CAST_BY_KIND:
+        cast = _MUT_PTR_CAST_BY_KIND[matched_kind]
         body = (
             "    uint8_t *buf = (uint8_t *)malloc(size > 0 ? size : 1);\n"
             "    if (!buf) return 0;\n"
             "    if (size > 0) memcpy(buf, data, size);\n"
-            f"    {matched_name}((char *)buf, size);\n"
+            f"    {matched_name}({cast}buf, size);\n"
             "    free(buf);\n"
             "    return 0;"
         )

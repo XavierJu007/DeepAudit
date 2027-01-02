@@ -388,6 +388,7 @@ class ExternalStagingHttpTransport:
         )
         started = time.monotonic()
         try:
+            client.cookies.clear()
             async with client.stream(norm_method, connect_url, **req_kwargs) as resp:
                 chunks: list[bytes] = []
                 total = 0
@@ -417,6 +418,7 @@ class ExternalStagingHttpTransport:
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
         finally:
+            client.cookies.clear()
             if owns_client:
                 await client.aclose()
 
@@ -672,6 +674,7 @@ def _merge_chain_state_into_request(
     params: dict[str, Any] | None,
     body: Any,
     cookies: dict[str, str] | None,
+    include_auth: bool = True,
 ) -> tuple[str, dict[str, str] | None, dict[str, Any] | None, Any, dict[str, str] | None]:
     vals = chain_state.get("values") or {}
     sub_path = _substitute_chain_state(path, vals)
@@ -680,7 +683,7 @@ def _merge_chain_state_into_request(
     sub_headers = _substitute_chain_state(dict(headers or {}), vals)
     sub_cookies = _substitute_chain_state(dict(cookies or {}), vals)
 
-    merged_headers: dict[str, str] = dict(chain_state.get("headers") or {})
+    merged_headers: dict[str, str] = dict(chain_state.get("headers") or {}) if include_auth else {}
     if sub_headers:
         existing_lower = {k.lower(): k for k in merged_headers}
         for k, v in sub_headers.items():
@@ -689,7 +692,7 @@ def _merge_chain_state_into_request(
                 merged_headers.pop(prior_key, None)
             merged_headers[k] = str(v)
 
-    merged_cookies: dict[str, str] = dict(chain_state.get("cookies") or {})
+    merged_cookies: dict[str, str] = dict(chain_state.get("cookies") or {}) if include_auth else {}
     if sub_cookies:
         for k, v in sub_cookies.items():
             merged_cookies[str(k)] = str(v)
@@ -878,19 +881,25 @@ class _ChainStateTransport:
         *,
         extract_spec: Mapping[str, str] | None = None,
         extract_regex: Mapping[str, str] | None = None,
+        allow_chain_auth: bool = True,
+        step_role: str | None = None,
+        has_sessions: bool = False,
     ) -> None:
         self._inner = inner
         self._chain_state = chain_state
         self._extra_secrets = extra_secrets
         self._extract_spec = extract_spec
         self._extract_regex = extract_regex
+        self._allow_chain_auth = allow_chain_auth
+        self._step_role = step_role
+        self._has_sessions = has_sessions
         self.extracted_keys: list[str] = []
 
     @property
     def base_url(self) -> str:
         return str(getattr(self._inner, "base_url", "") or "")
 
-    async def probe_http(
+    async def _probe_http_impl(
         self,
         method: str,
         path: str,
@@ -899,6 +908,9 @@ class _ChainStateTransport:
         body: Any = None,
         cookies: dict[str, str] | None = None,
         timeout: float = 10.0,
+        *,
+        include_auth: bool,
+        update_auth: bool = True,
     ) -> dict[str, Any]:
         sub_path, m_headers, sub_params, sub_body, m_cookies = _merge_chain_state_into_request(
             self._chain_state,
@@ -907,6 +919,7 @@ class _ChainStateTransport:
             params=params,
             body=body,
             cookies=cookies,
+            include_auth=include_auth,
         )
         resp = await _br_attr("_dispatch_chain_http", _dispatch_chain_http)(
             self._inner,
@@ -919,8 +932,13 @@ class _ChainStateTransport:
             timeout=timeout,
         )
         if int(resp.get("status_code") or 0) > 0 and not resp.get("error"):
+            target_state = (
+                self._chain_state
+                if update_auth
+                else {"cookies": {}, "headers": {}, "values": self._chain_state["values"]}
+            )
             keys = _update_chain_state(
-                self._chain_state,
+                target_state,
                 resp,
                 self._extra_secrets,
                 extract_spec=self._extract_spec,
@@ -928,4 +946,58 @@ class _ChainStateTransport:
             )
             self.extracted_keys = sorted(set(self.extracted_keys) | set(keys))
         return resp
+
+    async def probe_http_with_role(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+        *,
+        effective_role: str | None = None,
+    ) -> dict[str, Any]:
+        role_changed = (
+            effective_role is not None
+            and self._has_sessions
+            and effective_role != self._step_role
+        )
+        include_auth = (
+            self._allow_chain_auth and effective_role != "unauth" and not role_changed
+        )
+        update_auth = effective_role != "unauth" and not role_changed
+        return await self._probe_http_impl(
+            method=method,
+            path=path,
+            headers=headers,
+            params=params,
+            body=body,
+            cookies=cookies,
+            timeout=timeout,
+            include_auth=include_auth,
+            update_auth=update_auth,
+        )
+
+    async def probe_http(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        cookies: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        return await self._probe_http_impl(
+            method=method,
+            path=path,
+            headers=headers,
+            params=params,
+            body=body,
+            cookies=cookies,
+            timeout=timeout,
+            include_auth=self._allow_chain_auth,
+        )
 

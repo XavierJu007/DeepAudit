@@ -232,6 +232,7 @@ async def run_composite_chain_live_verification(
         return result
 
     available_roles = _resolve_session_roles(sessions)
+    last_role: str | None = None
 
     for idx, step in enumerate(raw_steps, 1):
         step_dict = dict(step) if isinstance(step, Mapping) else {}
@@ -406,6 +407,17 @@ async def run_composite_chain_live_verification(
         )
         step_role = explicit_role or _infer_suggested_role(finding, available_roles)
         vuln_type = str(_extract_attr(finding, "vulnerability_type", default="other"))
+        is_unauth_step = explicit_role == "unauth" or (explicit_role is None and step_role == "unauth")
+        is_role_switch = bool(
+            explicit_role
+            and explicit_role != "unauth"
+            and explicit_role != last_role
+            and (sessions is not None or last_role is not None)
+        )
+        if is_role_switch:
+            chain_state["cookies"].clear()
+            chain_state["headers"].clear()
+        allow_chain_auth = not is_unauth_step
 
         if llm_service is not None:
             proxy = _ChainStateTransport(
@@ -414,11 +426,18 @@ async def run_composite_chain_live_verification(
                 extra_secrets,
                 extract_spec=extract_spec,
                 extract_regex=extract_regex,
+                allow_chain_auth=allow_chain_auth,
+                step_role=step_role,
+                has_sessions=sessions is not None,
             )
             prior_keys = sorted(
-                set(chain_state["cookies"])
-                | set(chain_state["headers"])
-                | set(chain_state["values"])
+                set(chain_state["values"])
+                if not allow_chain_auth
+                else (
+                    set(chain_state["cookies"])
+                    | set(chain_state["headers"])
+                    | set(chain_state["values"])
+                )
             )
             notes = (
                 "Prior chain step state keys are attached automatically server-side and may also be "
@@ -471,47 +490,27 @@ async def run_composite_chain_live_verification(
                     break
                 continue
 
-            if explicit_role == "unauth":
-                vals = chain_state["values"]
-                sub_path = _substitute_chain_state(parsed_req["path"], vals)
-                sub_params = _substitute_chain_state(parsed_req["params"], vals)
-                sub_body = _substitute_chain_state(parsed_req["body"], vals)
-                dispatch_headers = _substitute_chain_state(parsed_req["headers"], vals)
-                dispatch_cookies = _substitute_chain_state(parsed_req["cookies"], vals)
-            else:
-                sub_path, m_headers, sub_params, sub_body, m_cookies = (
-                    _merge_chain_state_into_request(
-                        chain_state,
-                        path=parsed_req["path"],
-                        headers=parsed_req["headers"],
-                        params=parsed_req["params"],
-                        body=parsed_req["body"],
-                        cookies=parsed_req["cookies"],
-                    )
+            sub_path, m_headers, sub_params, sub_body, m_cookies = (
+                _merge_chain_state_into_request(
+                    chain_state,
+                    path=parsed_req["path"],
+                    headers=parsed_req["headers"],
+                    params=parsed_req["params"],
+                    body=parsed_req["body"],
+                    cookies=parsed_req["cookies"],
+                    include_auth=allow_chain_auth,
                 )
-                if explicit_role and sessions is not None:
-                    # Explicit role switch overlays role credentials over prior-step auth cookies/headers,
-                    # while keeping explicit request-level overrides on top.
-                    role_headers, role_cookies = _apply_session_to_request(
-                        sessions, explicit_role, parsed_req["headers"], parsed_req["cookies"]
-                    )
-                    dispatch_headers = dict(m_headers or {})
-                    if role_headers:
-                        existing_lower = {k.lower(): k for k in dispatch_headers}
-                        for k, v in role_headers.items():
-                            prior_key = existing_lower.get(k.lower())
-                            if prior_key is not None and prior_key != k:
-                                dispatch_headers.pop(prior_key, None)
-                            dispatch_headers[k] = v
-                    dispatch_cookies = dict(m_cookies or {})
-                    if role_cookies:
-                        dispatch_cookies.update(role_cookies)
-                    dispatch_headers = dispatch_headers or None
-                    dispatch_cookies = dispatch_cookies or None
-                else:
-                    dispatch_headers, dispatch_cookies = _apply_session_to_request(
-                        sessions, step_role, m_headers, m_cookies
-                    )
+            )
+            if is_unauth_step:
+                dispatch_headers, dispatch_cookies = m_headers, m_cookies
+            elif explicit_role and sessions is not None:
+                dispatch_headers, dispatch_cookies = _apply_session_to_request(
+                    sessions, explicit_role, m_headers, m_cookies
+                )
+            else:
+                dispatch_headers, dispatch_cookies = _apply_session_to_request(
+                    sessions, step_role, m_headers, m_cookies
+                )
             resp = await _dispatch_chain_http(
                 transport,
                 method=parsed_req["method"],
@@ -586,6 +585,7 @@ async def run_composite_chain_live_verification(
 
         if verified:
             http_steps_verified += 1
+        last_role = explicit_role if explicit_role is not None else step_role
         propagated_keys.update(extracted_keys)
         redacted_transcript = [
             redact_transcript_entry(entry, extra_secrets=extra_secrets) for entry in transcript

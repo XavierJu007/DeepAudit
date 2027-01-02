@@ -76,6 +76,7 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "169.254.169.254",
         "169.254.170.2",
+        "100.100.100.200",
         "fd00:ec2::254",
         "metadata.google.internal",
         "metadata.goog",
@@ -402,7 +403,9 @@ def _check_ip_allowed(
         )
     if ip_obj.is_unspecified or ip_obj.is_multicast:
         raise ValueError(f"Staging URL targets forbidden non-routable address: {ip_text}")
-    if (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved) and not allow_private:
+    if (
+        not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved
+    ) and not allow_private:
         raise ValueError(
             f"Staging URL resolves to private/loopback address ({ip_text}); "
             "set allow_private_staging=True or SHADOWLENS_ALLOW_PRIVATE_STAGING=1 to permit"
@@ -947,18 +950,32 @@ def _redact_text_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 
+def _redact_cookie_header_value(key_lower: str, value: Any) -> Any:
+    is_set_cookie = key_lower == "set-cookie"
+    if is_set_cookie and isinstance(value, list):
+        return [_redact_cookie_string(str(item), is_set_cookie=True) for item in value]
+    return _redact_cookie_string(str(value), is_set_cookie=is_set_cookie)
+
+
+def _redact_body_text(body: str, extra_secrets: Sequence[str] = ()) -> str:
+    stripped = body.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(_redact_json_value(parsed, extra_secrets), ensure_ascii=False)
+        except ValueError:
+            pass
+    return _redact_text_secrets(body, extra_secrets)
+
+
 def _redact_mapping(mapping: dict[str, Any], extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in mapping.items():
         ks = str(k)
         kl = ks.lower()
-        if kl == "cookie":
-            out[ks] = _redact_cookie_string(str(v), is_set_cookie=False)
-        elif kl == "set-cookie":
-            if isinstance(v, list):
-                out[ks] = [_redact_cookie_string(str(item), is_set_cookie=True) for item in v]
-            else:
-                out[ks] = _redact_cookie_string(str(v), is_set_cookie=True)
+        if kl in {"cookie", "set-cookie"}:
+            out[ks] = _redact_cookie_header_value(kl, v)
         elif _SENSITIVE_KEY_RE.search(ks):
             if isinstance(v, list):
                 out[ks] = [redact_secret_value(str(item)) for item in v]
@@ -1041,20 +1058,7 @@ def redact_transcript_entry(
         if isinstance(body, (dict, list)):
             req["body"] = _redact_json_value(body, extra_secrets)
         elif isinstance(body, str):
-            stripped = body.strip()
-            if stripped.startswith(("{", "[")):
-                try:
-                    parsed = json.loads(stripped)
-                    if isinstance(parsed, (dict, list)):
-                        req["body"] = json.dumps(
-                            _redact_json_value(parsed, extra_secrets), ensure_ascii=False
-                        )
-                    else:
-                        req["body"] = _redact_text_secrets(body, extra_secrets)
-                except ValueError:
-                    req["body"] = _redact_text_secrets(body, extra_secrets)
-            else:
-                req["body"] = _redact_text_secrets(body, extra_secrets)
+            req["body"] = _redact_body_text(body, extra_secrets)
         if isinstance(req.get("path"), str):
             req["path"] = _redact_text_secrets(req["path"], extra_secrets)
 
@@ -1065,7 +1069,7 @@ def redact_transcript_entry(
             _redact_cookie_string(str(c), is_set_cookie=True) for c in copied["set_cookies"]
         ]
     if isinstance(copied.get("body_preview"), str):
-        copied["body_preview"] = _redact_text_secrets(copied["body_preview"], extra_secrets)
+        copied["body_preview"] = _redact_body_text(copied["body_preview"], extra_secrets)
     if isinstance(copied.get("error"), str):
         copied["error"] = _redact_text_secrets(copied["error"], extra_secrets)
     if isinstance(copied.get("canary_hits"), list):

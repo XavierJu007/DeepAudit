@@ -295,13 +295,13 @@ class OastSession:
             client = self._ensure_client()
             net_name = self._ensure_isolated_network(client)
 
-            networking_config = client.api.create_networking_config(
-                {
-                    net_name: client.api.create_endpoint_config(
-                        aliases=[self.container_alias]
-                    )
-                }
-            )
+            # docker.models.containers._create_container_args requires top-level keys
+            # of networking_config to match `network` (EndpointConfig map, not EndpointsConfig).
+            networking_config = {
+                net_name: client.api.create_endpoint_config(
+                    aliases=[self.container_alias]
+                )
+            }
             container = client.containers.create(
                 self.image,
                 command=["sleep", "infinity"],

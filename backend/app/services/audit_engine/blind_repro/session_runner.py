@@ -29,6 +29,7 @@ from .config_and_redaction import (
     _extract_attr,
     _parse_json_object,
     _redact_canary_hits,
+    _redact_cookie_header_value,
     _redact_cookie_string,
     _redact_mapping,
     _redact_text_secrets,
@@ -1087,15 +1088,28 @@ async def _run_single_blind_attempt(
             dispatch_headers, dispatch_cookies = _apply_session_to_request(
                 sessions, effective_role, req_headers, req_cookies
             )
-            resp = await transport.probe_http(
-                method=method,
-                path=path,
-                headers=dispatch_headers,
-                params=req_params,
-                body=req_body,
-                cookies=dispatch_cookies,
-                timeout=10.0,
-            )
+            probe_with_role = getattr(transport, "probe_http_with_role", None)
+            if callable(probe_with_role):
+                resp = await probe_with_role(
+                    method=method,
+                    path=path,
+                    headers=dispatch_headers,
+                    params=req_params,
+                    body=req_body,
+                    cookies=dispatch_cookies,
+                    timeout=10.0,
+                    effective_role=effective_role,
+                )
+            else:
+                resp = await transport.probe_http(
+                    method=method,
+                    path=path,
+                    headers=dispatch_headers,
+                    params=req_params,
+                    body=req_body,
+                    cookies=dispatch_cookies,
+                    timeout=10.0,
+                )
             canary_reader = getattr(transport, "read_canary_hits", None)
             if canary_origin and callable(canary_reader):
                 try:
@@ -1159,6 +1173,15 @@ async def _run_single_blind_attempt(
         if effective_secrets:
             obs_body = _scrub_extra_secrets(obs_body, effective_secrets)
             obs_headers = _redact_mapping(obs_headers, effective_secrets)
+        elif obs_headers:
+            obs_headers = {
+                str(k): (
+                    _redact_cookie_header_value(str(k).lower(), v)
+                    if str(k).lower() in {"cookie", "set-cookie"}
+                    else v
+                )
+                for k, v in obs_headers.items()
+            }
         if obs_set_cookies:
             obs_set_cookies = [
                 _redact_cookie_string(str(c), is_set_cookie=True) for c in obs_set_cookies
@@ -1403,18 +1426,18 @@ async def run_blind_reproduction_for_finding(
     )
     safe_missing = [_redact_text_secrets(item, extra_secrets) for item in missing_info]
     safe_enriched_poc = (
-        _redact_text_secrets(enriched_fields["poc_script"], session_secrets)
-        if (session_secrets and isinstance(enriched_fields.get("poc_script"), str))
+        _redact_text_secrets(enriched_fields["poc_script"], extra_secrets)
+        if isinstance(enriched_fields.get("poc_script"), str)
         else enriched_fields.get("poc_script")
     )
     safe_enriched_steps = (
-        [_redact_text_secrets(s, session_secrets) for s in enriched_fields["reproduction_steps"]]
-        if (session_secrets and isinstance(enriched_fields.get("reproduction_steps"), list))
+        [_redact_text_secrets(s, extra_secrets) for s in enriched_fields["reproduction_steps"]]
+        if isinstance(enriched_fields.get("reproduction_steps"), list)
         else enriched_fields.get("reproduction_steps")
     )
     safe_enriched_expected = (
-        _redact_text_secrets(enriched_fields["expected_observation"], session_secrets)
-        if (session_secrets and isinstance(enriched_fields.get("expected_observation"), str))
+        _redact_text_secrets(enriched_fields["expected_observation"], extra_secrets)
+        if isinstance(enriched_fields.get("expected_observation"), str)
         else enriched_fields.get("expected_observation")
     )
     duration_ms = int((time.monotonic() - started) * 1000)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -144,6 +145,8 @@ _STRING_CANDIDATES: dict[str, tuple[str, ...]] = {
         "http://127.0.0.1/",
         "http://localhost/",
         "file:///etc/passwd",
+        "2130706433",
+        "localhost",
     ),
     "ssti": (
         "{{{{7*7}}}}",
@@ -176,7 +179,7 @@ _SINK_REQUIRED_TRIGGERS: dict[str, tuple[str, ...]] = {
     "xss": ("<", ">", ":", '"', "'"),
     "command_injection": (";", "&", "|", "$", "`", "\n", "\r", "\x00"),
     "open_redirect": ("/", "\\", "\r", "\n", ":"),
-    "ssrf": (".", ":", "/"),
+    "ssrf": (".", ":", "/", "0", "l"),
     "ssti": ("{", "}", "$", "#", "<", "%"),
     "regex_validation": ("\n", "\r", ";", "'", "<", ".", "/", "\x00"),
 }
@@ -354,6 +357,50 @@ class _ParsedRegex:
     strict_dollar: bool  # True for JS/Go without multiline, or PHP /D or \z/\Z
 
 
+def _split_top_level_alt_spans(pat: str, start: int, end: int) -> list[tuple[int, int]] | None:
+    """Return ``(start, end)`` slice spans when ``pat[start:end]`` has ungrouped top-level ``|``."""
+    splits: list[int] = []
+    depth = 0
+    in_class = False
+    first_in_class = False
+    i = start
+    while i < end:
+        ch = pat[i]
+        if ch == "\\":
+            i += 2
+            first_in_class = False
+            continue
+        if in_class:
+            if ch == "]" and not first_in_class:
+                in_class = False
+            first_in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            first_in_class = True
+            i += 1
+            if i < end and pat[i] == "^":
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            splits.append(i)
+        i += 1
+    if not splits:
+        return None
+    spans: list[tuple[int, int]] = []
+    cur = start
+    for idx in splits:
+        spans.append((cur, idx))
+        cur = idx + 1
+    spans.append((cur, end))
+    return spans
+
+
 class _RegexParser:
     def __init__(self, pattern: str, *, multiline: bool, ignorecase: bool, dotall: bool, strict_dollar: bool) -> None:
         if len(pattern) > _MAX_PATTERN_LEN:
@@ -374,6 +421,27 @@ class _RegexParser:
         if self.nodes > _MAX_RE_NODES:
             raise _UnsupportedConstraint("regex AST exceeds max node budget")
 
+    def _strip_branch_anchors(self, start: int, end: int) -> tuple[str, str, int, int]:
+        s_anchor = ""
+        if self.pat.startswith("\\A", start) and start + 2 <= end:
+            s_anchor = "A"
+            start += 2
+        elif start < end and self.pat[start] == "^":
+            s_anchor = "^"
+            start += 1
+
+        e_anchor = ""
+        if end - start >= 2 and self.pat.endswith("\\z", start, end) and not self._is_escaped(end - 2):
+            e_anchor = "z"
+            end -= 2
+        elif end - start >= 2 and self.pat.endswith("\\Z", start, end) and not self._is_escaped(end - 2):
+            e_anchor = "Z"
+            end -= 2
+        elif end > start and self.pat[end - 1] == "$" and not self._is_escaped(end - 1):
+            e_anchor = "$"
+            end -= 1
+        return s_anchor, e_anchor, start, end
+
     def parse(self) -> _ParsedRegex:
         while self.pat[self.pos : self.pos + 2] == "(?" and self.pos + 3 < self.n:
             end = self.pat.find(")", self.pos + 2)
@@ -391,25 +459,38 @@ class _RegexParser:
                 self.dotall = True
             self.pos = end + 1
 
-        if self.pat.startswith("\\A", self.pos):
-            self.start_anchor = "A"
-            self.pos += 2
-        elif self.pos < self.n and self.pat[self.pos] == "^":
-            self.start_anchor = "^"
-            self.pos += 1
+        alt_spans = _split_top_level_alt_spans(self.pat, self.pos, self.n)
+        if alt_spans is not None:
+            orig_n = self.n
+            branches: list[tuple[Any, ...]] = []
+            saw_strict_z = False
+            for b_start, b_end in alt_spans:
+                s_anc, e_anc, inner_start, inner_end = self._strip_branch_anchors(b_start, b_end)
+                if e_anc in {"z", "Z"}:
+                    saw_strict_z = True
+                self.pos = inner_start
+                self.n = inner_end
+                b_node = self._parse_seq(depth=0)
+                if self.pos != self.n:
+                    raise _UnsupportedConstraint("unexpected trailing token in regex")
+                self._bump()
+                branches.append(("anchored", s_anc, e_anc, b_node))
+            self.pos = orig_n
+            self.n = orig_n
+            self._bump()
+            return _ParsedRegex(
+                node=("alt", tuple(branches)),
+                start_anchor="",
+                end_anchor="",
+                multiline=self.multiline,
+                ignorecase=self.ignorecase,
+                dotall=self.dotall,
+                strict_dollar=self.strict_dollar or saw_strict_z,
+            )
 
-        end_anchor = ""
-        if self.pat.endswith("\\z") and not self._is_escaped(self.n - 2):
-            end_anchor = "z"
-            self.n -= 2
-        elif self.pat.endswith("\\Z") and not self._is_escaped(self.n - 2):
-            end_anchor = "Z"
-            self.n -= 2
-        elif self.n > self.pos and self.pat[self.n - 1] == "$" and not self._is_escaped(self.n - 1):
-            end_anchor = "$"
-            self.n -= 1
-        self.end_anchor = end_anchor
-
+        self.start_anchor, self.end_anchor, self.pos, self.n = self._strip_branch_anchors(
+            self.pos, self.n
+        )
         node = self._parse_alt(depth=0)
         if self.pos != self.n:
             raise _UnsupportedConstraint("unexpected trailing token in regex")
@@ -678,21 +759,39 @@ def _node_allows_char(node: tuple[Any, ...], ch: str, ignorecase: bool) -> bool:
         return any(_node_allows_char(branch, ch, ignorecase) for branch in node[1])
     if tag == "rep":
         return _node_allows_char(node[1], ch, ignorecase)
+    if tag == "anchored":
+        return _node_allows_char(node[3], ch, ignorecase)
     return True
+
+
+def _branch_is_strictly_anchored(
+    start_anchor: str,
+    end_anchor: str,
+    parsed: _ParsedRegex,
+    pred_kind: str,
+) -> bool:
+    if pred_kind == "regex_fullmatch":
+        return not parsed.multiline
+    if parsed.multiline:
+        return False
+    if start_anchor not in {"^", "A"} and pred_kind == "regex_search":
+        return False
+    if end_anchor in {"z", "Z"}:
+        return end_anchor == "z" or parsed.strict_dollar
+    if end_anchor == "$":
+        return parsed.strict_dollar
+    return False
 
 
 def _regex_is_strictly_anchored(parsed: _ParsedRegex, pred_kind: str) -> bool:
     if pred_kind == "regex_fullmatch":
         return not parsed.multiline
-    if parsed.multiline:
-        return False
-    if parsed.start_anchor not in {"^", "A"} and pred_kind == "regex_search":
-        return False
-    if parsed.end_anchor == "z" or parsed.end_anchor == "Z":
-        return parsed.end_anchor == "z" or parsed.strict_dollar
-    if parsed.end_anchor == "$":
-        return parsed.strict_dollar
-    return False
+    if parsed.node[0] == "alt" and parsed.node[1] and all(b[0] == "anchored" for b in parsed.node[1]):
+        return all(
+            _branch_is_strictly_anchored(b[1], b[2], parsed, pred_kind)
+            for b in parsed.node[1]
+        )
+    return _branch_is_strictly_anchored(parsed.start_anchor, parsed.end_anchor, parsed, pred_kind)
 
 
 def _matches_node_positions(node: tuple[Any, ...], text: str, pos: int, ignorecase: bool, steps: list[int]) -> set[int]:
@@ -751,20 +850,26 @@ def _matches_node_positions(node: tuple[Any, ...], text: str, pos: int, ignoreca
             if count >= lo:
                 accepted.update(cur)
         return accepted
+    if tag == "anchored":
+        return _matches_node_positions(node[3], text, pos, ignorecase, steps)
     return set()
 
 
-def _eval_parsed_regex(parsed: _ParsedRegex, pred_kind: str, text: str) -> bool:
-    steps = [0]
-    if pred_kind == "regex_fullmatch":
-        return len(text) in _matches_node_positions(parsed.node, text, 0, parsed.ignorecase, steps)
-
+def _eval_branch_regex(
+    node: tuple[Any, ...],
+    start_anchor: str,
+    end_anchor: str,
+    parsed: _ParsedRegex,
+    pred_kind: str,
+    text: str,
+    steps: list[int],
+) -> bool:
     start_positions: list[int]
     if pred_kind == "regex_match" and not parsed.multiline:
         start_positions = [0]
-    elif parsed.start_anchor == "A":
+    elif start_anchor == "A":
         start_positions = [0]
-    elif parsed.start_anchor == "^":
+    elif start_anchor == "^":
         if parsed.multiline:
             start_positions = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n"]
         else:
@@ -772,25 +877,56 @@ def _eval_parsed_regex(parsed: _ParsedRegex, pred_kind: str, text: str) -> bool:
     else:
         start_positions = list(range(len(text) + 1))
 
+    strict_dollar = parsed.strict_dollar or end_anchor in {"z", "Z"}
     for sp in start_positions:
-        ends = _matches_node_positions(parsed.node, text, sp, parsed.ignorecase, steps)
+        ends = _matches_node_positions(node, text, sp, parsed.ignorecase, steps)
         for ep in ends:
-            if not parsed.end_anchor:
+            if not end_anchor:
                 return True
-            if parsed.end_anchor == "z":
+            if end_anchor == "z":
                 if ep == len(text):
                     return True
-            elif parsed.end_anchor == "Z":
+            elif end_anchor == "Z":
                 if ep == len(text) or (ep == len(text) - 1 and text[ep] == "\n"):
                     return True
-            elif parsed.end_anchor == "$":
+            elif end_anchor == "$":
                 if ep == len(text):
                     return True
                 if parsed.multiline and text[ep] == "\n":
                     return True
-                if not parsed.strict_dollar and ep == len(text) - 1 and text[ep] == "\n":
+                if not strict_dollar and ep == len(text) - 1 and text[ep] == "\n":
                     return True
     return False
+
+
+def _eval_parsed_regex(parsed: _ParsedRegex, pred_kind: str, text: str) -> bool:
+    steps = [0]
+    if pred_kind == "regex_fullmatch":
+        return len(text) in _matches_node_positions(parsed.node, text, 0, parsed.ignorecase, steps)
+
+    if parsed.node[0] == "alt" and parsed.node[1] and any(b[0] == "anchored" for b in parsed.node[1]):
+        return any(
+            _eval_branch_regex(
+                b[3] if b[0] == "anchored" else b,
+                b[1] if b[0] == "anchored" else "",
+                b[2] if b[0] == "anchored" else "",
+                parsed,
+                pred_kind,
+                text,
+                steps,
+            )
+            for b in parsed.node[1]
+        )
+
+    return _eval_branch_regex(
+        parsed.node,
+        parsed.start_anchor,
+        parsed.end_anchor,
+        parsed,
+        pred_kind,
+        text,
+        steps,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -813,23 +949,27 @@ def _ast_const_int(node: ast.AST) -> int | None:
     return None
 
 
-def _ast_int_expr(node: ast.AST) -> dict[str, Any] | None:
+def _ast_int_expr(
+    node: ast.AST,
+    *,
+    resolve_var: Callable[[str], str] | None = None,
+) -> dict[str, Any] | None:
     const = _ast_const_int(node)
     if const is not None:
         return {"t": "const", "v": const}
     if isinstance(node, ast.Name):
-        return {"t": "var", "v": node.id}
+        return {"t": "var", "v": resolve_var(node.id) if resolve_var is not None else node.id}
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"int", "abs"} and len(node.args) == 1:
-        inner = _ast_int_expr(node.args[0])
+        inner = _ast_int_expr(node.args[0], resolve_var=resolve_var)
         if inner is not None:
             return inner if node.func.id == "int" else {"t": "abs", "a": inner}
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        inner = _ast_int_expr(node.operand)
+        inner = _ast_int_expr(node.operand, resolve_var=resolve_var)
         if inner is not None:
             return inner if isinstance(node.op, ast.UAdd) else {"t": "neg", "a": inner}
     if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OP_MAP:
-        left = _ast_int_expr(node.left)
-        right = _ast_int_expr(node.right)
+        left = _ast_int_expr(node.left, resolve_var=resolve_var)
+        right = _ast_int_expr(node.right, resolve_var=resolve_var)
         if left is not None and right is not None:
             return {"t": "bin", "op": _BIN_OP_MAP[type(node.op)], "l": left, "r": right}
     return None
@@ -907,6 +1047,20 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
         if name and name not in numeric_vars:
             numeric_vars.append(name)
 
+    ssa_ver: dict[str, int] = {}
+
+    def _ssa_read(name: str) -> str:
+        ver = ssa_ver.setdefault(name, 0)
+        return name if ver == 0 else f"{name}__ssa{ver}"
+
+    def _ssa_write(name: str) -> str:
+        if name in ssa_ver:
+            ssa_ver[name] += 1
+        else:
+            ssa_ver[name] = 0
+        ver = ssa_ver[name]
+        return name if ver == 0 else f"{name}__ssa{ver}"
+
     def _record_compiled_re(name: str, val: ast.AST) -> bool:
         if (
             isinstance(val, ast.Call)
@@ -932,13 +1086,20 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
     if var_name:
         primary_var = var_name
     elif target_fn is not None:
-        params = [a.arg for a in list(target_fn.args.posonlyargs) + list(target_fn.args.args) if a.arg not in {"self", "cls"}]
+        fn_args = (
+            list(target_fn.args.posonlyargs)
+            + list(target_fn.args.args)
+            + list(target_fn.args.kwonlyargs)
+        )
+        params = [a.arg for a in fn_args if a.arg not in {"self", "cls"}]
         primary_var = params[0] if params else "x"
-        for a in list(target_fn.args.posonlyargs) + list(target_fn.args.args):
-            if a.arg not in {"self", "cls"} and a.annotation is not None:
-                ann = ast.unparse(a.annotation).strip()
-                if ann in {"int", "float"}:
-                    _track_num(a.arg)
+        for a in fn_args:
+            if a.arg not in {"self", "cls"}:
+                ssa_ver.setdefault(a.arg, 0)
+                if a.annotation is not None:
+                    ann = ast.unparse(a.annotation).strip()
+                    if ann in {"int", "float"}:
+                        _track_num(a.arg)
     else:
         primary_var = _guess_var_from_ast(tree)
 
@@ -1115,8 +1276,8 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                     )
 
             # Integer/numeric comparison (e.g. amount > 0, price * qty <= 100)
-            lhs_expr = _ast_int_expr(left)
-            rhs_expr = _ast_int_expr(right)
+            lhs_expr = _ast_int_expr(left, resolve_var=_ssa_read)
+            rhs_expr = _ast_int_expr(right, resolve_var=_ssa_read)
             if lhs_expr is not None and rhs_expr is not None:
                 if lhs_expr["t"] == "var" and rhs_expr["t"] == "const":
                     _track_num(lhs_expr["v"])
@@ -1264,30 +1425,34 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                     and stmt.value.func.id == "int"
                     and len(stmt.value.args) == 1
                 ):
-                    src = stmt.value.args[0].id if isinstance(stmt.value.args[0], ast.Name) else primary_var
-                    _track_num(dest)
+                    raw_src = stmt.value.args[0].id if isinstance(stmt.value.args[0], ast.Name) else primary_var
+                    src = _ssa_read(raw_src)
+                    dest_ssa = _ssa_write(dest)
+                    _track_num(src)
+                    _track_num(dest_ssa)
                     transforms.append(
                         ConstraintPredicate(
                             pred_id=_next_id("int_cast"),
                             kind="int_cast",
-                            var=dest,
+                            var=dest_ssa,
                             value=src,
-                            raw=f"{dest} = int({src})",
+                            raw=f"{dest_ssa} = int({src})",
                         )
                     )
                     continue
-                num_expr = _ast_int_expr(stmt.value)
+                num_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
                 if num_expr is not None and num_expr["t"] != "var":
-                    _track_num(dest)
+                    dest_ssa = _ssa_write(dest)
+                    _track_num(dest_ssa)
                     for vn in _collect_expr_vars(num_expr):
                         _track_num(vn)
                     transforms.append(
                         ConstraintPredicate(
                             pred_id=_next_id("int_expr_assign"),
                             kind="int_expr_assign",
-                            var=dest,
+                            var=dest_ssa,
                             value=num_expr,
-                            raw=f"{dest} = {ast.unparse(stmt.value)}",
+                            raw=f"{dest_ssa} = {ast.unparse(stmt.value)}",
                         )
                     )
                     continue
@@ -1295,21 +1460,46 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
                 if isinstance(stmt.value, ast.Name):
                     continue
                 continue
+            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and type(stmt.op) in _BIN_OP_MAP:
+                rhs_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
+                if rhs_expr is not None:
+                    lhs_ssa = _ssa_read(stmt.target.id)
+                    num_expr = {
+                        "t": "bin",
+                        "op": _BIN_OP_MAP[type(stmt.op)],
+                        "l": {"t": "var", "v": lhs_ssa},
+                        "r": rhs_expr,
+                    }
+                    dest_ssa = _ssa_write(stmt.target.id)
+                    _track_num(dest_ssa)
+                    for vn in _collect_expr_vars(num_expr):
+                        _track_num(vn)
+                    transforms.append(
+                        ConstraintPredicate(
+                            pred_id=_next_id("int_expr_assign"),
+                            kind="int_expr_assign",
+                            var=dest_ssa,
+                            value=num_expr,
+                            raw=f"{dest_ssa} = {lhs_ssa} {_BIN_OP_MAP[type(stmt.op)]} {ast.unparse(stmt.value)}",
+                        )
+                    )
+                continue
             if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
                 dest = stmt.target.id
                 if not _extract_replace_chain(stmt.value, dest):
-                    num_expr = _ast_int_expr(stmt.value)
+                    num_expr = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
                     if num_expr is not None and num_expr["t"] != "var":
-                        _track_num(dest)
+                        dest_ssa = _ssa_write(dest)
+                        _track_num(dest_ssa)
                         for vn in _collect_expr_vars(num_expr):
                             _track_num(vn)
                         transforms.append(
                             ConstraintPredicate(
                                 pred_id=_next_id("int_expr_assign"),
                                 kind="int_expr_assign",
-                                var=dest,
+                                var=dest_ssa,
                                 value=num_expr,
-                                raw=f"{dest} = {ast.unparse(stmt.value)}",
+                                raw=f"{dest_ssa} = {ast.unparse(stmt.value)}",
                             )
                         )
                 continue
@@ -1362,7 +1552,7 @@ def _extract_python_constraints(code: str, *, var_name: str | None) -> PathConst
             if isinstance(stmt, ast.Return) and stmt.value is not None:
                 if _extract_replace_chain(stmt.value, "__auto__"):
                     continue
-                val_num = _ast_int_expr(stmt.value)
+                val_num = _ast_int_expr(stmt.value, resolve_var=_ssa_read)
                 if val_num is not None and val_num["t"] == "bin":
                     for vn in _collect_expr_vars(val_num):
                         _track_num(vn)
@@ -1519,7 +1709,12 @@ def _extract_multilang_constraints(code: str, *, language: str, var_name: str | 
     for m in _JS_REGEX_TEST_RE.finditer(code):
         pat, flags, v = m.group(1), m.group(2), m.group(3)
         _set_primary(v)
-        kind = "regex_fullmatch" if (pat.startswith("^") and pat.endswith("$") and "m" not in flags) else "regex_search"
+        has_top_alt = _split_top_level_alt_spans(pat, 0, len(pat)) is not None
+        kind = (
+            "regex_fullmatch"
+            if (pat.startswith("^") and pat.endswith("$") and "m" not in flags and not has_top_alt)
+            else "regex_search"
+        )
         predicates.append(ConstraintPredicate(_next_id(kind), kind, v, pat, flags=flags, raw=f"/{pat}/{flags}.test({v})"))
 
     for m in _JAVA_PATTERN_MATCHES_RE.finditer(code):
@@ -1534,34 +1729,82 @@ def _extract_multilang_constraints(code: str, *, language: str, var_name: str | 
     for m in _GO_REGEX_MATCH_RE.finditer(code):
         pat, v = m.group(1), m.group(2)
         _set_primary(v)
-        is_strict = (pat.startswith(("^", "\\A")) and pat.endswith(("$", "\\z")) and "(?m)" not in pat)
+        has_top_alt = _split_top_level_alt_spans(pat, 0, len(pat)) is not None
+        is_strict = (
+            pat.startswith(("^", "\\A"))
+            and pat.endswith(("$", "\\z"))
+            and "(?m)" not in pat
+            and not has_top_alt
+        )
         kind = "regex_fullmatch" if is_strict else "regex_search"
         predicates.append(ConstraintPredicate(_next_id(kind), kind, v, pat, raw=f"regexp.MatchString({pat!r}, {v})"))
 
     for m in _PHP_PREG_MATCH_RE.finditer(code):
         pat, flags, v = m.group(1), m.group(2), m.group(3)
         _set_primary(v)
-        is_strict = (pat.startswith("\\A") and pat.endswith("\\z")) or (
-            pat.startswith("^") and pat.endswith("$") and "D" in flags and "m" not in flags
-        )
+        has_top_alt = _split_top_level_alt_spans(pat, 0, len(pat)) is not None
+        is_strict = (
+            (pat.startswith("\\A") and pat.endswith("\\z"))
+            or (pat.startswith("^") and pat.endswith("$") and "D" in flags and "m" not in flags)
+        ) and not has_top_alt
         kind = "regex_fullmatch" if is_strict else "regex_search"
         predicates.append(ConstraintPredicate(_next_id(kind), kind, v, pat, flags=flags, raw=f"preg_match('/{pat}/{flags}', {v})"))
 
-    for m in _MULTILANG_INT_ASSIGN_RE.finditer(code):
-        dest, lhs, op, rhs = m.group(1), m.group(2), m.group(3), m.group(4)
-        rhs_expr: dict[str, Any] = {"t": "const", "v": int(rhs)} if rhs.isdigit() else {"t": "var", "v": rhs}
-        expr = {"t": "bin", "op": op, "l": {"t": "var", "v": lhs}, "r": rhs_expr}
-        for vn in (dest, lhs, *( [rhs] if not rhs.isdigit() else [] )):
-            if vn not in numeric_vars:
-                numeric_vars.append(vn)
-        transforms.append(ConstraintPredicate(_next_id("int_expr_assign"), "int_expr_assign", dest, expr, raw=f"{dest} = {lhs} {op} {rhs}"))
+    ssa_ver_ml: dict[str, int] = {}
 
-    for m in _MULTILANG_INT_CMP_RE.finditer(code):
-        v, op, num = m.group(1), m.group(2), int(m.group(3))
-        if v not in numeric_vars and (v in code and any(p.var == v for p in transforms if p.kind == "int_expr_assign") or not predicates):
-            if v not in numeric_vars:
-                numeric_vars.append(v)
-            predicates.append(ConstraintPredicate(_next_id("int_cmp"), "int_cmp", v, num, op=op, raw=f"{v} {op} {num}"))
+    def _ml_ssa_read(name: str) -> str:
+        ver = ssa_ver_ml.setdefault(name, 0)
+        return name if ver == 0 else f"{name}__ssa{ver}"
+
+    def _ml_ssa_write(name: str) -> str:
+        if name in ssa_ver_ml:
+            ssa_ver_ml[name] += 1
+        else:
+            ssa_ver_ml[name] = 0
+        ver = ssa_ver_ml[name]
+        return name if ver == 0 else f"{name}__ssa{ver}"
+
+    assign_matches = list(_MULTILANG_INT_ASSIGN_RE.finditer(code))
+    cmp_matches = list(_MULTILANG_INT_CMP_RE.finditer(code))
+    assigned_raw = {m.group(1) for m in assign_matches}
+    combined_num = sorted(
+        [*((m.start(), "assign", m) for m in assign_matches), *((m.start(), "cmp", m) for m in cmp_matches)],
+        key=lambda item: item[0],
+    )
+    for _, kind_tag, m in combined_num:
+        if kind_tag == "assign":
+            dest, lhs, op, rhs = m.group(1), m.group(2), m.group(3), m.group(4)
+            lhs_ssa = _ml_ssa_read(lhs)
+            rhs_expr: dict[str, Any] = (
+                {"t": "const", "v": int(rhs)}
+                if rhs.isdigit()
+                else {"t": "var", "v": _ml_ssa_read(rhs)}
+            )
+            dest_ssa = _ml_ssa_write(dest)
+            expr = {"t": "bin", "op": op, "l": {"t": "var", "v": lhs_ssa}, "r": rhs_expr}
+            for vn in (dest_ssa, lhs_ssa, *([rhs_expr["v"]] if not rhs.isdigit() else [])):
+                if vn not in numeric_vars:
+                    numeric_vars.append(vn)
+            transforms.append(
+                ConstraintPredicate(
+                    _next_id("int_expr_assign"),
+                    "int_expr_assign",
+                    dest_ssa,
+                    expr,
+                    raw=f"{dest_ssa} = {lhs_ssa} {op} {rhs}",
+                )
+            )
+        else:
+            v, op, num = m.group(1), m.group(2), int(m.group(3))
+            v_ssa = _ml_ssa_read(v)
+            if v in assigned_raw or not predicates:
+                if v_ssa not in numeric_vars:
+                    numeric_vars.append(v_ssa)
+                predicates.append(
+                    ConstraintPredicate(
+                        _next_id("int_cmp"), "int_cmp", v_ssa, num, op=op, raw=f"{v_ssa} {op} {num}"
+                    )
+                )
 
     has_str = any(p.kind != "int_cmp" for p in predicates) or any(t.kind.startswith("replace_") for t in transforms)
     has_int = bool(numeric_vars)
@@ -1887,37 +2130,41 @@ def _compile_regex_node_z3(z3: Any, node: tuple[Any, ...], ignorecase: bool) -> 
         if lo == 0 and hi == 1:
             return z3.Option(atom_re)
         return z3.Loop(atom_re, lo, hi)
+    if tag == "anchored":
+        return _compile_regex_node_z3(z3, node[3], ignorecase)
     raise _UnsupportedConstraint(f"unsupported regex node: {tag}")
 
 
-def _compile_regex_pred_z3(z3: Any, pred: ConstraintPredicate, language: str) -> Any:
-    parsed = _parse_regex_predicate(pred, language)
-    body = _compile_regex_node_z3(z3, parsed.node, parsed.ignorecase)
-    full_re = z3.Full(z3.ReSort(z3.StringSort()))
-    if pred.kind == "regex_fullmatch":
-        return body
-
-    # Leading prefix allowance.
-    if pred.kind == "regex_match" and not parsed.multiline:
+def _compile_anchored_branch_z3(
+    z3: Any,
+    node: tuple[Any, ...],
+    start_anchor: str,
+    end_anchor: str,
+    parsed: _ParsedRegex,
+    pred_kind: str,
+    full_re: Any,
+) -> Any:
+    body = _compile_regex_node_z3(z3, node, parsed.ignorecase)
+    if pred_kind == "regex_match" and not parsed.multiline:
         prefix = None
-    elif parsed.start_anchor == "A":
+    elif start_anchor == "A":
         prefix = None
-    elif parsed.start_anchor == "^":
+    elif start_anchor == "^":
         prefix = z3.Union(z3.Re(""), z3.Concat(full_re, z3.Re("\n"))) if parsed.multiline else None
     else:
         prefix = full_re
 
-    # Trailing suffix allowance matching language regex semantics.
-    if not parsed.end_anchor:
+    strict_dollar = parsed.strict_dollar or end_anchor in {"z", "Z"}
+    if not end_anchor:
         suffix = full_re
-    elif parsed.end_anchor == "z":
+    elif end_anchor == "z":
         suffix = None
-    elif parsed.end_anchor == "Z":
+    elif end_anchor == "Z":
         suffix = z3.Option(z3.Re("\n"))
-    elif parsed.end_anchor == "$":
+    elif end_anchor == "$":
         if parsed.multiline:
             suffix = z3.Union(z3.Re(""), z3.Concat(z3.Re("\n"), full_re))
-        elif not parsed.strict_dollar:
+        elif not strict_dollar:
             suffix = z3.Option(z3.Re("\n"))
         else:
             suffix = None
@@ -1926,6 +2173,38 @@ def _compile_regex_pred_z3(z3: Any, pred: ConstraintPredicate, language: str) ->
 
     parts = [p for p in (prefix, body, suffix) if p is not None]
     return parts[0] if len(parts) == 1 else z3.Concat(*parts)
+
+
+def _compile_regex_pred_z3(z3: Any, pred: ConstraintPredicate, language: str) -> Any:
+    parsed = _parse_regex_predicate(pred, language)
+    full_re = z3.Full(z3.ReSort(z3.StringSort()))
+    if pred.kind == "regex_fullmatch":
+        return _compile_regex_node_z3(z3, parsed.node, parsed.ignorecase)
+
+    if parsed.node[0] == "alt" and parsed.node[1] and any(b[0] == "anchored" for b in parsed.node[1]):
+        compiled = [
+            _compile_anchored_branch_z3(
+                z3,
+                b[3] if b[0] == "anchored" else b,
+                b[1] if b[0] == "anchored" else "",
+                b[2] if b[0] == "anchored" else "",
+                parsed,
+                pred.kind,
+                full_re,
+            )
+            for b in parsed.node[1]
+        ]
+        return compiled[0] if len(compiled) == 1 else z3.Union(*compiled)
+
+    return _compile_anchored_branch_z3(
+        z3,
+        parsed.node,
+        parsed.start_anchor,
+        parsed.end_anchor,
+        parsed,
+        pred.kind,
+        full_re,
+    )
 
 
 def _z3_string_pred(z3: Any, pred: ConstraintPredicate, x: Any, language: str) -> Any:
@@ -2163,7 +2442,10 @@ def _solve_numeric_with_z3(
     if check == z3.sat:
         model = solver.model()
         witness: dict[str, int] = {}
+        has_base_var = any("__ssa" not in name for name in zvars)
         for name, zvar in zvars.items():
+            if has_base_var and "__ssa" in name:
+                continue
             val = model.eval(zvar, model_completion=True)
             witness[name] = int(val.as_long())
         return SymbolicProofResult(

@@ -1962,7 +1962,16 @@ def ensure_remediation_and_diff(
     raw_fix = (fix_code or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     if raw_fix.strip():
         stripped_fix = raw_fix.lstrip()
-        if stripped_fix.startswith("--- "):
+        if stripped_fix.startswith("```"):
+            lines = stripped_fix.splitlines()
+            if (
+                len(lines) >= 2
+                and re.match(r"^```(?:diff|patch|udiff|[a-zA-Z0-9_-]+)?\s*$", lines[0])
+                and lines[-1].strip() == "```"
+            ):
+                raw_fix = "\n".join(lines[1:-1]).strip("\n")
+                stripped_fix = raw_fix.lstrip()
+        if stripped_fix.startswith(("diff --git ", "--- ")):
             return remediation_text, raw_fix
         if "@@ " in raw_fix:
             return remediation_text, f"--- a/{rel}\n+++ b/{rel}\n{raw_fix}"

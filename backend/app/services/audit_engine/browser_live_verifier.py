@@ -119,26 +119,86 @@ def _resolve_locked_url(
     return resolved
 
 
-def _finding_classification_text(finding: Mapping[str, Any]) -> tuple[str, str]:
+_BROWSER_ARTIFACT_KEYS = (
+    "browser_mode",
+    "probe_mode",
+    "target_url",
+    "url",
+    "endpoint",
+    "path",
+    "param",
+    "parameter",
+    "payload",
+    "setup_requests",
+    "csrf_form",
+    "postmessage_payload",
+    "timeout_ms",
+    "headers",
+    "cookies",
+    "cwe",
+    "cwes",
+    "vuln_type",
+    "category",
+    "type",
+)
+
+
+def _as_finding_mapping(finding: Any) -> Mapping[str, Any]:
+    """Normalize a ``Mapping`` or Pydantic/attribute finding model into a ``Mapping``."""
+    if isinstance(finding, Mapping):
+        return finding
+    data: dict[str, Any] = {}
+    model_dump = getattr(finding, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(exclude_none=True)
+        if isinstance(dumped, Mapping):
+            data.update(dumped)
+    else:
+        for attr in (
+            "cwe",
+            "cwe_id",
+            "cwes",
+            "vuln_type",
+            "vulnerability_type",
+            "category",
+            "type",
+            "title",
+            "verification_artifact",
+            *_BROWSER_ARTIFACT_KEYS,
+        ):
+            val = getattr(finding, attr, None)
+            if val is not None:
+                data[attr] = val
+    artifact = data.get("verification_artifact")
+    if isinstance(artifact, Mapping):
+        for key in _BROWSER_ARTIFACT_KEYS:
+            if data.get(key) is None and artifact.get(key) is not None:
+                data[key] = artifact[key]
+    return data
+
+
+def _finding_classification_text(finding: Mapping[str, Any] | Any) -> tuple[str, str]:
+    finding_map = _as_finding_mapping(finding)
     cwe_parts: list[str] = []
     for key in ("cwe", "cwe_id", "cwes"):
-        val = finding.get(key)
+        val = finding_map.get(key)
         if isinstance(val, (list, tuple, set)):
             cwe_parts.extend(str(item) for item in val if item)
         elif val:
             cwe_parts.append(str(val))
     text_parts = [
-        str(finding.get(key) or "")
+        str(finding_map.get(key) or "")
         for key in ("vuln_type", "vulnerability_type", "category", "type", "title")
     ]
     return " ".join(cwe_parts), " ".join(text_parts)
 
 
-def _infer_browser_mode(finding: Mapping[str, Any]) -> str:
-    explicit = str(finding.get("browser_mode") or finding.get("probe_mode") or "").strip().lower()
+def _infer_browser_mode(finding: Mapping[str, Any] | Any) -> str:
+    finding_map = _as_finding_mapping(finding)
+    explicit = str(finding_map.get("browser_mode") or finding_map.get("probe_mode") or "").strip().lower()
     if explicit in _VALID_MODES:
         return explicit
-    cwe_text, title_text = _finding_classification_text(finding)
+    cwe_text, title_text = _finding_classification_text(finding_map)
     combined = f"{cwe_text} {title_text}".lower()
     if "postmessage" in combined:
         return "postmessage"
@@ -188,7 +248,7 @@ def is_browser_sandbox_available(client: Any = None) -> bool:
                 engine.close()
 
 
-def is_browser_verifiable_finding(finding: Mapping[str, Any]) -> bool:
+def is_browser_verifiable_finding(finding: Mapping[str, Any] | Any) -> bool:
     """Return True for DOM/Reflected/Stored XSS, postMessage, CSRF, and javascript: findings."""
     cwe_text, title_text = _finding_classification_text(finding)
     if _BROWSER_CWE_RE.search(cwe_text):
@@ -196,16 +256,19 @@ def is_browser_verifiable_finding(finding: Mapping[str, Any]) -> bool:
     return bool(_BROWSER_VULN_RE.search(title_text))
 
 
-def _inject_probe_payload(target_url: str, mode: str, payload: str, finding: Mapping[str, Any]) -> str:
+def _inject_probe_payload(
+    target_url: str, mode: str, payload: str, finding: Mapping[str, Any] | Any
+) -> str:
     if not payload or mode in ("stored_xss", "csrf", "postmessage"):
         return target_url
+    finding_map = _as_finding_mapping(finding)
     encoded = urllib.parse.quote(payload, safe="")
     if "__PAYLOAD__" in target_url:
         return target_url.replace("__PAYLOAD__", encoded)
     if payload in target_url or encoded in target_url:
         return target_url
     parsed = urllib.parse.urlsplit(target_url)
-    param = str(finding.get("param") or finding.get("parameter") or "").strip()
+    param = str(finding_map.get("param") or finding_map.get("parameter") or "").strip()
     if param and _PARAM_NAME_RE.match(param):
         query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
         updated = [(k, payload if k == param else v) for k, v in query_items]
@@ -222,25 +285,26 @@ def _inject_probe_payload(target_url: str, mode: str, payload: str, finding: Map
 
 
 def build_browser_probe_job(
-    finding: Mapping[str, Any],
+    finding: Mapping[str, Any] | Any,
     *,
     target_base_url: str,
     canary: str | None = None,
 ) -> dict[str, Any]:
     """Build a strictly origin-locked JSON job for ``docker/sandbox/browser_probe.py``."""
+    finding_map = _as_finding_mapping(finding)
     base_url, base_origin = _validate_base_url(target_base_url)
-    mode = _infer_browser_mode(finding)
+    mode = _infer_browser_mode(finding_map)
     chosen_canary = (canary or "").strip() or f"slc_{secrets.token_hex(8)}"
     raw_target = (
-        finding.get("target_url")
-        or finding.get("url")
-        or finding.get("endpoint")
-        or finding.get("path")
+        finding_map.get("target_url")
+        or finding_map.get("url")
+        or finding_map.get("endpoint")
+        or finding_map.get("path")
         or "/"
     )
     target_url = _resolve_locked_url(raw_target, base_url, base_origin)
 
-    raw_payload = finding.get("payload")
+    raw_payload = finding_map.get("payload")
     if raw_payload is not None:
         payload = str(raw_payload)
     elif mode == "csrf":
@@ -248,12 +312,12 @@ def build_browser_probe_job(
     else:
         payload = f"<img src=x onerror=\"window.__slCanary('{chosen_canary}')\">"
 
-    target_url = _inject_probe_payload(target_url, mode, payload, finding)
+    target_url = _inject_probe_payload(target_url, mode, payload, finding_map)
     if _origin_tuple(target_url) != base_origin:
         raise ValueError("Prepared target_url escaped target origin")
 
     setup_requests: list[dict[str, Any]] = []
-    raw_setups = finding.get("setup_requests")
+    raw_setups = finding_map.get("setup_requests")
     if isinstance(raw_setups, list):
         for req in raw_setups[:MAX_LIST_ITEMS]:
             if not isinstance(req, Mapping):
@@ -276,7 +340,7 @@ def build_browser_probe_job(
             setup_requests.append(entry)
 
     csrf_form: dict[str, Any] | None = None
-    raw_csrf = finding.get("csrf_form")
+    raw_csrf = finding_map.get("csrf_form")
     if isinstance(raw_csrf, Mapping) and raw_csrf.get("action"):
         csrf_action = _resolve_locked_url(raw_csrf["action"], base_url, base_origin)
         raw_fields = raw_csrf.get("fields")
@@ -286,7 +350,7 @@ def build_browser_probe_job(
             "fields": dict(raw_fields) if isinstance(raw_fields, Mapping) else {},
         }
 
-    postmessage_payload = finding.get("postmessage_payload")
+    postmessage_payload = finding_map.get("postmessage_payload")
     if mode == "postmessage" and postmessage_payload is None:
         postmessage_payload = {
             "type": "shadowlens_probe",
@@ -294,7 +358,7 @@ def build_browser_probe_job(
             "canary": chosen_canary,
         }
 
-    timeout_raw = finding.get("timeout_ms", 15_000)
+    timeout_raw = finding_map.get("timeout_ms", 15_000)
     try:
         timeout_ms = max(1_000, min(int(timeout_raw), 60_000))
     except (TypeError, ValueError):
@@ -306,8 +370,8 @@ def build_browser_probe_job(
         "setup_requests": setup_requests,
         "payload": payload,
         "canary": chosen_canary,
-        "headers": dict(finding.get("headers") or {}),
-        "cookies": list(finding.get("cookies") or []),
+        "headers": dict(finding_map.get("headers") or {}),
+        "cookies": list(finding_map.get("cookies") or []),
         "postmessage_payload": postmessage_payload,
         "csrf_form": csrf_form,
         "timeout_ms": timeout_ms,
@@ -379,7 +443,7 @@ def _send_job_stdin(container: Any, job_bytes: bytes) -> None:
 
 
 def run_browser_live_verification(
-    finding: Mapping[str, Any],
+    finding: Mapping[str, Any] | Any,
     *,
     network_name: str,
     target_base_url: str,
