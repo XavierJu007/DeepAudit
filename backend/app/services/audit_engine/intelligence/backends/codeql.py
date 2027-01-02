@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-import regex  # type: ignore[import-untyped]
+import regex
 
 from ...blackboard.models import SastSignal
 from ...sandbox import SandboxProtocol

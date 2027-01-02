@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import docker.errors  # type: ignore[import-untyped]
-import requests.exceptions  # type: ignore[import-untyped]
+import docker.errors
+import requests.exceptions
 
 from app.services.patch_verification_service import (
     _BENIGN_DIFF_METADATA,

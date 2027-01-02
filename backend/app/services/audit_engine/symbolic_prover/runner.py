@@ -92,7 +92,7 @@ def solve_path_constraints(
 
     if not force_fallback:
         try:
-            import z3  # type: ignore[import-untyped]
+            import z3
         except ImportError:
             notes.append("z3 unavailable; invoked python_fallback")
         else:

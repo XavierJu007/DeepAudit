@@ -154,6 +154,24 @@ exclude = [
     ".venv/",
 ]
 
+[[tool.mypy.overrides]]
+module = [
+    "defusedxml.*",
+    "docker.*",
+    "jose.*",
+    "json_repair.*",
+    "litellm.*",
+    "passlib.*",
+    "pygments.*",
+    "regex",
+    "requests.*",
+    "tree_sitter_language_pack.*",
+    "weasyprint.*",
+    "yaml",
+    "z3.*",
+]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

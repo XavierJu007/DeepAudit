@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from docker.errors import DockerException  # type: ignore[import-untyped]
+from docker.errors import DockerException
 
 from app.services.code_stats import compute_code_stats
 from app.services.llm.prompt_cache import build_stable_shared_prefix

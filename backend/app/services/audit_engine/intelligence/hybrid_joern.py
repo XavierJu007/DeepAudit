@@ -13,7 +13,7 @@ from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from docker.errors import DockerException, ImageNotFound  # type: ignore[import-untyped]
+from docker.errors import DockerException, ImageNotFound
 
 from ..sandbox import PersistentSandbox, SandboxProfile, SandboxProtocol, SandboxSpec
 from ..sandbox.client import create_docker_client

@@ -43,11 +43,11 @@ def _build_code_context(lines: list[str], start: int, end: int, context_lines: i
 
 
 def _build_hard_gate_source(resolved: Path, text: str, lines: list[str]) -> _Source:
-    from pygments.lexers import get_lexer_for_filename  # type: ignore[import-untyped]
-    from pygments.lexers.html import HtmlLexer  # type: ignore[import-untyped]
-    from pygments.lexers.php import PhpLexer  # type: ignore[import-untyped]
-    from pygments.lexers.special import TextLexer  # type: ignore[import-untyped]
-    from pygments.util import ClassNotFound  # type: ignore[import-untyped]
+    from pygments.lexers import get_lexer_for_filename
+    from pygments.lexers.html import HtmlLexer
+    from pygments.lexers.php import PhpLexer
+    from pygments.lexers.special import TextLexer
+    from pygments.util import ClassNotFound
 
     from ..blackboard.hard_gate import _lex_lines, _Source
 

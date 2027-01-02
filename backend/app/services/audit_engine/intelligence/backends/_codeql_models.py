@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-import yaml  # type: ignore[import-untyped]
+import yaml
 
 from .base import MethodSpec, ProjectTaintSpec, SinkSpec, SourceSpec, language_name
 

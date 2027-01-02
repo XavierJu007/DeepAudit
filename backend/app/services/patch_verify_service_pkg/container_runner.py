@@ -13,10 +13,10 @@ from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import docker  # type: ignore[import-untyped]
-import docker.errors  # type: ignore[import-untyped]
-import requests.exceptions  # type: ignore[import-untyped]
-from docker.types import Ulimit  # type: ignore[import-untyped]
+import docker
+import docker.errors
+import requests.exceptions
+from docker.types import Ulimit
 
 from app.utils.redaction import redact_secrets
 

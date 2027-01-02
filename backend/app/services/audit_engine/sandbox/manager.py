@@ -20,12 +20,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, Self, cast, runtime_checkable
 
-import docker  # type: ignore[import-untyped]
-from docker.errors import DockerException, NotFound  # type: ignore[import-untyped]
-from docker.models.containers import Container  # type: ignore[import-untyped]
-from docker.types import Mount, Ulimit  # type: ignore[import-untyped]
-from docker.utils import socket as docker_socket  # type: ignore[import-untyped]
-from docker.utils.socket import STDERR, frames_iter  # type: ignore[import-untyped]
+import docker
+from docker.errors import DockerException, NotFound
+from docker.models.containers import Container
+from docker.types import Mount, Ulimit
+from docker.utils import socket as docker_socket
+from docker.utils.socket import STDERR, frames_iter
 
 from . import _exec_supervisor, _work_files
 from ._workspace import project_archive

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from hashlib import sha256
 
-import yaml  # type: ignore[import-untyped]
+import yaml
 
 from ..blackboard.models import SastSignal
 from ..intelligence.search import SandboxSearchEngine, ast_match, json_events

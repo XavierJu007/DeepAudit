@@ -17,9 +17,9 @@ from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any, Self
 
-import docker  # type: ignore[import-untyped]
-from docker.errors import DockerException, NotFound  # type: ignore[import-untyped]
-from docker.types import Mount  # type: ignore[import-untyped]
+import docker
+from docker.errors import DockerException, NotFound
+from docker.types import Mount
 
 from .._workspace import MAX_ARCHIVE_FILES, MAX_ARCHIVE_TOTAL_BYTES, project_archive
 from ..client import create_docker_client

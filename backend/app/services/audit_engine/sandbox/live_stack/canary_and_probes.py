@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-import docker  # type: ignore[import-untyped]
+import docker
 
 from . import _ls_attr
 from .models_and_helpers import (

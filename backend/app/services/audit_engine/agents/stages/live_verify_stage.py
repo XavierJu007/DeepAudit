@@ -20,7 +20,7 @@ from pathlib import PurePosixPath as PurePosixPath
 from typing import Any as Any
 
 import httpx as httpx
-from docker.errors import DockerException as DockerException  # type: ignore[import-untyped]
+from docker.errors import DockerException as DockerException
 
 from app.utils.redaction import redact_secrets as redact_secrets
 

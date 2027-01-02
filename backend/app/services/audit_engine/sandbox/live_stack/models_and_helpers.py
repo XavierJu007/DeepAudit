@@ -14,9 +14,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-import docker  # type: ignore[import-untyped]
-from docker.errors import DockerException, NotFound  # type: ignore[import-untyped]
-from docker.types import Ulimit  # type: ignore[import-untyped]
+import docker
+from docker.errors import DockerException, NotFound
+from docker.types import Ulimit
 from pydantic import BaseModel, Field
 
 from . import _ls_attr
