@@ -10,7 +10,8 @@ import math
 import subprocess
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -73,6 +74,7 @@ from app.utils.repo_utils import (
 
 logger = logging.getLogger(__name__)
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
+_ScanOneResult = tuple[list[str], dict[str, Any], list[dict[str, Any]], dict[str, int]]
 
 
 class FileTooLargeError(ValueError):
@@ -126,7 +128,7 @@ EXCLUDE_PATTERNS = [
 ]
 
 
-def should_exclude(path: str, exclude_patterns: list[str] = None) -> bool:
+def should_exclude(path: str, exclude_patterns: list[str] | None = None) -> bool:
     """检查是否应该排除该文件"""
     all_patterns = EXCLUDE_PATTERNS + (exclude_patterns or [])
     # 源映射按文件后缀判断，包目录和文件名都可能含有 ".mapper"。
@@ -136,17 +138,17 @@ def should_exclude(path: str, exclude_patterns: list[str] = None) -> bool:
 class TaskControlManager:
     """任务控制管理器 - 用于取消运行中的任务"""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._cancel_events: dict[str, asyncio.Event] = {}
-        self._active_tasks: set = set()
+        self._active_tasks: set[str] = set()
 
-    def start_task(self, task_id: str):
+    def start_task(self, task_id: str) -> None:
         self._active_tasks.add(task_id)
 
     def is_active(self, task_id: str) -> bool:
         return task_id in self._active_tasks
 
-    def cancel_task(self, task_id: str):
+    def cancel_task(self, task_id: str) -> None:
         """取消任务"""
         self._cancel_events.setdefault(task_id, asyncio.Event()).set()
         print(f"🛑 任务 {task_id} 已标记为取消")
@@ -156,10 +158,10 @@ class TaskControlManager:
         event = self._cancel_events.get(task_id)
         return event is not None and event.is_set()
 
-    async def wait_cancelled(self, task_id: str):
+    async def wait_cancelled(self, task_id: str) -> None:
         await self._cancel_events.setdefault(task_id, asyncio.Event()).wait()
 
-    def cleanup_task(self, task_id: str):
+    def cleanup_task(self, task_id: str) -> None:
         """清理已完成任务的控制状态"""
         self._cancel_events.pop(task_id, None)
         self._active_tasks.discard(task_id)
@@ -169,7 +171,7 @@ class TaskControlManager:
 task_control = TaskControlManager()
 
 
-async def github_api(url: str, token: str = None) -> Any:
+async def github_api(url: str, token: str | None = None) -> Any:
     """调用GitHub API"""
     headers = {"Accept": "application/vnd.github+json"}
     if token:
@@ -186,7 +188,7 @@ async def github_api(url: str, token: str = None) -> Any:
         return response.json()
 
 
-async def gitea_api(url: str, token: str = None) -> Any:
+async def gitea_api(url: str, token: str | None = None) -> Any:
     """调用Gitea API"""
     trusted_repository_origin(url, "gitea")
     headers = {"Content-Type": "application/json"}
@@ -206,7 +208,7 @@ async def gitea_api(url: str, token: str = None) -> Any:
         return response.json()
 
 
-async def gitlab_api(url: str, token: str = None) -> Any:
+async def gitlab_api(url: str, token: str | None = None) -> Any:
     """调用GitLab API"""
     trusted_repository_origin(url, "gitlab")
     headers = {"Content-Type": "application/json"}
@@ -369,7 +371,7 @@ async def get_bitbucket_files(
 
 async def fetch_file_content(
     url: str,
-    headers: dict[str, str] = None,
+    headers: dict[str, str] | None = None,
     *,
     max_bytes: int | None = None,
 ) -> str | None:
@@ -410,7 +412,7 @@ async def fetch_file_content(
     return None
 
 
-async def get_github_branches(repo_url: str, token: str = None) -> list[str]:
+async def get_github_branches(repo_url: str, token: str | None = None) -> list[str]:
     """获取GitHub仓库分支列表"""
     repo_info = parse_repository_url(repo_url, "github")
     owner, repo = repo_info["owner"], repo_info["repo"]
@@ -421,7 +423,7 @@ async def get_github_branches(repo_url: str, token: str = None) -> list[str]:
     return [b["name"] for b in branches_data]
 
 
-async def get_gitea_branches(repo_url: str, token: str = None) -> list[str]:
+async def get_gitea_branches(repo_url: str, token: str | None = None) -> list[str]:
     """获取Gitea仓库分支列表"""
     repo_info = parse_repository_url(repo_url, "gitea")
     base_url = repo_info["base_url"]  # This is {base}/api/v1
@@ -435,7 +437,7 @@ async def get_gitea_branches(repo_url: str, token: str = None) -> list[str]:
     return [b["name"] for b in branches_data]
 
 
-async def get_gitlab_branches(repo_url: str, token: str = None) -> list[str]:
+async def get_gitlab_branches(repo_url: str, token: str | None = None) -> list[str]:
     """获取GitLab仓库分支列表"""
     parsed = urlparse(repo_url)
 
@@ -457,9 +459,9 @@ async def get_gitlab_branches(repo_url: str, token: str = None) -> list[str]:
 
 
 async def get_gitblit_branches(
-    repo_url: str, token: str = None, *, ssh_private_key: str = None
+    repo_url: str, token: str | None = None, *, ssh_private_key: str | None = None
 ) -> list[str]:
-    def list_heads():
+    def list_heads() -> subprocess.CompletedProcess[str]:
         command = ["git", "ls-remote", "--heads"]
         if GitSSHOperations.is_ssh_url(repo_url):
             if not ssh_private_key:
@@ -467,9 +469,13 @@ async def get_gitblit_branches(
             if not validate_git_url(repo_url, "gitblit"):
                 raise ValueError("无效或未获授权的 Gitblit 仓库 URL")
             with ssh_key_environment(ssh_private_key) as env:
-                return run_git_remote(command, repo_url, env=env, timeout=30)
+                proc: subprocess.CompletedProcess[str] = run_git_remote(
+                    command, repo_url, env=env, timeout=30
+                )
+                return proc
         clone_url, env = gitblit_http_remote(repo_url, token)
-        return run_git_remote(command, clone_url, env=env, timeout=30)
+        proc = run_git_remote(command, clone_url, env=env, timeout=30)
+        return proc
 
     try:
         result = await asyncio.to_thread(list_heads)
@@ -485,15 +491,15 @@ async def get_gitblit_branches(
 async def get_gitblit_files(
     repo_url: str,
     branch: str,
-    token: str = None,
-    exclude_patterns: list[str] = None,
+    token: str | None = None,
+    exclude_patterns: list[str] | None = None,
     *,
-    cancel_check=None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> list[CheckoutFile]:
     if not is_valid_branch_name(branch):
         raise ScanInputError("无效的 Gitblit 分支名")
 
-    def clone_and_read(*, cancel_check):
+    def clone_and_read(*, cancel_check: Callable[[], bool] | None = None) -> list[CheckoutFile]:
         clone_url, env = gitblit_http_remote(repo_url, token)
         with tempfile.TemporaryDirectory(prefix="deepaudit_gitblit_") as directory:
             result = run_git_clone(
@@ -514,13 +520,19 @@ async def get_gitblit_files(
             )
 
     try:
-        return await prepare_in_thread(clone_and_read, cancel_check=cancel_check)
+        files: list[CheckoutFile] = await prepare_in_thread(
+            clone_and_read, cancel_check=cancel_check
+        )
+        return files
     except subprocess.TimeoutExpired:
         raise ScanInputError("克隆 Gitblit 仓库超时") from None
 
 
 async def get_github_files(
-    repo_url: str, branch: str, token: str = None, exclude_patterns: list[str] = None
+    repo_url: str,
+    branch: str,
+    token: str | None = None,
+    exclude_patterns: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """获取GitHub仓库文件列表"""
     # 解析仓库URL
@@ -570,8 +582,11 @@ async def get_github_files(
 
 
 async def get_gitlab_files(
-    repo_url: str, branch: str, token: str = None, exclude_patterns: list[str] = None
-) -> list[dict[str, str]]:
+    repo_url: str,
+    branch: str,
+    token: str | None = None,
+    exclude_patterns: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """获取GitLab仓库文件列表"""
     parsed = urlparse(repo_url)
 
@@ -594,7 +609,7 @@ async def get_gitlab_files(
     )
     tree_data = await fetch_all_pages(gitlab_api, tree_url, extracted_token)
 
-    files = []
+    files: list[dict[str, Any]] = []
     for item in tree_data:
         if (
             item.get("type") == "blob"
@@ -613,8 +628,11 @@ async def get_gitlab_files(
 
 
 async def get_gitea_files(
-    repo_url: str, branch: str, token: str = None, exclude_patterns: list[str] = None
-) -> list[dict[str, str]]:
+    repo_url: str,
+    branch: str,
+    token: str | None = None,
+    exclude_patterns: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """获取Gitea仓库文件列表"""
     repo_info = parse_repository_url(repo_url, "gitea")
     base_url = repo_info["base_url"]
@@ -642,7 +660,7 @@ async def get_gitea_files(
         if len(entries) != expected:
             raise ListingTruncatedError("Gitea 文件树条目数量不一致")
 
-    files = []
+    files: list[dict[str, Any]] = []
     for item in entries:
         # Gitea API returns 'type': 'blob' for files
         if (
@@ -666,7 +684,7 @@ async def get_gitea_files(
     return files
 
 
-def record_scan_failure(task, reason):
+def record_scan_failure(task: AuditTask, reason: str) -> None:
     try:
         config = json.loads(task.scan_config or "{}")
     except (ValueError, TypeError):
@@ -707,11 +725,11 @@ def build_file_audit_prompt_with_recon(
     return base or recon_block or None
 
 
-def scan_quality(result):
-    score = result.get("quality_score")
-    if score is None:
+def scan_quality(result: Mapping[str, Any]) -> float | None:
+    raw_score = result.get("quality_score")
+    if raw_score is None:
         return None
-    score = float(score)
+    score = float(raw_score)
     if not math.isfinite(score) or not 0 <= score <= 100:
         raise ValueError("无效质量评分")
     return score
@@ -733,7 +751,7 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return False
 
 
-def _merge_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, int]:
+def _merge_usage(a: Mapping[str, Any] | None, b: Mapping[str, Any] | None) -> dict[str, int]:
     merged = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
     for part in (a, b):
         if not isinstance(part, dict):
@@ -806,18 +824,18 @@ def _service_provenance(
 
 
 async def analyze_scan_file(
-    service,
-    content,
-    language,
-    scan_config=None,
-    db=None,
+    service: LLMService,
+    content: str,
+    language: str,
+    scan_config: Mapping[str, Any] | None = None,
+    db: AsyncSession | None = None,
     *,
-    request=None,
+    request: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     cross_file_context: str | None = None,
-):
+) -> dict[str, Any]:
     """Batch scans supply a paced request with any custom rules already loaded."""
 
-    async def analyze(text):
+    async def analyze(text: str) -> dict[str, Any]:
         if request is not None:
             if cross_file_context and _accepts_kwarg(request, "cross_file_context"):
                 return await request(text, language, cross_file_context=cross_file_context)
@@ -825,19 +843,23 @@ async def analyze_scan_file(
         if scan_config and (
             scan_config.get("rule_set_id") or scan_config.get("prompt_template_id")
         ):
-            extra = (
-                {"cross_file_context": cross_file_context}
-                if cross_file_context
-                and _accepts_kwarg(service.analyze_code_with_rules, "cross_file_context")
-                else {}
-            )
+            if cross_file_context and _accepts_kwarg(
+                service.analyze_code_with_rules, "cross_file_context"
+            ):
+                return await service.analyze_code_with_rules(
+                    text,
+                    language,
+                    rule_set_id=scan_config.get("rule_set_id"),
+                    prompt_template_id=scan_config.get("prompt_template_id"),
+                    db_session=db,
+                    cross_file_context=cross_file_context,
+                )
             return await service.analyze_code_with_rules(
                 text,
                 language,
                 rule_set_id=scan_config.get("rule_set_id"),
                 prompt_template_id=scan_config.get("prompt_template_id"),
                 db_session=db,
-                **extra,
             )
         if cross_file_context and _accepts_kwarg(service.analyze_code, "cross_file_context"):
             return await service.analyze_code(text, language, cross_file_context=cross_file_context)
@@ -886,7 +908,13 @@ class _ScanTotals:
     tokens_cached: int = 0
     tokens_used: int = 0
 
-    def with_file(self, lines, issues, score, usage: dict[str, Any] | None = None):
+    def with_file(
+        self,
+        lines: int,
+        issues: int,
+        score: float | None,
+        usage: Mapping[str, Any] | None = None,
+    ) -> "_ScanTotals":
         u = _merge_usage(usage, None)
         return _ScanTotals(
             files=self.files + 1,
@@ -900,7 +928,7 @@ class _ScanTotals:
             tokens_used=self.tokens_used + u["total_tokens"],
         )
 
-    def update_task(self, task, *, model: str = "", duration_ms: int = 0):
+    def update_task(self, task: AuditTask, *, model: str = "", duration_ms: int = 0) -> None:
         task.scanned_files = self.files
         task.total_lines = self.lines
         task.issues_count = self.issues
@@ -1003,9 +1031,8 @@ async def _process_issue_quality(
         issue_type.strip().lower() == "security"
         and severity in {"critical", "high"}
         and (reachability != "external_proven" or bool(cross_file_ctx and cross_file_ctx.defenses))
-        and inspect.iscoroutinefunction(review_fn)
     )
-    if needs_second_pass:
+    if needs_second_pass and inspect.iscoroutinefunction(review_fn):
         await check_before_review()
         snippet_for_review = grounded_snippet or (
             raw_snippet
@@ -1091,21 +1118,21 @@ async def _process_issue_quality(
 
 
 async def _save_scan_file(
-    db,
-    task,
-    totals,
-    path,
-    lines,
-    result,
-    processed_issues,
-    review_usage,
+    db: AsyncSession,
+    task: AuditTask,
+    totals: _ScanTotals,
+    path: str,
+    lines: list[str],
+    result: Mapping[str, Any],
+    processed_issues: list[dict[str, Any]],
+    review_usage: dict[str, int],
     *,
-    model,
-    duration_ms,
-    commit_sha,
-    provenance,
-    total_files=None,
-):
+    model: str,
+    duration_ms: int,
+    commit_sha: str | None,
+    provenance: dict[str, Any],
+    total_files: int | None = None,
+) -> _ScanTotals:
     for row_data in processed_issues:
         db.add(AuditIssue(task_id=task.id, **row_data))
     total_usage = _merge_usage(result.get("_usage"), review_usage)
@@ -1123,17 +1150,17 @@ async def _save_scan_file(
 async def run_file_scan(
     db: AsyncSession,
     task: AuditTask,
-    files,
-    analysis_config,
-    service,
-    scan_config,
+    files: Sequence[Mapping[str, Any]],
+    analysis_config: Mapping[str, Any],
+    service: LLMService,
+    scan_config: Mapping[str, Any],
     *,
-    load_content,
-    analyze_file,
-    issue_fields,
-    max_consecutive_failures=None,
+    load_content: Callable[[Any], Awaitable[str | None]],
+    analyze_file: Callable[..., Awaitable[dict[str, Any]]],
+    issue_fields: Callable[[dict[str, Any], list[str], int | None], dict[str, Any]],
+    max_consecutive_failures: int | None = None,
     repo_root: Path | None = None,
-):
+) -> None:
     """Keep a bounded window of file jobs. Only the coordinator commits their results."""
     try:
         concurrency = max(1, min(int(analysis_config.get("llm_concurrency") or 1), 16))
@@ -1221,7 +1248,7 @@ async def run_file_scan(
     # Persist provenance and recon_summary inside _save_scan_file / final commit so we never leave
     # task dirty across autoflushed status checks while LLM calls are in flight.
 
-    analyze = service.analyze_code
+    analyze: Callable[..., Awaitable[dict[str, Any]]] = service.analyze_code
     if scan_config.get("rule_set_id") or scan_config.get("prompt_template_id"):
         analyze = await service.prepare_code_analysis(
             db, scan_config.get("rule_set_id"), scan_config.get("prompt_template_id")
@@ -1232,23 +1259,25 @@ async def run_file_scan(
     index_lock = asyncio.Lock()
     clock = asyncio.get_running_loop().time
     next_start = 0.0
-    fatal_error = None
+    fatal_error: FatalLLMError | None = None
     stopping = False
 
     def elapsed_ms() -> int:
         return max(0, int((time.monotonic() - started_mono) * 1000))
 
-    def check_status():
+    def check_status() -> None:
         if stopping or task_control.is_cancelled(task_id) or task.status == "cancelled":
             raise _ScanCancelled
         if fatal_error is not None:
             raise fatal_error
 
-    async def refresh_status(*, for_update=False):
+    async def refresh_status(*, for_update: bool = False) -> None:
         await db.refresh(task, attribute_names=["status"], with_for_update=for_update)
         check_status()
 
-    async def request(code, language, *, cross_file_context: str | None = None):
+    async def request(
+        code: str, language: str, *, cross_file_context: str | None = None
+    ) -> dict[str, Any]:
         nonlocal next_start
         async with start_lock:
             delay = next_start - clock()
@@ -1261,11 +1290,11 @@ async def run_file_scan(
             return await analyze(code, language, cross_file_context=cross_file_context)
         return await analyze(code, language)
 
-    async def check_before_review():
+    async def check_before_review() -> None:
         async with db_lock:
             await refresh_status()
 
-    async def scan_one(file_info):
+    async def scan_one(file_info: Mapping[str, Any]) -> _ScanOneResult | None:
         nonlocal fatal_error
         async with db_lock:
             await refresh_status()
@@ -1360,12 +1389,12 @@ async def run_file_scan(
         return lines, result, processed_issues, review_usage
 
     remaining = iter(files)
-    pending = {}
-    finished = asyncio.Queue(maxsize=concurrency + 1)
+    pending: dict[asyncio.Task[_ScanOneResult | None], str] = {}
+    finished: asyncio.Queue[asyncio.Task[Any]] = asyncio.Queue(maxsize=concurrency + 1)
     cancellation = asyncio.create_task(task_control.wait_cancelled(task_id))
     cancellation.add_done_callback(finished.put_nowait)
 
-    def start_next():
+    def start_next() -> None:
         file_info = next(remaining, None)
         if file_info is not None:
             job = asyncio.create_task(scan_one(file_info))
@@ -1385,7 +1414,7 @@ async def run_file_scan(
             async with db_lock:
                 path = pending.pop(job)
                 try:
-                    outcome = job.result()
+                    outcome: _ScanOneResult | None = job.result()
                     await refresh_status(for_update=outcome is not None)
                     if outcome is not None:
                         lines, result, processed_issues, review_usage = outcome
@@ -1470,7 +1499,7 @@ async def run_file_scan(
         await asyncio.gather(cancellation, *pending, return_exceptions=True)
 
 
-def _repo_issue_fields(issue, lines, line):
+def _repo_issue_fields(issue: dict[str, Any], lines: list[str], line: int | None) -> dict[str, Any]:
     snippet = issue.get("code_snippet")
     if not snippet or len(snippet.strip()) < 5:
         snippet = "\n".join(lines[max(0, line - 3) : line + 2]) if line else ""
@@ -1483,11 +1512,11 @@ def _repo_issue_fields(issue, lines, line):
 
 async def scan_repo_task(
     task_id: str,
-    db_session_factory,
-    user_config: dict = None,
+    db_session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    user_config: dict[str, Any] | None = None,
     *,
     repo_root: Path | None = None,
-):
+) -> None:
     """
     后台仓库扫描任务
 
@@ -1539,7 +1568,7 @@ async def scan_repo_task(
             # 解析任务的排除模式
             import json as json_module
 
-            task_exclude_patterns = []
+            task_exclude_patterns: list[str] = []
             if task.exclude_patterns:
                 try:
                     task_exclude_patterns = json_module.loads(task.exclude_patterns)
@@ -1557,13 +1586,13 @@ async def scan_repo_task(
             token = repository_token(repo_type, user_other_config, is_superuser=is_admin)
 
             # 获取SSH私钥（如果配置了）
-            ssh_private_key = None
+            ssh_private_key: str | None = None
             if "sshPrivateKey" in user_other_config:
                 from app.core.encryption import decrypt_sensitive_data
 
                 ssh_private_key = decrypt_sensitive_data(user_other_config["sshPrivateKey"])
 
-            files = []
+            files: Sequence[Mapping[str, Any]] = []
 
             # 检查是否为SSH URL
             is_ssh_url = GitSSHOperations.is_ssh_url(repo_url)
@@ -1732,7 +1761,7 @@ async def scan_repo_task(
                         redact_secrets(str(exc))[:200],
                     )
 
-            async def load_content(file_info):
+            async def load_content(file_info: Mapping[str, Any]) -> str | None:
                 limit = settings.MAX_FILE_SIZE_BYTES
                 if repo_root is not None:
                     found_local, local_content = await asyncio.to_thread(
@@ -1743,10 +1772,11 @@ async def scan_repo_task(
                             print(f"⚠️ 文件太大，跳过: {file_info['path']}")
                         return local_content
 
+                content: str | None
                 if is_ssh_url or repo_type == "gitblit":
                     content = file_info["content"]
                 else:
-                    headers = {}
+                    headers: dict[str, str] = {}
                     file_token = file_info.get("token") or token
                     if repo_type == "gitlab" and file_token:
                         headers["PRIVATE-TOKEN"] = file_token
