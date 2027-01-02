@@ -101,10 +101,44 @@ const V34_W18_DECOMPOSITIONS: ReadonlyArray<readonly [string, string]> = [
   ["src/pages/PromptManager.tsx", "src/pages/prompt-manager"],
 ];
 
+const V34_W20B_DECOMPOSITIONS: ReadonlyArray<readonly [string, string]> = [
+  ["src/components/rules/OfflineVulnDbPanel.tsx", "src/components/rules/offline-vuln-db"],
+  [
+    "src/pages/AgentAudit/components/verification-packet/proofExtractors.ts",
+    "src/pages/AgentAudit/components/verification-packet/proof-extractors",
+  ],
+  ["src/components/audit/FileSelectionDialog.tsx", "src/components/audit/file-selection"],
+  ["src/pages/AuditRules.tsx", "src/pages/audit-rules"],
+  [
+    "src/pages/project-detail/components/AlertChannelsPanel.tsx",
+    "src/pages/project-detail/components/alert-channels",
+  ],
+  [
+    "src/pages/AgentAudit/components/RegressionComparePanel.tsx",
+    "src/pages/AgentAudit/components/regression-compare",
+  ],
+  [
+    "src/pages/AgentAudit/components/AuditCopilotDrawer.tsx",
+    "src/pages/AgentAudit/components/audit-copilot",
+  ],
+  [
+    "src/pages/AgentAudit/components/stage-views/StageReportingView.tsx",
+    "src/pages/AgentAudit/components/stage-views/stage-reporting",
+  ],
+  ["src/components/common/CommandPalette.tsx", "src/components/common/command-palette"],
+  [
+    "src/components/system/NornelleIntegrationPanel.tsx",
+    "src/components/system/nornelle-integration",
+  ],
+  ["src/components/system/LLMMaskingPanel.tsx", "src/components/system/llm-masking"],
+  ["src/components/audit/FixDiffBlock.tsx", "src/components/audit/fix-diff"],
+];
+
 const ALL_DECOMPOSITIONS = [
   ...V33_W5_DECOMPOSITIONS,
   ...V33_W10_DECOMPOSITIONS,
   ...V34_W18_DECOMPOSITIONS,
+  ...V34_W20B_DECOMPOSITIONS,
 ];
 
 function collectTsFiles(dir: string): string[] {
@@ -122,10 +156,11 @@ function collectTsFiles(dir: string): string[] {
 }
 
 describe("v33 frontend architecture gate", () => {
-  it("pins all 34 non-Dashboard facades <= 450 LOC and extracted modules <= 700 LOC", () => {
+  it("pins all 46 non-Dashboard facades <= 450 LOC and extracted modules <= 700 LOC", () => {
     expect(V33_W5_DECOMPOSITIONS).toHaveLength(10);
     expect(V33_W10_DECOMPOSITIONS).toHaveLength(12);
     expect(V34_W18_DECOMPOSITIONS).toHaveLength(12);
+    expect(V34_W20B_DECOMPOSITIONS).toHaveLength(12);
 
     const violations: string[] = [];
     for (const [facadeRel, subDirRel] of ALL_DECOMPOSITIONS) {
