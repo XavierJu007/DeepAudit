@@ -84,8 +84,8 @@ async def _record_env_error_for_all(
     safe_err = redact_secrets(err_text)
     summary["error"] = safe_err
     await host._warn(f"Phase 4.5 blind live reproduction unavailable: {safe_err}")
-    apply_repro = _lv_attr("apply_blind_repro_to_candidate", apply_blind_repro_to_candidate)
-    repro_cls = _lv_attr("BlindReproResult", BlindReproResult)
+    apply_repro = _resolve_lv_attr("apply_blind_repro_to_candidate", apply_blind_repro_to_candidate)
+    repro_cls = _resolve_lv_attr("BlindReproResult", BlindReproResult)
     for cand in eligible:
         res = repro_cls(
             verdict="env_error",
@@ -117,9 +117,9 @@ async def _execute_against_transport(
     direct_pass_by_id: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     append_hints = _resolve_lv_attr("_append_repro_lesson_hints", _append_repro_lesson_hints)
-    apply_repro = _lv_attr("apply_blind_repro_to_candidate", apply_blind_repro_to_candidate)
-    build_direct = _lv_attr("build_direct_pass_repro_result", build_direct_pass_repro_result)
-    repro_cls = _lv_attr("BlindReproResult", BlindReproResult)
+    apply_repro = _resolve_lv_attr("apply_blind_repro_to_candidate", apply_blind_repro_to_candidate)
+    build_direct = _resolve_lv_attr("build_direct_pass_repro_result", build_direct_pass_repro_result)
+    repro_cls = _resolve_lv_attr("BlindReproResult", BlindReproResult)
     run_repro = _resolve_lv_attr(
         "run_blind_reproduction_for_finding", run_blind_reproduction_for_finding
     )

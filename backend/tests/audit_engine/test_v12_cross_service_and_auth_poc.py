@@ -49,17 +49,27 @@ def _build_graph(tmp_path: Path, files: dict[str, str]) -> tuple[CallSupergraph,
 
 def test_cross_service_bridges_is_strictly_stdlib_only() -> None:
     src_path = Path(csb.__file__).resolve()
-    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+    pkg_dir = src_path.with_name("cross_service_pkg")
+    pkg_files = sorted(pkg_dir.rglob("*.py"))
+    assert pkg_files, f"Expected implementation modules in {pkg_dir}"
     stdlib_names = set(sys.stdlib_module_names) | {"__future__"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top = alias.name.split(".", 1)[0]
-                assert top in stdlib_names, f"Non-stdlib import {alias.name!r} in {src_path.name}"
-        elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, f"Relative import forbidden in {src_path.name}:{node.lineno}"
-            top = (node.module or "").split(".", 1)[0]
-            assert top in stdlib_names, f"Non-stdlib from-import {node.module!r} in {src_path.name}"
+    for path, allow_relative in ((src_path, False), *((p, True) for p in pkg_files)):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    assert top in stdlib_names, f"Non-stdlib import {alias.name!r} in {path.name}"
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    assert allow_relative, f"Relative import forbidden in {path.name}:{node.lineno}"
+                    max_level = len(path.relative_to(pkg_dir).parts)
+                    assert node.level <= max_level, (
+                        f"Relative import escapes {pkg_dir.name} in {path.name}:{node.lineno}"
+                    )
+                    continue
+                top = (node.module or "").split(".", 1)[0]
+                assert top in stdlib_names, f"Non-stdlib from-import {node.module!r} in {path.name}"
     assert callable(apply_cross_service_bridges)
 
 

@@ -14,6 +14,7 @@ from app.mcp.protocol import sanitize_mcp_payload
 from app.services.ide_diagnostics_exporter import export_ide_diagnostics
 from app.services.sarif_export import export_task_sarif
 
+from . import _cli_attr
 from .constants import _BINARY_EXPORT_FORMATS, _EXCLUDED_AGENT_STATUSES
 from .findings_gate import _load_pr_findings_json
 from .http_io import (
@@ -220,7 +221,9 @@ def _run_export_patch(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
-    return _run_patches(args, transport=transport, verified_only=bool(args.verified_only))
+    return _cli_attr("_run_patches", _run_patches)(
+        args, transport=transport, verified_only=bool(args.verified_only)
+    )
 
 
 def _run_export_ide_diagnostics(

@@ -14,6 +14,7 @@ import httpx
 
 from app.mcp.protocol import sanitize_mcp_payload
 
+from . import _cli_attr
 from .constants import _SUCCESS_TASK_STATUSES, _TERMINAL_TASK_STATUSES
 from .http_io import (
     _api_v1_prefix,
@@ -211,5 +212,5 @@ def _run_scan(
             "Specify either --file for single-file scan or --project-id/--task-id for an audit scan."
         )
     if has_file:
-        return _run_instant(args, transport=transport)
-    return _run_audit(args, transport=transport, sleep_fn=sleep_fn)
+        return _cli_attr("_run_instant", _run_instant)(args, transport=transport)
+    return _cli_attr("_run_audit", _run_audit)(args, transport=transport, sleep_fn=sleep_fn)

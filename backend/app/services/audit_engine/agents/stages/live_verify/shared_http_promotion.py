@@ -16,7 +16,7 @@ from app.utils.redaction import redact_secrets
 
 from ....verifier_live_session import SharedVerifierAppSession, build_burp_and_curl_evidence
 from .. import _LoopBoundSandboxProxy
-from . import _lv_attr
+from . import _lv_attr, _resolve_lv_attr
 from .helpers_and_transports import (
     _SHARED_ALLOWED_METHODS,
     _SHARED_CURL_DATA_RE,
@@ -61,11 +61,11 @@ class SharedHttpPromotionMixin(_LiveVerifyHostMixin):
         )
         candidates: list[tuple[str, str, dict[str, str], str | None]] = []
         seen: set[tuple[str, str, tuple[tuple[str, str], ...], str | None]] = set()
-        allowed_methods = _lv_attr("_SHARED_ALLOWED_METHODS", _SHARED_ALLOWED_METHODS)
-        curl_method_re = _lv_attr("_SHARED_CURL_METHOD_RE", _SHARED_CURL_METHOD_RE)
-        curl_header_re = _lv_attr("_SHARED_CURL_HEADER_RE", _SHARED_CURL_HEADER_RE)
-        curl_data_re = _lv_attr("_SHARED_CURL_DATA_RE", _SHARED_CURL_DATA_RE)
-        raw_http_req_re = _lv_attr("_SHARED_RAW_HTTP_REQ_RE", _SHARED_RAW_HTTP_REQ_RE)
+        allowed_methods = _resolve_lv_attr("_SHARED_ALLOWED_METHODS", _SHARED_ALLOWED_METHODS)
+        curl_method_re = _resolve_lv_attr("_SHARED_CURL_METHOD_RE", _SHARED_CURL_METHOD_RE)
+        curl_header_re = _resolve_lv_attr("_SHARED_CURL_HEADER_RE", _SHARED_CURL_HEADER_RE)
+        curl_data_re = _resolve_lv_attr("_SHARED_CURL_DATA_RE", _SHARED_CURL_DATA_RE)
+        raw_http_req_re = _resolve_lv_attr("_SHARED_RAW_HTTP_REQ_RE", _SHARED_RAW_HTTP_REQ_RE)
 
         def _is_non_root(raw_url: str) -> bool:
             parsed = urllib.parse.urlsplit(raw_url)
@@ -220,13 +220,13 @@ class SharedHttpPromotionMixin(_LiveVerifyHostMixin):
             for prefix in (*allowed_bases, f"127.0.0.1:{port}", f"localhost:{port}")
         ):
             return None
-        http_status_re = _lv_attr("_SHARED_HTTP_STATUS_RE", _SHARED_HTTP_STATUS_RE)
-        label_status_re = _lv_attr("_SHARED_LABEL_STATUS_RE", _SHARED_LABEL_STATUS_RE)
-        json_status_re = _lv_attr("_SHARED_JSON_STATUS_RE", _SHARED_JSON_STATUS_RE)
-        resp_status_line_re = _lv_attr(
+        http_status_re = _resolve_lv_attr("_SHARED_HTTP_STATUS_RE", _SHARED_HTTP_STATUS_RE)
+        label_status_re = _resolve_lv_attr("_SHARED_LABEL_STATUS_RE", _SHARED_LABEL_STATUS_RE)
+        json_status_re = _resolve_lv_attr("_SHARED_JSON_STATUS_RE", _SHARED_JSON_STATUS_RE)
+        resp_status_line_re = _resolve_lv_attr(
             "_SHARED_RESPONSE_STATUS_LINE_RE", _SHARED_RESPONSE_STATUS_LINE_RE
         )
-        allowed_methods = _lv_attr("_SHARED_ALLOWED_METHODS", _SHARED_ALLOWED_METHODS)
+        allowed_methods = _resolve_lv_attr("_SHARED_ALLOWED_METHODS", _SHARED_ALLOWED_METHODS)
         safe_port = _lv_attr("_safe_url_port", _safe_url_port)
 
         status_match = (
@@ -403,7 +403,9 @@ class SharedHttpPromotionMixin(_LiveVerifyHostMixin):
 
         method, probe_url, headers, body, observed_status, probe_stdout = matched_proof
         response_excerpt = redact_secrets(probe_stdout)[:1200]
-        build_evidence = _lv_attr("build_burp_and_curl_evidence", build_burp_and_curl_evidence)
+        build_evidence = _resolve_lv_attr(
+            "build_burp_and_curl_evidence", build_burp_and_curl_evidence
+        )
         evidence = build_evidence(
             method,
             probe_url,

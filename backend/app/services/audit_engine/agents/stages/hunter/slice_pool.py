@@ -161,7 +161,7 @@ class HunterSlicePoolMixin(_HunterHostMixin):
             ]
             if not ready:
                 return
-            group_fn = _hs_attr("group_findings_for_critic", group_findings_for_critic)
+            group_fn = _resolve_stage_attr("group_findings_for_critic", group_findings_for_critic)
             for batch in group_fn(
                 ready,
                 dual_critic_high_severity=bool(
@@ -271,9 +271,11 @@ class HunterSlicePoolMixin(_HunterHostMixin):
             "large_repo_threshold": 100,
         }
         funnel_selector = _hs_attr("select_funnel_stage", select_funnel_stage)
-        tier_selector = _hs_attr("select_hunter_tier", select_hunter_tier)
+        tier_selector = _resolve_stage_attr("select_hunter_tier", select_hunter_tier)
         extract_model_id = _hs_attr("_extract_model_id", _extract_model_id)
-        full_slice_interval = int(_hs_attr("_FULL_SLICE_INTERVAL", _FULL_SLICE_INTERVAL))
+        full_slice_interval = int(
+            _resolve_stage_attr("_FULL_SLICE_INTERVAL", _FULL_SLICE_INTERVAL)
+        )
 
         async def hunt(item: tuple[str, AuditSlice]) -> None:
             parent, slice_ = item

@@ -24,7 +24,7 @@ from .. import (
     _extract_recon_routes,
     _sanitize_ux_value,
 )
-from . import _hs_attr, _resolve_stage_attr
+from . import _resolve_stage_attr
 from .contracts import (
     _DEFAULT_RUN_HYBRID_JOERN_ENRICHMENT,
     _STANDARD_EXTERNAL_HUNTER_ROLES,
@@ -121,7 +121,9 @@ class HunterTaskAndJoernMixin(_HunterHostMixin):
             if recon_context:
                 task["recon_context"] = recon_context
         extract_routes = _resolve_stage_attr("_extract_recon_routes", _extract_recon_routes)
-        prefetch_builder = _hs_attr("build_slice_prefetch_packet", build_slice_prefetch_packet)
+        prefetch_builder = _resolve_stage_attr(
+            "build_slice_prefetch_packet", build_slice_prefetch_packet
+        )
         prefetch = prefetch_builder(
             slice_,
             self.call_supergraph,
@@ -189,7 +191,7 @@ class HunterTaskAndJoernMixin(_HunterHostMixin):
 
     def _resolve_hunter_prompt(self, slice_type: str, base_prompt: str) -> ResolvedPrompt:
         resolved = self.external_pack.resolve_prompt(f"hunter.{slice_type}", base_prompt)
-        standard_roles = _hs_attr(
+        standard_roles = _resolve_stage_attr(
             "_STANDARD_EXTERNAL_HUNTER_ROLES", _STANDARD_EXTERNAL_HUNTER_ROLES
         )
         if not resolved.is_external and slice_type not in standard_roles:
@@ -232,7 +234,7 @@ class HunterTaskAndJoernMixin(_HunterHostMixin):
         active_joern = _resolve_stage_attr(
             "run_hybrid_joern_enrichment", run_hybrid_joern_enrichment
         )
-        default_joern = _hs_attr(
+        default_joern = _resolve_stage_attr(
             "_DEFAULT_RUN_HYBRID_JOERN_ENRICHMENT", _DEFAULT_RUN_HYBRID_JOERN_ENRICHMENT
         )
         using_default_runner = active_joern is default_joern
@@ -372,7 +374,7 @@ class HunterTaskAndJoernMixin(_HunterHostMixin):
         base_gateway = self.gateway
         overrides = getattr(base_gateway, "_overrides", getattr(self, "_role_overrides", {}))
         default_llm = getattr(self, "_default_llm", base_gateway.service)
-        select_llm = _hs_attr("select_adaptive_role_llm", select_adaptive_role_llm)
+        select_llm = _resolve_stage_attr("select_adaptive_role_llm", select_adaptive_role_llm)
         selected = select_llm(
             role,
             overrides,

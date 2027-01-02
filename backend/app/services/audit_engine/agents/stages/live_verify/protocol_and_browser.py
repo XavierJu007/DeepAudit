@@ -203,7 +203,7 @@ async def _run_modern_protocol_live_probes(
             if isinstance(transport, (ManagedStackHttpTransport, ExternalStagingHttpTransport))
             else None
         )
-        probe_graphql = _lv_attr("probe_graphql_live", probe_graphql_live)
+        probe_graphql = _resolve_lv_attr("probe_graphql_live", probe_graphql_live)
         for ep in gql_paths[:2]:
             if hx_transport is None and mode == "external_staging":
                 continue
@@ -231,7 +231,7 @@ async def _run_modern_protocol_live_probes(
                 ws_paths.append(target)
         if not ws_paths:
             ws_paths = ["/ws"]
-        probe_ws = _lv_attr("probe_websocket_live", probe_websocket_live)
+        probe_ws = _resolve_lv_attr("probe_websocket_live", probe_websocket_live)
         for path in ws_paths[:2]:
             ws_url = f"{ws_scheme}://{parsed.hostname}:{port}{path}"
             try:
@@ -242,7 +242,7 @@ async def _run_modern_protocol_live_probes(
     safe_port = _lv_attr("_safe_url_port", _safe_url_port)
     grpc_port = safe_port(parsed)
     if has_grpc and host_reachable and parsed.hostname and grpc_port:
-        probe_grpc = _lv_attr("probe_grpc_reflection_live", probe_grpc_reflection_live)
+        probe_grpc = _resolve_lv_attr("probe_grpc_reflection_live", probe_grpc_reflection_live)
         try:
             report["grpc"] = await probe_grpc(parsed.hostname, grpc_port, timeout_s=8.0)
         except Exception as exc:
@@ -253,7 +253,7 @@ async def _run_modern_protocol_live_probes(
         if len(servers) == 1:
             rel_entry = str(servers[0].get("file_path") or "").strip()
             if rel_entry.endswith(".py") and not rel_entry.startswith("/") and ".." not in rel_entry:
-                probe_mcp = _lv_attr("probe_mcp_sandbox_live", probe_mcp_sandbox_live)
+                probe_mcp = _resolve_lv_attr("probe_mcp_sandbox_live", probe_mcp_sandbox_live)
                 try:
                     report["mcp_sandbox"] = await probe_mcp(
                         project_root,

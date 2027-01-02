@@ -43,7 +43,7 @@ from .ts_metrics import (
 def _java_base_type(type_node: Any) -> str:
     if type_node is None:
         return ""
-    raw = _node_text(type_node).split("<", 1)[0].strip()
+    raw = _qa_attr("_node_text", _node_text)(type_node).split("<", 1)[0].strip()
     return str(raw.rsplit(".", 1)[-1])
 
 

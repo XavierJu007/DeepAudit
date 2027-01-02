@@ -138,7 +138,9 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                     high_and_other.append(cand)
 
         medium_candidates.sort(key=lambda c: (0 if is_login_first(c) else 1, c.finding_id))
-        max_medium = int(_lv_attr("_MAX_MEDIUM_BLIND_REPRO_FINDINGS", _MAX_MEDIUM_BLIND_REPRO_FINDINGS))
+        max_medium = int(
+            _resolve_lv_attr("_MAX_MEDIUM_BLIND_REPRO_FINDINGS", _MAX_MEDIUM_BLIND_REPRO_FINDINGS)
+        )
         eligible = high_and_other + medium_candidates[:max_medium]
         eligible.sort(
             key=lambda c: (-_SEVERITY_RANK.get((c.severity or "").lower(), 0), c.finding_id)
@@ -177,7 +179,7 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
             "_project_repro_lessons_path", _project_repro_lessons_path
         )
         lessons_path = resolve_lessons_path(getattr(self.config, "project_id", None))
-        load_lessons = _lv_attr("load_repro_lessons", load_repro_lessons)
+        load_lessons = _resolve_lv_attr("load_repro_lessons", load_repro_lessons)
         prior_lessons: list[dict[str, Any]] = []
         try:
             prior_lessons = load_lessons(lessons_path)
@@ -190,7 +192,7 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                 refreshed_findings = (await self.board.to_snapshot()).get("findings") or {}
                 self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
 
-        jar_cls = _lv_attr("MultiRoleSessionJar", MultiRoleSessionJar)
+        jar_cls = _resolve_lv_attr("MultiRoleSessionJar", MultiRoleSessionJar)
         extract_routes_fn = _resolve_lv_attr("_extract_recon_routes", _extract_recon_routes)
         run_proto_probes = _resolve_lv_attr(
             "_run_modern_protocol_live_probes", _run_modern_protocol_live_probes
@@ -227,7 +229,9 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
             stack = stack_cls(blueprint, self.root, **stack_kwargs)
             try:
                 await stack.start()
-                transport_cls = _lv_attr("ManagedStackHttpTransport", ManagedStackHttpTransport)
+                transport_cls = _resolve_lv_attr(
+                    "ManagedStackHttpTransport", ManagedStackHttpTransport
+                )
                 transport = transport_cls(stack)
                 raw_route_matrix = getattr(self, "_raw_route_matrix", None) or extract_routes_fn(
                     getattr(self, "recon_model", None)
@@ -416,7 +420,7 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                 await _verify_composite_chains_live(self, transport, sessions=sessions)
 
         if collected_repro_records:
-            distill_fn = _lv_attr(
+            distill_fn = _resolve_lv_attr(
                 "distill_repro_failure_lessons", distill_repro_failure_lessons
             )
             try:

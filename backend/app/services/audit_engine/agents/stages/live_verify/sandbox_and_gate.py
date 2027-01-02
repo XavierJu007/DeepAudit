@@ -22,7 +22,7 @@ from .. import (
     _evaluate_finding_confirmation,
     _LoopBoundSandboxProxy,
 )
-from . import _lv_attr, _resolve_lv_attr
+from . import _resolve_lv_attr
 from .helpers_and_transports import (
     _VERIFIER_BASE_ITERATIONS,
     _VERIFIER_EXTENSION_ITERATIONS,
@@ -401,11 +401,15 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
             if isinstance(step, Mapping) and step.get("file_path")
         }
         is_multihop = len(chain) >= 3 or len(files) >= 2
-        base_iters = int(_lv_attr("_VERIFIER_BASE_ITERATIONS", _VERIFIER_BASE_ITERATIONS))
+        base_iters = int(_resolve_lv_attr("_VERIFIER_BASE_ITERATIONS", _VERIFIER_BASE_ITERATIONS))
         multihop_iters = int(
-            _lv_attr("_VERIFIER_HIGH_MULTIHOP_ITERATIONS", _VERIFIER_HIGH_MULTIHOP_ITERATIONS)
+            _resolve_lv_attr(
+                "_VERIFIER_HIGH_MULTIHOP_ITERATIONS", _VERIFIER_HIGH_MULTIHOP_ITERATIONS
+            )
         )
-        ext_iters = int(_lv_attr("_VERIFIER_EXTENSION_ITERATIONS", _VERIFIER_EXTENSION_ITERATIONS))
+        ext_iters = int(
+            _resolve_lv_attr("_VERIFIER_EXTENSION_ITERATIONS", _VERIFIER_EXTENSION_ITERATIONS)
+        )
         iterations = (
             multihop_iters if (severity in _HIGH_SEVERITIES and is_multihop) else base_iters
         )

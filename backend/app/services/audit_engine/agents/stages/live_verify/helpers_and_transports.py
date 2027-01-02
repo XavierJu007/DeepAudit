@@ -18,6 +18,7 @@ from ....blackboard import CandidateFinding
 from ....live_authz_prober import extract_confirmed_authz_direct_pass
 from ....runtime import ModelRole
 from .. import _sanitize_ux_value
+from . import _resolve_lv_attr
 
 if TYPE_CHECKING:
     from contextlib import AsyncExitStack
@@ -220,7 +221,10 @@ def _index_direct_pass_evidence(
     probe_report: Mapping[str, Any] | None,
     eligible: Sequence[Any],
 ) -> dict[str, Mapping[str, Any]]:
-    records = extract_confirmed_authz_direct_pass(probe_report, findings=eligible)
+    extract_direct = _resolve_lv_attr(
+        "extract_confirmed_authz_direct_pass", extract_confirmed_authz_direct_pass
+    )
+    records = extract_direct(probe_report, findings=eligible)
     indexed: dict[str, Mapping[str, Any]] = {}
     for rec in records:
         for fid in rec.get("matched_finding_ids") or ():

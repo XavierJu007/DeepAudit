@@ -19,7 +19,7 @@ from ....pipeline import build_ensemble_pass_llms
 from ....runtime import ModelRole
 from ...budget import AuditGateway
 from ...prompts import select_hunter_prompt
-from . import _hs_attr, _resolve_stage_attr
+from . import _resolve_stage_attr
 from .contracts import _HunterHostMixin
 
 
@@ -43,9 +43,11 @@ class HunterEnsembleMixin(_HunterHostMixin):
         if base_llm is None:
             base_llm = self.gateway.service
 
-        build_passes = _hs_attr("build_ensemble_pass_llms", build_ensemble_pass_llms)
-        order_slices = _hs_attr("order_slices_for_pass", order_slices_for_pass)
-        merge_findings = _hs_attr("merge_ensemble_pass_findings", merge_ensemble_pass_findings)
+        build_passes = _resolve_stage_attr("build_ensemble_pass_llms", build_ensemble_pass_llms)
+        order_slices = _resolve_stage_attr("order_slices_for_pass", order_slices_for_pass)
+        merge_findings = _resolve_stage_attr(
+            "merge_ensemble_pass_findings", merge_ensemble_pass_findings
+        )
 
         pass_entries = list(self.config.ensemble_pass_llms or ())
         if not pass_entries:
