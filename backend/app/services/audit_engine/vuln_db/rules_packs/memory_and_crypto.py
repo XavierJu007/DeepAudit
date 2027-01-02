@@ -70,10 +70,10 @@ _ALG_NONE_REJECT_RE = re.compile(
 
 _KID_ASSIGN_RE = re.compile(
     r"""
-    (?:(?:const|let|var|final|val|String)\s+)?
-    (?P<var>[A-Za-z_]\w*)
-    \s*(?::=|=)\s*
-    [^;\n]*
+    \b(?:(?:const|let|var|final|val|String)[ \t]+)?
+    (?P<var>[A-Za-z_]\w{0,64})\b
+    [ \t]*(?::=|=)[ \t]*
+    [^;\n]{0,200}
     (?:
         \[["']kid["']\]
       | \.get\s*\(\s*["']kid["']
@@ -116,7 +116,7 @@ _WEAK_RANDOM_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 _GO_MATH_RAND_IMPORT_RE = re.compile(
-    r"""(?:(?P<alias>[A-Za-z_]\w{0,48})[ \t]+)?["']math/rand(?:/v2)?["']"""
+    r"""(?:\b(?P<alias>[A-Za-z_]\w{0,48})\b[ \t]+)?["']math/rand(?:/v2)?["']"""
 )
 
 _UNSAFE_RAW_PTR_GUARD_RE = re.compile(
@@ -126,6 +126,7 @@ _UNSAFE_RAW_PTR_GUARD_RE = re.compile(
 _PROTO_GUARD_RE = re.compile(
     r"""(?:\b__proto__\b|\bconstructor\b|\bprototype\b)[\s\S]{0,80}(?:===|==|!==|!=|\bincludes\b|\bhas\b|\bcontinue\b|\breturn\b|\bthrow\b)|\bObject\.create\s*\(\s*null\s*\)"""
 )
+
 
 def _scan_jwt(
     file_path: str,
@@ -142,10 +143,9 @@ def _scan_jwt(
         for m in _sr_attr("_JWT_ALG_NONE_RE", _JWT_ALG_NONE_RE).finditer(clean):
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             line_txt = clean_lines[lineno - 1]
-            if (
-                _sr_attr("_ALG_NONE_REJECT_RE", _ALG_NONE_REJECT_RE).search(line_txt)
-                and "SigningMethodNone" not in m.group(0)
-            ):
+            if _sr_attr("_ALG_NONE_REJECT_RE", _ALG_NONE_REJECT_RE).search(
+                line_txt
+            ) and "SigningMethodNone" not in m.group(0):
                 continue
             _sr_attr("_emit", _emit)(
                 out,
@@ -172,77 +172,89 @@ def _scan_jwt(
             )
 
     # 2. Signature verification disabled / unverified parsing
-    for m in _sr_attr("re", re).finditer(
-        r"""verify_signature["']?\s*[:=]\s*False\b|\bjwt\.decode\s*\([^;\n]*\bverify\s*=\s*False\b|\bignoreExpiration\s*:\s*true\b""",
-        clean,
-    ):
-        lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="sem-jwt-verify-disabled",
-            title="JWT signature or expiration verification disabled",
-            title_zh="JWT 签名或过期校验被禁用",
-            description=(
-                "JWT decoding disables signature or expiration verification, allowing forged "
-                "or expired tokens to be accepted."
-            ),
-            cwe_id="CWE-347",
-            severity="critical",
-            category="auth",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation=(
-                "Keep verify_signature and expiration checks enabled and verify tokens with an "
-                "explicit algorithm allowlist."
-            ),
-        )
-
-    for m in _sr_attr("re", re).finditer(r"\b(?:ParseUnverified|parseClaimsJwt)\s*\(", clean):
-        lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-        ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=5, max_after=20)
-        window = "\n".join(clean_lines[ws:we])
-        if "ParseUnverified" in m.group(0) and _sr_attr("re", re).search(
-            r"\bjwt\.WithValidMethods\b|\b\w+\.Method\.\(\*jwt\.SigningMethod(?:RSA|ECDSA|Ed25519)\)",
-            window,
+    if "verify" in clean or "ignoreExpiration" in clean:
+        for m in _sr_attr("re", re).finditer(
+            r"""verify_signature["']?\s*[:=]\s*False\b|\bjwt\.decode\s*\([^;\n]*\bverify\s*=\s*False\b|\bignoreExpiration\s*:\s*true\b""",
+            clean,
         ):
-            continue
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="sem-jwt-verify-disabled",
-            title="JWT parsed without signature verification",
-            title_zh="JWT 未验签解析声明",
-            description=(
-                f"{m.group(0).rstrip('(')} parses JWT claims without verifying the cryptographic "
-                "signature."
-            ),
-            cwe_id="CWE-347",
-            severity="critical",
-            category="auth",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation=(
-                "Use verified parsing APIs (e.g. parseClaimsJws in JJWT, jwt.ParseWithClaims "
-                "with jwt.WithValidMethods in Go)."
-            ),
-        )
+            lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="sem-jwt-verify-disabled",
+                title="JWT signature or expiration verification disabled",
+                title_zh="JWT 签名或过期校验被禁用",
+                description=(
+                    "JWT decoding disables signature or expiration verification, allowing forged "
+                    "or expired tokens to be accepted."
+                ),
+                cwe_id="CWE-347",
+                severity="critical",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Keep verify_signature and expiration checks enabled and verify tokens with an "
+                    "explicit algorithm allowlist."
+                ),
+            )
 
-    if lang in {"javascript", "typescript"}:
+    if "ParseUnverified" in clean or "parseClaimsJwt" in clean:
+        for m in _sr_attr("re", re).finditer(r"\b(?:ParseUnverified|parseClaimsJwt)\s*\(", clean):
+            lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=5, max_after=20
+            )
+            window = "\n".join(clean_lines[ws:we])
+            if "ParseUnverified" in m.group(0) and _sr_attr("re", re).search(
+                r"\bjwt\.WithValidMethods\b|\b\w+\.Method\.\(\*jwt\.SigningMethod(?:RSA|ECDSA|Ed25519)\)",
+                window,
+            ):
+                continue
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="sem-jwt-verify-disabled",
+                title="JWT parsed without signature verification",
+                title_zh="JWT 未验签解析声明",
+                description=(
+                    f"{m.group(0).rstrip('(')} parses JWT claims without verifying the cryptographic "
+                    "signature."
+                ),
+                cwe_id="CWE-347",
+                severity="critical",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Use verified parsing APIs (e.g. parseClaimsJws in JJWT, jwt.ParseWithClaims "
+                    "with jwt.WithValidMethods in Go)."
+                ),
+            )
+
+    if lang in {"javascript", "typescript"} and "jwt.decode" in clean:
+        seen_js_decode_lines: set[int] = set()
         for m in _sr_attr("re", re).finditer(r"\bjwt\.decode\s*\(", clean):
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
-            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=10, max_after=20)
+            if lineno in seen_js_decode_lines:
+                continue
+            seen_js_decode_lines.add(lineno)
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=10, max_after=20
+            )
             window = "\n".join(clean_lines[ws:we])
-            if _sr_attr("re", re).search(r"\bcomplete\s*:\s*true\b", args_str) and _sr_attr("re", re).search(
-                r"\bjwt\.verify\s*\(", window
-            ):
+            if _sr_attr("re", re).search(r"\bcomplete\s*:\s*true\b", args_str) and _sr_attr(
+                "re", re
+            ).search(r"\bjwt\.verify\s*\(", window):
                 continue
             _sr_attr("_emit", _emit)(
                 out,
@@ -269,29 +281,63 @@ def _scan_jwt(
             )
 
     # 3. RS256 -> HS256 algorithm confusion & hardcoded weak secrets
-    for m in _sr_attr("_JWT_CALL_SECRET_RE", _JWT_CALL_SECRET_RE).finditer(clean):
-        lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-        args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
-        args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
-        call_text = f"{m.group(0)}{args_str})"
-        if len(args) >= 2:
-            key_arg = args[1]
-            # Public key passed with HS* or without explicit algorithm allowlist
-            if _sr_attr("_PUBLIC_KEY_VAR_RE", _PUBLIC_KEY_VAR_RE).search(key_arg) and not _sr_attr("_SAFE_ASYM_ALG_RE", _SAFE_ASYM_ALG_RE).search(call_text):
-                if _sr_attr("_HS_ALG_RE", _HS_ALG_RE).search(call_text) or not _sr_attr("re", re).search(
-                    r"\balgorithms?\b", call_text
+    if "jwt." in clean_lower:
+        for m in _sr_attr("_JWT_CALL_SECRET_RE", _JWT_CALL_SECRET_RE).finditer(clean):
+            lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
+            args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+            call_text = f"{m.group(0)}{args_str})"
+            if len(args) >= 2:
+                key_arg = args[1]
+                # Public key passed with HS* or without explicit algorithm allowlist
+                if _sr_attr("_PUBLIC_KEY_VAR_RE", _PUBLIC_KEY_VAR_RE).search(
+                    key_arg
+                ) and not _sr_attr("_SAFE_ASYM_ALG_RE", _SAFE_ASYM_ALG_RE).search(call_text):
+                    if _sr_attr("_HS_ALG_RE", _HS_ALG_RE).search(call_text) or not _sr_attr(
+                        "re", re
+                    ).search(r"\balgorithms?\b", call_text):
+                        _sr_attr("_emit", _emit)(
+                            out,
+                            seen,
+                            rule_id="sem-jwt-alg-confusion",
+                            title="JWT RS256/HS256 algorithm confusion risk",
+                            title_zh="JWT 公钥传入对称算法或缺少算法白名单（算法混淆）",
+                            description=(
+                                "A public key is passed to JWT verification/signing with an HMAC "
+                                "algorithm or without an explicit asymmetric algorithm allowlist."
+                            ),
+                            cwe_id="CWE-347",
+                            severity="critical",
+                            category="auth",
+                            language=lang,
+                            confidence="high",
+                            file_path=file_path,
+                            line=lineno,
+                            orig_lines=orig_lines,
+                            remediation=(
+                                "Pin verification explicitly to the expected asymmetric algorithm "
+                                "(e.g. algorithms=['RS256']) and never accept HS* with a public key."
+                            ),
+                        )
+                # Hardcoded literal secret directly in jwt.encode/decode/sign/verify
+                if (
+                    _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(key_arg, lang)
+                    and not _sr_attr("re", re).search(r"BEGIN\s+(?:RSA\s+)?PUBLIC\s+KEY", key_arg)
+                    and len(key_arg.strip("\"'` ")) >= 3
                 ):
                     _sr_attr("_emit", _emit)(
                         out,
                         seen,
-                        rule_id="sem-jwt-alg-confusion",
-                        title="JWT RS256/HS256 algorithm confusion risk",
-                        title_zh="JWT 公钥传入对称算法或缺少算法白名单（算法混淆）",
+                        rule_id="sem-jwt-hardcoded-secret",
+                        title="Hardcoded JWT signing or verification secret",
+                        title_zh="JWT 使用硬编码密钥签名或验签",
                         description=(
-                            "A public key is passed to JWT verification/signing with an HMAC "
-                            "algorithm or without an explicit asymmetric algorithm allowlist."
+                            "A hardcoded literal secret is passed directly to a JWT signing or "
+                            "verification call, enabling token forgery."
                         ),
-                        cwe_id="CWE-347",
+                        cwe_id="CWE-798",
                         severity="critical",
                         category="auth",
                         language=lang,
@@ -300,75 +346,57 @@ def _scan_jwt(
                         line=lineno,
                         orig_lines=orig_lines,
                         remediation=(
-                            "Pin verification explicitly to the expected asymmetric algorithm "
-                            "(e.g. algorithms=['RS256']) and never accept HS* with a public key."
+                            "Load high-entropy JWT signing secrets from a secrets manager or "
+                            "environment variable and fail closed if unset."
                         ),
+                        redact_secret=True,
                     )
-            # Hardcoded literal secret directly in jwt.encode/decode/sign/verify
-            if (
-                _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(key_arg, lang)
-                and not _sr_attr("re", re).search(r"BEGIN\s+(?:RSA\s+)?PUBLIC\s+KEY", key_arg)
-                and len(key_arg.strip("\"'` ")) >= 3
-            ):
-                _sr_attr("_emit", _emit)(
-                    out,
-                    seen,
-                    rule_id="sem-jwt-hardcoded-secret",
-                    title="Hardcoded JWT signing or verification secret",
-                    title_zh="JWT 使用硬编码密钥签名或验签",
-                    description=(
-                        "A hardcoded literal secret is passed directly to a JWT signing or "
-                        "verification call, enabling token forgery."
-                    ),
-                    cwe_id="CWE-798",
-                    severity="critical",
-                    category="auth",
-                    language=lang,
-                    confidence="high",
-                    file_path=file_path,
-                    line=lineno,
-                    orig_lines=orig_lines,
-                    remediation=(
-                        "Load high-entropy JWT signing secrets from a secrets manager or "
-                        "environment variable and fail closed if unset."
-                    ),
-                    redact_secret=True,
-                )
 
-    for m in _sr_attr("_JWT_SECRET_ASSIGN_RE", _JWT_SECRET_ASSIGN_RE).finditer(clean):
-        lit = (m.group("lit1") or m.group("lit2") or m.group("lit3") or "").strip("\"'")
-        if len(lit) < 3 or lit.lower() in {"changeme_disabled"}:
-            continue
-        lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="sem-jwt-hardcoded-secret",
-            title="Hardcoded or fallback weak JWT secret",
-            title_zh="JWT 密钥存在硬编码或默认回退值",
-            description=(
-                "A JWT secret variable is assigned a hardcoded literal or fallback default value."
-            ),
-            cwe_id="CWE-798",
-            severity="high",
-            category="auth",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation=(
-                "Remove hardcoded JWT secret fallbacks and fail startup when the secret env var "
-                "is missing or too short."
-            ),
-            redact_secret=True,
-        )
-
-    if lang == "go":
-        for m in _sr_attr("re", re).finditer(r"\bjwt\.Parse(?:WithClaims)?\s*\(", clean):
+    if "jwt" in clean_lower:
+        for m in _sr_attr("_JWT_SECRET_ASSIGN_RE", _JWT_SECRET_ASSIGN_RE).finditer(clean):
+            lit = (m.group("lit1") or m.group("lit2") or m.group("lit3") or "").strip("\"'")
+            if len(lit) < 3 or lit.lower() in {"changeme_disabled"}:
+                continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
-            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=10, max_after=25)
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="sem-jwt-hardcoded-secret",
+                title="Hardcoded or fallback weak JWT secret",
+                title_zh="JWT 密钥存在硬编码或默认回退值",
+                description=(
+                    "A JWT secret variable is assigned a hardcoded literal or fallback default value."
+                ),
+                cwe_id="CWE-798",
+                severity="high",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Remove hardcoded JWT secret fallbacks and fail startup when the secret env var "
+                    "is missing or too short."
+                ),
+                redact_secret=True,
+            )
+
+    if lang == "go" and "jwt.Parse" in clean:
+        seen_go_parse_lines: set[int] = set()
+        for m in _sr_attr("re", re).finditer(r"\bjwt\.Parse(?:WithClaims)?\s*\(", clean):
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
+            if "func(" not in args_str and "func (" not in args_str:
+                continue
+            lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
+            if lineno in seen_go_parse_lines:
+                continue
+            seen_go_parse_lines.add(lineno)
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=10, max_after=25
+            )
             window = args_str + "\n" + "\n".join(clean_lines[ws:we])
             if _sr_attr("re", re).search(
                 r"\bjwt\.WithValidMethods\b|\b\w+\.Method\.\(\*jwt\.SigningMethod(?:RSA|ECDSA|Ed25519)\)|"
@@ -376,30 +404,29 @@ def _scan_jwt(
                 window,
             ):
                 continue
-            if "func(" in args_str or "func (" in args_str:
-                _sr_attr("_emit", _emit)(
-                    out,
-                    seen,
-                    rule_id="sem-jwt-alg-confusion",
-                    title="Go JWT keyfunc missing signing algorithm validation",
-                    title_zh="Go JWT keyfunc 未校验签名算法",
-                    description=(
-                        "Go jwt.Parse/ParseWithClaims supplies a key callback without restricting "
-                        "accepted signing methods via jwt.WithValidMethods or a token.Method check."
-                    ),
-                    cwe_id="CWE-347",
-                    severity="high",
-                    category="auth",
-                    language=lang,
-                    confidence="high",
-                    file_path=file_path,
-                    line=lineno,
-                    orig_lines=orig_lines,
-                    remediation=(
-                        "Pass jwt.WithValidMethods([]string{\"RS256\"}) and assert token.Method "
-                        "inside the keyfunc."
-                    ),
-                )
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="sem-jwt-alg-confusion",
+                title="Go JWT keyfunc missing signing algorithm validation",
+                title_zh="Go JWT keyfunc 未校验签名算法",
+                description=(
+                    "Go jwt.Parse/ParseWithClaims supplies a key callback without restricting "
+                    "accepted signing methods via jwt.WithValidMethods or a token.Method check."
+                ),
+                cwe_id="CWE-347",
+                severity="high",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    'Pass jwt.WithValidMethods([]string{"RS256"}) and assert token.Method '
+                    "inside the keyfunc."
+                ),
+            )
 
     # 4. JWT kid header passed into file path or SQL query
     if "kid" not in clean and "getKeyId" not in clean:
@@ -408,24 +435,42 @@ def _scan_jwt(
     for m in _sr_attr("_KID_ASSIGN_RE", _KID_ASSIGN_RE).finditer(clean):
         var_name = m.group("var")
         if var_name and var_name not in {"if", "return"}:
-            kid_vars.append((var_name, _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())))
+            kid_vars.append(
+                (var_name, _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start()))
+            )
+
+    path_sink_re = _sr_attr("_PATH_SINK_RE", _PATH_SINK_RE)
+    sql_call_re = _sr_attr("_SQL_CALL_RE", _SQL_CALL_RE)
+    sql_verb_re = _sr_attr("_SQL_VERB_RE", _SQL_VERB_RE)
+    kid_inline_re = _sr_attr("_KID_INLINE_RE", _KID_INLINE_RE)
+    re_mod = _sr_attr("re", re)
 
     for lineno, line_txt in enumerate(clean_lines, start=1):
-        inline_kid = bool(_sr_attr("_KID_INLINE_RE", _KID_INLINE_RE).search(line_txt))
+        has_path = bool(path_sink_re.search(line_txt))
+        sql_m = sql_call_re.search(line_txt) if sql_verb_re.search(line_txt) else None
+        if not has_path and sql_m is None:
+            continue
+        inline_kid = bool(kid_inline_re.search(line_txt))
         active_vars: list[str] = []
         if not inline_kid:
             for var_name, assign_line in kid_vars:
-                if assign_line < lineno <= assign_line + 35 and _sr_attr("re", re).search(
-                    rf"\b{_sr_attr('re', re).escape(var_name)}\b", line_txt
+                if (
+                    assign_line < lineno <= assign_line + 35
+                    and var_name in line_txt
+                    and re_mod.search(rf"\b{re_mod.escape(var_name)}\b", line_txt)
                 ):
                     active_vars.append(var_name)
         if not inline_kid and not active_vars:
             continue
 
-        ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=15, max_after=3)
+        ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+            clean_lines, lineno, lang, max_before=15, max_after=3
+        )
         guard_window = "\n".join(clean_lines[ws:lineno])
 
-        if _sr_attr("_PATH_SINK_RE", _PATH_SINK_RE).search(line_txt) and not _sr_attr("_PATH_ALLOWLIST_GUARD_RE", _PATH_ALLOWLIST_GUARD_RE).search(guard_window):
+        if has_path and not _sr_attr("_PATH_ALLOWLIST_GUARD_RE", _PATH_ALLOWLIST_GUARD_RE).search(
+            guard_window
+        ):
             _sr_attr("_emit", _emit)(
                 out,
                 seen,
@@ -450,17 +495,25 @@ def _scan_jwt(
                 ),
             )
 
-        if _sr_attr("_SQL_CALL_RE", _SQL_CALL_RE).search(line_txt) and _sr_attr("_SQL_VERB_RE", _SQL_VERB_RE).search(line_txt):
-            call_m = _sr_attr("_SQL_CALL_RE", _SQL_CALL_RE).search(line_txt)
-            assert call_m is not None
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(line_txt, call_m.end() - 1)
+        if sql_m is not None:
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                line_txt, sql_m.end() - 1
+            )
             args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
             # Parameterized queries pass kid as a separate parameter alongside placeholder
-            if len(args) >= 2 and _sr_attr("_SQL_PARAM_MARKER_RE", _SQL_PARAM_MARKER_RE).search(args[0]) and all(
-                not _sr_attr("re", re).search(rf"\b{_sr_attr('re', re).escape(v)}\b", args[0]) for v in active_vars
+            if (
+                len(args) >= 2
+                and _sr_attr("_SQL_PARAM_MARKER_RE", _SQL_PARAM_MARKER_RE).search(args[0])
+                and all(
+                    not _sr_attr("re", re).search(rf"\b{_sr_attr('re', re).escape(v)}\b", args[0])
+                    for v in active_vars
+                )
             ):
                 continue
-            if _sr_attr("re", re).search(r"""f["']|`[^`]*\$\{|["']\s*(?:\+|\.|%)|\b(?:fmt\.Sprintf|\.format\s*\()""", args_str):
+            if _sr_attr("re", re).search(
+                r"""f["']|`[^`]*\$\{|["']\s*(?:\+|\.|%)|\b(?:fmt\.Sprintf|\.format\s*\()""",
+                args_str,
+            ):
                 _sr_attr("_emit", _emit)(
                     out,
                     seen,
@@ -484,6 +537,7 @@ def _scan_jwt(
                         "validate kid against an expected format."
                     ),
                 )
+
 
 def _scan_weak_random_tokens(
     file_path: str,
@@ -525,14 +579,20 @@ def _scan_weak_random_tokens(
             for idx, ln in enumerate(clean_lines[ctx_start:ctx_end], start=ctx_start + 1)
             if idx == lineno or not _sr_attr("_CSPRNG_SAFE_RE", _CSPRNG_SAFE_RE).search(ln)
         ]
-        ws, _ = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=20, max_after=0)
+        ws, _ = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+            clean_lines, lineno, lang, max_before=20, max_after=0
+        )
         func_header = clean_lines[ws] if ws < len(clean_lines) else ""
         # Split camelCase and snake_case so reset_token / makeOtp match word boundaries.
-        ctx_words = _sr_attr("re", re).sub(
-            r"([a-z0-9])([A-Z])",
-            r"\1 \2",
-            "\n".join((*context_lines, func_header)),
-        ).replace("_", " ")
+        ctx_words = (
+            _sr_attr("re", re)
+            .sub(
+                r"([a-z0-9])([A-Z])",
+                r"\1 \2",
+                "\n".join((*context_lines, func_header)),
+            )
+            .replace("_", " ")
+        )
         if not _sr_attr("_AUTH_TOKEN_CTX_RE", _AUTH_TOKEN_CTX_RE).search(ctx_words):
             continue
         _sr_attr("_emit", _emit)(
@@ -560,6 +620,7 @@ def _scan_weak_random_tokens(
             ),
         )
 
+
 def _scan_deep_lang_sinks(
     file_path: str,
     clean: str,
@@ -572,8 +633,12 @@ def _scan_deep_lang_sinks(
     if lang == "go":
         # 1. Go template.HTML unsanitized cast
         for m in _sr_attr("re", re).finditer(r"\btemplate\.(?:HTML|JS|URL|CSS)\s*\(", clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
-            if not args_str.strip() or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(args_str, lang):
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
+            if not args_str.strip() or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(
+                args_str, lang
+            ):
                 continue
             if _sr_attr("re", re).search(r"\b(?:EscapeString|bluemonday|Sanitize)\b", args_str):
                 continue
@@ -598,21 +663,36 @@ def _scan_deep_lang_sinks(
 
         # 2. Go filepath.Join traversal without prefix guard
         for m in _sr_attr("re", re).finditer(r"\bfilepath\.Join\s*\(", clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
             args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
-            if len(args) < 2 or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(args[1], lang):
+            if len(args) < 2 or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(
+                args[1], lang
+            ):
                 continue
             if _sr_attr("re", re).search(r"\bfilepath\.Base\s*\(", args_str):
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=5, max_after=10)
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=5, max_after=10
+            )
             window = "\n".join(clean_lines[ws:we])
-            has_io = bool(_sr_attr("re", re).search(r"\b(?:os\.(?:Open|ReadFile|WriteFile|Create|Remove)|ioutil\.ReadFile|http\.ServeFile)\s*\(", window))
+            has_io = bool(
+                _sr_attr("re", re).search(
+                    r"\b(?:os\.(?:Open|ReadFile|WriteFile|Create|Remove)|ioutil\.ReadFile|http\.ServeFile)\s*\(",
+                    window,
+                )
+            )
             if not has_io:
                 continue
             has_guard = bool(
-                _sr_attr("re", re).search(r"\b(?:strings\.HasPrefix|filepath\.Rel|os\.Root)\b", window)
-                and _sr_attr("re", re).search(r"(?:filepath\.Separator|os\.PathSeparator|[\"']/[\"']|\"\.\.\")", window)
+                _sr_attr("re", re).search(
+                    r"\b(?:strings\.HasPrefix|filepath\.Rel|os\.Root)\b", window
+                )
+                and _sr_attr("re", re).search(
+                    r"(?:filepath\.Separator|os\.PathSeparator|[\"']/[\"']|\"\.\.\")", window
+                )
             )
             if has_guard:
                 continue
@@ -663,12 +743,16 @@ def _scan_deep_lang_sinks(
         ):
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             stmt_tail = clean[m.end() : min(len(clean), m.end() + 220)].split(";", 1)[0]
-            if not _sr_attr("re", re).search(r"""\.arg\s*\(\s*["'](?:-c|/c|/C|-Command)["']\s*\)""", stmt_tail):
+            if not _sr_attr("re", re).search(
+                r"""\.arg\s*\(\s*["'](?:-c|/c|/C|-Command)["']\s*\)""", stmt_tail
+            ):
                 continue
             arg_calls = list(_sr_attr("re", re).finditer(r"\.arg\s*\(", stmt_tail))
             if len(arg_calls) < 2:
                 continue
-            cmd_arg, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(stmt_tail, arg_calls[1].end() - 1)
+            cmd_arg, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                stmt_tail, arg_calls[1].end() - 1
+            )
             if _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(cmd_arg, lang):
                 continue
             _sr_attr("_emit", _emit)(
@@ -677,7 +761,7 @@ def _scan_deep_lang_sinks(
                 rule_id="sem-rust-command-shell-injection",
                 title="Rust Command spawns shell interpreter with dynamic command string",
                 title_zh="Rust Command 调用 shell 并传入动态命令存在注入风险",
-                description="Command::new(\"sh\").arg(\"-c\").arg(dynamic) passes non-static data to a shell interpreter.",
+                description='Command::new("sh").arg("-c").arg(dynamic) passes non-static data to a shell interpreter.',
                 cwe_id="CWE-78",
                 severity="critical",
                 category="command_injection",
@@ -692,9 +776,12 @@ def _scan_deep_lang_sinks(
         # 2. Rust unchecked unsafe raw pointer dereference
         for m in _sr_attr("re", re).finditer(r"\bunsafe\s*\{", clean):
             brace_open = m.end() - 1
+            end_limit = min(len(clean), brace_open + 2000)
+            if clean.find("}", brace_open + 1, end_limit) == -1:
+                continue
             depth = 0
             end_idx = brace_open
-            for idx in range(brace_open, len(clean)):
+            for idx in range(brace_open, end_limit):
                 if clean[idx] == "{":
                     depth += 1
                 elif clean[idx] == "}":
@@ -704,9 +791,13 @@ def _scan_deep_lang_sinks(
                         break
             block = clean[brace_open + 1 : end_idx]
             block_start_line = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-            ws, _ = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, block_start_line, lang, max_before=8, max_after=0)
-            pre_ctx = "\n".join(clean_lines[ws : block_start_line])
-            if _sr_attr("_UNSAFE_RAW_PTR_GUARD_RE", _UNSAFE_RAW_PTR_GUARD_RE).search(pre_ctx + "\n" + block):
+            ws, _ = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, block_start_line, lang, max_before=8, max_after=0
+            )
+            pre_ctx = "\n".join(clean_lines[ws:block_start_line])
+            if _sr_attr("_UNSAFE_RAW_PTR_GUARD_RE", _UNSAFE_RAW_PTR_GUARD_RE).search(
+                pre_ctx + "\n" + block
+            ):
                 continue
             deref_m = _sr_attr("re", re).search(
                 r"(?:(?:=\s*|return\s+|;\s*|\(\s*|^\s*)\*\s*(?!mut\b|const\b)[a-zA-Z_]\w*|\b(?:ptr::read|ptr::write|ptr::copy_nonoverlapping|slice::from_raw_parts(?:_mut)?)\s*\()",
@@ -715,7 +806,9 @@ def _scan_deep_lang_sinks(
             )
             if not deref_m:
                 continue
-            lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, brace_open + 1 + deref_m.start())
+            lineno = _sr_attr("_line_of_offset", _line_of_offset)(
+                clean, brace_open + 1 + deref_m.start()
+            )
             _sr_attr("_emit", _emit)(
                 out,
                 seen,
@@ -737,7 +830,9 @@ def _scan_deep_lang_sinks(
     elif lang == "python":
         # 1. pickle / _pickle / cPickle / dill / cloudpickle
         has_restricted = "RestrictedUnpickler" in clean
-        for m in _sr_attr("re", re).finditer(r"\b(?:pickle|_pickle|cPickle|dill|cloudpickle)\.(?:loads|load)\s*\(", clean):
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?:pickle|_pickle|cPickle|dill|cloudpickle)\.(?:loads|load)\s*\(", clean
+        ):
             if has_restricted:
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
@@ -760,7 +855,9 @@ def _scan_deep_lang_sinks(
             )
 
         # 2. marshal / shelve
-        for m in _sr_attr("re", re).finditer(r"\b(?:marshal\.(?:loads|load)|shelve\.open)\s*\(", clean):
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?:marshal\.(?:loads|load)|shelve\.open)\s*\(", clean
+        ):
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             _sr_attr("_emit", _emit)(
                 out,
@@ -782,7 +879,9 @@ def _scan_deep_lang_sinks(
 
         # 3. torch.load without weights_only=True
         for m in _sr_attr("re", re).finditer(r"\btorch\.load\s*\(", clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
             if _sr_attr("re", re).search(r"\bweights_only\s*=\s*True\b", args_str):
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
@@ -811,13 +910,21 @@ def _scan_deep_lang_sinks(
             clean,
         ):
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
-            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(clean_lines, lineno, lang, max_before=4, max_after=16)
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=4, max_after=16
+            )
             window = "\n".join(clean_lines[ws:we])
             if _sr_attr("re", re).search(r"\b__proto__\b|\bconstructor\.prototype\b", m.group(0)):
-                if _sr_attr("_PROTO_GUARD_RE", _PROTO_GUARD_RE).search(clean_lines[lineno - 1]) or _sr_attr("re", re).search(r"(?:===|!==|==|!=)\s*[\"']__proto__[\"']", clean_lines[lineno - 1]):
+                if _sr_attr("_PROTO_GUARD_RE", _PROTO_GUARD_RE).search(
+                    clean_lines[lineno - 1]
+                ) or _sr_attr("re", re).search(
+                    r"(?:===|!==|==|!=)\s*[\"']__proto__[\"']", clean_lines[lineno - 1]
+                ):
                     continue
             else:
-                if not _sr_attr("re", re).search(r"\b[A-Za-z_]\w*\s*\[\s*[A-Za-z_]\w*\s*\]\s*=", window):
+                if not _sr_attr("re", re).search(
+                    r"\b[A-Za-z_]\w*\s*\[\s*[A-Za-z_]\w*\s*\]\s*=", window
+                ):
                     continue
                 if _sr_attr("_PROTO_GUARD_RE", _PROTO_GUARD_RE).search(window):
                     continue
@@ -840,10 +947,17 @@ def _scan_deep_lang_sinks(
             )
 
         # 2. JS/TS vm.runInNewContext / runInThisContext / vm.Script escape
-        for m in _sr_attr("re", re).finditer(r"\b(?:vm\.(?:runInNewContext|runInThisContext|runInContext)|new\s+vm\.Script)\s*\(", clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?:vm\.(?:runInNewContext|runInThisContext|runInContext)|new\s+vm\.Script)\s*\(",
+            clean,
+        ):
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
             args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
-            if not args or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(args[0], lang):
+            if not args or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(
+                args[0], lang
+            ):
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             _sr_attr("_emit", _emit)(
@@ -865,13 +979,24 @@ def _scan_deep_lang_sinks(
             )
 
         # 3. JS/TS child_process spawn/execFile with shell: true
-        for m in _sr_attr("re", re).finditer(r"\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(", clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(clean, m.end() - 1)
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(", clean
+        ):
+            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+                clean, m.end() - 1
+            )
             if not _sr_attr("re", re).search(r"\bshell\s*:\s*true\b", args_str):
                 continue
             args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
-            if args and _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(args[0], lang) and (
-                len(args) < 3 or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(args[1].strip("[] "), lang)
+            if (
+                args
+                and _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(args[0], lang)
+                and (
+                    len(args) < 3
+                    or _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(
+                        args[1].strip("[] "), lang
+                    )
+                )
             ):
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
@@ -1074,8 +1199,94 @@ _C_FREE_STMT_RE = re.compile(
 )
 
 _C_FUNC_BOUNDARY_RE = re.compile(
-    r"^\}$|^[A-Za-z_][^;\n()]*\([^;\n)]*\)(?:[ \t]+const)?(?:[ \t]*\{)?$"
+    r"^\}[ \t]*$"
+    r"|^(?!(?:if|for|while|switch|catch|else|return)\b)[A-Za-z_~][^;\n()=]*\([^;\n)]*\)(?:[ \t]+const)?(?:[ \t]*\{)?[ \t]*$"
+    r"|^[ \t]+(?!(?:if|for|while|switch|catch|else|return)\b)[A-Za-z_~][^;\n()=]{0,120}[ \t*&:][A-Za-z_~]\w*[ \t]*\([^;\n)]*\)(?:[ \t]+(?:const|noexcept|override|final)){0,4}[ \t]*\{[ \t]*$"
 )
+
+_STATIC_IV_SINKS_BY_LANG: dict[str, list[tuple[re.Pattern[str], int, tuple[str, ...]]]] = {
+    "python": [
+        (re.compile(r"\bAES\.new\s*\("), 2, ("iv", "nonce")),
+        (re.compile(r"\bmodes\.(?:CBC|CFB|OFB|CTR|GCM)\s*\("), 0, ("initialization_vector",)),
+        (re.compile(r"\.(?:encrypt|decrypt)\s*\("), 0, ("nonce",)),
+    ],
+    "javascript": [(re.compile(r"\b(?:crypto\.)?create(?:Cipher|Decipher)iv\s*\("), 2, ())],
+    "typescript": [(re.compile(r"\b(?:crypto\.)?create(?:Cipher|Decipher)iv\s*\("), 2, ())],
+    "java": [
+        (re.compile(r"\bnew\s+IvParameterSpec\s*\("), 0, ()),
+        (re.compile(r"\bnew\s+GCMParameterSpec\s*\("), 1, ()),
+    ],
+    "kotlin": [
+        (re.compile(r"\bIvParameterSpec\s*\("), 0, ()),
+        (re.compile(r"\bGCMParameterSpec\s*\("), 1, ()),
+    ],
+    "go": [
+        (
+            re.compile(
+                r"\bcipher\.New(?:CBCEncrypter|CBCDecrypter|CFBEncrypter|CFBDecrypter|OFB|CTR)\s*\("
+            ),
+            1,
+            (),
+        ),
+        (re.compile(r"\b(?:gcm|aead)\.(?:Seal|Open)\s*\("), 1, ()),
+    ],
+    "php": [(re.compile(r"\bopenssl_encrypt\s*\("), 4, ())],
+    "c": [(re.compile(r"\bEVP_(?:Encrypt|Decrypt)Init_ex\s*\("), 4, ())],
+    "cpp": [(re.compile(r"\bEVP_(?:Encrypt|Decrypt)Init_ex\s*\("), 4, ())],
+}
+
+_BCRYPT_SINKS_BY_LANG: dict[str, list[tuple[re.Pattern[str], int, tuple[str, ...]]]] = {
+    "python": [(re.compile(r"\bbcrypt\.gensalt\s*\("), 0, ("rounds",))],
+    "javascript": [(re.compile(r"\bbcrypt\.(?:hash|hashSync|genSalt|genSaltSync)\s*\("), 1, ())],
+    "typescript": [(re.compile(r"\bbcrypt\.(?:hash|hashSync|genSalt|genSaltSync)\s*\("), 1, ())],
+    "java": [
+        (re.compile(r"\bBCrypt\.gensalt\s*\("), 0, ()),
+        (re.compile(r"\bnew\s+BCryptPasswordEncoder\s*\("), 0, ()),
+    ],
+    "kotlin": [
+        (re.compile(r"\bBCrypt\.gensalt\s*\("), 0, ()),
+        (re.compile(r"\bBCryptPasswordEncoder\s*\("), 0, ()),
+    ],
+    "go": [(re.compile(r"\bbcrypt\.GenerateFromPassword\s*\("), 1, ())],
+}
+
+_PBKDF2_SINKS_BY_LANG: dict[
+    str, list[tuple[re.Pattern[str], int, tuple[str, ...], int, tuple[str, ...]]]
+] = {
+    "python": [
+        (re.compile(r"\bhashlib\.pbkdf2_hmac\s*\("), 2, ("salt",), 3, ("iterations",)),
+        (re.compile(r"\bPBKDF2HMAC\s*\("), 2, ("salt",), 3, ("iterations",)),
+    ],
+    "javascript": [(re.compile(r"\b(?:crypto\.)?pbkdf2(?:Sync)?\s*\("), 1, (), 2, ())],
+    "typescript": [(re.compile(r"\b(?:crypto\.)?pbkdf2(?:Sync)?\s*\("), 1, (), 2, ())],
+    "java": [(re.compile(r"\bnew\s+PBEKeySpec\s*\("), 1, (), 2, ())],
+    "kotlin": [(re.compile(r"\bPBEKeySpec\s*\("), 1, (), 2, ())],
+    "go": [(re.compile(r"\bpbkdf2\.Key\s*\("), 1, (), 2, ())],
+    "csharp": [(re.compile(r"\bnew\s+Rfc2898DeriveBytes\s*\("), 1, (), 2, ())],
+}
+
+_SCRYPT_SINKS_BY_LANG: dict[
+    str, list[tuple[re.Pattern[str], int, tuple[str, ...], int, tuple[str, ...]]]
+] = {
+    "python": [
+        (re.compile(r"\bhashlib\.scrypt\s*\("), 1, ("salt",), 2, ("n",)),
+        (re.compile(r"\bScrypt\s*\("), 0, ("salt",), 2, ("n",)),
+    ],
+    "javascript": [(re.compile(r"\b(?:crypto\.)?scrypt(?:Sync)?\s*\("), 1, (), 3, ())],
+    "typescript": [(re.compile(r"\b(?:crypto\.)?scrypt(?:Sync)?\s*\("), 1, (), 3, ())],
+    "go": [(re.compile(r"\bscrypt\.Key\s*\("), 1, (), 2, ())],
+}
+
+_HMAC_CALL_SINKS_BY_LANG: dict[str, list[tuple[re.Pattern[str], int]]] = {
+    "python": [(re.compile(r"\bhmac\.(?:new|digest)\s*\("), 0)],
+    "javascript": [(re.compile(r"\b(?:crypto\.)?createHmac\s*\("), 1)],
+    "typescript": [(re.compile(r"\b(?:crypto\.)?createHmac\s*\("), 1)],
+    "go": [(re.compile(r"\bhmac\.New\s*\("), 1)],
+    "php": [(re.compile(r"\bhash_hmac\s*\("), 2)],
+    "java": [(re.compile(r"\bnew\s+SecretKeySpec\s*\("), 0)],
+    "kotlin": [(re.compile(r"\bSecretKeySpec\s*\("), 0)],
+    "csharp": [(re.compile(r"\bnew\s+HMAC(?:SHA256|SHA512|SHA1|MD5)\s*\("), 0)],
+}
 
 
 def _build_line_starts(text: str) -> list[int]:
@@ -1307,60 +1518,79 @@ def _scan_crypto_ciphers_and_keys(
     seen: set[tuple[str, int, str]],
 ) -> None:
     line_starts = _build_line_starts(clean)
+    clean_lower = clean.lower()
 
     # 1. AES-ECB mode
-    ecb_re = _PHP_OPENSSL_ECB_RE if lang == "php" else _AES_ECB_RE
-    for m in ecb_re.finditer(clean):
-        lineno = _fast_line_of(line_starts, m.start())
-        if _LINE_REJECTION_GUARD_RE.search(clean_lines[lineno - 1]):
-            continue
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="v34-crypto-aes-ecb-mode",
-            title="AES cipher configured in insecure ECB mode",
-            title_zh="AES 使用不安全的 ECB 分组模式",
-            description=(
-                "AES-ECB encrypts identical plaintext blocks into identical ciphertext blocks "
-                "without semantic security or integrity protection."
-            ),
-            cwe_id="CWE-327",
-            severity="high",
-            category="crypto",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation="Use authenticated encryption such as AES-GCM (MODE_GCM / AES/GCM/NoPadding) or ChaCha20-Poly1305.",
-        )
+    if "ecb" in clean_lower or "aes" in clean_lower:
+        ecb_re = _PHP_OPENSSL_ECB_RE if lang == "php" else _AES_ECB_RE
+        for m in ecb_re.finditer(clean):
+            lineno = _fast_line_of(line_starts, m.start())
+            if _LINE_REJECTION_GUARD_RE.search(clean_lines[lineno - 1]):
+                continue
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-crypto-aes-ecb-mode",
+                title="AES cipher configured in insecure ECB mode",
+                title_zh="AES 使用不安全的 ECB 分组模式",
+                description=(
+                    "AES-ECB encrypts identical plaintext blocks into identical ciphertext blocks "
+                    "without semantic security or integrity protection."
+                ),
+                cwe_id="CWE-327",
+                severity="high",
+                category="crypto",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use authenticated encryption such as AES-GCM (MODE_GCM / AES/GCM/NoPadding) or ChaCha20-Poly1305.",
+            )
 
     # 2. Deprecated/broken symmetric ciphers (DES, 3DES, RC4/ARC4, Blowfish)
-    dep_re = _PHP_OPENSSL_DEPRECATED_RE if lang == "php" else _DEPRECATED_CIPHER_RE
-    for m in dep_re.finditer(clean):
-        lineno = _fast_line_of(line_starts, m.start())
-        if _LINE_REJECTION_GUARD_RE.search(clean_lines[lineno - 1]):
-            continue
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="v34-crypto-deprecated-cipher",
-            title="Deprecated or broken symmetric cipher used (DES/3DES/RC4/Blowfish)",
-            title_zh="使用已被淘汰的弱对称加密算法 (DES/3DES/RC4/Blowfish)",
-            description=(
-                "Legacy ciphers such as DES, 3DES, RC4/ARC4, and Blowfish suffer from small "
-                "key/block sizes or statistical biases enabling plaintext recovery."
-            ),
-            cwe_id="CWE-327",
-            severity="high",
-            category="crypto",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation="Migrate symmetric encryption to AES-256-GCM or ChaCha20-Poly1305.",
+    if any(
+        tok in clean_lower
+        for tok in (
+            "des",
+            "rc4",
+            "rc2",
+            "arc4",
+            "arcfour",
+            "blowfish",
+            "bf-",
+            "bf_",
+            "cast5",
+            "seed",
+            "idea",
+            "mcrypt_",
         )
+    ):
+        dep_re = _PHP_OPENSSL_DEPRECATED_RE if lang == "php" else _DEPRECATED_CIPHER_RE
+        for m in dep_re.finditer(clean):
+            lineno = _fast_line_of(line_starts, m.start())
+            if _LINE_REJECTION_GUARD_RE.search(clean_lines[lineno - 1]):
+                continue
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-crypto-deprecated-cipher",
+                title="Deprecated or broken symmetric cipher used (DES/3DES/RC4/Blowfish)",
+                title_zh="使用已被淘汰的弱对称加密算法 (DES/3DES/RC4/Blowfish)",
+                description=(
+                    "Legacy ciphers such as DES, 3DES, RC4/ARC4, and Blowfish suffer from small "
+                    "key/block sizes or statistical biases enabling plaintext recovery."
+                ),
+                cwe_id="CWE-327",
+                severity="high",
+                category="crypto",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Migrate symmetric encryption to AES-256-GCM or ChaCha20-Poly1305.",
+            )
 
     # 3. Static or zero IV/nonce in AES-CBC/GCM/ChaCha20
     _scan_static_iv_nonce(file_path, clean, clean_lines, orig_lines, line_starts, lang, out, seen)
@@ -1369,45 +1599,46 @@ def _scan_crypto_ciphers_and_keys(
     _scan_weak_kdf(file_path, clean, clean_lines, orig_lines, line_starts, lang, out, seen)
 
     # 5. MD5/SHA1 used for password hashing
-    hash_re = _PHP_WEAK_HASH_RE if lang == "php" else _WEAK_HASH_RE
-    for m in hash_re.finditer(clean):
-        lineno = _fast_line_of(line_starts, m.start())
-        line_txt = clean_lines[lineno - 1]
-        if lang == "python" and re.search(r"\busedforsecurity\s*=\s*False\b", line_txt):
-            continue
-        ws, we = cast(
-            tuple[int, int],
-            _sr_attr("_find_enclosing_window", _find_enclosing_window)(
-                clean_lines, lineno, lang, max_before=15, max_after=3
-            ),
-        )
-        func_header = clean_lines[ws] if ws < len(clean_lines) else ""
-        ctx_start = max(ws, lineno - 3)
-        ctx_end = min(we, lineno + 2)
-        ctx_raw = "\n".join((*clean_lines[ctx_start:ctx_end], func_header))
-        ctx_words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", ctx_raw).replace("_", " ")
-        if not _PASSWORD_CTX_RE.search(ctx_words):
-            continue
-        _sr_attr("_emit", _emit)(
-            out,
-            seen,
-            rule_id="v34-crypto-weak-password-hash",
-            title="MD5/SHA-1 used for password hashing",
-            title_zh="使用 MD5/SHA-1 弱哈希算法存储或校验密码",
-            description=(
-                "Fast unsalted cryptographic hashes like MD5 and SHA-1 allow rapid offline "
-                "brute-force and rainbow-table cracking of passwords."
-            ),
-            cwe_id="CWE-328",
-            severity="high",
-            category="crypto",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation="Use Argon2id, scrypt, or bcrypt with a high work factor and per-password random salt.",
-        )
+    if "md5" in clean_lower or "sha1" in clean_lower or "sha-1" in clean_lower:
+        hash_re = _PHP_WEAK_HASH_RE if lang == "php" else _WEAK_HASH_RE
+        for m in hash_re.finditer(clean):
+            lineno = _fast_line_of(line_starts, m.start())
+            line_txt = clean_lines[lineno - 1]
+            if lang == "python" and re.search(r"\busedforsecurity\s*=\s*False\b", line_txt):
+                continue
+            ws, we = cast(
+                tuple[int, int],
+                _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                    clean_lines, lineno, lang, max_before=15, max_after=3
+                ),
+            )
+            func_header = clean_lines[ws] if ws < len(clean_lines) else ""
+            ctx_start = max(ws, lineno - 3)
+            ctx_end = min(we, lineno + 2)
+            ctx_raw = "\n".join((*clean_lines[ctx_start:ctx_end], func_header))
+            ctx_words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", ctx_raw).replace("_", " ")
+            if not _PASSWORD_CTX_RE.search(ctx_words):
+                continue
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-crypto-weak-password-hash",
+                title="MD5/SHA-1 used for password hashing",
+                title_zh="使用 MD5/SHA-1 弱哈希算法存储或校验密码",
+                description=(
+                    "Fast unsalted cryptographic hashes like MD5 and SHA-1 allow rapid offline "
+                    "brute-force and rainbow-table cracking of passwords."
+                ),
+                cwe_id="CWE-328",
+                severity="high",
+                category="crypto",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use Argon2id, scrypt, or bcrypt with a high work factor and per-password random salt.",
+            )
 
     # 6. RSA PKCS1v15 encryption
     _scan_rsa_pkcs1v15(file_path, clean, clean_lines, orig_lines, line_starts, lang, out, seen)
@@ -1427,38 +1658,7 @@ def _scan_static_iv_nonce(
     seen: set[tuple[str, int, str]],
 ) -> None:
     flagged_vars: set[str] = set()
-    sink_specs_by_lang: dict[str, list[tuple[re.Pattern[str], int, tuple[str, ...]]]] = {
-        "python": [
-            (re.compile(r"\bAES\.new\s*\("), 2, ("iv", "nonce")),
-            (re.compile(r"\bmodes\.(?:CBC|CFB|OFB|CTR|GCM)\s*\("), 0, ("initialization_vector",)),
-            (re.compile(r"\.(?:encrypt|decrypt)\s*\("), 0, ("nonce",)),
-        ],
-        "javascript": [(re.compile(r"\b(?:crypto\.)?create(?:Cipher|Decipher)iv\s*\("), 2, ())],
-        "typescript": [(re.compile(r"\b(?:crypto\.)?create(?:Cipher|Decipher)iv\s*\("), 2, ())],
-        "java": [
-            (re.compile(r"\bnew\s+IvParameterSpec\s*\("), 0, ()),
-            (re.compile(r"\bnew\s+GCMParameterSpec\s*\("), 1, ()),
-        ],
-        "kotlin": [
-            (re.compile(r"\bIvParameterSpec\s*\("), 0, ()),
-            (re.compile(r"\bGCMParameterSpec\s*\("), 1, ()),
-        ],
-        "go": [
-            (
-                re.compile(
-                    r"\bcipher\.New(?:CBCEncrypter|CBCDecrypter|CFBEncrypter|CFBDecrypter|OFB|CTR)\s*\("
-                ),
-                1,
-                (),
-            ),
-            (re.compile(r"\b(?:gcm|aead)\.(?:Seal|Open)\s*\("), 1, ()),
-        ],
-        "php": [(re.compile(r"\bopenssl_encrypt\s*\("), 4, ())],
-        "c": [(re.compile(r"\bEVP_(?:Encrypt|Decrypt)Init_ex\s*\("), 4, ())],
-        "cpp": [(re.compile(r"\bEVP_(?:Encrypt|Decrypt)Init_ex\s*\("), 4, ())],
-    }
-
-    for rx, pos_idx, kw_names in sink_specs_by_lang.get(lang, ()):
+    for rx, pos_idx, kw_names in _STATIC_IV_SINKS_BY_LANG.get(lang, ()):
         for m in rx.finditer(clean):
             matched_text = m.group(0)
             if matched_text.startswith("."):
@@ -1623,45 +1823,31 @@ def _scan_weak_kdf(
             remediation="Use >=100,000 PBKDF2 iterations (SHA-256), scrypt N >= 16384, or bcrypt cost >= 10 with a CSPRNG salt.",
         )
 
+    clean_lower = clean.lower()
     # 1. bcrypt low rounds/cost (< 10)
-    bcrypt_specs_by_lang: dict[str, list[tuple[re.Pattern[str], int, tuple[str, ...]]]] = {
-        "python": [(re.compile(r"\bbcrypt\.gensalt\s*\("), 0, ("rounds",))],
-        "javascript": [
-            (re.compile(r"\bbcrypt\.(?:hash|hashSync|genSalt|genSaltSync)\s*\("), 1, ())
-        ],
-        "typescript": [
-            (re.compile(r"\bbcrypt\.(?:hash|hashSync|genSalt|genSaltSync)\s*\("), 1, ())
-        ],
-        "java": [
-            (re.compile(r"\bBCrypt\.gensalt\s*\("), 0, ()),
-            (re.compile(r"\bnew\s+BCryptPasswordEncoder\s*\("), 0, ()),
-        ],
-        "kotlin": [
-            (re.compile(r"\bBCrypt\.gensalt\s*\("), 0, ()),
-            (re.compile(r"\bBCryptPasswordEncoder\s*\("), 0, ()),
-        ],
-        "go": [(re.compile(r"\bbcrypt\.GenerateFromPassword\s*\("), 1, ())],
-    }
-    for rx, pos, kws in bcrypt_specs_by_lang.get(lang, ()):
-        for m in rx.finditer(clean):
-            _, args = _bounded_call_args(clean, m.end() - 1)
-            cost_arg = _kw_or_pos_arg(args, kws, pos)
-            if "genSalt" in m.group(0) and pos == 1 and args:
-                cost_arg = args[0]
-            if not cost_arg:
-                continue
-            if "bcrypt.MinCost" in cost_arg:
-                _emit_kdf(_fast_line_of(line_starts, m.start()), "bcrypt.MinCost")
-                continue
-            cost = _parse_int_literal(cost_arg)
-            if cost is None and _IDENT_RE.match(_strip_kw_label(cost_arg)):
-                lineno = _fast_line_of(line_starts, m.start())
-                pre_ctx = _bounded_pre_ctx(clean, clean_lines, line_starts, m.start(), lineno, lang)
-                cost = _resolve_int_const(cost_arg, pre_ctx)
-            if cost is not None and cost < 10:
-                _emit_kdf(_fast_line_of(line_starts, m.start()), f"bcrypt cost={cost} < 10")
+    if "bcrypt" in clean_lower:
+        for rx, pos, kws in _BCRYPT_SINKS_BY_LANG.get(lang, ()):
+            for m in rx.finditer(clean):
+                _, args = _bounded_call_args(clean, m.end() - 1)
+                cost_arg = _kw_or_pos_arg(args, kws, pos)
+                if "genSalt" in m.group(0) and pos == 1 and args:
+                    cost_arg = args[0]
+                if not cost_arg:
+                    continue
+                if "bcrypt.MinCost" in cost_arg:
+                    _emit_kdf(_fast_line_of(line_starts, m.start()), "bcrypt.MinCost")
+                    continue
+                cost = _parse_int_literal(cost_arg)
+                if cost is None and _IDENT_RE.match(_strip_kw_label(cost_arg)):
+                    lineno = _fast_line_of(line_starts, m.start())
+                    pre_ctx = _bounded_pre_ctx(
+                        clean, clean_lines, line_starts, m.start(), lineno, lang
+                    )
+                    cost = _resolve_int_const(cost_arg, pre_ctx)
+                if cost is not None and cost < 10:
+                    _emit_kdf(_fast_line_of(line_starts, m.start()), f"bcrypt cost={cost} < 10")
 
-    if lang == "php":
+    if lang == "php" and "password_hash" in clean:
         for m in re.finditer(r"\bpassword_hash\s*\(", clean):
             args_str, _ = _bounded_call_args(clean, m.end() - 1)
             cm = re.search(r"""["']cost["']\s*=>\s*(\d+)""", args_str)
@@ -1671,99 +1857,84 @@ def _scan_weak_kdf(
                 )
 
     # 2. PBKDF2 iterations < 100000 or static/empty salt
-    pbkdf2_specs_by_lang: dict[
-        str, list[tuple[re.Pattern[str], int, tuple[str, ...], int, tuple[str, ...]]]
-    ] = {
-        "python": [
-            (re.compile(r"\bhashlib\.pbkdf2_hmac\s*\("), 2, ("salt",), 3, ("iterations",)),
-            (re.compile(r"\bPBKDF2HMAC\s*\("), 2, ("salt",), 3, ("iterations",)),
-        ],
-        "javascript": [(re.compile(r"\b(?:crypto\.)?pbkdf2(?:Sync)?\s*\("), 1, (), 2, ())],
-        "typescript": [(re.compile(r"\b(?:crypto\.)?pbkdf2(?:Sync)?\s*\("), 1, (), 2, ())],
-        "java": [(re.compile(r"\bnew\s+PBEKeySpec\s*\("), 1, (), 2, ())],
-        "kotlin": [(re.compile(r"\bPBEKeySpec\s*\("), 1, (), 2, ())],
-        "go": [(re.compile(r"\bpbkdf2\.Key\s*\("), 1, (), 2, ())],
-        "csharp": [(re.compile(r"\bnew\s+Rfc2898DeriveBytes\s*\("), 1, (), 2, ())],
-    }
-    for rx, salt_pos, salt_kws, iter_pos, iter_kws in pbkdf2_specs_by_lang.get(lang, ()):
-        for m in rx.finditer(clean):
-            _, args = _bounded_call_args(clean, m.end() - 1)
-            iter_arg = _kw_or_pos_arg(args, iter_kws, iter_pos)
-            salt_arg = _kw_or_pos_arg(args, salt_kws, salt_pos)
-            if iter_arg is None and salt_arg is None:
-                continue
-            p_lineno: int | None = None
-            p_pre_ctx: str | None = None
-
-            if iter_arg is not None:
-                iters = _parse_int_literal(iter_arg)
-                if iters is None and _IDENT_RE.match(_strip_kw_label(iter_arg)):
-                    p_lineno = _fast_line_of(line_starts, m.start())
-                    p_pre_ctx = _bounded_pre_ctx(
-                        clean, clean_lines, line_starts, m.start(), p_lineno, lang
-                    )
-                    iters = _resolve_int_const(iter_arg, p_pre_ctx)
-                if iters is not None and iters < 100_000:
-                    ln = p_lineno if p_lineno is not None else _fast_line_of(line_starts, m.start())
-                    _emit_kdf(ln, f"PBKDF2 iterations={iters} < 100000")
+    if any(tok in clean_lower for tok in ("pbkdf2", "pbekeyspec", "rfc2898derivebytes")):
+        for rx, salt_pos, salt_kws, iter_pos, iter_kws in _PBKDF2_SINKS_BY_LANG.get(lang, ()):
+            for m in rx.finditer(clean):
+                _, args = _bounded_call_args(clean, m.end() - 1)
+                iter_arg = _kw_or_pos_arg(args, iter_kws, iter_pos)
+                salt_arg = _kw_or_pos_arg(args, salt_kws, salt_pos)
+                if iter_arg is None and salt_arg is None:
                     continue
-            if salt_arg is not None:
-                stripped_salt = _strip_kw_label(salt_arg)
-                ctx_s = ""
-                if _IDENT_RE.match(stripped_salt):
-                    if p_lineno is None:
+                p_lineno: int | None = None
+                p_pre_ctx: str | None = None
+
+                if iter_arg is not None:
+                    iters = _parse_int_literal(iter_arg)
+                    if iters is None and _IDENT_RE.match(_strip_kw_label(iter_arg)):
                         p_lineno = _fast_line_of(line_starts, m.start())
-                    if p_pre_ctx is None:
                         p_pre_ctx = _bounded_pre_ctx(
                             clean, clean_lines, line_starts, m.start(), p_lineno, lang
                         )
-                    ctx_s = p_pre_ctx
-                if _is_static_or_zero_bytes(salt_arg, ctx_s, lang):
-                    ln = p_lineno if p_lineno is not None else _fast_line_of(line_starts, m.start())
-                    _emit_kdf(ln, "PBKDF2 static/empty salt")
+                        iters = _resolve_int_const(iter_arg, p_pre_ctx)
+                    if iters is not None and iters < 100_000:
+                        ln = (
+                            p_lineno
+                            if p_lineno is not None
+                            else _fast_line_of(line_starts, m.start())
+                        )
+                        _emit_kdf(ln, f"PBKDF2 iterations={iters} < 100000")
+                        continue
+                if salt_arg is not None:
+                    stripped_salt = _strip_kw_label(salt_arg)
+                    ctx_s = ""
+                    if _IDENT_RE.match(stripped_salt):
+                        if p_lineno is None:
+                            p_lineno = _fast_line_of(line_starts, m.start())
+                        if p_pre_ctx is None:
+                            p_pre_ctx = _bounded_pre_ctx(
+                                clean, clean_lines, line_starts, m.start(), p_lineno, lang
+                            )
+                        ctx_s = p_pre_ctx
+                    if _is_static_or_zero_bytes(salt_arg, ctx_s, lang):
+                        ln = (
+                            p_lineno
+                            if p_lineno is not None
+                            else _fast_line_of(line_starts, m.start())
+                        )
+                        _emit_kdf(ln, "PBKDF2 static/empty salt")
 
     # 3. scrypt N/cost < 16384 or static/empty salt
-    scrypt_specs_by_lang: dict[
-        str, list[tuple[re.Pattern[str], int, tuple[str, ...], int, tuple[str, ...]]]
-    ] = {
-        "python": [
-            (re.compile(r"\bhashlib\.scrypt\s*\("), 1, ("salt",), 2, ("n",)),
-            (re.compile(r"\bScrypt\s*\("), 0, ("salt",), 2, ("n",)),
-        ],
-        "javascript": [(re.compile(r"\b(?:crypto\.)?scrypt(?:Sync)?\s*\("), 1, (), 3, ())],
-        "typescript": [(re.compile(r"\b(?:crypto\.)?scrypt(?:Sync)?\s*\("), 1, (), 3, ())],
-        "go": [(re.compile(r"\bscrypt\.Key\s*\("), 1, (), 2, ())],
-    }
-    for rx, salt_pos, salt_kws, n_pos, n_kws in scrypt_specs_by_lang.get(lang, ()):
-        for m in rx.finditer(clean):
-            _, args = _bounded_call_args(clean, m.end() - 1)
-            n_arg = _kw_or_pos_arg(args, n_kws, n_pos)
-            salt_arg = _kw_or_pos_arg(args, salt_kws, salt_pos)
-            if n_arg is None and salt_arg is None:
-                continue
-            lineno = _fast_line_of(line_starts, m.start())
-            pre_ctx_s: str | None = None
-            if n_arg is not None:
-                if "scrypt" in m.group(0) and n_pos == 3:
-                    nm = re.search(r"\b(?:N|cost)\s*:\s*(\d+)\b", n_arg)
-                    n_val = int(nm.group(1)) if nm else None
-                else:
-                    n_val = _parse_int_literal(n_arg)
-                    if n_val is None and _IDENT_RE.match(_strip_kw_label(n_arg)):
+    if "scrypt" in clean_lower:
+        for rx, salt_pos, salt_kws, n_pos, n_kws in _SCRYPT_SINKS_BY_LANG.get(lang, ()):
+            for m in rx.finditer(clean):
+                _, args = _bounded_call_args(clean, m.end() - 1)
+                n_arg = _kw_or_pos_arg(args, n_kws, n_pos)
+                salt_arg = _kw_or_pos_arg(args, salt_kws, salt_pos)
+                if n_arg is None and salt_arg is None:
+                    continue
+                lineno = _fast_line_of(line_starts, m.start())
+                pre_ctx_s: str | None = None
+                if n_arg is not None:
+                    if "scrypt" in m.group(0) and n_pos == 3:
+                        nm = re.search(r"\b(?:N|cost)\s*:\s*(\d+)\b", n_arg)
+                        n_val = int(nm.group(1)) if nm else None
+                    else:
+                        n_val = _parse_int_literal(n_arg)
+                        if n_val is None and _IDENT_RE.match(_strip_kw_label(n_arg)):
+                            pre_ctx_s = _bounded_pre_ctx(
+                                clean, clean_lines, line_starts, m.start(), lineno, lang
+                            )
+                            n_val = _resolve_int_const(n_arg, pre_ctx_s)
+                    if n_val is not None and n_val < 16384:
+                        _emit_kdf(lineno, f"scrypt N={n_val} < 16384")
+                        continue
+                if salt_arg is not None:
+                    if _IDENT_RE.match(_strip_kw_label(salt_arg)) and pre_ctx_s is None:
                         pre_ctx_s = _bounded_pre_ctx(
                             clean, clean_lines, line_starts, m.start(), lineno, lang
                         )
-                        n_val = _resolve_int_const(n_arg, pre_ctx_s)
-                if n_val is not None and n_val < 16384:
-                    _emit_kdf(lineno, f"scrypt N={n_val} < 16384")
-                    continue
-            if salt_arg is not None:
-                if _IDENT_RE.match(_strip_kw_label(salt_arg)) and pre_ctx_s is None:
-                    pre_ctx_s = _bounded_pre_ctx(
-                        clean, clean_lines, line_starts, m.start(), lineno, lang
-                    )
-                if _is_static_or_zero_bytes(salt_arg, pre_ctx_s or "", lang):
-                    _emit_kdf(lineno, "scrypt static/empty salt")
+                    if _is_static_or_zero_bytes(salt_arg, pre_ctx_s or "", lang):
+                        _emit_kdf(lineno, "scrypt static/empty salt")
 
 
 def _scan_rsa_pkcs1v15(
@@ -2100,108 +2271,53 @@ def _scan_tls_and_secrets(
             _emit_tls(lineno, "OpenSSL::SSL::VERIFY_NONE")
 
     # Hardcoded PEM private key
-    for m in _PEM_PRIVATE_KEY_RE.finditer(clean):
-        lineno = _fast_line_of(line_starts, m.start())
-        line_txt = clean_lines[lineno - 1]
-        if _PEM_CHECK_GUARD_RE.search(line_txt):
-            continue
-        _emit_redacted_secret(
-            out,
-            seen,
-            rule_id="v34-crypto-hardcoded-pem-private-key",
-            title="Hardcoded PEM private key embedded in source code",
-            title_zh="源码中硬编码 PEM 私钥材料",
-            description=(
-                "Embedding private cryptographic keys directly in source code exposes sensitive "
-                "signing or decryption credentials to anyone with repository access."
-            ),
-            cwe_id="CWE-798",
-            severity="critical",
-            category="crypto",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation="Store private keys in a secrets manager/HSM and load them at runtime from secure storage.",
-        )
+    if "PRIVATE KEY-----" in clean:
+        for m in _PEM_PRIVATE_KEY_RE.finditer(clean):
+            lineno = _fast_line_of(line_starts, m.start())
+            line_txt = clean_lines[lineno - 1]
+            if _PEM_CHECK_GUARD_RE.search(line_txt):
+                continue
+            _emit_redacted_secret(
+                out,
+                seen,
+                rule_id="v34-crypto-hardcoded-pem-private-key",
+                title="Hardcoded PEM private key embedded in source code",
+                title_zh="源码中硬编码 PEM 私钥材料",
+                description=(
+                    "Embedding private cryptographic keys directly in source code exposes sensitive "
+                    "signing or decryption credentials to anyone with repository access."
+                ),
+                cwe_id="CWE-798",
+                severity="critical",
+                category="crypto",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Store private keys in a secrets manager/HSM and load them at runtime from secure storage.",
+            )
 
     # Hardcoded HMAC secret literal or fallback
-    for m in _HMAC_VAR_ASSIGN_RE.finditer(clean):
-        if _sr_attr("_JWT_SECRET_ASSIGN_RE", _JWT_SECRET_ASSIGN_RE).search(m.group(0)):
-            continue
-        lit = m.group("lit1") or m.group("lit2") or m.group("lit3") or ""
-        if len(lit.lstrip("bBuU").strip("\"'")) < 3:
-            continue
-        lineno = _fast_line_of(line_starts, m.start())
-        _emit_redacted_secret(
-            out,
-            seen,
-            rule_id="v34-crypto-hardcoded-hmac-secret",
-            title="Hardcoded HMAC secret literal or default fallback",
-            title_zh="HMAC 密钥使用硬编码字面量或默认回退值",
-            description=(
-                "An HMAC signing key is assigned a hardcoded literal or fallback default value, "
-                "enabling attackers to forge message authentication tags."
-            ),
-            cwe_id="CWE-798",
-            severity="high",
-            category="crypto",
-            language=lang,
-            confidence="high",
-            file_path=file_path,
-            line=lineno,
-            orig_lines=orig_lines,
-            remediation="Load HMAC secrets strictly from a secrets manager or fail closed when missing.",
-            secret_literal=lit,
-        )
-
-    hmac_call_specs_by_lang: dict[str, list[tuple[re.Pattern[str], int]]] = {
-        "python": [(re.compile(r"\bhmac\.(?:new|digest)\s*\("), 0)],
-        "javascript": [(re.compile(r"\b(?:crypto\.)?createHmac\s*\("), 1)],
-        "typescript": [(re.compile(r"\b(?:crypto\.)?createHmac\s*\("), 1)],
-        "go": [(re.compile(r"\bhmac\.New\s*\("), 1)],
-        "php": [(re.compile(r"\bhash_hmac\s*\("), 2)],
-        "java": [(re.compile(r"\bnew\s+SecretKeySpec\s*\("), 0)],
-        "kotlin": [(re.compile(r"\bSecretKeySpec\s*\("), 0)],
-        "csharp": [(re.compile(r"\bnew\s+HMAC(?:SHA256|SHA512|SHA1|MD5)\s*\("), 0)],
-    }
-    for rx, key_idx in hmac_call_specs_by_lang.get(lang, ()):
-        for m in rx.finditer(clean):
-            args_str, args = _bounded_call_args(clean, m.end() - 1)
-            if "SecretKeySpec" in m.group(0) and "hmac" not in args_str.lower():
+    clean_lower = clean.lower()
+    if "hmac" in clean_lower or "secret" in clean_lower:
+        for m in _HMAC_VAR_ASSIGN_RE.finditer(clean):
+            if _sr_attr("_JWT_SECRET_ASSIGN_RE", _JWT_SECRET_ASSIGN_RE).search(m.group(0)):
                 continue
-            if len(args) <= key_idx:
-                continue
-            key_arg = _strip_kw_label(args[key_idx])
-            lit_m = re.search(
-                r"""(?:^\s*|\b(?:or|\|\||\?\?)\s*|\[?\]byte\s*\(\s*|GetBytes\s*\(\s*|"""
-                r"""(?:getenv|environ\.get|env\.get)\s*\([^,\n]+,\s*)(b?["'][^"'\n]{3,}["'])""",
-                key_arg,
-            )
-            if not lit_m and not (
-                key_arg.startswith(('"', "'", 'b"', "b'"))
-                and len(key_arg.lstrip("bB").strip("\"'")) >= 3
-            ):
-                continue
-            lit_val = lit_m.group(1) if lit_m else key_arg
-            if key_arg.endswith(".getBytes()") or ".getBytes(" in key_arg:
-                gm = re.match(r"""^\s*(["'][^"'\n]{3,}["'])\.getBytes\s*\(""", key_arg)
-                if not gm:
-                    continue
-                lit_val = gm.group(1)
-            elif not lit_m and not _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(
-                key_arg.lstrip("bB"), lang
-            ):
+            lit = m.group("lit1") or m.group("lit2") or m.group("lit3") or ""
+            if len(lit.lstrip("bBuU").strip("\"'")) < 3:
                 continue
             lineno = _fast_line_of(line_starts, m.start())
             _emit_redacted_secret(
                 out,
                 seen,
                 rule_id="v34-crypto-hardcoded-hmac-secret",
-                title="Hardcoded literal key passed to HMAC primitive",
-                title_zh="HMAC 运算传入硬编码字面量密钥",
-                description="Passing a hardcoded string/bytes literal as the HMAC key compromises MAC integrity.",
+                title="Hardcoded HMAC secret literal or default fallback",
+                title_zh="HMAC 密钥使用硬编码字面量或默认回退值",
+                description=(
+                    "An HMAC signing key is assigned a hardcoded literal or fallback default value, "
+                    "enabling attackers to forge message authentication tags."
+                ),
                 cwe_id="CWE-798",
                 severity="high",
                 category="crypto",
@@ -2210,9 +2326,58 @@ def _scan_tls_and_secrets(
                 file_path=file_path,
                 line=lineno,
                 orig_lines=orig_lines,
-                remediation="Inject a high-entropy key from environment/KMS rather than embedding a literal.",
-                secret_literal=lit_val,
+                remediation="Load HMAC secrets strictly from a secrets manager or fail closed when missing.",
+                secret_literal=lit,
             )
+
+    if "hmac" in clean_lower or "secretkeyspec" in clean_lower:
+        for rx, key_idx in _HMAC_CALL_SINKS_BY_LANG.get(lang, ()):
+            for m in rx.finditer(clean):
+                args_str, args = _bounded_call_args(clean, m.end() - 1)
+                if "SecretKeySpec" in m.group(0) and "hmac" not in args_str.lower():
+                    continue
+                if len(args) <= key_idx:
+                    continue
+                key_arg = _strip_kw_label(args[key_idx])
+                lit_m = re.search(
+                    r"""(?:^\s*|\b(?:or|\|\||\?\?)\s*|\[?\]byte\s*\(\s*|GetBytes\s*\(\s*|"""
+                    r"""(?:getenv|environ\.get|env\.get)\s*\([^,\n]+,\s*)(b?["'][^"'\n]{3,}["'])""",
+                    key_arg,
+                )
+                if not lit_m and not (
+                    key_arg.startswith(('"', "'", 'b"', "b'"))
+                    and len(key_arg.lstrip("bB").strip("\"'")) >= 3
+                ):
+                    continue
+                lit_val = lit_m.group(1) if lit_m else key_arg
+                if key_arg.endswith(".getBytes()") or ".getBytes(" in key_arg:
+                    gm = re.match(r"""^\s*(["'][^"'\n]{3,}["'])\.getBytes\s*\(""", key_arg)
+                    if not gm:
+                        continue
+                    lit_val = gm.group(1)
+                elif not lit_m and not _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(
+                    key_arg.lstrip("bB"), lang
+                ):
+                    continue
+                lineno = _fast_line_of(line_starts, m.start())
+                _emit_redacted_secret(
+                    out,
+                    seen,
+                    rule_id="v34-crypto-hardcoded-hmac-secret",
+                    title="Hardcoded literal key passed to HMAC primitive",
+                    title_zh="HMAC 运算传入硬编码字面量密钥",
+                    description="Passing a hardcoded string/bytes literal as the HMAC key compromises MAC integrity.",
+                    cwe_id="CWE-798",
+                    severity="high",
+                    category="crypto",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=lineno,
+                    orig_lines=orig_lines,
+                    remediation="Inject a high-entropy key from environment/KMS rather than embedding a literal.",
+                    secret_literal=lit_val,
+                )
 
 
 def _c_func_pre_context(
@@ -2221,19 +2386,21 @@ def _c_func_pre_context(
     """Return bounded enclosing C/C++ function text preceding `offset`, stopping at function boundaries."""
     start_line = max(0, lineno - 40)
     for idx in range(lineno - 2, max(-1, lineno - 41), -1):
-        stripped_line = clean_lines[idx].strip()
-        if _C_FUNC_BOUNDARY_RE.match(stripped_line):
-            start_line = idx + 1 if stripped_line == "}" else idx
+        raw_line = clean_lines[idx]
+        if ";" in raw_line:
+            continue
+        if _C_FUNC_BOUNDARY_RE.match(raw_line):
+            start_line = idx + 1 if raw_line.rstrip() == "}" else idx
             break
     start_off = max(line_starts[start_line] if start_line < len(line_starts) else 0, offset - 2000)
     return clean[start_off:offset]
 
 
-def _has_unchecked_arith(expr: str, pre_ctx: str) -> bool:
+def _has_unchecked_arith(expr: str, pre_ctx: str, *, check_guard: bool = True) -> bool:
     """Return True if `expr` performs * or + with a non-constant variable and lacks overflow guards."""
     if "*" not in expr and "+" not in expr:
         return False
-    if _C_OVERFLOW_GUARD_RE.search(pre_ctx):
+    if check_guard and _C_OVERFLOW_GUARD_RE.search(pre_ctx):
         return False
     stripped = re.sub(r"\bsizeof\s*\([^)\n]*\)", "1", expr)
     stripped = re.sub(r"\bstrlen\s*\([^)\n]*\)", "", stripped)
@@ -2335,6 +2502,7 @@ def _scan_c_cpp_memory(
 
     # 2. C/C++ arithmetic overflow before malloc/calloc/realloc
     if "*" in clean or "+" in clean:
+        file_has_guard = bool(_C_OVERFLOW_GUARD_RE.search(clean))
         for m in re.finditer(r"\b(?P<fn>malloc|calloc|realloc)\s*\(", clean):
             fn = m.group("fn")
             _, args = _bounded_call_args(clean, m.end() - 1)
@@ -2359,11 +2527,17 @@ def _scan_c_cpp_memory(
 
             lineno = _fast_line_of(line_starts, m.start())
             pre_ctx = _c_func_pre_context(clean, clean_lines, line_starts, m.start(), lineno)
-            overflow_hit = any(_has_unchecked_arith(expr, pre_ctx) for expr in targets)
-            if not overflow_hit and arg_idents and not _C_OVERFLOW_GUARD_RE.search(pre_ctx):
+            overflow_hit = any(
+                _has_unchecked_arith(expr, pre_ctx, check_guard=file_has_guard) for expr in targets
+            )
+            if (
+                not overflow_hit
+                and arg_idents
+                and not (file_has_guard and _C_OVERFLOW_GUARD_RE.search(pre_ctx))
+            ):
                 for am in _C_ALLOC_ASSIGN_RE.finditer(pre_ctx):
                     if am.group("var") in arg_idents and _has_unchecked_arith(
-                        am.group("rhs"), pre_ctx
+                        am.group("rhs"), pre_ctx, check_guard=file_has_guard
                     ):
                         overflow_hit = True
                         break

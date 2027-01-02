@@ -20,6 +20,7 @@ def _sr_attr(name: str, default: Any) -> Any:
         return getattr(facade, name)
     return default
 
+
 _MAX_SNIPPET_CHARS = 240
 
 _TEST_DIR_PARTS: frozenset[str] = frozenset(
@@ -93,12 +94,12 @@ _FUNC_DECL_RE = re.compile(
 
 _JWT_SECRET_ASSIGN_RE = re.compile(
     r"""
-    \b(?P<name>[A-Za-z_]*jwt[A-Za-z_]*secret[A-Za-z_]*|JWT_SECRET(?:_KEY)?|JWT_SIGNING_KEY)\b
+    \b(?P<name>[A-Za-z_]{0,24}jwt[A-Za-z_]{0,24}secret[A-Za-z_]{0,24}|JWT_SECRET(?:_KEY)?|JWT_SIGNING_KEY)\b
     \s*[:=]\s*
     (?:
-        (?:os\.getenv|os\.environ\.get|getenv|env\.get)\s*\([^,\n]+,\s*(?P<lit1>["'][^"']+["'])
-      | (?:process\.env\.\w+|os\.getenv\([^)\n]+\))\s*(?:\|\||\?\?|\bor\b)\s*(?P<lit2>["'][^"']+["'])
-      | (?P<lit3>["'][^"']+["'])
+        (?:os\.getenv|os\.environ\.get|getenv|env\.get)\s*\([^,\n]+,\s*(?P<lit1>["'][^"'\n]+["'])
+      | (?:process\.env\.\w+|os\.getenv\([^)\n]+\))\s*(?:\|\||\?\?|\bor\b)\s*(?P<lit2>["'][^"'\n]+["'])
+      | (?P<lit3>["'][^"'\n]+["'])
     )
     """,
     re.IGNORECASE | re.VERBOSE,
@@ -109,16 +110,57 @@ _JWT_CALL_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MAX_BALANCED_PAREN_SCAN = 1024
+_MAX_UNCLOSED_PAREN_SLICE = 256
+_PAREN_TOK_RE = re.compile(r"""['"`()\\]""")
+_ARG_SPLIT_TOK_RE = re.compile(r"""['"`()\[\]{},\\]""")
+_STATIC_LIT_TOK_RE = re.compile(r"""['"`()\[\]{}+\\]""")
+_PY_DEF_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+\w+\s*\(")
+_PY_BLOCK_END_RE = re.compile(r"^(?:async\s+)?def\s+|^class\s+|^@")
+_ALT2_ONLY_KEYWORDS: frozenset[str] = frozenset({"new", "readonly", "extern"})
+_FUNC_DECL_KEYWORDS: frozenset[str] = frozenset(
+    "def function func fun fn export public private protected internal static async "
+    "override virtual abstract sealed partial pub unsafe default suspend inline new "
+    "readonly extern".split()
+)
+_QUOTE_ESC_RE: dict[str, re.Pattern[str]] = {
+    '"': re.compile(r'[\\"]'),
+    "'": re.compile(r"[\\']"),
+    "`": re.compile(r"[\\`]"),
+}
+_QUOTE_RUBY_RE: dict[str, re.Pattern[str]] = {
+    '"': re.compile(r'[\\"#]'),
+    "`": re.compile(r"[\\`#]"),
+}
+_CODE_TOK_RE: dict[str, re.Pattern[str]] = {
+    "python": re.compile(r"""[#'"]"""),
+    "ruby": re.compile(r"""[#'"`]"""),
+    "ruby_interp": re.compile(r"""[#'"`{}]"""),
+    "csharp": re.compile(r"""[/@'"]"""),
+    "php": re.compile(r"""[#/'"]"""),
+    "bt": re.compile(r"""[/'`"]"""),
+    "default": re.compile(r"""[/'"]"""),
+}
+
+
 def _is_test_path(rel_posix: str) -> bool:
     parts = _sr_attr("Path", Path)(rel_posix.replace("\\", "/")).parts
     if any(part.lower() in _sr_attr("_TEST_DIR_PARTS", _TEST_DIR_PARTS) for part in parts[:-1]):
         return True
     return bool(_sr_attr("_TEST_FILE_RE", _TEST_FILE_RE).search(parts[-1])) if parts else False
 
+
 def _blank_span(buf: list[str], start: int, end: int) -> None:
-    for idx in range(start, min(end, len(buf))):
+    stop = min(end, len(buf))
+    if stop <= start:
+        return
+    if "\n" not in buf[start:stop]:
+        buf[start:stop] = [" "] * (stop - start)
+        return
+    for idx in range(start, stop):
         if buf[idx] != "\n":
             buf[idx] = " "
+
 
 def _blank_comments(text: str, lang: str) -> str:
     """Replace comments (and Python docstrings) with spaces while preserving line numbers."""
@@ -137,29 +179,57 @@ def _blank_comments(text: str, lang: str) -> str:
     verbatim = False
     interp_stack: list[tuple[str, int]] = []
     brace_depth = 0
+    blank_span = _sr_attr("_blank_span", _blank_span)
+    code_tok_re = _CODE_TOK_RE.get(
+        lang
+        if lang in _CODE_TOK_RE
+        else ("bt" if lang in {"go", "javascript", "typescript"} else "default"),
+        _CODE_TOK_RE["default"],
+    )
+    ruby_interp_re = _CODE_TOK_RE["ruby_interp"]
 
     while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-
         if quote is not None:
             if verbatim:
-                if ch == '"' and nxt == '"':
+                pos = text.find('"', i)
+                if pos == -1:
+                    break
+                if pos + 1 < n and text[pos + 1] == '"':
+                    i = pos + 2
+                    continue
+                quote = None
+                verbatim = False
+                i = pos + 1
+                continue
+            if quote == "`" and is_go:
+                pos = text.find("`", i)
+                if pos == -1:
+                    break
+                quote = None
+                i = pos + 1
+                continue
+            q_re = (
+                _QUOTE_RUBY_RE[quote]
+                if (is_ruby and quote in _QUOTE_RUBY_RE)
+                else _QUOTE_ESC_RE[quote]
+            )
+            qm = q_re.search(text, i)
+            if qm is None:
+                break
+            i = qm.start()
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch == "\\":
+                i += 2
+                continue
+            if is_ruby and ch == "#":
+                if nxt == "{":
+                    interp_stack.append((quote, brace_depth))
+                    quote = None
+                    brace_depth = 0
                     i += 2
                     continue
-                if ch == '"':
-                    quote = None
-                    verbatim = False
                 i += 1
-                continue
-            if (quote != "`" or is_ruby) and ch == "\\":
-                i += 2
-                continue
-            if is_ruby and quote in {'"', "`"} and ch == "#" and nxt == "{":
-                interp_stack.append((quote, brace_depth))
-                quote = None
-                brace_depth = 0
-                i += 2
                 continue
             if triple:
                 if text[i : i + 3] == quote * 3:
@@ -171,6 +241,13 @@ def _blank_comments(text: str, lang: str) -> str:
                 quote = None
             i += 1
             continue
+
+        cm = (ruby_interp_re if (is_ruby and interp_stack) else code_tok_re).search(text, i)
+        if cm is None:
+            break
+        i = cm.start()
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
 
         if is_ruby and interp_stack:
             if ch == "{":
@@ -188,7 +265,7 @@ def _blank_comments(text: str, lang: str) -> str:
         if (is_python or is_php or is_ruby) and ch == "#":
             end = text.find("\n", i)
             end = n if end == -1 else end
-            _sr_attr("_blank_span", _blank_span)(buf, i, end)
+            blank_span(buf, i, end)
             i = end
             continue
 
@@ -196,13 +273,13 @@ def _blank_comments(text: str, lang: str) -> str:
             if ch == "/" and nxt == "/":
                 end = text.find("\n", i)
                 end = n if end == -1 else end
-                _sr_attr("_blank_span", _blank_span)(buf, i, end)
+                blank_span(buf, i, end)
                 i = end
                 continue
             if ch == "/" and nxt == "*":
                 end = text.find("*/", i + 2)
                 end = n if end == -1 else end + 2
-                _sr_attr("_blank_span", _blank_span)(buf, i, end)
+                blank_span(buf, i, end)
                 i = end
                 continue
 
@@ -253,9 +330,10 @@ def _blank_comments(text: str, lang: str) -> str:
         i += 1
 
     if is_python:
+        ast_mod = _sr_attr("ast", ast)
         try:
-            tree = _sr_attr("ast", ast).parse(text)
-        except SyntaxError:
+            tree = ast_mod.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
             return "".join(buf)
         raw_lines = text.splitlines(keepends=True)
         line_starts: list[int] = [0]
@@ -264,40 +342,54 @@ def _blank_comments(text: str, lang: str) -> str:
 
         def _node_offset(lineno: int, col_bytes: int) -> int:
             raw_ln = raw_lines[lineno - 1]
-            prefix = raw_ln.encode("utf-8")[:col_bytes].decode("utf-8", errors="ignore")
+            prefix = raw_ln.encode("utf-8", errors="surrogatepass")[:col_bytes].decode(
+                "utf-8", errors="ignore"
+            )
             return line_starts[lineno - 1] + len(prefix)
 
-        for node in _sr_attr("ast", ast).walk(tree):
+        for node in ast_mod.walk(tree):
             if (
-                isinstance(node, _sr_attr("ast", ast).Expr)
-                and isinstance(node.value, _sr_attr("ast", ast).Constant)
+                isinstance(node, ast_mod.Expr)
+                and isinstance(node.value, ast_mod.Constant)
                 and isinstance(node.value.value, str)
                 and node.end_lineno is not None
                 and node.end_col_offset is not None
             ):
                 s = _node_offset(node.lineno, node.col_offset)
                 e = _node_offset(node.end_lineno, node.end_col_offset)
-                _sr_attr("_blank_span", _blank_span)(buf, s, e)
+                blank_span(buf, s, e)
 
     return "".join(buf)
 
+
 def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
     """Return contents inside balanced (...) starting at open_idx and index of ')'."""
-    if open_idx >= len(text) or text[open_idx] != "(":
+    n = len(text)
+    if open_idx < 0 or open_idx >= n or text[open_idx] != "(":
         return "", open_idx
+    limit = min(n, open_idx + _MAX_BALANCED_PAREN_SCAN)
+    first_close = text.find(")", open_idx + 1, limit)
+    if first_close == -1:
+        unclosed_end = min(n, open_idx + _MAX_UNCLOSED_PAREN_SLICE)
+        return text[open_idx + 1 : unclosed_end], unclosed_end - 1
+    fast = text[open_idx + 1 : first_close]
+    if "(" not in fast and "'" not in fast and '"' not in fast and "`" not in fast:
+        return fast, first_close
+
     depth = 0
     quote: str | None = None
-    i = open_idx
-    n = len(text)
-    while i < n:
-        ch = text[i]
+    skip_until = open_idx
+    for m in _PAREN_TOK_RE.finditer(text, open_idx, limit):
+        pos = m.start()
+        if pos < skip_until:
+            continue
+        ch = text[pos]
         if quote is not None:
             if quote != "`" and ch == "\\":
-                i += 2
+                skip_until = pos + 2
                 continue
             if ch == quote:
                 quote = None
-            i += 1
             continue
         if ch in {"'", '"', "`"}:
             quote = ch
@@ -306,27 +398,31 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return text[open_idx + 1 : i], i
-        i += 1
-    return text[open_idx + 1 :], n - 1
+                return text[open_idx + 1 : pos], pos
+    return text[open_idx + 1 : limit], limit - 1
+
 
 def _split_top_level_args(arg_str: str) -> list[str]:
     """Split call argument text on top-level commas."""
+    if "," not in arg_str:
+        only = arg_str.strip()
+        return [only] if only else []
     parts: list[str] = []
     depth = 0
     quote: str | None = None
     start = 0
-    i = 0
-    n = len(arg_str)
-    while i < n:
-        ch = arg_str[i]
+    skip_until = 0
+    for m in _ARG_SPLIT_TOK_RE.finditer(arg_str):
+        pos = m.start()
+        if pos < skip_until:
+            continue
+        ch = arg_str[pos]
         if quote is not None:
             if quote != "`" and ch == "\\":
-                i += 2
+                skip_until = pos + 2
                 continue
             if ch == quote:
                 quote = None
-            i += 1
             continue
         if ch in {"'", '"', "`"}:
             quote = ch
@@ -335,13 +431,13 @@ def _split_top_level_args(arg_str: str) -> list[str]:
         elif ch in {")", "]", "}"}:
             depth = max(0, depth - 1)
         elif ch == "," and depth == 0:
-            parts.append(arg_str[start:i].strip())
-            start = i + 1
-        i += 1
+            parts.append(arg_str[start:pos].strip())
+            start = pos + 1
     tail = arg_str[start:].strip()
     if tail:
         parts.append(tail)
     return parts
+
 
 def _is_static_literal_expr(expr: str, lang: str) -> bool:
     """Return True if expr is purely static string literal(s) with no dynamic interpolation."""
@@ -349,32 +445,36 @@ def _is_static_literal_expr(expr: str, lang: str) -> bool:
     if not s:
         return True
     # Allow safe concatenation of static literals via '+'
-    parts: list[str] = []
-    depth = 0
-    quote: str | None = None
-    start = 0
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if quote is not None:
-            if quote != "`" and ch == "\\":
-                i += 2
+    if "+" not in s:
+        parts = [s]
+    else:
+        parts = []
+        depth = 0
+        quote: str | None = None
+        start = 0
+        skip_until = 0
+        for m in _STATIC_LIT_TOK_RE.finditer(s):
+            pos = m.start()
+            if pos < skip_until:
                 continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in {"'", '"', "`"}:
-            quote = ch
-        elif ch in {"(", "[", "{"}:
-            depth += 1
-        elif ch in {")", "]", "}"}:
-            depth = max(0, depth - 1)
-        elif ch == "+" and depth == 0:
-            parts.append(s[start:i].strip())
-            start = i + 1
-        i += 1
-    parts.append(s[start:].strip())
+            ch = s[pos]
+            if quote is not None:
+                if quote != "`" and ch == "\\":
+                    skip_until = pos + 2
+                    continue
+                if ch == quote:
+                    quote = None
+                continue
+            if ch in {"'", '"', "`"}:
+                quote = ch
+            elif ch in {"(", "[", "{"}:
+                depth += 1
+            elif ch in {")", "]", "}"}:
+                depth = max(0, depth - 1)
+            elif ch == "+" and depth == 0:
+                parts.append(s[start:pos].strip())
+                start = pos + 1
+        parts.append(s[start:].strip())
 
     for part in parts:
         p = part.strip()
@@ -391,13 +491,13 @@ def _is_static_literal_expr(expr: str, lang: str) -> bool:
                 p = p.lstrip("$@")
             elif p.startswith('@"'):
                 p = p[1:]
-        if p[0] == "`" and p[-1] == "`":
+        if len(p) >= 2 and p[0] == "`" and p[-1] == "`":
             if "${" in p and lang in {"javascript", "typescript"}:
                 return False
             if "#{" in p and lang == "ruby":
                 return False
             continue
-        if p[0] in {"'", '"'} and p[-1] == p[0] and len(p) >= 2:
+        if len(p) >= 2 and p[0] in {"'", '"'} and p[-1] == p[0]:
             inner = p[1:-1]
             if lang == "kotlin" and ("$" in inner):
                 return False
@@ -409,47 +509,87 @@ def _is_static_literal_expr(expr: str, lang: str) -> bool:
         return False
     return True
 
+
 def _line_of_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, max(0, offset)) + 1
+
 
 def _find_enclosing_window(
     lines: list[str], lineno: int, lang: str, *, max_before: int = 25, max_after: int = 35
 ) -> tuple[int, int]:
     """Return 0-based (start, end_exclusive) bounds approximating the enclosing function."""
+    if not lines:
+        return 0, 0
     idx = max(0, min(lineno - 1, len(lines) - 1))
     start = max(0, idx - max_before)
     end = min(len(lines), idx + max_after)
 
     if lang == "python":
+        re_mod = _sr_attr("re", re)
+        use_fast = re_mod is re
         def_indent: int | None = None
         for i in range(idx, max(-1, idx - 80), -1):
-            m = _sr_attr("re", re).match(r"^(\s*)(?:async\s+)?def\s+\w+\s*\(", lines[i])
+            ln = lines[i]
+            if use_fast and "def " not in ln:
+                continue
+            m = (
+                _PY_DEF_RE.match(ln)
+                if use_fast
+                else re_mod.match(r"^(\s*)(?:async\s+)?def\s+\w+\s*\(", ln)
+            )
             if m:
                 start = i
                 def_indent = len(m.group(1))
                 break
-        if def_indent is not None:
+        if def_indent is not None and max_after > 0:
             for i in range(idx + 1, min(len(lines), start + 120)):
                 raw = lines[i]
-                if not raw.strip():
+                stripped = raw.lstrip()
+                if not stripped:
                     continue
-                cur_indent = len(raw) - len(raw.lstrip())
-                if cur_indent <= def_indent and _sr_attr("re", re).match(
-                    r"^(?:async\s+)?def\s+|^class\s+|^@", raw.lstrip()
-                ):
-                    end = i
-                    break
+                cur_indent = len(raw) - len(stripped)
+                if cur_indent <= def_indent:
+                    hit = (
+                        _PY_BLOCK_END_RE.match(stripped)
+                        if use_fast
+                        else re_mod.match(r"^(?:async\s+)?def\s+|^class\s+|^@", stripped)
+                    )
+                    if hit:
+                        end = i
+                        break
         return start, end
 
+    func_decl_re = _sr_attr("_FUNC_DECL_RE", _FUNC_DECL_RE)
+    fast_decl = func_decl_re is _FUNC_DECL_RE
     for i in range(idx, max(-1, idx - 80), -1):
-        if _sr_attr("_FUNC_DECL_RE", _FUNC_DECL_RE).match(lines[i]):
+        ln = lines[i]
+        if fast_decl:
+            s = ln.lstrip()
+            if not s or (first := s.split(None, 1)[0]) not in _FUNC_DECL_KEYWORDS:
+                continue
+            if first in _ALT2_ONLY_KEYWORDS and (
+                (p := s.find("(")) == -1 or len(s[:p].split()) < 3
+            ):
+                continue
+        if func_decl_re.match(ln):
             start = i
             break
-    for i in range(idx + 1, min(len(lines), start + 120)):
-        if _sr_attr("_FUNC_DECL_RE", _FUNC_DECL_RE).match(lines[i]):
-            end = i
-            break
+    if max_after > 0:
+        for i in range(idx + 1, min(len(lines), start + 120)):
+            ln = lines[i]
+            if fast_decl:
+                s = ln.lstrip()
+                if not s or (first := s.split(None, 1)[0]) not in _FUNC_DECL_KEYWORDS:
+                    continue
+                if first in _ALT2_ONLY_KEYWORDS and (
+                    (p := s.find("(")) == -1 or len(s[:p].split()) < 3
+                ):
+                    continue
+            if func_decl_re.match(ln):
+                end = i
+                break
     return start, end
+
 
 def _redact_literal_secret(line: str) -> str:
     """Redact inline quoted secret literals before applying global secret redaction."""
@@ -461,17 +601,25 @@ def _redact_literal_secret(line: str) -> str:
     )
     m = _sr_attr("_JWT_CALL_SECRET_RE", _JWT_CALL_SECRET_RE).search(redacted)
     if m:
-        args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(redacted, m.end() - 1)
+        args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+            redacted, m.end() - 1
+        )
         args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
         if len(args) >= 2:
             key_arg = args[1]
-            if _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(key_arg, "python") and len(key_arg) >= 4:
+            if (
+                _sr_attr("_is_static_literal_expr", _is_static_literal_expr)(key_arg, "python")
+                and len(key_arg) >= 4
+            ):
                 redacted = redacted.replace(key_arg, '"<redacted>"', 1)
             else:
-                fb_m = _sr_attr("re", re).search(r"""(?:\|\||\?\?|\bor\b)\s*(["'][^"']+["'])""", key_arg)
+                fb_m = _sr_attr("re", re).search(
+                    r"""(?:\|\||\?\?|\bor\b)\s*(["'][^"']+["'])""", key_arg
+                )
                 if fb_m:
                     redacted = redacted.replace(fb_m.group(1), '"<redacted>"', 1)
     return cast(str, _sr_attr("redact_secret_text", redact_secret_text)(redacted))
+
 
 def _emit(
     out: list[dict[str, Any]],
@@ -499,8 +647,12 @@ def _emit(
         return
     seen.add(dedup_key)
     raw = orig_lines[line - 1].strip()
-    snippet = _sr_attr("_redact_literal_secret", _redact_literal_secret)(raw) if redact_secret else _sr_attr("redact_secret_text", redact_secret_text)(raw)
-    snippet = snippet[:_sr_attr("_MAX_SNIPPET_CHARS", _MAX_SNIPPET_CHARS)]
+    snippet = (
+        _sr_attr("_redact_literal_secret", _redact_literal_secret)(raw)
+        if redact_secret
+        else _sr_attr("redact_secret_text", redact_secret_text)(raw)
+    )
+    snippet = snippet[: _sr_attr("_MAX_SNIPPET_CHARS", _MAX_SNIPPET_CHARS)]
     out.append(
         {
             "pattern_id": rule_id,

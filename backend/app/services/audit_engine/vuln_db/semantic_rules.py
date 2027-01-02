@@ -156,22 +156,46 @@ def scan_semantic_rules(
         return []
 
     clean = _sr_attr("_blank_comments", _blank_comments)(text, norm_lang)
+    if not clean.strip():
+        return []
     clean_lines = clean.splitlines()
     orig_lines = text.splitlines()
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
 
-    _sr_attr("_scan_jwt", _scan_jwt)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_oauth", _scan_oauth)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_saml", _scan_saml)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_weak_random_tokens", _scan_weak_random_tokens)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_multi_tenant", _scan_multi_tenant)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_mass_assignment", _scan_mass_assignment)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_deser_and_templates", _scan_deser_and_templates)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_csharp", _scan_csharp)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_graphql", _scan_graphql)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_mcp_and_llm", _scan_mcp_and_llm)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
-    _sr_attr("_scan_deep_lang_sinks", _scan_deep_lang_sinks)(file_path, clean, clean_lines, orig_lines, norm_lang, out, seen)
+    _sr_attr("_scan_jwt", _scan_jwt)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_oauth", _scan_oauth)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_saml", _scan_saml)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_weak_random_tokens", _scan_weak_random_tokens)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_multi_tenant", _scan_multi_tenant)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_mass_assignment", _scan_mass_assignment)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_deser_and_templates", _scan_deser_and_templates)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_csharp", _scan_csharp)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_graphql", _scan_graphql)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_mcp_and_llm", _scan_mcp_and_llm)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
+    _sr_attr("_scan_deep_lang_sinks", _scan_deep_lang_sinks)(
+        file_path, clean, clean_lines, orig_lines, norm_lang, out, seen
+    )
     _append_dedup(
         _sr_attr("scan_modern_frameworks_rules", scan_modern_frameworks_rules)(
             file_path, norm_lang, text, orig_lines, clean

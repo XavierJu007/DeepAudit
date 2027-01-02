@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    _FUNC_DECL_RE,
     _LANG_ALIASES,
     _blank_comments,
     _emit,
     _find_enclosing_window,
     _is_static_literal_expr,
     _is_test_path,
-    _line_of_offset,
     _split_top_level_args,
 )
 
@@ -127,6 +127,7 @@ class _ScanCtx:
     clean_lines: list[str]
     orig_lines: list[str]
     starts: list[int] = field(init=False)
+    decl_lines: list[int] | None = field(default=None, init=False)
     out: list[dict[str, Any]] = field(default_factory=list)
     seen: set[tuple[str, int, str]] = field(default_factory=set)
 
@@ -146,18 +147,35 @@ class _ScanCtx:
         )
 
     def enc_win(self, lineno: int, before: int, after: int) -> str:
-        ws, we = _find_enclosing_window(
-            self.clean_lines, lineno, self.lang, max_before=before, max_after=after
-        )
+        if not self.clean_lines:
+            return ""
+        idx = max(0, min(lineno - 1, len(self.clean_lines) - 1))
+        if self.decl_lines is None:
+            self.decl_lines = (
+                ([1] if "def " in self.clean else [])
+                if self.lang == "python"
+                else [i for i, ln in enumerate(self.clean_lines) if _FUNC_DECL_RE.match(ln)]
+            )
+        if self.lang == "python" and self.decl_lines:
+            ws, we = _find_enclosing_window(
+                self.clean_lines, lineno, "python", max_before=before, max_after=after
+            )
+            return "\n".join(self.clean_lines[ws:we])
+        ws, we = max(0, idx - before), min(len(self.clean_lines), idx + after)
+        if self.decl_lines:
+            pos = bisect.bisect_right(self.decl_lines, idx)
+            if pos > 0 and self.decl_lines[pos - 1] > idx - 80:
+                ws = self.decl_lines[pos - 1]
+            if after > 0 and pos < len(self.decl_lines) and self.decl_lines[pos] < ws + 120:
+                we = self.decl_lines[pos]
         return "\n".join(self.clean_lines[ws:we])
 
     def call_args(self, open_idx: int, max_scan: int = 900) -> list[str]:
         return _split_top_level_args(_bounded_delim(self.clean, open_idx, "(", ")", max_scan))
 
-    def emit(
-        self, rule_id: str, line: int, *, confidence: str = "high", redact: bool = False
-    ) -> None:
+    def emit(self, rule_id: str, line: int, *, confidence: str = "high", secret: str = "") -> None:
         cwe_id, severity, category, title, title_zh, remediation = _RULE_META[rule_id].split("|", 5)
+        before = len(self.out)
         _emit(
             self.out,
             self.seen,
@@ -174,8 +192,13 @@ class _ScanCtx:
             line=line,
             orig_lines=self.orig_lines,
             remediation=remediation,
-            redact_secret=redact,
+            redact_secret=bool(secret),
         )
+        if len(self.out) > before and len(raw := secret.strip("\"'")) >= 3:
+            hit = self.out[-1]
+            hit["snippet"] = hit["evidence"] = str(hit.get("snippet") or "").replace(
+                raw, "<redacted>"
+            )
 
 
 def _normalize_language(rel_posix: str, language: str) -> str:
@@ -203,18 +226,21 @@ def _strip_delimited(text: str, open_tok: str, close_tok: str) -> str:
 def _strip_hash_comments(text: str) -> str:
     out_lines: list[str] = []
     for line in text.splitlines():
-        quote: str | None = None
-        cut = len(line)
-        for idx, ch in enumerate(line):
-            if quote is not None:
-                if ch == quote and (idx == 0 or line[idx - 1] != "\\"):
-                    quote = None
-            elif ch in {"'", '"'}:
-                quote = ch
+        quote, i, n = "", 0, len(line)
+        while i < n:
+            ch = line[i]
+            if quote:
+                if quote == '"' and ch == "\\":
+                    i += 2
+                else:
+                    quote, i = ("" if ch == quote else quote), i + 1
+            elif ch in "'\"":
+                quote, i = ch, i + 1
             elif ch == "#":
-                cut = idx
                 break
-        out_lines.append(line[:cut] + " " * (len(line) - cut))
+            else:
+                i += 1
+        out_lines.append(line[:i] + " " * (n - i))
     return "\n".join(out_lines)
 
 
@@ -226,7 +252,7 @@ def _bounded_delim(
     limit = min(len(text), open_idx + max_scan)
     first_close = text.find(close_ch, open_idx + 1, limit)
     if first_close == -1:
-        return ""
+        return text[open_idx + 1 : limit] if open_ch == "{" else ""
     fast = text[open_idx + 1 : first_close]
     if open_ch not in fast and "'" not in fast and '"' not in fast and "`" not in fast:
         return fast
@@ -286,14 +312,22 @@ def _scan_nextjs_and_react(ctx: _ScanCtx) -> None:
             ctx.emit("v34-fw-nextjs-action-origin-wildcard", ctx.line_of(m.start()))
 
     if "middleware" in clean.lower() or "x-invoke-path" in clean.lower():
+        seen_hdr: set[int] = set()
         for m in _RX["next_hdr"].finditer(clean):
             lineno = ctx.line_of(m.start())
+            if lineno in seen_hdr:
+                continue
+            seen_hdr.add(lineno)
             if not _RX["next_blk"].search(ctx.enc_win(lineno, 4, 8)):
                 ctx.emit("v34-fw-nextjs-middleware-subrequest-bypass", lineno)
 
     if "JSON.stringify" in clean and _RX["ssr_state"].search(clean):
+        seen_json: set[int] = set()
         for m in re.finditer(r"\bJSON\.stringify\s*\(", clean):
             lineno = ctx.line_of(m.start())
+            if lineno in seen_json:
+                continue
+            seen_json.add(lineno)
             win = ctx.win(lineno, 3, 4)
             if _RX["ssr_state"].search(win) and not _RX["ssr_safe"].search(win):
                 ctx.emit("v34-fw-ssr-unescaped-json-state-xss", lineno)
@@ -410,24 +444,26 @@ def _scan_spring_java_and_configs(ctx: _ScanCtx) -> None:
                 ctx.emit("v34-fw-mybatis-dollar-sqli", ctx.line_of(m.start()))
 
     if any(k in clean.lower() for k in ("shiro", "rememberme", "cipherkey")):
+        rid = "v34-fw-shiro-hardcoded-cipherkey"
         for key in _SHIRO_DEFAULT_KEYS:
             if (pos := clean.find(key)) != -1:
-                ctx.emit(
-                    "v34-fw-shiro-hardcoded-cipherkey", _line_of_offset(clean, pos), redact=True
-                )
+                ctx.emit(rid, ctx.line_of(pos), secret=key)
         if is_jvm:
             for m in re.finditer(r"\.setCipherKey\s*\(", clean):
-                args_str = _bounded_delim(clean, m.end() - 1, "(", ")")
-                lineno = ctx.line_of(m.start())
+                args_str, lineno = (
+                    _bounded_delim(clean, m.end() - 1, "(", ")"),
+                    ctx.line_of(m.start()),
+                )
                 win = args_str + "\n" + ctx.enc_win(lineno, 8, 2)
-                if not _RX["shiro_safe"].search(win) and _RX["shiro_lit"].search(args_str):
-                    ctx.emit("v34-fw-shiro-hardcoded-cipherkey", lineno, redact=True)
+                if not _RX["shiro_safe"].search(win) and (
+                    lit_m := _RX["shiro_lit"].search(args_str)
+                ):
+                    q_m = re.search(r"""["']([^"'\n]{4,})["']""", lit_m.group(0))
+                    ctx.emit(rid, lineno, secret=q_m.group(1) if q_m else "")
         elif is_cfg or is_xml:
             for m in _RX["shiro_cfg"].finditer(clean):
                 if "${" not in m.group(0):
-                    ctx.emit(
-                        "v34-fw-shiro-hardcoded-cipherkey", ctx.line_of(m.start()), redact=True
-                    )
+                    ctx.emit(rid, ctx.line_of(m.start()), secret=m.group(1))
 
     if is_jvm and _RX["qz_ctx"].search(clean) and not _RX["qz_allow"].search(clean):
         for m in _RX["qz_ref"].finditer(clean):

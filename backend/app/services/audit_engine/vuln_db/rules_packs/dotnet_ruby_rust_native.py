@@ -7,10 +7,10 @@ from bisect import bisect_right
 from typing import Any, NamedTuple
 
 from . import (
+    _FUNC_DECL_RE,
     _blank_comments,
     _emit,
     _extract_balanced_parens,
-    _find_enclosing_window,
     _is_static_literal_expr,
     _is_test_path,
     _split_top_level_args,
@@ -44,6 +44,7 @@ class _ScanCtx(NamedTuple):
     clean_lines: list[str]
     orig_lines: list[str]
     line_starts: list[int]
+    decl_lines: list[int]
     language: str
     out: list[dict[str, Any]]
     seen: set[tuple[str, int, str]]
@@ -60,9 +61,15 @@ class _ScanCtx(NamedTuple):
         return ln, self.clean_lines[ln - 1], m.start() - base, m.end() - base
 
     def window(self, line: int, before: int = 12, after: int = 2) -> str:
-        ws, we = _find_enclosing_window(
-            self.clean_lines, line, self.language, max_before=before, max_after=after
-        )
+        if not self.clean_lines:
+            return ""
+        idx = max(0, min(line - 1, len(self.clean_lines) - 1))
+        ws, we = max(0, idx - before), min(len(self.clean_lines), idx + after)
+        pos = bisect_right(self.decl_lines, idx)
+        if pos > 0 and self.decl_lines[pos - 1] > idx - 80:
+            ws = self.decl_lines[pos - 1]
+        if after > 0 and pos < len(self.decl_lines) and self.decl_lines[pos] < ws + 120:
+            we = self.decl_lines[pos]
         return "\n".join(self.clean_lines[ws : (line if after == 0 else we)])
 
     def pre(self, line: int, before: int = 12) -> str:
@@ -459,13 +466,18 @@ def _scan_ruby(ctx: _ScanCtx, str_s: list[int], str_e: list[int]) -> None:
         ctx.emit("v34-ruby-dynamic-code-exec", ln)
 
     for m in _RB_ERB_RE.finditer(clean):
+        ln = ctx.line_at(m.start())
+        if _skip(ln, "CWE-1336", m.start()):
+            continue
         args = _split_top_level_args(_bounded_parens(clean, m.end() - 1))
         if args and not _is_ruby_static(args[0]):
-            ln = ctx.line_at(m.start())
             if ".result" in "\n".join(ctx.clean_lines[ln - 1 : ln + 8]) or "Erubi" in m.group(0):
                 ctx.emit("v34-ruby-erb-ssti", ln)
 
     for m in _RB_AR_RE.finditer(clean):
+        ln = ctx.line_at(m.start())
+        if _skip(ln, "CWE-89", m.start()):
+            continue
         args = _split_top_level_args(_bounded_parens(clean, m.end() - 1))
         first = args[0].strip() if args else ""
         if (
@@ -481,7 +493,6 @@ def _scan_ruby(ctx: _ScanCtx, str_s: list[int], str_e: list[int]) -> None:
         )
         if not (dyn or _RB_UNTRUSTED_RE.search(first) or order_var):
             continue
-        ln = ctx.line_at(m.start())
         if not (order_var and not dyn and _RB_GUARD_RE.search(ctx.pre(ln, 10))):
             ctx.emit("v34-ruby-activerecord-sqli", ln)
 
@@ -527,8 +538,9 @@ def _scan_ruby(ctx: _ScanCtx, str_s: list[int], str_e: list[int]) -> None:
             ctx.emit("v34-ruby-command-injection", ln)
 
     for m in _RB_BACKTICK_RE.finditer(clean):
-        if "#{" in m.group(0):
-            ctx.emit("v34-ruby-command-injection", ctx.line_at(m.start()))
+        ln = ctx.line_at(m.start())
+        if "#{" in m.group(0) and not _skip(ln, "CWE-78", m.start()):
+            ctx.emit("v34-ruby-command-injection", ln)
 
     for m in _RB_HTML_SAFE_RE.finditer(clean):
         ln, line_txt, col_s, _ = ctx.match_line(m)
@@ -629,12 +641,15 @@ def scan_dotnet_ruby_rust_rules(
         clean, str_s, str_e = _scan_ruby_lex(base_clean)
     else:
         clean = _blank_razor_comments(base_clean) if norm_lang == "csharp" else base_clean
+    clean_lines = clean.split("\n")
+    decl_lines = [i for i, ln in enumerate(clean_lines) if _FUNC_DECL_RE.match(ln)]
     ctx = _ScanCtx(
         rel_posix,
         clean,
-        clean.splitlines(),
+        clean_lines,
         lines if lines else source.splitlines(),
         _build_line_starts(clean),
+        decl_lines,
         norm_lang,
         [],
         set(),

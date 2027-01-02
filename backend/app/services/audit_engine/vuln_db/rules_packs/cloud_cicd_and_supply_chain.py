@@ -271,8 +271,14 @@ def _scan_dockerfile(orig_lines: list[str], emit: _Emitter) -> None:
                     secrets.append((k, v))
             if secrets:
                 redacted = redact_secret_text(orig_lines[ln - 1])
-                for _, rv in secrets:
-                    redacted = redacted.replace(rv, "<redacted>")
+                uniq = sorted({rv for _, rv in secrets}, key=len, reverse=True)
+                if len(uniq) <= 8:
+                    for rv in uniq:
+                        redacted = redacted.replace(rv, "<redacted>")
+                else:
+                    redacted = re.sub(
+                        "|".join(re.escape(rv) for rv in uniq), "<redacted>", redacted
+                    )
                 safe_lines = list(orig_lines) if safe_lines is None else safe_lines
                 safe_lines[ln - 1] = redacted
                 msg = f"Dockerfile embeds literal secret in {kw} {secrets[0][0]}"
@@ -375,7 +381,9 @@ def _scan_k8s_doc(doc_lines: list[tuple[int, str]], emit: _Emitter) -> None:
         elif hp_ind >= 0 and (pm := _RX["k8s_path"].search(s)):
             hp_path = pm.group(1).strip()
         c = hp_path.rstrip("/")
-        is_bad = hp_path == "/" or (bool(c) and c in _K8S_SOCKS.split())
+        is_bad = (bool(hp_path) and not c and hp_path.startswith("/")) or (
+            bool(c) and c in _K8S_SOCKS.split()
+        )
         if is_bad or c in {"/etc", "/proc"} or c.startswith(("/etc/", "/proc/")):
             emit("v34-cicd-k8s-sensitive-hostpath", ln)
     if kind in {"ClusterRole", "Role"}:
