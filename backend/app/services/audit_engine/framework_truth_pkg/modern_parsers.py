@@ -35,14 +35,16 @@ _EXTRA_SECRETS = frozenset(
     "connectionstring connstr dsn sharedaccesskey accountkey databaseurl redisurl credentials".split()
 )
 _KEY_SCOPES = frozenset("jwt auth token signing hmac bearer crypto cookie session security".split())
+_SECRET_KEYS_PAT = (
+    r"password|passwd|pwd|pw|accountkey|sharedaccesskey|client_?secret|api_?key|secret|token"
+)
 _SECRET_VAL_RE = _C(
-    r"(?:(?:password|passwd|pwd|accountkey|sharedaccesskey|client_?secret|api_?key|secret|token)"
-    r"\s*=\s*[^\s;,'\"?$:{}]+|://[^:@/\s]+:[^@/\s]+@|\bbearer\s+[A-Za-z0-9._~+/=-]{8,})",
+    rf"(?:(?:{_SECRET_KEYS_PAT})\s*=\s*[^\s;,'\"?$:{{}}]+"
+    r"|://[^:@/\s]+:[^@/\s]+@|\bbearer\s+[A-Za-z0-9._~+/=-]{8,})",
     re.I,
 )
 _SNIP_KV_RE = _C(
-    r"\b(password|passwd|pwd|accountkey|sharedaccesskey)\s*=\s*"
-    r"(?:'[^']*'|\"[^\"]*\"|[^\s;,'\"?$:{}]+)",
+    rf"\b({_SECRET_KEYS_PAT})\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s;,'\"?$:{{}}]+)",
     re.I,
 )
 _SNIP_URI_RE = _C(r"(://)[^:@/\s]+:[^@/\s]+@")
@@ -104,7 +106,7 @@ _RB_WORD_RE = _C(r"[A-Za-z_]\w*")
 _RB_FIND_SQL_RE = _C(r"\bfind_by_sql\s*\(")
 _RB_WHERE_RE = _C(r"\.\s*where\s*\(")
 _RB_INTERP_RE = _C(r'#\{|["\']\s*\+|\+\s*["\']')
-_RB_PARAM_RE = _C(r"(?:[A-Za-z_]\w*\s*:|\?|:[A-Za-z_]\w*)")
+_RB_PARAM_RE = _C(r"(?<![A-Za-z0-9_])[A-Za-z_]\w*\s*:|\?|(?<![A-Za-z0-9_:]):[A-Za-z_]\w*")
 _RB_STATIC_RE = _C(r"""^(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')$""")
 _RB_CUES = (
     "Rails ApplicationController ActionController ActiveRecord devise_for authenticate_user! "

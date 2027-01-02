@@ -13,6 +13,7 @@ from app.services.audit_engine.framework_truth import (
 )
 from app.services.audit_engine.framework_truth_pkg.models import FrameworkTruthTable
 from app.services.audit_engine.framework_truth_pkg.modern_parsers import (
+    _RB_PARAM_RE,
     _parse_appsettings_json,
     _parse_csharp_file,
     _parse_nextjs_graphql_file,
@@ -53,6 +54,7 @@ app.UseCors("Open");
 // app.UseCors(p => p.AllowAnyOrigin().AllowCredentials());
 // var dead = ctx.Users.FromSqlRaw($"SELECT * FROM Ignored WHERE id = '{x}'");
 var raw = ctx.Users.FromSqlRaw($"SELECT * FROM Users WHERE name = '{name}'");
+var rawPwd = ctx.Users.FromSqlRaw($"SELECT * FROM Users WHERE pw = 'INLINE_SQL_PWD_7777' AND id = {id}");
 var rawSafe = ctx.Users.FromSqlRaw("SELECT * FROM Users WHERE id = {0}", id);
 var interp = ctx.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE id = {id}");
 """,
@@ -94,6 +96,7 @@ var interp = ctx.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE id = {id}
         "SuperSecretJwtSigningKey999",
         "AnotherRawSecretValue888",
         "BrokenJsonSecret123",
+        "INLINE_SQL_PWD_7777",
     ):
         assert raw_secret not in public_json
         assert raw_secret not in repr(table)
@@ -136,8 +139,10 @@ var interp = ctx.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE id = {id}
     }
     assert sql_by_line["FromSqlInterpolated"] == "parameterized"
     kinds = sorted(s.kind for s in table.sql_binding_sites)
-    assert kinds == ["interpolated", "parameterized", "parameterized"]
+    assert kinds == ["interpolated", "interpolated", "parameterized", "parameterized"]
     assert all("Ignored" not in s.snippet for s in table.sql_binding_sites)
+    assert all("INLINE_SQL_PWD_7777" not in s.snippet for s in table.sql_binding_sites)
+    assert any("pw=[REDACTED]" in s.snippet for s in table.sql_binding_sites)
 
     sigs = emit_truth_sast_signals(table)
     assert any(
@@ -206,6 +211,7 @@ gem 'pundit'
 =end
   def index
     @a = User.find_by_sql("SELECT * FROM users WHERE name = '#{params[:name]}' AND password='LeakSqlPassword1'")
+    @tok = User.find_by_sql("SELECT * FROM users WHERE token = 'sk-live-secret-token-4444' AND id = #{id}")
     @b = User.find_by_sql(["SELECT * FROM users WHERE id = ?", params[:id]])
     @c = User.where("email = '#{params[:email]}'")
     @d = User.where(email: params[:email])
@@ -256,11 +262,12 @@ end
     assert any("force_ssl is false" in n for n in table.notes)
 
     assert "LeakSqlPassword1" not in json.dumps(table.to_public_dict())
+    assert "sk-live-secret-token-4444" not in json.dumps(table.to_public_dict())
     interp = [s for s in table.sql_binding_sites if s.kind == "interpolated"]
     param = [s for s in table.sql_binding_sites if s.kind == "parameterized"]
-    assert len(interp) == 2
+    assert len(interp) == 3
     assert len(param) == 3
-    assert any("[REDACTED]" in s.snippet for s in interp)
+    assert sum("[REDACTED]" in s.snippet for s in interp) == 2
 
 
 def test_rust_cargo_lifetimes_cors_tls_and_sqlx(tmp_path: Path) -> None:
@@ -405,3 +412,9 @@ def test_adversarial_64kb_inputs_finish_linearly() -> None:
         parser(payload, rel, t, set())
         elapsed_ms = (time.perf_counter() - start) * 1000
         assert elapsed_ms < 50.0, f"{parser.__name__} on {rel} took {elapsed_ms:.1f}ms"
+
+    for adv_re_input in ("a" * size, "a " * (size // 2), "a" * (size - 1) + "!"):
+        start = time.perf_counter()
+        _RB_PARAM_RE.search(adv_re_input)
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        assert elapsed_ms < 50.0, f"_RB_PARAM_RE took {elapsed_ms:.1f}ms"
