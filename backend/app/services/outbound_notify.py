@@ -52,6 +52,7 @@ _SEVERITY_RANK: dict[str, int] = {
 }
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+_UNICODE_DOTS = ("\u3002", "\uff0e", "\uff61")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _FEISHU_HOOK_RE = re.compile(r"(/open-apis/bot/v2/hook/)[^/?#]+", re.I)
 _SLACK_HOOK_RE = re.compile(r"(/services/).+", re.I)
@@ -132,7 +133,11 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _is_blocked_ip(raw_ip: str) -> bool:
-    ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+    if "%" in raw_ip:
+        return True
+    ip = ipaddress.ip_address(raw_ip)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.scope_id is not None:
+        return True
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return (
@@ -143,8 +148,57 @@ def _is_blocked_ip(raw_ip: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
         or not ip.is_global
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
         or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
     )
+
+
+def _parse_webhook_host(
+    raw_host: str,
+) -> tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
+    if not raw_host or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw_host):
+        raise ValueError("Webhook URL contains invalid characters")
+    if "%" in raw_host:
+        raise ValueError(f"Webhook host must not contain IPv6 zone identifier: {raw_host}")
+    if any(dot in raw_host for dot in _UNICODE_DOTS):
+        raise ValueError(f"Webhook host contains disallowed Unicode dot separator: {raw_host}")
+
+    raw_lower = raw_host.lower().rstrip(".")
+    if not raw_lower:
+        raise ValueError("Webhook URL must include a hostname")
+
+    if ":" in raw_lower:
+        host = raw_lower
+    else:
+        try:
+            host = raw_lower.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            raise ValueError(f"Webhook host is not a valid domain name: {raw_host}") from None
+        if not host:
+            raise ValueError("Webhook URL must include a hostname")
+
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise ValueError(f"Webhook host is not allowed: {host}")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if raw_lower != host or _is_blocked_ip(str(ip_literal)):
+            raise ValueError(f"Webhook IP address is not allowed: {raw_host}")
+        return host, ip_literal
+
+    if ":" not in host:
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            pass
+        else:
+            raise ValueError(f"Webhook IP address is not allowed: {raw_host}")
+
+    return host, None
 
 
 def _extract_resolved_ip(entry: Any) -> str | None:
@@ -205,10 +259,12 @@ def validate_outbound_webhook_url(
     """
     if not isinstance(url, str):
         raise ValueError("Webhook URL must be a string")
-    cleaned = url.strip()
+    if any(ch in url for ch in ("\t", "\r", "\n")):
+        raise ValueError("Webhook URL contains invalid characters")
+    cleaned = url.strip(" ")
     if not cleaned:
         raise ValueError("Webhook URL is required")
-    if "\\" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+    if "\\" in cleaned or any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError("Webhook URL contains invalid characters")
 
     parts = urlsplit(cleaned)
@@ -220,21 +276,12 @@ def validate_outbound_webhook_url(
     raw_host = parts.hostname
     if not raw_host:
         raise ValueError("Webhook URL must include a hostname")
-    port = parts.port or 443
-    host = raw_host.strip().lower().rstrip(".")
-    if not host:
-        raise ValueError("Webhook URL must include a hostname")
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(_BLOCKED_HOST_SUFFIXES):
-        raise ValueError(f"Webhook host is not allowed: {host}")
-
-    try:
-        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
-    except ValueError:
-        ip_literal = None
-
+    raw_port = parts.port
+    if raw_port is not None and raw_port == 0:
+        raise ValueError("Webhook URL port must be between 1 and 65535")
+    port = raw_port if raw_port is not None else 443
+    host, ip_literal = _parse_webhook_host(raw_host)
     if ip_literal is not None:
-        if _is_blocked_ip(str(ip_literal)):
-            raise ValueError(f"Webhook IP address is not allowed: {host}")
         return cleaned
 
     if not resolve_dns:
@@ -261,18 +308,10 @@ def build_pinned_public_transport(
             local_address: str | None = None,
             socket_options: Any = None,
         ) -> Any:
-            clean_host = host.strip().lower().rstrip(".")
-            if clean_host in {"localhost", "localhost.localdomain"} or clean_host.endswith(
-                _BLOCKED_HOST_SUFFIXES
-            ):
-                raise ValueError(f"Webhook host is not allowed: {clean_host}")
-            try:
-                ip_literal = ipaddress.ip_address(clean_host.split("%", 1)[0])
-            except ValueError:
-                ip_literal = None
+            if port <= 0 or port > 65535:
+                raise ValueError("Webhook URL port must be between 1 and 65535")
+            clean_host, ip_literal = _parse_webhook_host(host)
             if ip_literal is not None:
-                if _is_blocked_ip(str(ip_literal)):
-                    raise ValueError(f"Webhook IP address is not allowed: {clean_host}")
                 pinned_ip = str(ip_literal)
             else:
                 pinned_ip = (
@@ -328,7 +367,8 @@ def mask_webhook_url(url: str) -> str:
     query = ""
     if parts.query:
         masked_pairs = [
-            (key, "***" if val else "") for key, val in parse_qsl(parts.query, keep_blank_values=True)
+            (key, "***" if val else "")
+            for key, val in parse_qsl(parts.query, keep_blank_values=True)
         ]
         query = urlencode(masked_pairs, safe="*")
     return urlunsplit((parts.scheme, parts.netloc, path, query, ""))
@@ -471,9 +511,7 @@ def create_alert_channel(
     if not clean_name or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_name):
         raise ValueError("Invalid alert channel name")
     validated_url = validate_outbound_webhook_url(url, resolver=resolver)
-    encrypted_secret = (
-        encrypt_sensitive_data(secret.strip()) if secret and secret.strip() else None
-    )
+    encrypted_secret = encrypt_sensitive_data(secret.strip()) if secret and secret.strip() else None
     now_iso = datetime.now(UTC).isoformat()
     record: dict[str, Any] = {
         "id": str(uuid.uuid4()),
@@ -614,7 +652,10 @@ def set_automation_domain(
         raw_schedules = data.get("schedules")
         webhooks = raw_webhooks if isinstance(raw_webhooks, dict) else {}
         schedules = raw_schedules if isinstance(raw_schedules, dict) else {}
-        next_data: dict[str, dict[str, Any]] = {"webhooks": dict(webhooks), "schedules": dict(schedules)}
+        next_data: dict[str, dict[str, Any]] = {
+            "webhooks": dict(webhooks),
+            "schedules": dict(schedules),
+        }
         next_data[valid_kind][safe_item_id] = {"audit_domain": resolved}
         _atomic_write_json(path, next_data)
     return resolved
@@ -636,7 +677,10 @@ def delete_automation_domain(
         raw_schedules = data.get("schedules")
         webhooks = raw_webhooks if isinstance(raw_webhooks, dict) else {}
         schedules = raw_schedules if isinstance(raw_schedules, dict) else {}
-        next_data: dict[str, dict[str, Any]] = {"webhooks": dict(webhooks), "schedules": dict(schedules)}
+        next_data: dict[str, dict[str, Any]] = {
+            "webhooks": dict(webhooks),
+            "schedules": dict(schedules),
+        }
         if item_id not in next_data[valid_kind]:
             return
         next_data[valid_kind].pop(item_id, None)
@@ -737,7 +781,9 @@ def _apply_extra_secret_redaction(value: Any, extra_secrets: tuple[str, ...]) ->
     return value
 
 
-def _redact_summary_payload(task_summary: dict[str, Any], *extra_secrets: str | None) -> dict[str, Any]:
+def _redact_summary_payload(
+    task_summary: dict[str, Any], *extra_secrets: str | None
+) -> dict[str, Any]:
     sanitized = redact_log_value(task_summary)
     if not isinstance(sanitized, dict):
         return {}
@@ -754,7 +800,9 @@ def _format_alert_message(
     event: str,
     redacted_summary: dict[str, Any],
 ) -> tuple[str, str, str]:
-    task_name = str(redacted_summary.get("task_name") or redacted_summary.get("name") or "Audit Task")
+    task_name = str(
+        redacted_summary.get("task_name") or redacted_summary.get("name") or "Audit Task"
+    )
     task_id = str(redacted_summary.get("task_id") or "")
     status = str(redacted_summary.get("status") or event)
     audit_domain = normalize_audit_domain(redacted_summary.get("audit_domain"), "security")
@@ -925,7 +973,9 @@ async def send_alert_channel(
         error: str | None = None
         if not ok:
             snippet = (response.text or "")[:_MAX_ERROR_BODY_CHARS]
-            error = redact_secrets(f"HTTP {response.status_code}: {snippet}".strip(), *redact_tokens)
+            error = redact_secrets(
+                f"HTTP {response.status_code}: {snippet}".strip(), *redact_tokens
+            )
         return {
             "channel_id": ch_id,
             "provider": provider,

@@ -105,6 +105,7 @@ _LOCAL_REPLAY_SUFFIXES: tuple[str, ...] = (
     ".home.arpa",
 )
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_UNICODE_DOTS: tuple[str, ...] = ("\u3002", "\uff0e", "\uff61")
 _EMBEDDED_IPV4_PREFIXES: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("64:ff9b::/96"),
     ipaddress.IPv6Network("64:ff9b:1::/48"),
@@ -154,6 +155,7 @@ def _is_non_public_replay_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) 
         return True
     return (
         (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK)
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
         or not ip.is_global
         or ip.is_loopback
         or ip.is_private
@@ -171,15 +173,35 @@ def _validate_and_resolve_replay_url_sync(
     resolve_dns: bool = True,
 ) -> list[str]:
     """Validate replay target URL against SSRF policy and return validated IP addresses."""
+    if "\\" in url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("目标 URL 包含非法字符")
     parsed = urlsplit(url)
     scheme = (parsed.scheme or "").lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("目标 URL 必须是有效的 http:// 或 https:// 地址")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("目标 URL 不允许包含内嵌凭据")
-    host = parsed.hostname.strip().lower().rstrip(".")
-    if "%" in host:
+    raw_port = parsed.port
+    if raw_port is not None and raw_port == 0:
+        raise ValueError("目标 URL 端口无效")
+    raw_host = parsed.hostname.strip()
+    if "%" in raw_host:
         raise _ReplaySSRFBlockedError("目标 URL 不允许包含 IPv6 区域标识符")
+    if any(dot in raw_host for dot in _UNICODE_DOTS):
+        raise _ReplaySSRFBlockedError("目标 URL 主机名包含非法 Unicode 分隔符")
+    raw_lower = raw_host.lower().rstrip(".")
+    if not raw_lower:
+        raise ValueError("目标 URL 必须是有效的 http:// 或 https:// 地址")
+    if ":" in raw_lower:
+        host = raw_lower
+    else:
+        try:
+            host = raw_lower.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            raise ValueError("目标 URL 主机名格式无效") from None
+        if not host:
+            raise ValueError("目标 URL 必须是有效的 http:// 或 https:// 地址")
+
     if host in _CLOUD_METADATA_HOSTS:
         raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
 
@@ -189,6 +211,8 @@ def _validate_and_resolve_replay_url_sync(
         literal_ip = None
 
     if literal_ip is not None:
+        if raw_lower != host:
+            raise _ReplaySSRFBlockedError("目标 URL 不允许使用非规范 IP 字面量")
         if _is_cloud_metadata_ip(literal_ip):
             raise _ReplaySSRFBlockedError("禁止访问云元数据服务地址")
         if _is_non_public_replay_ip(literal_ip) and not allow_private:
@@ -196,6 +220,14 @@ def _validate_and_resolve_replay_url_sync(
                 "仅系统管理员或启用 SHADOWLENS_ALLOW_PRIVATE_STAGING=1 的服务实例允许重放本地、内网、链路本地或 CGNAT 目标"
             )
         return [str(literal_ip)]
+
+    if ":" not in host:
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            pass
+        else:
+            raise _ReplaySSRFBlockedError("目标 URL 不允许使用非规范 IPv4 字面量")
 
     if (
         host in {"localhost", "localhost.localdomain"} or host.endswith(_LOCAL_REPLAY_SUFFIXES)
@@ -207,7 +239,7 @@ def _validate_and_resolve_replay_url_sync(
     if not resolve_dns:
         return []
 
-    port = parsed.port or (443 if scheme == "https" else 80)
+    port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
     try:
         records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:

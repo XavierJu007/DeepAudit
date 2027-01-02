@@ -172,7 +172,7 @@ def _embedded_ipv6_variants(v4: str) -> list[str]:
 
 
 def _generate_blocked_ip_corpus(rng: random.Random) -> list[str]:
-    """Deterministic corpus of non-public IPv4 & IPv6 addresses (excluding fec0::/10)."""
+    """Deterministic corpus of non-public IPv4 & IPv6 addresses (including fec0::/10)."""
     base_v4 = [
         "0.0.0.0",
         "0.1.2.3",
@@ -229,6 +229,8 @@ def _generate_blocked_ip_corpus(rng: random.Random) -> list[str]:
         "fd00:0ec2:0000:0000:0000:0000:0000:0254",
         "fe80::1",
         "fe80::a9fe:a9fe",
+        "fec0::1",
+        "fec0::ffff",
         "ff02::1",
         "ff00::1",
         "2001:db8::1",
@@ -357,6 +359,15 @@ def test_research_workbench_cloud_metadata_blocked_even_with_allow_private_true(
         "metadata.goog",
         "metadata",
         "instance-data",
+        "0251.0376.0251.0376",
+        "169.254.43518",
+        "0xa9fea9fe",
+        "2852039166",
+        "169\u3002254\u3002169\u3002254",
+        "169\uff0e254\uff0e169\uff0e254",
+        "169\uff61254\uff61169\uff61254",
+        "metadata\u3002google\u3002internal",
+        "\uff11\uff16\uff19.\uff12\uff15\uff14.\uff11\uff16\uff19.\uff12\uff15\uff14",
         *_embedded_ipv6_variants("169.254.169.254"),
         *_embedded_ipv6_variants("169.254.170.2"),
         *_embedded_ipv6_variants("100.100.100.200"),
@@ -414,6 +425,7 @@ def test_research_workbench_blocks_userinfo_controls_schemes_ports_and_dns_fuzz(
         "http://user:pass@public.example.com/api",
         "http://user@evil.example@public.example.com/api",
         "http://127.0.0.1\\@public.example.com/api",
+        "https://example.com\\evil/path",
         "file:///etc/passwd",
         "gopher://127.0.0.1:6379/_INFO",
         "ftp://public.example.com/file",
@@ -435,6 +447,46 @@ def test_research_workbench_blocks_userinfo_controls_schemes_ports_and_dns_fuzz(
         with pytest.raises((ValueError, _ReplaySSRFBlockedError)):
             _, cleaned, _ = validate_http_replay_request("GET", url)
             _validate_and_resolve_replay_url_sync(cleaned, allow_private=False, resolve_dns=False)
+
+    # Backslash URLs must be rejected independently by BOTH validate_http_replay_request
+    # and _validate_and_resolve_replay_url_sync.
+    for bs_url in ("https://example.com\\evil/path", "http://127.0.0.1\\@public.example.com/api"):
+        with pytest.raises(ValueError):
+            validate_http_replay_request("GET", bs_url)
+        with pytest.raises(ValueError):
+            _validate_and_resolve_replay_url_sync(bs_url, allow_private=False, resolve_dns=False)
+
+    # Non-canonical inet_aton IPv4 & Unicode-dot/IDNA tricks must be blocked BEFORE DNS
+    # (even with resolve_dns=False and regardless of allow_private).
+    for sneaky_host in (
+        "0177.0.0.1",
+        "0x7f000001",
+        "2130706433",
+        "127.1",
+        "0x7f.0.0.1",
+        "0251.0376.0251.0376",
+        "169.254.43518",
+        "0xa9fea9fe",
+        "169\u3002254\u3002169\u3002254",
+        "169\uff0e254\uff0e169\uff0e254",
+        "169\uff61254\uff61169\uff61254",
+        "localhost\u3002",
+        "\uff11\uff12\uff17.\uff10.\uff10.\uff11",
+    ):
+        with pytest.raises(_ReplaySSRFBlockedError):
+            _validate_and_resolve_replay_url_sync(
+                f"http://{sneaky_host}/admin", allow_private=False, resolve_dns=False
+            )
+        with pytest.raises(_ReplaySSRFBlockedError):
+            _validate_and_resolve_replay_url_sync(
+                f"http://{sneaky_host}/admin", allow_private=True, resolve_dns=False
+            )
+    with pytest.raises(_ReplaySSRFBlockedError):
+        _validate_and_resolve_replay_url_sync(
+            "http://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3/admin",
+            allow_private=False,
+            resolve_dns=False,
+        )
 
     # DNS returning IPv6 with %zone, mixed public+private, or non-canonical IPv4 resolved to loopback/metadata.
     dns_poison_ips = [
@@ -495,6 +547,7 @@ async def test_research_workbench_pinned_transport_redirect_chains_and_dns_rebin
         f"http://[{_teredo_ipv6('93.184.216.34', '169.254.169.254')}]/meta",
         "http://[fd00:ec2::254]/meta",
         "http://[fe80::1]/meta",
+        "http://[fec0::1]/internal",
         "http://[::1%25eth0]/admin",
         "http://[2001:4860:4860::8888%25eth0]/admin",
         "http://localhost/admin",
@@ -822,6 +875,23 @@ def test_git_transport_blocks_ipv6_special_ranges_zones_and_dns_answers_fuzz(
         assert validate_git_url(f"https://{host_fmt}/owner/repo.git") is False
         assert validate_git_url(f"git@{host_fmt}:owner/repo.git") is False
 
+    # public_ip & resolve_git_host must reject IPv6 %zone/scope_id even on global IPv6.
+    for zoned_ip in (
+        "2001:4860:4860::8888%eth0",
+        "2001:4860:4860::8888%25eth0",
+        "::1%lo0",
+        "fe80::1%en0",
+    ):
+        with pytest.raises(ValueError):
+            public_ip(zoned_ip, "blocked")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        _fake_getaddrinfo({"zoned.example.com": ["2001:4860:4860::8888%en0"]}),
+    )
+    with pytest.raises(ValueError):
+        resolve_git_host("zoned.example.com", 443)
+
     # IPv6 %zone literals in URLs (including global IPv6 with %zone) rejected by parse_git_target.
     for zone_url in [
         "https://[::1%25eth0]/owner/repo.git",
@@ -1044,14 +1114,24 @@ def test_llm_trusted_endpoint_and_allowlist_ssrf_fuzz() -> None:
         with pytest.raises(ValueError):
             trusted_model_endpoint(url)
 
-    # Single-label non-canonical IPv4, userinfo, backslashes, controls, query/frag, official host spoof,
-    # non-ASCII/Unicode hosts, HTTP downgrade, port 0/overflow.
+    # Non-canonical inet_aton IPv4, IPv6 %zone, userinfo, backslashes, controls, query/frag,
+    # official host spoof, Unicode-dot/IDNA/non-ASCII hosts, HTTP downgrade, port 0/overflow.
     rejected_endpoints = [
+        "https://0177.0.0.1/v1",
+        "https://127.1/v1",
+        "https://0x7f.0.0.1/v1",
+        "https://0251.0376.0251.0376/v1",
+        "https://169.254.43518/v1",
+        "https://0135.0270.0330.042/v1",
         "https://0x7f000001/v1",
         "https://2130706433/v1",
         "https://0xa9fea9fe/v1",
         "https://2852039166/v1",
         "https://0/v1",
+        "https://[2001:4860:4860::8888%25eth0]/v1",
+        "https://[2001:4860:4860::8888%eth0]/v1",
+        "https://[::1%25eth0]/v1",
+        "https://[fe80::1%eth0]/v1",
         "http://relay.example.com/v1",
         "https://user:pass@relay.example.com/v1",
         "https://relay.example.com@127.0.0.1/v1",
@@ -1073,11 +1153,19 @@ def test_llm_trusted_endpoint_and_allowlist_ssrf_fuzz() -> None:
         "https://API.OPENAI.COM/v1",
         "https://api.anthropic.com./v1",
         "https://127\u30020\u30020\u30021/v1",
+        "https://169\u3002254\u3002169\u3002254/v1",
+        "https://169\uff0e254\uff0e169\uff0e254/v1",
+        "https://169\uff61254\uff61169\uff61254/v1",
+        "https://localhost\u3002/v1",
+        "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/v1",
         "https://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3/v1",
         "https://b\u00fccher.example.com/v1",
         "file:///etc/passwd",
         "gopher://127.0.0.1:6379/_INFO",
     ]
+    for seed_ip in ("127.0.0.1", "169.254.169.254", "10.0.0.1"):
+        for variant in _noncanonical_ipv4_variants(seed_ip):
+            rejected_endpoints.append(f"https://{variant}/v1")
     for code in [*range(0x00, 0x21), 0x7F]:
         rejected_endpoints.append(f"https://relay.example.com/v1{chr(code)}x")
 
@@ -1138,6 +1226,7 @@ def test_llm_validate_outbound_endpoint_ip_blocks_rebound_dns(
         "64:ff9b::169.254.169.254",
         "fd00:ec2::254",
         "fec0::1",
+        "2001:4860:4860::8888%en0",
     ):
         monkeypatch.setattr(
             socket,
@@ -1372,7 +1461,7 @@ def test_outbound_notify_blocks_ssrf_ips_schemes_userinfo_backslash_and_controls
         with pytest.raises(ValueError):
             validate_outbound_webhook_url(url, resolve_dns=False)
 
-    # Blocked IPv6 literals carrying %zone identifiers are also rejected.
+    # IPv6 literals carrying %zone identifiers (including global IPv6!) must be rejected.
     for zone_ip in (
         "::1%25eth0",
         "fe80::1%25lo0",
@@ -1380,11 +1469,16 @@ def test_outbound_notify_blocks_ssrf_ips_schemes_userinfo_backslash_and_controls
         "::ffff:127.0.0.1%25eth0",
         "fd00:ec2::254%25en0",
         "64:ff9b::169.254.169.254%25en0",
+        "2001:4860:4860::8888%25eth0",
+        "2001:4860:4860::8888%eth0",
     ):
         with pytest.raises(ValueError):
             validate_outbound_webhook_url(f"https://[{zone_ip}]/webhook", resolve_dns=False)
+        with pytest.raises(ValueError):
+            validate_outbound_webhook_url(f"https://[{zone_ip}]/webhook", resolve_dns=True)
 
-    # Non-HTTPS, userinfo, backslashes, control chars, local hosts, invalid ports.
+    # Non-HTTPS, userinfo, backslashes, control/whitespace chars, local hosts, invalid ports,
+    # non-canonical inet_aton IPv4, and Unicode-dot/IDNA tricks rejected even with resolve_dns=False.
     bad_urls = [
         "http://hooks.example.com/webhook",
         "file:///etc/passwd",
@@ -1402,12 +1496,31 @@ def test_outbound_notify_blocks_ssrf_ips_schemes_userinfo_backslash_and_controls
         "https://sub.localhost/webhook",
         "https://svc.local/webhook",
         "https://metadata.google.internal/webhook",
+        "https://example.com:0/hook",
         "https://hooks.example.com:65536/webhook",
         "https://hooks.example.com:-1/webhook",
+        "https://ex ample.com/hook",
+        "https://hooks.example.com/a b",
+        "https://hooks.example.com/hook\n",
+        "https://0177.0.0.1/hook",
+        "https://0x7f000001/hook",
+        "https://2130706433/hook",
+        "https://127.1/hook",
+        "https://0x7f.0.0.1/hook",
+        "https://0251.0376.0251.0376/hook",
+        "https://169.254.43518/hook",
+        "https://169\u3002254\u3002169\u3002254/hook",
+        "https://169\uff0e254\uff0e169\uff0e254/hook",
+        "https://169\uff61254\uff61169\uff61254/hook",
+        "https://localhost\u3002/hook",
+        "https://localhost\uff0e/hook",
+        "https://localhost\uff61/hook",
+        "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/hook",
+        "https://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3/hook",
         "",
         "   ",
     ]
-    for code in [*range(0x00, 0x20), 0x7F]:
+    for code in [*range(0x00, 0x21), 0x7F]:
         bad_urls.append(f"https://hooks.example.com/hook{chr(code)}x")
 
     for url in bad_urls:
@@ -1501,6 +1614,8 @@ async def test_outbound_notify_pinned_transport_rebinding_redirects_and_redactio
             "64:ff9b::169.254.169.254",
             "fd00:ec2::254",
             "fe80::1",
+            "fec0::1",
+            "2001:4860:4860::8888%en0",
             _sixtofour_ipv6("169.254.169.254"),
             _teredo_ipv6("93.184.216.34", "169.254.169.254"),
         ):
@@ -1508,6 +1623,19 @@ async def test_outbound_notify_pinned_transport_rebinding_redirects_and_redactio
             with pytest.raises(ValueError, match="disallowed IP"):
                 await tr_bad._pool._network_backend.connect_tcp("rebind.example.com", 443)  # type: ignore[attr-defined]
             await tr_bad.aclose()
+
+        # Direct literal fec0::1, %zone, non-canonical IPv4, Unicode dot, and port 0 blocked at transport layer.
+        tr_lit = build_pinned_public_transport(resolver=lambda h, p: ["93.184.216.34"])
+        for bad_host, bad_port in (
+            ("fec0::1", 443),
+            ("2001:4860:4860::8888%eth0", 443),
+            ("0177.0.0.1", 443),
+            ("169\u3002254\u3002169\u3002254", 443),
+            ("hooks.example.com", 0),
+        ):
+            with pytest.raises(ValueError):
+                await tr_lit._pool._network_backend.connect_tcp(bad_host, bad_port)  # type: ignore[attr-defined]
+        await tr_lit.aclose()
         assert connected == []
 
     # 2. Redirects are NEVER followed in send_alert_channel, and URL/signing secrets are redacted.
@@ -1580,9 +1708,12 @@ async def test_pr_review_trusted_api_base_and_publish_ssrf_fuzz(
     # and raise ValueError in publish_pr_review(dry_run=False).
     untrusted_bases = [
         "http://api.github.com",
+        "https://api.github.com:0",
         "https://api.github.com:8443",
         "https://api.github.com:65536",
         "https://api.github.com:-1",
+        "https://[::1/v1",
+        "https://example.com\uff0f@127.0.0.1/v1",
         "https://api.github.com@evil.example.com",
         "https://user:pass@api.github.com",
         "https://api.github.com\\@evil.example.com",
@@ -1701,25 +1832,53 @@ async def test_pr_review_trusted_api_base_and_publish_ssrf_fuzz(
     assert secret_tok not in str(exc_info.value)
     assert len(sent_urls) == 1
 
-    redirect_hits: list[str] = []
+    for dry_bad_base in (
+        "https://api.github.com:0",
+        "https://0177.0.0.1",
+        "https://169\u3002254\u3002169\u3002254",
+        "https://[fec0::1]",
+        "https://[2001:4860:4860::8888%25eth0]",
+    ):
+        with pytest.raises(ValueError):
+            await publish_pr_review(
+                plan,
+                provider="github",
+                repo="org/repo",
+                pr_number=1,
+                api_base=dry_bad_base,
+                dry_run=True,
+            )
 
-    def _redir_handler(req: httpx.Request) -> httpx.Response:
-        redirect_hits.append(str(req.url))
-        return httpx.Response(
-            302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}, request=req
+    plan_with_sha = {**plan, "commit_sha": "a" * 40}
+    for redir_status in (301, 302, 307, 308):
+        redirect_hits: list[str] = []
+
+        def _redir_handler(
+            req: httpx.Request,
+            _status: int = redir_status,
+            _hits: list[str] = redirect_hits,
+        ) -> httpx.Response:
+            _hits.append(str(req.url))
+            return httpx.Response(
+                _status,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+                request=req,
+            )
+
+        redir_res = await publish_pr_review(
+            plan_with_sha,
+            provider="github",
+            repo="org/repo",
+            pr_number=7,
+            token=secret_tok,
+            dry_run=False,
+            post_commit_status=True,
+            transport=httpx.MockTransport(_redir_handler),
+            resolver=lambda h, p: ["93.184.216.34"],
         )
-
-    await publish_pr_review(
-        plan,
-        provider="github",
-        repo="org/repo",
-        pr_number=7,
-        token=secret_tok,
-        dry_run=False,
-        transport=httpx.MockTransport(_redir_handler),
-        resolver=lambda h, p: ["93.184.216.34"],
-    )
-    assert len(redirect_hits) == 1
+        assert len(redirect_hits) == 1
+        assert redir_res["posted"] is False
+        assert redir_res["responses"][0]["status_code"] == redir_status
 
 
 # ===========================================================================

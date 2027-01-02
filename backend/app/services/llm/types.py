@@ -339,7 +339,9 @@ def validate_model_name(model: str) -> str:
 
 
 _ENDPOINT_ERROR = "模型服务地址未获部署者授权，请检查地址或联系管理员"
-_INVALID_ALLOWLIST_ENDPOINT_ERROR = "白名单地址必须是有效的 http:// 或 https:// URL，且不能包含通配符、账号密码、查询参数或片段"
+_INVALID_ALLOWLIST_ENDPOINT_ERROR = (
+    "白名单地址必须是有效的 http:// 或 https:// URL，且不能包含通配符、账号密码、查询参数或片段"
+)
 MAX_RUNTIME_ALLOWED_ENDPOINTS = 100
 
 _runtime_allowed_endpoints: tuple[str, ...] = ()
@@ -442,15 +444,30 @@ def trusted_model_endpoint(value: str | None) -> str | None:
     ):
         raise ValueError(_ENDPOINT_ERROR)
 
-    host = url.hostname.lower().rstrip(".")
+    raw_host = url.hostname
+    if (
+        "%" in raw_host
+        or any(dot in raw_host for dot in ("\u3002", "\uff0e", "\uff61"))
+        or not raw_host.isascii()
+    ):
+        raise ValueError(_ENDPOINT_ERROR)
+    host = raw_host.lower().removesuffix(".")
     official_hosts = {urlsplit(base).hostname for base in DEFAULT_BASE_URLS.values() if base}
-    if host in official_hosts or host.endswith(
-        (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+    if (
+        not host
+        or host in official_hosts
+        or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa"))
     ):
         raise ValueError(_ENDPOINT_ERROR)
     try:
         ipaddress.ip_address(host)
     except ValueError:
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            pass
+        else:
+            raise ValueError(_ENDPOINT_ERROR) from None
         if "." not in host or not all(
             re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
             for label in host.split(".")

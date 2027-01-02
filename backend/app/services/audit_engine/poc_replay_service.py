@@ -154,8 +154,12 @@ def validate_http_replay_request(
     if not isinstance(url, str) or not url.strip():
         raise ValueError("Target URL is required for http_target replay")
     cleaned_url = url.strip()
-    if len(cleaned_url) > 4096 or any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned_url):
-        raise ValueError("Target URL contains invalid whitespace or control characters")
+    if (
+        len(cleaned_url) > 4096
+        or "\\" in cleaned_url
+        or any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned_url)
+    ):
+        raise ValueError("Target URL contains invalid whitespace, backslash, or control characters")
 
     parsed = urlsplit(cleaned_url)
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -187,6 +191,8 @@ def validate_http_replay_request(
 
 
 def _is_non_public_ip(address: str) -> bool:
+    if "%" in address:
+        return True
     ip = ipaddress.ip_address(address)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
@@ -197,6 +203,7 @@ def _is_non_public_ip(address: str) -> bool:
         or ip.is_link_local
         or ip.is_reserved
         or ip.is_multicast
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
     )
 
 

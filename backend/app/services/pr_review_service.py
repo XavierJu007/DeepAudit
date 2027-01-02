@@ -158,9 +158,12 @@ def _normalize_pr_api_base(url: str) -> tuple[str, int, str] | None:
     raw = str(url or "").strip()
     if not raw or "?" in raw or "#" in raw or "\\" in raw:
         return None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw):
         return None
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return None
     if parsed.username is not None or parsed.password is not None:
@@ -168,9 +171,12 @@ def _normalize_pr_api_base(url: str) -> tuple[str, int, str] | None:
     if parsed.query or parsed.fragment:
         return None
     try:
-        port = parsed.port or 443
+        raw_port = parsed.port
     except ValueError:
         return None
+    if raw_port is not None and raw_port == 0:
+        return None
+    port = raw_port if raw_port is not None else 443
     host = parsed.hostname.lower().rstrip(".")
     if not host:
         return None
@@ -277,7 +283,11 @@ def _build_grouped_summary(
     )
     lines.append(
         f"- **Inline comments**: `{inline_comments_count}`"
-        + (f" (`{truncated_count}` additional finding(s) omitted from inline comments)" if truncated_count else "")
+        + (
+            f" (`{truncated_count}` additional finding(s) omitted from inline comments)"
+            if truncated_count
+            else ""
+        )
     )
     if not active_findings:
         lines.extend(["", "No active findings to report."])
@@ -333,7 +343,9 @@ def build_pr_review_plan(
         severity = normalize_severity(get_field(finding, "severity"))
         issue_domain = _extract_issue_domain(finding)
         title = redact_secrets(
-            str(get_field(finding, "title") or get_field(finding, "vulnerability_type") or "Finding").strip()
+            str(
+                get_field(finding, "title") or get_field(finding, "vulnerability_type") or "Finding"
+            ).strip()
         )
         raw_file = str(get_field(finding, "file_path") or "")
         line_start = get_field(finding, "line_start")
@@ -346,7 +358,9 @@ def build_pr_review_plan(
         )
         fix_summary = redact_secrets(str(raw_fix_summary).strip())[:600]
         raw_diff = get_field(finding, "fix_diff") or get_field(finding, "fix_code")
-        fix_diff = redact_secrets(raw_diff) if isinstance(raw_diff, str) and raw_diff.strip() else None
+        fix_diff = (
+            redact_secrets(raw_diff) if isinstance(raw_diff, str) and raw_diff.strip() else None
+        )
 
         active_findings.append(
             {
@@ -685,7 +699,7 @@ async def publish_pr_review(
             mr_url = f"{resolved_api_base}/projects/{encoded_repo}/merge_requests/{pr_number}"
             try:
                 mr_resp = await client.get(mr_url, headers=headers)
-                if mr_resp.status_code < 400:
+                if 200 <= mr_resp.status_code < 300:
                     raw_refs = (mr_resp.json() or {}).get("diff_refs") or {}
                     base_sha = str(raw_refs.get("base_sha") or "").strip()
                     start_sha = str(raw_refs.get("start_sha") or "").strip()
@@ -728,10 +742,13 @@ async def publish_pr_review(
                     "status_code": resp.status_code,
                 }
             )
+            if resp.status_code < 200 or resp.status_code >= 300:
+                break
 
+    posted = bool(responses) and all(200 <= int(item["status_code"]) < 300 for item in responses)
     return {
         "dry_run": False,
-        "posted": True,
+        "posted": posted,
         "provider": norm_provider,
         "repo": repo_clean,
         "pr_number": pr_number,
