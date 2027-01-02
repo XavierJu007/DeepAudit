@@ -27,15 +27,24 @@ _TEST_DIR_PARTS: frozenset[str] = frozenset(
 )
 
 _TEST_FILE_RE = re.compile(
-    r"(?:^test_.*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.(?:[cm]?[jt]sx?)$|Tests?\.(?:java|cs)$)",
+    r"(?:^test_.*\.py$|_test\.(?:py|go|rb)$|_spec\.rb$|\.(?:test|spec)\.(?:[cm]?[jt]sx?)$|Tests?\.(?:java|cs)$)",
     re.IGNORECASE,
 )
 
 _SEMANTIC_LANGS: frozenset[str] = frozenset(
-    {"python", "javascript", "typescript", "java", "kotlin", "go", "php", "csharp", "rust"}
+    {"python", "javascript", "typescript", "java", "kotlin", "go", "php", "csharp", "ruby", "rust"}
 )
 
-_LANG_ALIASES: dict[str, str] = {"cs": "csharp", "c#": "csharp", "dotnet": "csharp", "rs": "rust"}
+_LANG_ALIASES: dict[str, str] = {
+    "cs": "csharp",
+    "c#": "csharp",
+    "dotnet": "csharp",
+    "rs": "rust",
+    "rb": "ruby",
+    "rails": "ruby",
+    "kt": "kotlin",
+    "kts": "kotlin",
+}
 
 _TENANT_CONTEXT_RE = re.compile(
     r"\b(?:tenant_id|tenantId|TenantID|org_id|orgId|OrgID|organization_id|organizationId|"
@@ -59,9 +68,10 @@ _SQL_PARAM_MARKER_RE = re.compile(r"(?:\$\d+|\?|%s|%\([a-zA-Z_]\w*\)s|:[a-zA-Z_]
 _SQL_VERB_RE = re.compile(r"\b(?:SELECT|UPDATE|DELETE|INSERT)\b", re.IGNORECASE)
 
 _FUNC_DECL_RE = re.compile(
-    r"^\s*(?:(?:export|public|private|protected|internal|static|async|override|virtual|pub|unsafe|fun|def|func|fn|function)\s+)*"
-    r"(?:def|async\s+def|function|func|fun|fn)\s+([A-Za-z_]\w*)"
-    r"|^\s*(?:public|private|protected|internal)\s+(?:static\s+)?(?:async\s+)?(?:virtual\s+|override\s+)?[\w<>\[\],?\s]+\s+([A-Za-z_]\w*)\s*\("
+    r"^\s*(?:(?:export|public|private|protected|internal|static|async|override|virtual|abstract|sealed|partial|pub|unsafe|default|suspend|inline)\s+)*"
+    r"(?:def\s+(?:self\.)?|function\s+|func\s+|fun\s+|fn\s+)([A-Za-z_]\w*[?!]?)"
+    r"|^\s*(?:(?:public|private|protected|internal|static|async|virtual|override|abstract|sealed|partial|new|unsafe|readonly|extern)\s+)+"
+    r"[A-Za-z_][\w.<>\[\]?]*(?:,\s*[\w.<>\[\]?]+)*\s+([A-Za-z_]\w*)(?:<[^<>()\n]+>)?\s*\("
 )
 
 _JWT_SECRET_ASSIGN_RE = re.compile(
@@ -104,8 +114,11 @@ def _blank_comments(text: str, lang: str) -> str:
     is_php = lang == "php"
     is_go = lang == "go"
     is_csharp = lang == "csharp"
+    is_ruby = lang == "ruby"
     is_rust = lang == "rust"
     verbatim = False
+    interp_stack: list[tuple[str, int]] = []
+    brace_depth = 0
 
     while i < n:
         ch = text[i]
@@ -121,7 +134,13 @@ def _blank_comments(text: str, lang: str) -> str:
                     verbatim = False
                 i += 1
                 continue
-            if quote != "`" and ch == "\\":
+            if (quote != "`" or is_ruby) and ch == "\\":
+                i += 2
+                continue
+            if is_ruby and quote in {'"', "`"} and ch == "#" and nxt == "{":
+                interp_stack.append((quote, brace_depth))
+                quote = None
+                brace_depth = 0
                 i += 2
                 continue
             if triple:
@@ -135,14 +154,27 @@ def _blank_comments(text: str, lang: str) -> str:
             i += 1
             continue
 
-        if is_python and ch == "#":
+        if is_ruby and interp_stack:
+            if ch == "{":
+                brace_depth += 1
+                i += 1
+                continue
+            if ch == "}":
+                if brace_depth == 0:
+                    quote, brace_depth = interp_stack.pop()
+                else:
+                    brace_depth -= 1
+                i += 1
+                continue
+
+        if (is_python or is_php or is_ruby) and ch == "#":
             end = text.find("\n", i)
             end = n if end == -1 else end
             _sr_attr("_blank_span", _blank_span)(buf, i, end)
             i = end
             continue
 
-        if not is_python:
+        if not is_python and not is_ruby:
             if ch == "/" and nxt == "/":
                 end = text.find("\n", i)
                 end = n if end == -1 else end
@@ -155,19 +187,20 @@ def _blank_comments(text: str, lang: str) -> str:
                 _sr_attr("_blank_span", _blank_span)(buf, i, end)
                 i = end
                 continue
-            if is_php and ch == "#":
-                end = text.find("\n", i)
-                end = n if end == -1 else end
-                _sr_attr("_blank_span", _blank_span)(buf, i, end)
-                i = end
-                continue
 
-        if is_csharp and ch == "@" and nxt == '"':
-            quote = '"'
-            verbatim = True
-            triple = False
-            i += 2
-            continue
+        if is_csharp and ch == "@":
+            if nxt == '"':
+                quote = '"'
+                verbatim = True
+                triple = False
+                i += 2
+                continue
+            if nxt == "$" and i + 2 < n and text[i + 2] == '"':
+                quote = '"'
+                verbatim = True
+                triple = False
+                i += 3
+                continue
 
         if ch in {"'", '"'}:
             if is_rust and ch == "'":
@@ -190,7 +223,7 @@ def _blank_comments(text: str, lang: str) -> str:
             i += 1
             continue
 
-        if ch == "`" and (is_go or lang in {"javascript", "typescript"}):
+        if ch == "`" and (is_go or is_ruby or lang in {"javascript", "typescript"}):
             quote = "`"
             triple = False
             i += 1
