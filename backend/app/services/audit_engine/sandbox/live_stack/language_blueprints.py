@@ -978,6 +978,7 @@ def _detect_python_blueprint(root: Path) -> StackBlueprint | None:
     needs_mysql = bool(_ls_attr('_PY_MYSQL_DEP_RE', _PY_MYSQL_DEP_RE).search(dep_text))
     needs_postgres = bool(_ls_attr('_PY_PG_DEP_RE', _PY_PG_DEP_RE).search(dep_text))
     needs_redis = bool(_ls_attr('_PY_REDIS_DEP_RE', _PY_REDIS_DEP_RE).search(dep_text))
+    framework: str | None
     if cli_hit is not None:
         run_cmd, framework, _cli_extra_modules = cli_hit
     else:

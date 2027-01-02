@@ -258,7 +258,7 @@ def _run_tests(workspace_copy: Path, *, docker_image: str, command_argv: list[st
         except Exception as exc:
             return ('unavailable', None, _pv_attr('redact_secrets', redact_secrets)(str(exc))[:240], '', '')
         if isinstance(raw, Mapping):
-            exit_code = int(raw.get('exit_code', -1))
+            exit_code: int | None = int(raw.get('exit_code', -1))
             stdout = _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(raw.get('stdout'))
             stderr = _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(raw.get('stderr'))
         elif isinstance(raw, tuple) and len(raw) == 3:
@@ -562,7 +562,8 @@ def _passes_git_apply_check(root: Path, patch_text: str) -> bool:
         patch_path = tf.name
     try:
         proc = _pv_attr('subprocess', subprocess).run(['git', 'apply', '--check', '--unidiff-zero', '--whitespace=nowarn', patch_path], cwd=str(resolved), env={'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'PATH': _pv_attr('os', os).environ.get('PATH', '/usr/bin:/bin')}, shell=False, capture_output=True, text=True, timeout=10, check=False)
-        return proc.returncode == 0
+        returncode: int = proc.returncode
+        return returncode == 0
     except (subprocess.TimeoutExpired, OSError):
         return False
     finally:
@@ -748,13 +749,13 @@ def _exec_red_blue_script(cmd: list[str], *, cwd: Path, env: dict[str, str], tim
         _pv_attr('_chmod_workspace_copy', _chmod_workspace_copy)(cwd)
     except (OSError, ValueError):
         return ('unavailable', -1, '', _pv_attr('_SANDBOX_UNAVAILABLE_MSG', _SANDBOX_UNAVAILABLE_MSG))
-    status, exit_code, _dur_ms, msg, stdout, stderr = _pv_attr('_run_isolated_container', _run_isolated_container)(image=image, command_argv=argv, workspace_copy=cwd, working_subdir='.', timeout_seconds=timeout_seconds, docker_client_factory=docker_client_factory or _pv_attr('create_docker_client', create_docker_client), purpose='v27-red-blue-poc-verify', poc_dir=poc_dir, extra_env=c_env, workspace_mount_path=workspace_mount_path, mount_work_tmpfs=mount_work_tmpfs)
+    status, container_exit_code, _dur_ms, msg, stdout, stderr = _pv_attr('_run_isolated_container', _run_isolated_container)(image=image, command_argv=argv, workspace_copy=cwd, working_subdir='.', timeout_seconds=timeout_seconds, docker_client_factory=docker_client_factory or _pv_attr('create_docker_client', create_docker_client), purpose='v27-red-blue-poc-verify', poc_dir=poc_dir, extra_env=c_env, workspace_mount_path=workspace_mount_path, mount_work_tmpfs=mount_work_tmpfs)
     if status == 'unavailable':
         return ('unavailable', -1, '', _pv_attr('_SANDBOX_UNAVAILABLE_MSG', _SANDBOX_UNAVAILABLE_MSG))
     if status == 'timed_out':
         return ('timed_out', -1, _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(stdout), f'Script timed out after {timeout_seconds}s')
     if status == 'ok':
-        return ('ok', int(exit_code if exit_code is not None else -1), _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(stdout), _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(stderr))
+        return ('ok', int(container_exit_code if container_exit_code is not None else -1), _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(stdout), _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(stderr))
     return ('error', -1, _pv_attr('_truncate_and_redact_log', _truncate_and_redact_log)(stdout), _pv_attr('redact_secrets', redact_secrets)(msg or stderr)[:240])
 
 

@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import IO
 from urllib.parse import unquote, urlsplit
 
 from ..blackboard.models import SastSignal
@@ -278,7 +279,7 @@ def _exec_readonly_argv(
     state = {"remaining": max_output_bytes, "truncated": False}
     lock = threading.Lock()
 
-    def _drain(pipe, dest: bytearray) -> None:
+    def _drain(pipe: IO[bytes] | None, dest: bytearray) -> None:
         if pipe is None:
             return
         try:

@@ -18,14 +18,14 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, Self, runtime_checkable
+from typing import Any, Protocol, Self, cast, runtime_checkable
 
-import docker
-from docker.errors import DockerException, NotFound
-from docker.models.containers import Container
-from docker.types import Mount, Ulimit
-from docker.utils import socket as docker_socket
-from docker.utils.socket import STDERR, frames_iter
+import docker  # type: ignore[import-untyped]
+from docker.errors import DockerException, NotFound  # type: ignore[import-untyped]
+from docker.models.containers import Container  # type: ignore[import-untyped]
+from docker.types import Mount, Ulimit  # type: ignore[import-untyped]
+from docker.utils import socket as docker_socket  # type: ignore[import-untyped]
+from docker.utils.socket import STDERR, frames_iter  # type: ignore[import-untyped]
 
 from . import _exec_supervisor, _work_files
 from ._workspace import project_archive
@@ -162,7 +162,7 @@ class SandboxProtocol(Protocol):
     async def read_work_file(self, rel_path: str) -> bytes: ...
     async def close(self) -> None: ...
     async def __aenter__(self) -> Self: ...
-    async def __aexit__(self, *exc) -> None: ...
+    async def __aexit__(self, *exc: object) -> None: ...
 
 
 def _argv(cmd: list[str] | str, timeout: float, max_output_bytes: int) -> list[str]:
@@ -248,10 +248,11 @@ def _exit_code(container: Container, exec_id: str) -> int:
     while state["Running"]:
         time.sleep(0.01)
         state = container.client.api.exec_inspect(exec_id)
-    return state["ExitCode"]
+    exit_code: int = state["ExitCode"]
+    return exit_code
 
 
-def _drain_buffered_stream(stream) -> bytes:
+def _drain_buffered_stream(stream: Any) -> bytes:
     """Recover bytes http.client buffered past the HTTP 101 Upgrade headers."""
     response = getattr(stream, "_response", None)
     fp = getattr(getattr(getattr(response, "raw", None), "_fp", None), "fp", None)
@@ -275,7 +276,7 @@ def _drain_buffered_stream(stream) -> bytes:
             sock.settimeout(timeout)
 
 
-def _iter_exec_frames(stream, prefetched: bytes = b"") -> Iterator[tuple[int, bytes]]:
+def _iter_exec_frames(stream: Any, prefetched: bytes = b"") -> Iterator[tuple[int, bytes]]:
     """Yield multiplexed Docker exec frames without losing pre-buffered bytes."""
     if not prefetched:
         yield from frames_iter(stream, tty=False)
@@ -350,7 +351,7 @@ class PersistentSandbox:
             await self.start(self._root)
         return self
 
-    async def __aexit__(self, *exc) -> None:
+    async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
     def _create(self, root: Path) -> None:
@@ -363,6 +364,7 @@ class PersistentSandbox:
         task_key = hashlib.sha256(key.encode()).hexdigest()[:32]
         try:
             if spec.workspace_volume:
+                assert spec.workspace_volume_root is not None  # both-or-neither validated above
                 subpath = root.relative_to(
                     spec.workspace_volume_root.resolve(strict=True)
                 ).as_posix()
@@ -723,14 +725,14 @@ def _container_labels(container: Any) -> dict[str, Any]:
     if isinstance(attrs, dict):
         cfg = attrs.get("Config")
         if isinstance(cfg, dict) and isinstance(cfg.get("Labels"), dict):
-            return cfg["Labels"]
+            return cast("dict[str, Any]", cfg["Labels"])
     return {}
 
 
 def _volume_labels(volume: Any) -> dict[str, Any]:
     attrs = getattr(volume, "attrs", None)
     if isinstance(attrs, dict) and isinstance(attrs.get("Labels"), dict):
-        return attrs["Labels"]
+        return cast("dict[str, Any]", attrs["Labels"])
     labels = getattr(volume, "labels", None)
     if isinstance(labels, dict):
         return labels
@@ -744,7 +746,7 @@ def _network_labels(network: Any) -> dict[str, Any]:
     """Read Docker network labels from attrs['Labels'] (docker-py Network has no .labels)."""
     attrs = getattr(network, "attrs", None)
     if isinstance(attrs, dict) and isinstance(attrs.get("Labels"), dict):
-        return attrs["Labels"]
+        return cast("dict[str, Any]", attrs["Labels"])
     return {}
 
 
@@ -1140,7 +1142,7 @@ class LocalProcessSandbox:
             await self.start(self._root)
         return self
 
-    async def __aexit__(self, *exc) -> None:
+    async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
     async def start(self, project_root: Path) -> None:
@@ -1212,6 +1214,7 @@ class LocalProcessSandbox:
             while chunk := await stream.read(64 * 1024):
                 output.append(destination, chunk)
 
+        assert process.stdout is not None and process.stderr is not None  # stdout/stderr=PIPE
         done = asyncio.gather(
             process.wait(),
             drain(process.stdout, output.stdout),
@@ -1227,6 +1230,7 @@ class LocalProcessSandbox:
             return output.result(124, True)
         finally:
             self._processes.discard(process)
+        assert process.returncode is not None  # process.wait() completed in `done`
         return output.result(process.returncode, False)
 
     async def write_work_file(self, rel_path: str, content: str | bytes) -> None:

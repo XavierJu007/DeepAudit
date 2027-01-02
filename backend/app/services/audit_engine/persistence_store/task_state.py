@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
+from pydantic import BaseModel
 from sqlalchemy import delete, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # isort: split
 from app.core.config import settings
@@ -32,8 +34,9 @@ from app.models.agent_task import (
 from app.models.prompt_template import PromptTemplate
 from app.services.git_ssh_service import GitSSHOperations
 from app.services.llm import LLMError, LLMService
+from app.services.llm.base_adapter import BaseLLMAdapter
 from app.services.llm.factory import LLMFactory
-from app.services.llm.types import FatalLLMError
+from app.services.llm.types import FatalLLMError, LLMConfig
 from app.services.masking import resolve_effective_policy
 from app.services.nornelle_stream_hub import publish_nornelle_event_sync_or_async
 from app.utils.redaction import redact_secrets
@@ -101,7 +104,12 @@ from .helpers import (
 
 
 async def persist_checkpoint(
-    session_factory, task_id: str, record: dict, *, snapshot=None, run_id=None
+    session_factory: Callable,
+    task_id: str,
+    record: dict,
+    *,
+    snapshot: AuditPipelineResult | None = None,
+    run_id: str | None = None,
 ) -> None:
     """Commit the journal and its materialized state together."""
     if snapshot is not None:
@@ -116,9 +124,12 @@ async def persist_checkpoint(
         await _ps_attr('_add_checkpoint', _add_checkpoint)(db, task, record)
         if record.get("checkpoint_type") == "slice_state":
             elapsed = record["metadata"]["active_duration_ms"]
+            current_plan = task.audit_plan
+            # v2 tasks are always launched with an audit_plan (run_v2_task_worker reads it).
+            assert current_plan is not None
             task.audit_plan = {
-                **task.audit_plan,
-                "active_duration_ms": max(elapsed, task.audit_plan.get("active_duration_ms", 0)),
+                **current_plan,
+                "active_duration_ms": max(elapsed, current_plan.get("active_duration_ms", 0)),
                 "run_started_at": _ps_attr('datetime', datetime).now(UTC).isoformat(),
             }
             for value in record["metadata"]["blackboard_delta"]["slices"].values():
@@ -163,7 +174,7 @@ async def persist_checkpoint(
         await db.commit()
 
 
-async def _last_write_budget(db, agent_id: str, scope) -> dict | None:
+async def _last_write_budget(db: AsyncSession, agent_id: str, scope: Sequence[Any]) -> dict | None:
     # A completed agent's terminal write contains its final settled call ledger.
     data = await db.scalar(
         select(AgentCheckpoint.state_data)
@@ -178,13 +189,13 @@ async def _last_write_budget(db, agent_id: str, scope) -> dict | None:
     return json.loads(data).get("budget") if data else None
 
 
-async def _state_from_tables(db, task: AgentTask) -> dict:
+async def _state_from_tables(db: AsyncSession, task: AgentTask) -> dict:
     """Recover the original blackboard identities from pre-journal v2 rows."""
 
-    async def rows(model):
+    async def rows(model: Any) -> Sequence[Any]:
         return (await db.scalars(select(model).where(model.task_id == task.id))).all()
 
-    def fields(row, model):
+    def fields(row: Any, model: type[BaseModel]) -> dict[str, Any]:
         return {
             name: getattr(row, name)
             for name in model.model_fields
@@ -198,7 +209,7 @@ async def _state_from_tables(db, task: AgentTask) -> dict:
     assigned_slices = {s.assigned_agent_id: s.slice_key for s in slices if s.assigned_agent_id}
     signal_keys = {s.id: (s.raw_metadata or {}).get("signal_id", s.id) for s in signals}
     finding_keys = {f.id: (f.finding_metadata or {}).get("candidate_id", f.id) for f in findings}
-    board = {
+    board: dict[str, Any] = {
         "task_id": task.id,
         "slices": {},
         "signals": {},
@@ -332,7 +343,7 @@ async def _state_from_tables(db, task: AgentTask) -> dict:
 
 
 async def load_resume_state(
-    session_factory, task_id: str, checkpoint_id: str | None = None
+    session_factory: Callable, task_id: str, checkpoint_id: str | None = None
 ) -> dict | None:
     async with session_factory() as db:
         task = await db.get(AgentTask, task_id)
@@ -366,7 +377,7 @@ async def load_resume_state(
                 .limit(1)
             )
         if root:
-            state = json.loads(root.state_data)
+            state: dict[str, Any] = json.loads(root.state_data)
         else:
             state = await _ps_attr('_state_from_tables', _state_from_tables)(db, task)
 
@@ -486,7 +497,13 @@ async def load_resume_state(
         return state
 
 
-async def _pin_source(session_factory, task_id, run_id, fingerprint, resume_state):
+async def _pin_source(
+    session_factory: Callable,
+    task_id: str,
+    run_id: str,
+    fingerprint: str | None,
+    resume_state: dict | None,
+) -> tuple[dict | None, str | None]:
     """Replace source-bound materializations and anchor replay atomically on a revision change."""
     async with session_factory() as db:
         task = await _ps_attr('locked_run_task', locked_run_task)(db, task_id, run_id)
@@ -592,14 +609,17 @@ async def run_v2_task_worker(
     )
     if claim is None:
         return
-    task, queued, requested_checkpoint, last_sequence = claim
+    claimed_task, queued, requested_checkpoint, last_sequence = claim
     if queued:
         checkpoint_id = requested_checkpoint
     loader = workspace_loader or partial(
         load_project_workspace, workspace_id=run_id, with_fingerprint=True
     )
     # Only the database owner may receive local cancellation or release this slot.
-    worker = _ps_attr('_running_asyncio_tasks', _running_asyncio_tasks)[task_id] = asyncio.current_task()
+    # asyncio.current_task() is never None here: this coroutine always runs inside a Task.
+    worker = _ps_attr('_running_asyncio_tasks', _running_asyncio_tasks)[task_id] = cast(
+        "asyncio.Task[Any]", asyncio.current_task()
+    )
     cancel_event = _ps_attr('_cancel_events', _cancel_events)[task_id] = asyncio.Event()
 
     async def sink(event: RuntimeEvent) -> None:
@@ -612,9 +632,9 @@ async def run_v2_task_worker(
     bus = TaskEventBus(task_id, sink=sink, initial_sequence=last_sequence)
     _ps_attr('_task_buses', _task_buses)[task_id] = bus
 
-    owned_adapters: dict[Any, Any] = {}
+    owned_adapters: dict[str, BaseLLMAdapter] = {}
 
-    def task_adapter(config):
+    def task_adapter(config: LLMConfig) -> BaseLLMAdapter:
         key = _ps_attr('LLMFactory', LLMFactory)._get_cache_key(config)
         adapter = owned_adapters.get(key)
         if adapter is None:
@@ -625,31 +645,31 @@ async def run_v2_task_worker(
     try:
         async with session_factory() as db:
             project, is_admin = await _ps_attr('_authorized_worker_project', _authorized_worker_project)(
-                db, task.project_id, task.created_by
+                db, claimed_task.project_id, claimed_task.created_by
             )
-            plan = task.audit_plan or {}
+            plan = claimed_task.audit_plan or {}
             auto_retry_count = plan["auto_retry_count"]
             auto_resume_enabled = bool(plan.get("auto_resume", True))
             auto_resume_rounds = int(plan.get("auto_resume_rounds") or 0)
 
-            agent_cfg = task.agent_config if isinstance(task.agent_config, dict) else {}
-            task_meta = {
-                "engine_mode": task.engine_mode or "standard",
-                "audit_profile": task.audit_profile or "deep",
+            agent_cfg = claimed_task.agent_config if isinstance(claimed_task.agent_config, dict) else {}
+            task_meta: dict[str, Any] = {
+                "engine_mode": claimed_task.engine_mode or "standard",
+                "audit_profile": claimed_task.audit_profile or "deep",
                 "audit_domain": _ps_attr('normalize_audit_domain', normalize_audit_domain)(plan.get("audit_domain")),
-                "max_concurrency": task.max_concurrency or 2,
-                "token_budget": task.token_budget,
-                "max_cost_usd": task.max_cost_usd,
-                "diff_base": task.diff_base,
-                "timeout_seconds": _ps_attr('task_timeout_seconds', task_timeout_seconds)(task),
-                "exclude_patterns": task.exclude_patterns or [],
-                "target_files": task.target_files,
-                "target_vulnerabilities": task.target_vulnerabilities,
+                "max_concurrency": claimed_task.max_concurrency or 2,
+                "token_budget": claimed_task.token_budget,
+                "max_cost_usd": claimed_task.max_cost_usd,
+                "diff_base": claimed_task.diff_base,
+                "timeout_seconds": _ps_attr('task_timeout_seconds', task_timeout_seconds)(claimed_task),
+                "exclude_patterns": claimed_task.exclude_patterns or [],
+                "target_files": claimed_task.target_files,
+                "target_vulnerabilities": claimed_task.target_vulnerabilities,
                 "verification_level": "static"
-                if (task.verification_level or "sandbox") == "analysis_only"
+                if (claimed_task.verification_level or "sandbox") == "analysis_only"
                 else "sandbox",
-                "branch_name": task.branch_name,
-                "created_by": task.created_by,
+                "branch_name": claimed_task.branch_name,
+                "created_by": claimed_task.created_by,
                 "auto_dual_proof": bool(plan.get("auto_dual_proof", False)),
                 "output_language": plan.get("output_language"),
                 "prompt_template_id": plan.get("prompt_template_id"),
@@ -718,8 +738,9 @@ async def run_v2_task_worker(
         if raw_retries is None:
             raw_retries = settings.SHADOWLENS_DEFAULT_MAX_RETRIES
         effective_max_auto_retries = max(0, min(3, int(raw_retries)))
-        role_routing = (
-            llm_cfg.get("roleRouting") if isinstance(llm_cfg.get("roleRouting"), dict) else {}
+        raw_role_routing = llm_cfg.get("roleRouting")
+        role_routing: dict[str, dict[str, str | None]] = (
+            raw_role_routing if isinstance(raw_role_routing, dict) else {}
         )
         user_role_models = (
             llm_cfg.get("roleModels") if isinstance(llm_cfg.get("roleModels"), dict) else None
@@ -811,6 +832,8 @@ async def run_v2_task_worker(
             if resume_state is None:
                 raise ValueError("检查点不存在")
             latest = await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id)
+            # The selected checkpoint was just loaded from this v2 task, so the latest state exists.
+            assert latest is not None
             resume_state = _ps_attr('_keep_committed_progress', _keep_committed_progress)(resume_state, latest)
         automatic_resume = False
         stalled_rounds = 0

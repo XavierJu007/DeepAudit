@@ -72,15 +72,15 @@ class AgentConfig(BaseModel):
     role: ModelRole
     name: str
     system_prompt: str
-    max_iterations: int = Field(50, ge=1)
-    max_extension_iterations: int = Field(0, ge=0, le=6)
-    max_tool_concurrency: int = Field(6, ge=1)
-    timeout_seconds: float | None = Field(1800, gt=0)
-    stall_limit: int = Field(3, ge=1)
+    max_iterations: int = Field(default=50, ge=1)
+    max_extension_iterations: int = Field(default=0, ge=0, le=6)
+    max_tool_concurrency: int = Field(default=6, ge=1)
+    timeout_seconds: float | None = Field(default=1800, gt=0)
+    stall_limit: int = Field(default=3, ge=1)
     require_terminal_tool: bool = False
     temperature: float | None = None
     reasoning_effort: str | None = None
-    max_tokens: int | None = Field(None, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1)
     tool_memo: Any | None = None
 
     @field_validator("timeout_seconds", mode="before")
@@ -245,7 +245,7 @@ class AgentRunner:
         self.cancel_event = cancel_event if cancel_event is not None else asyncio.Event()
         self.phase = phase
         self._on_checkpoint = on_checkpoint
-        self._tools = {}
+        self._tools: dict[str, BaseAuditTool] = {}
         self._pending_tools: dict[tuple[str, str], BaseAuditTool] = {}
         for tool in tools:
             if tool.name in self._tools:
@@ -272,11 +272,11 @@ class AgentRunner:
             "budget": self.gateway.budget.snapshot(agent_id=self.config.agent_id),
         }
 
-    async def _save(self):
+    async def _save(self) -> None:
         if self._on_checkpoint is not None:
             await self._on_checkpoint(self.checkpoint)
 
-    async def _emit(self, kind: EventType, message: str = "", **payload):
+    async def _emit(self, kind: EventType, message: str = "", **payload: Any) -> None:
         await self.event_bus.publish(
             RuntimeEvent(
                 task_id=self.config.task_id,
@@ -512,6 +512,12 @@ class AgentRunner:
     def _terminal_tool(self) -> str:
         return "complete_slice" if "complete_slice" in self._tools else "submit_artifact"
 
+    @property
+    def _active_context(self) -> ContextManager:
+        # run() and restore() install the context before any driving method executes.
+        assert self.context is not None, "AgentRunner context is installed by run()/restore()"
+        return self.context
+
     def _read_only(self, call: dict) -> bool:
         name = call["function"]["name"]
         if name == "blackboard_ops":
@@ -597,7 +603,7 @@ class AgentRunner:
                     and not state.redundant_hint_sent
                 ):
                     state.redundant_hint_sent = True
-                    self.context.messages.append(
+                    self._active_context.messages.append(
                         {
                             "role": "user",
                             "content": (
@@ -620,7 +626,7 @@ class AgentRunner:
                 and not state.wrap_up_sent
             ):
                 state.wrap_up_sent = True
-                self.context.messages.append(
+                self._active_context.messages.append(
                     {
                         "role": "user",
                         "content": (
@@ -633,7 +639,7 @@ class AgentRunner:
 
             self.gateway.budget.check()
             model = self.gateway.for_role(self.config.role).config.model
-            await self.context.compact(model=model, tools=schemas)
+            await self._active_context.compact(model=model, tools=schemas)
             if cancel.is_set():
                 return "cancelled"
             retry_nudge: str | None = None
@@ -651,9 +657,9 @@ class AgentRunner:
                     else self.config.temperature
                 )
                 request_messages = (
-                    [*self.context.messages, {"role": "user", "content": retry_nudge}]
+                    [*self._active_context.messages, {"role": "user", "content": retry_nudge}]
                     if attempt == 1 and retry_nudge
-                    else self.context.messages
+                    else self._active_context.messages
                 )
                 retry_low_effort = False
                 stream = self.gateway.stream(
@@ -669,7 +675,7 @@ class AgentRunner:
                     async for chunk in stream:
                         kind = chunk["type"]
                         if kind in ("reasoning", "token"):
-                            event_type = (
+                            event_type: EventType = (
                                 "reasoning_delta" if kind == "reasoning" else "thinking_delta"
                             )
                             await self._emit(event_type, chunk["content"], content=chunk["content"])
@@ -800,8 +806,8 @@ class AgentRunner:
             ):
                 state.text_nudges += 1
                 state.final_text = text
-                self.context.messages.append(message)
-                self.context.messages.append(
+                self._active_context.messages.append(message)
+                self._active_context.messages.append(
                     {
                         "role": "user",
                         "content": (
@@ -813,7 +819,7 @@ class AgentRunner:
                 return
             state.terminal = True
         state.final_text = text
-        self.context.messages.append(message)
+        self._active_context.messages.append(message)
 
     async def _execute(self, call: dict) -> tuple[ToolExecutionResult, int]:
         fn = call["function"]
@@ -939,7 +945,7 @@ class AgentRunner:
                 f"{self.config.stall_limit}). Repeating the same arguments again will abort this agent. "
                 f"Change your arguments, fix any validation error above, or call {self._terminal_tool}.]"
             )
-        await self.context.append_tool_result(
+        await self._active_context.append_tool_result(
             name,
             call["id"],
             content,
@@ -1009,5 +1015,5 @@ class AgentRunner:
     async def _skip_pending(self, reason: str) -> None:
         while self._state.pending:
             call = self._state.pending[0]
-            await self.context.append_tool_result(call["function"]["name"], call["id"], reason)
+            await self._active_context.append_tool_result(call["function"]["name"], call["id"], reason)
             self._state.pending.pop(0)

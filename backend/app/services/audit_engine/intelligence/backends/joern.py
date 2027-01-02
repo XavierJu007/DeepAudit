@@ -10,6 +10,7 @@ import operator
 import re
 from pathlib import Path
 from string import Template
+from typing import cast
 
 from ...sandbox import SandboxProtocol
 from ...sandbox.analysis_cache import AnalysisCacheManager
@@ -139,7 +140,9 @@ def compile_joern_script(
         sources = [_model(MethodSpec(name="query-source", method_pattern=source_pattern))]
         sinks = [_model(MethodSpec(name="joern/taint-query", method_pattern=sink_pattern))]
         sanitizers = (
-            [_model(MethodSpec(method_pattern=sanitizer_pattern))] if sanitizer_pattern else []
+            [_model(MethodSpec(name=sanitizer_pattern, method_pattern=sanitizer_pattern))]
+            if sanitizer_pattern
+            else []
         )
     else:
         sources = [
@@ -261,7 +264,7 @@ class JoernBackend(TaintBackend):
             frontends = {_FRONTENDS.get(language_name(lang)) for lang in languages}
             cmd = ["joern-parse", "/workspace", "-o", _CPG]
             if len(frontends) == 1 and None not in frontends:
-                cmd.extend(["--language", next(iter(frontends))])
+                cmd.extend(["--language", cast(str, next(iter(frontends)))])
             elif len(frontends) > 1:
                 result.warnings.append(
                     "Joern auto-detection selects one frontend for this mixed-language CPG."

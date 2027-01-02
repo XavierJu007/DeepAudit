@@ -26,7 +26,8 @@ from .diff_normalization import (
 
 
 def _normalize_fuzzy_line(line: str) -> str:
-    return _pv_attr('re', re).sub('[ \\t]+', ' ', line.rstrip('\r\n')).rstrip()
+    normalized: str = _pv_attr('re', re).sub('[ \\t]+', ' ', line.rstrip('\r\n')).rstrip()
+    return normalized
 
 
 def _leading_ws(line: str) -> str:
@@ -206,7 +207,7 @@ def _rewrite_hunk_lines_with_indent(orig_lines: Sequence[str], match_start: int,
         if tag in {' ', '-'} and match_start + old_offset < len(orig_lines):
             src_line = orig_lines[match_start + old_offset]
             if text.strip() and src_line.strip():
-                pair = (_pv_attr('_leading_ws', _leading_ws)(text), _pv_attr('_leading_ws', _leading_ws)(src_line))
+                pair: tuple[str, str] | None = (_pv_attr('_leading_ws', _leading_ws)(text), _pv_attr('_leading_ws', _leading_ws)(src_line))
                 last_pair = pair
                 if fallback_pair is None:
                     fallback_pair = pair
@@ -299,7 +300,7 @@ def _match_and_apply_fuzzy_hunk(orig_lines: Sequence[str], hunk_body: Sequence[t
             first_old_ne = next(ln for ln in old_lines if ln.strip())
             first_file_ne = ne_orig_pairs[p0][1]
             h_ind, f_ind = (_pv_attr('_leading_ws', _leading_ws)(first_old_ne), _pv_attr('_leading_ws', _leading_ws)(first_file_ne))
-            new_slice: list[str] = []
+            new_slice = []
             for tag, text in hunk_body:
                 if tag in {' ', '+'}:
                     new_slice.append(_pv_attr('_adjust_added_indent', _adjust_added_indent)(text, hunk_indent=h_ind, file_indent=f_ind))

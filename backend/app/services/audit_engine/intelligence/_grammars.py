@@ -13,8 +13,14 @@ from tree_sitter import Node
 from .models import SymbolKind
 
 
+def _source(node: Node) -> bytes:
+    # Trees are always parsed from an in-memory buffer, so every node carries its text.
+    assert node.text is not None
+    return node.text
+
+
 def text(node: Node | None) -> str:
-    return node.text.decode("utf-8", "replace") if node is not None else ""
+    return _source(node).decode("utf-8", "replace") if node is not None else ""
 
 
 def child(node: Node, *types: str) -> Node | None:
@@ -68,7 +74,7 @@ def target(node: Node | None) -> tuple[str, str | None]:
         name = node.child_by_field_name(key)
         if name is not None:
             leaf, inner = target(name)
-            prefix = node.text[: name.start_byte - node.start_byte].decode("utf-8", "replace")
+            prefix = _source(node)[: name.start_byte - node.start_byte].decode("utf-8", "replace")
             owner = prefix.rstrip(".?:->\\ ") if prefix else ""
             if inner:
                 owner = prefix + inner
@@ -186,6 +192,7 @@ class JavaScript(Grammar):
         if node.type not in self.expressions:
             return super().definition(node)
         parent = node.parent
+        assert parent is not None  # Function and class expressions are never the tree root.
         binding = None
         if parent.type in {
             "variable_declarator",
@@ -234,10 +241,12 @@ class JavaScript(Grammar):
         if module is None:
             return
         parent = node.parent
+        assert parent is not None  # A require() call is never the tree root.
         member = None
         if parent.type == "member_expression":
             member = text(parent.child_by_field_name("property"))
             parent = parent.parent
+            assert parent is not None  # Nor is the member expression that contains it.
         binding = (
             parent.child_by_field_name("name") if parent.type == "variable_declarator" else None
         )
@@ -283,7 +292,9 @@ class Kotlin(Jvm):
 
     def definition(self, node: Node) -> Definition | None:
         if node.type in {"class_declaration", "object_declaration"}:
-            kind = "interface" if any(c.type == "interface" for c in node.children) else "class"
+            kind: SymbolKind = (
+                "interface" if any(c.type == "interface" for c in node.children) else "class"
+            )
             return Definition(
                 text(child(node, "type_identifier")), kind, body=child(node, "class_body")
             )
@@ -318,7 +329,7 @@ class Go(Grammar):
         if node.type == "type_spec":
             value = node.child_by_field_name("type")
             if value and value.type in {"struct_type", "interface_type"}:
-                kind = "struct" if value.type == "struct_type" else "interface"
+                kind: SymbolKind = "struct" if value.type == "struct_type" else "interface"
                 return Definition(text(node.child_by_field_name("name")), kind, body=first(value))
         if node.type == "method_declaration":
             receiver = node.child_by_field_name("receiver")
@@ -376,11 +387,11 @@ class Php(Grammar):
                 and value.type == "binary_expression"
                 and text(value.child_by_field_name("left")) == "__DIR__"
             ):
-                path = literal(value.child_by_field_name("right"))
-                if path:
-                    yield "./" + path.lstrip("/"), None, None
-            elif path := literal(value):
-                yield path, None, None
+                included = literal(value.child_by_field_name("right"))
+                if included:
+                    yield "./" + included.lstrip("/"), None, None
+            elif included := literal(value):
+                yield included, None, None
 
     def call(self, node: Node) -> tuple[str, str | None]:
         if node.type == "function_call_expression":
@@ -408,8 +419,10 @@ class CFamily(Grammar):
         if node.type in {"struct_specifier", "class_specifier", "union_specifier"}:
             if node.child_by_field_name("body") is None:
                 return None  # Referring to a tag is not a new definition.
-            if not node.child_by_field_name("name") and node.parent.type == "type_definition":
-                return Definition(text(node.parent.child_by_field_name("declarator")), "struct")
+            parent = node.parent
+            assert parent is not None  # A type specifier is never the tree root.
+            if not node.child_by_field_name("name") and parent.type == "type_definition":
+                return Definition(text(parent.child_by_field_name("declarator")), "struct")
         return super().definition(node)
 
     def imports(self, node: Node) -> Iterator[Import]:

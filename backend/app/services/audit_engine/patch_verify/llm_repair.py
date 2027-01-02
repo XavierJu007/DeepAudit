@@ -124,7 +124,8 @@ def _open_regular_file_no_follow(root_resolved: Path, rel_posix: str) -> int | N
             next_fd = _pv_attr('os', os).open(part, _pv_attr('os', os).O_RDONLY | _pv_attr('os', os).O_DIRECTORY | _pv_attr('os', os).O_NOFOLLOW, dir_fd=dir_fd)
             _pv_attr('os', os).close(dir_fd)
             dir_fd = next_fd
-        return _pv_attr('os', os).open(parts[-1], _pv_attr('os', os).O_RDONLY | _pv_attr('os', os).O_NOFOLLOW | _pv_attr('os', os).O_NONBLOCK, dir_fd=dir_fd)
+        target_fd: int = _pv_attr('os', os).open(parts[-1], _pv_attr('os', os).O_RDONLY | _pv_attr('os', os).O_NOFOLLOW | _pv_attr('os', os).O_NONBLOCK, dir_fd=dir_fd)
+        return target_fd
     except FileNotFoundError:
         return None
     finally:

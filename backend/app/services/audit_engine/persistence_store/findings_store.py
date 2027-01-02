@@ -82,9 +82,9 @@ async def sync_pipeline_state(
         slice_id_map: dict[str, str] = {}
         for s in snapshot.slices:
             key = _ps_attr('_clamp', _clamp)(s.slice_id, 255)
-            row = _ps_attr('_write_slice', _write_slice)(db, task_id, s, existing_slices.get(key))
-            existing_slices[key] = row
-            slice_id_map[s.slice_id] = row.id
+            slice_row = _ps_attr('_write_slice', _write_slice)(db, task_id, s, existing_slices.get(key))
+            existing_slices[key] = slice_row
+            slice_id_map[s.slice_id] = slice_row.id
         # The planner can merge provisional Architect slices after their first durable write.
         current_slice_ids = set(slice_id_map.values())
         obsolete = [
@@ -106,9 +106,9 @@ async def sync_pipeline_state(
         }
         signal_id_map: dict[str, str] = {}
         for sig in snapshot.signals:
-            row = existing_signals.get(sig.signal_id)
-            if row is None:
-                row = AuditSastSignal(
+            sig_row = existing_signals.get(sig.signal_id)
+            if sig_row is None:
+                sig_row = AuditSastSignal(
                     id=str(uuid4()),
                     task_id=task_id,
                     tool_name=_ps_attr('_clamp', _clamp)(sig.tool_name, 100) or "sast",
@@ -117,20 +117,20 @@ async def sync_pipeline_state(
                     file_path=_ps_attr('_clamp', _clamp)(sig.file_path, 500) or "",
                     message=_ps_attr('_clean_pg_value', _clean_pg_value)(sig.message) or "",
                 )
-                db.add(row)
-                existing_signals[sig.signal_id] = row
-            row.cwe_id = _ps_attr('_clamp', _clamp)(sig.cwe_id, 32)
-            row.severity = _ps_attr('_clamp', _clamp)(sig.severity, 20) or "medium"
-            row.line_start = sig.line_start
-            row.line_end = sig.line_end
-            row.message = _ps_attr('_clean_pg_value', _clean_pg_value)(sig.message) or ""
-            row.snippet = _ps_attr('_clean_pg_value', _clean_pg_value)(sig.snippet)
-            row.cluster_key = _ps_attr('_clamp', _clamp)(sig.cluster_key, 500)
-            row.triage_status = _ps_attr('_clamp', _clamp)(sig.triage_status, 32) or "pending"
-            row.raw_metadata = _ps_attr('_clean_pg_value', _clean_pg_value)(
+                db.add(sig_row)
+                existing_signals[sig.signal_id] = sig_row
+            sig_row.cwe_id = _ps_attr('_clamp', _clamp)(sig.cwe_id, 32)
+            sig_row.severity = _ps_attr('_clamp', _clamp)(sig.severity, 20) or "medium"
+            sig_row.line_start = sig.line_start
+            sig_row.line_end = sig.line_end
+            sig_row.message = _ps_attr('_clean_pg_value', _clean_pg_value)(sig.message) or ""
+            sig_row.snippet = _ps_attr('_clean_pg_value', _clean_pg_value)(sig.snippet)
+            sig_row.cluster_key = _ps_attr('_clamp', _clamp)(sig.cluster_key, 500)
+            sig_row.triage_status = _ps_attr('_clamp', _clamp)(sig.triage_status, 32) or "pending"
+            sig_row.raw_metadata = _ps_attr('_clean_pg_value', _clean_pg_value)(
                 {"signal_id": sig.signal_id, "linked_candidate_id": sig.linked_finding_id}
             )
-            signal_id_map[sig.signal_id] = row.id
+            signal_id_map[sig.signal_id] = sig_row.id
 
         await db.flush()
 
@@ -464,7 +464,7 @@ async def sync_pipeline_state(
         }
         for node in snapshot.agent_nodes:
             aid = _ps_attr('_clamp', _clamp)(node.agent_id, 50) or node.agent_id[:50]
-            _ps_attr('_write_node', _write_node)(db, task_id, node, existing_nodes.get(aid), slice_id_map.get(node.slice_id))
+            _ps_attr('_write_node', _write_node)(db, task_id, node, existing_nodes.get(aid), slice_id_map.get(node.slice_id) if node.slice_id is not None else None)
             if node.agent_id == "orchestrator":
                 plan = task.audit_plan or {}
                 task.audit_plan = {
@@ -508,16 +508,10 @@ async def sync_pipeline_state(
             if skipped_scope_count or "slices_skipped_scope" in repo_stats_payload:
                 repo_stats_payload["slices_skipped_scope"] = skipped_scope_count
         breakdown = _ps_attr('compute_verification_breakdown', compute_verification_breakdown)(active_findings)
-        telemetry_dict = (
-            dict(repo_stats_payload.get("stage_telemetry"))
-            if isinstance(repo_stats_payload.get("stage_telemetry"), dict)
-            else {}
-        )
-        existing_vb = (
-            dict(telemetry_dict.get("verification_breakdown"))
-            if isinstance(telemetry_dict.get("verification_breakdown"), dict)
-            else {}
-        )
+        raw_telemetry = repo_stats_payload.get("stage_telemetry")
+        telemetry_dict = dict(raw_telemetry) if isinstance(raw_telemetry, dict) else {}
+        raw_existing_vb = telemetry_dict.get("verification_breakdown")
+        existing_vb = dict(raw_existing_vb) if isinstance(raw_existing_vb, dict) else {}
         merged_vb = {**existing_vb, **breakdown}
         telemetry_dict["verification_breakdown"] = merged_vb
         repo_stats_payload["stage_telemetry"] = telemetry_dict

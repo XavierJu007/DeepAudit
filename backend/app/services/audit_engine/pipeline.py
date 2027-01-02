@@ -50,7 +50,7 @@ class AuditPipelineConfig(BaseModel):
     task_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1)
     run_id: str | None = None
     task_dir: Path | None = Field(
-        None, description="Optional task-owned directory for retained tool artifacts."
+        default=None, description="Optional task-owned directory for retained tool artifacts."
     )
     audit_profile: Literal["quick", "standard", "deep", "ensemble"] = "deep"
     audit_domain: Literal["security", "quality", "performance", "all"] = "security"
@@ -62,13 +62,13 @@ class AuditPipelineConfig(BaseModel):
     target_vulnerabilities: list[str] | None = None
     use_sandbox: bool = True
     enable_hybrid_joern: bool = True
-    hybrid_joern_top_n: int = Field(3, ge=0, le=10)
+    hybrid_joern_top_n: int = Field(default=3, ge=0, le=10)
     use_offline_vuln_db: bool = True
     enable_verifier: bool = True
     verification_level: Literal["static", "sandbox"] = "sandbox"
-    max_concurrency: int = Field(2, ge=1, le=16)
-    token_budget: int | None = Field(None, ge=0)
-    max_cost_usd: float | None = Field(None, ge=0)
+    max_concurrency: int = Field(default=2, ge=1, le=16)
+    token_budget: int | None = Field(default=None, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0)
     diff_base: str | None = None
     commit_sha: str | None = None
     role_routing: dict[str, dict[str, str | None]] = Field(default_factory=dict)
@@ -81,17 +81,17 @@ class AuditPipelineConfig(BaseModel):
     reproducer_llm: Any = None
     role_overrides: dict[Any, Any] | None = None
     live_verification: dict[str, Any] | None = None
-    timeout_seconds: float | None = Field(None, gt=0, allow_inf_nan=False)
-    tool_timeout_seconds: float = Field(60.0, gt=0, allow_inf_nan=False)
-    agent_timeout_seconds: float | None = Field(1800, gt=0, allow_inf_nan=False)
+    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    tool_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    agent_timeout_seconds: float | None = Field(default=1800, gt=0, allow_inf_nan=False)
     resume_state: dict | None = None
-    max_auto_retries: int = Field(1, ge=0, le=3)
-    auto_retry_backoff_seconds: float = Field(3.0, ge=0.0, le=60.0)
+    max_auto_retries: int = Field(default=1, ge=0, le=3)
+    auto_retry_backoff_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
     raise_on_error: bool = False
     automatic_resume: bool = False
     require_engine: bool = False
-    audit_temperature: float = Field(0.0, ge=0.0, le=2.0)
-    max_hunter_iterations: int | None = Field(None, ge=1, le=200)
+    audit_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    max_hunter_iterations: int | None = Field(default=None, ge=1, le=200)
     streaming_pipeline: bool = True
     enable_arbitration: bool = True
     enable_llm_summaries: bool = True

@@ -31,7 +31,7 @@ def _references(content: str) -> str:
     except (ValueError, RecursionError):
         return ", ".join(refs)
 
-    def visit(value, key=""):
+    def visit(value: object, key: str = "") -> None:
         if isinstance(value, dict):
             for child_key, item in value.items():
                 visit(item, child_key)
@@ -50,8 +50,8 @@ def _references(content: str) -> str:
 
 class ArtifactPage(BaseModel):
     artifact_id: str
-    offset: int = Field(0, ge=0, description="Zero-based character offset")
-    limit: int = Field(1000, ge=1, le=6000, description="Maximum number of characters")
+    offset: int = Field(default=0, ge=0, description="Zero-based character offset")
+    limit: int = Field(default=1000, ge=1, le=6000, description="Maximum number of characters")
 
 
 class _ReadArtifact(BaseAuditTool[ArtifactPage]):

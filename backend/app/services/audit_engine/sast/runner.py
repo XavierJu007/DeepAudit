@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
+from typing import TypedDict
 
 from ..blackboard.models import SastSignal
 from ..extensions.pack_loader import ExternalRuleFile
@@ -22,6 +23,17 @@ from .normalizer import deduplicate_signals, make_signal, normalize_report
 
 REPORT_BYTES = 16 * 1024 * 1024
 SCAN_TIMEOUT = 120
+
+
+class _ScanLimits(TypedDict):
+    timeout: float
+    max_output_bytes: int
+
+
+class _SemgrepExecOptions(_ScanLimits):
+    workdir: str
+    env: dict[str, str]
+
 _EXT_RULES_REL_DIR = ".ext-rules"
 _EXT_RULES_SANDBOX_DIR = "/work/.ext-rules"
 _EXT_RULE_PATH_RE = re.compile(r"/work/\.ext-rules/[^\s'\",;:)\]}]+")
@@ -157,7 +169,7 @@ async def run_semgrep(
         for name in sorted(SKIP_DIRS | {"*.min.js"}):
             args.extend(["--exclude", name])
     args.append("/workspace")
-    options = {
+    options: _SemgrepExecOptions = {
         "timeout": SCAN_TIMEOUT,
         "max_output_bytes": REPORT_BYTES,
         "workdir": "/work",
@@ -355,7 +367,7 @@ class BaselineSastRunner:
         finally:
             await self._cleanup_external_rules()
 
-    async def _inventory(self):
+    async def _inventory(self) -> tuple[set[str], list[str]]:
         languages, lockfiles = set(), []
         for path in await workspace_files(self.sandbox, SKIP_DIRS):
             if TEST_PATH.search(path):
@@ -367,7 +379,7 @@ class BaselineSastRunner:
                 lockfiles.append(file.as_posix())
         return languages, sorted(lockfiles)
 
-    async def _semgrep(self, languages: set[str]):
+    async def _semgrep(self, languages: set[str]) -> ExecResult:
         listing = await self.sandbox.exec(
             ["find", "/opt/rules/semgrep", "-mindepth", "1", "-maxdepth", "1", "-type", "d"]
         )
@@ -380,7 +392,9 @@ class BaselineSastRunner:
             raise _Skip("No bundled Semgrep rules for the detected languages")
         return await run_semgrep(self.sandbox, dirs, baseline=True)
 
-    async def _scan(self, tool: str, languages: set[str], lockfiles: list[str]):
+    async def _scan(
+        self, tool: str, languages: set[str], lockfiles: list[str]
+    ) -> tuple[list[SastSignal], list[str]]:
         required = TOOL_LANGUAGES.get(tool)
         if required and not required.intersection(languages):
             raise _Skip(f"No {'/'.join(sorted(required))} source files")
@@ -390,7 +404,7 @@ class BaselineSastRunner:
             installed = await self.sandbox.exec(["sh", "-c", 'command -v "$1"', "sh", tool])
             if installed.exit_code:
                 raise _Skip(f"{tool} is unavailable in this sandbox image")
-        options = {"timeout": SCAN_TIMEOUT, "max_output_bytes": REPORT_BYTES}
+        options: _ScanLimits = {"timeout": SCAN_TIMEOUT, "max_output_bytes": REPORT_BYTES}
         if tool == "semgrep":
             async with self._heavy_scan:
                 result = await self._semgrep(languages)
@@ -527,7 +541,7 @@ class BaselineSastRunner:
         if "tsx" in detected:
             detected.add("typescript")
 
-        async def scan(tool: str):
+        async def scan(tool: str) -> None:
             async with self._slots:
                 try:
                     signals, errors = await self._scan(tool, detected, lockfiles)

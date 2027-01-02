@@ -17,7 +17,7 @@ from dataclasses import asdict, astuple, dataclass, fields
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import Concatenate, Literal, ParamSpec, TypeVar, cast
 
 from app.utils.async_utils import prepare_in_thread
 
@@ -212,11 +212,17 @@ def _index_words(value: str) -> str:
     return value if split == value else f"{value} {split}"
 
 
-def _read_snapshot(query):
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _read_snapshot(  # noqa: UP047  # mypy targets Python 3.11 (PEP 695 requires 3.12+)
+    query: Callable[Concatenate[CodeIndex, _P], _R],
+) -> Callable[Concatenate[CodeIndex, _P], _R]:
     """Keep multi-statement navigation on one WAL revision during a concurrent rebuild."""
 
     @wraps(query)
-    def read(self, *args, **kwargs):
+    def read(self: CodeIndex, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         if self._db.in_transaction:
             return query(self, *args, **kwargs)
         with self._db:
@@ -234,17 +240,18 @@ class CodeIndex:
     """
 
     def __init__(
-        self, repo_root: str | Path, db_path: str | Path | None = None, *, read_only=False
+        self, repo_root: str | Path, db_path: str | Path | None = None, *, read_only: bool = False
     ):
         self.repo_root = Path(repo_root).resolve(strict=True)
         if not self.repo_root.is_dir():
             raise NotADirectoryError(self.repo_root)
-        self._temp = (
-            tempfile.TemporaryDirectory(prefix="deepaudit-index-") if db_path is None else None
-        )
-        self.db_path = (
-            Path(self._temp.name, ".audit_index.sqlite") if self._temp else Path(db_path).resolve()
-        )
+        self._temp: tempfile.TemporaryDirectory[str] | None
+        if db_path is None:
+            self._temp = tempfile.TemporaryDirectory(prefix="deepaudit-index-")
+            self.db_path = Path(self._temp.name, ".audit_index.sqlite")
+        else:
+            self._temp = None
+            self.db_path = Path(db_path).resolve()
         self._db = sqlite3.connect(
             self.db_path.as_uri() + "?mode=ro" if read_only else self.db_path,
             uri=read_only,
@@ -265,7 +272,7 @@ class CodeIndex:
         cache_dir: str | Path | None = None,
         exclude_patterns: Iterable[str] = (),
         target_files: Iterable[str | Path] | None = None,
-        cancel_check: Callable[[], object] | None = None,
+        cancel_check: Callable[[], int | None] | None = None,
     ) -> CodeIndex:
         """Open a persistent content-hashed index and incrementally refresh changed files."""
         t0 = time.perf_counter()
@@ -485,16 +492,21 @@ class CodeIndex:
             db_path=str(self.db_path),
         )
 
-    async def read_in_thread(self, query, *args, **kwargs):
+    async def read_in_thread(
+        self,
+        query: Callable[Concatenate[CodeIndex, _P], _R],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> _R:
         """Give each off-loop query its own read transaction and join it before teardown."""
 
-        def read(*, cancel_check):
+        def read(*, cancel_check: Callable[[], int | None]) -> _R:
             with CodeIndex(self.repo_root, self.db_path, read_only=True) as reader:
                 reader._db.set_progress_handler(cancel_check, 1000)
                 reader._db.execute("BEGIN")
                 return query(reader, *args, **kwargs)
 
-        return await prepare_in_thread(read)
+        return cast(_R, await prepare_in_thread(read))
 
     def close(self) -> None:
         self._db.close()
@@ -504,13 +516,13 @@ class CodeIndex:
     def __enter__(self) -> CodeIndex:
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     def _paths(
         self, patterns: tuple[str, ...], targets: Iterable[str | Path] | None
     ) -> Iterator[str]:
-        def walk(directory: str):
+        def walk(directory: str) -> Iterator[str]:
             try:
                 entries = os.scandir(self.repo_root / directory)
             except (FileNotFoundError, PermissionError, NotADirectoryError):
@@ -823,15 +835,16 @@ class CodeIndex:
             )
         ]
 
-    def _definition(self, name: str, path: str | None):
+    def _definition(self, name: str, path: str | None) -> sqlite3.Row | None:
         condition, params = (
             (" AND file_path=?", (posixpath.normpath(path),)) if path is not None else ("", ())
         )
-        return self._db.execute(
+        row: sqlite3.Row | None = self._db.execute(
             f"""SELECT * FROM symbols WHERE (symbol_id=? OR qualified_name=? OR name=?){condition}
                 ORDER BY is_declaration, file_path, line_start LIMIT 1""",
             (name, name, name, *params),
         ).fetchone()
+        return row
 
     @_read_snapshot
     def read_symbol(
@@ -895,7 +908,7 @@ class CodeIndex:
     ) -> list[CallEdge]:
         """Find call sites. file_path, when supplied, identifies the target definition's file."""
         target = "SELECT symbol_id FROM symbols WHERE (name=? OR qualified_name=? OR symbol_id=?)"
-        params = (symbol_name,) * 3
+        params: tuple[str, ...] = (symbol_name,) * 3
         if file_path is not None:
             target += " AND file_path=?"
             condition, params = (

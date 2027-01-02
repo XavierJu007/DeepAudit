@@ -2,7 +2,7 @@ import json
 import os
 from pathlib import Path
 
-import docker
+import docker  # type: ignore[import-untyped]
 
 _DEFAULT_UNIX_SOCKET = Path("/var/run/docker.sock")
 

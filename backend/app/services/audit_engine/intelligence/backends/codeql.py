@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-import regex
+import regex  # type: ignore[import-untyped]
 
 from ...blackboard.models import SastSignal
 from ...sandbox import SandboxProtocol
@@ -76,7 +76,7 @@ def _step(loc: dict, run: dict) -> FlowStep:
     return flow_step(uri, line, label or code, code)
 
 
-def _rule(item: dict, tool: dict, by_id: dict) -> dict:
+def _rule(item: dict, tool: dict, by_id: dict[str, dict]) -> dict:
     # SARIF may reference a descriptor by ID or by index within a query pack.
     reference = item.get("rule", {})
     rule_id = item.get("ruleId") or reference.get("id")

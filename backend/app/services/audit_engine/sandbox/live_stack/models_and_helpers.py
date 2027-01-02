@@ -14,9 +14,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-import docker
-from docker.errors import DockerException, NotFound
-from docker.types import Ulimit
+import docker  # type: ignore[import-untyped]
+from docker.errors import DockerException, NotFound  # type: ignore[import-untyped]
+from docker.types import Ulimit  # type: ignore[import-untyped]
 from pydantic import BaseModel, Field
 
 from . import _ls_attr
@@ -425,7 +425,8 @@ class StackBlueprint(BaseModel):
 
 
 def _norm_truth_key(key: str) -> str:
-    return _ls_attr('re', re).sub('[-_.]', '', str(key or '')).lower()
+    normalized: str = _ls_attr('re', re).sub('[-_.]', '', str(key or '')).lower()
+    return normalized
 
 
 def _truth_table_views(
@@ -709,7 +710,7 @@ def _collect_spring_configs(root: Path) -> list[tuple[str, str]]:
 
 
 def _make_tar_from_bytes(items: dict[str, bytes], *, mode: int=292, uid: int | None=None, gid: int | None=None, include_dir_mode: int | None=None) -> bytes:
-    buf = _ls_attr('io', io).BytesIO()
+    buf: io.BytesIO = _ls_attr('io', io).BytesIO()
     with _ls_attr('tarfile', tarfile).open(fileobj=buf, mode='w') as tf:
         if include_dir_mode is not None:
             dir_info = _ls_attr('tarfile', tarfile).TarInfo(name='.')
@@ -734,7 +735,7 @@ def _make_tar_from_bytes(items: dict[str, bytes], *, mode: int=292, uid: int | N
 
 def _make_writable_subdir_tar(dirname: str, *, uid: int=65534, gid: int=65534, mode: int=493) -> bytes:
     """Create a tar containing a single directory owned by ``uid:gid`` for named volume init."""
-    buf = _ls_attr('io', io).BytesIO()
+    buf: io.BytesIO = _ls_attr('io', io).BytesIO()
     with _ls_attr('tarfile', tarfile).open(fileobj=buf, mode='w') as tf:
         info = _ls_attr('tarfile', tarfile).TarInfo(name=dirname)
         info.type = _ls_attr('tarfile', tarfile).DIRTYPE

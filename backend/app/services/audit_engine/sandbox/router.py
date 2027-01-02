@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
-import docker
-from docker.errors import ImageNotFound
+import docker  # type: ignore[import-untyped]
+from docker.errors import ImageNotFound  # type: ignore[import-untyped]
 
 from .client import create_docker_client
 from .models import SandboxProfile

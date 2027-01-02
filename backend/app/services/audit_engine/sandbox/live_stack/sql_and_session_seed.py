@@ -249,8 +249,8 @@ def _select_session_seed_users(rows: Sequence[Mapping[str, Any]], *, fk_dtype: s
     selected: list[tuple[str, str, str, str]] = []
     if admin_row is not None:
         selected.append(('admin', *admin_row))
-    for role_name, row in zip(('user_a', 'user_b'), non_admin_rows, strict=False):
-        selected.append((role_name, *row))
+    for role_name, user_row in zip(('user_a', 'user_b'), non_admin_rows, strict=False):
+        selected.append((role_name, *user_row))
     return selected
 
 
@@ -848,8 +848,8 @@ def _plan_sql_session_seed(root: Path) -> dict[str, Any] | None:
     selected: list[tuple[str, str, str, str]] = []
     if admin_row is not None:
         selected.append(('admin', *admin_row))
-    for role_name, row in zip(('user_a', 'user_b'), non_admin_rows, strict=False):
-        selected.append((role_name, *row))
+    for role_name, user_row in zip(('user_a', 'user_b'), non_admin_rows, strict=False):
+        selected.append((role_name, *user_row))
     if not selected:
         return None
     if not data_locations:
@@ -1149,7 +1149,9 @@ def _attempt_http_register(stack: Any, register_paths: list[str], username: str,
                 code = parsed.get('code')
                 if code is not None and code not in {0, 200, '0', '200'}:
                     continue
-                for box in (parsed, parsed.get('data') if isinstance(parsed.get('data'), dict) else {}):
+                data_field = parsed.get('data')
+                data_box: dict[str, Any] = data_field if isinstance(data_field, dict) else {}
+                for box in (parsed, data_box):
                     for ikey in ('user_id', 'userId', 'id'):
                         val = box.get(ikey)
                         if isinstance(val, (str, int)) and (not isinstance(val, bool)) and str(val).strip():

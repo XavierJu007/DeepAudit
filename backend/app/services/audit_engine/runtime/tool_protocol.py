@@ -3,14 +3,18 @@
 import asyncio
 import json
 from abc import ABC, abstractmethod
-from typing import Generic, TypeVar
+from collections.abc import Callable
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+repair_json: Callable[[str], str] | None
 try:
-    from json_repair import repair_json
+    from json_repair import repair_json as _library_repair_json
 except ImportError:  # pragma: no cover
     repair_json = None
+else:
+    repair_json = _library_repair_json
 
 Args = TypeVar("Args", bound=BaseModel)
 
@@ -24,7 +28,7 @@ class ToolExecutionResult(BaseModel):
     outcome_unknown: bool = False
 
     @classmethod
-    def failure(cls, code: str, message: str, **details) -> "ToolExecutionResult":
+    def failure(cls, code: str, message: str, **details: Any) -> "ToolExecutionResult":
         return cls(
             content=json.dumps({"error": code, "message": message, **details}, ensure_ascii=False),
             is_error=True,

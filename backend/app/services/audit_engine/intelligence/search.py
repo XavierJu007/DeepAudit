@@ -130,7 +130,7 @@ def _context(lines: dict[int, str], start: int, step: int, count: int) -> list[s
 
 def _rg_hits(result: ExecResult, limit: int, context: int, excluded: Callable[[str], bool]) -> list[SearchHit]:
     lines: dict[str, dict[int, str]] = {}
-    matches = []
+    matches: list[tuple[str, int, int]] = []
     for event in json_events(result):
         if event["type"] not in {"context", "match"}:
             continue
@@ -202,6 +202,7 @@ class SandboxSearchEngine:
         if max_results <= 0 or self._excluded(relative):
             return []
         path = await checked_search_path(self.sandbox, relative)
+        assert self.sandbox is not None  # checked_search_path rejects a missing sandbox.
         cmd = [
             "rg",
             "--json",
@@ -253,6 +254,7 @@ class SandboxSearchEngine:
         if lang is None:
             raise ValueError(f"Unsupported ast-grep language: {language}")
         path = await checked_search_path(self.sandbox, relative)
+        assert self.sandbox is not None  # checked_search_path rejects a missing sandbox.
         cmd = ["ast-grep", "run", f"--pattern={pattern}", "--lang", lang, "--json=stream"]
         for excluded in self.exclude_globs:
             cmd.extend(["--globs", excluded])

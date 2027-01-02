@@ -8,9 +8,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
+from typing import cast
 
 from tree_sitter import Node, Parser, Range
-from tree_sitter_language_pack import get_parser
+from tree_sitter_language_pack import SupportedLanguage, get_parser
 
 from . import _grammars as g
 from ._detection import file_risk, frameworks, handler_targets, is_entrypoint, registration
@@ -147,15 +148,21 @@ class _Walker:
         start = anchor.start_point.row + 1
         end = max(start, node.end_point.row + int(node.end_point.column > 0))
         signature_start = node.start_byte
-        if node.type in g.JavaScript.expressions and node.parent.type in {
-            "variable_declarator",
-            "assignment_expression",
-            "public_field_definition",
-            "field_definition",
-            "pair",
-        }:
-            signature_start = node.parent.start_byte
-            start = node.parent.start_point.row + 1
+        parent = node.parent
+        if (
+            node.type in g.JavaScript.expressions
+            and parent
+            and parent.type
+            in {
+                "variable_declarator",
+                "assignment_expression",
+                "public_field_definition",
+                "field_definition",
+                "pair",
+            }
+        ):
+            signature_start = parent.start_byte
+            start = parent.start_point.row + 1
         header_end = body.start_byte if body else node.end_byte
         if body and (comment := g.child(node, *COMMENTS)) and comment.start_byte < header_end:
             header_end = comment.start_byte
@@ -181,7 +188,6 @@ class _Walker:
             not in {"primary_constructor", "secondary_constructor", "method", "singleton_method"}
         ):
             self.declarations.add(symbol.symbol_id)
-        parent = node.parent
         if (
             parent
             and parent.type == "export_statement"
@@ -216,14 +222,14 @@ class _Walker:
             self.symbols.append(self.file_symbol)
         return self.file_symbol
 
-    def edge(self, caller: SymbolRecord, name: str, qualifier: str | None, line: int):
+    def edge(self, caller: SymbolRecord, name: str, qualifier: str | None, line: int) -> None:
         self.calls.append(
             CallEdge(
                 caller.symbol_id, self.path, caller.name, name, qualifier, None, None, line, 0.0
             )
         )
 
-    def walk(self, root: Node):
+    def walk(self, root: Node) -> None:
         if isinstance(self.grammar, g.Xml):
             if mapper := self.grammar.mapper(root):
                 self.package, self.mybatis_statements = mapper
@@ -303,8 +309,8 @@ class _Walker:
                         caller.signature = f"{registration_name}({pattern!r})"
                         caller.decorators.append(caller.signature)
                         scope, parent_kind = caller.qualified_name, "route"
-                        for handler, owner, line in handler_targets(values, self.language):
-                            self.edge(caller, handler, owner, line)
+                        for handler, handler_owner, line in handler_targets(values, self.language):
+                            self.edge(caller, handler, handler_owner, line)
                     else:
                         self.edge(
                             caller or self.module(), name, qualifier, node.start_point.row + 1
@@ -339,12 +345,12 @@ def _vue_scripts(root: Node) -> Iterator[tuple[str, Range]]:
 class SourceExtractor:
     """A build reuses parsers, but each parse tree lives only for one extract() call."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.parsers: dict[str, Parser] = {}
 
     def _parse(self, dialect: str, source: bytes, region: Range | None = None) -> Node:
         if dialect not in self.parsers:
-            self.parsers[dialect] = get_parser(dialect)
+            self.parsers[dialect] = get_parser(cast(SupportedLanguage, dialect))
         parser = self.parsers[dialect]
         # Parse embedded scripts in the original buffer so every node keeps its SFC coordinates.
         parser.included_ranges = [region] if region is not None else []

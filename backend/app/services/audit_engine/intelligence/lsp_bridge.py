@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from functools import partial
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 
@@ -102,16 +103,18 @@ class _Session:
         self.opened: dict[str, dict[int, list[int]]] = {}
 
     async def send(self, message: dict) -> None:
+        assert self.process is not None and self.process.stdin is not None  # Set by start().
         writer = self.process.stdin
         writer.write(encode_frame({"jsonrpc": "2.0", **message}))
         await writer.drain()
 
-    async def request(self, method: str, params: dict | None = None):
+    async def request(self, method: str, params: dict | None = None) -> Any:
         async with asyncio.timeout(self.timeout):
             self.sequence += 1
             request_id = self.sequence
             await self.send({"id": request_id, "method": method, "params": params})
             while True:
+                assert self.process is not None and self.process.stdout is not None
                 message = await read_frame(self.process.stdout)
                 if "method" in message:
                     if "id" in message:
@@ -123,6 +126,7 @@ class _Session:
 
     async def reply(self, message: dict) -> None:
         method = message["method"]
+        response: dict[str, object]
         if method == "workspace/configuration":
             response = {"result": [None] * len(message["params"]["items"])}
         elif method == "workspace/workspaceFolders":
@@ -193,6 +197,7 @@ class _Session:
 
 async def _drain_and_wait(process: asyncio.subprocess.Process) -> None:
     # A full unread stdout pipe can otherwise block Process.wait() even after SIGKILL.
+    assert process.stdout is not None  # Language servers are started with stdout=PIPE.
     while await process.stdout.read(65536):
         pass
     await process.wait()
@@ -212,7 +217,9 @@ def _hierarchy_node(item: dict) -> dict | None:
     }
 
 
-async def _hierarchy(session: _Session, params: dict, direction: str, depth: int, max_nodes: int):
+async def _hierarchy(
+    session: _Session, params: dict, direction: str, depth: int, max_nodes: int
+) -> dict | None:
     items = await session.request("textDocument/prepareCallHierarchy", params)
     if not items or max_nodes < 1:
         return None
@@ -285,9 +292,11 @@ class LSPBridge:
                     return set()
                 paths = await workspace_files(self.sandbox, timeout=self.timeout)
                 counts = Counter(
-                    LANGUAGE_BY_SUFFIX.get(PurePosixPath(path).suffix.lower()) for path in paths
+                    lang
+                    for path in paths
+                    if (lang := LANGUAGE_BY_SUFFIX.get(PurePosixPath(path).suffix.lower()))
+                    is not None
                 )
-                counts.pop(None, None)
                 self._primary = self._select(sorted(counts, key=lambda lang: (-counts[lang], lang)))
             return self._primary
 
@@ -314,19 +323,21 @@ class LSPBridge:
         process = session.process
         if process is None:
             return
+        stdin = process.stdin
+        assert stdin is not None  # Language servers are started with stdin=PIPE.
         clean_exit = False
         try:
             if not session.failed and process.returncode is None:
                 async with asyncio.timeout(self.timeout):
                     await session.request("shutdown")
                     await session.send({"method": "exit"})
-                process.stdin.close()
+                stdin.close()
                 await asyncio.wait_for(_drain_and_wait(process), min(self.timeout, 1))
                 clean_exit = process.returncode == 0
         except (*_TRANSPORT_ERRORS, _ResponseError, KeyError):
             pass
         finally:
-            process.stdin.close()
+            stdin.close()
             if not clean_exit:
                 try:
                     if self._factory is None and self.sandbox is not None:
@@ -343,12 +354,16 @@ class LSPBridge:
             session.process = None
             session.opened.clear()
 
-    async def _navigate(self, method: str, file_path: str, line: int, column: int, **options):
+    async def _navigate(
+        self, method: str, file_path: str, line: int, column: int, **options: Any
+    ) -> Any:
         path = workspace_path(file_path)
         if line < 1 or column < 1:
             raise ValueError("LSP lines and columns start at one")
         suffix = PurePosixPath(path).suffix.lower()
         lang = LANGUAGE_BY_SUFFIX.get(suffix)
+        if lang is None:
+            return None
         command = COMMANDS.get(lang)
         if self._closed or not command or (self.sandbox is None and self._factory is None):
             return None
@@ -397,10 +412,10 @@ class LSPBridge:
         finally:
             session.lock.release()
 
-    async def goto_definition(self, file_path: str, line: int, column: int):
+    async def goto_definition(self, file_path: str, line: int, column: int) -> Any:
         return await self._navigate("textDocument/definition", file_path, line, column)
 
-    async def find_references(self, file_path: str, line: int, column: int):
+    async def find_references(self, file_path: str, line: int, column: int) -> Any:
         return await self._navigate(
             "textDocument/references",
             file_path,
@@ -409,7 +424,7 @@ class LSPBridge:
             context={"includeDeclaration": False},
         )
 
-    async def find_implementations(self, file_path: str, line: int, column: int):
+    async def find_implementations(self, file_path: str, line: int, column: int) -> Any:
         return await self._navigate("textDocument/implementation", file_path, line, column)
 
     async def call_hierarchy(
@@ -421,7 +436,7 @@ class LSPBridge:
         direction: str = "both",
         depth: int = 1,
         max_nodes: int = 80,
-    ):
+    ) -> Any:
         if direction not in {"incoming", "outgoing", "both"}:
             raise ValueError("direction must be incoming, outgoing or both")
         return await self._navigate(

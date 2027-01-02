@@ -12,9 +12,9 @@ import time
 import urllib.parse
 from collections.abc import Mapping
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import docker
+import docker  # type: ignore[import-untyped]
 
 from . import _ls_attr
 from .models_and_helpers import (
@@ -26,6 +26,9 @@ from .models_and_helpers import (
     _validate_header_or_cookie_map,
     logger,
 )
+
+if TYPE_CHECKING:
+    from .models_and_helpers import StackBlueprint
 
 _PROBE_SCRIPT = r"""
 import base64
@@ -406,6 +409,23 @@ def _stack_probe_sync(stack: Any, method: str, path: str, *, headers: dict[str, 
 class _CanaryAndProbeMixin:
     """Isolated probe-container, canary sidecar, and HTTP burst helpers for ManagedLiveStack."""
 
+    # Host (ManagedLiveStack) state consumed by this mixin; declared for type checking only.
+    _stack_id: str
+    _blueprint: StackBlueprint
+    _startup_timeout: float
+    _containers: list[Any]
+    _probe_container: Any
+    _canary_container: Any
+    _app_container: Any
+    _runtime_notes: str
+
+    if TYPE_CHECKING:
+
+        @property
+        def base_url(self) -> str: ...
+
+        def _create_hardened_container(self, client: docker.DockerClient, *, role: str, image: str, command: list[str] | str, alias: str | None, mem_limit: str | None=None, pids_limit: int | None=None, nano_cpus: int | None=None, read_only: bool=True, tmpfs: dict[str, str] | None=None, environment: dict[str, str] | None=None, user: str='65534:65534', volumes: dict[str, dict[str, str]] | None=None, working_dir: str | None=None, entrypoint: list[str] | str | None=None, attach_internal_network: bool=True, network_mode: str | None=None) -> Any: ...
+
     def _start_probe_container(self, client: docker.DockerClient) -> Any:
         probe = self._create_hardened_container(client, role='probe', image=_ls_attr('DEFAULT_BASE_SANDBOX_IMAGE', DEFAULT_BASE_SANDBOX_IMAGE), command=['sleep', 'infinity'], alias='probe', mem_limit='256m', pids_limit=128, read_only=True, user='65534:65534', tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=64m', '/var/tmp': 'rw,nosuid,nodev,mode=1777,size=32m'})
         probe.start()
@@ -463,7 +483,8 @@ class _CanaryAndProbeMixin:
 
     async def aread_canary_hits(self, token: str | None=None) -> list[dict[str, Any]]:
         """Async wrapper around ``read_canary_hits``."""
-        return await _ls_attr('asyncio', asyncio).to_thread(self.read_canary_hits, token)
+        hits: list[dict[str, Any]] = await _ls_attr('asyncio', asyncio).to_thread(self.read_canary_hits, token)
+        return hits
 
     def _probe_http_sync(self, method: str, path: str, headers: dict[str, str] | None=None, params: dict[str, Any] | None=None, body: Any=None, cookies: dict[str, str] | None=None, timeout: float=10.0) -> dict[str, Any]:
         if self._probe_container is None:
@@ -579,7 +600,8 @@ class _CanaryAndProbeMixin:
             return _ls_attr('_probe_error_dict', _probe_error_dict)(err)
         effective_timeout = min(max(float(timeout), 0.5), 30.0)
         try:
-            return await _ls_attr('asyncio', asyncio).wait_for(_ls_attr('asyncio', asyncio).to_thread(self._probe_http_sync, norm_method, path, headers, params, body, cookies, effective_timeout), timeout=effective_timeout + 5.0)
+            result: dict[str, Any] = await _ls_attr('asyncio', asyncio).wait_for(_ls_attr('asyncio', asyncio).to_thread(self._probe_http_sync, norm_method, path, headers, params, body, cookies, effective_timeout), timeout=effective_timeout + 5.0)
+            return result
         except TimeoutError:
             return _ls_attr('_probe_error_dict', _probe_error_dict)(f'Probe timed out after {effective_timeout:.1f}s', duration_ms=int(effective_timeout * 1000))
 
@@ -596,6 +618,7 @@ class _CanaryAndProbeMixin:
             return [_ls_attr('_probe_error_dict', _probe_error_dict)(err)] * count
         effective_timeout = min(max(float(timeout), 0.5), 30.0)
         try:
-            return await _ls_attr('asyncio', asyncio).wait_for(_ls_attr('asyncio', asyncio).to_thread(self._probe_http_burst_sync, norm_method, path, concurrency=count, headers=headers, params=params, body=body, cookies=cookies, timeout=effective_timeout), timeout=effective_timeout + 10.0)
+            results: list[dict[str, Any]] = await _ls_attr('asyncio', asyncio).wait_for(_ls_attr('asyncio', asyncio).to_thread(self._probe_http_burst_sync, norm_method, path, concurrency=count, headers=headers, params=params, body=body, cookies=cookies, timeout=effective_timeout), timeout=effective_timeout + 10.0)
+            return results
         except TimeoutError:
             return [_ls_attr('_probe_error_dict', _probe_error_dict)(f'Burst probe timed out after {effective_timeout:.1f}s', duration_ms=int(effective_timeout * 1000))] * count

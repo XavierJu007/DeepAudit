@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import asdict
 from pathlib import PurePosixPath
+from typing import Any, Literal, cast
 
 from ..sandbox import SandboxProtocol
 from ._resolution import family
@@ -78,7 +79,7 @@ class CodeIntelligenceService:
         mode: str = "rg",
         *,
         max_results: int = 100,
-        **options,
+        **options: Any,
     ) -> list[SearchHit] | list[SymbolRecord]:
         if mode == "rg":
             return await self.search.rg_search(query, max_results=max_results, **options)
@@ -91,7 +92,9 @@ class CodeIntelligenceService:
     ) -> list[AstMatch]:
         return await self.search.ast_search(pattern, language, path, max_results)
 
-    def _anchor(self, path, name, line, column):
+    def _anchor(
+        self, path: str, name: str | None, line: int | None, column: int | None
+    ) -> tuple[str | None, int | None, int | None]:
         """Recover the missing half of a name/position pair for either navigation backend."""
         lines = self._source(path).split("\n")
         if line is not None and not 1 <= line <= len(lines):
@@ -117,6 +120,7 @@ class CodeIntelligenceService:
         )
         word = local.name if local else name.rsplit(".", 1)[-1]
         token = re.compile(r"(?<![\w$])" + re.escape(word) + r"(?![\w$])")
+        rows: Iterable[int]
         if line is not None:
             rows = (line,)
         elif local:
@@ -124,14 +128,16 @@ class CodeIntelligenceService:
         else:
             rows = range(1, len(lines) + 1)
         for row in rows:
-            if row <= len(lines) and (match := token.search(lines[row - 1])):
-                return name, row, match.start() + 1
+            if row <= len(lines) and (found := token.search(lines[row - 1])):
+                return name, row, found.start() + 1
         return name, None, None
 
-    def _locations(self, response, action: str, limit: int):
-        result = []
+    def _locations(
+        self, response: Any, action: str, limit: int
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        result: list[dict[str, Any]] = []
         enriched = False
-        outlines = {}
+        outlines: dict[str, list[SymbolRecord]] = {}
         for item in response if isinstance(response, list) else [response]:
             path = uri_path(item.get("targetUri") or item.get("uri", ""))
             span = item.get("targetSelectionRange") or item.get("range")
@@ -165,7 +171,9 @@ class CodeIntelligenceService:
                 break
         return enriched, result
 
-    async def _implementations(self, path, definitions, limit):
+    async def _implementations(
+        self, path: str | None, definitions: list[SymbolRecord], limit: int
+    ) -> list[dict[str, Any]]:
         if not definitions:
             return []
         target = definitions[0]
@@ -173,9 +181,15 @@ class CodeIntelligenceService:
         if target.kind in {"class", "interface", "struct"}:
             # Type headers and base lists are already in the FTS signature index.
             base = re.compile(r"\b" + re.escape(target.name) + r"\b")
+            symbols = cast(
+                list[SymbolRecord],
+                await self.code_search(
+                    target.name, "fts", language=language, max_results=max(100, limit)
+                ),
+            )
             return [
                 asdict(s)
-                for s in await self.code_search(target.name, "fts", language=language, max_results=max(100, limit))
+                for s in symbols
                 if s.kind in {"class", "struct"}
                 and s.name != target.name
                 and base.search(s.signature)
@@ -236,6 +250,7 @@ class CodeIntelligenceService:
                         }
         definitions = self.index.goto_definition(symbol_name or "", path, qualifier)
         target = definitions[0] if definitions else None
+        result: list[dict[str, Any]] | dict
         if action == "goto_definition":
             result = [asdict(s) for s in definitions[:limit]]
         elif action == "find_implementations":
@@ -243,7 +258,7 @@ class CodeIntelligenceService:
         elif action == "call_hierarchy":
             result = self.index.get_call_hierarchy(
                 target.symbol_id if target else symbol_name or "",
-                direction=direction,
+                direction=cast(Literal["incoming", "outgoing", "both"], direction),
                 depth=depth,
                 max_nodes=limit,
             )

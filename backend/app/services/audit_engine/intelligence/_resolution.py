@@ -41,7 +41,7 @@ class Resolver:
             for candidate in candidates:
                 # Reversing the path turns a component-aligned suffix search into an index range.
                 prefix = candidate[::-1]
-                rows = self.db.execute(
+                rows: list[tuple[str]] = self.db.execute(
                     "SELECT file_path FROM files WHERE reversed_path>=? AND reversed_path<? AND language IS NOT NULL LIMIT 2",
                     (prefix + "/", prefix + "0"),
                 ).fetchall()
@@ -144,7 +144,7 @@ class Resolver:
 
     def _candidates(
         self, name: str, group: str, where: str = "", params: tuple = (), default: bool = False
-    ):
+    ) -> list[sqlite3.Row]:
         condition = "is_default=1" if default else "name=?"
         keys = () if default else (name,)
         query = f"SELECT symbol_id, file_path, parent_name, kind, is_declaration FROM symbols WHERE family=? AND {condition} {where}"
@@ -164,11 +164,12 @@ class Resolver:
 
     def _import_candidates(
         self, item: sqlite3.Row, name: str, group: str, owner: str | None, default: bool
-    ):
+    ) -> list[sqlite3.Row]:
         file, package = item["resolved_file_path"], item["resolved_group"]
         if not file:
             return []
-        where, params = "AND file_path=?", (file,)
+        where = "AND file_path=?"
+        params: tuple[str, ...] = (file,)
         if package is not None:
             column = "directory" if group == "go" else "package"
             where, params = (
@@ -213,7 +214,7 @@ class Resolver:
         qualifier: str | None,
         imports: list[sqlite3.Row],
         enclosing: str | None = None,
-    ):
+    ) -> tuple[str | None, str | None, float]:
         """Return (id, file, confidence). Equally plausible callees stay unresolved."""
         parts = re.findall(r"[^\W\d]\w*", qualifier or "")
         owner = parts[-1] if parts else None

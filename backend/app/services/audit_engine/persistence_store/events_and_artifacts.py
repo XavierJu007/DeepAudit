@@ -7,10 +7,22 @@ import re
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
-from sqlalchemy import and_, delete, func, insert, literal, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    Table,
+    and_,
+    delete,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # isort: split
@@ -63,11 +75,11 @@ from .helpers import (
 )
 
 
-async def _add_checkpoint(db, task: AgentTask, record: dict) -> None:
+async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> None:
     # Both callers hold the task row lock through the journal and node updates.
     agent_id = _ps_attr('_clamp', _clamp)(record["agent_id"], 50)
     kind = _ps_attr('_clamp', _clamp)(record.get("checkpoint_type", "auto"), 30)
-    live_scope = (
+    live_scope: tuple[Any, ...] = (
         AgentCheckpoint.task_id == task.id,
         AgentCheckpoint.agent_id == agent_id,
         AgentCheckpoint.checkpoint_type.in_(_LIVE_CHECKPOINT_TYPES),
@@ -174,7 +186,9 @@ async def _add_checkpoint(db, task: AgentTask, record: dict) -> None:
     }
 
 
-def _write_slice(db, task_id, s: board_models.AuditSlice, row):
+def _write_slice(
+    db: AsyncSession, task_id: str, s: board_models.AuditSlice, row: AuditSlice | None
+) -> AuditSlice:
     slice_key = _ps_attr('_clamp', _clamp)(s.slice_id, 255) or s.slice_id[:255]
     if row is None:
         row = AuditSlice(
@@ -200,7 +214,13 @@ def _write_slice(db, task_id, s: board_models.AuditSlice, row):
     return row
 
 
-def _write_node(db, task_id, node: AgentTreeNodeRecord, row, slice_id):
+def _write_node(
+    db: AsyncSession,
+    task_id: str,
+    node: AgentTreeNodeRecord,
+    row: AgentTreeNode | None,
+    slice_id: str | None,
+) -> None:
     if row is None:
         row = AgentTreeNode(task_id=task_id, agent_id=_ps_attr('_clamp', _clamp)(node.agent_id, 50))
         db.add(row)
@@ -247,7 +267,7 @@ def _checkpoint_node(record: dict) -> AgentTreeNodeRecord:
 
 
 async def persist_runtime_event(
-    session_factory: Callable, event: RuntimeEvent, *, run_id=None
+    session_factory: Callable, event: RuntimeEvent, *, run_id: str | None = None
 ) -> None:
     """Persist durable runtime events to agent_events (skipping high-volume token deltas)."""
     if event.event_type in _LIVE_ONLY_EVENTS:
@@ -282,11 +302,11 @@ async def persist_runtime_event(
                 outcome = (event.payload or {}).get("status")
                 terminal = event.event_type in ("task_complete", "error") and outcome in _STATUS_MAP
                 statuses = (
-                    (AgentTaskStatus.RUNNING, _STATUS_MAP[outcome])
+                    (AgentTaskStatus.RUNNING, _STATUS_MAP[cast(str, outcome)])
                     if terminal
                     else (AgentTaskStatus.RUNNING,)
                 )
-                table = AgentEvent.__table__
+                table = cast(Table, AgentEvent.__table__)
                 columns = [literal(value, type_=table.c[key].type) for key, value in values.items()]
                 owned = (
                     select(*columns)
@@ -306,10 +326,12 @@ async def persist_runtime_event(
         )
 
 
-async def _sync_notes(db, task_id, notes, delta):
+async def _sync_notes(
+    db: AsyncSession, task_id: str, notes: dict[str, Any], delta: dict[str, Any] | None
+) -> None:
     """Reconcile just the touched keys. Custom rules are a list and may share a name."""
-    values = []
-    filters = []
+    values: list[tuple[str, str | None, Any, Any]] = []
+    filters: list[ColumnElement[bool]] = []
     for field, kind, fallback in (
         ("defense_primitives", "defense", "defense"),
         ("function_summaries", "function_summary", "fn"),
@@ -357,7 +379,7 @@ async def _sync_notes(db, task_id, notes, delta):
         if not filters:
             return
         query = query.where(or_(*filters))
-    existing = defaultdict(deque)
+    existing: defaultdict[tuple[str, str | None], deque[AuditBlackboardNote]] = defaultdict(deque)
     for row in await db.scalars(
         query.order_by(AuditBlackboardNote.created_at, AuditBlackboardNote.id)
     ):
@@ -378,8 +400,8 @@ async def _sync_notes(db, task_id, notes, delta):
             await db.delete(obsolete)
 
 
-def _activity_log_query(task_id: str, agent_id: str | None):
-    def recorded(key: str):
+def _activity_log_query(task_id: str, agent_id: str | None) -> Select[Any]:
+    def recorded(key: str) -> ColumnElement[Any]:
         return func.coalesce(
             func.nullif(AgentEvent.payload[key].as_string(), ""),
             func.nullif(AgentEvent.event_metadata[key].as_string(), ""),
@@ -547,7 +569,7 @@ def _partition_report_findings(
             suppressed.append(f)
             continue
         active.append(f)
-        meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        meta: dict[str, Any] = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
         dom = classify_finding_domain(
             {
                 **({"issue_domain": meta["issue_domain"]} if meta.get("issue_domain") else {}),
@@ -585,8 +607,10 @@ def build_json_report(
     )
 
     def _finding_blind_repro(f: AgentFinding) -> dict[str, Any] | None:
-        meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
-        vr = f.verification_result if isinstance(f.verification_result, dict) else {}
+        meta: dict[str, Any] = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        vr: dict[str, Any] = (
+            f.verification_result if isinstance(f.verification_result, dict) else {}
+        )
         raw = (
             meta.get("blind_repro")
             if isinstance(meta.get("blind_repro"), dict)
@@ -595,10 +619,12 @@ def build_json_report(
         return redact_blind_repro_payload(raw) if isinstance(raw, dict) else None
 
     def _finding_framework_caveat(f: AgentFinding) -> bool:
-        meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        meta: dict[str, Any] = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
         if "framework_caveat" in meta:
             return bool(meta["framework_caveat"])
-        vr = f.verification_result if isinstance(f.verification_result, dict) else {}
+        vr: dict[str, Any] = (
+            f.verification_result if isinstance(f.verification_result, dict) else {}
+        )
         if "framework_caveat" in vr:
             return bool(vr["framework_caveat"])
         return f.verification_tier == VerificationTier.TIER_B_SCRIPT
@@ -806,7 +832,7 @@ def build_markdown_report(
                 "",
             ]
         )
-        f_meta = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
+        f_meta: dict[str, Any] = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
         f_domain = _ps_attr('normalize_issue_domain', normalize_issue_domain)(f_meta.get("issue_domain"))
         if f_domain != "security":
             lines.insert(-1, f"- **{t('问题维度', 'Issue Domain')}**: `{f_domain}`")
@@ -817,7 +843,9 @@ def build_markdown_report(
                     -1,
                     f"- **{t('维度指标', 'Domain Metrics')}**: `{json.dumps(safe_metrics, ensure_ascii=False, sort_keys=True)}`",
                 )
-        f_vr = f.verification_result if isinstance(f.verification_result, dict) else {}
+        f_vr: dict[str, Any] = (
+            f.verification_result if isinstance(f.verification_result, dict) else {}
+        )
         raw_blind = (
             f_meta.get("blind_repro")
             if isinstance(f_meta.get("blind_repro"), dict)

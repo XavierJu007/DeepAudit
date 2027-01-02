@@ -7,14 +7,14 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast, overload
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import ColumnElement, Executable, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 # isort: split
 from app.core.encryption import (
@@ -68,15 +68,20 @@ def worker_identity() -> dict[str, int]:
 
 
 @asynccontextmanager
-async def worker_presence(db):
+async def worker_presence(db: AsyncSession) -> AsyncIterator[bool]:
     """A session lock lets startup distinguish live PostgreSQL workers from crashed ones."""
     if db.get_bind().dialect.name != "postgresql":
         yield True
         return
     key = _ps_attr('worker_instance_id', worker_instance_id)()
-    async with db.bind.connect() as connection:
+    async with cast(AsyncEngine, db.bind).connect() as connection:
         await connection.scalar(select(func.pg_advisory_lock(key)))
-        first = await connection.scalar(select(func.pg_try_advisory_lock(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK))))
+        first = cast(
+            bool,
+            await connection.scalar(
+                select(func.pg_try_advisory_lock(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK)))
+            ),
+        )
         await connection.scalar(select(func.pg_advisory_lock_shared(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK))))
         if first:
             await connection.scalar(select(func.pg_advisory_unlock(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK))))
@@ -135,9 +140,8 @@ def extract_domain_hotspots(task: AgentTask) -> dict[str, dict[str, Any]]:
     """Extract quality/performance hotspot summaries from repo_stats, recon_model, or summary."""
     raw_repo_stats = getattr(task, "repo_stats", None)
     repo_stats = raw_repo_stats if isinstance(raw_repo_stats, dict) else {}
-    recon_model = (
-        repo_stats.get("recon_model") if isinstance(repo_stats.get("recon_model"), dict) else {}
-    )
+    raw_recon_model = repo_stats.get("recon_model")
+    recon_model = raw_recon_model if isinstance(raw_recon_model, dict) else {}
     raw_summary = getattr(task, "attack_surface_summary", None)
     summary = raw_summary if isinstance(raw_summary, dict) else {}
     out: dict[str, dict[str, Any]] = {}
@@ -185,7 +189,9 @@ def request_task_cancel(task_id: str) -> bool:
     return ev is not None
 
 
-def _run_match(task_id, run_id, statuses):
+def _run_match(
+    task_id: str, run_id: str, statuses: Sequence[str]
+) -> tuple[Any, ...]:
     return (
         AgentTask.id == task_id,
         AgentTask.audit_plan["run_id"].as_string() == run_id,
@@ -193,7 +199,10 @@ def _run_match(task_id, run_id, statuses):
     )
 
 
-async def _lock_task_row(db, task_id, match):
+async def _lock_task_row(
+    db: AsyncSession, task_id: str, match: Sequence[Any]
+) -> AgentTask | None:
+    lock: Executable
     if db.get_bind().dialect.name == "sqlite":
         # SQLite ignores FOR UPDATE. Acquire the writer lock before reading the row.
         lock = (
@@ -209,18 +218,29 @@ async def _lock_task_row(db, task_id, match):
     return await db.get(AgentTask, task_id, populate_existing=True)
 
 
-async def locked_run_task(db, task_id, run_id, statuses=(AgentTaskStatus.RUNNING,)):
+async def locked_run_task(
+    db: AsyncSession,
+    task_id: str,
+    run_id: str,
+    statuses: Sequence[str] = (AgentTaskStatus.RUNNING,),
+) -> AgentTask | None:
     """Fence writes in the same transaction as the ownership check."""
-    return await _ps_attr('_lock_task_row', _lock_task_row)(db, task_id, _ps_attr('_run_match', _run_match)(task_id, run_id, statuses))
+    return await _ps_attr('_lock_task_row', _lock_task_row)(
+        db, task_id, _ps_attr('_run_match', _run_match)(task_id, run_id, statuses)
+    )
 
 
 class _InactiveRun(asyncio.CancelledError):
     """The database rejected this worker's write after cancellation or a new claim."""
 
 
-async def _checkpoint_task(db, task_id, run_id, status):
+async def _checkpoint_task(
+    db: AsyncSession, task_id: str, run_id: str | None, status: str
+) -> AgentTask | None:
     if run_id is None:
-        task = await _ps_attr('_lock_task_row', _lock_task_row)(db, task_id, (AgentTask.id == task_id,))
+        task = await _ps_attr('_lock_task_row', _lock_task_row)(
+            db, task_id, (AgentTask.id == task_id,)
+        )
         if task and (task.audit_plan or {}).get("run_id"):
             raise _InactiveRun
         if task and task.status == AgentTaskStatus.CANCELLED and status != "cancelled":
@@ -240,7 +260,8 @@ async def _checkpoint_task(db, task_id, run_id, status):
 def runtime_event_to_sse_dict(event: RuntimeEvent) -> dict[str, Any]:
     """Serialize a live RuntimeEvent into the exact JSON frame expected by frontend useAgentAuditState."""
     payload = dict(event.payload or {})
-    artifact = payload.get("artifact") if isinstance(payload.get("artifact"), dict) else {}
+    raw_artifact = payload.get("artifact")
+    artifact = raw_artifact if isinstance(raw_artifact, dict) else {}
     event_type = event.event_type
     message = event.message
     if event_type == "progress" and event.message in {
@@ -314,6 +335,10 @@ def _clean_pg_value(value: Any) -> Any:
     return value
 
 
+@overload
+def _clamp(value: str, limit: int) -> str: ...
+@overload
+def _clamp(value: str | None, limit: int) -> str | None: ...
 def _clamp(value: str | None, limit: int) -> str | None:
     if value is None:
         return None
@@ -641,8 +666,15 @@ async def _load_user_config_bundle(
         return {"llmConfig": llm_cfg, "otherConfig": other_cfg}
 
 
-async def _claim_run(session_factory, task_id, run_id, *, resume, scheduled):
-    eligible = AgentTask.status.in_([AgentTaskStatus.PENDING])
+async def _claim_run(
+    session_factory: Callable[[], AsyncSession],
+    task_id: str,
+    run_id: str,
+    *,
+    resume: bool,
+    scheduled: bool,
+) -> tuple[AgentTask, Any, Any, int] | None:
+    eligible: ColumnElement[bool] = AgentTask.status.in_([AgentTaskStatus.PENDING])
     if resume:
         eligible = (AgentTask.status == AgentTaskStatus.RUNNING) & AgentTask.audit_plan[
             "resume_requested"

@@ -48,8 +48,9 @@ def run(timeout: float, argv: list[str]) -> int:
     try:
         # Older kernels can use a bounded poll interval instead of a pidfd.
         with suppress(AttributeError, OSError):
-            pidfd = os.pidfd_open(child.pid)
-            poller.register(pidfd, select.POLLIN)
+            if sys.platform == "linux":
+                pidfd = os.pidfd_open(child.pid)
+                poller.register(pidfd, select.POLLIN)
         while (status := child.poll()) is None:
             remaining = deadline - time.monotonic()
             wait = remaining if pidfd is not None else min(remaining, 0.05)

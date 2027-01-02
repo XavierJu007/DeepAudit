@@ -1,6 +1,7 @@
 """Framework conventions used for repository maps and HTTP entry points."""
 
 import re
+from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 from tree_sitter import Node
@@ -11,7 +12,7 @@ from .models import ImportRecord, SymbolRecord
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "all", "any"}
 
 # Match import names, including the package prefixes used by each ecosystem.
-FRAMEWORK_IMPORTS = {
+_FRAMEWORK_IMPORT_PATTERNS = {
     "Flask": r"^flask(?:\.|$)",
     "FastAPI": r"^fastapi(?:\.|$)",
     "Django": r"^django(?:\.|$)",
@@ -30,7 +31,9 @@ FRAMEWORK_IMPORTS = {
     "Actix": r"^actix_web(?:::|$)",
     "Axum": r"^axum(?:::|$)",
 }
-FRAMEWORK_IMPORTS = {name: re.compile(pattern, re.I) for name, pattern in FRAMEWORK_IMPORTS.items()}
+FRAMEWORK_IMPORTS = {
+    name: re.compile(pattern, re.I) for name, pattern in _FRAMEWORK_IMPORT_PATTERNS.items()
+}
 NEXT_ROUTE = re.compile(r"(?:^|/)(?:app/(?:.*/)?route\.[cm]?[jt]sx?$|pages/api/.*\.[jt]sx?$)")
 ANNOTATED_ROUTE = re.compile(
     r"(?:[@.#\[\s]|^)(?:route|(?:api_)?(?:get|post|put|patch|delete|head|options)|"
@@ -154,11 +157,11 @@ def registration(
     return None
 
 
-def handler_targets(args: list[Node], language: str):
+def handler_targets(args: list[Node], language: str) -> Iterator[tuple[str, str | None, int]]:
     """Function references passed to a router are logical calls from that endpoint."""
     for arg in args:
-        if arg.type in {"argument", "value_argument"} and first(arg):
-            arg = first(arg)
+        if arg.type in {"argument", "value_argument"} and (inner := first(arg)):
+            arg = inner
         if language == "rust" and arg.type == "call_expression":
             nested = arg.child_by_field_name("arguments")
             if nested and text(arg.child_by_field_name("function")).lower() in HTTP_METHODS:
@@ -178,7 +181,7 @@ def handler_targets(args: list[Node], language: str):
                 yield name, owner, arg.start_point.row + 1
 
 
-RISK_TERMS = {
+_RISK_TERM_PATTERNS = {
     "controller": r"controller",
     "handler": r"handler",
     "auth": r"auth|jwt|bearer|permission|session",
@@ -191,7 +194,7 @@ RISK_TERMS = {
     "parser": r"pars(?:e|er|ing)",
     "network": r"http|socket|webhook|fetch\(|requests\.",
 }
-RISK_TERMS = {name: re.compile(pattern, re.I) for name, pattern in RISK_TERMS.items()}
+RISK_TERMS = {name: re.compile(pattern, re.I) for name, pattern in _RISK_TERM_PATTERNS.items()}
 VUE_HTML_SINK = re.compile(
     r"(?<![\w:-])v-html\s*=|\b(?:innerHTML|dangerouslySetInnerHTML)\b|\bdocument\s*\.\s*write\s*\("
 )

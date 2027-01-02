@@ -56,10 +56,10 @@ from typing import Any as Any
 from typing import Self as Self
 from xml.sax.saxutils import escape as xml_escape
 
-import docker as docker
-from docker.errors import DockerException as DockerException
+import docker as docker  # type: ignore[import-untyped]
+from docker.errors import DockerException as DockerException  # type: ignore[import-untyped]
 from docker.errors import NotFound as NotFound
-from docker.types import Mount as Mount
+from docker.types import Mount as Mount  # type: ignore[import-untyped]
 from docker.types import Ulimit as Ulimit
 from pydantic import BaseModel as BaseModel
 from pydantic import Field as Field

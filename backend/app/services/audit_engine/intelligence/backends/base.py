@@ -6,7 +6,7 @@ import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import Literal, cast
 from weakref import WeakValueDictionary
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -64,7 +64,7 @@ class TaintBackendResult(BaseModel):
         first, last = steps[0], steps[-1]
         self.flows.append(
             TaintFlowPath(
-                backend=self.backend,
+                backend=cast(BackendName, self.backend),
                 rule_id=signal.rule_id,
                 cwe_id=signal.cwe_id,
                 severity=signal.severity,

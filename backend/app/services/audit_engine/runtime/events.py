@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 EventType = Literal[
     "agent_start", "agent_complete", "agent_error", "thinking", "thinking_delta", "reasoning_delta",
     "tool_batch_start", "tool_call", "tool_result", "artifact_submitted", "note_recorded",
-    "slice_update", "progress", "warning", "error",
+    "slice_update", "progress", "warning", "error", "task_complete",
 ]
 
 

@@ -2,8 +2,10 @@
 
 import asyncio
 import re
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from enum import StrEnum
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -122,12 +124,12 @@ def is_context_poisoning_error(error: BaseException | str | None) -> bool:
 
 
 class TokenTotals(BaseModel):
-    prompt_tokens: int = Field(0, ge=0)
-    cached_tokens: int = Field(0, ge=0)
-    completion_tokens: int = Field(0, ge=0)
-    reasoning_tokens: int = Field(0, ge=0)
-    total_tokens: int = Field(0, ge=0)
-    cost_usd: float = Field(0.0, ge=0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0)
 
     def add(self, usage: "TokenTotals") -> None:
         self.prompt_tokens += usage.prompt_tokens
@@ -254,7 +256,7 @@ class LLMGateway:
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
-    ):
+    ) -> AsyncGenerator[dict[str, Any], None]:
         self._check_cancelled()
         if self.fatal_error is not None:
             raise self.fatal_error
@@ -278,7 +280,7 @@ class LLMGateway:
         try:
             self._check_cancelled()
             dispatched = True
-            extra = {}
+            extra: dict[str, Any] = {}
             if tool_choice is not None:
                 extra["tool_choice"] = tool_choice
             if reasoning_effort is not None:

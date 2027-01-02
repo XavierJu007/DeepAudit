@@ -8,9 +8,10 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 from hashlib import sha256
+from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
-from defusedxml import ElementTree
+from defusedxml import ElementTree  # type: ignore[import-untyped]
 
 from app.utils.redaction import redact_secrets
 
@@ -43,11 +44,11 @@ BUCKET_LINES = 5
 SOURCES_MARKER = "\nSources: "
 
 
-def _json(report):
+def _json(report: Any) -> Any:
     return json.loads(report) if isinstance(report, (str, bytes)) else report
 
 
-def _level(value) -> str:
+def _level(value: object) -> str:
     text = str(value or "").casefold()
     if text in LEVELS:
         return text
@@ -64,7 +65,7 @@ def _level(value) -> str:
     return "low" if score > 0 else "info"
 
 
-def _cwe(value, rule: str) -> str | None:
+def _cwe(value: Any, rule: str) -> str | None:
     if isinstance(value, dict):
         value = value.get("id", value.get("cwe"))
     if isinstance(value, list):
@@ -94,7 +95,15 @@ def _cluster(path: str, line: int, family: str) -> str:
 
 
 def make_signal(
-    tool, rule, path, start, end, message, severity, cwe=None, snippet=""
+    tool: str,
+    rule: object,
+    path: str,
+    start: Any,
+    end: Any,
+    message: Any,
+    severity: object,
+    cwe: Any = None,
+    snippet: object = "",
 ) -> SastSignal:
     from ..vuln_db.iac_secrets import redact_secret_text
 
@@ -123,7 +132,7 @@ def make_signal(
     )
 
 
-def normalize_semgrep(report) -> list[SastSignal]:
+def normalize_semgrep(report: Any) -> list[SastSignal]:
     signals = []
     for item in _json(report)["results"]:
         extra = item.get("extra", {})
@@ -143,7 +152,7 @@ def normalize_semgrep(report) -> list[SastSignal]:
     return signals
 
 
-def normalize_bandit(report) -> list[SastSignal]:
+def normalize_bandit(report: Any) -> list[SastSignal]:
     signals = []
     for item in _json(report)["results"]:
         span = item.get("line_range") or [item["line_number"]]
@@ -163,7 +172,7 @@ def normalize_bandit(report) -> list[SastSignal]:
     return signals
 
 
-def normalize_gitleaks(report) -> list[SastSignal]:
+def normalize_gitleaks(report: Any) -> list[SastSignal]:
     # Secret and Match can both contain the credential. Neither belongs on the blackboard.
     return [
         make_signal(
@@ -180,7 +189,7 @@ def normalize_gitleaks(report) -> list[SastSignal]:
     ]
 
 
-def normalize_osv(report) -> list[SastSignal]:
+def normalize_osv(report: Any) -> list[SastSignal]:
     signals = []
     for result in _json(report)["results"] or ():
         path = result["source"]["path"]
@@ -207,7 +216,7 @@ def normalize_osv(report) -> list[SastSignal]:
     return signals
 
 
-def normalize_gosec(report) -> list[SastSignal]:
+def normalize_gosec(report: Any) -> list[SastSignal]:
     signals = []
     for item in _json(report)["Issues"] or ():
         span = str(item.get("line", "1")).split("-")
@@ -227,7 +236,7 @@ def normalize_gosec(report) -> list[SastSignal]:
     return signals
 
 
-def normalize_cppcheck(report) -> list[SastSignal]:
+def normalize_cppcheck(report: Any) -> list[SastSignal]:
     signals = []
     for error in ElementTree.fromstring(report).iterfind("./errors/error"):
         location = error.find("location")
@@ -247,7 +256,7 @@ def normalize_cppcheck(report) -> list[SastSignal]:
     return signals
 
 
-def normalize_phpstan(report) -> list[SastSignal]:
+def normalize_phpstan(report: Any) -> list[SastSignal]:
     return [
         make_signal(
             "phpstan",
@@ -263,7 +272,7 @@ def normalize_phpstan(report) -> list[SastSignal]:
     ]
 
 
-def _sarif_path(artifact, run):
+def _sarif_path(artifact: dict[str, Any], run: dict[str, Any]) -> str:
     if "index" in artifact:
         entry = run["artifacts"][artifact["index"]].get("location", {})
         artifact = {**entry, **artifact}
@@ -279,7 +288,7 @@ def _sarif_path(artifact, run):
     return uri if uri.startswith("file:") else unquote(uri)
 
 
-def normalize_sarif(report) -> list[SastSignal]:
+def normalize_sarif(report: Any) -> list[SastSignal]:
     signals = []
     for run in _json(report)["runs"]:
         driver = run["tool"]["driver"]
@@ -348,7 +357,7 @@ _NORMALIZERS = {
 }
 
 
-def normalize_report(tool_name: str, report) -> list[SastSignal]:
+def normalize_report(tool_name: str, report: Any) -> list[SastSignal]:
     return _NORMALIZERS[tool_name](report)
 
 
@@ -382,13 +391,13 @@ def _merge(group: list[SastSignal]) -> SastSignal:
 
 def deduplicate_signals(signals: Iterable[SastSignal]) -> list[SastSignal]:
     """Merge a line bucket and any overlapping spans crossing its boundary."""
-    families = defaultdict(list)
+    families: defaultdict[tuple[str, bool, str], list[SastSignal]] = defaultdict(list)
     for item in signals:
         family = item.signal_id if item.tool_name == "osv-scanner" else item.cwe_id or item.rule_id.casefold()
         families[(item.file_path, item.tool_name == "osv-scanner", family)].append(item)
     result = []
     for items in families.values():
-        group = []
+        group: list[SastSignal] = []
         last_end = 0
         for item in sorted(items, key=lambda s: (s.line_start, s.line_end, s.signal_id)):
             if group and group[-1].cluster_key != item.cluster_key and item.line_start > last_end:

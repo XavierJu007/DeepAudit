@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import docker.errors
-import requests.exceptions
+import docker.errors  # type: ignore[import-untyped]
+import requests.exceptions  # type: ignore[import-untyped]
 
 from app.services.patch_verification_service import (
     _BENIGN_DIFF_METADATA,
@@ -251,7 +251,8 @@ def _read_target_file_lines(copy_root: Path, rel_path: str) -> list[str]:
 
 
 def _normalize_space_change(line: str) -> str:
-    return _pv_attr('re', re).sub('[ \\t]+', ' ', line.rstrip('\r'))
+    normalized: str = _pv_attr('re', re).sub('[ \\t]+', ' ', line.rstrip('\r'))
+    return normalized
 
 
 def _anchor_hunk_lines(orig_lines: Sequence[str], old_lines: Sequence[str], *, search_floor: int, hint_old_start: int | None, ignore_space_change: bool=False) -> int:

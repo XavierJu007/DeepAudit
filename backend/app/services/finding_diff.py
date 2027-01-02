@@ -105,7 +105,7 @@ def _extract_metadata_field(item: Any, key: str) -> Any:
     return None
 
 
-def compute_finding_fingerprint(item: Mapping[str, Any]) -> str:
+def compute_finding_fingerprint(item: Any) -> str:
     """Compute a line-shift-stable SHA-256 fingerprint (32 hex chars)."""
     rel_path = normalize_rel_path(get_field(item, "file_path")).lower()
     raw_category = (
