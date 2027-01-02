@@ -7,10 +7,10 @@ import json
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import TypedDict
 
-from sqlalchemy import and_, func, or_, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
 
 from app.core.config import settings
 from app.core.permissions import SYSTEM_ROLES, resolve_system_role
@@ -28,6 +28,41 @@ LEGACY_DEMO_EMAIL = "demo@example.com"
 LEGACY_DEMO_PASSWORD = "demo123"
 
 
+class _DemoProjectData(TypedDict):
+    name: str
+    description: str
+    source_type: str
+    repository_url: str | None
+    repository_type: str
+    default_branch: str
+    programming_languages: str
+
+
+class _DemoTaskData(TypedDict):
+    project_idx: int
+    status: str
+    days_ago: int
+    files: int
+    lines: int
+    issues: int
+    score: float
+
+
+class _DemoIssueTemplate(TypedDict):
+    type: str
+    severity: str
+    title: str
+    file: str
+    line: int
+
+
+class _DemoAnalysisData(TypedDict):
+    lang: str
+    issues: int
+    score: float
+    days_ago: int
+
+
 async def create_demo_data(db: AsyncSession, user: User) -> None:
     """
     为演示用户创建演示数据，用于仪表盘展示
@@ -43,7 +78,7 @@ async def create_demo_data(db: AsyncSession, user: User) -> None:
     now = datetime.now(UTC)
 
     # ==================== 创建演示项目 ====================
-    projects_data = [
+    projects_data: list[_DemoProjectData] = [
         {
             "name": "电商平台后端",
             "description": "基于 Spring Boot 的电商平台后端服务，包含用户管理、商品管理、订单处理等模块",
@@ -100,7 +135,7 @@ async def create_demo_data(db: AsyncSession, user: User) -> None:
         },
     ]
 
-    projects = []
+    projects: list[Project] = []
     for i, pdata in enumerate(projects_data):
         project = Project(
             owner_id=user.id, is_active=True, created_at=now - timedelta(days=30 - i * 5), **pdata
@@ -112,7 +147,7 @@ async def create_demo_data(db: AsyncSession, user: User) -> None:
     logger.info(f"✓ 创建了 {len(projects)} 个演示项目")
 
     # ==================== 创建审计任务和问题 ====================
-    tasks_data = [
+    tasks_data: list[_DemoTaskData] = [
         # 项目1: 电商平台后端
         {
             "project_idx": 0,
@@ -256,7 +291,7 @@ async def create_demo_data(db: AsyncSession, user: User) -> None:
         },
     ]
 
-    tasks = []
+    tasks: list[AuditTask] = []
     for tdata in tasks_data:
         task_time = now - timedelta(days=tdata["days_ago"])
         task = AuditTask(
@@ -283,7 +318,7 @@ async def create_demo_data(db: AsyncSession, user: User) -> None:
     logger.info(f"✓ 创建了 {len(tasks)} 个审计任务")
 
     # ==================== 创建审计问题 ====================
-    issue_templates = [
+    issue_templates: list[_DemoIssueTemplate] = [
         {
             "type": "security",
             "severity": "critical",
@@ -401,7 +436,7 @@ async def create_demo_data(db: AsyncSession, user: User) -> None:
     logger.info(f"✓ 创建了 {issue_count} 个审计问题")
 
     # ==================== 创建即时分析记录 ====================
-    analyses_data = [
+    analyses_data: list[_DemoAnalysisData] = [
         {"lang": "Python", "issues": 3, "score": 75.5, "days_ago": 10},
         {"lang": "JavaScript", "issues": 5, "score": 68.2, "days_ago": 8},
         {"lang": "Java", "issues": 2, "score": 82.1, "days_ago": 6},

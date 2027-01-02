@@ -1,8 +1,12 @@
 """ORM models for ShadowLens v31.0 incremental repository indexes and audit regression diffs."""
 
-import uuid
+from __future__ import annotations
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
 from app.db.base import Base
@@ -20,18 +24,30 @@ class RepoIndexSnapshot(Base):
         ),
     )
 
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
-    repo_fingerprint = Column(String(128), nullable=False)
-    tree_sha256 = Column(String(64), nullable=False)
-    index_db_path = Column(Text, nullable=False)
-    file_count = Column(Integer, nullable=False, default=0, server_default="0")
-    symbol_count = Column(Integer, nullable=False, default=0, server_default="0")
-    call_edge_count = Column(Integer, nullable=False, default=0, server_default="0")
-    language_counts_json = Column(Text, nullable=False, default="{}", server_default="{}")
-    last_indexed_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-    updated_at = Column(
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    repo_fingerprint: Mapped[str] = mapped_column(String(128), nullable=False)
+    tree_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    index_db_path: Mapped[str] = mapped_column(Text, nullable=False)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    symbol_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    call_edge_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    language_counts_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    last_indexed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
@@ -50,18 +66,32 @@ class AuditRegressionSnapshot(Base):
         Index("ix_audit_regression_snapshots_project_created", "project_id", "created_at"),
     )
 
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
-    base_task_id = Column(String, nullable=False)
-    target_task_id = Column(String, nullable=False)
-    new_count = Column(Integer, nullable=False, default=0, server_default="0")
-    fixed_count = Column(Integer, nullable=False, default=0, server_default="0")
-    persisted_count = Column(Integer, nullable=False, default=0, server_default="0")
-    reopened_count = Column(Integer, nullable=False, default=0, server_default="0")
-    verified_patch_count = Column(Integer, nullable=False, default=0, server_default="0")
-    summary_json = Column(Text, nullable=False, default="{}", server_default="{}")
-    diff_payload_json = Column(Text, nullable=False, default="{}", server_default="{}")
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    base_task_id: Mapped[str] = mapped_column(String, nullable=False)
+    target_task_id: Mapped[str] = mapped_column(String, nullable=False)
+    new_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    fixed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    persisted_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    reopened_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    verified_patch_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    summary_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    diff_payload_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
     def __repr__(self) -> str:
         return f"<AuditRegressionSnapshot {self.project_id} {self.base_task_id}->{self.target_task_id}>"

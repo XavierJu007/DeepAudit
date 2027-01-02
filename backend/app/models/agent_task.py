@@ -3,13 +3,15 @@ Agent 审计任务模型
 支持 AI Agent 自主漏洞挖掘和验证
 """
 
+from __future__ import annotations
+
 import uuid
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     JSON,
     Boolean,
-    Column,
     DateTime,
     Float,
     ForeignKey,
@@ -19,13 +21,13 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
 from app.db.base import Base
 
 if TYPE_CHECKING:
-    pass
+    from app.models.project import Project
 
 
 class AgentTaskStatus:
@@ -95,129 +97,185 @@ class AgentTask(Base):
 
     __tablename__ = "agent_tasks"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    project_id = Column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
 
     # 任务基本信息
-    name = Column(String(255), nullable=True)
-    description = Column(Text, nullable=True)
-    task_type = Column(String(50), default="agent_audit")
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    task_type: Mapped[str] = mapped_column(String(50), default="agent_audit", nullable=True)
 
     # 任务配置
-    audit_scope = Column(JSON, nullable=True)  # 审计范围配置
-    target_vulnerabilities = Column(JSON, nullable=True)  # 目标漏洞类型
-    verification_level = Column(
-        String(50), default="sandbox"
+    audit_scope: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )  # 审计范围配置
+    target_vulnerabilities: Mapped[list[str] | None] = mapped_column(
+        JSON, nullable=True
+    )  # 目标漏洞类型
+    verification_level: Mapped[str] = mapped_column(
+        String(50), default="sandbox", nullable=True
     )  # analysis_only, sandbox, generate_poc
 
     # 分支信息（仓库项目）
-    branch_name = Column(String(255), nullable=True)
-    commit_sha = Column(String(64), nullable=True)
-    diff_base = Column(String(255), nullable=True)
-    provenance = Column(JSON, nullable=True)
+    branch_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    diff_base: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    provenance: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # 排除模式
-    exclude_patterns = Column(JSON, nullable=True)
+    exclude_patterns: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     # 文件范围
-    target_files = Column(JSON, nullable=True)  # 指定扫描的文件列表
+    target_files: Mapped[list[str] | None] = mapped_column(
+        JSON, nullable=True
+    )  # 指定扫描的文件列表
 
     # LLM 配置
-    llm_config = Column(JSON, nullable=True)  # LLM 配置
+    llm_config: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)  # LLM 配置
 
     # Agent 配置
-    agent_config = Column(JSON, nullable=True)  # Agent 特定配置
-    max_iterations = Column(Integer, default=50)  # 最大迭代次数
-    token_budget = Column(Integer, default=None, nullable=True)  # Token 预算（空或0表示不限）
-    max_cost_usd = Column(Float, nullable=True)
-    timeout_seconds = Column(Integer, default=None, nullable=True)  # 超时时间（秒，空或0表示不限）
+    agent_config: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )  # Agent 特定配置
+    max_iterations: Mapped[int] = mapped_column(
+        Integer, default=50, nullable=True
+    )  # 最大迭代次数
+    token_budget: Mapped[int | None] = mapped_column(
+        Integer, default=None, nullable=True
+    )  # Token 预算（空或0表示不限）
+    max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    timeout_seconds: Mapped[int | None] = mapped_column(
+        Integer, default=None, nullable=True
+    )  # 超时时间（秒，空或0表示不限）
 
-    engine_version = Column(
+    engine_version: Mapped[str] = mapped_column(
         String(16), nullable=False, default="v2", server_default="v1", index=True
     )
-    engine_mode = Column(
+    engine_mode: Mapped[str] = mapped_column(
         String(32), nullable=False, default=EngineMode.STANDARD, server_default="standard"
     )
-    audit_profile = Column(
+    audit_profile: Mapped[str] = mapped_column(
         String(32), nullable=False, default=AuditProfile.STANDARD, server_default="standard"
     )
-    max_concurrency = Column(Integer, nullable=False, default=2, server_default="2")
-    repo_stats = Column(JSON, nullable=True)
-    attack_surface_summary = Column(JSON, nullable=True)
+    max_concurrency: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2, server_default="2"
+    )
+    repo_stats: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    attack_surface_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # 状态
-    status = Column(String(20), default=AgentTaskStatus.PENDING)
-    current_phase = Column(String(50), nullable=True)
-    current_step = Column(String(255), nullable=True)  # 当前执行步骤描述
-    error_message = Column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(20), default=AgentTaskStatus.PENDING, nullable=True
+    )
+    current_phase: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    current_step: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )  # 当前执行步骤描述
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 进度统计
-    total_files = Column(Integer, default=0)
-    indexed_files = Column(Integer, default=0)
-    analyzed_files = Column(Integer, default=0)  # 实际扫描过的文件数
-    files_with_findings = Column(Integer, default=0)  # 有漏洞发现的文件数
-    total_chunks = Column(Integer, default=0)  # 代码块总数
-    slices_total = Column(Integer, default=0, server_default="0")
-    slices_completed = Column(Integer, default=0, server_default="0")
-    signals_total = Column(Integer, default=0, server_default="0")
-    signals_triaged = Column(Integer, default=0, server_default="0")
+    total_files: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    indexed_files: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    analyzed_files: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=True
+    )  # 实际扫描过的文件数
+    files_with_findings: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=True
+    )  # 有漏洞发现的文件数
+    total_chunks: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 代码块总数
+    slices_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
+    slices_completed: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
+    signals_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
+    signals_triaged: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
 
     # Agent 统计
-    total_iterations = Column(Integer, default=0)  # Agent 迭代次数
-    tool_calls_count = Column(Integer, default=0)  # 工具调用次数
-    tokens_used = Column(Integer, default=0)  # 已使用 Token 数
-    tokens_prompt = Column(Integer, default=0, server_default="0")
-    tokens_completion = Column(Integer, default=0, server_default="0")
-    tokens_cached = Column(Integer, default=0, server_default="0")
-    estimated_cost_usd = Column(Float, nullable=True)
+    total_iterations: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=True
+    )  # Agent 迭代次数
+    tool_calls_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 工具调用次数
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 已使用 Token 数
+    tokens_prompt: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
+    tokens_completion: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
+    tokens_cached: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
+    estimated_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # 发现统计
-    findings_count = Column(Integer, default=0)  # 发现总数
-    verified_count = Column(Integer, default=0)  # 已验证数
-    false_positive_count = Column(Integer, default=0)  # 误报数
-    findings_rejected_fp = Column(Integer, default=0, server_default="0")
+    findings_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 发现总数
+    verified_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 已验证数
+    false_positive_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 误报数
+    findings_rejected_fp: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=True
+    )
 
     # 严重程度统计
-    critical_count = Column(Integer, default=0)
-    high_count = Column(Integer, default=0)
-    medium_count = Column(Integer, default=0)
-    low_count = Column(Integer, default=0)
+    critical_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    high_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    medium_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    low_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
 
     # 质量评分
-    quality_score = Column(Float, default=0.0)
-    security_score = Column(Float, default=0.0)
+    quality_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=True)
+    security_score: Mapped[float | None] = mapped_column(Float, default=0.0, nullable=True)
 
     # 审计计划
-    audit_plan = Column(JSON, nullable=True)  # Agent 生成的审计计划
+    audit_plan: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )  # Agent 生成的审计计划
 
     # 时间戳
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
-    started_at = Column(DateTime(timezone=True), nullable=True)
-    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), onupdate=func.now(), nullable=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # 创建者
-    created_by = Column(String(36), ForeignKey("users.id"), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
 
     # 关联关系
-    project = relationship("Project", back_populates="agent_tasks")
-    events = relationship(
+    project: Mapped[Project] = relationship("Project", back_populates="agent_tasks")
+    events: Mapped[list[AgentEvent]] = relationship(
         "AgentEvent",
         back_populates="task",
         cascade="all, delete-orphan",
         order_by="AgentEvent.created_at",
     )
-    findings = relationship("AgentFinding", back_populates="task", cascade="all, delete-orphan")
-    slices = relationship("AuditSlice", back_populates="task", cascade="all, delete-orphan")
-    sast_signals = relationship(
+    findings: Mapped[list[AgentFinding]] = relationship(
+        "AgentFinding", back_populates="task", cascade="all, delete-orphan"
+    )
+    slices: Mapped[list[AuditSlice]] = relationship(
+        "AuditSlice", back_populates="task", cascade="all, delete-orphan"
+    )
+    sast_signals: Mapped[list[AuditSastSignal]] = relationship(
         "AuditSastSignal", back_populates="task", cascade="all, delete-orphan"
     )
-    blackboard_notes = relationship(
+    blackboard_notes: Mapped[list[AuditBlackboardNote]] = relationship(
         "AuditBlackboardNote", back_populates="task", cascade="all, delete-orphan"
     )
-    tree_nodes = relationship("AgentTreeNode", back_populates="task", cascade="all, delete-orphan")
+    tree_nodes: Mapped[list[AgentTreeNode]] = relationship(
+        "AgentTreeNode", back_populates="task", cascade="all, delete-orphan"
+    )
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<AgentTask {self.id} - {self.status}>"
 
     @property
@@ -246,7 +304,7 @@ class AgentTask(Base):
             AgentTaskPhase.REPORTING: (95, 100),
         }
         phase = self.current_phase
-        if phase not in phase_ranges:
+        if phase is None or phase not in phase_ranges:
             # Stage-less v1 tasks historically reported 99% until completion.
             return 0.0 if self.engine_version == "v2" else 99.0
 
@@ -319,48 +377,52 @@ class AgentEvent(Base):
     __tablename__ = "agent_events"
     __table_args__ = (Index("ix_agent_events_task_id_sequence", "task_id", "sequence"),)
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
 
     # 事件信息
-    event_type = Column(String(50), nullable=False, index=True)
-    phase = Column(String(50), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    phase: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # 事件内容
-    message = Column(Text, nullable=True)
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 工具调用相关
-    tool_name = Column(String(100), nullable=True)
-    tool_input = Column(JSON, nullable=True)
-    tool_output = Column(JSON, nullable=True)
-    tool_duration_ms = Column(Integer, nullable=True)  # 工具执行时长（毫秒）
+    tool_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    tool_input: Mapped[Any] = mapped_column(JSON, nullable=True)
+    tool_output: Mapped[Any] = mapped_column(JSON, nullable=True)
+    tool_duration_ms: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )  # 工具执行时长（毫秒）
 
     # 关联的发现
-    finding_id = Column(String(36), nullable=True)
+    finding_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     # Token 消耗
-    tokens_used = Column(Integer, default=0)
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
 
     # 元数据
-    event_metadata = Column(JSON, nullable=True)
-    agent_id = Column(String(64), nullable=True, index=True)
-    payload = Column(JSON, nullable=True)
+    event_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # 序号（用于排序）
-    sequence = Column(Integer, default=0, index=True)
+    sequence: Mapped[int] = mapped_column(Integer, default=0, index=True, nullable=True)
 
     # 时间戳
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True, nullable=True
+    )
 
     # 关联关系
-    task = relationship("AgentTask", back_populates="events")
+    task: Mapped[AgentTask] = relationship("AgentTask", back_populates="events")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<AgentEvent {self.event_type} - {self.message[:50] if self.message else ''}>"
 
-    def to_sse_dict(self) -> dict:
+    def to_sse_dict(self) -> dict[str, Any]:
         """转换为 SSE 事件格式"""
         return {
             "id": self.id,
@@ -436,63 +498,65 @@ class AgentFinding(Base):
 
     __tablename__ = "agent_findings"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
 
     # 漏洞基本信息
-    vulnerability_type = Column(String(100), nullable=False, index=True)
-    severity = Column(String(20), nullable=False, index=True)
-    title = Column(String(500), nullable=False)
-    description = Column(Text, nullable=True)
+    vulnerability_type: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(500), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 位置信息
-    file_path = Column(String(500), nullable=True, index=True)
-    line_start = Column(Integer, nullable=True)
-    line_end = Column(Integer, nullable=True)
-    column_start = Column(Integer, nullable=True)
-    column_end = Column(Integer, nullable=True)
-    function_name = Column(String(255), nullable=True)
-    class_name = Column(String(255), nullable=True)
+    file_path: Mapped[str | None] = mapped_column(String(500), nullable=True, index=True)
+    line_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    line_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    column_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    column_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    function_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    class_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     # 代码片段
-    code_snippet = Column(Text, nullable=True)
-    code_context = Column(Text, nullable=True)  # 更多上下文
+    code_snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
+    code_context: Mapped[str | None] = mapped_column(Text, nullable=True)  # 更多上下文
 
     # 数据流信息
-    source = Column(Text, nullable=True)  # 污点源
-    sink = Column(Text, nullable=True)  # 危险函数
-    dataflow_path = Column(JSON, nullable=True)  # 数据流路径
+    source: Mapped[str | None] = mapped_column(Text, nullable=True)  # 污点源
+    sink: Mapped[str | None] = mapped_column(Text, nullable=True)  # 危险函数
+    dataflow_path: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)  # 数据流路径
 
     # 验证信息
-    status = Column(String(30), default=FindingStatus.NEW, index=True)
-    is_verified = Column(Boolean, default=False)
-    verification_method = Column(Text, nullable=True)
-    verification_result = Column(JSON, nullable=True)
-    verified_at = Column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(30), default=FindingStatus.NEW, index=True, nullable=True
+    )
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)
+    verification_method: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_result: Mapped[Any] = mapped_column(JSON, nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    cwe_id = Column(String(32), nullable=True, index=True)
-    original_severity = Column(String(20), nullable=True)
-    evidence_chain = Column(JSON, nullable=True)
-    hard_gate_passed = Column(Boolean, nullable=True)
-    critic_verdict = Column(String(32), nullable=True, index=True)
-    critic_confidence = Column(Float, nullable=True)
-    critic_reasoning = Column(Text, nullable=True)
-    counter_evidence = Column(JSON, nullable=True)
-    attack_preconditions = Column(Text, nullable=True)
-    verification_tier = Column(
+    cwe_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    original_severity: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    evidence_chain: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    hard_gate_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    critic_verdict: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    critic_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    critic_reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    counter_evidence: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    attack_preconditions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_tier: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
         default=VerificationTier.UNVERIFIED,
         server_default="unverified",
         index=True,
     )
-    poc_output = Column(Text, nullable=True)
-    slice_id = Column(
+    poc_output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    slice_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("audit_slices.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    signal_id = Column(
+    signal_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("audit_sast_signals.id", ondelete="SET NULL"),
         nullable=True,
@@ -500,52 +564,60 @@ class AgentFinding(Base):
     )
 
     # PoC
-    has_poc = Column(Boolean, default=False)
-    poc_code = Column(Text, nullable=True)
-    poc_description = Column(Text, nullable=True)
-    poc_steps = Column(JSON, nullable=True)  # 复现步骤
+    has_poc: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)
+    poc_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    poc_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    poc_steps: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)  # 复现步骤
 
     # 修复建议
-    suggestion = Column(Text, nullable=True)
-    fix_code = Column(Text, nullable=True)
-    fix_description = Column(Text, nullable=True)
-    references = Column(JSON, nullable=True)  # 参考链接 CWE, OWASP 等
+    suggestion: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fix_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fix_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    references: Mapped[list[Any] | None] = mapped_column(
+        JSON, nullable=True
+    )  # 参考链接 CWE, OWASP 等
 
     # AI 解释
-    ai_explanation = Column(Text, nullable=True)
-    ai_confidence = Column(Float, nullable=True)  # AI 置信度 0-1
+    ai_explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)  # AI 置信度 0-1
 
     # XAI (可解释AI)
-    xai_what = Column(Text, nullable=True)
-    xai_why = Column(Text, nullable=True)
-    xai_how = Column(Text, nullable=True)
-    xai_impact = Column(Text, nullable=True)
+    xai_what: Mapped[str | None] = mapped_column(Text, nullable=True)
+    xai_why: Mapped[str | None] = mapped_column(Text, nullable=True)
+    xai_how: Mapped[str | None] = mapped_column(Text, nullable=True)
+    xai_impact: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 关联规则
-    matched_rule_code = Column(String(100), nullable=True)
-    matched_pattern = Column(Text, nullable=True)
+    matched_rule_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    matched_pattern: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # CVSS 评分（可选）
-    cvss_score = Column(Float, nullable=True)
-    cvss_vector = Column(String(100), nullable=True)
+    cvss_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cvss_vector: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     # 元数据
-    finding_metadata = Column(JSON, nullable=True)
-    tags = Column(JSON, nullable=True)
+    finding_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    tags: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     # 去重标识
-    fingerprint = Column(String(64), nullable=True, index=True)  # 用于去重的指纹
+    fingerprint: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )  # 用于去重的指纹
 
     # 时间戳
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), onupdate=func.now(), nullable=True
+    )
 
     # 关联关系
-    task = relationship("AgentTask", back_populates="findings")
-    slice = relationship("AuditSlice")
-    signal = relationship("AuditSastSignal")
+    task: Mapped[AgentTask] = relationship("AgentTask", back_populates="findings")
+    slice: Mapped[AuditSlice | None] = relationship("AuditSlice")
+    signal: Mapped[AuditSastSignal | None] = relationship("AuditSastSignal")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<AgentFinding {self.vulnerability_type} - {self.severity} - {self.file_path}>"
 
     def generate_fingerprint(self) -> str:
@@ -562,7 +634,7 @@ class AgentFinding(Base):
         content = "|".join(components)
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """转换为字典"""
         return {
             "id": self.id,
@@ -612,43 +684,47 @@ class AgentCheckpoint(Base):
 
     __tablename__ = "agent_checkpoints"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
 
     # Agent 信息
-    agent_id = Column(String(50), nullable=False, index=True)
-    agent_name = Column(String(255), nullable=False)
-    agent_type = Column(String(50), nullable=False)
-    parent_agent_id = Column(String(50), nullable=True)
+    agent_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    agent_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    agent_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    parent_agent_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # 状态数据（JSON 序列化的 AgentState）
-    state_data = Column(Text, nullable=False)
+    state_data: Mapped[str] = mapped_column(Text, nullable=False)
 
     # 执行状态
-    iteration = Column(Integer, default=0)
-    status = Column(String(30), nullable=False)
+    iteration: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
 
     # 统计信息
-    total_tokens = Column(Integer, default=0)
-    tool_calls = Column(Integer, default=0)
-    findings_count = Column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    tool_calls: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    findings_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
 
     # 检查点类型
-    checkpoint_type = Column(String(30), default="auto")  # auto, manual, error, final
-    checkpoint_name = Column(String(255), nullable=True)
+    checkpoint_type: Mapped[str] = mapped_column(
+        String(30), default="auto", nullable=True
+    )  # auto, manual, error, final
+    checkpoint_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     # 元数据
-    checkpoint_metadata = Column(JSON, nullable=True)
+    checkpoint_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # 时间戳
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True, nullable=True
+    )
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<AgentCheckpoint {self.agent_id} - iter {self.iteration}>"
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """转换为字典"""
         return {
             "id": self.id,
@@ -683,54 +759,56 @@ class AgentTreeNode(Base):
         UniqueConstraint("task_id", "agent_id", name="uq_agent_tree_nodes_task_agent"),
     )
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
 
     # Agent 信息
-    agent_id = Column(String(50), nullable=False, index=True)
-    agent_name = Column(String(255), nullable=False)
-    agent_type = Column(String(50), nullable=False)
-    role = Column(String(50), nullable=True)
-    slice_id = Column(
+    agent_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    agent_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    agent_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    role: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    slice_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("audit_slices.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    checkpoint_state = Column(JSON, nullable=True)
+    checkpoint_state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # 树结构
-    parent_agent_id = Column(String(50), nullable=True, index=True)
-    depth = Column(Integer, default=0)  # 树深度
+    parent_agent_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    depth: Mapped[int] = mapped_column(Integer, default=0, nullable=True)  # 树深度
 
     # 任务信息
-    task_description = Column(Text, nullable=True)
-    knowledge_modules = Column(JSON, nullable=True)
+    task_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    knowledge_modules: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     # 执行状态
-    status = Column(String(30), default="created")
+    status: Mapped[str] = mapped_column(String(30), default="created", nullable=True)
 
     # 执行结果
-    result_summary = Column(Text, nullable=True)
-    findings_count = Column(Integer, default=0)
+    result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    findings_count: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
 
     # 统计
-    iterations = Column(Integer, default=0)
-    tokens_used = Column(Integer, default=0)
-    tool_calls = Column(Integer, default=0)
-    duration_ms = Column(Integer, nullable=True)
+    iterations: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    tool_calls: Mapped[int] = mapped_column(Integer, default=0, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # 时间戳
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    started_at = Column(DateTime(timezone=True), nullable=True)
-    finished_at = Column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    task = relationship("AgentTask", back_populates="tree_nodes")
-    slice = relationship("AuditSlice")
+    task: Mapped[AgentTask] = relationship("AgentTask", back_populates="tree_nodes")
+    slice: Mapped[AuditSlice | None] = relationship("AuditSlice")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<AgentTreeNode {self.agent_name} ({self.agent_id})>"
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """转换为字典"""
         return {
             "id": self.id,
@@ -761,65 +839,87 @@ class AgentTreeNode(Base):
 class AuditSlice(Base):
     __tablename__ = "audit_slices"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    slice_key = Column(String(255), nullable=False)
-    slice_type = Column(String(32), nullable=False)
-    title = Column(String(500), nullable=False)
-    priority = Column(String(2), nullable=False, default="P1", server_default="P1")
-    target_files = Column(JSON, nullable=False, default=list, server_default="[]")
-    entry_points = Column(JSON, nullable=False, default=list, server_default="[]")
-    signal_ids = Column(JSON, nullable=False, default=list, server_default="[]")
-    status = Column(String(32), nullable=False, default="pending", server_default="pending")
-    assigned_agent_id = Column(String(64), nullable=True)
-    findings_count = Column(Integer, nullable=False, default=0, server_default="0")
-    duration_ms = Column(Integer, nullable=False, default=0, server_default="0")
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    started_at = Column(DateTime(timezone=True), nullable=True)
-    completed_at = Column(DateTime(timezone=True), nullable=True)
+    slice_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    slice_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(500), nullable=False)
+    priority: Mapped[str] = mapped_column(
+        String(2), nullable=False, default="P1", server_default="P1"
+    )
+    target_files: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )
+    entry_points: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )
+    signal_ids: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending", server_default="pending"
+    )
+    assigned_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    findings_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    task = relationship("AgentTask", back_populates="slices")
+    task: Mapped[AgentTask] = relationship("AgentTask", back_populates="slices")
 
 
 class AuditSastSignal(Base):
     __tablename__ = "audit_sast_signals"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    tool_name = Column(String(100), nullable=False)
-    rule_id = Column(String(255), nullable=False)
-    cwe_id = Column(String(32), nullable=True)
-    severity = Column(String(20), nullable=False)
-    file_path = Column(String(500), nullable=False)
-    line_start = Column(Integer, nullable=True)
-    line_end = Column(Integer, nullable=True)
-    message = Column(Text, nullable=False)
-    snippet = Column(Text, nullable=True)
-    cluster_key = Column(String(500), nullable=True)
-    triage_status = Column(String(32), nullable=False, default="pending", server_default="pending")
-    linked_finding_id = Column(String(36), nullable=True)
-    raw_metadata = Column(JSON, nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    tool_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    rule_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    cwe_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False)
+    file_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    line_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    line_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cluster_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    triage_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending", server_default="pending"
+    )
+    linked_finding_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    raw_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=True
+    )
 
-    task = relationship("AgentTask", back_populates="sast_signals")
+    task: Mapped[AgentTask] = relationship("AgentTask", back_populates="sast_signals")
 
 
 class AuditBlackboardNote(Base):
     __tablename__ = "audit_blackboard_notes"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    task_id = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    note_type = Column(String(50), nullable=False)
-    note_key = Column(String(500), nullable=False)
-    payload = Column(JSON, nullable=False)
-    author_agent_id = Column(String(64), nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    note_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    note_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    author_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=True
+    )
 
-    task = relationship("AgentTask", back_populates="blackboard_notes")
+    task: Mapped[AgentTask] = relationship("AgentTask", back_populates="blackboard_notes")
