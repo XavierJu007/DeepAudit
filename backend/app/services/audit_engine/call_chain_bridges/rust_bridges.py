@@ -40,8 +40,7 @@ class _Ctx(NamedTuple):
     fn_ls: list[int]
 
 
-_re = re.compile
-_FN_K = frozenset({"function", "method"})
+_re, _FN_K, _DK = re.compile, frozenset({"function", "method"}), frozenset({"direct", "di_binding"})
 _SKIP = frozenset(
     "if else match for while loop return new default clone into from unwrap expect ok err Ok Err "
     "to_string to_owned len push pop get set insert remove iter map filter collect join format "
@@ -71,7 +70,7 @@ _TOKIO_RE = _re(
 _CALL_RE = _re(r"(?<!::)\b(?:([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)::)?([A-Za-z_]\w*)\s*\(")
 _METHOD_RE = _re(r"\b(self\.\w+|[A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\(")
 _UFCS_RE = _re(r"<\s*([A-Za-z_][\w:]*)\s+as\s+([A-Za-z_][\w:]*)\s*>\s*::\s*([A-Za-z_]\w*)\s*\(")
-_CHAIN_RE = _re(r"\.\s*([A-Za-z_]\w*)\s*(?:::<[^>{;]{0,128}>)?\s*(\()?")
+_CHAIN_RE = _re(r"\.\s*([A-Za-z_]\w*)(?:\s*::<[^>{;]{0,128}>)?\s*(\()?")
 _WEB_RE = _re(
     r"\b(?:(?P<a>(?:axum::)?Router::new\s*\(\s*\)|(?:actix_web::)?App::new\s*\(\s*\)"
     r"|(?:actix_web::)?web::(?:scope|resource)\s*\(|(?:tower::)?ServiceBuilder::new\s*\(\s*\))"
@@ -86,12 +85,12 @@ _RT_RE = _re(
 )
 _LET_RE = _re(r"\blet\s+(?:mut\s+)?(\w+)\s*:([^=;\n]{1,96})=")
 _LET_VAL_RE = _re(r"\blet\s+(?:mut\s+)?(\w+)\s*=([^;\n]{1,120})")
-_FLD_RE = _re(r"^\s*(?:pub(?:\([^)\n]{1,24}\))?\s+)?(\w+)\s*:([^,}\n]{1,96})", re.M)
+_FLD_RE = _re(r"^[ \t]*(?:pub(?:\([^)\n]{1,24}\))?[ \t]+)?(\w+)[ \t]*:([^,}\n]{1,96})", re.M)
 _EXT_RE = _re(r"^(?:\w+::)*(?:State|Data|Extension|Query|Path|Json|Form)\(\s*(?:mut )?(\w+)\s*\)$")
 _IMPL_RE = _re(r"^\s*(?:\w+::)*(\w+)\s+for\s+(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:\w+::)*(\w+)\b")
 
 
-def _uniq(dst: list[str], items: Sequence[str], cap: int = 256) -> None:
+def _uniq(dst: list[Any], items: Sequence[Any], cap: int = 256) -> None:
     for it in items:
         if it not in dst and len(dst) < cap:
             dst.append(it)
@@ -102,8 +101,7 @@ def _strip(name: str) -> str:
 
 
 def _lex(src: str) -> tuple[str, dict[int, int], list[int]]:
-    n, out, pairs, pos = len(src), [], {}, 0
-    stk: dict[str, list[int]] = defaultdict(list)
+    n, out, pairs, pos, stk = len(src), [], {}, 0, defaultdict[str, list[int]](list)
     while m := _LEX_RE.search(src, pos):
         s, e, tok = m.start(), m.end(), m.group(0)
         out.append(src[pos:s])
@@ -209,12 +207,10 @@ class _Bridges:
                     _uniq(g._route_middleware[s], [d])
 
     def _encl(self, c: _Ctx, ln: int) -> Any:
-        e = self.g._enclosing_symbol(c.rel, ln)
-        if e is not None and getattr(e, "kind", "") != "route":
-            return e
         i = _bl(c.fn_ls, ln)
-        cands = [s for s in c.fns[max(0, i - 16) : i] if s.line_end >= ln]
-        return min(cands, key=lambda s: s.line_end - s.line_start, default=e)
+        if cs := [s for s in c.fns[max(0, i - 16) : i] if s.line_end >= ln]:
+            return min(cs, key=lambda s: s.line_end - s.line_start)
+        return self.g._enclosing_symbol(c.rel, ln)
 
     def _tids(self, rel: str, tn: str) -> list[str]:
         cids = self.g._resolve_type_ids(rel, tn, "rust") or self.g.classes_by_name.get(tn, ())
@@ -270,8 +266,8 @@ class _Bridges:
             cp = lp.get(s.find("(", s.find("ServiceBuilder::new")), -1)
             out: list[tuple[str, str]] = []
             for m, _, a, b in _chain(s, cp + 1, len(s), lp)[0] if cp >= 0 else ():
-                if m in {"layer", "option_layer", "layer_fn"}:
-                    out.extend(self.mw_items(s[a + 1 : b], eid, "tower_layer", d + 1))
+                if m in {"layer", "option_layer", "layer_fn"} and len(out) < 32:
+                    _uniq(out, self.mw_items(s[a + 1 : b], eid, "tower_layer", d + 1), 32)
             return out
         if _PATH_RE.match(s) and (hit := self.lsb.get((eid, s)) or self.lsb.get(("", s))):
             return list(hit)
@@ -316,7 +312,7 @@ class _Bridges:
                             self.lnk(encl, h, ln, f"axum_route:{ref}")
                             add.append(h)
                 _uniq(ch, add)
-                for lm in re.finditer(r"\.(?:route_layer|layer)\s*\(", mr):
+                for lm in list(re.finditer(r"\.(?:route_layer|layer)\s*\(", mr))[:32]:
                     if (lc := lp.get(lm.end() - 1)) is not None:
                         self.att(rel, add, self.mw_items(mr[lm.end() : lc], eid, "axum_layer"), ln)
             elif m in {"nest", "merge", "nest_service"}:
@@ -346,10 +342,10 @@ class _Bridges:
             return []
         self._d += 1
         rel, src, eid, mws = c.rel, c.src, encl.symbol_id if encl else "", [*inh]
-        found: list[str] = []
+        found, direct, wln = list[str](), list[str](), _bl(c.lines, cs[0][1]) if cs else 1
         for m, _, a, b in cs:
-            if m == "wrap":
-                mws.extend(self.mw_items(src[a + 1 : b], eid, "actix_wrap"))
+            if m == "wrap" and len(mws) < 32:
+                _uniq(mws, self.mw_items(src[a + 1 : b], eid, "actix_wrap"), 32)
         for m, ms, op, cp in cs:
             ln, hs = _bl(c.lines, ms), []
             if m == "service":
@@ -370,15 +366,17 @@ class _Bridges:
                     self.lnk(encl, cfn, ln, f"actix_configure:{args[0].strip()}", False)
                     self.pend.append((rel, cfn, list(mws), ln))
             for h, det in hs:
-                self.lnk(encl, h, ln, det)
-                self.att(rel, [h], mws, ln)
+                if h not in direct:
+                    self.lnk(encl, h, ln, det)
+                    _uniq(direct, [h])
                 _uniq(found, [h])
+        self.att(rel, direct, mws, wln)
         self._d -= 1
         return found
 
     def web(self) -> None:
         for c in self.files:
-            rel, src, pairs, n, skip, cl = c.rel, c.src, c.pairs, len(c.src), 0, c.src.splitlines()
+            rel, src, pairs, skip, rskip, cl = c.rel, c.src, c.pairs, 0, 0, c.src.splitlines()
             for s in c.fns:
                 pre = "\n".join(cl[max(0, s.line_start - 7) : max(0, s.line_start - 1)])
                 pre = pre.rsplit("}", 1)[-1].rsplit(";", 1)[-1]
@@ -401,15 +399,15 @@ class _Bridges:
                     st = src.find(".", m.start(), m.end()) if key in self.lr or cfg else -1
                 if st <= 0:
                     continue
-                calls, end = _chain(src, st, n, pairs)
+                calls, end = _chain(src, st, len(src), pairs)
                 skip = max(skip, end)
                 hs: list[str] = []
                 if tok and "ServiceBuilder" in tok:
                     mws: list[tuple[str, str]] = []
                     for mn, ms, op, cp in calls:
                         inn, cln = src[op + 1 : cp], _bl(c.lines, ms)
-                        if mn in {"layer", "option_layer", "layer_fn"}:
-                            mws.extend(self.mw_items(inn, eid, "tower_layer"))
+                        if mn in {"layer", "option_layer", "layer_fn"} and len(mws) < 32:
+                            _uniq(mws, self.mw_items(inn, eid, "tower_layer"), 32)
                         elif mn in {"service", "service_fn"}:
                             if t := self.resolve(rel, inn, mw=(mn == "service")):
                                 self.lnk(encl, t, cln, f"tower_service:{_strip(inn)}", False)
@@ -425,8 +423,8 @@ class _Bridges:
                 if encl and hs and (not tok or "Router" in tok):
                     _uniq(self.fn_h[eid], hs)
             for rm in _ROCKET_RE.finditer(src):
-                if (cd := pairs.get(rm.end() - 1)) is not None:
-                    encl = self._encl(c, ln := _bl(c.lines, rm.start()))
+                if rm.start() >= rskip and (cd := pairs.get(rm.end() - 1)) is not None:
+                    rskip, encl = cd, self._encl(c, ln := _bl(c.lines, rm.start()))
                     for raw in _split(src[rm.end() : cd]):
                         if h := self.resolve(rel, raw):
                             self.lnk(encl, h, ln, f"rocket_route:{raw.strip()}")
@@ -434,39 +432,44 @@ class _Bridges:
             self.att(rel, self.fn_h.get(fn_id, ()), mws, ln)
 
     def tokio(self) -> None:
-        g = self.g
+        g, oe_idx = self.g, dict[str, tuple[list[int], list[str]]]()
         for c in self.files:
             if "spawn" not in (src := c.src):
                 continue
-            rel, has_tk = c.rel, bool(re.search(r"\buse\s+tokio::", src))
+            rel, ls, ps, has_tk = c.rel, c.lines, c.pairs, bool(re.search(r"\buse\s+tokio::", src))
             rts = _TOKIO_RV | {dm.group(1) or dm.group(2) for dm in _RT_RE.finditer(src)}
             lvals: dict[str, list[tuple[int, str]]] = defaultdict(list)
             for lm in _LET_VAL_RE.finditer(src):
                 lvals[lm.group(1)].append((lm.start(), lm.group(2)))
+            seen_sp: dict[tuple[str, str], int] = {}
             for m in _TOKIO_RE.finditer(src):
                 qf, rv, mf, bf = m.groups()
-                cp = c.pairs.get(m.end() - 1)
-                if not cp or (bf and not has_tk) or (rv and rv not in rts):
+                if (bf and not has_tk) or (rv and rv not in rts) or not (cp := ps.get(m.end() - 1)):
                     continue
-                ln, inn = _bl(c.lines, m.start()), src[m.end() : cp].strip()
+                ln, inn = _bl(ls, m.start()), src[m.end() : cp].strip()
                 if not inn or (caller := self._encl(c, ln)) is None:
                     continue
                 cid, nm = caller.symbol_id, qf or mf or bf or ""
                 tag = "tokio_spawn_blocking" if "blocking" in nm else "tokio_spawn"
                 tgts: list[tuple[str, int, str, bool]] = []
                 if inn.startswith(("async", "move", "|")):
-                    lo_l, hi_l = _bl(c.lines, m.end() - 1), _bl(c.lines, cp)
-                    for e in g.out_edges.get(cid, ()):
-                        if lo_l <= e.line <= hi_l and e.edge_kind in {"direct", "di_binding"}:
-                            tgts.append((e.dst_id, e.line, g.symbols[e.dst_id].name, True))
+                    if cp <= seen_sp.get(sk := (cid, tag), 0):
+                        continue
+                    seen_sp[sk] = cp
+                    if (ix := oe_idx.get(cid)) is None:
+                        oe = g.out_edges.get(cid, ())
+                        es = sorted((e.line, e.dst_id) for e in oe if e.edge_kind in _DK)
+                        ix = oe_idx[cid] = ([x[0] for x in es], [x[1] for x in es])
+                    for i in range(_bll(ix[0], _bl(ls, m.end() - 1)), _bl(ix[0], _bl(ls, cp))):
+                        tgts.append((ix[1][i], ix[0][i], g.symbols[ix[1][i]].name, True))
                     for cm in _CALL_RE.finditer(src, m.end(), cp):
                         q, fn = cm.groups()
                         if fn not in _SKIP and (d := self.resolve(rel, f"{q}::{fn}" if q else fn)):
-                            tgts.append((d, _bl(c.lines, cm.start()), fn, True))
+                            tgts.append((d, _bl(ls, cm.start()), fn, True))
                 elif d := self.resolve(rel, inn):
                     tgts.append((d, ln, g.symbols[d].name, False))
                 elif _IDENT_RE.match(inn):
-                    c0 = c.lines[max(0, caller.line_start - 1)]
+                    c0 = ls[max(0, caller.line_start - 1)]
                     for off, rhs in lvals.get(inn, ())[-4:]:
                         if c0 <= off < m.start() and (d := self.resolve(rel, rhs)):
                             tgts.append((d, ln, g.symbols[d].name, True))
@@ -483,15 +486,13 @@ class _Bridges:
                 self.edge(sid, mid, "polymorphic_impl", ln, f"{pfx}->{sn}", cf)
 
     def traits(self) -> None:
-        g = self.g
+        g, seen_p = self.g, set[tuple[str, str]]()
         timpls: dict[str, list[tuple[str, dict[str, str]]]] = defaultdict(list)
         ftraits: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-        seen_p: set[tuple[str, str]] = set()
         for c in self.files:
-            src, n = c.src, len(c.src)
+            src, ls, n = c.src, c.lines, len(c.src)
             for s in (x for x in c.syms if x.kind == "struct"):
-                lo = c.lines[max(0, s.line_start - 1)]
-                hi = c.lines[s.line_end] if s.line_end < len(c.lines) else n
+                lo, hi = ls[max(0, s.line_start - 1)], ls[s.line_end] if s.line_end < len(ls) else n
                 for fn, rt in _FLD_RE.findall(src[lo:hi]):
                     lt, is_t = self._unwrap(rt)
                     if is_t and lt not in _STD_TRAITS:
@@ -504,8 +505,7 @@ class _Bridges:
                     hdr = _ANGLE_RE.sub("", hdr)
                 if not (im_m := _IMPL_RE.match(hdr)) or (tn := im_m.group(1)) in _STD_TRAITS:
                     continue
-                sn, lo_l = im_m.group(2), _bl(c.lines, ob)
-                hi_l = _bl(c.lines, c.pairs.get(ob, n - 1))
+                sn, lo_l, hi_l = im_m.group(2), _bl(ls, ob), _bl(ls, c.pairs.get(ob, n - 1))
                 tcs, scs = self._tids(c.rel, tn), self._tids(c.rel, sn)
                 tc, sc = tcs[0] if tcs else None, scs[0] if scs else None
                 sl = c.fns[_bll(c.fn_ls, lo_l) : _bl(c.fn_ls, hi_l)]
@@ -527,15 +527,15 @@ class _Bridges:
         for (tid, fn), fts in g._di_field_types.items() if timpls else ():
             di_by_tid[tid].append((fn, fts))
         for c in self.files if timpls else ():
+            src, ls, n = c.src, c.lines, len(c.src)
             for s in (x for x in c.fns if not x.is_declaration):
-                lo = c.lines[max(0, s.line_start - 1)]
-                hi = c.lines[s.line_end] if s.line_end < len(c.lines) else len(c.src)
-                if (bo := c.src.find("{", lo, min(hi, lo + 512))) < 0:
+                lo, hi = ls[max(0, s.line_start - 1)], ls[s.line_end] if s.line_end < len(ls) else n
+                if (bo := src.find("{", lo, min(hi, lo + 512))) < 0:
                     continue
-                hdr, sid = c.src[lo:bo], s.symbol_id
-                gb, rb = self._bounds(hdr), list(_LET_RE.findall(c.src[bo:hi]))
+                hdr, sid = src[lo:bo], s.symbol_id
+                gb, rb = self._bounds(hdr), list(_LET_RE.findall(src[bo:hi]))
                 if (po := hdr.find("(")) >= 0 and (pc := c.pairs.get(lo + po)) and pc <= bo:
-                    for pt in (p for p in _split(c.src[lo + po + 1 : pc], angles=True) if ":" in p):
+                    for pt in (p for p in _split(src[lo + po + 1 : pc], angles=True) if ":" in p):
                         lc, rt = pt.split(":", 1)
                         em = _EXT_RE.match(lc := lc.strip())
                         pn = em.group(1) if em else lc.removeprefix("mut ").strip()
@@ -552,23 +552,23 @@ class _Bridges:
                     for cid in g._resolve_type_ids(c.rel, sp, "rust"):
                         for fn, fts in di_by_tid.get(cid, ()):
                             _uniq(otr[fn], [t for t in fts if t in timpls])
-                for mm in _METHOD_RE.finditer(c.src, bo, hi):
+                for mm in _METHOD_RE.finditer(src, bo, hi) if vtr or otr else ():
                     rv, mn = mm.groups()
                     if mn not in _SKIP:
-                        ln = _bl(c.lines, mm.start())
+                        ln = _bl(ls, mm.start())
                         trs = otr.get(rv[5:], []) if rv.startswith("self.") else vtr.get(rv, [])
                         for tr in trs:
                             self._tr(sid, timpls[tr], mn, ln, f"rust_trait_dispatch:{tr}::{mn}")
-                for um in _UFCS_RE.finditer(c.src, bo, hi):
+                for um in _UFCS_RE.finditer(src, bo, hi) if src.find(" as ", bo, hi) >= 0 else ():
                     sn, tn, mn = _strip(um.group(1)), _strip(um.group(2)), um.group(3)
-                    ln, det = _bl(c.lines, um.start()), f"rust_ufcs:{sn}::{mn}"
+                    ln, det = _bl(ls, um.start()), f"rust_ufcs:{sn}::{mn}"
                     for csn, im in timpls.get(tn, ()):
                         if csn == sn and (mid := im.get(mn)):
                             self.edge(sid, mid, "polymorphic_impl", ln, det, 0.92)
-                for cm in _CALL_RE.finditer(c.src, bo, hi):
+                for cm in _CALL_RE.finditer(src, bo, hi):
                     q, mn = cm.groups()
                     if q and mn not in _SKIP and (tn := _strip(q)) in timpls:
-                        ln, pfx = _bl(c.lines, cm.start()), f"rust_trait_ufcs:{tn}::{mn}"
+                        ln, pfx = _bl(ls, cm.start()), f"rust_trait_ufcs:{tn}::{mn}"
                         self._tr(sid, timpls[tn], mn, ln, pfx, 0.86)
 
 
@@ -579,8 +579,7 @@ def apply_rust_bridges(
     syms_by_file: Mapping[str, Sequence[Any]],
 ) -> None:
     """Apply Rust web, Tower middleware, Tokio async, and trait-impl dispatch bridges."""
-    files: list[_Ctx] = []
-    rd = getattr(graph, "_read_lines", None)
+    files, rd = list[_Ctx](), getattr(graph, "_read_lines", None)
     for rel in dict.fromkeys([*file_lines, *syms_by_file, *graph.by_file]):
         if not rel.endswith(".rs"):
             continue

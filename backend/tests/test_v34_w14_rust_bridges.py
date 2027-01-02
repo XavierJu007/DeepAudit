@@ -57,11 +57,13 @@ class _FakeRustGraph:
     def __init__(self) -> None:
         self.symbols: dict[str, _FakeSym] = {}
         self.by_file: dict[str, list[str]] = defaultdict(list)
+        self._by_name: dict[str, list[str]] = defaultdict(list)
         self.classes_by_name: dict[str, list[str]] = defaultdict(list)
         self.methods_by_class: dict[str, dict[str, list[str]]] = defaultdict(
             lambda: defaultdict(list)
         )
         self.out_edges: dict[str, list[_FakeEdge]] = defaultdict(list)
+        self._edges_by_pair: dict[tuple[str, str], list[_FakeEdge]] = defaultdict(list)
         self._di_field_types: dict[tuple[str, str], list[str]] = defaultdict(list)
         self._route_middleware: dict[str, list[str]] = defaultdict(list)
         self._max_impls_per_interface = 8
@@ -94,6 +96,7 @@ class _FakeRustGraph:
         )
         self.symbols[sid] = sym
         self.by_file[rel].append(sid)
+        self._by_name[name].append(sid)
         if kind in {"struct", "interface", "class"}:
             self.classes_by_name[name].append(sid)
         if kind == "method" and parent_name:
@@ -102,7 +105,7 @@ class _FakeRustGraph:
         return sid
 
     def _find_preferred_symbol(self, from_file: str, name: str) -> str | None:
-        cands = [sid for sid, s in self.symbols.items() if s.name == name]
+        cands = self._by_name.get(name, ())
         for sid in cands:
             if self.symbols[sid].file_path == from_file:
                 return sid
@@ -130,17 +133,18 @@ class _FakeRustGraph:
         confidence: float = 0.88,
         detail: str = "",
     ) -> bool:
-        for e in self.out_edges[src_id]:
-            if e.dst_id == dst_id and e.edge_kind == edge_kind:
+        pair_edges = self._edges_by_pair[(src_id, dst_id)]
+        for e in pair_edges:
+            if e.edge_kind == edge_kind:
                 return False
-            if e.dst_id == dst_id and e.line == line and e.edge_kind == "direct":
+            if e.line == line and e.edge_kind == "direct":
                 e.edge_kind = edge_kind
                 e.confidence = max(e.confidence, confidence)
                 e.detail = detail
                 return True
-        self.out_edges[src_id].append(
-            _FakeEdge(src_id, dst_id, edge_kind, line, confidence, detail)
-        )
+        edge = _FakeEdge(src_id, dst_id, edge_kind, line, confidence, detail)
+        self.out_edges[src_id].append(edge)
+        pair_edges.append(edge)
         return True
 
     def edges_of(self, kind: str) -> set[tuple[str, str]]:
@@ -733,6 +737,9 @@ def test_redos_64kb_adversarial_regexes_and_end_to_end_under_50ms() -> None:
         "ufcs_64k": "<" + "a:" * 32760,
         "ws_dot_64k": " " * 32768 + ".a" * 16384,
         "multiline_fld_64k": ("pub a:" + " " * 120 + "\n") * 512,
+        "newlines_64k": "\n" * 65536,
+        "sp_newlines_64k": " \n" * 32768,
+        "tab_newlines_64k": "\t\n" * 32768,
     }
     for rname, pat in regexes.items():
         for pname, pay in payloads.items():
@@ -837,6 +844,34 @@ def test_redos_64kb_adversarial_regexes_and_end_to_end_under_50ms() -> None:
                 *((f"f{i}", "function", i + 3, i + 3, "") for i in range(1800)),
             ],
         ),
+        "blank_struct_64k.rs": (
+            ["struct Big {", *("" for _ in range(65500)), "}"],
+            [("Big", "struct", 1, 65502, "")],
+        ),
+        "actix_2800w_2800s.rs": (
+            [
+                "fn a() {",
+                "App::new()"
+                + "".join(f".wrap(M{i})" for i in range(2800))
+                + ".service(h)" * 2800
+                + ";",
+                "}",
+            ],
+            [("h", "function", 1, 1, ""), ("a", "function", 1, 3, "")],
+        ),
+        "nested_500_tokio_spawns.rs": (
+            [
+                "fn work() {}",
+                "fn run() {",
+                "tokio::spawn(async {" * 500 + "work();" + "});" * 500,
+                "}",
+            ],
+            [("work", "function", 1, 1, ""), ("run", "function", 2, 4, "")],
+        ),
+        "nested_1000_rocket_routes.rs": (
+            ["fn h() {}", "fn r() {", "routes![" * 1000 + "h" + "]" * 1000, "}"],
+            [("h", "function", 1, 1, ""), ("r", "function", 2, 4, "")],
+        ),
     }
     for rel, (lines, syms) in dense_cases.items():
         g = _FakeRustGraph()
@@ -846,3 +881,25 @@ def test_redos_64kb_adversarial_regexes_and_end_to_end_under_50ms() -> None:
         apply_rust_bridges(g, file_lines={rel: lines}, syms_by_file={rel: list(g.by_file[rel])})
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 50.0, f"Dense E2E {rel} took {elapsed_ms:.2f}ms"
+
+    # Dense Tokio spawns with 1100 pre-existing direct out_edges on caller (#1471 repro #3)
+    tk_rel = "tokio_1100_spawns_edges.rs"
+    tk_lines = [
+        "fn run() {",
+        *(f"tokio::spawn(async {{ h{i}(); }});" for i in range(1100)),
+        "}",
+        *(f"fn h{i}() {{}}" for i in range(1100)),
+    ]
+    g_tk = _FakeRustGraph()
+    run_id = g_tk.add_sym(tk_rel, "run", "function", 1, 1102)
+    for i in range(1100):
+        hid = g_tk.add_sym(tk_rel, f"h{i}", "function", 1103 + i, 1103 + i)
+        g_tk._upgrade_or_add_edge(run_id, hid, "direct", 2 + i)
+    t0 = time.perf_counter()
+    apply_rust_bridges(
+        g_tk, file_lines={tk_rel: tk_lines}, syms_by_file={tk_rel: list(g_tk.by_file[tk_rel])}
+    )
+    tk_ms = (time.perf_counter() - t0) * 1000.0
+    assert tk_ms < 50.0, f"Dense E2E {tk_rel} took {tk_ms:.2f}ms"
+    assert ("run", "h0") in g_tk.edges_of("async_task")
+    assert ("run", "h1099") in g_tk.edges_of("async_task")
