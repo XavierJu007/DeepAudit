@@ -43,11 +43,11 @@ _OSV_ECOSYSTEM_MAP = {
 }
 
 _JS_IMPORT_FROM_RE = re.compile(
-    r"""^\s*(?:import|export)\s+([^'";]+?)\s+from\s+['"]([^'"]+)['"]""",
+    r"""^\s*+(?:import|export)\s++([^'";\s][^'";]*?(?<!\s))\s++from\s++['"]([^'"]+)['"]""",
 )
 _JS_SIDE_EFFECT_IMPORT_RE = re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""")
 _JS_REQUIRE_ASSIGN_RE = re.compile(
-    r"""(?:const|let|var)\s+(\{[^}]+\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)"""
+    r"""(?:const|let|var)\s+(\{[^}{]+\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)"""
 )
 _JS_REQUIRE_BARE_RE = re.compile(r"""\brequire\(\s*['"]([^'"]+)['"]\s*\)""")
 _JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z0-9_.*]+)\s*;")

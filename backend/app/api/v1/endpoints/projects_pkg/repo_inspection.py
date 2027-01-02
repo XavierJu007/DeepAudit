@@ -63,9 +63,14 @@ async def get_project_files(
     parsed_exclude_patterns: list[str] = []
     if exclude_patterns:
         try:
-            parsed_exclude_patterns = json_mod.loads(exclude_patterns)
+            raw_patterns = json_mod.loads(exclude_patterns)
         except json.JSONDecodeError:
-            pass
+            raw_patterns = []
+        if not isinstance(raw_patterns, list) or not all(
+            isinstance(item, str) for item in raw_patterns
+        ):
+            raise HTTPException(status_code=400, detail="exclude_patterns 必须为字符串数组")
+        parsed_exclude_patterns = raw_patterns
 
     files: list[dict[str, Any]] = []
 
@@ -88,6 +93,8 @@ async def get_project_files(
                             files.append({"path": name, "size": file_info.file_size})
         except FileNotFoundError:
             return []
+        except (ValueError, zipfile.BadZipFile):
+            raise HTTPException(status_code=400, detail="ZIP 文件无效或包含不安全内容") from None
         except Exception as e:
             print(f"Error reading zip file: {redact_fn(str(e))}")
             raise HTTPException(status_code=500, detail="无法读取项目文件") from None

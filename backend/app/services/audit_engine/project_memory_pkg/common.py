@@ -32,6 +32,7 @@ _EXTRA_SECRET_ASSIGN_RE = re.compile(
 )
 _MAX_SIGNATURE_CHARS = 240
 _MAX_TRIAGE_TEXT_CHARS = 1000
+_MAX_SQLITE_INT = (1 << 63) - 1
 _TRIAGE_SELECT_COLS = """
     id,
     project_id,
@@ -74,7 +75,7 @@ def _validate_safe_entry_id(entry_id: int | str) -> int:
     if not isinstance(entry_id, str) or not _ENTRY_ID_RE.fullmatch(entry_id):
         raise ValueError("Invalid entry_id")
     parsed = int(entry_id)
-    if parsed <= 0:
+    if parsed <= 0 or parsed > _MAX_SQLITE_INT:
         raise ValueError("Invalid entry_id")
     return parsed
 
@@ -144,7 +145,7 @@ def _normalize_triage_verdict(verdict: str) -> str:
 
 
 def _clean_triage_text(value: Any, *, max_len: int = _MAX_TRIAGE_TEXT_CHARS) -> str:
-    text = str(value or "").replace("\x00", "").strip()
+    text = str(value or "").replace("\x00", "").encode("utf-8", "replace").decode("utf-8").strip()
     if not text:
         return ""
     cleaned = redact_secrets(redact_secret_text(text))
@@ -171,12 +172,26 @@ def _extract_code_signature(finding: Mapping[str, Any]) -> str:
 
 
 def _extract_triage_identity(finding: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
-    fingerprint = str(finding.get("fingerprint") or "").replace("\x00", "").strip()
+    fingerprint = (
+        str(finding.get("fingerprint") or "")
+        .replace("\x00", "")
+        .encode("utf-8", "replace")
+        .decode("utf-8")
+        .strip()
+    )
     cwe_key = _canonical_cwe_or_type(finding)
     raw_path = finding.get("file_path")
-    file_path = _clean_rel_path(str(raw_path or "")) if raw_path is not None else ""
+    file_path = (
+        _clean_rel_path(str(raw_path or "").encode("utf-8", "replace").decode("utf-8"))
+        if raw_path is not None
+        else ""
+    )
     raw_symbol = (
-        str(finding.get("symbol_name") or finding.get("symbol") or "").replace("\x00", "").strip()
+        str(finding.get("symbol_name") or finding.get("symbol") or "")
+        .replace("\x00", "")
+        .encode("utf-8", "replace")
+        .decode("utf-8")
+        .strip()
     )
     norm_symbol = _norm_symbol(raw_symbol)
     return fingerprint, cwe_key, file_path, raw_symbol, norm_symbol

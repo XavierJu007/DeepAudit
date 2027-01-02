@@ -6,7 +6,7 @@ import json
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, Query
+from fastapi import Depends, HTTPException, Query
 from sqlalchemy import func, or_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -273,6 +273,10 @@ async def update_project(
     )
 
     update_data = project_in.model_dump(exclude_unset=True)
+    if "name" in update_data and (
+        not isinstance(update_data["name"], str) or not update_data["name"].strip()
+    ):
+        raise HTTPException(status_code=400, detail="项目名称不能为空")
     if {"source_type", "repository_type", "repository_url"} & update_data.keys():
         url = update_data.get("repository_url", project.repository_url)
         source_type = update_data.get("source_type", project.source_type)

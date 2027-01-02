@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
@@ -51,7 +52,7 @@ def _add_hotspot_priorities(
             score = float(raw_score)
         except (TypeError, ValueError):
             continue
-        if score <= 0:
+        if not math.isfinite(score) or score <= 0:
             continue
         if path := norm(raw_path):
             ranked.append((score, path))
@@ -94,13 +95,17 @@ def _recon_priorities(
         return rel if rel in valid_files else None
 
     for item in recon_model.get("route_anomalies") or ():
-        if path := _norm(item.get("file_path")):
+        if isinstance(item, dict) and (path := _norm(item.get("file_path"))):
             p0_files.add(path)
     for item in recon_model.get("candidate_paths") or ():
+        if not isinstance(item, dict):
+            continue
         for key in ("file_path", "sink_file"):
             if path := _norm(item.get(key)):
                 p0_files.add(path)
     for item in recon_model.get("offline_hits") or ():
+        if not isinstance(item, dict):
+            continue
         path = _norm(item.get("file_path"))
         if not path:
             continue
@@ -110,11 +115,15 @@ def _recon_priorities(
         elif sev == "medium":
             p1_files.add(path)
     for item in recon_model.get("entrypoints") or ():
-        if path := _norm(item.get("file_path")):
-            p1_files.add(path)
-            line = int(item.get("line") or 1)
+        if isinstance(item, dict) and (path := _norm(item.get("file_path"))):
+            raw_line = item.get("line")
+            try:
+                line = int(raw_line or 1)
+            except (TypeError, ValueError):
+                line = 1
             symbol = str(item.get("symbol") or "").strip()
             ep_hints[path].append(f"{path}:{line} {symbol}".strip())
+            p1_files.add(path)
     if domain_inc(audit_domain, "quality"):
         add_hotspots(recon_model.get("quality_hotspots"), p0_files, p1_files, _norm)
     if domain_inc(audit_domain, "performance"):
@@ -255,6 +264,8 @@ def _collect_valid_recon_files(
     if recon_model is not None:
         root_resolved = index.repo_root.resolve()
         for item in recon_model.get("offline_hits") or ():
+            if not isinstance(item, dict):
+                continue
             raw_path = item.get("file_path")
             if not raw_path:
                 continue

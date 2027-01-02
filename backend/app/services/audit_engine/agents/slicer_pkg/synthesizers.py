@@ -83,7 +83,12 @@ def _build_call_chain_slices(
 
     chain_candidates: list[tuple[list[str], int, str, str, str, str, list[str]]] = []
     for chain in call_chains:
-        hop_count = int(_chain_field(chain, "hop_count", 0) or 0)
+        if chain is None:
+            continue
+        try:
+            hop_count = int(_chain_field(chain, "hop_count", 0) or 0)
+        except (TypeError, ValueError):
+            continue
         if hop_count < 3:
             continue
         raw_files = _chain_field(chain, "files", ()) or ()

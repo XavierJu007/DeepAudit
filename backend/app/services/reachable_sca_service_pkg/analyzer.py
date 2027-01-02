@@ -159,7 +159,10 @@ def _query_online_osv(
     for (osv_eco, pkg, version), entry in zip(unique_queries, results, strict=False):
         if not isinstance(entry, dict):
             continue
-        for vuln in entry.get("vulns") or ():
+        vulns = entry.get("vulns")
+        if not isinstance(vulns, list):
+            continue
+        for vuln in vulns:
             if not isinstance(vuln, dict) or not vuln.get("id"):
                 continue
             hits.append(

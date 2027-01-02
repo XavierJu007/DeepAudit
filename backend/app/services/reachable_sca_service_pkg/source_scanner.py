@@ -58,7 +58,7 @@ def _resolve_python_call_root(
 def _extract_python_facts(rel_posix: str, text: str) -> _FileImportRecord | None:
     try:
         tree = ast.parse(text, filename=rel_posix)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return None
 
     lines = text.splitlines()
@@ -208,26 +208,31 @@ def _extract_js_facts(rel_posix: str, text: str) -> _FileImportRecord | None:
         if not stripped or stripped.startswith(("//", "/*", "*")):
             continue
         matched = False
-        m_from = import_from_re.match(raw_line)
-        if m_from:
-            imports.append((m_from.group(2), lineno, str(trim_fn(raw_line))))
-            bind_specifier(m_from.group(1), m_from.group(2))
-            matched = True
+        if "from" in raw_line:
+            m_from = import_from_re.match(raw_line)
+            if m_from:
+                imports.append((m_from.group(2), lineno, str(trim_fn(raw_line))))
+                bind_specifier(m_from.group(1), m_from.group(2))
+                matched = True
         if not matched:
             m_side = side_effect_re.match(raw_line)
             if m_side:
                 imports.append((m_side.group(1), lineno, str(trim_fn(raw_line))))
                 matched = True
-        for m_req in require_assign_re.finditer(raw_line):
-            imports.append((m_req.group(2), lineno, str(trim_fn(raw_line))))
-            bind_specifier(m_req.group(1), m_req.group(2))
-            matched = True
-        if not matched:
-            for m_bare in require_bare_re.finditer(raw_line):
-                mod = m_bare.group(1)
+        if "require(" in raw_line:
+            for m_req in require_assign_re.finditer(raw_line):
+                mod = m_req.group(2)
                 imports.append((mod, lineno, str(trim_fn(raw_line))))
-                if raw_line[m_bare.end() :].lstrip().startswith("("):
+                bind_specifier(m_req.group(1), mod)
+                if raw_line[m_req.end() :].lstrip().startswith("("):
                     inline_require_calls.append((mod, lineno, str(trim_fn(raw_line))))
+                matched = True
+            if not matched:
+                for m_bare in require_bare_re.finditer(raw_line):
+                    mod = m_bare.group(1)
+                    imports.append((mod, lineno, str(trim_fn(raw_line))))
+                    if raw_line[m_bare.end() :].lstrip().startswith("("):
+                        inline_require_calls.append((mod, lineno, str(trim_fn(raw_line))))
 
     if not imports:
         return None
@@ -273,7 +278,9 @@ def _extract_js_facts(rel_posix: str, text: str) -> _FileImportRecord | None:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith(("//", "/*", "*")):
             continue
-        if lineno in import_lines and not re.search(r"require\([^)]+\)\s*\(", raw_line):
+        if lineno in import_lines and not re.search(
+            r"""require\(\s*['"][^'"]+['"]\s*\)\s*\(""", raw_line
+        ):
             continue
         snippet = str(trim_fn(raw_line))
         for mod, rx, local in alias_re_pairs:

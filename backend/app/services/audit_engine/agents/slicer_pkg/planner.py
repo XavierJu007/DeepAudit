@@ -192,7 +192,9 @@ class RiskWeightedSlicer:
             payload = note["payload"]
             excluded = author_files[author] if author in author_files else covered
             for key in payload["signal_ids"]:
-                signal = snapshot["signals"][key]
+                signal = snapshot["signals"].get(key)
+                if not isinstance(signal, dict):
+                    continue
                 if signal.get("triage_status", "pending") != "pending":
                     continue
                 path = signal["file_path"]

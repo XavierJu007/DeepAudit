@@ -1,10 +1,11 @@
 """Database import endpoint handler."""
 
 import json
-from typing import Any
+from typing import Any, NoReturn
 
 from cryptography.fernet import InvalidToken
 from fastapi import Depends, File, HTTPException, UploadFile
+from sqlalchemy.exc import DataError, IntegrityError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -40,6 +41,10 @@ from .import_validation import (
 from .schemas import _IMPORT_CHUNK_BYTES, MAX_IMPORT_BYTES
 
 
+def _reject_json_constant(token: str) -> NoReturn:
+    raise json.JSONDecodeError(f"Invalid JSON constant: {token}", "", 0)
+
+
 async def import_database(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
@@ -62,7 +67,7 @@ async def import_database(
                 raise HTTPException(status_code=413, detail="导入文件大小不能超过 50MB")
             chunks.append(chunk)
         content = b"".join(chunks)
-        import_data = json.loads(content.decode("utf-8"))
+        import_data = json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant)
 
         if not isinstance(import_data, dict) or not isinstance(import_data.get("data"), dict):
             raise HTTPException(status_code=400, detail="无效的导入文件格式")
@@ -311,9 +316,12 @@ async def import_database(
 
         return {"message": "数据导入成功", "imported": imported_count}
 
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         await db.rollback()
         raise HTTPException(status_code=400, detail="无效的 JSON 文件格式") from None
+    except (IntegrityError, DataError, StatementError):
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="备份记录字段缺失或类型无效") from None
     except InvalidToken:
         await db.rollback()
         raise HTTPException(

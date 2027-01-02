@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -141,6 +142,8 @@ def record_verified_summaries(
         raw_ts = entry.get("verified_at")
         try:
             verified_at = float(raw_ts) if raw_ts is not None else now
+            if not math.isfinite(verified_at):
+                verified_at = now
         except (TypeError, ValueError):
             verified_at = now
         rows_to_write.append(

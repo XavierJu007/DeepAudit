@@ -10,6 +10,7 @@ from typing import Any
 
 from ..impact_cone import _norm_symbol
 from .common import (
+    _MAX_SQLITE_INT,
     _TRIAGE_SELECT_COLS,
     _clean_triage_text,
     _extract_code_signature,
@@ -187,7 +188,7 @@ def list_project_triage_memories(
     if not pid or limit <= 0:
         return []
     norm_verdict = _normalize_triage_verdict(verdict) if verdict is not None else None
-    cap = int(limit)
+    cap = min(int(limit), _MAX_SQLITE_INT)
 
     with store._lock:
         if not store._db_path.is_file():

@@ -287,7 +287,7 @@ async def receive_project_webhook(
 
     try:
         payload = json.loads(raw_body)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise HTTPException(status_code=400, detail="无效的 JSON payload") from None
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Webhook payload 必须是 JSON 对象")
