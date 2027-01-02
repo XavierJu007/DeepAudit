@@ -391,14 +391,18 @@ def _parse_unified_diff_to_changes(patch_text: str, *, fallback_rel_path: str) -
     return {uri: edits for uri, edits in changes.items() if edits}
 
 
+def _redact_mapping(value: Mapping[Any, Any]) -> dict[str, Any]:
+    return {
+        (redact_secrets(k) if isinstance(k, str) else k): _redact_tree(v)
+        for k, v in value.items()
+    }
+
+
 def _redact_tree(value: Any) -> Any:
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, Mapping):
-        return {
-            (redact_secrets(k) if isinstance(k, str) else k): _redact_tree(v)
-            for k, v in value.items()
-        }
+        return _redact_mapping(value)
     if isinstance(value, list | tuple):
         return [_redact_tree(v) for v in value]
     return value
@@ -492,7 +496,7 @@ def _export_lsp(
                 )
                 counts["with_quickfix"] += 1
 
-    return _redact_tree(
+    return _redact_mapping(
         {
             "schema": LSP_SCHEMA,
             "format": "lsp",
@@ -541,7 +545,7 @@ def _export_vscode_matcher(
             }
         )
 
-    return _redact_tree(
+    return _redact_mapping(
         {
             "schema": VSCODE_MATCHER_SCHEMA,
             "format": "vscode_matcher",

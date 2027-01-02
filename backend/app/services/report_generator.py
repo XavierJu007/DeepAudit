@@ -577,7 +577,7 @@ class ReportGenerator:
         return logo_b64
 
     @classmethod
-    def _escape_html(cls, text: str) -> str:
+    def _escape_html(cls, text: Any) -> Markup | None:
         """安全转义 HTML 特殊字符"""
         if text is None:
             return None
@@ -719,7 +719,7 @@ class ReportGenerator:
         context["logo_b64"] = logo_b64
         context["logo_mime"] = logo_mime
 
-        def fetch_report_resource(url):
+        def fetch_report_resource(url: str) -> Any:
             if logo_b64 and url == f"data:{logo_mime};base64,{logo_b64}":
                 payload = base64.b64decode(logo_b64)
                 if URLFetcherResponse is not None:
@@ -1195,7 +1195,8 @@ body {
     @classmethod
     def _provenance_items(cls, task: dict[str, Any], t: ReportLocale) -> list[tuple[str, str]]:
         items: list[tuple[str, str]] = []
-        provenance = task.get("provenance") if isinstance(task.get("provenance"), dict) else {}
+        raw_provenance = task.get("provenance")
+        provenance: dict[str, Any] = raw_provenance if isinstance(raw_provenance, dict) else {}
         commit_sha = task.get("commit_sha") or provenance.get("commit_sha")
         if commit_sha:
             items.append((t("Commit SHA", "Commit SHA"), redact_secrets(str(commit_sha))[:12]))

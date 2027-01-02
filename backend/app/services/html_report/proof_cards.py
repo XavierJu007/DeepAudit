@@ -77,8 +77,10 @@ def _extract_proof_mapping(raw: Mapping[str, Any], key: str) -> Mapping[str, Any
         return direct
     for container_key in ("verification_artifact", "finding_metadata"):
         container = raw.get(container_key)
-        if isinstance(container, Mapping) and isinstance(container.get(key), Mapping):
-            return container[key]
+        if isinstance(container, Mapping):
+            nested = container.get(key)
+            if isinstance(nested, Mapping):
+                return nested
     return None
 
 

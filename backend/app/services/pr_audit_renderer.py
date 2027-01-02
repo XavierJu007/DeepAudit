@@ -175,8 +175,10 @@ def _extract_proof_mapping(finding: Any, key: str) -> Mapping[str, Any] | None:
         return direct
     for container_key in ("verification_artifact", "finding_metadata"):
         container = get_field(finding, container_key)
-        if isinstance(container, Mapping) and isinstance(container.get(key), Mapping):
-            return container[key]
+        if isinstance(container, Mapping):
+            nested = container.get(key)
+            if isinstance(nested, Mapping):
+                return nested
     return None
 
 
@@ -225,7 +227,8 @@ def _extract_v31_proof_badges(finding: Any) -> list[str]:
 
     redos = _extract_proof_mapping(finding, "redos_proof")
     if redos:
-        tc = redos.get("timing_curve") if isinstance(redos.get("timing_curve"), Mapping) else {}
+        raw_tc = redos.get("timing_curve")
+        tc: Mapping[str, Any] = raw_tc if isinstance(raw_tc, Mapping) else {}
         if redos.get("verified") is True or tc.get("catastrophic") is True:
             ratio = tc.get("growth_ratio")
             if isinstance(ratio, int | float) and not isinstance(ratio, bool) and ratio > 0:
@@ -485,7 +488,7 @@ def render_pr_markdown(
 
     if isinstance(changed_files, int) and not isinstance(changed_files, bool):
         changed_count = max(0, changed_files)
-    elif changed_files is not None:
+    elif isinstance(changed_files, Sequence | Set):
         changed_count = len(changed_files)
     else:
         changed_count = len({item["file_path"] for item in active if item["file_path"]})

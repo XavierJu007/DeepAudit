@@ -76,7 +76,8 @@ def _category(issue: dict[str, Any], field: str) -> str:
 def _format_provenance(task: dict[str, Any], t: ReportLocale) -> list[str]:
     meta: list[str] = []
     commit_sha = task.get("commit_sha")
-    provenance = task.get("provenance") if isinstance(task.get("provenance"), dict) else {}
+    raw_provenance = task.get("provenance")
+    provenance: dict[str, Any] = raw_provenance if isinstance(raw_provenance, dict) else {}
     if not commit_sha and provenance.get("commit_sha"):
         commit_sha = provenance.get("commit_sha")
     if commit_sha:

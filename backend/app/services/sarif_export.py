@@ -271,27 +271,33 @@ def _build_region(item: Any, kind: Literal["audit", "agent"]) -> dict[str, Any] 
     return region
 
 
+def _redact_mapping(
+    value: Mapping[Any, Any], *, parent_key: str | None = None
+) -> dict[str, Any]:
+    name = value.get("name")
+    sensitive_header = isinstance(name, str) and bool(_CREDENTIAL_KEY.search(name))
+    out: dict[Any, Any] = {}
+    for k, v in value.items():
+        clean_k = redact_secrets(k) if isinstance(k, str) else k
+        is_oast_canary = (
+            parent_key == "oast_proof" and isinstance(k, str) and k.lower() == "token"
+        )
+        if is_oast_canary:
+            out[clean_k] = _redact_tree(v)
+        elif (isinstance(k, str) and _CREDENTIAL_KEY.search(k)) or (
+            k == "value" and sensitive_header
+        ):
+            out[clean_k] = _REDACTED
+        else:
+            out[clean_k] = _redact_tree(v, parent_key=k if isinstance(k, str) else None)
+    return out
+
+
 def _redact_tree(value: Any, *, parent_key: str | None = None) -> Any:
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, Mapping):
-        name = value.get("name")
-        sensitive_header = isinstance(name, str) and bool(_CREDENTIAL_KEY.search(name))
-        out: dict[Any, Any] = {}
-        for k, v in value.items():
-            clean_k = redact_secrets(k) if isinstance(k, str) else k
-            is_oast_canary = (
-                parent_key == "oast_proof" and isinstance(k, str) and k.lower() == "token"
-            )
-            if is_oast_canary:
-                out[clean_k] = _redact_tree(v)
-            elif (isinstance(k, str) and _CREDENTIAL_KEY.search(k)) or (
-                k == "value" and sensitive_header
-            ):
-                out[clean_k] = _REDACTED
-            else:
-                out[clean_k] = _redact_tree(v, parent_key=k if isinstance(k, str) else None)
-        return out
+        return _redact_mapping(value, parent_key=parent_key)
     if isinstance(value, list | tuple):
         if len(value) == 2 and isinstance(value[0], str) and _CREDENTIAL_KEY.search(value[0]):
             return [redact_secrets(value[0]), _REDACTED]
@@ -457,4 +463,4 @@ def export_task_sarif(
         "version": _SARIF_VERSION,
         "runs": [run],
     }
-    return _redact_tree(sarif_doc)
+    return _redact_mapping(sarif_doc)

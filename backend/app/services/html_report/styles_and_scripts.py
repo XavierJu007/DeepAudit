@@ -5,11 +5,11 @@ from __future__ import annotations
 import html
 import json
 import re
-from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Any
+from typing import Any, TypedDict
 
 from app.services.audit_engine.audit_domain import (
     ISSUE_DOMAINS,
@@ -289,7 +289,10 @@ def _vuln_token_pattern(token: str) -> re.Pattern[str]:
 
 
 def infer_cwe(finding: Mapping[str, Any]) -> str | None:
-    explicit = _hr_attr('normalize_cwe_id', normalize_cwe_id)(finding.get("cwe_id"))
+    norm_cwe_fn: Callable[[str | None], str | None] = _hr_attr(
+        "normalize_cwe_id", normalize_cwe_id
+    )
+    explicit = norm_cwe_fn(finding.get("cwe_id"))
     if explicit:
         return explicit
     for field in ("vulnerability_type", "issue_type", "title"):
@@ -425,7 +428,9 @@ def build_domain_severity_matrix(
     findings: Sequence[Mapping[str, Any]],
 ) -> dict[str, dict[str, int]]:
     """Count active findings by issue_domain x severity."""
-    matrix = {dom: dict.fromkeys(SEVERITY_ORDER, 0) for dom in ISSUE_DOMAINS}
+    matrix: dict[str, dict[str, int]] = {
+        dom: dict.fromkeys(SEVERITY_ORDER, 0) for dom in ISSUE_DOMAINS
+    }
     for finding in findings:
         dom = finding.get("issue_domain") or _hr_attr('extract_issue_domain', extract_issue_domain)(finding)
         dom_key = normalize_issue_domain(dom, "security")
@@ -450,7 +455,8 @@ def resolve_generated_timestamp(task: Mapping[str, Any]) -> str:
             dt = val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
             return dt.isoformat()
         if isinstance(val, str) and val.strip():
-            return _hr_attr('safe_redact', safe_redact)(val.strip())
+            redact_fn: Callable[[Any], str] = _hr_attr("safe_redact", safe_redact)
+            return redact_fn(val.strip())
     return datetime.now(UTC).isoformat()
 
 
@@ -471,32 +477,38 @@ def extract_reachable_sca_summary(
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         items = raw.get("findings")
     cve_list = [dict(c) for c in (items or ()) if isinstance(c, Mapping)]
-    summary = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {}
+    raw_summary = raw.get("summary")
+    summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
 
+    rc_raw = summary.get("reachable_confirmed")
     reachable = int(
-        summary.get("reachable_confirmed")
-        if summary.get("reachable_confirmed") is not None
+        rc_raw
+        if rc_raw is not None
         else sum(1 for c in cve_list if str(c.get("reachability")) == "reachable_confirmed")
     )
+    imported_raw = summary.get("imported_only")
     imported = int(
-        summary.get("imported_only")
-        if summary.get("imported_only") is not None
+        imported_raw
+        if imported_raw is not None
         else sum(1 for c in cve_list if str(c.get("reachability")) == "imported_only")
     )
+    unreachable_raw = summary.get("unreachable_dependency")
     unreachable = int(
-        summary.get("unreachable_dependency")
-        if summary.get("unreachable_dependency") is not None
+        unreachable_raw
+        if unreachable_raw is not None
         else sum(1 for c in cve_list if str(c.get("reachability")) == "unreachable_dependency")
     )
+    total_vulns_raw = summary.get("total_vulnerabilities")
     total_vulns = int(
-        summary.get("total_vulnerabilities")
-        if summary.get("total_vulnerabilities") is not None
+        total_vulns_raw
+        if total_vulns_raw is not None
         else max(len(cve_list), reachable + imported + unreachable)
     )
     total_deps = int(summary.get("total_dependencies") or 0)
+    noise_raw = summary.get("noise_reduction_pct")
     noise_pct = float(
-        summary.get("noise_reduction_pct")
-        if summary.get("noise_reduction_pct") is not None
+        noise_raw
+        if noise_raw is not None
         else (round((unreachable / total_vulns) * 100.0, 1) if total_vulns else 0.0)
     )
     return {
@@ -517,7 +529,8 @@ def extract_hotspots_data(
 ) -> tuple[str, list[tuple[str, float]], dict[str, Any]]:
     """Return `(kind, [(label, score)], metrics_summary)` for quality/performance hotspots."""
     stats = repo_stats if isinstance(repo_stats, Mapping) else {}
-    recon = stats.get("recon_model") if isinstance(stats.get("recon_model"), Mapping) else {}
+    raw_recon = stats.get("recon_model")
+    recon: Mapping[str, Any] = raw_recon if isinstance(raw_recon, Mapping) else {}
     norm_domain = normalize_audit_domain(audit_domain, "security")
 
     candidate_keys: tuple[tuple[str, str], ...]
@@ -534,11 +547,8 @@ def extract_hotspots_data(
             if not isinstance(payload, Mapping):
                 continue
             raw_hotspots = payload.get("hotspots")
-            metrics = (
-                dict(payload.get("metrics_summary"))
-                if isinstance(payload.get("metrics_summary"), Mapping)
-                else {}
-            )
+            raw_metrics = payload.get("metrics_summary")
+            metrics = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else {}
             bars: list[tuple[str, float]] = []
             if isinstance(raw_hotspots, Mapping):
                 bars = [
@@ -559,7 +569,7 @@ def extract_hotspots_data(
 
     # Fallback: aggregate active findings by file_path for pure quality/performance views.
     weights = {"critical": 35.0, "high": 22.0, "medium": 12.0, "low": 6.0, "info": 2.0}
-    file_scores: Counter[str] = Counter()
+    file_scores: defaultdict[str, float] = defaultdict(float)
     domain_filter = norm_domain if norm_domain in {"quality", "performance"} else None
     for f in findings:
         f_dom = f.get("issue_domain") or _hr_attr('extract_issue_domain', extract_issue_domain)(f)
@@ -661,9 +671,10 @@ def extract_patch_status(
     pv_by_id: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve redacted patch verification status from finding metadata or repo_stats."""
+    redact_fn: Callable[[Any], str] = _hr_attr("safe_redact", safe_redact)
     direct = finding.get("patch_status")
     if isinstance(direct, str) and direct.strip():
-        return _hr_attr('safe_redact', safe_redact)(direct.strip().lower())
+        return redact_fn(direct.strip().lower())
     for container_key in ("finding_metadata", "verification_result"):
         container = finding.get(container_key)
         if isinstance(container, Mapping):
@@ -671,10 +682,10 @@ def extract_patch_status(
             if isinstance(pv, Mapping):
                 st = pv.get("patch_status")
                 if isinstance(st, str) and st.strip():
-                    return _hr_attr('safe_redact', safe_redact)(st.strip().lower())
+                    return redact_fn(st.strip().lower())
             direct_nested = container.get("patch_status")
             if isinstance(direct_nested, str) and direct_nested.strip():
-                return _hr_attr('safe_redact', safe_redact)(direct_nested.strip().lower())
+                return redact_fn(direct_nested.strip().lower())
     va = finding.get("verification_artifact")
     if isinstance(va, Mapping):
         pv = va.get("patch_verification")
@@ -683,10 +694,10 @@ def extract_patch_status(
             and isinstance(pv.get("patch_status"), str)
             and pv["patch_status"].strip()
         ):
-            return _hr_attr('safe_redact', safe_redact)(pv["patch_status"].strip().lower())
+            return redact_fn(pv["patch_status"].strip().lower())
         st = va.get("patch_status")
         if isinstance(st, str) and st.strip():
-            return _hr_attr('safe_redact', safe_redact)(st.strip().lower())
+            return redact_fn(st.strip().lower())
     lookup = pv_by_id if pv_by_id is not None else _hr_attr('_build_patch_verification_index', _build_patch_verification_index)(repo_stats)
     if lookup:
         for id_key in ("id", "finding_id", "candidate_id"):
@@ -709,6 +720,13 @@ def _patch_status_badge_class(patch_status: str) -> str:
     }:
         return "patch-failed"
     return "patch-inconclusive"
+
+
+class _CweTop25Hit(TypedDict):
+    cwe_id: str
+    rank: int
+    label: str
+    count: int
 
 
 def build_compliance_matrix(
@@ -738,18 +756,16 @@ def build_compliance_matrix(
         if _hr_attr('_extract_dual_proof_outcome', _extract_dual_proof_outcome)(finding, dp_by_id) == "VERIFIED_FIX":
             dual_proof_verified += 1
 
-    cwe_top25_hits = sorted(
-        (
-            {
-                "cwe_id": cwe,
-                "rank": CWE_TOP_25_2024[cwe][0],
-                "label": CWE_TOP_25_2024[cwe][1],
-                "count": count,
-            }
-            for cwe, count in cwe_counts.items()
-        ),
-        key=lambda item: item["rank"],
-    )
+    cwe_hits: list[_CweTop25Hit] = [
+        {
+            "cwe_id": cwe,
+            "rank": CWE_TOP_25_2024[cwe][0],
+            "label": CWE_TOP_25_2024[cwe][1],
+            "count": count,
+        }
+        for cwe, count in cwe_counts.items()
+    ]
+    cwe_top25_hits = sorted(cwe_hits, key=lambda item: item["rank"])
 
     if dual_proof_verified == 0 and isinstance(repo_stats, Mapping):
         dp_summary = repo_stats.get("dual_proof_summary")

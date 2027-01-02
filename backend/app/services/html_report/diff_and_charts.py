@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Protocol
 
 from pygments import lex
 from pygments.lexers import DiffLexer
@@ -24,11 +24,22 @@ from .styles_and_scripts import (
 )
 
 
+class _AttackPathRenderer(Protocol):
+    def __call__(
+        self,
+        nodes: Sequence[Mapping[str, str]],
+        *,
+        svg_id: str,
+        title: str,
+    ) -> str: ...
+
+
 def _edge_style(kind: str) -> tuple[str, bool]:
     norm = (kind or "direct").strip().lower()
-    if norm in _hr_attr('_EDGE_COLORS', _EDGE_COLORS):
-        return _hr_attr('_EDGE_COLORS', _EDGE_COLORS)[norm]
-    for prefix, style in _hr_attr('_EDGE_COLORS', _EDGE_COLORS).items():
+    edge_colors: Mapping[str, tuple[str, bool]] = _hr_attr("_EDGE_COLORS", _EDGE_COLORS)
+    if norm in edge_colors:
+        return edge_colors[norm]
+    for prefix, style in edge_colors.items():
         if prefix in norm:
             return style
     return ("#78716c", False)
@@ -316,7 +327,10 @@ def render_side_by_side_diff(diff_text: str) -> str:
         for ln in raw_lines
     )
     if not has_diff_changes:
-        return _hr_attr('highlight_diff_pygments', highlight_diff_pygments)(redacted)
+        highlight_fn: Callable[[str], str] = _hr_attr(
+            "highlight_diff_pygments", highlight_diff_pygments
+        )
+        return highlight_fn(redacted)
 
     rows_html: list[str] = []
     pending_del: list[tuple[int, str]] = []
@@ -629,7 +643,8 @@ def _render_call_chain_dag(chain: Mapping[str, Any], index: int) -> str:
             },
         ]
     title = f"Call chain {index + 1}: {nodes[0]['label']} -> {nodes[-1]['label']}"
-    return _hr_attr('_render_attack_path_svg', _render_attack_path_svg)(nodes, svg_id=f"cc{index}", title=title)
+    render_svg: _AttackPathRenderer = _hr_attr("_render_attack_path_svg", _render_attack_path_svg)
+    return render_svg(nodes, svg_id=f"cc{index}", title=title)
 
 
 def _render_evidence_chain_dag(steps: Sequence[Any], finding_index: int) -> str:
@@ -653,4 +668,5 @@ def _render_evidence_chain_dag(steps: Sequence[Any], finding_index: int) -> str:
     if not nodes:
         return ""
     title = f"Attack path {finding_index + 1}: {nodes[0]['label']} -> {nodes[-1]['label']}"
-    return _hr_attr('_render_attack_path_svg', _render_attack_path_svg)(nodes, svg_id=f"ev{finding_index}", title=title)
+    render_svg: _AttackPathRenderer = _hr_attr("_render_attack_path_svg", _render_attack_path_svg)
+    return render_svg(nodes, svg_id=f"ev{finding_index}", title=title)
