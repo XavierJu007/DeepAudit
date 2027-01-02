@@ -239,8 +239,7 @@ def enrich_cross_file_context(
         sink_calls = [c for c in enclosing.calls if line_start <= c.line <= end]
         for call in sink_calls:
             for callee in resolve_callees_fn(target_info, call.name, ast_cache):
-                for sd in callee.sink_defenses:
-                    sink_defenses.append(sd)
+                sink_defenses.extend(callee.sink_defenses)
                 for _wline, (w_sym, sql_param_idx) in callee.sql_param_wrapper_lines.items():
                     sql_is_const = sql_param_idx in call.const_arg_indices
                     if sql_is_const and call.has_multiple_args:
@@ -263,8 +262,7 @@ def enrich_cross_file_context(
                                 detail=f"wrapper {callee.name} called with dynamic SQL at {norm_rel}:{call.line}",
                             )
                         )
-                for us in callee.unsafe_sinks:
-                    unsafe_notes.append(us)
+                unsafe_notes.extend(callee.unsafe_sinks)
 
     # Dedupe and assemble sink_safety list.
     entrypoints = _dedupe_guards(entrypoints)

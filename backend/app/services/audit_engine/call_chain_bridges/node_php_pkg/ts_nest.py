@@ -106,9 +106,11 @@ def _process_nest_class(
         ctor_body = "\n".join(lines[max(0, csym.line_start - 1) : min(len(lines), csym.line_end)])
         param_types: dict[str, str] = {}
         if paren := re.search(r"\((.*)\)", csym.signature, re.S):
-            for pname, tname in _NEST_CTOR_PARAM_RE.findall(paren.group(1)):
-                if tname in graph.classes_by_name:
-                    param_types[pname] = tname
+            param_types = {
+                pname: tname
+                for pname, tname in _NEST_CTOR_PARAM_RE.findall(paren.group(1))
+                if tname in graph.classes_by_name
+            }
         for fname, rhs in _NEST_THIS_ASSIGN_VAR_RE.findall(ctor_body):
             if rhs in param_types:
                 _record_ts_di(fname, param_types[rhs])

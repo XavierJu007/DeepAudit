@@ -110,11 +110,11 @@ def _copy_workspace(source_root: Path, dest_dir: Path) -> None:
 
 
 def _chmod_workspace_copy(workspace_copy: Path) -> None:
-    """Make an isolated temp workspace copy readable/writable by container uid 65534."""
+    """Restrict an isolated temp workspace copy to owner access before archiving into a container."""
     for dirpath, dirnames, filenames in os.walk(workspace_copy, followlinks=False):
         current = Path(dirpath)
         if not current.is_symlink():
-            os.chmod(current, 0o777)
+            os.chmod(current, 0o700)
         for dirname in list(dirnames):
             child = current / dirname
             if child.is_symlink():
@@ -125,8 +125,8 @@ def _chmod_workspace_copy(workspace_copy: Path) -> None:
                 continue
             try:
                 mode = stat.S_IMODE(fpath.stat().st_mode)
-                exec_bits = 0o111 if (mode & 0o100) else 0
-                os.chmod(fpath, 0o666 | exec_bits)
+                exec_bit = 0o100 if (mode & 0o100) else 0
+                os.chmod(fpath, 0o600 | exec_bit)
             except OSError:
                 continue
 
@@ -634,15 +634,19 @@ def _run_isolated_container(
         "GOTOOLCHAIN": "local",
     }
     if extra_env:
-        for key, val in extra_env.items():
-            if (
-                isinstance(key, str)
-                and key
-                and not _has_control_chars(key)
-                and isinstance(val, str)
-                and not _has_control_chars(val)
-            ):
-                environment[key] = val
+        environment.update(
+            {
+                key: val
+                for key, val in extra_env.items()
+                if (
+                    isinstance(key, str)
+                    and key
+                    and not _has_control_chars(key)
+                    and isinstance(val, str)
+                    and not _has_control_chars(val)
+                )
+            }
+        )
 
     tmpfs = {"/tmp": "size=512m,rw,nosuid,nodev,mode=1777"}
     if mount_work_tmpfs and workspace_mount_path == "/workspace":

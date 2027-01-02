@@ -133,11 +133,11 @@ def run_dual_proof_verification(
     with tempfile.TemporaryDirectory(prefix="shadowlens-dp-") as tmp_root:
         tmp_path = Path(tmp_root)
         poc_dir = tmp_path / "poc"
-        poc_dir.mkdir(mode=0o755)
+        poc_dir.mkdir(mode=0o700)
         poc_file = poc_dir / poc_filename
         poc_file.write_text(poc_script, encoding="utf-8")
-        os.chmod(poc_dir, 0o755)
-        os.chmod(poc_file, 0o644)
+        os.chmod(poc_dir, 0o700)
+        os.chmod(poc_file, 0o600)
 
         # Phase 1: execute PoC against unmodified workspace copy.
         before_copy = tmp_path / "before"

@@ -933,8 +933,7 @@ def _trace_chains(
                 if cb_groups:
                     for grp_line, grp_pairs in cb_groups:
                         merged_cb = dict(remapped_pt)
-                        for cp, csym in grp_pairs:
-                            merged_cb[cp] = csym
+                        merged_cb.update(grp_pairs)
                         _enqueue_bfs_edge(
                             queue=queue,
                             seen_states=seen_states,
