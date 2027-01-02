@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # isort: split
 from app.models.agent_task import (
@@ -56,17 +58,19 @@ from .helpers import (
 
 
 async def sync_pipeline_state(
-    session_factory: Callable,
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     task_id: str,
     snapshot: AuditPipelineResult,
     *,
-    checkpoint: dict | None = None,
+    checkpoint: dict[str, Any] | None = None,
     run_id: str | None = None,
 ) -> None:
     """Synchronize an AuditPipelineResult phase snapshot into PostgreSQL tables."""
-    sampled_at = _ps_attr('datetime', datetime).now(UTC)
+    sampled_at = _ps_attr("datetime", datetime).now(UTC)
     async with session_factory() as db:
-        task = await _ps_attr('_checkpoint_task', _checkpoint_task)(db, task_id, run_id, snapshot.status)
+        task = await _ps_attr("_checkpoint_task", _checkpoint_task)(
+            db, task_id, run_id, snapshot.status
+        )
         if task is None:
             return
         prev_status = task.status
@@ -81,8 +85,10 @@ async def sync_pipeline_state(
         }
         slice_id_map: dict[str, str] = {}
         for s in snapshot.slices:
-            key = _ps_attr('_clamp', _clamp)(s.slice_id, 255)
-            slice_row = _ps_attr('_write_slice', _write_slice)(db, task_id, s, existing_slices.get(key))
+            key = _ps_attr("_clamp", _clamp)(s.slice_id, 255)
+            slice_row = _ps_attr("_write_slice", _write_slice)(
+                db, task_id, s, existing_slices.get(key)
+            )
             existing_slices[key] = slice_row
             slice_id_map[s.slice_id] = slice_row.id
         # The planner can merge provisional Architect slices after their first durable write.
@@ -111,23 +117,23 @@ async def sync_pipeline_state(
                 sig_row = AuditSastSignal(
                     id=str(uuid4()),
                     task_id=task_id,
-                    tool_name=_ps_attr('_clamp', _clamp)(sig.tool_name, 100) or "sast",
-                    rule_id=_ps_attr('_clamp', _clamp)(sig.rule_id, 255) or "unknown",
-                    severity=_ps_attr('_clamp', _clamp)(sig.severity, 20) or "medium",
-                    file_path=_ps_attr('_clamp', _clamp)(sig.file_path, 500) or "",
-                    message=_ps_attr('_clean_pg_value', _clean_pg_value)(sig.message) or "",
+                    tool_name=_ps_attr("_clamp", _clamp)(sig.tool_name, 100) or "sast",
+                    rule_id=_ps_attr("_clamp", _clamp)(sig.rule_id, 255) or "unknown",
+                    severity=_ps_attr("_clamp", _clamp)(sig.severity, 20) or "medium",
+                    file_path=_ps_attr("_clamp", _clamp)(sig.file_path, 500) or "",
+                    message=_ps_attr("_clean_pg_value", _clean_pg_value)(sig.message) or "",
                 )
                 db.add(sig_row)
                 existing_signals[sig.signal_id] = sig_row
-            sig_row.cwe_id = _ps_attr('_clamp', _clamp)(sig.cwe_id, 32)
-            sig_row.severity = _ps_attr('_clamp', _clamp)(sig.severity, 20) or "medium"
+            sig_row.cwe_id = _ps_attr("_clamp", _clamp)(sig.cwe_id, 32)
+            sig_row.severity = _ps_attr("_clamp", _clamp)(sig.severity, 20) or "medium"
             sig_row.line_start = sig.line_start
             sig_row.line_end = sig.line_end
-            sig_row.message = _ps_attr('_clean_pg_value', _clean_pg_value)(sig.message) or ""
-            sig_row.snippet = _ps_attr('_clean_pg_value', _clean_pg_value)(sig.snippet)
-            sig_row.cluster_key = _ps_attr('_clamp', _clamp)(sig.cluster_key, 500)
-            sig_row.triage_status = _ps_attr('_clamp', _clamp)(sig.triage_status, 32) or "pending"
-            sig_row.raw_metadata = _ps_attr('_clean_pg_value', _clean_pg_value)(
+            sig_row.message = _ps_attr("_clean_pg_value", _clean_pg_value)(sig.message) or ""
+            sig_row.snippet = _ps_attr("_clean_pg_value", _clean_pg_value)(sig.snippet)
+            sig_row.cluster_key = _ps_attr("_clamp", _clamp)(sig.cluster_key, 500)
+            sig_row.triage_status = _ps_attr("_clamp", _clamp)(sig.triage_status, 32) or "pending"
+            sig_row.raw_metadata = _ps_attr("_clean_pg_value", _clean_pg_value)(
                 {"signal_id": sig.signal_id, "linked_candidate_id": sig.linked_finding_id}
             )
             signal_id_map[sig.signal_id] = sig_row.id
@@ -135,7 +141,9 @@ async def sync_pipeline_state(
         await db.flush()
 
         # 3. Upsert findings (preserving accepted, downgraded, unreviewed, and rejected_fp)
-        repo_stats_payload = _ps_attr('_clean_pg_value', _clean_pg_value)(dict(snapshot.repo_stats or {}))
+        repo_stats_payload = _ps_attr("_clean_pg_value", _clean_pg_value)(
+            dict(snapshot.repo_stats or {})
+        )
         gate_dict = (
             repo_stats_payload.get("live_confirmation_gate")
             if isinstance(repo_stats_payload.get("live_confirmation_gate"), dict)
@@ -188,14 +196,17 @@ async def sync_pipeline_state(
                 row = AgentFinding(
                     id=str(uuid4()),
                     task_id=task_id,
-                    vulnerability_type=_ps_attr('_clamp', _clamp)(cand.vulnerability_type, 100) or "other",
-                    severity=_ps_attr('_clamp', _clamp)(cand.severity.lower(), 20) or "medium",
-                    title=_ps_attr('_clamp', _clamp)(cand.title, 500) or untitled_fallback,
+                    vulnerability_type=_ps_attr("_clamp", _clamp)(cand.vulnerability_type, 100)
+                    or "other",
+                    severity=_ps_attr("_clamp", _clamp)(cand.severity.lower(), 20) or "medium",
+                    title=_ps_attr("_clamp", _clamp)(cand.title, 500) or untitled_fallback,
                 )
                 db.add(row)
                 existing_findings[cand.finding_id] = row
 
-            chain_dicts = _ps_attr('_clean_pg_value', _clean_pg_value)([step.model_dump() for step in cand.evidence_chain])
+            chain_dicts = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                [step.model_dump() for step in cand.evidence_chain]
+            )
             primary_snippet = chain_dicts[-1].get("code_snippet") if chain_dicts else None
             preconditions = (
                 "\n".join(cand.attack_preconditions)
@@ -210,7 +221,7 @@ async def sync_pipeline_state(
                 if cand.finding_id in gate_is_verified:
                     is_verified = bool(gate_is_verified[cand.finding_id])
                 else:
-                    is_verified = _ps_attr('_is_candidate_verified', _is_candidate_verified)(cand)
+                    is_verified = _ps_attr("_is_candidate_verified", _is_candidate_verified)(cand)
                 if cand.finding_id in gate_states:
                     confirmation_state = str(gate_states[cand.finding_id])
                 elif gate_dict is not None:
@@ -248,18 +259,24 @@ async def sync_pipeline_state(
             else:
                 status = FindingStatus.NEW
 
-            row.vulnerability_type = _ps_attr('_clamp', _clamp)(cand.vulnerability_type, 100) or "other"
-            row.severity = _ps_attr('_clamp', _clamp)(cand.severity.lower(), 20) or "medium"
-            row.original_severity = _ps_attr('_clamp', _clamp)((cand.original_severity or cand.severity).lower(), 20)
-            row.title = _ps_attr('_clamp', _clamp)(cand.title, 500) or untitled_fallback
-            row.description = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.summary or cand.title)
-            row.file_path = _ps_attr('_clamp', _clamp)(cand.file_path, 500)
+            row.vulnerability_type = (
+                _ps_attr("_clamp", _clamp)(cand.vulnerability_type, 100) or "other"
+            )
+            row.severity = _ps_attr("_clamp", _clamp)(cand.severity.lower(), 20) or "medium"
+            row.original_severity = _ps_attr("_clamp", _clamp)(
+                (cand.original_severity or cand.severity).lower(), 20
+            )
+            row.title = _ps_attr("_clamp", _clamp)(cand.title, 500) or untitled_fallback
+            row.description = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                cand.summary or cand.title
+            )
+            row.file_path = _ps_attr("_clamp", _clamp)(cand.file_path, 500)
             row.line_start = cand.line_start
             row.line_end = cand.line_end
-            row.function_name = _ps_attr('_clamp', _clamp)(cand.symbol_name, 255)
-            row.code_snippet = _ps_attr('_clean_pg_value', _clean_pg_value)(primary_snippet)
-            row.code_context = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.code_context)
-            row.cwe_id = _ps_attr('_clamp', _clamp)(cand.cwe_id, 32)
+            row.function_name = _ps_attr("_clamp", _clamp)(cand.symbol_name, 255)
+            row.code_snippet = _ps_attr("_clean_pg_value", _clean_pg_value)(primary_snippet)
+            row.code_context = _ps_attr("_clean_pg_value", _clean_pg_value)(cand.code_context)
+            row.cwe_id = _ps_attr("_clamp", _clamp)(cand.cwe_id, 32)
             row.evidence_chain = chain_dicts
             row.dataflow_path = (
                 [
@@ -278,33 +295,45 @@ async def sync_pipeline_state(
                 else None
             )
             row.hard_gate_passed = cand.hard_gate_passed
-            row.critic_verdict = _ps_attr('_clamp', _clamp)(cand.critic_verdict, 32)
+            row.critic_verdict = _ps_attr("_clamp", _clamp)(cand.critic_verdict, 32)
             row.critic_confidence = cand.critic_confidence
-            row.critic_reasoning = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.critic_reasoning)
-            row.counter_evidence = _ps_attr('_clean_pg_value', _clean_pg_value)(list(cand.counter_evidence))
-            row.attack_preconditions = _ps_attr('_clean_pg_value', _clean_pg_value)(preconditions) or None
+            row.critic_reasoning = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                cand.critic_reasoning
+            )
+            row.counter_evidence = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                list(cand.counter_evidence)
+            )
+            row.attack_preconditions = (
+                _ps_attr("_clean_pg_value", _clean_pg_value)(preconditions) or None
+            )
             row.verification_tier = (
-                _ps_attr('_clamp', _clamp)(cand.verification_tier, 32)
+                _ps_attr("_clamp", _clamp)(cand.verification_tier, 32)
                 or VerificationTier.UNVERIFIED
             )
             row.is_verified = is_verified
-            row.status = _ps_attr('_clamp', _clamp)(status, 30) or FindingStatus.NEW
+            row.status = _ps_attr("_clamp", _clamp)(status, 30) or FindingStatus.NEW
             row.has_poc = bool(cand.poc_script)
-            row.poc_code = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.poc_script)
+            row.poc_code = _ps_attr("_clean_pg_value", _clean_pg_value)(cand.poc_script)
             row.poc_output = (
                 None
                 if row.verification_tier == VerificationTier.TIER_C_STATIC
-                else _ps_attr('_clean_pg_value', _clean_pg_value)(cand.poc_output)
+                else _ps_attr("_clean_pg_value", _clean_pg_value)(cand.poc_output)
             )
             row.poc_steps = (
-                _ps_attr('_clean_pg_value', _clean_pg_value)(list(cand.reproduction_steps)) if cand.reproduction_steps else None
+                _ps_attr("_clean_pg_value", _clean_pg_value)(list(cand.reproduction_steps))
+                if cand.reproduction_steps
+                else None
             )
-            row.suggestion = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.remediation_guide)
-            row.fix_description = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.remediation_guide)
-            row.fix_code = _ps_attr('_clean_pg_value', _clean_pg_value)(cand.fix_diff)
+            row.suggestion = _ps_attr("_clean_pg_value", _clean_pg_value)(cand.remediation_guide)
+            row.fix_description = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                cand.remediation_guide
+            )
+            row.fix_code = _ps_attr("_clean_pg_value", _clean_pg_value)(cand.fix_diff)
             row.slice_id = slice_id_map.get(cand.slice_id) if cand.slice_id else None
             row.signal_id = signal_id_map.get(cand.signal_id) if cand.signal_id else None
-            row.fingerprint = _ps_attr('_clamp', _clamp)(cand.fingerprint or row.generate_fingerprint(), 64)
+            row.fingerprint = _ps_attr("_clamp", _clamp)(
+                cand.fingerprint or row.generate_fingerprint(), 64
+            )
             framework_caveat = row.verification_tier == VerificationTier.TIER_B_SCRIPT
             safe_blind_repro = (
                 redact_blind_repro_payload(cand.blind_repro)
@@ -336,9 +365,13 @@ async def sync_pipeline_state(
                 next_meta["ensemble_meta"] = prev_meta["ensemble_meta"]
             raw_issue_domain = getattr(cand, "issue_domain", None)
             if raw_issue_domain is not None:
-                next_meta["issue_domain"] = _ps_attr('normalize_issue_domain', normalize_issue_domain)(raw_issue_domain)
+                next_meta["issue_domain"] = _ps_attr(
+                    "normalize_issue_domain", normalize_issue_domain
+                )(raw_issue_domain)
             else:
-                next_meta["issue_domain"] = _ps_attr('normalize_issue_domain', normalize_issue_domain)(prev_meta.get("issue_domain"))
+                next_meta["issue_domain"] = _ps_attr(
+                    "normalize_issue_domain", normalize_issue_domain
+                )(prev_meta.get("issue_domain"))
             raw_domain_metrics = getattr(cand, "domain_metrics", None)
             if isinstance(raw_domain_metrics, dict):
                 next_meta["domain_metrics"] = raw_domain_metrics
@@ -404,7 +437,7 @@ async def sync_pipeline_state(
                     suppressed_candidate_ids.add(cand.finding_id)
             elif cand.critic_verdict != CriticVerdict.REJECTED_FP:
                 active_candidate_entries.append((cand_fp, str(row.severity or "").lower()))
-            row.finding_metadata = _ps_attr('_clean_pg_value', _clean_pg_value)(next_meta)
+            row.finding_metadata = _ps_attr("_clean_pg_value", _clean_pg_value)(next_meta)
 
             prev_vr = (
                 dict(row.verification_result) if isinstance(row.verification_result, dict) else {}
@@ -420,10 +453,10 @@ async def sync_pipeline_state(
                 prev_vr["blind_repro"] = safe_blind_repro
             if isinstance(pv_entry, dict):
                 prev_vr["patch_verification"] = pv_entry
-            row.verification_result = _ps_attr('_clean_pg_value', _clean_pg_value)(prev_vr)
+            row.verification_result = _ps_attr("_clean_pg_value", _clean_pg_value)(prev_vr)
 
             if is_verified and row.verified_at is None:
-                row.verified_at = _ps_attr('datetime', datetime).now(UTC)
+                row.verified_at = _ps_attr("datetime", datetime).now(UTC)
             if row.is_verified and cand.finding_id not in suppressed_candidate_ids:
                 persisted_verified_count += 1
             if is_new_finding and cand.critic_verdict != CriticVerdict.REJECTED_FP:
@@ -451,7 +484,7 @@ async def sync_pipeline_state(
         notes = snapshot.blackboard_notes or {}
         defenses_map = notes.get("defense_primitives") or notes.get("defenses") or {}
         delta = ((checkpoint or {}).get("metadata") or {}).get("blackboard_delta")
-        await _ps_attr('_sync_notes', _sync_notes)(db, task_id, notes, delta)
+        await _ps_attr("_sync_notes", _sync_notes)(db, task_id, notes, delta)
 
         # 5. Upsert AgentTreeNodes
         existing_nodes = {
@@ -463,8 +496,14 @@ async def sync_pipeline_state(
             .all()
         }
         for node in snapshot.agent_nodes:
-            aid = _ps_attr('_clamp', _clamp)(node.agent_id, 50) or node.agent_id[:50]
-            _ps_attr('_write_node', _write_node)(db, task_id, node, existing_nodes.get(aid), slice_id_map.get(node.slice_id) if node.slice_id is not None else None)
+            aid = _ps_attr("_clamp", _clamp)(node.agent_id, 50) or node.agent_id[:50]
+            _ps_attr("_write_node", _write_node)(
+                db,
+                task_id,
+                node,
+                existing_nodes.get(aid),
+                slice_id_map.get(node.slice_id) if node.slice_id is not None else None,
+            )
             if node.agent_id == "orchestrator":
                 plan = task.audit_plan or {}
                 task.audit_plan = {
@@ -496,7 +535,9 @@ async def sync_pipeline_state(
 
         zh = normalize_output_language((task.audit_plan or {}).get("output_language")) != "en-US"
         interruption_reasons = (
-            _ps_attr('_collect_interruption_reasons', _collect_interruption_reasons)(snapshot, zh=zh)
+            _ps_attr("_collect_interruption_reasons", _collect_interruption_reasons)(
+                snapshot, zh=zh
+            )
             if snapshot.status in {"partial", "budget_exhausted", "failed", "timed_out"}
             else []
         )
@@ -507,7 +548,9 @@ async def sync_pipeline_state(
             skipped_scope_count = sum(1 for s in snapshot.slices if s.status == "skipped_scope")
             if skipped_scope_count or "slices_skipped_scope" in repo_stats_payload:
                 repo_stats_payload["slices_skipped_scope"] = skipped_scope_count
-        breakdown = _ps_attr('compute_verification_breakdown', compute_verification_breakdown)(active_findings)
+        breakdown = _ps_attr("compute_verification_breakdown", compute_verification_breakdown)(
+            active_findings
+        )
         raw_telemetry = repo_stats_payload.get("stage_telemetry")
         telemetry_dict = dict(raw_telemetry) if isinstance(raw_telemetry, dict) else {}
         raw_existing_vb = telemetry_dict.get("verification_breakdown")
@@ -520,12 +563,14 @@ async def sync_pipeline_state(
             "languages": (snapshot.repo_stats or {}).get("languages", {}),
             "entrypoints_count": sum(len(s.entry_points) for s in snapshot.slices),
             "defenses_count": len(defenses_map),
-            "warnings": _ps_attr('_clean_pg_value', _clean_pg_value)(list(snapshot.warnings)),
+            "warnings": _ps_attr("_clean_pg_value", _clean_pg_value)(list(snapshot.warnings)),
             "active_findings_count": len(active_findings),
             "suppressed_count": suppressed_count,
         }
         if interruption_reasons:
-            summary_payload["interruption_reasons"] = _ps_attr('_clean_pg_value', _clean_pg_value)(interruption_reasons)
+            summary_payload["interruption_reasons"] = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                interruption_reasons
+            )
         recon_model = (
             repo_stats_payload.get("recon_model")
             if isinstance(repo_stats_payload.get("recon_model"), dict)
@@ -553,7 +598,9 @@ async def sync_pipeline_state(
             "performance_hotspots",
         ):
             if mirror_key in repo_stats_payload and repo_stats_payload[mirror_key] is not None:
-                summary_payload[mirror_key] = _ps_attr('_clean_pg_value', _clean_pg_value)(repo_stats_payload[mirror_key])
+                summary_payload[mirror_key] = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                    repo_stats_payload[mirror_key]
+                )
         task.attack_surface_summary = summary_payload
         task.total_files = int((snapshot.repo_stats or {}).get("total_files", 0) or 0)
         task.indexed_files = task.total_files
@@ -613,8 +660,10 @@ async def sync_pipeline_state(
                     "Click Resume to continue from the latest checkpoint."
                 )
         elif snapshot.status == "partial":
-            task.error_message = _ps_attr('_clean_pg_value', _clean_pg_value)(
-                _ps_attr('_format_partial_error_message', _format_partial_error_message)(snapshot, interruption_reasons, zh=zh)
+            task.error_message = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                _ps_attr("_format_partial_error_message", _format_partial_error_message)(
+                    snapshot, interruption_reasons, zh=zh
+                )
             )
         else:
             task.error_message = None
@@ -628,7 +677,7 @@ async def sync_pipeline_state(
             }
             and task.completed_at is None
         ):
-            task.completed_at = _ps_attr('datetime', datetime).now(UTC)
+            task.completed_at = _ps_attr("datetime", datetime).now(UTC)
 
         alert_dispatch_info: tuple[str, str, dict[str, Any]] | None = None
         if (
@@ -700,7 +749,7 @@ async def sync_pipeline_state(
                     "task_id": task.id,
                     "task_name": task.name or task.id,
                     "status": task.status,
-                    "audit_domain": _ps_attr('normalize_audit_domain', normalize_audit_domain)(
+                    "audit_domain": _ps_attr("normalize_audit_domain", normalize_audit_domain)(
                         (task.audit_plan or {}).get("audit_domain")
                     ),
                     "findings_count": len(active_findings),
@@ -741,21 +790,27 @@ async def sync_pipeline_state(
             )
         stream_project_id = task.project_id
         if checkpoint is not None:
-            await _ps_attr('_add_checkpoint', _add_checkpoint)(db, task, checkpoint)
+            await _ps_attr("_add_checkpoint", _add_checkpoint)(db, task, checkpoint)
         await db.commit()
     if stream_project_id:
         for finding_summary in new_finding_events:
-            _ps_attr('publish_nornelle_event_sync_or_async', publish_nornelle_event_sync_or_async)(
+            _ps_attr("publish_nornelle_event_sync_or_async", publish_nornelle_event_sync_or_async)(
                 stream_project_id, "finding_discovered", finding_summary
             )
     if terminal_status_event is not None:
         proj_id, status_payload = terminal_status_event
-        _ps_attr('publish_nornelle_event_sync_or_async', publish_nornelle_event_sync_or_async)(proj_id, "task_status_changed", status_payload)
+        _ps_attr("publish_nornelle_event_sync_or_async", publish_nornelle_event_sync_or_async)(
+            proj_id, "task_status_changed", status_payload
+        )
     if alert_dispatch_info is not None:
         proj_id, alert_event, alert_summary = alert_dispatch_info
-        await _ps_attr('_dispatch_task_alerts_safely', _dispatch_task_alerts_safely)(proj_id, alert_summary, event=alert_event)
+        await _ps_attr("_dispatch_task_alerts_safely", _dispatch_task_alerts_safely)(
+            proj_id, alert_summary, event=alert_event
+        )
         if (
             alert_event == "audit_completed"
             and int(alert_summary.get("new_critical_high_count") or 0) > 0
         ):
-            await _ps_attr('_dispatch_task_alerts_safely', _dispatch_task_alerts_safely)(proj_id, alert_summary, event="new_critical_high")
+            await _ps_attr("_dispatch_task_alerts_safely", _dispatch_task_alerts_safely)(
+                proj_id, alert_summary, event="new_critical_high"
+            )

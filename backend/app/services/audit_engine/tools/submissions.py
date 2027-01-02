@@ -122,17 +122,13 @@ class FindingInput(_CandidateFindingCore):
         if value is None:
             return None
         if len(value) > _MAX_DOMAIN_METRICS_KEYS:
-            raise ValueError(
-                f"domain_metrics must contain at most {_MAX_DOMAIN_METRICS_KEYS} keys"
-            )
+            raise ValueError(f"domain_metrics must contain at most {_MAX_DOMAIN_METRICS_KEYS} keys")
         try:
             encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"domain_metrics must be valid finite JSON: {exc}") from exc
         if len(encoded.encode("utf-8")) > _MAX_DOMAIN_METRICS_BYTES:
-            raise ValueError(
-                f"domain_metrics must not exceed {_MAX_DOMAIN_METRICS_BYTES} bytes"
-            )
+            raise ValueError(f"domain_metrics must not exceed {_MAX_DOMAIN_METRICS_BYTES} bytes")
         return value
 
 
@@ -257,6 +253,8 @@ def merge_preserved_verification_artifact(
     if new_artifact is None:
         return preserved
     return {**preserved, **new_artifact}
+
+
 # CandidateFinding is also the persisted record. Only these fields originate
 # with the hunter. Gate, review, verification and author metadata have other owners.
 _CANDIDATE_FIELDS = {
@@ -282,7 +280,7 @@ _CANDIDATE_FIELDS = {
 }
 
 
-def _submitted(kind: str, data: dict, *, terminal: bool = False) -> ToolExecutionResult:
+def _submitted(kind: str, data: dict[str, Any], *, terminal: bool = False) -> ToolExecutionResult:
     identifier = data.get("finding_id") or data.get("slice_id") or ""
     return ToolExecutionResult(
         content=f"Recorded {kind} {identifier}".rstrip() + ".",
@@ -291,7 +289,7 @@ def _submitted(kind: str, data: dict, *, terminal: bool = False) -> ToolExecutio
     )
 
 
-def authored_custom_signal_ids(snapshot: dict, agent_id: str) -> set[str]:
+def authored_custom_signal_ids(snapshot: dict[str, Any], agent_id: str) -> set[str]:
     return {
         sid
         for note in snapshot.get("custom_rules", ())
@@ -342,10 +340,7 @@ class SubmitArtifactTool(AuditTool[Submission]):
                 finding.expected_observation = None
                 finding.verification_artifact = preserved_artifact
             update = payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
-            if (
-                preserved_artifact
-                and isinstance(update.get("verification_artifact"), dict)
-            ):
+            if preserved_artifact and isinstance(update.get("verification_artifact"), dict):
                 update["verification_artifact"] = merge_preserved_verification_artifact(
                     preserved_artifact, update["verification_artifact"]
                 )

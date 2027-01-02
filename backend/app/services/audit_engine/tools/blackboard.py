@@ -1,7 +1,7 @@
 """Task memory, signal filtering and paginated artifact reads."""
 
 from collections.abc import Mapping
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -43,7 +43,7 @@ class QuerySignalsTool(AuditTool[QuerySignalsArgs]):
         page = matches[args.offset : args.offset + args.limit]
         if page:
             nonce = generate_fence_nonce()
-            framed_page: list[dict] = []
+            framed_page: list[dict[str, Any]] = []
             for sig in page:
                 if isinstance(sig, Mapping):
                     item = dict(sig)
@@ -73,7 +73,7 @@ class SignalTriage(ToolArgs):
     triage_status: TriageStatus
     linked_finding_id: str | None = None
 
-    def apply(self, signals: dict) -> SastSignal:
+    def apply(self, signals: dict[str, Any]) -> SastSignal:
         if self.signal_id not in signals:
             raise ValueError(f"Unknown signal_id: {self.signal_id}")
         return SastSignal.model_validate(
@@ -144,7 +144,13 @@ class ArchitectBlackboardArgs(_ArchitectFields):
 
 
 class HunterBlackboardArgs(_HunterFields):
-    action: Literal["read_digest", "get_function_summary", "record_defense", "record_function_summary", "update_signal_triage"]
+    action: Literal[
+        "read_digest",
+        "get_function_summary",
+        "record_defense",
+        "record_function_summary",
+        "update_signal_triage",
+    ]
 
     @model_validator(mode="after")
     def check_payload(self) -> Self:
@@ -153,8 +159,12 @@ class HunterBlackboardArgs(_HunterFields):
 
 class BlackboardArgs(_ArchitectFields, _HunterFields):
     action: Literal[
-        "read_digest", "get_function_summary", "record_defense", "record_taint_spec",
-        "record_function_summary", "update_signal_triage",
+        "read_digest",
+        "get_function_summary",
+        "record_defense",
+        "record_taint_spec",
+        "record_function_summary",
+        "update_signal_triage",
     ]
 
     @model_validator(mode="after")

@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -104,24 +105,26 @@ from .helpers import (
 
 
 async def persist_checkpoint(
-    session_factory: Callable,
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     task_id: str,
-    record: dict,
+    record: dict[str, Any],
     *,
     snapshot: AuditPipelineResult | None = None,
     run_id: str | None = None,
 ) -> None:
     """Commit the journal and its materialized state together."""
     if snapshot is not None:
-        await _ps_attr('sync_pipeline_state', sync_pipeline_state)(
+        await _ps_attr("sync_pipeline_state", sync_pipeline_state)(
             session_factory, task_id, snapshot, checkpoint=record, run_id=run_id
         )
         return
     async with session_factory() as db:
-        task = await _ps_attr('_checkpoint_task', _checkpoint_task)(db, task_id, run_id, record["status"])
+        task = await _ps_attr("_checkpoint_task", _checkpoint_task)(
+            db, task_id, run_id, record["status"]
+        )
         if task is None:
             return
-        await _ps_attr('_add_checkpoint', _add_checkpoint)(db, task, record)
+        await _ps_attr("_add_checkpoint", _add_checkpoint)(db, task, record)
         if record.get("checkpoint_type") == "slice_state":
             elapsed = record["metadata"]["active_duration_ms"]
             current_plan = task.audit_plan
@@ -130,27 +133,27 @@ async def persist_checkpoint(
             task.audit_plan = {
                 **current_plan,
                 "active_duration_ms": max(elapsed, current_plan.get("active_duration_ms", 0)),
-                "run_started_at": _ps_attr('datetime', datetime).now(UTC).isoformat(),
+                "run_started_at": _ps_attr("datetime", datetime).now(UTC).isoformat(),
             }
             for value in record["metadata"]["blackboard_delta"]["slices"].values():
                 item = board_models.AuditSlice.model_validate(value)
                 row = await db.scalar(
                     select(AuditSlice).where(
                         AuditSlice.task_id == task_id,
-                        AuditSlice.slice_key == _ps_attr('_clamp', _clamp)(item.slice_id, 255),
+                        AuditSlice.slice_key == _ps_attr("_clamp", _clamp)(item.slice_id, 255),
                     )
                 )
                 was_completed = bool(row and row.status == "completed")
                 if row is None:
                     task.slices_total += 1
-                _ps_attr('_write_slice', _write_slice)(db, task_id, item, row)
+                _ps_attr("_write_slice", _write_slice)(db, task_id, item, row)
                 task.slices_completed += int(item.status == "completed") - int(was_completed)
         elif record["agent_id"] != "orchestrator":
-            node = _ps_attr('_checkpoint_node', _checkpoint_node)(record)
+            node = _ps_attr("_checkpoint_node", _checkpoint_node)(record)
             row = await db.scalar(
                 select(AgentTreeNode).where(
                     AgentTreeNode.task_id == task_id,
-                    AgentTreeNode.agent_id == _ps_attr('_clamp', _clamp)(node.agent_id, 50),
+                    AgentTreeNode.agent_id == _ps_attr("_clamp", _clamp)(node.agent_id, 50),
                 )
             )
             slice_row = (
@@ -164,7 +167,9 @@ async def persist_checkpoint(
             )
             if slice_row and node.status == "running" and slice_row.status != "completed":
                 slice_row.status, slice_row.assigned_agent_id = "running", node.agent_id
-            _ps_attr('_write_node', _write_node)(db, task_id, node, row, slice_row.id if slice_row else None)
+            _ps_attr("_write_node", _write_node)(
+                db, task_id, node, row, slice_row.id if slice_row else None
+            )
             if usage := record.get("task_usage"):
                 task.tokens_used, task.tokens_prompt = usage["total_tokens"], usage["prompt_tokens"]
                 task.tokens_completion, task.tokens_cached = (
@@ -174,7 +179,9 @@ async def persist_checkpoint(
         await db.commit()
 
 
-async def _last_write_budget(db: AsyncSession, agent_id: str, scope: Sequence[Any]) -> dict | None:
+async def _last_write_budget(
+    db: AsyncSession, agent_id: str, scope: Sequence[Any]
+) -> dict[str, Any] | None:
     # A completed agent's terminal write contains its final settled call ledger.
     data = await db.scalar(
         select(AgentCheckpoint.state_data)
@@ -189,7 +196,7 @@ async def _last_write_budget(db: AsyncSession, agent_id: str, scope: Sequence[An
     return json.loads(data).get("budget") if data else None
 
 
-async def _state_from_tables(db: AsyncSession, task: AgentTask) -> dict:
+async def _state_from_tables(db: AsyncSession, task: AgentTask) -> dict[str, Any]:
     """Recover the original blackboard identities from pre-journal v2 rows."""
 
     async def rows(model: Any) -> Sequence[Any]:
@@ -259,7 +266,9 @@ async def _state_from_tables(db: AsyncSession, task: AgentTask) -> dict:
             "ensemble_meta": meta.get("ensemble_meta")
             if isinstance(meta.get("ensemble_meta"), dict)
             else None,
-            "issue_domain": _ps_attr('normalize_issue_domain', normalize_issue_domain)(meta.get("issue_domain")),
+            "issue_domain": _ps_attr("normalize_issue_domain", normalize_issue_domain)(
+                meta.get("issue_domain")
+            ),
             "domain_metrics": meta.get("domain_metrics")
             if isinstance(meta.get("domain_metrics"), dict)
             else None,
@@ -295,7 +304,7 @@ async def _state_from_tables(db: AsyncSession, task: AgentTask) -> dict:
         )
         nodes[n.agent_id] = AgentTreeNodeRecord(**values).model_dump()
         if n.status == "completed" and ckpt.get("version") == 1 and not ckpt.get("budget"):
-            if ledger := await _ps_attr('_last_write_budget', _last_write_budget)(
+            if ledger := await _ps_attr("_last_write_budget", _last_write_budget)(
                 db, n.agent_id, (AgentCheckpoint.task_id == task.id,)
             ):
                 budget.restore(ledger, allow_cap_increase=True)
@@ -343,8 +352,10 @@ async def _state_from_tables(db: AsyncSession, task: AgentTask) -> dict:
 
 
 async def load_resume_state(
-    session_factory: Callable, task_id: str, checkpoint_id: str | None = None
-) -> dict | None:
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    task_id: str,
+    checkpoint_id: str | None = None,
+) -> dict[str, Any] | None:
     async with session_factory() as db:
         task = await db.get(AgentTask, task_id)
         if task is None or task.engine_version != "v2":
@@ -379,7 +390,7 @@ async def load_resume_state(
         if root:
             state: dict[str, Any] = json.loads(root.state_data)
         else:
-            state = await _ps_attr('_state_from_tables', _state_from_tables)(db, task)
+            state = await _ps_attr("_state_from_tables", _state_from_tables)(db, task)
 
         # A crash may interrupt a slice after a tool write but before its phase/slice checkpoint.
         writes = select(AgentCheckpoint.checkpoint_metadata).where(
@@ -437,13 +448,15 @@ async def load_resume_state(
         slice_checkpoints = state.setdefault("slice_checkpoints", {})
         for row in latest:
             ckpt = json.loads(row.state_data)
-            node = _ps_attr('_checkpoint_node', _checkpoint_node)(
+            node = _ps_attr("_checkpoint_node", _checkpoint_node)(
                 {**row.to_dict(), "metadata": row.checkpoint_metadata, "state_data": ckpt}
             )
             state.setdefault("nodes", {})[node.agent_id] = node.model_dump()
             ledger = ckpt.get("budget")
             if row.checkpoint_type == "completed" and not ledger:
-                ledger = await _ps_attr('_last_write_budget', _last_write_budget)(db, node.agent_id, scope)
+                ledger = await _ps_attr("_last_write_budget", _last_write_budget)(
+                    db, node.agent_id, scope
+                )
             if ledger:
                 budget.restore(ledger, allow_cap_increase=True)
             if node.slice_id and row.status == "completed":
@@ -498,15 +511,15 @@ async def load_resume_state(
 
 
 async def _pin_source(
-    session_factory: Callable,
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     task_id: str,
     run_id: str,
     fingerprint: str | None,
-    resume_state: dict | None,
-) -> tuple[dict | None, str | None]:
+    resume_state: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
     """Replace source-bound materializations and anchor replay atomically on a revision change."""
     async with session_factory() as db:
-        task = await _ps_attr('locked_run_task', locked_run_task)(db, task_id, run_id)
+        task = await _ps_attr("locked_run_task", locked_run_task)(db, task_id, run_id)
         if task is None:
             raise asyncio.CancelledError
         plan = task.audit_plan or {}
@@ -563,7 +576,7 @@ async def _pin_source(
             task.critical_count = task.high_count = task.medium_count = task.low_count = 0
             task.total_iterations = task.tool_calls_count = 0
             budget = (resume_state or {}).get("budget")
-            resume_state = await _ps_attr('_state_from_tables', _state_from_tables)(db, task)
+            resume_state = await _ps_attr("_state_from_tables", _state_from_tables)(db, task)
             if budget is not None:
                 resume_state["budget"] = budget
             root = AgentTreeNodeRecord(
@@ -576,7 +589,7 @@ async def _pin_source(
             revision = str(uuid4())
             resume_state.update(source_fingerprint=fingerprint, source_revision=revision)
             task.audit_plan = {**task.audit_plan, "source_revision": revision}
-            await _ps_attr('_add_checkpoint', _add_checkpoint)(
+            await _ps_attr("_add_checkpoint", _add_checkpoint)(
                 db,
                 task,
                 {
@@ -595,16 +608,17 @@ async def _pin_source(
 
 async def run_v2_task_worker(
     task_id: str,
-    session_factory: Callable,
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     *,
-    workspace_loader: Callable | None = None,
+    workspace_loader: Callable[..., Awaitable[str | Path | tuple[str | Path, str | None]]]
+    | None = None,
     resume: bool = False,
     checkpoint_id: str | None = None,
     scheduled_run_id: str | None = None,
 ) -> None:
     """Execute one v2 AgentTask end-to-end with DB synchronization and guaranteed cleanup."""
     run_id = scheduled_run_id or str(uuid4())
-    claim = await _ps_attr('_claim_run', _claim_run)(
+    claim = await _ps_attr("_claim_run", _claim_run)(
         session_factory, task_id, run_id, resume=resume, scheduled=scheduled_run_id is not None
     )
     if claim is None:
@@ -617,51 +631,59 @@ async def run_v2_task_worker(
     )
     # Only the database owner may receive local cancellation or release this slot.
     # asyncio.current_task() is never None here: this coroutine always runs inside a Task.
-    worker = _ps_attr('_running_asyncio_tasks', _running_asyncio_tasks)[task_id] = cast(
+    worker = _ps_attr("_running_asyncio_tasks", _running_asyncio_tasks)[task_id] = cast(
         "asyncio.Task[Any]", asyncio.current_task()
     )
-    cancel_event = _ps_attr('_cancel_events', _cancel_events)[task_id] = asyncio.Event()
+    cancel_event = _ps_attr("_cancel_events", _cancel_events)[task_id] = asyncio.Event()
 
     async def sink(event: RuntimeEvent) -> None:
         try:
-            await _ps_attr('persist_runtime_event', persist_runtime_event)(session_factory, event, run_id=run_id)
+            await _ps_attr("persist_runtime_event", persist_runtime_event)(
+                session_factory, event, run_id=run_id
+            )
         except _InactiveRun:
             cancel_event.set()
             raise
 
     bus = TaskEventBus(task_id, sink=sink, initial_sequence=last_sequence)
-    _ps_attr('_task_buses', _task_buses)[task_id] = bus
+    _ps_attr("_task_buses", _task_buses)[task_id] = bus
 
     owned_adapters: dict[str, BaseLLMAdapter] = {}
 
     def task_adapter(config: LLMConfig) -> BaseLLMAdapter:
-        key = _ps_attr('LLMFactory', LLMFactory)._get_cache_key(config)
+        key = _ps_attr("LLMFactory", LLMFactory)._get_cache_key(config)
         adapter = owned_adapters.get(key)
         if adapter is None:
-            adapter = _ps_attr('LLMFactory', LLMFactory).create_adapter(config, use_cache=False)
+            adapter = _ps_attr("LLMFactory", LLMFactory).create_adapter(config, use_cache=False)
             owned_adapters[key] = adapter
         return adapter
 
     try:
         async with session_factory() as db:
-            project, is_admin = await _ps_attr('_authorized_worker_project', _authorized_worker_project)(
-                db, claimed_task.project_id, claimed_task.created_by
-            )
+            project, is_admin = await _ps_attr(
+                "_authorized_worker_project", _authorized_worker_project
+            )(db, claimed_task.project_id, claimed_task.created_by)
             plan = claimed_task.audit_plan or {}
             auto_retry_count = plan["auto_retry_count"]
             auto_resume_enabled = bool(plan.get("auto_resume", True))
             auto_resume_rounds = int(plan.get("auto_resume_rounds") or 0)
 
-            agent_cfg = claimed_task.agent_config if isinstance(claimed_task.agent_config, dict) else {}
+            agent_cfg = (
+                claimed_task.agent_config if isinstance(claimed_task.agent_config, dict) else {}
+            )
             task_meta: dict[str, Any] = {
                 "engine_mode": claimed_task.engine_mode or "standard",
                 "audit_profile": claimed_task.audit_profile or "deep",
-                "audit_domain": _ps_attr('normalize_audit_domain', normalize_audit_domain)(plan.get("audit_domain")),
+                "audit_domain": _ps_attr("normalize_audit_domain", normalize_audit_domain)(
+                    plan.get("audit_domain")
+                ),
                 "max_concurrency": claimed_task.max_concurrency or 2,
                 "token_budget": claimed_task.token_budget,
                 "max_cost_usd": claimed_task.max_cost_usd,
                 "diff_base": claimed_task.diff_base,
-                "timeout_seconds": _ps_attr('task_timeout_seconds', task_timeout_seconds)(claimed_task),
+                "timeout_seconds": _ps_attr("task_timeout_seconds", task_timeout_seconds)(
+                    claimed_task
+                ),
                 "exclude_patterns": claimed_task.exclude_patterns or [],
                 "target_files": claimed_task.target_files,
                 "target_vulnerabilities": claimed_task.target_vulnerabilities,
@@ -687,7 +709,9 @@ async def run_v2_task_worker(
                 else None,
             }
 
-        user_bundle = await _ps_attr('_load_user_config_bundle', _load_user_config_bundle)(session_factory, task_meta["created_by"])
+        user_bundle = await _ps_attr("_load_user_config_bundle", _load_user_config_bundle)(
+            session_factory, task_meta["created_by"]
+        )
         llm_cfg = user_bundle.get("llmConfig") or {}
         other_cfg = user_bundle.get("otherConfig", {})
         effective_output_language = (
@@ -724,7 +748,7 @@ async def run_v2_task_worker(
             project.repository_url or ""
         ):
             ssh_private_key = decrypt_sensitive_data(other_cfg.get("sshPrivateKey", ""))
-        llm_service = _ps_attr('LLMService', LLMService)(user_config=user_bundle)
+        llm_service = _ps_attr("LLMService", LLMService)(user_config=user_bundle)
         llm_service.adapter_factory = task_adapter
         masking_policy, _enforcement, _forced_secrets = resolve_effective_policy(
             other_cfg.get("maskingConfig"), base_url=llm_service.config.base_url
@@ -746,7 +770,7 @@ async def run_v2_task_worker(
             llm_cfg.get("roleModels") if isinstance(llm_cfg.get("roleModels"), dict) else None
         )
         task_role_models = (
-            _ps_attr('_decrypt_role_models', _decrypt_role_models)(task_meta["role_models"])
+            _ps_attr("_decrypt_role_models", _decrypt_role_models)(task_meta["role_models"])
             if isinstance(task_meta["role_models"], dict)
             else None
         )
@@ -764,7 +788,9 @@ async def run_v2_task_worker(
         )
         sanitized_role_models = sanitize_role_models(merged_role_models)
         persisted_role_models = (
-            _ps_attr('_encrypt_role_models', _encrypt_role_models)(merged_role_models) if merged_role_models else None
+            _ps_attr("_encrypt_role_models", _encrypt_role_models)(merged_role_models)
+            if merged_role_models
+            else None
         )
         decrypted_ensemble_cfg = (
             decrypt_ensemble_config(task_meta["ensemble_config"])
@@ -811,14 +837,14 @@ async def run_v2_task_worker(
             nonlocal pending_snapshot
             pending_snapshot = snapshot
 
-        async def on_checkpoint(record: dict) -> None:
+        async def on_checkpoint(record: dict[str, Any]) -> None:
             nonlocal pending_snapshot
             snapshot, pending_snapshot = pending_snapshot, None
             if snapshot is not None and snapshot.status == "failed":
                 # Only the worker knows whether another attempt will be scheduled.
                 snapshot = snapshot.model_copy(update={"status": "running"})
             try:
-                await _ps_attr('persist_checkpoint', persist_checkpoint)(
+                await _ps_attr("persist_checkpoint", persist_checkpoint)(
                     session_factory, task_id, record, snapshot=snapshot, run_id=run_id
                 )
             except _InactiveRun:
@@ -826,15 +852,23 @@ async def run_v2_task_worker(
                 raise
 
         resume_state = (
-            await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id, checkpoint_id) if resume else None
+            await _ps_attr("load_resume_state", load_resume_state)(
+                session_factory, task_id, checkpoint_id
+            )
+            if resume
+            else None
         )
         if checkpoint_id is not None:
             if resume_state is None:
                 raise ValueError("检查点不存在")
-            latest = await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id)
+            latest = await _ps_attr("load_resume_state", load_resume_state)(
+                session_factory, task_id
+            )
             # The selected checkpoint was just loaded from this v2 task, so the latest state exists.
             assert latest is not None
-            resume_state = _ps_attr('_keep_committed_progress', _keep_committed_progress)(resume_state, latest)
+            resume_state = _ps_attr("_keep_committed_progress", _keep_committed_progress)(
+                resume_state, latest
+            )
         automatic_resume = False
         stalled_rounds = 0
         last_failed_signature: tuple[str, ...] | None = None
@@ -847,9 +881,9 @@ async def run_v2_task_worker(
                 if automatic_resume:
                     # The retry still uses the original creator's credentials.
                     async with session_factory() as db:
-                        project, is_admin = await _ps_attr('_authorized_worker_project', _authorized_worker_project)(
-                            db, project.id, task_meta["created_by"]
-                        )
+                        project, is_admin = await _ps_attr(
+                            "_authorized_worker_project", _authorized_worker_project
+                        )(db, project.id, task_meta["created_by"])
                 workspace = await loader(
                     project,
                     task_id,
@@ -867,7 +901,7 @@ async def run_v2_task_worker(
                 else:
                     project_root = workspace
                     fingerprint = await asyncio.to_thread(workspace_fingerprint, Path(project_root))
-                resume_state, warning = await _ps_attr('_pin_source', _pin_source)(
+                resume_state, warning = await _ps_attr("_pin_source", _pin_source)(
                     session_factory, task_id, run_id, fingerprint, resume_state
                 )
                 if warning:
@@ -882,8 +916,12 @@ async def run_v2_task_worker(
                         )
                     )
                 timeouts = llm_service.get_agent_timeout_config()
-                commit_sha = await asyncio.to_thread(_ps_attr('resolve_git_commit_sha', resolve_git_commit_sha), Path(project_root))
-                provider = _ps_attr('get_audit_engine_provider', get_audit_engine_provider)(builtin_runner=_ps_attr('run_standalone_audit', run_standalone_audit))
+                commit_sha = await asyncio.to_thread(
+                    _ps_attr("resolve_git_commit_sha", resolve_git_commit_sha), Path(project_root)
+                )
+                provider = _ps_attr("get_audit_engine_provider", get_audit_engine_provider)(
+                    builtin_runner=_ps_attr("run_standalone_audit", run_standalone_audit)
+                )
                 provenance: dict[str, Any] = {
                     "core_version": settings.SHADOWLENS_CORE_VERSION,
                     "commit_sha": commit_sha,
@@ -919,11 +957,13 @@ async def run_v2_task_worker(
                     if pack_summary.get("version"):
                         provenance["pack_version"] = pack_summary["version"]
                 async with session_factory() as db:
-                    owned_task = await _ps_attr('locked_run_task', locked_run_task)(db, task_id, run_id)
+                    owned_task = await _ps_attr("locked_run_task", locked_run_task)(
+                        db, task_id, run_id
+                    )
                     if owned_task is None:
                         raise asyncio.CancelledError
                     owned_task.commit_sha = commit_sha
-                    owned_task.provenance = _ps_attr('_clean_pg_value', _clean_pg_value)(provenance)
+                    owned_task.provenance = _ps_attr("_clean_pg_value", _clean_pg_value)(provenance)
                     updated_plan: dict[str, Any] = {
                         **(owned_task.audit_plan or {}),
                         "audit_domain": task_meta["audit_domain"],
@@ -990,7 +1030,9 @@ async def run_v2_task_worker(
                     on_state_sync=on_sync,
                     on_checkpoint=on_checkpoint,
                 )
-                should_resume, remaining, failed_sig = _ps_attr('_should_auto_resume_partial', _should_auto_resume_partial)(
+                should_resume, remaining, failed_sig = _ps_attr(
+                    "_should_auto_resume_partial", _should_auto_resume_partial
+                )(
                     pipeline_result,
                     cancel_event=cancel_event,
                     auto_resume_enabled=auto_resume_enabled,
@@ -1027,7 +1069,7 @@ async def run_v2_task_worker(
                 auto_resume_rounds += 1
                 automatic_resume = True
                 async with session_factory() as db:
-                    task = await _ps_attr('locked_run_task', locked_run_task)(
+                    task = await _ps_attr("locked_run_task", locked_run_task)(
                         db,
                         task_id,
                         run_id,
@@ -1038,7 +1080,7 @@ async def run_v2_task_worker(
                     task.audit_plan = {
                         **(task.audit_plan or {}),
                         "auto_resume_rounds": auto_resume_rounds,
-                        "run_started_at": _ps_attr('datetime', datetime).now(UTC).isoformat(),
+                        "run_started_at": _ps_attr("datetime", datetime).now(UTC).isoformat(),
                         "resumable": True,
                     }
                     task.status, task.error_message, task.completed_at = (
@@ -1076,7 +1118,9 @@ async def run_v2_task_worker(
                         raise asyncio.CancelledError
                     except TimeoutError:
                         pass
-                resume_state = await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id)
+                resume_state = await _ps_attr("load_resume_state", load_resume_state)(
+                    session_factory, task_id
+                )
                 continue
             except Exception as exc:
                 if cancel_event.is_set():
@@ -1090,7 +1134,7 @@ async def run_v2_task_worker(
                 auto_retry_count += 1
                 automatic_resume = True
                 async with session_factory() as db:
-                    task = await _ps_attr('locked_run_task', locked_run_task)(
+                    task = await _ps_attr("locked_run_task", locked_run_task)(
                         db,
                         task_id,
                         run_id,
@@ -1115,13 +1159,15 @@ async def run_v2_task_worker(
                         message="任务发生异常中断，正在从最近检查点自动断点重试 (1/1)...",
                     )
                 )
-                resume_state = await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id)
+                resume_state = await _ps_attr("load_resume_state", load_resume_state)(
+                    session_factory, task_id
+                )
     except asyncio.CancelledError:
         async with session_factory() as db:
-            task = await _ps_attr('locked_run_task', locked_run_task)(db, task_id, run_id)
+            task = await _ps_attr("locked_run_task", locked_run_task)(db, task_id, run_id)
             if task is not None:
                 task.status = AgentTaskStatus.CANCELLED
-                task.completed_at = _ps_attr('datetime', datetime).now(UTC)
+                task.completed_at = _ps_attr("datetime", datetime).now(UTC)
                 await db.commit()
         await bus.publish(
             RuntimeEvent(
@@ -1136,26 +1182,27 @@ async def run_v2_task_worker(
         )
         raise
     except Exception as exc:
-        safe_err = _ps_attr("_clean_pg_value", _clean_pg_value)(
-            redact_secrets(str(exc))
-        ) or type(exc).__name__
+        safe_err = (
+            _ps_attr("_clean_pg_value", _clean_pg_value)(redact_secrets(str(exc)))
+            or type(exc).__name__
+        )
         logger.exception("v2 audit task %s failed: %s", task_id, safe_err)
-        state = await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id)
+        state = await _ps_attr("load_resume_state", load_resume_state)(session_factory, task_id)
         failed_alert_info: tuple[str, dict[str, Any]] | None = None
         async with session_factory() as db:
-            task = await _ps_attr('locked_run_task', locked_run_task)(db, task_id, run_id)
+            task = await _ps_attr("locked_run_task", locked_run_task)(db, task_id, run_id)
             if task is None:
                 return
             task.status = AgentTaskStatus.FAILED
             task.error_message = safe_err
-            task.completed_at = _ps_attr('datetime', datetime).now(UTC)
+            task.completed_at = _ps_attr("datetime", datetime).now(UTC)
             if state is not None:
                 state.update(status="failed", error=safe_err)
                 state["nodes"] = {
                     aid: AgentTreeNodeRecord.model_validate(n).orchestrator_checkpoint()
                     for aid, n in state.get("nodes", {}).items()
                 }
-                await _ps_attr('_add_checkpoint', _add_checkpoint)(
+                await _ps_attr("_add_checkpoint", _add_checkpoint)(
                     db,
                     task,
                     {
@@ -1175,7 +1222,7 @@ async def run_v2_task_worker(
                         "task_id": task.id,
                         "task_name": task.name or task.id,
                         "status": AgentTaskStatus.FAILED,
-                        "audit_domain": _ps_attr('normalize_audit_domain', normalize_audit_domain)(
+                        "audit_domain": _ps_attr("normalize_audit_domain", normalize_audit_domain)(
                             (task.audit_plan or {}).get("audit_domain")
                         ),
                         "findings_count": int(task.findings_count or 0),
@@ -1192,7 +1239,7 @@ async def run_v2_task_worker(
             await db.commit()
         if failed_alert_info is not None:
             proj_id, alert_summary = failed_alert_info
-            _ps_attr('publish_nornelle_event_sync_or_async', publish_nornelle_event_sync_or_async)(
+            _ps_attr("publish_nornelle_event_sync_or_async", publish_nornelle_event_sync_or_async)(
                 proj_id,
                 "task_status_changed",
                 {
@@ -1209,7 +1256,9 @@ async def run_v2_task_worker(
                     else None,
                 },
             )
-            await _ps_attr('_dispatch_task_alerts_safely', _dispatch_task_alerts_safely)(proj_id, alert_summary, event="audit_failed")
+            await _ps_attr("_dispatch_task_alerts_safely", _dispatch_task_alerts_safely)(
+                proj_id, alert_summary, event="audit_failed"
+            )
         await bus.publish(
             RuntimeEvent(
                 task_id=task_id,
@@ -1232,9 +1281,9 @@ async def run_v2_task_worker(
                     )
         finally:
             cleanup_workspace(run_id)
-            if _ps_attr('_task_buses', _task_buses).get(task_id) is bus:
-                _ps_attr('_task_buses', _task_buses).pop(task_id)
-            if _ps_attr('_cancel_events', _cancel_events).get(task_id) is cancel_event:
-                _ps_attr('_cancel_events', _cancel_events).pop(task_id)
-            if _ps_attr('_running_asyncio_tasks', _running_asyncio_tasks).get(task_id) is worker:
-                _ps_attr('_running_asyncio_tasks', _running_asyncio_tasks).pop(task_id)
+            if _ps_attr("_task_buses", _task_buses).get(task_id) is bus:
+                _ps_attr("_task_buses", _task_buses).pop(task_id)
+            if _ps_attr("_cancel_events", _cancel_events).get(task_id) is cancel_event:
+                _ps_attr("_cancel_events", _cancel_events).pop(task_id)
+            if _ps_attr("_running_asyncio_tasks", _running_asyncio_tasks).get(task_id) is worker:
+                _ps_attr("_running_asyncio_tasks", _running_asyncio_tasks).pop(task_id)

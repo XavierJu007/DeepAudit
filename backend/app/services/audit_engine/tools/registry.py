@@ -81,7 +81,7 @@ _BY_ROLE = {
 }
 
 
-def build_tools_for_role(role: str, ctx: AuditToolContext) -> dict[str, BaseAuditTool]:
+def build_tools_for_role(role: str, ctx: AuditToolContext) -> dict[str, BaseAuditTool[Any]]:
     if role not in _BY_ROLE:
         raise ValueError(f"Unknown audit role: {role}")
     if role != ctx.role:

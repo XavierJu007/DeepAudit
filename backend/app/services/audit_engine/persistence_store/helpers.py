@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal, cast, overload
 from uuid import uuid4
@@ -52,7 +52,7 @@ from . import _ps_attr
 logger = logging.getLogger(__name__)
 
 # Task-local runtime registries (per-process active tasks)
-_running_asyncio_tasks: dict[str, asyncio.Task] = {}
+_running_asyncio_tasks: dict[str, asyncio.Task[Any]] = {}
 _task_buses: dict[str, TaskEventBus] = {}
 _cancel_events: dict[str, asyncio.Event] = {}
 _process_nonce = uuid4().int >> 65
@@ -60,11 +60,14 @@ _PRESENCE_LOCK = -0x444155444954
 
 
 def worker_instance_id() -> int:
-    return _ps_attr('_process_nonce', _process_nonce) ^ os.getpid()
+    return _ps_attr("_process_nonce", _process_nonce) ^ os.getpid()
 
 
 def worker_identity() -> dict[str, int]:
-    return {"worker_instance": _ps_attr('worker_instance_id', worker_instance_id)(), "worker_pid": os.getpid()}
+    return {
+        "worker_instance": _ps_attr("worker_instance_id", worker_instance_id)(),
+        "worker_pid": os.getpid(),
+    }
 
 
 @asynccontextmanager
@@ -73,32 +76,42 @@ async def worker_presence(db: AsyncSession) -> AsyncIterator[bool]:
     if db.get_bind().dialect.name != "postgresql":
         yield True
         return
-    key = _ps_attr('worker_instance_id', worker_instance_id)()
+    key = _ps_attr("worker_instance_id", worker_instance_id)()
     async with cast(AsyncEngine, db.bind).connect() as connection:
         await connection.scalar(select(func.pg_advisory_lock(key)))
         first = cast(
             bool,
             await connection.scalar(
-                select(func.pg_try_advisory_lock(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK)))
+                select(func.pg_try_advisory_lock(_ps_attr("_PRESENCE_LOCK", _PRESENCE_LOCK)))
             ),
         )
-        await connection.scalar(select(func.pg_advisory_lock_shared(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK))))
+        await connection.scalar(
+            select(func.pg_advisory_lock_shared(_ps_attr("_PRESENCE_LOCK", _PRESENCE_LOCK)))
+        )
         if first:
-            await connection.scalar(select(func.pg_advisory_unlock(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK))))
+            await connection.scalar(
+                select(func.pg_advisory_unlock(_ps_attr("_PRESENCE_LOCK", _PRESENCE_LOCK)))
+            )
         await connection.commit()
         try:
             yield first
         finally:
             await connection.scalar(select(func.pg_advisory_unlock(key)))
-            await connection.scalar(select(func.pg_advisory_unlock_shared(_ps_attr('_PRESENCE_LOCK', _PRESENCE_LOCK))))
+            await connection.scalar(
+                select(func.pg_advisory_unlock_shared(_ps_attr("_PRESENCE_LOCK", _PRESENCE_LOCK)))
+            )
             await connection.commit()
 
 
 _LIVE_ONLY_EVENTS = {"thinking_delta", "reasoning_delta"}
 _LIVE_CHECKPOINT_TYPES = ("start", "turn", "tool_result", "write_intent")
 _TERMINAL_EVENTS = {"task_complete", "task_cancel", "task_error", "task_end"}
-_VALID_AUDIT_DOMAINS = frozenset({"security", "quality", "performance", "all"})
-_VALID_ISSUE_DOMAINS = frozenset({"security", "quality", "performance"})
+_VALID_AUDIT_DOMAINS: frozenset[Literal["security", "quality", "performance", "all"]] = frozenset(
+    {"security", "quality", "performance", "all"}
+)
+_VALID_ISSUE_DOMAINS: frozenset[Literal["security", "quality", "performance"]] = frozenset(
+    {"security", "quality", "performance"}
+)
 _DOMAIN_REPORT_TITLES: dict[str, tuple[str, str]] = {
     "security": ("安全审计报告", "Security Audit Report"),
     "quality": ("代码质量审计报告", "Code Quality Audit Report"),
@@ -128,12 +141,16 @@ async def _dispatch_task_alerts_safely(
 
 def normalize_audit_domain(raw: Any) -> Literal["security", "quality", "performance", "all"]:
     text = str(raw or "").strip().lower()
-    return text if text in _VALID_AUDIT_DOMAINS else "security"  # type: ignore[return-value]
+    if text in _VALID_AUDIT_DOMAINS:
+        return text
+    return "security"
 
 
 def normalize_issue_domain(raw: Any) -> Literal["security", "quality", "performance"]:
     text = str(raw or "").strip().lower()
-    return text if text in _VALID_ISSUE_DOMAINS else "security"  # type: ignore[return-value]
+    if text in _VALID_ISSUE_DOMAINS:
+        return text
+    return "security"
 
 
 def extract_domain_hotspots(task: AgentTask) -> dict[str, dict[str, Any]]:
@@ -153,6 +170,7 @@ def extract_domain_hotspots(task: AgentTask) -> dict[str, dict[str, Any]]:
                 break
     return out
 
+
 _STATUS_MAP = {
     "running": AgentTaskStatus.RUNNING,
     "completed": AgentTaskStatus.COMPLETED,
@@ -165,12 +183,12 @@ _STATUS_MAP = {
 
 
 def is_task_cancelled(task_id: str) -> bool:
-    ev = _ps_attr('_cancel_events', _cancel_events).get(task_id)
+    ev = _ps_attr("_cancel_events", _cancel_events).get(task_id)
     return bool(ev and ev.is_set())
 
 
 def get_task_bus(task_id: str) -> TaskEventBus | None:
-    return _ps_attr('_task_buses', _task_buses).get(task_id)
+    return _ps_attr("_task_buses", _task_buses).get(task_id)
 
 
 def task_timeout_seconds(task: AgentTask) -> float | None:
@@ -179,19 +197,17 @@ def task_timeout_seconds(task: AgentTask) -> float | None:
 
 
 def request_task_cancel(task_id: str) -> bool:
-    ev = _ps_attr('_cancel_events', _cancel_events).get(task_id)
+    ev = _ps_attr("_cancel_events", _cancel_events).get(task_id)
     if ev is not None:
         ev.set()
-    running = _ps_attr('_running_asyncio_tasks', _running_asyncio_tasks).get(task_id)
+    running = _ps_attr("_running_asyncio_tasks", _running_asyncio_tasks).get(task_id)
     if running and not running.done():
         running.cancel()
         return True
     return ev is not None
 
 
-def _run_match(
-    task_id: str, run_id: str, statuses: Sequence[str]
-) -> tuple[Any, ...]:
+def _run_match(task_id: str, run_id: str, statuses: Sequence[str]) -> tuple[Any, ...]:
     return (
         AgentTask.id == task_id,
         AgentTask.audit_plan["run_id"].as_string() == run_id,
@@ -199,9 +215,7 @@ def _run_match(
     )
 
 
-async def _lock_task_row(
-    db: AsyncSession, task_id: str, match: Sequence[Any]
-) -> AgentTask | None:
+async def _lock_task_row(db: AsyncSession, task_id: str, match: Sequence[Any]) -> AgentTask | None:
     lock: Executable
     if db.get_bind().dialect.name == "sqlite":
         # SQLite ignores FOR UPDATE. Acquire the writer lock before reading the row.
@@ -225,8 +239,8 @@ async def locked_run_task(
     statuses: Sequence[str] = (AgentTaskStatus.RUNNING,),
 ) -> AgentTask | None:
     """Fence writes in the same transaction as the ownership check."""
-    return await _ps_attr('_lock_task_row', _lock_task_row)(
-        db, task_id, _ps_attr('_run_match', _run_match)(task_id, run_id, statuses)
+    return await _ps_attr("_lock_task_row", _lock_task_row)(
+        db, task_id, _ps_attr("_run_match", _run_match)(task_id, run_id, statuses)
     )
 
 
@@ -238,7 +252,7 @@ async def _checkpoint_task(
     db: AsyncSession, task_id: str, run_id: str | None, status: str
 ) -> AgentTask | None:
     if run_id is None:
-        task = await _ps_attr('_lock_task_row', _lock_task_row)(
+        task = await _ps_attr("_lock_task_row", _lock_task_row)(
             db, task_id, (AgentTask.id == task_id,)
         )
         if task and (task.audit_plan or {}).get("run_id"):
@@ -251,7 +265,7 @@ async def _checkpoint_task(
         if status in {"cancelled", "failed"}
         else (AgentTaskStatus.RUNNING,)
     )
-    task = await _ps_attr('locked_run_task', locked_run_task)(db, task_id, run_id, allowed)
+    task = await _ps_attr("locked_run_task", locked_run_task)(db, task_id, run_id, allowed)
     if task is None:
         raise _InactiveRun
     return task
@@ -318,7 +332,7 @@ def runtime_event_to_sse_dict(event: RuntimeEvent) -> dict[str, Any]:
         "sequence": event.sequence,
         "timestamp": event.timestamp.isoformat()
         if event.timestamp
-        else _ps_attr('datetime', datetime).now(UTC).isoformat(),
+        else _ps_attr("datetime", datetime).now(UTC).isoformat(),
     }
 
 
@@ -327,11 +341,14 @@ def _clean_pg_value(value: Any) -> Any:
     if isinstance(value, str):
         return value.replace("\x00", "")
     if isinstance(value, dict):
-        return {str(k).replace("\x00", ""): _ps_attr('_clean_pg_value', _clean_pg_value)(v) for k, v in value.items()}
+        return {
+            str(k).replace("\x00", ""): _ps_attr("_clean_pg_value", _clean_pg_value)(v)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [_ps_attr('_clean_pg_value', _clean_pg_value)(v) for v in value]
+        return [_ps_attr("_clean_pg_value", _clean_pg_value)(v) for v in value]
     if isinstance(value, tuple):
-        return [_ps_attr('_clean_pg_value', _clean_pg_value)(v) for v in value]
+        return [_ps_attr("_clean_pg_value", _clean_pg_value)(v) for v in value]
     return value
 
 
@@ -418,7 +435,7 @@ def _collect_interruption_reasons(
                 "status": node.status,
                 "slice_id": node.slice_id,
                 "iterations": int(node.iterations or 0),
-                "reason": _ps_attr('_humanize_interruption_reason', _humanize_interruption_reason)(
+                "reason": _ps_attr("_humanize_interruption_reason", _humanize_interruption_reason)(
                     node.status,
                     node.result_summary,
                     int(node.iterations or 0),
@@ -458,7 +475,9 @@ def _collect_interruption_reasons(
                 "status": "warning",
                 "slice_id": None,
                 "iterations": 0,
-                "reason": _ps_attr('_humanize_interruption_reason', _humanize_interruption_reason)("failed", text, zh=zh),
+                "reason": _ps_attr("_humanize_interruption_reason", _humanize_interruption_reason)(
+                    "failed", text, zh=zh
+                ),
             }
         )
     return reasons
@@ -574,7 +593,7 @@ def compute_verification_breakdown(findings: Sequence[Any]) -> dict[str, int]:
     return counts
 
 
-def _keep_committed_progress(selected: dict, latest: dict) -> dict:
+def _keep_committed_progress(selected: dict[str, Any], latest: dict[str, Any]) -> dict[str, Any]:
     """Use the selected conversation where work is outstanding, keeping later writes and charges."""
     if latest.get("source_revision") != selected.get("source_revision") or (
         latest.get("source_fingerprint")
@@ -643,7 +662,8 @@ def _decrypt_role_models(role_models: Any) -> Any:
 
 
 async def _load_user_config_bundle(
-    session_factory: Callable, user_id: str | None
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    user_id: str | None,
 ) -> dict[str, Any]:
     if not user_id:
         return {"llmConfig": {}, "otherConfig": {}}
@@ -656,7 +676,9 @@ async def _load_user_config_bundle(
         try:
             llm_cfg = decrypt_config(json.loads(row.llm_config or "{}"), SENSITIVE_LLM_FIELDS)
             if isinstance(llm_cfg.get("roleModels"), dict):
-                llm_cfg["roleModels"] = _ps_attr('_decrypt_role_models', _decrypt_role_models)(llm_cfg["roleModels"])
+                llm_cfg["roleModels"] = _ps_attr("_decrypt_role_models", _decrypt_role_models)(
+                    llm_cfg["roleModels"]
+                )
         except Exception:
             llm_cfg = {}
         try:
@@ -667,7 +689,7 @@ async def _load_user_config_bundle(
 
 
 async def _claim_run(
-    session_factory: Callable[[], AsyncSession],
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
     task_id: str,
     run_id: str,
     *,
@@ -692,7 +714,7 @@ async def _claim_run(
                     ]
                 ),
             )
-    now = _ps_attr('datetime', datetime).now(UTC)
+    now = _ps_attr("datetime", datetime).now(UTC)
     async with session_factory() as db:
         task = await db.scalar(
             update(AgentTask)
@@ -723,7 +745,7 @@ async def _claim_run(
             )
         task.audit_plan = {
             **plan,
-            **_ps_attr('worker_identity', worker_identity)(),
+            **_ps_attr("worker_identity", worker_identity)(),
             "run_id": run_id,
             "auto_retry_count": plan.get("auto_retry_count", 0),
             "run_started_at": now.isoformat(),
@@ -761,9 +783,7 @@ def _should_auto_resume_partial(
     # Intentional profile exclusions ("skipped_scope") and budget caps ("skipped_budget")
     # are NEVER treated as incomplete slices requiring automatic resume.
     unfinished_slices = [
-        s
-        for s in pipeline_result.slices
-        if s.status in {"failed", "running", "pending"}
+        s for s in pipeline_result.slices if s.status in {"failed", "running", "pending"}
     ]
     unfinished_critics = [
         f

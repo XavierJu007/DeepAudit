@@ -101,7 +101,7 @@ class CustomRuleArgs(ToolArgs):
     path: str = Field(".", description="Report matches in this repository file or subtree.")
     record_to_blackboard: bool = True
 
-    def runner_options(self) -> dict:
+    def runner_options(self) -> dict[str, str | None]:
         if self.engine == "ast_grep":
             try:
                 document = yaml.safe_load(self.rule_content)

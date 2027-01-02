@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import uuid4
@@ -75,7 +76,7 @@ from .helpers import (
 )
 
 
-async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> None:
+async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict[str, Any]) -> None:
     # Both callers hold the task row lock through the journal and node updates.
     agent_id = _ps_attr("_clamp", _clamp)(record["agent_id"], 50)
     kind = _ps_attr("_clamp", _clamp)(record.get("checkpoint_type", "auto"), 30)
@@ -244,7 +245,7 @@ def _write_node(
     row.checkpoint_state = _ps_attr("_clean_pg_value", _clean_pg_value)(state)
 
 
-def _checkpoint_node(record: dict) -> AgentTreeNodeRecord:
+def _checkpoint_node(record: dict[str, Any]) -> AgentTreeNodeRecord:
     state = record["state_data"]
     meta = record.get("metadata") or {}
     run_state = state.get("state", {})
@@ -269,7 +270,10 @@ def _checkpoint_node(record: dict) -> AgentTreeNodeRecord:
 
 
 async def persist_runtime_event(
-    session_factory: Callable, event: RuntimeEvent, *, run_id: str | None = None
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    event: RuntimeEvent,
+    *,
+    run_id: str | None = None,
 ) -> None:
     """Persist durable runtime events to agent_events (skipping high-volume token deltas)."""
     if event.event_type in _LIVE_ONLY_EVENTS:
