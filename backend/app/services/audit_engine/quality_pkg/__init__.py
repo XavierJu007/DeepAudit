@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .architecture_smells import _detect_architecture_smells
 from .clones import (
     _detect_code_clones,
     _normalize_file_lines,
@@ -66,6 +67,7 @@ from .models import (
     _qa_attr,
     _SourceFile,
 )
+from .modern_lang_analyzer import _analyze_modern_lang_file
 from .python_analyzer import (
     _analyze_python_file,
     _py_check_scope_resources,
@@ -181,5 +183,7 @@ __all__ = [
     "_find_sccs",
     "_shortest_cycle_in_scc",
     "_detect_circular_dependencies",
+    "_analyze_modern_lang_file",
+    "_detect_architecture_smells",
     "analyze_code_quality",
 ]

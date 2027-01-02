@@ -20,6 +20,7 @@ import {
   deriveLiveAuthzProbe,
   deriveLiveConfirmationGate,
   derivePoisoningAlerts,
+  deriveQualityPerfBaseline,
   deriveScaSummary,
   deriveSecondOrderBridges,
   deriveSignalRules,
@@ -82,6 +83,15 @@ export function StageBaselineView({
     [task.attack_surface_summary],
   );
   const topCodeLanguages = useMemo(() => deriveTopCodeLanguages(codeStats), [codeStats]);
+  const qualityPerfMetrics = useMemo(
+    () =>
+      deriveQualityPerfBaseline(
+        task.attack_surface_summary,
+        task.repo_stats,
+        (task as { audit_domain?: string | null }).audit_domain,
+      ),
+    [task.attack_surface_summary, task.repo_stats, task],
+  );
   const firstSignalIdByRule = useMemo(() => deriveFirstSignalIdByRule(signals), [signals]);
 
   const filesScanned = useMemo(
@@ -282,6 +292,7 @@ export function StageBaselineView({
         multiHopChainsCount={multiHopChainsCount}
         codeStats={codeStats}
         topCodeLanguages={topCodeLanguages}
+        qualityPerfMetrics={qualityPerfMetrics}
       />
 
       <IncrementalIndexStrip repoStats={task.repo_stats} />

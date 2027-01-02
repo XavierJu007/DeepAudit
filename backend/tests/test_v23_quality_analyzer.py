@@ -47,6 +47,7 @@ def _assert_canonical_schema(result: dict) -> None:
         "max_cognitive_complexity",
         "clone_cluster_count",
         "circular_dependency_count",
+        "architecture_smell_count",
     }
     findings = result["findings"]
     assert summary["total_findings"] == len(findings)
@@ -172,6 +173,7 @@ import (
     "fmt"
     "net/http"
     "os"
+    "time"
 )
 
 func ok(db *sql.DB, url string, path string) error {
@@ -181,7 +183,8 @@ func ok(db *sql.DB, url string, path string) error {
     }
     defer f.Close()
 
-    resp, err := http.Get(url)
+    client := &http.Client{Timeout: 5 * time.Second}
+    resp, err := client.Get(url)
     if err != nil {
         return err
     }

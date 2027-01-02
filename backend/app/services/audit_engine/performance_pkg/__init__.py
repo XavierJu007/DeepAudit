@@ -54,6 +54,7 @@ from .constants import (
     _SQL_UNIQUE_WHERE_RE,
     _STRING_NAME_RE,
 )
+from .csharp_analyzer import _analyze_csharp
 from .findings import (
     _blocking_async_finding,
     _io_in_loop_finding,
@@ -103,6 +104,7 @@ from .patterns_and_files import (
     _receiver_of,
     _strip_quotes,
 )
+from .php_analyzer import _analyze_php
 from .python_analyzer import (
     _analyze_python,
     _py_annotation_kind,
@@ -122,6 +124,8 @@ from .python_analyzer import (
 from .runner import (
     analyze_performance_hotspots,
 )
+from .rust_analyzer import _analyze_rust
+from .sql_orm_analyzer import _analyze_sql_orm
 
 __all__ = [
     "_SOURCE_SUFFIXES",
@@ -227,5 +231,9 @@ __all__ = [
     "_go_classify_io_call",
     "_go_is_handler",
     "_analyze_go",
+    "_analyze_php",
+    "_analyze_rust",
+    "_analyze_csharp",
+    "_analyze_sql_orm",
     "analyze_performance_hotspots",
 ]

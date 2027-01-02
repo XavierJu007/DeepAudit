@@ -23,6 +23,21 @@ from .constants import (
 )
 from .models import _AnalysisState, _make_finding, _qa_attr, _SourceFile
 
+_EXTRA_QUALITY_SUFFIX_LANG: dict[str, str] = {
+    ".cs": "csharp",
+    ".rb": "ruby",
+    ".rs": "rust",
+    ".php": "php",
+    ".phtml": "php",
+}
+
+
+def _detect_quality_language(rel_path: str) -> str:
+    ext = Path(rel_path).suffix.lower()
+    if ext in _EXTRA_QUALITY_SUFFIX_LANG:
+        return _EXTRA_QUALITY_SUFFIX_LANG[ext]
+    return _detect_language(rel_path)
+
 
 def _should_skip_file(filename: str) -> bool:
     skip_file_re = _qa_attr("_SKIP_FILE_RE", _SKIP_FILE_RE)
@@ -81,7 +96,11 @@ def _collect_source_files(root: Path, max_files: int) -> list[_SourceFile]:
                 rel = resolved.relative_to(root).as_posix()
             except (OSError, ValueError):
                 continue
-            language = detect_language(rel)
+            language = (
+                _detect_quality_language(rel)
+                if detect_language is _detect_language
+                else detect_language(rel)
+            )
             if language not in supported_languages:
                 continue
             try:

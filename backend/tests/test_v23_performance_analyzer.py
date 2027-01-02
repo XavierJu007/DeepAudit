@@ -31,6 +31,7 @@ _EXPECTED_METRIC_KEYS = {
     "blocking_async_count",
     "redos_count",
     "quadratic_count",
+    "sql_orm_count",
 }
 _VALID_CATEGORIES = {"database", "io", "concurrency", "regex", "algorithmic", "memory"}
 _VALID_SEVERITIES = {"critical", "high", "medium", "low"}

@@ -4,7 +4,24 @@ from __future__ import annotations
 
 import re
 
-_SOURCE_SUFFIXES = frozenset({".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".java"})
+_SOURCE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".go",
+        ".java",
+        ".php",
+        ".phtml",
+        ".rs",
+        ".cs",
+        ".sql",
+    }
+)
 _SKIP_DIRS = frozenset(
     {
         ".git",

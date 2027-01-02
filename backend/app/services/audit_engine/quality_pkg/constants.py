@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 
-_SUPPORTED_LANGUAGES = frozenset({"python", "javascript", "typescript", "tsx", "java", "go"})
+_SUPPORTED_LANGUAGES = frozenset(
+    {"python", "javascript", "typescript", "tsx", "java", "go", "csharp", "ruby", "rust", "php"}
+)
 _MAX_FILE_BYTES = 512 * 1024
 _CLONE_WINDOW = 12
 _MAX_CLONE_CLUSTERS = 50

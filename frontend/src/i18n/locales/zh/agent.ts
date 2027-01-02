@@ -1554,5 +1554,11 @@ export default {
   "v32SliceCacheHitRatio": "命中率",
   "v32SliceCacheHits": "命中",
   "v32SliceCacheMisses": "未命中",
-  "v32SliceCacheDisabled": "已禁用"
+  "v32SliceCacheDisabled": "已禁用",
+  "stageBaselineQualityPerfTitle": "质量与性能基线",
+  "stageBaselinePerfLabel": "性能",
+  "stageBaselineQualityLabel": "质量",
+  "stageBaselineMetricSqlOrm": "SQL/ORM {{value}}",
+  "stageBaselineMetricArchSmells": "架构异味 {{value}}",
+  "stageBaselineHotspotFiles": "{{value}} 个热点文件"
 };

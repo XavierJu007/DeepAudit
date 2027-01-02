@@ -1554,5 +1554,11 @@ export default {
   "v32SliceCacheHitRatio": "Hit Ratio",
   "v32SliceCacheHits": "Hits",
   "v32SliceCacheMisses": "Misses",
-  "v32SliceCacheDisabled": "Disabled"
+  "v32SliceCacheDisabled": "Disabled",
+  "stageBaselineQualityPerfTitle": "Quality & Performance Baseline",
+  "stageBaselinePerfLabel": "Performance",
+  "stageBaselineQualityLabel": "Quality",
+  "stageBaselineMetricSqlOrm": "SQL/ORM {{value}}",
+  "stageBaselineMetricArchSmells": "Arch smells {{value}}",
+  "stageBaselineHotspotFiles": "{{value}} hotspot files"
 };
