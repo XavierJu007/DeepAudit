@@ -4,6 +4,26 @@ from urllib.parse import quote, unquote, urlparse
 
 from app.core.config import settings
 
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_PERCENT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _validate_repo_segments(raw_parts: list[str], repo_type: str) -> list[str]:
+    validated: list[str] = []
+    for part in raw_parts:
+        decoded = unquote(part, errors="strict")
+        if (
+            decoded in ("", ".", "..")
+            or "/" in decoded
+            or "\\" in decoded
+            or _PERCENT_ENCODED_RE.search(decoded)
+            or any(ord(c) < 32 or ord(c) == 127 for c in decoded)
+            or not _REPO_SEGMENT_RE.fullmatch(decoded)
+        ):
+            raise ValueError(f"{repo_type} 仓库 URL 格式错误")
+        validated.append(decoded)
+    return validated
+
 
 def repository_token(provider: str, other_config: dict, *, is_superuser: bool) -> str | None:
     if provider not in ("github", "gitlab", "gitea", "bitbucket", "gitblit"):
@@ -128,6 +148,9 @@ def parse_repository_url(repo_url: str, repo_type: str) -> dict[str, str]:
             "clone_url": f"{base}/r/{quote(path)}.git",
         }
 
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"{repo_type} 仓库 URL 格式错误")
+
     # Remove .git suffix if present
     path = parsed.path.strip("/")
     if repo_type == "bitbucket":
@@ -143,25 +166,39 @@ def parse_repository_url(repo_url: str, repo_type: str) -> dict[str, str]:
     base = trusted_repository_origin(repo_url, repo_type)
 
     if repo_type == "github":
-        owner, repo = path_parts[-2], path_parts[-1]
+        if len(path_parts) != 2:
+            raise ValueError("github 仓库 URL 格式错误")
+        owner, repo = _validate_repo_segments(path_parts, repo_type)
+        path = f"{owner}/{repo}"
         api_base = "https://api.github.com"
 
     elif repo_type == "gitlab":
         # GitLab supports subgroups, so path could be group/subgroup/repo
-        # But commonly we just need project path (URL encoded)
         # We'll treat the full path as the project path identifier
-        repo = path_parts[-1]
-        owner = "/".join(path_parts[:-1])
+        validated_parts = _validate_repo_segments(path_parts, repo_type)
+        repo = validated_parts[-1]
+        owner = "/".join(validated_parts[:-1])
+        path = "/".join(validated_parts)
         api_base = f"{base}/api/v4"
 
     elif repo_type == "gitea":
         # Gitea: /owner/repo
-        owner, repo = path_parts[0], path_parts[1]
+        if len(path_parts) != 2:
+            raise ValueError("gitea 仓库 URL 格式错误")
+        owner, repo = _validate_repo_segments(path_parts, repo_type)
+        path = f"{owner}/{repo}"
         api_base = f"{base}/api/v1"
 
     elif repo_type == "bitbucket":
-        owner, repo = (unquote(part) for part in path_parts)
-        if any(part in ("", ".", "..") or "/" in part or "\\" in part for part in (owner, repo)):
+        owner, repo = (unquote(part, errors="strict") for part in path_parts)
+        if any(
+            part in ("", ".", "..")
+            or "/" in part
+            or "\\" in part
+            or _PERCENT_ENCODED_RE.search(part)
+            or any(ord(c) < 32 or ord(c) == 127 for c in part)
+            for part in (owner, repo)
+        ):
             raise ValueError("bitbucket 仓库 URL 格式错误")
         path = f"{quote(owner, safe='')}/{quote(repo, safe='')}"
         api_base = bitbucket_api_base()

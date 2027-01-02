@@ -51,6 +51,39 @@ SECRET_KINDS = frozenset(
         "SESSION_TOKEN",
     }
 )
+FORCED_PII_CATEGORIES = frozenset({"email", "phone", "id_card", "bank_card"})
+FORCED_PII_KINDS = frozenset({"EMAIL", "PHONE", "ID_CARD", "BANK_CARD"})
+
+JSON_KEY_SECRET_RULES: tuple[tuple[re.Pattern[str], str, str, str, int], ...] = (
+    (
+        re.compile(rf"(?i)(?:^|[^A-Za-z0-9]){_PASSWORD_NAMES}$"),
+        "PASSWORD",
+        "credentials",
+        "json_password",
+        3,
+    ),
+    (
+        re.compile(rf"(?i)(?:^|[^A-Za-z0-9]){_CREDENTIAL_NAMES}$"),
+        "API_KEY",
+        "credentials",
+        "json_credential",
+        6,
+    ),
+    (
+        re.compile(rf"(?i)(?:^|[^A-Za-z0-9]){_SESSION_NAMES}$"),
+        "SESSION_TOKEN",
+        "authorization",
+        "json_session",
+        6,
+    ),
+    (
+        re.compile(r"(?i)^(?:set-)?cookie$"),
+        "COOKIE",
+        "authorization",
+        "json_cookie",
+        1,
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +154,7 @@ def _quoted_assignment_rule(
         kind=kind,
         category=category,
         regex=re.compile(
-            rf"""(?i)(?<![A-Za-z0-9]){names}["'`]?\s*[:=](?![=>])\s*(["'`])((?:\\.|(?!\1)[^\r\n]){{{min_len},}}?)\1"""
+            rf"""(?i)(?<![A-Za-z0-9]){names}["'`]?\s*[:=](?![=>])\s*(["'`])((?:\\.|(?!\1)[^\r\n\\]){{{min_len},}}?)\1"""
         ),
         group=2,
         markers=markers,
@@ -454,7 +487,7 @@ SECRET_RULES: tuple[MaskRule, ...] = (
         rule_id="url_auth",
         kind="URL_AUTH",
         category="authorization",
-        regex=re.compile(r"""\b[a-z][a-z0-9+.-]*://([^/\s@?#"'`<>]+)@""", re.I),
+        regex=re.compile(r"""(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://([^/\s@?#"'`<>]+)@""", re.I),
         group=1,
         markers=("://",),
         is_secret_category=True,
@@ -510,7 +543,7 @@ SECRET_RULES: tuple[MaskRule, ...] = (
         kind="COOKIE",
         category="authorization",
         regex=re.compile(
-            r"""(?i)(?<![A-Za-z0-9_-])(?:set-)?cookie["'`][ \t]*:[ \t]*(["'`])((?:\\.|(?!\1)[^\r\n])+)\1"""
+            r"""(?i)(?<![A-Za-z0-9_-])(?:set-)?cookie["'`][ \t]*:[ \t]*(["'`])((?:\\.|(?!\1)[^\r\n\\])+)\1"""
         ),
         group=2,
         markers=("cookie",),
@@ -523,7 +556,7 @@ SECRET_RULES: tuple[MaskRule, ...] = (
         kind="COOKIE",
         category="authorization",
         regex=re.compile(
-            r"""(?i)-H[ \t]+(["'`])(?:set-)?cookie[ \t]*:[ \t]*((?:\\.|(?!\1)[^\r\n])+)\1"""
+            r"""(?i)-H[ \t]+(["'`])(?:set-)?cookie[ \t]*:[ \t]*((?:\\.|(?!\1)[^\r\n\\])+)\1"""
         ),
         group=2,
         markers=("cookie",),

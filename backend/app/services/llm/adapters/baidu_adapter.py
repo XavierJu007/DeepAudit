@@ -62,6 +62,11 @@ class BaiduAdapter(BaseLLMAdapter):
         if not self._base_url or self._base_url == DEFAULT_BASE_URLS[LLMProvider.BAIDU]:
             self._base_url = "https://aip.baidubce.com"
 
+    def _error_secrets(self) -> tuple[str | None, ...]:
+        api_key = self.config.api_key or ""
+        parts = tuple(p for p in api_key.split(":", 1) if p) if ":" in api_key else ()
+        return (*super()._error_secrets(), *parts, self._access_token)
+
     async def _get_access_token(self) -> str:
         """获取百度API的access_token
 

@@ -4,7 +4,7 @@ import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from app.core.config import settings
 
@@ -15,72 +15,142 @@ _MAX_TERM_LEN = 128
 _MAX_PATTERN_LEN = 200
 
 
-def _quantifier_can_repeat(pattern: str, pos: int) -> bool:
-    """Return True if the regex token starting at pos is +, *, {m,}, or {m,n} with n > 1."""
-    if pos >= len(pattern):
-        return False
+def _quantifier_info(pattern: str, pos: int) -> tuple[bool, bool, int]:
+    """Return (can_repeat, is_unbounded, next_pos) for a quantifier starting at pos."""
+    n = len(pattern)
+    if pos >= n:
+        return False, False, pos
     ch = pattern[pos]
     if ch in {"+", "*"}:
-        return True
+        end = pos + 1
+        if end < n and pattern[end] == "?":
+            end += 1
+        return True, True, end
+    if ch == "?":
+        end = pos + 1
+        if end < n and pattern[end] == "?":
+            end += 1
+        return False, False, end
     if ch != "{":
-        return False
-    end = pattern.find("}", pos + 1)
-    if end == -1:
-        return False
-    body = pattern[pos + 1 : end]
+        return False, False, pos
+    close = pattern.find("}", pos + 1)
+    if close == -1:
+        return False, False, pos
+    body = pattern[pos + 1 : close]
     if "," not in body:
-        return body.isdigit() and int(body) > 1
+        if not body.isdigit():
+            return False, False, pos
+        end = close + 1
+        if end < n and pattern[end] == "?":
+            end += 1
+        return int(body) > 1, False, end
     parts = body.split(",", 1)
     if not (parts[0] == "" or parts[0].isdigit()):
-        return False
+        return False, False, pos
     if parts[1] == "":
-        return True
-    return parts[1].isdigit() and int(parts[1]) > 1
+        end = close + 1
+        if end < n and pattern[end] == "?":
+            end += 1
+        return True, True, end
+    if not parts[1].isdigit():
+        return False, False, pos
+    end = close + 1
+    if end < n and pattern[end] == "?":
+        end += 1
+    return int(parts[1]) > 1, False, end
 
 
 def _has_nested_quantifier(pattern: str) -> bool:
-    """Reject obvious nested repeating quantifiers such as (.*)*, (a+)+, (.+)+."""
-    stack: list[bool] = []
-    in_class = False
+    """Reject nested repeating quantifiers, quantified alternations, and adjacent unbounded quantifiers."""
+    # Each frame tracks [has_repeat, has_alternation, prev_atom_unbounded].
+    stack: list[list[bool]] = [[False, False, False]]
     i = 0
     n = len(pattern)
     while i < n:
         ch = pattern[i]
         if ch == "\\":
+            escaped = pattern[i + 1] if i + 1 < n else ""
             i += 2
-            continue
-        if in_class:
-            if ch == "]":
-                in_class = False
-            i += 1
+            can_rep, is_unbounded, i = _quantifier_info(pattern, i)
+            if is_unbounded:
+                if stack[-1][2]:
+                    return True
+                stack[-1][2] = True
+            elif escaped not in {"b", "B", "A", "Z"}:
+                stack[-1][2] = False
+            if can_rep:
+                stack[-1][0] = True
             continue
         if ch == "[":
-            in_class = True
             i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            while i < n and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" else 1
+            if i < n:
+                i += 1
+            can_rep, is_unbounded, i = _quantifier_info(pattern, i)
+            if is_unbounded:
+                if stack[-1][2]:
+                    return True
+                stack[-1][2] = True
+            else:
+                stack[-1][2] = False
+            if can_rep:
+                stack[-1][0] = True
             continue
         if ch == "(":
-            stack.append(False)
+            stack.append([False, False, False])
             i += 1
             if i < n and pattern[i] == "?":
-                # Skip inline group prefix (?..., (?:, (?=, (?!, (?<=, (?<!, (?P<name>
                 i += 1
                 if i < n and pattern[i : i + 2] == "P<":
                     end = pattern.find(">", i + 2)
                     i = end + 1 if end != -1 else i
+                elif i < n and pattern[i] in {":", "=", "!"}:
+                    i += 1
+                elif i < n and pattern[i : i + 2] in {"<=", "<!"}:
+                    i += 2
+                else:
+                    while i < n and pattern[i] in "aiLmsux-":
+                        i += 1
+                    if i < n and pattern[i] == ":":
+                        i += 1
+            continue
+        if ch == "|":
+            stack[-1][1] = True
+            stack[-1][2] = False
+            i += 1
             continue
         if ch == ")":
-            inner_repeats = stack.pop() if stack else False
+            if len(stack) > 1:
+                inner_rep, inner_alt, _ = stack.pop()
+            else:
+                inner_rep, inner_alt = False, False
             i += 1
-            outer_repeats = _quantifier_can_repeat(pattern, i)
-            if inner_repeats and outer_repeats:
+            outer_rep, outer_unbounded, i = _quantifier_info(pattern, i)
+            if (inner_rep or inner_alt) and outer_rep:
                 return True
-            if stack and (inner_repeats or outer_repeats):
-                stack[-1] = True
+            if outer_unbounded and stack[-1][2]:
+                return True
+            stack[-1][2] = outer_unbounded
+            if inner_rep or outer_rep:
+                stack[-1][0] = True
+            if inner_alt:
+                stack[-1][1] = True
             continue
-        if ch in {"+", "*"} or (ch == "{" and _quantifier_can_repeat(pattern, i)):
-            if stack:
-                stack[-1] = True
         i += 1
+        can_rep, is_unbounded, i = _quantifier_info(pattern, i)
+        if is_unbounded:
+            if stack[-1][2]:
+                return True
+            stack[-1][2] = True
+        elif ch not in {"^", "$"}:
+            stack[-1][2] = False
+        if can_rep:
+            stack[-1][0] = True
     return False
 
 
@@ -176,6 +246,7 @@ class MaskingPolicy(BaseModel):
         default_factory=list, alias="extraPatterns", max_length=32
     )
     skip_trusted_local: bool = Field(default=False, alias="skipTrustedLocal")
+    _forced_pii: bool = PrivateAttr(default=False)
 
     @field_validator("words", "allow")
     @classmethod
@@ -235,11 +306,15 @@ def resolve_effective_policy(
         forced_secrets = True
 
     if mode != "disabled" and force_pii:
+        policy.enabled = True
         policy.personal = True
         policy.categories.email = True
         policy.categories.phone = True
         policy.categories.id_card = True
         policy.categories.bank_card = True
+        policy._forced_pii = True
+    else:
+        policy._forced_pii = False
 
     if not allow_custom_regex:
         policy.extra_patterns = []
@@ -247,6 +322,7 @@ def resolve_effective_policy(
     if (
         policy.skip_trusted_local
         and mode != "force"
+        and not force_pii
         and allow_local_bypass
         and _is_trusted_local_url(base_url)
     ):

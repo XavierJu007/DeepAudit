@@ -15,6 +15,9 @@ from app.services.masking.policy import (
     resolve_effective_policy,
 )
 from app.services.masking.rules import (
+    FORCED_PII_CATEGORIES,
+    FORCED_PII_KINDS,
+    JSON_KEY_SECRET_RULES,
     PII_RULES,
     SECRET_KINDS,
     SECRET_RULES,
@@ -64,12 +67,19 @@ def _is_allowed(
     raw: str,
     allow_patterns: tuple[str, ...],
     *,
-    is_forced_secret: bool,
+    is_forced: bool,
 ) -> bool:
-    if is_forced_secret or not allow_patterns:
+    if is_forced or not allow_patterns:
         return False
     lowered = raw.lower()
     return any(fnmatch.fnmatchcase(lowered, pat) for pat in allow_patterns)
+
+
+def _match_json_secret_key(key: str) -> tuple[str, str, str, int] | None:
+    for pattern, kind, category, rule_id, min_len in JSON_KEY_SECRET_RULES:
+        if pattern.search(key):
+            return kind, category, rule_id, min_len
+    return None
 
 
 def mask_text(
@@ -78,11 +88,14 @@ def mask_text(
     scope: MaskingScope,
     *,
     forced_secrets: bool = False,
+    forced_pii: bool | None = None,
+    _key_secret_hint: tuple[str, str, str, int] | None = None,
 ) -> tuple[str, list[MaskHit]]:
     """Mask sensitive spans in text deterministically and return (masked_text, hits)."""
     if not text or not policy.enabled:
         return text, []
 
+    effective_forced_pii = policy._forced_pii if forced_pii is None else forced_pii
     protected = [m.span() for m in PLACEHOLDER_RE.finditer(text)] if "{{" in text else []
     allow_patterns = tuple(item.lower() for item in policy.allow)
     lower_text = text.lower()
@@ -116,10 +129,24 @@ def mask_text(
             if _is_allowed(
                 raw,
                 allow_patterns,
-                is_forced_secret=forced_secrets and rule.is_secret_category,
+                is_forced=(
+                    (forced_secrets and rule.is_secret_category)
+                    or (effective_forced_pii and rule.category in FORCED_PII_CATEGORIES)
+                ),
             ):
                 continue
             candidates.append((start, end, 0, rule.kind, rule.rule_id, raw))
+
+    if _key_secret_hint is not None and policy.secrets:
+        hint_kind, hint_category, hint_rule_id, hint_min_len = _key_secret_hint
+        if (
+            getattr(categories, hint_category)
+            and len(text) >= hint_min_len
+            and not (protected and _overlaps(0, len(text), protected))
+            and not is_dummy_literal(text, quoted=True)
+            and not _is_allowed(text, allow_patterns, is_forced=forced_secrets)
+        ):
+            candidates.append((0, len(text), 0, hint_kind, hint_rule_id, text))
 
     if policy.extra_patterns:
         compiled_extras = compile_extra_patterns(
@@ -135,7 +162,7 @@ def mask_text(
                 if protected and _overlaps(start, end, protected):
                     continue
                 raw = match.group(0)
-                if _is_allowed(raw, allow_patterns, is_forced_secret=False):
+                if _is_allowed(raw, allow_patterns, is_forced=False):
                     continue
                 candidates.append((start, end, 1, upper_kind, by_label, raw))
 
@@ -151,7 +178,7 @@ def mask_text(
                 if protected and _overlaps(start, end, protected):
                     continue
                 raw = match.group(0)
-                if _is_allowed(raw, allow_patterns, is_forced_secret=False):
+                if _is_allowed(raw, allow_patterns, is_forced=False):
                     continue
                 candidates.append((start, end, 2, "TERM", "word", raw))
 
@@ -159,7 +186,10 @@ def mask_text(
         if _is_allowed(
             raw,
             allow_patterns,
-            is_forced_secret=forced_secrets and kind in SECRET_KINDS,
+            is_forced=(
+                (forced_secrets and kind in SECRET_KINDS)
+                or (effective_forced_pii and kind in FORCED_PII_KINDS)
+            ),
         ):
             continue
         candidates.append((start, end, 3, kind, "known", raw))
@@ -201,15 +231,32 @@ def _mask_json_value(
     scope: MaskingScope,
     *,
     forced_secrets: bool,
+    forced_pii: bool,
+    key_name: str | None = None,
 ) -> tuple[Any, int]:
     if isinstance(value, str):
-        masked, hits = mask_text(value, policy, scope, forced_secrets=forced_secrets)
+        hint = _match_json_secret_key(key_name) if key_name is not None else None
+        masked, hits = mask_text(
+            value,
+            policy,
+            scope,
+            forced_secrets=forced_secrets,
+            forced_pii=forced_pii,
+            _key_secret_hint=hint,
+        )
         return masked, len(hits)
     if isinstance(value, dict):
         total = 0
         out: dict[Any, Any] = {}
         for k, v in value.items():
-            masked_v, count = _mask_json_value(v, policy, scope, forced_secrets=forced_secrets)
+            masked_v, count = _mask_json_value(
+                v,
+                policy,
+                scope,
+                forced_secrets=forced_secrets,
+                forced_pii=forced_pii,
+                key_name=k if isinstance(k, str) else None,
+            )
             out[k] = masked_v
             total += count
         return out, total
@@ -218,7 +265,11 @@ def _mask_json_value(
         out_list: list[Any] = []
         for item in value:
             masked_item, count = _mask_json_value(
-                item, policy, scope, forced_secrets=forced_secrets
+                item,
+                policy,
+                scope,
+                forced_secrets=forced_secrets,
+                forced_pii=forced_pii,
             )
             out_list.append(masked_item)
             total += count
@@ -228,7 +279,11 @@ def _mask_json_value(
         out_tuple: list[Any] = []
         for item in value:
             masked_item, count = _mask_json_value(
-                item, policy, scope, forced_secrets=forced_secrets
+                item,
+                policy,
+                scope,
+                forced_secrets=forced_secrets,
+                forced_pii=forced_pii,
             )
             out_tuple.append(masked_item)
             total += count
@@ -242,6 +297,7 @@ def _mask_tool_calls(
     scope: MaskingScope,
     *,
     forced_secrets: bool,
+    forced_pii: bool,
 ) -> tuple[list[dict[str, Any]], int]:
     total = 0
     out_calls: list[dict[str, Any]] = []
@@ -257,11 +313,21 @@ def _mask_tool_calls(
         try:
             parsed = json.loads(raw_args)
         except ValueError:
-            masked_args, hits = mask_text(raw_args, policy, scope, forced_secrets=forced_secrets)
+            masked_args, hits = mask_text(
+                raw_args,
+                policy,
+                scope,
+                forced_secrets=forced_secrets,
+                forced_pii=forced_pii,
+            )
             count = len(hits)
         else:
             masked_obj, count = _mask_json_value(
-                parsed, policy, scope, forced_secrets=forced_secrets
+                parsed,
+                policy,
+                scope,
+                forced_secrets=forced_secrets,
+                forced_pii=forced_pii,
             )
             masked_args = json.dumps(masked_obj, ensure_ascii=False) if count > 0 else raw_args
         if count > 0:
@@ -276,17 +342,48 @@ def _mask_tool_calls(
     return out_calls, total
 
 
+def _mask_content_blocks(
+    blocks: list[Any],
+    policy: MaskingPolicy,
+    scope: MaskingScope,
+    *,
+    forced_secrets: bool,
+    forced_pii: bool,
+) -> tuple[list[Any], int]:
+    total = 0
+    out_blocks: list[Any] = []
+    for item in blocks:
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            masked_text, hits = mask_text(
+                item["text"],
+                policy,
+                scope,
+                forced_secrets=forced_secrets,
+                forced_pii=forced_pii,
+            )
+            if hits:
+                new_item = dict(item)
+                new_item["text"] = masked_text
+                out_blocks.append(new_item)
+                total += len(hits)
+                continue
+        out_blocks.append(item)
+    return out_blocks, total
+
+
 def mask_messages(
     messages: list[Any],
     policy: MaskingPolicy,
     scope: MaskingScope,
     *,
     forced_secrets: bool = False,
+    forced_pii: bool | None = None,
 ) -> tuple[list[Any], int]:
-    """Return shallow-copied messages with content and tool call arguments masked."""
+    """Return shallow-copied messages with content, reasoning, and tool call arguments masked."""
     if not messages or not policy.enabled:
         return list(messages), 0
 
+    effective_forced_pii = policy._forced_pii if forced_pii is None else forced_pii
     masked_messages: list[Any] = []
     total_hits = 0
 
@@ -296,15 +393,47 @@ def mask_messages(
             content = new_msg.get("content")
             if isinstance(content, str):
                 masked_content, hits = mask_text(
-                    content, policy, scope, forced_secrets=forced_secrets
+                    content,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
                 )
                 if hits:
                     new_msg["content"] = masked_content
                     total_hits += len(hits)
+            elif isinstance(content, list):
+                masked_blocks, count = _mask_content_blocks(
+                    content,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
+                )
+                if count > 0:
+                    new_msg["content"] = masked_blocks
+                    total_hits += count
+            for reasoning_key in ("reasoning_content", "reasoning"):
+                reasoning = new_msg.get(reasoning_key)
+                if isinstance(reasoning, str):
+                    masked_reasoning, hits = mask_text(
+                        reasoning,
+                        policy,
+                        scope,
+                        forced_secrets=forced_secrets,
+                        forced_pii=effective_forced_pii,
+                    )
+                    if hits:
+                        new_msg[reasoning_key] = masked_reasoning
+                        total_hits += len(hits)
             tool_calls = new_msg.get("tool_calls")
             if isinstance(tool_calls, list):
                 masked_calls, count = _mask_tool_calls(
-                    tool_calls, policy, scope, forced_secrets=forced_secrets
+                    tool_calls,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
                 )
                 if count > 0:
                     new_msg["tool_calls"] = masked_calls
@@ -317,15 +446,46 @@ def mask_messages(
             content = getattr(msg, "content", None)
             if isinstance(content, str):
                 masked_content, hits = mask_text(
-                    content, policy, scope, forced_secrets=forced_secrets
+                    content,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
                 )
                 if hits:
                     updates["content"] = masked_content
                     total_hits += len(hits)
+            elif isinstance(content, list):
+                masked_blocks, count = _mask_content_blocks(
+                    content,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
+                )
+                if count > 0:
+                    updates["content"] = masked_blocks
+                    total_hits += count
+            reasoning = getattr(msg, "reasoning_content", None)
+            if isinstance(reasoning, str):
+                masked_reasoning, hits = mask_text(
+                    reasoning,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
+                )
+                if hits:
+                    updates["reasoning_content"] = masked_reasoning
+                    total_hits += len(hits)
             tool_calls = getattr(msg, "tool_calls", None)
             if isinstance(tool_calls, list):
                 masked_calls, count = _mask_tool_calls(
-                    tool_calls, policy, scope, forced_secrets=forced_secrets
+                    tool_calls,
+                    policy,
+                    scope,
+                    forced_secrets=forced_secrets,
+                    forced_pii=effective_forced_pii,
                 )
                 if count > 0:
                     updates["tool_calls"] = masked_calls
@@ -347,8 +507,11 @@ def preview_masking(
     """Run a transient masking dry-run including round-trip restoration check."""
     started = time.perf_counter()
     policy, enforcement, forced_secrets = resolve_effective_policy(raw_config)
+    forced_pii = enforcement.mode != "disabled" and enforcement.force_pii
     scope = MaskingScope()
-    masked, hits = mask_text(text, policy, scope, forced_secrets=forced_secrets)
+    masked, hits = mask_text(
+        text, policy, scope, forced_secrets=forced_secrets, forced_pii=forced_pii
+    )
     roundtrip_ok = scope.restore_text(masked) == text
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return MaskingPreviewResult(

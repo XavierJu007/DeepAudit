@@ -12,6 +12,8 @@ import asyncio
 import json
 import logging
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any
 from urllib.parse import urlsplit
@@ -38,6 +40,29 @@ from ..types import (
 )
 
 logger = logging.getLogger(__name__)
+
+_active_stream_responses: ContextVar[list[httpx.Response] | None] = ContextVar(
+    "_active_stream_responses", default=None
+)
+
+
+async def _track_stream_response(response: httpx.Response) -> None:
+    tracked = _active_stream_responses.get()
+    if tracked is not None:
+        tracked.append(response)
+
+
+@contextmanager
+def _capture_stream_responses(bucket: list[httpx.Response]):
+    token = _active_stream_responses.set(bucket)
+    try:
+        yield
+    finally:
+        _active_stream_responses.reset(token)
+
+
+def _has_v1_suffix(url: str | None) -> bool:
+    return bool(url and urlsplit(url).path.rstrip("/").lower().endswith("/v1"))
 
 
 _BOILERPLATE_TRAILER_RE = re.compile(
@@ -203,6 +228,8 @@ class LiteLLMAdapter(BaseLLMAdapter):
         provider = self.config.provider
         model = self.config.model
 
+        if provider == LLMProvider.OLLAMA and _has_v1_suffix(self._api_base):
+            return f"openai/{model.removeprefix('ollama/')}"
         if (
             self._is_openrouter
             or provider
@@ -229,6 +256,18 @@ class LiteLLMAdapter(BaseLLMAdapter):
             prefix = "openai"
         return f"{prefix}/{model}"
 
+    def _litellm_api_base(self) -> str | None:
+        """Return api_base normalized for LiteLLM's provider URL assembly."""
+        if not self._api_base:
+            return None
+        if (
+            self.config.provider == LLMProvider.CLAUDE
+            and self._litellm_model.startswith("anthropic/")
+            and _has_v1_suffix(self._api_base)
+        ):
+            return re.sub(r"/v1/?$", "", self._api_base, flags=re.I)
+        return self._api_base
+
     def _request_client(self):
         """Use the provider's supported client type with redirects disabled."""
         import litellm
@@ -242,14 +281,19 @@ class LiteLLMAdapter(BaseLLMAdapter):
         hooks = shared.client.event_hooks["response"]
         if _reject_redirect not in hooks:
             hooks.append(_reject_redirect)
-            shared.event_hooks = shared.client.event_hooks
+        if _track_stream_response not in hooks:
+            hooks.append(_track_stream_response)
+        shared.event_hooks = shared.client.event_hooks
 
         if self._provider_client is None or self._client is None:
             if self._litellm_model.startswith("openai/") and not get_secret_bool(
                 "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
             ):
+                api_key = self.config.api_key or (
+                    "ollama" if self.config.provider == LLMProvider.OLLAMA else self.config.api_key
+                )
                 self._provider_client = AsyncOpenAI(
-                    api_key=self.config.api_key,
+                    api_key=api_key,
                     base_url=self._api_base or DEFAULT_BASE_URLS[LLMProvider.OPENAI],
                     default_headers=self.config.custom_headers,
                     http_client=self.client,
@@ -264,11 +308,15 @@ class LiteLLMAdapter(BaseLLMAdapter):
 
                     class RelayHTTPHandler(AsyncHTTPHandler):
                         def create_client(self, timeout, **kwargs):
-                            return model_http_client(base_url, timeout)
+                            client = model_http_client(base_url, timeout)
+                            if _track_stream_response not in client.event_hooks["response"]:
+                                client.event_hooks["response"].append(_track_stream_response)
+                            return client
 
                     handler_type = RelayHTTPHandler
                 handler = handler_type(
-                    timeout=self.config.timeout, event_hooks={"response": [_reject_redirect]}
+                    timeout=self.config.timeout,
+                    event_hooks={"response": [_reject_redirect, _track_stream_response]},
                 )
                 handler.client.follow_redirects = False
                 self._client = handler.client
@@ -357,10 +405,14 @@ class LiteLLMAdapter(BaseLLMAdapter):
         headers = {**self.config.custom_headers, **parse_custom_headers(request.custom_headers)}
         if headers:
             kwargs["extra_headers"] = headers
-        if self.config.api_key:
-            kwargs["api_key"] = self.config.api_key
-        if self._api_base:
-            kwargs["api_base"] = self._api_base
+        api_key = self.config.api_key or (
+            "ollama" if self.config.provider == LLMProvider.OLLAMA else ""
+        )
+        if api_key:
+            kwargs["api_key"] = api_key
+        litellm_api_base = self._litellm_api_base()
+        if litellm_api_base:
+            kwargs["api_base"] = litellm_api_base
         for name in ("tools", "tool_choice", "parallel_tool_calls", "extra_body"):
             value = getattr(request, name)
             if value is not None:
@@ -389,6 +441,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
     async def _send_request(self, request: LLMRequest) -> LLMResponse:
         """发送请求到 LiteLLM"""
         import litellm
+        import openai
 
         litellm.cache = None
         litellm.drop_params = True
@@ -412,19 +465,22 @@ class LiteLLMAdapter(BaseLLMAdapter):
                 raise LLMError(
                     "无法连接到 API 服务", self.config.provider, api_response=api_response
                 ) from None
-            if isinstance(e, litellm.exceptions.APIError):
-                classified = _classify_stream_error(api_response or str(e))
+            if isinstance(e, openai.APIError):
+                status_code = getattr(e, "status_code", None)
+                classified = _classify_stream_error(
+                    api_response or sanitized_llm_detail(str(e), *self._error_secrets())
+                )
                 if classified is not None:
                     err = LLMError(
                         classified[1],
                         self.config.provider,
-                        e.status_code,
+                        status_code,
                         api_response=api_response,
                     )
                     err.error_type = classified[0]  # type: ignore[attr-defined]
                     raise err from None
                 raise LLMError(
-                    "API 错误", self.config.provider, e.status_code, api_response=api_response
+                    "API 错误", self.config.provider, status_code, api_response=api_response
                 ) from None
             raise
 
@@ -481,6 +537,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
         response = None
         sdk_stream = None
         provider_usage = None
+        tracked_responses: list[httpx.Response] = []
 
         async def provider_chunks(stream):
             # LiteLLM 1.x filters reasoning-only deltas and rebuilds usage without the upstream cost.
@@ -504,16 +561,17 @@ class LiteLLMAdapter(BaseLLMAdapter):
             )
             async with asyncio.timeout_at(deadline):
                 client = self._request_client()
-                response = await litellm.acompletion(client=client, **kwargs)
-                # Deferred native streams otherwise switch to LiteLLM's shared HTTP client.
-                if (
-                    self._api_base
-                    and not is_allowlisted_endpoint(self._api_base)
-                    and getattr(response, "completion_stream", None) is None
-                    and getattr(response, "make_call", None)
-                ):
-                    response.completion_stream = await response.make_call(client=client)
-                    response._stream_iter = aiter(response.completion_stream)
+                with _capture_stream_responses(tracked_responses):
+                    response = await litellm.acompletion(client=client, **kwargs)
+                    # Deferred native streams otherwise switch to LiteLLM's shared HTTP client.
+                    if (
+                        self._api_base
+                        and not is_allowlisted_endpoint(self._api_base)
+                        and getattr(response, "completion_stream", None) is None
+                        and getattr(response, "make_call", None)
+                    ):
+                        response.completion_stream = await response.make_call(client=client)
+                        response._stream_iter = aiter(response.completion_stream)
             sdk_stream = getattr(response, "completion_stream", None)
             if isinstance(sdk_stream, AsyncStream):
                 response.completion_stream = provider_chunks(sdk_stream)
@@ -521,7 +579,8 @@ class LiteLLMAdapter(BaseLLMAdapter):
             while True:
                 try:
                     async with asyncio.timeout_at(deadline):
-                        chunk = await anext(chunks)
+                        with _capture_stream_responses(tracked_responses):
+                            chunk = await anext(chunks)
                 except StopAsyncIteration:
                     break
                 usage = _usage(_field(chunk, "usage"))
@@ -661,6 +720,9 @@ class LiteLLMAdapter(BaseLLMAdapter):
             close = getattr(response, "aclose", None)
             if close is not None:
                 await close()
+            for http_resp in tracked_responses:
+                if not http_resp.is_closed:
+                    await http_resp.aclose()
 
     async def validate_config(self) -> bool:
         """Explicit preflight, including DNS for custom endpoints."""

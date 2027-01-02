@@ -131,7 +131,11 @@ class LLMService:
         if not policy.enabled:
             return request, False
         masked_messages, _count = mask_messages(
-            request.messages, policy, self._masking_scope, forced_secrets=forced_secrets
+            request.messages,
+            policy,
+            self._masking_scope,
+            forced_secrets=forced_secrets,
+            forced_pii=policy._forced_pii,
         )
         return replace(request, messages=masked_messages), True
 

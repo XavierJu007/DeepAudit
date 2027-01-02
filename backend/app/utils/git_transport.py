@@ -70,6 +70,11 @@ def parse_git_target(url: str, repo_type: str | None = None) -> GitTarget:
             else:
                 raise ValueError(_BAD_URL)
 
+    if scheme in ("http", "https"):
+        for seg in path.split("/"):
+            decoded_seg = unquote(seg)
+            if any(sub in (".", "..") for sub in decoded_seg.split("/")):
+                raise ValueError(_BAD_URL)
     if scheme == "ssh" and any(c.isspace() for c in unquote(path)):
         raise ValueError(_BAD_URL)
     match = re.fullmatch(rf"({_HOST})(?::([0-9]+))?", authority)

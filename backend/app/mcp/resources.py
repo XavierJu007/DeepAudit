@@ -9,7 +9,7 @@ from urllib.parse import unquote
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.mcp.protocol import INVALID_PARAMS, NOT_FOUND, MCPError, sanitize_mcp_payload
+from app.mcp.protocol import INVALID_PARAMS, NOT_FOUND, MCPError
 from app.mcp.tools import execute_tool_payload
 from app.models.user import User
 from app.services.zip_storage import is_valid_project_id
@@ -102,13 +102,12 @@ async def read_resource(
     else:
         raise MCPError(NOT_FOUND, f"Unknown resource URI: {clean_uri}")
 
-    sanitized = sanitize_mcp_payload(payload)
     return {
         "contents": [
             {
                 "uri": clean_uri,
                 "mimeType": "application/json",
-                "text": json.dumps(sanitized, ensure_ascii=False),
+                "text": json.dumps(payload, ensure_ascii=False),
             }
         ]
     }

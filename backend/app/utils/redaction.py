@@ -45,7 +45,8 @@ _CREDENTIAL_TOKEN = re.compile(
     r"https?://oapi\.dingtalk\.com/robot/send\?(?:[^\s\"'`<>)\]},;&]+&)*access_token=(?:\[REDACTED\]|[\w-]+)|"
     r"https?://hooks\.slack\.com/services/[\w-]+(?:/[\w-]+)+|"
     r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+|"
-    r"\b(?:sk[-_]|gsk_|xai-|AIza|gh[pousr]_|github_pat_|glpat-)[\w.+/=*-]+|"
+    r"\b(?:sk[-_]|gsk_|xai-|gh[pousr]_|github_pat_|glpat-)[\w.+/=*-]+|"
+    r"(?-i:\bAIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-]))|"
     r"(?-i:\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|LTAI[A-Za-z0-9]{12,30}|AKID[A-Za-z0-9]{13,40}|"
     r"AKLT[A-Za-z0-9_-]{16,50}|AKTP[A-Za-z0-9]{20,50})\b)|"
     r"\beyJ[\w-]+\.[\w-]+\.[\w-]+",

@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from app.utils.redaction import redact_secrets
+
 from .types import (
     FatalLLMError,
     LLMConfig,
@@ -101,6 +103,9 @@ class BaseLLMAdapter(ABC):
                 self.config.provider
             ) from exc
 
+    def _error_secrets(self) -> tuple[str | None, ...]:
+        return (self.config.api_key, *self.config.custom_headers.values())
+
     def handle_error(self, error: Any, context: str = "", api_response: str = None) -> None:
         """处理API错误
 
@@ -112,14 +117,17 @@ class BaseLLMAdapter(ABC):
         if isinstance(error, FatalLLMError):
             raise error
         err_type = getattr(error, "error_type", None)
-        message = str(error)
         status_code = llm_error_status(error, api_response=api_response)
+        secrets = self._error_secrets()
+        message = redact_secrets(str(error), *secrets)
 
         # 如果错误本身已经有 api_response，优先使用
         if api_response is None:
             api_response = getattr(error, 'api_response', None)
         if status_code in (401, 402, 403):
-            api_response = sanitized_llm_detail(api_response or message, self.config.api_key, *self.config.custom_headers.values())
+            api_response = sanitized_llm_detail(api_response or message, *secrets)
+        elif isinstance(api_response, str):
+            api_response = redact_secrets(api_response, *secrets)
 
         if err_type in {"reasoning_loop", "empty_reasoning_reply"}:
             full_message = f"{context}: {message}" if context else message

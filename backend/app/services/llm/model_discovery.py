@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -23,6 +24,7 @@ from .types import (
 
 FETCH_MODELS_TIMEOUT_SECONDS = 15.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_ERROR_RESPONSE_BYTES = 4096
 MAX_MODELS_RETURNED = 500
 _VERSION_SUFFIX_RE = re.compile(r"/(?:v1beta|v1|v2|v3|v4)$", re.I)
 
@@ -136,7 +138,11 @@ def _extract_model_metadata(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _merge_headers(auth_headers: dict[str, str], custom_headers: dict[str, str]) -> dict[str, str]:
-    headers = {"Accept": "application/json", **auth_headers}
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip, deflate",
+        **auth_headers,
+    }
     if custom_headers:
         headers.update(custom_headers)
     return headers
@@ -202,6 +208,99 @@ def _extract_models(payload: Any, *, gemini_filter: bool = False) -> list[str]:
     return _extract_models_and_metadata(payload, gemini_filter=gemini_filter)[0]
 
 
+async def _read_limited_bytes(
+    response: httpx.Response, max_bytes: int, *, allow_truncate: bool
+) -> tuple[bytes, str | None]:
+    """Read and optionally decompress a response stream with a strict output byte cap."""
+    if hasattr(response, "_content"):
+        raw = response._content
+        if len(raw) > max_bytes:
+            if allow_truncate:
+                return raw[:max_bytes], None
+            return b"", "模型列表响应体积超过 2 MB 限制"
+        return raw, None
+
+    encoding = (response.headers.get("content-encoding") or "").strip().lower()
+    if encoding in ("", "identity"):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_raw(chunk_size=min(max_bytes, 65536)):
+            if not chunk:
+                continue
+            if total + len(chunk) > max_bytes:
+                if allow_truncate:
+                    chunks.append(chunk[: max_bytes - total])
+                    return b"".join(chunks), None
+                return b"", "模型列表响应体积超过 2 MB 限制"
+            chunks.append(chunk)
+            total += len(chunk)
+            if allow_truncate and total >= max_bytes:
+                break
+        return b"".join(chunks), None
+
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        if allow_truncate:
+            return b"", None
+        return b"", "上游返回了不支持的响应压缩格式"
+
+    wbits = (zlib.MAX_WBITS | 16) if encoding in ("gzip", "x-gzip") else zlib.MAX_WBITS
+    decompressor = zlib.decompressobj(wbits)
+    raw_deflate_tried = encoding != "deflate"
+    chunks = []
+    total = 0
+    raw_total = 0
+    raw_cap = max(max_bytes, MAX_RESPONSE_BYTES)
+    async for raw_chunk in response.aiter_raw(chunk_size=4096):
+        if not raw_chunk:
+            continue
+        raw_total += len(raw_chunk)
+        if raw_total > raw_cap:
+            if allow_truncate:
+                break
+            return b"", "模型列表响应体积超过 2 MB 限制"
+        remaining = max_bytes - total
+        try:
+            decoded = decompressor.decompress(raw_chunk, remaining + 1)
+        except zlib.error:
+            if not raw_deflate_tried and total == 0:
+                raw_deflate_tried = True
+                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                try:
+                    decoded = decompressor.decompress(raw_chunk, remaining + 1)
+                except zlib.error:
+                    return (b"", None) if allow_truncate else (b"", "上游压缩响应解析失败")
+            else:
+                return (b"", None) if allow_truncate else (b"", "上游压缩响应解析失败")
+        if len(decoded) > remaining:
+            if allow_truncate:
+                chunks.append(decoded[:remaining])
+                return b"".join(chunks), None
+            return b"", "模型列表响应体积超过 2 MB 限制"
+        chunks.append(decoded)
+        total += len(decoded)
+        if decompressor.unconsumed_tail:
+            if allow_truncate:
+                return b"".join(chunks), None
+            return b"", "模型列表响应体积超过 2 MB 限制"
+        if allow_truncate and total >= max_bytes:
+            return b"".join(chunks), None
+
+    remaining = max_bytes - total
+    if remaining > 0:
+        try:
+            tail = decompressor.flush(remaining + 1)
+        except zlib.error:
+            return (b"", None) if allow_truncate else (b"", "上游压缩响应解析失败")
+        if len(tail) > remaining:
+            if allow_truncate:
+                chunks.append(tail[:remaining])
+            else:
+                return b"", "模型列表响应体积超过 2 MB 限制"
+        elif tail:
+            chunks.append(tail)
+    return b"".join(chunks), None
+
+
 async def _read_limited_json(response: httpx.Response) -> tuple[Any, str | None]:
     content_length = response.headers.get("content-length")
     if content_length:
@@ -211,15 +310,11 @@ async def _read_limited_json(response: httpx.Response) -> tuple[Any, str | None]
         except ValueError:
             pass
 
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in response.aiter_bytes():
-        total += len(chunk)
-        if total > MAX_RESPONSE_BYTES:
-            return None, "模型列表响应体积超过 2 MB 限制"
-        chunks.append(chunk)
-
-    raw_bytes = b"".join(chunks)
+    raw_bytes, err = await _read_limited_bytes(
+        response, MAX_RESPONSE_BYTES, allow_truncate=False
+    )
+    if err:
+        return None, err
     if not raw_bytes:
         return None, "上游返回空响应"
     try:
@@ -371,7 +466,9 @@ async def fetch_provider_models(config: LLMConfig) -> ModelDiscoveryResult:
                 async with client.stream("GET", probe_url, headers=headers) as response:
                     status = response.status_code
                     if status >= 400:
-                        raw_err = await response.aread()
+                        raw_err, _ = await _read_limited_bytes(
+                            response, MAX_ERROR_RESPONSE_BYTES, allow_truncate=True
+                        )
                         detail = sanitized_llm_detail(
                             raw_err[:1024].decode("utf-8", errors="replace"), *secrets
                         )

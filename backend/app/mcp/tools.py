@@ -10,14 +10,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import uuid
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from fastapi import HTTPException
 from sqlalchemy import case, func, select, update
@@ -76,6 +78,7 @@ from app.services.nornelle_whitebox import (
 )
 from app.services.runtime_doctor import collect_runtime_health
 from app.services.zip_storage import open_project_zip
+from app.utils.async_utils import prepare_in_thread, run_joined_in_thread
 from app.utils.git_transport import validate_git_url
 from app.utils.redaction import redact_secrets
 from app.utils.repo_utils import repository_token
@@ -746,6 +749,33 @@ def _build_remediation_diff(
     return "\n".join(diff_lines) if diff_lines else None
 
 
+def _strip_url_userinfo(url: str | None) -> str | None:
+    if not url:
+        return url
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() in ("http", "https") and "@" in parsed.netloc:
+        _, _, hostport = parsed.netloc.rpartition("@")
+        return urlunsplit((parsed.scheme, hostport, parsed.path, parsed.query, parsed.fragment))
+    return url
+
+
+def _extract_url_secrets(url: str | None) -> list[str]:
+    if not url:
+        return []
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or "@" not in parsed.netloc:
+        return []
+    secrets: list[str] = []
+    userinfo, _, _ = parsed.netloc.rpartition("@")
+    for candidate in (userinfo, parsed.username, parsed.password):
+        if candidate:
+            secrets.append(candidate)
+            decoded = unquote(candidate)
+            if decoded and decoded != candidate:
+                secrets.append(decoded)
+    return secrets
+
+
 async def _exec_list_projects(
     args: dict[str, Any], db: AsyncSession, current_user: User
 ) -> dict[str, Any]:
@@ -796,7 +826,7 @@ async def _exec_list_projects(
                 "description": p.description,
                 "source_type": p.source_type,
                 "repository_type": p.repository_type,
-                "repository_url": p.repository_url,
+                "repository_url": _strip_url_userinfo(p.repository_url),
                 "default_branch": p.default_branch,
                 "current_user_role": resolve_project_role(p, current_user, member_roles.get(p.id)),
                 "created_at": p.created_at.isoformat() if p.created_at else None,
@@ -1073,7 +1103,7 @@ async def _exec_get_route_matrix(
     if project.source_type == "zip":
         try:
             async with open_project_zip(project_id, project.owner_id) as archive:
-                matrix = await asyncio.to_thread(
+                matrix = await run_joined_in_thread(
                     route_matrix_svc.extract_route_matrix_from_zip, archive
                 )
         except FileNotFoundError:
@@ -1092,6 +1122,7 @@ async def _exec_get_route_matrix(
                 raise MCPError(INVALID_PARAMS, "Invalid or disallowed repository URL.")
 
             from app.services.audit_engine.workspace_loader import (
+                _WORKSPACE_ROOT,
                 cleanup_workspace,
                 load_project_workspace,
             )
@@ -1111,48 +1142,74 @@ async def _exec_get_route_matrix(
             repo_type = project.repository_type or "other"
             is_admin = is_system_admin(current_user)
             temp_id = f"mcp-rm-{uuid.uuid4().hex}"
+            github_token = (
+                repository_token("github", other_config, is_superuser=is_admin)
+                if repo_type == "github"
+                else None
+            )
+            gitlab_token = (
+                repository_token("gitlab", other_config, is_superuser=is_admin)
+                if repo_type == "gitlab"
+                else None
+            )
+            gitea_token = (
+                repository_token("gitea", other_config, is_superuser=is_admin)
+                if repo_type == "gitea"
+                else None
+            )
+            bitbucket_token = (
+                repository_token("bitbucket", other_config, is_superuser=is_admin)
+                if repo_type == "bitbucket"
+                else None
+            )
+            gitblit_token = (
+                repository_token("gitblit", other_config, is_superuser=is_admin)
+                if repo_type == "gitblit"
+                else None
+            )
+            active_secrets: list[str] = _extract_url_secrets(project.repository_url)
+            for tok in (
+                github_token,
+                gitlab_token,
+                gitea_token,
+                bitbucket_token,
+                gitblit_token,
+                ssh_private_key,
+            ):
+                if tok:
+                    active_secrets.append(tok)
+                    if ":" in tok:
+                        active_secrets.extend(part for part in tok.split(":", 1) if part)
+            workspace_path: Path | None = None
             try:
                 staged = await load_project_workspace(
                     project,
                     temp_id,
                     branch_name=project.default_branch or "main",
-                    github_token=(
-                        repository_token("github", other_config, is_superuser=is_admin)
-                        if repo_type == "github"
-                        else None
-                    ),
-                    gitlab_token=(
-                        repository_token("gitlab", other_config, is_superuser=is_admin)
-                        if repo_type == "gitlab"
-                        else None
-                    ),
-                    gitea_token=(
-                        repository_token("gitea", other_config, is_superuser=is_admin)
-                        if repo_type == "gitea"
-                        else None
-                    ),
-                    bitbucket_token=(
-                        repository_token("bitbucket", other_config, is_superuser=is_admin)
-                        if repo_type == "bitbucket"
-                        else None
-                    ),
-                    gitblit_token=(
-                        repository_token("gitblit", other_config, is_superuser=is_admin)
-                        if repo_type == "gitblit"
-                        else None
-                    ),
+                    github_token=github_token,
+                    gitlab_token=gitlab_token,
+                    gitea_token=gitea_token,
+                    bitbucket_token=bitbucket_token,
+                    gitblit_token=gitblit_token,
                     ssh_private_key=ssh_private_key,
                 )
                 workspace_path = Path(staged[0] if isinstance(staged, tuple) else staged)
-                matrix = await asyncio.to_thread(
+                matrix = await run_joined_in_thread(
                     route_matrix_svc.extract_route_matrix, workspace_path
                 )
             except Exception as exc:
-                raise MCPError(
-                    -32603, sanitize_mcp_text(f"Failed to analyze repository: {exc}")
-                ) from None
+                roots: tuple[Path, ...] = (_WORKSPACE_ROOT / temp_id, _WORKSPACE_ROOT)
+                if workspace_path is not None:
+                    roots = (workspace_path, *roots)
+                raw_detail = _strip_roots_text(str(exc), roots).replace(temp_id, "[WORKSPACE]")
+                detail = sanitize_mcp_text(
+                    f"Failed to analyze repository: {raw_detail}", *active_secrets
+                )
+                if "/tmp/" in detail:
+                    detail = "Failed to analyze repository."
+                raise MCPError(-32603, detail) from None
             finally:
-                await asyncio.to_thread(cleanup_workspace, temp_id)
+                await run_joined_in_thread(cleanup_workspace, temp_id)
     else:
         matrix = route_matrix_svc.empty_route_matrix()
 
@@ -1531,9 +1588,14 @@ def _unwrap_single_root(base_path: str | Path) -> Path:
     return base
 
 
-def _extract_archive_file(archive_file: Any, dest_dir: str) -> Path:
+def _extract_archive_file(
+    archive_file: Any,
+    dest_dir: str,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
     with zipfile.ZipFile(archive_file, "r") as zf:
-        extract_zip(zf, dest_dir)
+        extract_zip(zf, dest_dir, cancel_check=cancel_check)
     return _unwrap_single_root(dest_dir)
 
 
@@ -1606,12 +1668,13 @@ async def _open_zip_workspace(
     if project.source_type != "zip":
         yield None
         return
-    with tempfile.TemporaryDirectory(prefix="shadowlens-mcp-src-") as src_tmp:
-        tmp_path = Path(src_tmp)
-        workspace_dir: Path | None = None
+    src_tmp = await asyncio.to_thread(tempfile.mkdtemp, prefix="shadowlens-mcp-src-")
+    tmp_path = Path(src_tmp)
+    workspace_dir: Path | None = None
+    try:
         try:
             async with open_project_zip(project.id, project.owner_id) as archive:
-                workspace_dir = await asyncio.to_thread(_extract_archive_file, archive, src_tmp)
+                workspace_dir = await prepare_in_thread(_extract_archive_file, archive, src_tmp)
         except FileNotFoundError:
             workspace_dir = None
         except (ArchiveError, zipfile.BadZipFile, ValueError) as exc:
@@ -1623,6 +1686,8 @@ async def _open_zip_workspace(
             yield None
         else:
             yield workspace_dir, (workspace_dir, tmp_path)
+    finally:
+        await run_joined_in_thread(shutil.rmtree, src_tmp, True)
 
 
 async def _resolve_project_and_v2_task(
@@ -1989,7 +2054,7 @@ async def _exec_shadowlens_trace_call_chain(
 
         workspace_dir, roots = opened
         try:
-            result = await asyncio.to_thread(
+            result = await run_joined_in_thread(
                 _trace_call_chain_sync,
                 workspace_dir,
                 roots,
@@ -2126,7 +2191,7 @@ async def _exec_shadowlens_reachable_sca(
             else:
                 workspace_dir, roots = opened
                 try:
-                    all_cves = await asyncio.to_thread(
+                    all_cves = await run_joined_in_thread(
                         _live_reachable_sca_sync, workspace_dir, roots
                     )
                 except Exception as exc:
@@ -2286,7 +2351,7 @@ async def _exec_shadowlens_variant_sweep(
                 continue
             workspace_dir, roots = opened
             try:
-                engine_name, raw_matches = await asyncio.to_thread(
+                engine_name, raw_matches = await run_joined_in_thread(
                     sweep_workspace_variants,
                     workspace_dir,
                     pattern=pattern_used,
@@ -2911,4 +2976,4 @@ async def call_tool(
 ) -> dict[str, Any]:
     """Execute a tool and wrap its sanitized payload into an MCP tools/call result."""
     payload = await execute_tool_payload(name, arguments, db, current_user)
-    return build_tool_response(payload)
+    return build_tool_response(payload, already_sanitized=True)
