@@ -771,7 +771,7 @@ describe("w11 frontend security fuzz: live-activity-rail/grouping.ts", () => {
             agent_id: agentId,
             agent_name: agentName,
             role: rng.pick(["hunter", "critic", "verifier", "architect", "arbiter", "orchestrator"]),
-            status: rng.pick(["running", "completed", "failed", "pending"]),
+            status: rng.pick(["running", "completed", "failed", "waiting"]),
           }),
         );
       }

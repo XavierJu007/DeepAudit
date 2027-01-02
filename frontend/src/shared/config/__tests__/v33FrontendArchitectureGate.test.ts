@@ -71,13 +71,41 @@ const V33_W10_DECOMPOSITIONS: ReadonlyArray<readonly [string, string]> = [
   ],
 ];
 
-const ALL_DECOMPOSITIONS = [...V33_W5_DECOMPOSITIONS, ...V33_W10_DECOMPOSITIONS];
+const V34_W18_DECOMPOSITIONS: ReadonlyArray<readonly [string, string]> = [
+  ["src/pages/InstantAnalysis.tsx", "src/pages/instant-analysis"],
+  [
+    "src/pages/AgentAudit/components/verification-packet/BlindReproduceDialog.tsx",
+    "src/pages/AgentAudit/components/verification-packet/blind-reproduce",
+  ],
+  ["src/pages/AgentAudit/index.tsx", "src/pages/AgentAudit/workbench"],
+  [
+    "src/pages/AgentAudit/components/verification-packet/V31ProofCards.tsx",
+    "src/pages/AgentAudit/components/verification-packet/v31-proof-cards",
+  ],
+  ["src/components/database/DatabaseManager.tsx", "src/components/database/database-manager"],
+  ["src/shared/audio/themeSfx.ts", "src/shared/audio/theme-sfx"],
+  [
+    "src/components/settings/RoleModelRoutingCard.tsx",
+    "src/components/settings/role-model-routing",
+  ],
+  [
+    "src/pages/AgentAudit/components/stage-views/StageVerificationView.tsx",
+    "src/pages/AgentAudit/components/stage-views/stage-verification",
+  ],
+  [
+    "src/pages/AgentAudit/components/stage-views/StageHuntingView.tsx",
+    "src/pages/AgentAudit/components/stage-views/stage-hunting",
+  ],
+  ["src/components/theme/NixieTubeDisplay.tsx", "src/components/theme/nixie-tube"],
+  ["src/pages/AgentAudit/components/SurfacePanel.tsx", "src/pages/AgentAudit/components/surface-panel"],
+  ["src/pages/PromptManager.tsx", "src/pages/prompt-manager"],
+];
 
-// Pre-existing modules that lived inside verification-packet/ before Wave 10.
-const LEGACY_SUBMODULE_BUDGETS: Readonly<Record<string, number>> = {
-  "src/pages/AgentAudit/components/verification-packet/BlindReproduceDialog.tsx": 860,
-  "src/pages/AgentAudit/components/verification-packet/V31ProofCards.tsx": 790,
-};
+const ALL_DECOMPOSITIONS = [
+  ...V33_W5_DECOMPOSITIONS,
+  ...V33_W10_DECOMPOSITIONS,
+  ...V34_W18_DECOMPOSITIONS,
+];
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -94,9 +122,10 @@ function collectTsFiles(dir: string): string[] {
 }
 
 describe("v33 frontend architecture gate", () => {
-  it("pins all 22 non-Dashboard facades <= 450 LOC and extracted modules <= 700 LOC", () => {
+  it("pins all 34 non-Dashboard facades <= 450 LOC and extracted modules <= 700 LOC", () => {
     expect(V33_W5_DECOMPOSITIONS).toHaveLength(10);
     expect(V33_W10_DECOMPOSITIONS).toHaveLength(12);
+    expect(V34_W18_DECOMPOSITIONS).toHaveLength(12);
 
     const violations: string[] = [];
     for (const [facadeRel, subDirRel] of ALL_DECOMPOSITIONS) {
@@ -120,13 +149,30 @@ describe("v33 frontend architecture gate", () => {
       }
       for (const fileAbs of files) {
         const rel = path.relative(FRONTEND_ROOT, fileAbs).replace(/\\/g, "/");
-        const limit = LEGACY_SUBMODULE_BUDGETS[rel] ?? 700;
         const loc = fs.readFileSync(fileAbs, "utf8").split(/\r?\n/).length;
-        if (loc > limit) {
-          violations.push(`Module exceeded ${limit} LOC (${loc}): ${rel}`);
+        if (loc > 700) {
+          violations.push(`Module exceeded 700 LOC (${loc}): ${rel}`);
         }
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it("enforces zero production 'any' type annotations in non-test src/", () => {
+    const anyRe = /:\s*any\b|\bas\s+any\b|<any>|Array<any>|Record<[^,>]+,\s*any>|any\[\]/;
+    const files = collectTsFiles(path.join(FRONTEND_ROOT, "src")).filter(
+      (f) => !/\.(test|spec)\.(ts|tsx)$/.test(f),
+    );
+    const hits: string[] = [];
+    for (const fileAbs of files) {
+      const rel = path.relative(FRONTEND_ROOT, fileAbs).replace(/\\/g, "/");
+      const lines = fs.readFileSync(fileAbs, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        if (anyRe.test(lines[i])) {
+          hits.push(`${rel}:${i + 1}: ${lines[i].trim()}`);
+        }
+      }
+    }
+    expect(hits).toEqual([]);
   });
 });

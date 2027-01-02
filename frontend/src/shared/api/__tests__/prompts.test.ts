@@ -48,7 +48,7 @@ describe("prompts API", () => {
 			});
 
 			expect(apiClient.get).toHaveBeenCalledTimes(1);
-			const [url, options] = (apiClient.get as Mock).mock.calls[0];
+			const [url] = (apiClient.get as Mock).mock.calls[0];
 			expect(url).toMatch(/^\/prompts\?/);
 			expect(url).toContain("skip=0");
 			expect(url).toContain("limit=10");

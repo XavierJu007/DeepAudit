@@ -124,9 +124,8 @@ describe("shared/config and constants", () => {
 
 		it("should export PROJECT_SOURCE_TYPES as an array (re-exported from projectTypes)", async () => {
 			const { PROJECT_SOURCE_TYPES } = await import(
-				"@/shared/constants/index"
+				"@/shared/constants/projectTypes"
 			);
-			// projectTypes.ts exports PROJECT_SOURCE_TYPES as an array (overrides index.ts object)
 			expect(Array.isArray(PROJECT_SOURCE_TYPES)).toBe(true);
 			expect(PROJECT_SOURCE_TYPES).toHaveLength(2);
 			expect(PROJECT_SOURCE_TYPES[0].value).toBe("repository");

@@ -3,7 +3,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 // Use vi.hoisted for variables referenced inside vi.mock factories
 const interceptorState = vi.hoisted(() => ({
 	request: [] as Array<{
-		fulfilled: (config: Record<string, unknown>) => unknown;
+		fulfilled: (config: { headers: Record<string, string> }) => {
+			headers: Record<string, string>;
+		};
 		rejected: (error: unknown) => Promise<unknown>;
 	}>,
 	response: [] as Array<{
@@ -42,7 +44,9 @@ vi.mock("axios", () => {
 		interceptors: {
 			request: {
 				use: (
-					fulfilled: (config: Record<string, unknown>) => unknown,
+					fulfilled: (config: { headers: Record<string, string> }) => {
+						headers: Record<string, string>;
+					},
 					rejected: (error: unknown) => Promise<unknown>,
 				) => {
 					interceptorState.request.push({ fulfilled, rejected });

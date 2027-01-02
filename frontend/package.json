@@ -9,7 +9,7 @@
 		"preview": "vite preview --strictPort --port 5173",
 		"lint": "tsgo -p tsconfig.check.json; biome lint --only=correctness/noUndeclaredDependencies; ast-grep scan",
 		"lint:fix": "biome check --apply .",
-		"type-check": "tsc --noEmit",
+		"type-check": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.test.json --noEmit",
 		"format": "biome format --write .",
 		"clean": "rm -rf dist node_modules/.vite",
 		"analyze": "vite build --mode analyze",

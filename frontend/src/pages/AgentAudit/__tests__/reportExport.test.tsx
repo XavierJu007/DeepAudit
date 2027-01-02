@@ -126,7 +126,7 @@ it("revokes stale previews and uses the selected options for copy, downloads and
 
 it("exports the interactive OWASP/CWE HTML report via format=html", async () => {
   const sampleTask = task({ id: "12345678-abcd-ef01-2345-6789abcdef01", name: "owasp-task" });
-  const get = vi.spyOn(apiClient, "get").mockImplementation(async (url, config) => {
+  const get = vi.spyOn(apiClient, "get").mockImplementation(async (_url, config) => {
     if (config?.params?.format === "html") {
       return { data: new Blob(["<!DOCTYPE html><html><body>OWASP Report</body></html>"], { type: "text/html" }) };
     }

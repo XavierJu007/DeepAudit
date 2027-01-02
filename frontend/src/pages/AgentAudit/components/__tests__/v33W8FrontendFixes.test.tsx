@@ -290,7 +290,8 @@ describe("w8-rev-6 frontend fixes (F1-F8)", () => {
       ["zip-d", zipD.promise],
     ]);
     vi.spyOn(zipStorage, "getZipFileInfo").mockImplementation(
-      (projectId) => map.get(projectId) ?? Promise.resolve(null),
+      (projectId) =>
+        (map.get(projectId) ?? Promise.resolve(null)) as Promise<zipStorage.ZipFileMeta>,
     );
 
     const { result } = renderHook(() =>
