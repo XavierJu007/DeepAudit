@@ -86,8 +86,7 @@ function makeBenchmarkRun(
 
 function makeComparison(model: string): obsApi.BenchmarkComparisonResponse {
   return {
-    total_tasks: 1,
-    total_groups: 1,
+    total_tasks_analyzed: 1,
     groups: [
       {
         model,
@@ -98,12 +97,13 @@ function makeComparison(model: string): obsApi.BenchmarkComparisonResponse {
         completed_count: 1,
         active_findings: 2,
         rejected_fp_count: 1,
-        rejection_rate: 0.33,
-        live_verified_count: 1,
-        live_verified_rate: 0.5,
-        avg_tokens: 1000,
-        avg_duration_ms: 5000,
+        fp_reject_rate: 0.33,
+        dynamic_verified_count: 1,
+        dynamic_proof_rate: 0.5,
+        total_tokens: 1000,
         tokens_per_finding: 500,
+        avg_duration_ms: 5000,
+        memory_skipped_slices: 0,
       },
     ],
   };
@@ -492,7 +492,7 @@ describe("w8-rev-6 frontend fixes (F1-F8)", () => {
     });
 
     const { rerender } = render(
-      <VerificationPacketCard finding={findingA} taskId="task-a" canVerify />,
+      <VerificationPacketCard finding={findingA} taskId="task-a" />,
     );
 
     await user.click(
@@ -504,7 +504,7 @@ describe("w8-rev-6 frontend fixes (F1-F8)", () => {
     fireEvent.change(editorA, { target: { value: "print('edited-alpha')" } });
     expect(editorA).toHaveValue("print('edited-alpha')");
 
-    rerender(<VerificationPacketCard finding={findingB} taskId="task-a" canVerify />);
+    rerender(<VerificationPacketCard finding={findingB} taskId="task-a" />);
 
     await waitFor(() => {
       expect(screen.getByRole("textbox")).toHaveValue("print('poc-beta')");
