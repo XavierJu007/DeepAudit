@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from typing import Any
 
@@ -14,18 +14,18 @@ _EmitFn = Callable[[str, int, str], None]
 _LANG_SPEC = "sql:sql,.sql python:python,py,.py javascript:javascript,js,jsx,.js,.jsx,.mjs,.cjs typescript:typescript,ts,tsx,.ts,.tsx java:java,.java go:go,golang,.go php:php,.php csharp:csharp,c#,cs,.cs ruby:ruby,rb,.rb rust:rust,rs,.rs"
 _LANG_MAP = {k: g.split(":")[0] for g in _LANG_SPEC.split() for k in g.split(":")[1].split(",")}
 
-# Linear-time regexes (zero nested quantifiers or unbounded lookaheads).
+# Strictly linear-time regexes (anchored with \b / ^ / literals; zero nested quantifiers).
 _CI_PATS: dict[str, str] = {
     "hint": r"\b(?:SELECT|I?LIKE|OFFSET|ORDER\s+BY|LIMIT)\b",
-    "star": r"\bSELECT\s+(?:DISTINCT\s+)?(?:\w+\.)?\*\s+FROM\s+([`\"\[\]A-Za-z0-9_.]+)",
+    "star": r"\bSELECT\s+(?:DISTINCT\s+)?(?:\b\w+\.)?\*\s+FROM\s+([`\"\[\]A-Za-z0-9_.]+)",
     "exists": r"\bEXISTS\s*\(\s*$",
     "bound": r"\b(?:LIMIT\s+(?!ALL\b)|TOP\s*\(?\s*\d+|FETCH\s+(?:FIRST|NEXT)\b|ROWNUM\b)",
     "where": r"\bWHERE\b",
     "or": r"\bOR\b",
-    "ueq": r"\b(?:\w+\.)?([A-Za-z_]\w*)\s*=",
+    "ueq": r"(?:^|[^A-Za-z0-9_])([A-Za-z_]\w*)\s*=",
     "wild": r"\bI?LIKE\s+(?:N?'|CONCAT\s*\(\s*'|')%",
     "off": r"(?:\bOFFSET\s*(?:(\d+)|(\?|\$\d+|:\w+|%s|@\w+|\{[^}\n]{0,40}\}|\$\{[^}\n]{0,40}\}|#\{[^}\n]{0,40}\}|$))|\bLIMIT\s+(?:(\d+)|(\?|\$\d+|:\w+|%s|@\w+))\s*,\s*(?:\d+|\?|\$\d+|:\w+|%s|@\w+))",
-    "keyset": r"(?:\b(?:keyset|cursor|after_id|before_id|last_id|next_cursor|page_token|seek_id)\b|\b(?:\w+\.)?id\s*[<>]\s*(?:\?|\$\d+|:\w+|%s|@\w+|\d+))",
+    "keyset": r"(?:\b(?:keyset|cursor|after_id|before_id|last_id|next_cursor|page_token|seek_id)\b|(?:^|[^A-Za-z0-9_])id\s*[<>]\s*(?:\?|\$\d+|:\w+|%s|@\w+|\d+))",
     "rand": r"\bORDER\s+BY\b[^;\n]{0,120}\b(?:RAND(?:OM)?|NEWID|DBMS_RANDOM\.VALUE)\s*\(\s*\)",
     "orm_rand": r"(?:\.order_by\s*\(\s*(?:['\"]\?['\"]|func\.rand(?:om)?\s*\(\s*\))|->inRandomOrder\s*\(\s*\)|\.OrderBy\s*\([^;\n]{0,80}Guid\.NewGuid\s*\(\s*\)|\.order(?:ByRaw)?\s*\([^;\n]{0,40}['\"](?:RAND(?:OM)?|NEWID)\s*\(\s*\)['\"])",
     "orm_bnd": r"(?:\.(?:limit|take|slice|paginate|simplePaginate|cursorPaginate|page|chunk|find_each|in_batches)\s*\(|->(?:limit|take|paginate|simplePaginate|cursorPaginate|chunk)\s*\(|\.(?:Limit|Take|Paginate)\s*\(|\b(?:take|limit|pageSize|per_page|maxResults)\s*[:=]|\b(?:Paginator|paginate|PageRequest|Pageable|pageable)\b|\[\s*:\s*[^\]\n]+\])",
@@ -39,43 +39,42 @@ _CI_PATS: dict[str, str] = {
 _R = {k: re.compile(p, re.I) for k, p in _CI_PATS.items()}
 _CS_PATS: dict[str, str] = {
     "orm_wild": r"\.i?like\s*\(\s*[frbFRB]?['\"]%",
-    "py_orm": r"(?:\.objects\b|\b(?:session|db|tx|conn)\.(?:query|scalars|execute)\b|\bselect\s*\()",
     "orm_off": r"(?:(?:\.|->)(?:offset|Offset|skip|Skip)\s*\(\s*([^)\n]{1,60})\)|\bskip\s*:\s*([^,}\n]{1,40}))",
-    "assign": r"(?:(?:const|let|var|final|auto)\s+|(?:List|IEnumerable|Vec)<[^>\n]{1,40}>\s+|\$)?([A-Za-z_]\w*)(?:\s*:\s*[^=\n]{1,40})?\s*(?::=|=)\s*(?:await\s+)?([^\n;]+)",
+    "assign": r"^\s*(?:(?:const|let|var|final|auto)\s+|(?:List|IEnumerable|Vec)<[^>\n]{1,40}>\s+|\$)?([A-Za-z_]\w*)(?:\s*:\s*[^=\n]{1,40})?\s*(?::=|=)\s*(?:await\s+)?([^\n;]+)",
     "go_find": r"\b(?:db|tx|gorm|conn|store|repo)\b[^\n;]{0,160}\.Find\s*\(\s*&([A-Za-z_]\w*)",
-    "orm_rhs": r"(?:\.objects\.|session\.(?:query|scalars|execute)\s*\(|prisma\.\w+\.findMany\b|\.findAll\s*\(|\b(?:_?db|_?context|_?ctx)\.[A-Z]\w*|::(?:where|limit|all|query|order)\b|\b[A-Z]\w*\.(?:where|limit|all|order)\b|(?:Repo|Repository|Dao)\.find\w*\s*\(|::table\b|::find\s*\()",
+    "orm_rhs": r"(?:\.objects\.|\bsession\.(?:query|scalars|execute)\s*\(|\bprisma\.\w+\.findMany\b|\.findAll\s*\(|\b(?:_?db|_?context|_?ctx)\.[A-Z]\w*|::(?:where|limit|all|query|order)\b|\b[A-Z]\w*\.(?:where|limit|all|order)\b|(?:Repo|Repository|Dao)\.find\w*\s*\(|::table\b|::find\s*\()",
 }
 _C = {k: re.compile(p) for k, p in _CS_PATS.items()}
-_ORM_UNBOUNDED_PATS: dict[str, str] = {
-    "python": r"\.all\s*\(\s*\)",
-    "javascript": r"(?:(?:\w+\.)+findMany\s*\(|(?:[A-Z]\w*|(?:\w+\.)*(?:model|Model|repo|Repo|repository|Repository|collection\([^)\n]{0,40}\)))\.find\s*\(\s*(?:\{\s*\})?\s*\)|(?:[A-Z]\w*|\w+(?:Repo|Repository|Model))\.findAll\s*\()",
-    "java": r"(?:[A-Z]\w*|\w+(?:Repo|Repository|Dao|DAO))\.findAll\s*\(",
-    "go": r"\b(?:db|tx|gorm|conn|store|repo)\b[^;\n]{0,120}\.Find\s*\(\s*&",
-    "php": r"(?:[A-Z][A-Za-z0-9_\\]*::all\s*\(\s*\)|(?:[A-Z][A-Za-z0-9_\\]*::(?:query|where|table)|DB::table)\b[^;\n]{0,140}->get\s*\(\s*\))",
-    "csharp": r"\b(?:_?db|_?context|_?ctx|repo|repository)\.[A-Z]\w*\b[^;\n]{0,140}\.ToList(?:Async)?\s*\(\s*\)",
-    "ruby": r"\b[A-Z]\w*(?:\.(?:where|order|active|published)\([^)\n]{0,80}\))*\.all\b(?!\?)",
-    "rust": r"(?:\w+::table\b[^;\n]{0,120}\.load(?:::<[^>\n]{1,40}>)?\s*\(|[A-Z]\w*::find\s*\(\s*\)[^;\n]{0,100}\.all\s*\()",
+# Anchor every ORM matcher on a literal method token + verify receiver in O(1) window ("call@@recv").
+_ORM_CALL_PATS: dict[str, str] = {
+    "python": r"\.all\s*\(\s*\)@@(?:\.objects\b|\b(?:session|db|tx|conn)\.(?:query|scalars|execute)\b|\bselect\s*\()",
+    "javascript": r"(?:\.findMany\s*\(|\.find\s*\(\s*(?:\{\s*\})?\s*\)|\.findAll\s*\()@@(?:\b\w+\.findMany\s*\(|(?:^|[^A-Za-z0-9_])(?:[A-Z]\w*|model|Model|repo|Repo|repository|Repository|\w+(?:Repo|Repository|Model)|collection\([^)\n]{0,40}\))\.(?:find|findAll)\s*\()",
+    "java": r"\.findAll\s*\(@@\b(?:[A-Z]\w*|[A-Za-z_]\w*(?:Repo|Repository|Dao|DAO))\.findAll\s*\(",
+    "go": r"\.Find\s*\(\s*&@@\b(?:db|tx|gorm|conn|store|repo)\b",
+    "php": r"(?:::all\s*\(\s*\)|->get\s*\(\s*\))@@(?:\b[A-Z][A-Za-z0-9_\\]*::(?:all|query|where|table)\b|\bDB::table\b)",
+    "csharp": r"\.ToList(?:Async)?\s*\(\s*\)@@\b(?:_?db|_?context|_?ctx|repo|repository)\.[A-Z]\w*",
+    "ruby": r"\.all\b(?!\?)@@\b[A-Z]\w*\.",
+    "rust": r"(?:\.load(?:::<[^>\n]{1,40}>)?\s*\(|\.all\s*\()@@(?:::table\b|\b[A-Z]\w*::find\s*\(\s*\))",
 }
-_ORM_UNBOUNDED = {k: re.compile(p) for k, p in _ORM_UNBOUNDED_PATS.items()}
-_LOOPS: tuple[tuple[re.Pattern[str], bool], ...] = (
-    (re.compile(r"^\s*for\s+([A-Za-z_]\w*)\s+in\s+&?(.+?)\s*[:{]\s*$"), False),
-    (re.compile(r"^\s*for\s*\(\s*(?:const|let|var)\s+(\w+)\s+of\s+(.+?)\s*\)\s*\{?"), False),
-    (re.compile(r"^\s*foreach\s*\(\s*(?:var|\w+)\s+(\w+)\s+in\s+(.+?)\s*\)"), False),
-    (re.compile(r"^\s*for\s*\(\s*\w+\s+(\w+)\s*:\s*(.+?)\s*\)"), False),
-    (re.compile(r"^\s*for\s+\w+\s*,\s*(\w+)\s*:=\s*range\s+(.+?)\s*\{"), False),
-    (re.compile(r"^\s*foreach\s*\(\s*\$(\w+)\s+as\s+(?:\$\w+\s*=>\s*)?\$(\w+)\s*\)"), True),
-    (re.compile(r"(\w+(?:\([^)\n]{0,60}\))?)\.each\s+(?:do|\{)\s*\|(\w+)\|"), True),
-    (re.compile(r"(\w+)\.(?:forEach|map)\s*\(\s*(?:async\s+)?\(?\s*(\w+)"), True),
+_ORM_CALLS = {k: tuple(re.compile(x) for x in v.split("@@")) for k, v in _ORM_CALL_PATS.items()}
+_LOOP_SPEC: tuple[tuple[str, bool, str], ...] = (
+    (r"^\s*for\s+([A-Za-z_]\w*)\s+in\s+&?(.+?)\s*[:{]\s*$", False, "for"),
+    (r"^\s*for\s*\(\s*(?:const|let|var)\s+(\w+)\s+of\s+(.+?)\s*\)\s*\{?", False, "for"),
+    (r"^\s*foreach\s*\(\s*(?:var|\w+)\s+(\w+)\s+in\s+(.+?)\s*\)", False, "foreach"),
+    (r"^\s*for\s*\(\s*\w+\s+(\w+)\s*:\s*(.+?)\s*\)", False, "for"),
+    (r"^\s*for\s+\w+\s*,\s*(\w+)\s*:=\s*range\s+(.+?)\s*\{", False, "range"),
+    (r"^\s*foreach\s*\(\s*\$(\w+)\s+as\s+(?:\$\w+\s*=>\s*)?\$(\w+)\s*\)", True, "foreach"),
+    (r"\b(\w+(?:\([^)\n]{0,60}\))?)\.each\s+(?:do|\{)\s*\|(\w+)\|", True, ".each"),
+    (r"\b(\w+)\.(?:forEach|map)\s*\(\s*(?:async\s+)?\(?\s*(\w+)", True, "."),
 )
+_LOOPS = tuple((re.compile(p), rev, tok) for p, rev, tok in _LOOP_SPEC)
 _UNIQUE_COLS = frozenset("id uuid guid pk email username slug".split())
 _SF = "id uuid name title email username slug status code type text body description summary content message msg url path key value amount price total count created_at updated_at deleted_at timestamp date time createdAt updatedAt Id Name Title Email Status CreatedAt UpdatedAt Date Time Amount Price Code Text Body Url Path Value Key Class"
 _SM = "strip lower upper title split join replace format startswith endswith encode decode isoformat strftime trim toLowerCase toUpperCase toString toFixed ToString ToLower ToUpper Trim Format String to_string as_str unwrap clone is_empty isEmpty equals Equals compareTo hashCode to_s to_i to_f downcase upcase chomp"
 _LT = ".all( .filter( .count( .first( .exists( Association( .Collection( .Reference( find_related( )->get( )->first( )->count("
-_SCALAR_FIELDS, _SCALAR_METHODS, _LAZY_TOKENS = (
-    frozenset(_SF.split()),
-    frozenset(_SM.split()),
-    tuple(_LT.split()),
-)
+_SCALAR_FIELDS = frozenset(_SF.split())
+_SCALAR_METHODS = frozenset(_SM.split())
+_LAZY_TOKENS = tuple(_LT.split())
 _TP = "sql:['\"/-] py:['\"#] rb:['\"#=] php:['\"/#] c:['\"`/]"
 _TRIGS = {kv.split(":")[0]: re.compile(kv.split(":")[1]) for kv in _TP.split()}
 _SPECS: dict[str, str] = {
@@ -159,22 +158,16 @@ def _strip_and_extract(
         elif ch in "'\"`":
             esc_ok = src[pos + 1] == "\\" and src.find("'", pos + 2, min(n, pos + 12)) != -1
             rs_ch = pos + 2 < n and (esc_ok or (src[pos + 2] == "'" and src[pos + 1] != "\n"))
-            if (ch == "'" and lang == "rust" and not rs_ch) or (
-                ch == "`" and lang not in {"javascript", "typescript", "go"}
-            ):
+            bad_bt = ch == "`" and lang not in {"javascript", "typescript", "go"}
+            if (ch == "'" and lang == "rust" and not rs_ch) or bad_bt:
                 out.append(ch)
                 i = pos + 1
                 continue
             end, inner = _scan_string(src, pos, ch, lang)
             out.append(src[pos:end])
             if lang != "sql" and end - pos >= 6:
-                raw.append(
-                    (
-                        pos,
-                        end,
-                        inner.replace("\\'", "'").replace('\\"', '"') if "\\" in inner else inner,
-                    )
-                )
+                clean = inner.replace("\\'", "'").replace('\\"', '"') if "\\" in inner else inner
+                raw.append((pos, end, clean))
             i = end
             continue
         else:
@@ -253,7 +246,7 @@ def _stmt_window(code: str, start: int, end: int) -> str:
 
 
 def _is_unique_where(tail: str, table_raw: str) -> bool:
-    wm = _R["where"].search(tail)
+    wm = _R["where"].search(tail) if "=" in tail else None
     if wm is None or _R["or"].search(tail[wm.end() :]):
         return False
     tbl = table_raw.strip('`"[]').rsplit(".", 1)[-1].lower()
@@ -266,18 +259,16 @@ def _scan_sql(segs: list[tuple[int, str]], emit: _EmitFn) -> None:
     for base, seg in segs:
         so = _line_offsets(seg)
         stars = list(_R["star"].finditer(seg))
-        if stars:
-            last_bound = -1
-            for bm in _R["bound"].finditer(seg):
-                last_bound = bm.start()
-            for idx, m in enumerate(stars):
-                pre = seg[max(0, m.start() - 24) : m.start()]
-                if _R["exists"].search(pre) or last_bound >= m.start():
-                    continue
-                nxt_pos = stars[idx + 1].start() if idx + 1 < len(stars) else len(seg)
-                if not _is_unique_where(seg[m.start() : nxt_pos], m.group(1)):
-                    ln = base + bisect_right(so, m.start()) - 1
-                    emit("perf-sql-select-star-unbounded", ln, m.group(1))
+        bnds = [bm.start() for bm in _R["bound"].finditer(seg)] if stars else []
+        last_bnd = bnds[-1] if bnds else -1
+        for idx, m in enumerate(stars):
+            pre = seg[max(0, m.start() - 24) : m.start()]
+            nxt = stars[idx + 1].start() if idx + 1 < len(stars) else len(seg)
+            if last_bnd >= m.start() or _R["exists"].search(pre):
+                continue
+            if not _is_unique_where(seg[m.start() : nxt], m.group(1)):
+                ln = base + bisect_right(so, m.start()) - 1
+                emit("perf-sql-select-star-unbounded", ln, m.group(1))
         for m in _R["wild"].finditer(seg):
             emit("perf-sql-leading-wildcard-like", base + bisect_right(so, m.start()) - 1, "")
         if not _R["keyset"].search(seg):
@@ -295,17 +286,29 @@ def _scan_orm(stripped: str, lang: str, offs: list[int], emit: _EmitFn) -> None:
         emit("perf-sql-leading-wildcard-like", bisect_right(offs, m.start()), "")
     for m in _R["orm_rand"].finditer(stripped):
         emit("perf-sql-order-by-random", bisect_right(offs, m.start()), "")
-    if (pat := _ORM_UNBOUNDED.get("javascript" if lang == "typescript" else lang)) is not None:
-        for m in pat.finditer(stripped):
-            win = _stmt_window(stripped, m.start(), m.end())
-            non_orm = lang == "python" and not _C["py_orm"].search(win)
-            if not non_orm and not _R["orm_bnd"].search(win):
-                emit("perf-orm-unbounded-query", bisect_right(offs, m.start()), "")
-    for m in _C["orm_off"].finditer(stripped):
-        if (m.group(1) or m.group(2) or "").strip() != "0":
-            win = _stmt_window(stripped, m.start(), m.end())
-            if _R["orm_ctx"].search(win) and not _R["keyset"].search(win):
-                emit("perf-sql-deep-offset", bisect_right(offs, m.start()), "")
+    if (pair := _ORM_CALLS.get("javascript" if lang == "typescript" else lang)) is not None:
+        call_re, recv_re = pair[0], pair[1]
+        done: set[int] = set()
+        for m in call_re.finditer(stripped):
+            ln = bisect_right(offs, m.start())
+            if ln not in done:
+                win = _stmt_window(stripped, m.start(), m.end())
+                if recv_re.search(win) and not _R["orm_bnd"].search(win):
+                    done.add(ln)
+                    emit("perf-orm-unbounded-query", ln, "")
+    ctx_pos = [cm.start() for cm in _R["orm_ctx"].finditer(stripped)]
+    if ctx_pos:
+        off_done: set[int] = set()
+        for m in _C["orm_off"].finditer(stripped):
+            ln = bisect_right(offs, m.start())
+            if (m.group(1) or m.group(2) or "").strip() == "0" or ln in off_done:
+                continue
+            k = bisect_left(ctx_pos, m.start() - 360)
+            if k < len(ctx_pos) and ctx_pos[k] <= m.end() + 360:
+                win = _stmt_window(stripped, m.start(), m.end())
+                if _R["orm_ctx"].search(win) and not _R["keyset"].search(win):
+                    off_done.add(ln)
+                    emit("perf-sql-deep-offset", ln, "")
 
 
 def _loop_body(lines: list[str], start: int, lang: str) -> str:
@@ -316,10 +319,10 @@ def _loop_body(lines: list[str], start: int, lang: str) -> str:
             if ln.strip() and len(ln) - len(ln.lstrip(" \t")) <= base:
                 break
             body.append(ln)
-        return "\n".join(body)
+        return "\n".join(body)[:4096]
     opened, depth = "{" in hdr, hdr.count("{") - hdr.count("}")
     if opened and depth <= 0:
-        return hdr[hdr.find("{") :]
+        return hdr[hdr.find("{") :][:4096]
     body, rb_depth = [], 1
     for ln in lines[start + 1 : end]:
         if lang == "ruby":
@@ -334,7 +337,7 @@ def _loop_body(lines: list[str], start: int, lang: str) -> str:
             body.append(ln)
             if opened and depth <= 0:
                 break
-    return "\n".join(body)
+    return "\n".join(body)[:4096]
 
 
 def _has_rel_access(body: str, loop_var: str, unbatched: bool) -> bool:
@@ -353,10 +356,10 @@ def _has_rel_access(body: str, loop_var: str, unbatched: bool) -> bool:
             return True
     if any(m.group(1) not in _SCALAR_FIELDS for m in re.finditer(java, body)):
         return True
-    return any(
-        (m.group(1) or m.group(2) or m.group(3) or "") not in _SCALAR_FIELDS
-        for m in re.finditer(coll, body)
-    )
+    for m in re.finditer(coll, body):
+        if (m.group(1) or m.group(2) or m.group(3) or "") not in _SCALAR_FIELDS:
+            return True
+    return False
 
 
 def _scan_lazy_n1(
@@ -368,21 +371,25 @@ def _scan_lazy_n1(
             emit("perf-orm-lazy-load-n-plus-one", cline, "hint comment")
     lines, queried = stripped.splitlines(), {}
     for idx, line in enumerate(lines):
-        if (gm := _C["go_find"].search(line)) is not None:
+        if ".Find" in line and (gm := _C["go_find"].search(line)) is not None:
             win = _stmt_window(stripped, offs[idx], offs[idx] + len(line))
             queried[gm.group(1)] = bool(_R["eager"].search(win))
-        elif (am := _C["assign"].search(line)) is not None and _C["orm_rhs"].search(am.group(2)):
-            win = _stmt_window(stripped, offs[idx], offs[idx] + len(line))
-            eg = idx > 0 and "@EntityGraph" in lines[idx - 1]
-            queried[am.group(1)] = bool(_R["eager"].search(win) or eg)
+        elif "=" in line:
+            am = _C["assign"].match(line)
+            if am is not None and _C["orm_rhs"].search(am.group(2)):
+                win = _stmt_window(stripped, offs[idx], offs[idx] + len(line))
+                eg = idx > 0 and "@EntityGraph" in lines[idx - 1]
+                queried[am.group(1)] = bool(_R["eager"].search(win) or eg)
     has_lazy = any(t in stripped for t in _LAZY_TOKENS)
     any_un = any(not e for e in queried.values())
     if not has_lazy and not any_un and not _C["orm_rhs"].search(stripped):
         return
     for idx, line in enumerate(lines):
+        if "for" not in line and ".each" not in line and ".map" not in line:
+            continue
         lv, it = None, None
-        for pat, rev in _LOOPS:
-            if (lm := pat.search(line)) is not None:
+        for pat, rev, tok in _LOOPS:
+            if tok in line and (lm := pat.search(line)) is not None:
                 g1, g2 = lm.group(1).strip(), lm.group(2).strip()
                 it, lv = (g1, g2) if rev else (g2, g1)
                 break

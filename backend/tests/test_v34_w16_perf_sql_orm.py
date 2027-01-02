@@ -9,22 +9,10 @@ import pytest
 
 from app.services.audit_engine.performance_pkg.sql_orm_analyzer import _analyze_sql_orm
 
-_EXPECTED_KEYS = {
-    "rule_id",
-    "issue_domain",
-    "vulnerability_type",
-    "category",
-    "severity",
-    "title",
-    "title_zh",
-    "file_path",
-    "line_start",
-    "line_end",
-    "symbol_name",
-    "summary",
-    "domain_metrics",
-    "remediation",
-}
+_EXPECTED_KEYS = frozenset(
+    "rule_id issue_domain vulnerability_type category severity title title_zh file_path "
+    "line_start line_end symbol_name summary domain_metrics remediation".split()
+)
 _VALID_SEVERITIES = {"critical", "high", "medium", "low"}
 
 
@@ -433,6 +421,14 @@ def test_language_fallback_and_unsupported() -> None:
         ("adv6.ts", "typescript", "for (const x of arr) {\n" * 2700 + "}\n" * 2700),
         ("adv7.rs", "rust", "/* " * 10000 + "SELECT * FROM t" + " */" * 10000),
         ("adv8.sql", "sql", "SELECT * FROM users WHERE x = 1 " * 2048),
+        ("adv9.py", "python", "a" * 65536),
+        ("adv10.ts", "typescript", "a" * 65536),
+        ("adv11.ts", "typescript", "a." * 32768 + "x"),
+        ("adv12.java", "java", "a" * 65536),
+        ("adv13.rs", "rust", "a" * 65536),
+        ("adv14.ts", "typescript", "skip: " * 11000),
+        ("adv15.php", "php", "A" * 65536),
+        ("adv16.rb", "ruby", "A.where(1)." * 6000 + "x"),
     ],
 )
 def test_adversarial_64kb_redos_linear_time(rel_path: str, lang: str, payload: str) -> None:
