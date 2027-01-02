@@ -6,7 +6,7 @@ import re
 import threading
 from collections.abc import Iterator
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 
 from tree_sitter import Node, Parser
 from tree_sitter_language_pack import get_parser
@@ -68,9 +68,7 @@ _RS_SQLX_CALLS = frozenset(
     {"sqlx::query", "sqlx::query_as", "sqlx::query_scalar", "sqlx::query_with"}
 )
 _CS_SQL_RAW_METHODS = frozenset({"FromSqlRaw", "ExecuteSqlRaw", "ExecuteSqlRawAsync"})
-_CS_UNSAFE_DESER_TYPES = frozenset(
-    {"BinaryFormatter", "LosFormatter", "NetDataContractSerializer"}
-)
+_CS_UNSAFE_DESER_TYPES = frozenset({"BinaryFormatter", "LosFormatter", "NetDataContractSerializer"})
 _CS_SHELL_BINARIES = frozenset(
     {
         "sh",
@@ -153,9 +151,39 @@ _JVM_SPEL_CTX_RE = re.compile(r"\b(?:SpelExpressionParser|ExpressionParser)\b")
 _JVM_JNDI_CTX_RE = re.compile(r"\b(?:InitialContext|InitialDirContext|javax\.naming)\b")
 
 _PARSER_LOCAL = threading.local()
+_AstParserName = Literal[
+    "python",
+    "javascript",
+    "typescript",
+    "tsx",
+    "java",
+    "kotlin",
+    "go",
+    "php",
+    "c",
+    "cpp",
+    "rust",
+    "csharp",
+    "ruby",
+]
+_AST_PARSER_NAMES: dict[str, _AstParserName] = {
+    "python": "python",
+    "javascript": "javascript",
+    "typescript": "typescript",
+    "tsx": "tsx",
+    "java": "java",
+    "kotlin": "kotlin",
+    "go": "go",
+    "php": "php",
+    "c": "c",
+    "cpp": "cpp",
+    "rust": "rust",
+    "csharp": "csharp",
+    "ruby": "ruby",
+}
 
 
-def _get_thread_parser(parser_name: str) -> Parser | None:
+def _get_thread_parser(parser_name: _AstParserName) -> Parser | None:
     cache: dict[str, Parser] | None = getattr(_PARSER_LOCAL, "parsers", None)
     if cache is None:
         cache = {}
@@ -163,7 +191,7 @@ def _get_thread_parser(parser_name: str) -> Parser | None:
     parser = cache.get(parser_name)
     if parser is None:
         try:
-            parser = get_parser(parser_name)  # type: ignore[arg-type]
+            parser = get_parser(parser_name)
         except Exception:
             return None
         cache[parser_name] = parser
@@ -175,14 +203,14 @@ def _canonical_lang(language: str) -> str:
     return _LANG_ALIASES.get(raw, raw)
 
 
-def _parser_name_for(language: str, file_path: str) -> str | None:
+def _parser_name_for(language: str, file_path: str) -> _AstParserName | None:
     lang = _canonical_lang(language)
     if lang not in AST_SUPPORTED_LANGUAGES:
         return None
     suffix = PurePosixPath(file_path).suffix.lower()
     if lang in {"javascript", "typescript"} and suffix in {".tsx", ".jsx"}:
         return "tsx"
-    return lang
+    return _AST_PARSER_NAMES.get(lang)
 
 
 def _safe_rel_path(raw: str) -> str:
@@ -248,11 +276,7 @@ def _is_const_expr(node: Node, lang: str) -> bool:
         return all(_is_const_expr(c, lang) for c in node.named_children)
     if ntype in {"unary_operator", "unary_expression"} and len(node.named_children) == 1:
         return _is_const_expr(node.named_children[0], lang)
-    if (
-        lang in {"javascript", "typescript"}
-        and ntype == "as_expression"
-        and node.named_children
-    ):
+    if lang in {"javascript", "typescript"} and ntype == "as_expression" and node.named_children:
         return _is_const_expr(node.named_children[0], lang)
     return False
 
@@ -404,7 +428,9 @@ def _collect_dynamic_vars(root: Node, lang: str, src: bytes) -> set[str]:
                 and node.type == "property_declaration"
                 and len(node.named_children) >= 2
             ):
-                vd = next((c for c in node.named_children if c.type == "variable_declaration"), None)
+                vd = next(
+                    (c for c in node.named_children if c.type == "variable_declaration"), None
+                )
                 if vd is not None:
                     lhs = vd
                     rhs = node.named_children[-1]
@@ -461,7 +487,12 @@ def _emit(
 
 
 def _scan_python(
-    root: Node, src: bytes, file_path: str, lines: list[str], out: list[dict[str, Any]], seen: set
+    root: Node,
+    src: bytes,
+    file_path: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
 ) -> None:
     imports_jinja2 = bool(_PY_JINJA2_IMPORT_RE.search(src.decode("utf-8", errors="ignore")))
     dyn_vars = _collect_dynamic_vars(root, "python", src)
@@ -637,7 +668,12 @@ def _scan_python(
 
 
 def _scan_js_ts(
-    root: Node, src: bytes, file_path: str, lines: list[str], out: list[dict[str, Any]], seen: set
+    root: Node,
+    src: bytes,
+    file_path: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
 ) -> None:
     lang = "javascript"
     source_text = src.decode("utf-8", errors="ignore")
@@ -900,7 +936,9 @@ def _collect_jvm_context(
                     safe_ois_vars.add(_node_text(obj_n, src))
         else:
             if node.type == "property_declaration" and len(node.named_children) >= 2:
-                vd = next((c for c in node.named_children if c.type == "variable_declaration"), None)
+                vd = next(
+                    (c for c in node.named_children if c.type == "variable_declaration"), None
+                )
                 if vd is not None:
                     type_n = next((c for c in vd.named_children if c.type == "user_type"), None)
                     ident_n = next(
@@ -913,7 +951,9 @@ def _collect_jvm_context(
                             _node_text(node.named_children[-1], src),
                         )
             elif node.type == "parameter":
-                ident_n = next((c for c in node.named_children if c.type == "simple_identifier"), None)
+                ident_n = next(
+                    (c for c in node.named_children if c.type == "simple_identifier"), None
+                )
                 type_n = next((c for c in node.named_children if c.type == "user_type"), None)
                 if ident_n is not None:
                     _record(
@@ -994,7 +1034,7 @@ def _scan_java_kotlin(
     file_path: str,
     lines: list[str],
     out: list[dict[str, Any]],
-    seen: set,
+    seen: set[tuple[str, int, str]],
 ) -> None:
     source_text = src.decode("utf-8", errors="ignore")
     has_ois = bool(_JVM_OIS_RE.search(source_text))
@@ -1054,7 +1094,11 @@ def _scan_java_kotlin(
                     remediation="Use PreparedStatement with positional ? placeholders instead of string concatenation.",
                 )
 
-        if method == "exec" and ("Runtime.getRuntime()" in obj_text or obj_text in runtime_vars) and args:
+        if (
+            method == "exec"
+            and ("Runtime.getRuntime()" in obj_text or obj_text in runtime_vars)
+            and args
+        ):
             array_elems = _extract_jvm_exec_array_elems(args[0], lang, src)
             is_cmdi = False
             if array_elems is not None:
@@ -1150,7 +1194,12 @@ def _scan_java_kotlin(
 
 
 def _scan_go(
-    root: Node, src: bytes, file_path: str, lines: list[str], out: list[dict[str, Any]], seen: set
+    root: Node,
+    src: bytes,
+    file_path: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
 ) -> None:
     dyn_vars = _collect_dynamic_vars(root, "go", src)
     html_tpl_aliases: set[str] = set()
@@ -1255,7 +1304,12 @@ def _scan_go(
 
 
 def _scan_php(
-    root: Node, src: bytes, file_path: str, lines: list[str], out: list[dict[str, Any]], seen: set
+    root: Node,
+    src: bytes,
+    file_path: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
 ) -> None:
     dyn_vars = _collect_dynamic_vars(root, "php", src)
     for node in _walk(root):
@@ -1369,7 +1423,7 @@ def _scan_c_cpp(
     file_path: str,
     lines: list[str],
     out: list[dict[str, Any]],
-    seen: set,
+    seen: set[tuple[str, int, str]],
 ) -> None:
     for node in _walk(root):
         if node.type != "call_expression":
@@ -1432,7 +1486,12 @@ def _scan_c_cpp(
 
 
 def _scan_rust(
-    root: Node, src: bytes, file_path: str, lines: list[str], out: list[dict[str, Any]], seen: set
+    root: Node,
+    src: bytes,
+    file_path: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
 ) -> None:
     dyn_vars = _collect_dynamic_vars(root, "rust", src)
     # 1. Inspect unsafe blocks for transmute / from_raw_parts / raw pointer deref
@@ -1682,7 +1741,8 @@ def _scan_csharp(
                     if ctor_args:
                         fn_txt = _strip_quotes(_node_text(ctor_args[0], src)).lower()
                         psi_file_is_shell_or_dyn[v_name] = (
-                            fn_txt in _CS_SHELL_BINARIES or not _is_const_expr(ctor_args[0], "csharp")
+                            fn_txt in _CS_SHELL_BINARIES
+                            or not _is_const_expr(ctor_args[0], "csharp")
                         )
                 elif t_leaf in _CS_UNSAFE_DESER_TYPES:
                     deser_vars.add(v_name)
@@ -1784,7 +1844,9 @@ def _scan_csharp(
                     }
                     if (
                         not is_array_arg
-                        and (arg0_txt in _CS_SHELL_BINARIES or not _is_const_expr(args[0], "csharp"))
+                        and (
+                            arg0_txt in _CS_SHELL_BINARIES or not _is_const_expr(args[0], "csharp")
+                        )
                         and not _is_const_expr(args[1], "csharp")
                     ):
                         is_cmdi = True

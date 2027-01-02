@@ -393,7 +393,9 @@ _GHA_UNTRUSTED_EXPR_RE = re.compile(
 )
 _GHA_PR_TARGET_RE = re.compile(r"\bpull_request_target\b")
 _GHA_CHECKOUT_REF_RE = re.compile(r"ref\s*:.*github\.event\.pull_request\.head")
-_GHA_PERMS_WRITE_ALL_RE = re.compile(r"""(?i)^\s*permissions\s*:\s*["']?write-all["']?\s*(?:#.*)?$""")
+_GHA_PERMS_WRITE_ALL_RE = re.compile(
+    r"""(?i)^\s*permissions\s*:\s*["']?write-all["']?\s*(?:#.*)?$"""
+)
 _GHA_USES_RE = re.compile(r"""^\s*(?:-\s*)?uses\s*:\s*["']?([^"'\s#]+)["']?""")
 _GHA_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -403,7 +405,9 @@ _TF_UNENCRYPTED_RE = re.compile(
 )
 _TF_CIDR_OPEN_RE = re.compile(r"""(?:0\.0\.0\.0/0|::/0)""")
 _TF_PORT_RE = re.compile(r"""(?i)\b(from_port|to_port)\s*=\s*(\d+)""")
-_TF_RESOURCE_HEADER_RE = re.compile(r"""^\s*(?:resource|data)\s+["']([^"']+)["']\s+["'][^"']+["']\s*\{""")
+_TF_RESOURCE_HEADER_RE = re.compile(
+    r"""^\s*(?:resource|data)\s+["']([^"']+)["']\s+["'][^"']+["']\s*\{"""
+)
 _TF_RDS_PUBLIC_RE = re.compile(r"""(?i)\bpublicly_accessible\s*=\s*true\b""")
 _TF_IMDSV2_OPTIONAL_RE = re.compile(r"""(?i)\bhttp_tokens\s*=\s*["']optional["']""")
 _TF_EBS_BLOCK_RE = re.compile(r"""^\s*(?:ebs_block_device|root_block_device)\s*\{""")
@@ -705,7 +709,10 @@ def _add_iac(
 
 
 def _scan_dockerfile(
-    rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen: set
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
 ) -> None:
     last_user: tuple[int, str] | None = None
     first_from_line = 0
@@ -973,7 +980,21 @@ def _scan_helm_values(
         if _HELM_SKIP_KEY_RE.search(key_name):
             continue
         raw_val = match.group(2).strip()
-        if raw_val in {"", "{}", "[]", "|", ">", "|-", ">-", "|+", ">+", "null", "~", "true", "false"}:
+        if raw_val in {
+            "",
+            "{}",
+            "[]",
+            "|",
+            ">",
+            "|-",
+            ">-",
+            "|+",
+            ">+",
+            "null",
+            "~",
+            "true",
+            "false",
+        }:
             continue
         if len(raw_val) >= 2 and raw_val[0] in {"'", '"'} and raw_val[0] == raw_val[-1]:
             val = raw_val[1:-1].strip()
@@ -981,7 +1002,9 @@ def _scan_helm_values(
             val = raw_val
         if len(val) < 3:
             continue
-        if val.startswith(("{{", "${", "$", "<", "/", "http://", "https://", "arn:", "vault:", "ssm:", "ref+")):
+        if val.startswith(
+            ("{{", "${", "$", "<", "/", "http://", "https://", "arn:", "vault:", "ssm:", "ref+")
+        ):
             continue
         if _HELM_PLACEHOLDER_RE.search(val):
             continue
@@ -1027,7 +1050,7 @@ def _scan_k8s_doc(
     rel_posix: str,
     doc_lines: list[tuple[int, str]],
     out: list[dict[str, Any]],
-    seen: set,
+    seen: set[tuple[str, int, str]],
 ) -> None:
     kind = ""
     kind_line = 0
@@ -1120,7 +1143,10 @@ def _scan_k8s_doc(
                 )
 
         # capabilities.add dangerous Linux capabilities (ignore capabilities.drop!)
-        if in_caps_add_indent is not None and (indent < in_caps_add_indent or (indent == in_caps_add_indent and not stripped.startswith("-"))):
+        if in_caps_add_indent is not None and (
+            indent < in_caps_add_indent
+            or (indent == in_caps_add_indent and not stripped.startswith("-"))
+        ):
             in_caps_add_indent = None
         if in_caps_indent is not None and indent <= in_caps_indent:
             in_caps_indent = None
@@ -1209,12 +1235,14 @@ def _scan_k8s_doc(
                     snippet=stripped,
                     remediation="Scope Role/ClusterRole resources and verbs explicitly to least-privilege operations.",
                 )
-        elif _K8S_WILDCARD_KEY_RE.match(uncommented):
-            in_rbac_list = (_K8S_WILDCARD_KEY_RE.match(uncommented).group(1), indent)  # type: ignore[union-attr]
+        elif wildcard_key := _K8S_WILDCARD_KEY_RE.match(uncommented):
+            in_rbac_list = (wildcard_key.group(1), indent)
 
         # Workload container tracking for readOnlyRootFilesystem
-        if in_containers_indent is not None and indent <= in_containers_indent and not (
-            indent == in_containers_indent and stripped.startswith("-")
+        if (
+            in_containers_indent is not None
+            and indent <= in_containers_indent
+            and not (indent == in_containers_indent and stripped.startswith("-"))
         ):
             flush_container()
             in_containers_indent = None
@@ -1240,13 +1268,18 @@ def _scan_k8s_doc(
                         "line": lineno,
                         "snippet": stripped,
                         "ro_true": bool(_K8S_RO_ROOTFS_TRUE_RE.search(uncommented)),
-                        "ro_false_line": lineno if _K8S_RO_ROOTFS_FALSE_RE.search(uncommented) else 0,
+                        "ro_false_line": lineno
+                        if _K8S_RO_ROOTFS_FALSE_RE.search(uncommented)
+                        else 0,
                         "ro_false_snippet": stripped,
                     }
                 else:
                     if _K8S_RO_ROOTFS_TRUE_RE.search(uncommented):
                         cur_container["ro_true"] = True
-                    if _K8S_RO_ROOTFS_FALSE_RE.search(uncommented) and not cur_container["ro_false_line"]:
+                    if (
+                        _K8S_RO_ROOTFS_FALSE_RE.search(uncommented)
+                        and not cur_container["ro_false_line"]
+                    ):
                         cur_container["ro_false_line"] = lineno
                         cur_container["ro_false_snippet"] = stripped
 
@@ -1257,7 +1290,11 @@ def _scan_k8s_doc(
         out[:] = [
             item
             for item in out
-            if not (item["file_path"] == rel_posix and item["rule_id"] == "iac-k8s-rbac-wildcard" and item["line"] in {ln for ln, _ in doc_lines})
+            if not (
+                item["file_path"] == rel_posix
+                and item["rule_id"] == "iac-k8s-rbac-wildcard"
+                and item["line"] in {ln for ln, _ in doc_lines}
+            )
         ]
 
     if kind in _K8S_WORKLOAD_KINDS:
@@ -1306,7 +1343,12 @@ def _scan_k8s_doc(
                 )
 
 
-def _scan_k8s(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen: set) -> None:
+def _scan_k8s(
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
     doc_lines: list[tuple[int, str]] = []
     for lineno, line in enumerate(lines, start=1):
         if _K8S_YAML_DOC_SEP_RE.match(line):
@@ -1319,7 +1361,12 @@ def _scan_k8s(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen:
         _scan_k8s_doc(rel_posix, doc_lines, out, seen)
 
 
-def _scan_gha(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen: set) -> None:
+def _scan_gha(
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
     has_pr_target = False
     pr_target_line = 0
     checkout_ref_line = 0
@@ -1422,7 +1469,12 @@ def _scan_gha(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen:
         )
 
 
-def _scan_terraform(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen: set) -> None:
+def _scan_terraform(
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
     in_ingress = False
     brace_depth = 0
     ingress_ports: list[int] = []
@@ -1537,9 +1589,9 @@ def _scan_terraform(rel_posix: str, lines: list[str], out: list[dict[str, Any]],
                     snippet=stripped,
                     remediation="Set publicly_accessible = false and place RDS instances in private VPC subnets.",
                 )
-            if (
-                cur_resource_type == "aws_ebs_volume" or ebs_block_depth is not None
-            ) and re.search(r"(?i)\bencrypted\s*=\s*false\b", line):
+            if (cur_resource_type == "aws_ebs_volume" or ebs_block_depth is not None) and re.search(
+                r"(?i)\bencrypted\s*=\s*false\b", line
+            ):
                 _add_iac(
                     out,
                     seen,
@@ -1581,7 +1633,9 @@ def _scan_terraform(rel_posix: str, lines: list[str], out: list[dict[str, Any]],
                     snippet=stripped,
                     remediation="Remove allUsers/allAuthenticatedUsers bindings and enforce uniform bucket-level access.",
                 )
-            if cur_resource_type == "azurerm_storage_container" and _TF_AZURE_PUBLIC_BLOB_RE.search(line):
+            if cur_resource_type == "azurerm_storage_container" and _TF_AZURE_PUBLIC_BLOB_RE.search(
+                line
+            ):
                 _add_iac(
                     out,
                     seen,
@@ -1593,7 +1647,7 @@ def _scan_terraform(rel_posix: str, lines: list[str], out: list[dict[str, Any]],
                     file_path=rel_posix,
                     line=lineno,
                     snippet=stripped,
-                    remediation="Set container_access_type = \"private\" and disable public blob access at the account level.",
+                    remediation='Set container_access_type = "private" and disable public blob access at the account level.',
                 )
 
             next_depth = resource_depth + line.count("{") - line.count("}")
@@ -1614,14 +1668,14 @@ def _scan_terraform(rel_posix: str, lines: list[str], out: list[dict[str, Any]],
                 out,
                 seen,
                 rule_id="iac-tf-imdsv2-disabled",
-                title="Terraform EC2 metadata allows IMDSv1 (http_tokens = \"optional\")",
+                title='Terraform EC2 metadata allows IMDSv1 (http_tokens = "optional")',
                 cwe_id="CWE-918",
                 severity="high",
                 category="iac_terraform",
                 file_path=rel_posix,
                 line=lineno,
                 snippet=stripped,
-                remediation="Enforce IMDSv2 by setting http_tokens = \"required\" in metadata_options.",
+                remediation='Enforce IMDSv2 by setting http_tokens = "required" in metadata_options.',
             )
         if _TF_PUBLIC_ACL_RE.search(line):
             _add_iac(

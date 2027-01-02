@@ -23,7 +23,13 @@ from pydantic import ValidationError
 
 from app.services.audit_engine.extensions.pack_loader import ExternalPack, load_external_pack
 
-from .schemas import AffectedRange, CodePatternRecord, CveAdvisoryRecord, RecordSource
+from .schemas import (
+    AffectedRange,
+    CodePatternRecord,
+    CveAdvisoryRecord,
+    RecordSource,
+    SeverityLevel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +60,14 @@ _ECOSYSTEM_CANONICAL: dict[str, str] = {
     "dotnet": "NuGet",
 }
 _VALID_SEVERITIES = frozenset(_SEVERITY_RANK)
+_SEVERITY_MAP: dict[str, SeverityLevel] = {
+    "critical": "critical",
+    "high": "high",
+    "medium": "medium",
+    "low": "low",
+    "moderate": "medium",
+    "important": "high",
+}
 _BUNDLE_LOCK = threading.RLock()
 
 _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
@@ -82,7 +96,7 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
             "Drop ALL capabilities and enforce Pod Security Standards restricted profile",
         ],
         "remediation": "Eliminate wildcard RBAC rules, remove sensitive hostPath mounts, and drop ALL Linux capabilities.",
-        "fix_example": "capabilities:\n  drop: [\"ALL\"]\n",
+        "fix_example": 'capabilities:\n  drop: ["ALL"]\n',
         "references": ["https://kubernetes.io/docs/concepts/security/pod-security-standards/"],
     },
     {
@@ -110,7 +124,9 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
         ],
         "remediation": "Disable unnecessary ServiceAccount token automounting and enforce readOnlyRootFilesystem: true on workload containers.",
         "fix_example": "automountServiceAccountToken: false\nsecurityContext:\n  readOnlyRootFilesystem: true\n",
-        "references": ["https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/"],
+        "references": [
+            "https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/"
+        ],
     },
     {
         "id": "v26-iac-terraform-exposure",
@@ -138,7 +154,7 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
             "Enable EBS/KMS encryption with rotation and scope IAM ARNs explicitly",
         ],
         "remediation": "Remove public bindings and wildcard IAM statements, enforce IMDSv2, and enable encryption and key rotation.",
-        "fix_example": "metadata_options {\n  http_tokens = \"required\"\n}\n",
+        "fix_example": 'metadata_options {\n  http_tokens = "required"\n}\n',
         "references": ["https://cwe.mitre.org/data/definitions/284.html"],
     },
     {
@@ -272,7 +288,7 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
             "Delimit external context explicitly and apply least-privilege tool gating",
         ],
         "remediation": "Separate system instructions from untrusted content and require explicit confirmation for high-impact tool calls.",
-        "fix_example": "[{\"role\": \"system\", \"content\": SYSTEM_PROMPT}, {\"role\": \"user\", \"content\": user_input}]\n",
+        "fix_example": '[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_input}]\n',
         "references": ["https://genai.owasp.org/llmrisk/llm01-prompt-injection/"],
     },
     {
@@ -325,7 +341,7 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
             "Enforce mandatory tenant_id metadata filters or isolated vector namespaces",
         ],
         "remediation": "Add scheme and public-IP SSRF guards to agent fetch tools and always scope RAG queries by authenticated tenant_id.",
-        "fix_example": "store.similarity_search(query, filter={\"tenant_id\": tenant_id})\n",
+        "fix_example": 'store.similarity_search(query, filter={"tenant_id": tenant_id})\n',
         "references": ["https://cwe.mitre.org/data/definitions/918.html"],
     },
     {
@@ -353,7 +369,9 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
         ],
         "remediation": "Remove BinaryFormatter/LosFormatter/NetDataContractSerializer and keep Newtonsoft TypeNameHandling set to None.",
         "fix_example": "var dto = System.Text.Json.JsonSerializer.Deserialize<OrderDto>(json);\n",
-        "references": ["https://learn.microsoft.com/en-us/dotnet/standard/serialization/binaryformatter-security-guide"],
+        "references": [
+            "https://learn.microsoft.com/en-us/dotnet/standard/serialization/binaryformatter-security-guide"
+        ],
     },
     {
         "id": "v26-csharp-sqli-xxe",
@@ -380,7 +398,7 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
             "Configure XmlReaderSettings with DtdProcessing.Prohibit and XmlResolver = null",
         ],
         "remediation": "Parameterize all SQL commands and prohibit DTD processing with XmlResolver = null when parsing XML.",
-        "fix_example": "db.Users.FromSqlInterpolated($\"SELECT * FROM Users WHERE Id = {id}\");\n",
+        "fix_example": 'db.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE Id = {id}");\n',
         "references": ["https://cwe.mitre.org/data/definitions/89.html"],
     },
     {
@@ -435,7 +453,7 @@ _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
             "Apply fallback authorization policies and audit every [AllowAnonymous] usage",
         ],
         "remediation": "Enforce strict TLS certificate verification and replace [AllowAnonymous] on privileged actions with [Authorize].",
-        "fix_example": "[Authorize(Roles = \"Admin\")]\n",
+        "fix_example": '[Authorize(Roles = "Admin")]\n',
         "references": ["https://cwe.mitre.org/data/definitions/295.html"],
     },
 )
@@ -454,15 +472,11 @@ def _canonical_ecosystem(raw: str) -> str:
     return _ECOSYSTEM_CANONICAL.get(cleaned.lower(), cleaned)
 
 
-def _normalize_severity(raw: Any) -> str:
+def _normalize_severity(raw: Any) -> SeverityLevel:
     if isinstance(raw, str):
-        lowered = raw.strip().lower()
-        if lowered in _VALID_SEVERITIES:
-            return lowered
-        if lowered == "moderate":
-            return "medium"
-        if lowered == "important":
-            return "high"
+        mapped = _SEVERITY_MAP.get(raw.strip().lower())
+        if mapped is not None:
+            return mapped
     return "medium"
 
 
@@ -595,7 +609,7 @@ def normalize_advisory_entry(
                 package=package,
                 affected_ranges=ranges,
                 fixed_version=fixed_version,
-                severity=severity,  # type: ignore[arg-type]
+                severity=severity,
                 cvss=cvss,
                 cwe_ids=cwe_ids,
                 summary=summary,
@@ -648,7 +662,7 @@ def normalize_advisory_entry(
                 package=pkg_name,
                 affected_ranges=ranges,
                 fixed_version=fixed_version,
-                severity=aff_severity,  # type: ignore[arg-type]
+                severity=aff_severity,
                 cvss=cvss,
                 cwe_ids=cwe_ids,
                 summary=summary,
@@ -755,9 +769,7 @@ def _parse_bundle_payload(payload: bytes, filename: str) -> tuple[list[dict[str,
     return list(deduped.values()), skipped
 
 
-def _load_pattern_list(
-    raw_items: list[Any], *, source: RecordSource
-) -> list[dict[str, Any]]:
+def _load_pattern_list(raw_items: list[Any], *, source: RecordSource) -> list[dict[str, Any]]:
     loaded: list[dict[str, Any]] = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -855,7 +867,9 @@ class OfflineVulnDbStore:
                     resolved_bundles = bundles_dir.resolve(strict=True)
                     entries = sorted(bundles_dir.iterdir(), key=lambda p: p.name)
                 except OSError as exc:
-                    logger.warning("Failed to inspect imported vuln_db bundles: %s", type(exc).__name__)
+                    logger.warning(
+                        "Failed to inspect imported vuln_db bundles: %s", type(exc).__name__
+                    )
                     entries = []
                 for entry in entries:
                     try:
@@ -961,7 +975,9 @@ class OfflineVulnDbStore:
                     json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
                 if target_dir.exists():
-                    backup_dir = bundles_dir / f".bak-{bundle_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                    backup_dir = (
+                        bundles_dir / f".bak-{bundle_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                    )
                     os.replace(target_dir, backup_dir)
                 os.replace(staging_dir, target_dir)
                 if backup_dir is not None:

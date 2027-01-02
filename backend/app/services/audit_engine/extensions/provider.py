@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import httpx
 
@@ -18,6 +18,7 @@ from ..pipeline import (
     AuditCoverage,
     AuditPipelineConfig,
     AuditPipelineResult,
+    AuditStatus,
     AuditUsage,
     CheckpointSaver,
     StateSync,
@@ -81,7 +82,7 @@ class BuiltinAuditEngineProvider:
 
 def _build_remote_checkpoint_record(
     result: AuditPipelineResult, *, run_id: str | None = None
-) -> dict:
+) -> dict[str, Any]:
     checkpoint_type = {
         "failed": "error",
         "partial": "error",
@@ -122,12 +123,12 @@ def _build_remote_checkpoint_record(
 
 
 def _empty_result(
-    config: AuditPipelineConfig, *, status: str, error: str | None = None
+    config: AuditPipelineConfig, *, status: AuditStatus, error: str | None = None
 ) -> AuditPipelineResult:
     return AuditPipelineResult(
         task_id=config.task_id,
         phase="reporting",
-        status=status,  # type: ignore[arg-type]
+        status=status,
         repo_stats={},
         blackboard_notes={},
         slices=[],

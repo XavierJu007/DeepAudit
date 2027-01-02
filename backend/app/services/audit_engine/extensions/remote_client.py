@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal, get_args
+from typing import Any, Literal, TypeGuard, get_args
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -36,6 +36,12 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 
 _VALID_RUNTIME_EVENT_TYPES: frozenset[str] = frozenset(get_args(EventType))
+
+
+def _is_runtime_event_type(value: str) -> TypeGuard[EventType]:
+    return value in _VALID_RUNTIME_EVENT_TYPES
+
+
 _TERMINAL_SSE_EVENTS: frozenset[str] = frozenset(
     {"task_complete", "task_cancel", "task_error", "task_end", "completed", "done"}
 )
@@ -116,8 +122,8 @@ def _map_sse_event_to_runtime(event: RemoteSSEEvent, *, task_id: str) -> Runtime
         payload.setdefault("artifact_type", "candidate_finding")
         if message and "title" not in payload:
             payload["title"] = message
-    elif raw_type in _VALID_RUNTIME_EVENT_TYPES:
-        event_type = raw_type  # type: ignore[assignment]
+    elif _is_runtime_event_type(raw_type):
+        event_type = raw_type
     else:
         event_type = "progress"
         payload.setdefault("remote_event_type", raw_type)

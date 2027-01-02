@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from ..blackboard.models import SastSignal
 from ..extensions.pack_loader import ExternalRuleFile
@@ -33,6 +33,7 @@ class _ScanLimits(TypedDict):
 class _SemgrepExecOptions(_ScanLimits):
     workdir: str
     env: dict[str, str]
+
 
 _EXT_RULES_REL_DIR = ".ext-rules"
 _EXT_RULES_SANDBOX_DIR = "/work/.ext-rules"
@@ -104,7 +105,7 @@ def filter_baseline_signals(signals: Iterable[SastSignal]) -> list[SastSignal]:
     ]
 
 
-def _diagnostics(report: dict) -> list[str]:
+def _diagnostics(report: dict[str, Any]) -> list[str]:
     errors = []
     for error in report.get("errors", ()) or ():
         if isinstance(error, dict):
@@ -115,7 +116,7 @@ def _diagnostics(report: dict) -> list[str]:
     return errors
 
 
-def _gosec_first_golang_error(report: dict) -> str | None:
+def _gosec_first_golang_error(report: dict[str, Any]) -> str | None:
     golang_errors = report.get("Golang errors")
     if not isinstance(golang_errors, dict) or not golang_errors:
         return None
