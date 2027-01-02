@@ -150,7 +150,8 @@ _SAFE_UTIL_CALL_RE = re.compile(
 )
 
 _LOCAL_VAR_DECL_RE = re.compile(
-    r"(?:^|[;{}])\s*(?:(?:final|var|val|let|const)\s+)?(?:[A-Za-z_][\w<>\[\], ?]*\s+)?([A-Za-z_]\w*)\s*(?::=|=)(?!=)"
+    r"(?:^|[;{}])[ \t]*(?:(?:final|var|val|let|const)[ \t]+)?"
+    r"(?:[A-Za-z_][\w<>\[\],.?]{0,48}(?:[ \t]+[\w<>\[\],.?]{1,32}){0,2}[ \t]+)?([A-Za-z_]\w*)[ \t]*(?::=|=)(?!=)"
 )
 
 _GO_DIRECT_READ_RE = re.compile(
@@ -365,12 +366,47 @@ def _call_args_from_paren(text: str, open_paren_idx: int) -> tuple[str, int] | N
     return None
 
 
+_SpanCache = dict[tuple[str, int, int], tuple[list[str], set[str], dict[str, list[int]]]]
+
+
+def _span_cache_entry(
+    rel: str,
+    lines: list[str],
+    sp: _SymbolSpan,
+    suffix: str,
+    span_cache: _SpanCache | None,
+) -> tuple[list[str], set[str], dict[str, list[int]]]:
+    key = (rel, sp.line_start, sp.line_end)
+    if span_cache is not None and key in span_cache:
+        return span_cache[key]
+    strip_fn = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)
+    decl_re = _so_attr("_LOCAL_VAR_DECL_RE", _LOCAL_VAR_DECL_RE)
+    re_mod = _so_attr("re", re)
+    ident_re = re_mod.compile(r"\b[A-Za-z_]\w*\b")
+    body_lines = lines[sp.line_start - 1 : sp.line_end]
+    masked_lines: list[str] = []
+    decl_vars: set[str] = set()
+    var_lines: dict[str, list[int]] = {}
+    for off, raw_line in enumerate(body_lines):
+        masked = strip_fn(raw_line, suffix)
+        masked_lines.append(masked)
+        for lm in decl_re.finditer(masked):
+            decl_vars.add(lm.group(1))
+        for tok in set(ident_re.findall(masked)):
+            var_lines.setdefault(tok, []).append(off)
+    entry = (masked_lines, decl_vars, var_lines)
+    if span_cache is not None:
+        span_cache[key] = entry
+    return entry
+
+
 def _is_constant_only_entity_save_call(
     rel: str,
     lines: list[str],
     sp: _SymbolSpan,
     call_line: int,
     open_paren_col: int,
+    span_cache: _SpanCache | None = None,
 ) -> bool:
     """Return True only when ``callee(entity)`` persists a DB-loaded entity with constant mutations.
 
@@ -397,43 +433,36 @@ def _is_constant_only_entity_save_call(
         return False
 
     suffix = _so_attr("Path", Path)(rel).suffix.lower()
-    body_lines = lines[sp.line_start - 1 : sp.line_end]
-    known_vars = set(params)
-    for raw_line in body_lines:
-        stripped_line = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
-            raw_line, suffix
-        )
-        for lm in _so_attr("_LOCAL_VAR_DECL_RE", _LOCAL_VAR_DECL_RE).finditer(stripped_line):
-            known_vars.add(lm.group(1))
-        if _so_attr("re", re).search(
-            rf"\bfor\s*\([^;]*\b{_so_attr('re', re).escape(arg_var)}\s*[:;]", stripped_line
-        ):
-            return False
-        if _so_attr("re", re).search(
-            rf"\bfor\b[^:\n]*\b{_so_attr('re', re).escape(arg_var)}\b[^:\n]*\b(?:in|range)\b",
-            stripped_line,
-        ):
-            return False
-        if _so_attr("re", re).search(
-            rf"\bcatch\s*\([^)]*\b{_so_attr('re', re).escape(arg_var)}\b", stripped_line
+    masked_lines, decl_vars, var_lines = _span_cache_entry(rel, lines, sp, suffix, span_cache)
+    known_vars = set(params) | decl_vars
+    rel_offsets = var_lines.get(arg_var, ())
+    re_mod = _so_attr("re", re)
+    esc_arg = re_mod.escape(arg_var)
+    for_c_re = re_mod.compile(rf"\bfor\s*\([^;]*\b{esc_arg}\s*[:;]")
+    for_py_re = re_mod.compile(rf"\bfor\b[^:\n]*\b{esc_arg}\b[^:\n]*\b(?:in|range)\b")
+    catch_re = re_mod.compile(rf"\bcatch\s*\([^)]*\b{esc_arg}\b")
+    for off in rel_offsets:
+        stripped_line = masked_lines[off]
+        if (
+            for_c_re.search(stripped_line)
+            or for_py_re.search(stripped_line)
+            or catch_re.search(stripped_line)
         ):
             return False
 
     # 1. Verify every assignment/initialization of arg_var comes strictly from a DB read lookup.
-    assign_re = _so_attr("re", re).compile(
-        rf"(?:^|[;{{])\s*(?:(?:final|var|val|let|const)\s+)?(?:[A-Za-z_][\w<>\[\], ?]*\s+)?"
-        rf"{_so_attr('re', re).escape(arg_var)}\s*(?::=|=)(?!=)\s*([^;]+)"
+    assign_re = re_mod.compile(
+        rf"(?:^|[;{{])[ \t]*(?:(?:final|var|val|let|const)[ \t]+)?"
+        rf"(?:[A-Za-z_][\w<>\[\],.?]{{0,48}}(?:[ \t]+[\w<>\[\],.?]{{1,32}}){{0,2}}[ \t]+)?"
+        rf"{esc_arg}[ \t]*(?::=|=)(?!=)[ \t]*([^;]+)"
     )
-    go_var_decl_re = _so_attr("re", re).compile(
-        rf"^\s*var\s+{_so_attr('re', re).escape(arg_var)}\s+\*?[A-Z][A-Za-z0-9_]*\s*$"
-    )
+    go_var_decl_re = re_mod.compile(rf"^\s*var\s+{esc_arg}\s+\*?[A-Z][A-Za-z0-9_]*\s*$")
     init_spans: set[tuple[int, int, int]] = set()
     init_seen = False
-    for offset, raw_line in enumerate(body_lines):
+    for offset in rel_offsets:
         abs_line = sp.line_start + offset
-        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
-            raw_line, suffix
-        )
+        raw_line = lines[abs_line - 1]
+        masked = masked_lines[offset]
         if suffix == ".go" and go_var_decl_re.match(masked):
             init_spans.add((abs_line, 0, len(raw_line)))
             continue
@@ -455,12 +484,11 @@ def _is_constant_only_entity_save_call(
         return False
 
     # 2. Verify every usage of arg_var in the function body is either a constant write or read-only.
-    var_re = _so_attr("re", re).compile(rf"\b{_so_attr('re', re).escape(arg_var)}\b")
-    for offset, raw_line in enumerate(body_lines):
+    var_re = re_mod.compile(rf"\b{esc_arg}\b")
+    for offset in rel_offsets:
         abs_line = sp.line_start + offset
-        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
-            raw_line, suffix
-        )
+        raw_line = lines[abs_line - 1]
+        masked = masked_lines[offset]
         for vm in var_re.finditer(masked):
             start, end = vm.start(), vm.end()
             # Skip the target save call's argument itself.
@@ -568,6 +596,7 @@ def _is_constant_only_direct_write(
     rw: _RawWrite,
     file_texts: dict[str, str],
     spans_by_file: dict[str, list[_SymbolSpan]],
+    span_cache: _SpanCache | None = None,
 ) -> bool:
     if rw.is_xml_mapper:
         return False
@@ -587,7 +616,7 @@ def _is_constant_only_direct_write(
     )
     for cm in _so_attr("re", re).finditer(r"\b[A-Za-z_]\w*\s*\(", masked):
         if _so_attr("_is_constant_only_entity_save_call", _is_constant_only_entity_save_call)(
-            rw.file_path, lines, sp, rw.line_start, cm.end() - 1
+            rw.file_path, lines, sp, rw.line_start, cm.end() - 1, span_cache=span_cache
         ):
             return True
     return False
@@ -776,6 +805,7 @@ def _trace_supergraph_mapper_routes(
 def _build_lightweight_callers(
     files: list[tuple[str, str]],
     spans_by_file: dict[str, list[_SymbolSpan]] | None = None,
+    span_cache: _SpanCache | None = None,
 ) -> dict[str, list[tuple[str, str, int, bool]]]:
     """Build lightweight symbol -> [(file, caller_symbol, line, has_route_annot)] map.
 
@@ -785,6 +815,7 @@ def _build_lightweight_callers(
         list
     )
     call_re = _so_attr("re", re).compile(r"\b([A-Za-z_]\w*)\s*\(")
+    cache = span_cache if span_cache is not None else {}
     for rel, text in files:
         if _so_attr("Path", Path)(rel).suffix.lower() in {".xml", ".prisma"}:
             continue
@@ -817,7 +848,7 @@ def _build_lightweight_callers(
                     continue
                 if _so_attr(
                     "_is_constant_only_entity_save_call", _is_constant_only_entity_save_call
-                )(rel, lines, sp, ln_idx, cm.end() - 1):
+                )(rel, lines, sp, ln_idx, cm.end() - 1, span_cache=cache):
                     continue
                 callers[callee].append((rel, sp.name, ln_idx, has_annot))
     return callers
@@ -835,8 +866,11 @@ def _classify_writes(
         if _so_attr("Path", Path)(rel).suffix.lower() not in {".xml", ".prisma"}
     }
     spans_by_file = {rel: _spans_for_file(rel, text) for rel, text in file_texts.items()}
+    span_cache: _SpanCache = {}
     lightweight_callers: dict[str, list[tuple[str, str, int, bool]]] | None = (
-        _so_attr("_build_lightweight_callers", _build_lightweight_callers)(files, spans_by_file)
+        _so_attr("_build_lightweight_callers", _build_lightweight_callers)(
+            files, spans_by_file, span_cache=span_cache
+        )
         if call_supergraph is None
         else None
     )
@@ -847,7 +881,7 @@ def _classify_writes(
 
     def _resolve_writer(rw: _RawWrite) -> tuple[bool, list[str]]:
         if _so_attr("_is_constant_only_direct_write", _is_constant_only_direct_write)(
-            rw, file_texts, spans_by_file
+            rw, file_texts, spans_by_file, span_cache=span_cache
         ):
             return False, []
         # Explicit internal background/session/logging code stays internal unless a route directly invokes it.

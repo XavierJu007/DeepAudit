@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..sanitizer_semantics import assess_sanitizer
@@ -35,8 +36,13 @@ def prove_sanitizer_strength(
     """Prove whether a sanitizer or guard snippet blocks adversarial bypass probes."""
     norm_sink = _sbp_attr("_normalize_sink_kind", _normalize_sink_kind)(sink_kind)
     raw_snippet = snippet or ""
+    static_input = (
+        raw_snippet
+        if len(raw_snippet) <= 4096
+        else re.sub(r"\w{128,}", lambda m: m.group(0)[:64], raw_snippet)
+    )
     static_result = _sbp_attr("assess_sanitizer", assess_sanitizer)(
-        raw_snippet, sink_kind=sink_kind, lang=lang
+        static_input, sink_kind=sink_kind, lang=lang
     )
     base_static = static_result.to_dict()
     structural = _sbp_attr("_structural_findings", _structural_findings)(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -233,22 +234,37 @@ def _rec(code: str, rec: str, start: int) -> tuple[str, int] | None:
     return None
 
 
+_TAIL_NEG_RE = re.compile(
+    r"^(?:===?\s*(?:false|False|nil|None)|is\s+(?:False|None)|!==?\s*(?:true|True))\b"
+)
+
+
+def _has_tail_neg(code: str, end: int) -> bool:
+    return bool(_TAIL_NEG_RE.match(code[end : end + 24].lstrip(" \t")))
+
+
 def _is_neg(code: str, start: int, end: int, *, allow_not: bool = False) -> bool:
+    tail_neg = _has_tail_neg(code, end)
     i = _skip_ws(code, start - 1)
     if i >= 0 and code[i] == "(":
-        if not code[end:].lstrip(" \t").startswith(")"):
-            return False
-        i = _skip_ws(code, i - 1)
+        tail = code[end:].lstrip(" \t")
+        if tail.startswith(")"):
+            i = _skip_ws(code, i - 1)
+        elif tail_neg and ")" in tail[:28]:
+            i = _skip_ws(code, i - 1)
+        else:
+            return tail_neg
+    pref_neg = False
     if i >= 0 and code[i] == "!":
         bangs = 0
         while i >= 0 and code[i] == "!":
             bangs, i = bangs + 1, i - 1
-        return (i < 0 or not (code[i].isalnum() or code[i] == "_")) and (bangs % 2) == 1
-    if allow_not and i >= 2 and code[i - 2 : i + 1] == "not":
+        pref_neg = (i < 0 or not (code[i].isalnum() or code[i] == "_")) and (bangs % 2) == 1
+    elif allow_not and i >= 2 and code[i - 2 : i + 1] == "not":
         b = i - 3
         no_id = b < 0 or not (code[b].isalnum() or code[b] == "_")
-        return no_id and code[i + 1 : start].strip() in {"", "("}
-    return False
+        pref_neg = no_id and code[i + 1 : start].strip() in {"", "("}
+    return pref_neg ^ tail_neg
 
 
 def _add_rx(
@@ -465,9 +481,17 @@ def _extract_regex_guards(st: _State) -> None:
         mode = "matches" if fn == "matches" else "search"
         _add_rx(st, m, "kotlin", v, pat, _flags(opts, "kotlin"), pos, None, mode)
     use_k = (".is_match(", ".IsMatch(", ".MatchString(", ".match", ".containsMatchIn(")
+    merged_spans: list[tuple[int, int]] = []
+    for os, ue in sorted(st.spans):
+        if merged_spans and os <= merged_spans[-1][1]:
+            merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], ue))
+        else:
+            merged_spans.append((os, ue))
+    span_starts = [sp[0] for sp in merged_spans]
     for m in _COMPILED_RE_USE_RE.finditer(c) if any(k in c for k in use_k) else ():
         s, e = m.span()
-        if any(s < ue and os < e for os, ue in st.spans):
+        idx = bisect_right(span_starts, e - 1)
+        if idx > 0 and merged_spans[idx - 1][1] > s:
             continue
         g = m.group
         if g(1) or g(3) or g(5):
@@ -504,6 +528,7 @@ def _extract_multilang_constraints(
     counter = len(preds) + len(trans)
     primary = var_name or next((x.var for x in (*preds, *trans) if x.var), "x")
     num_vars: list[str] = []
+    seen_num: set[str] = set()
     ssa: dict[str, int] = {}
 
     def _cp(k: str, v: str, val: Any, op: str = "", raw: str = "") -> ConstraintPredicate:
@@ -512,7 +537,8 @@ def _extract_multilang_constraints(
         return ConstraintPredicate(f"p{counter}_{k}", k, v, val, op=op, raw=raw)
 
     def _reg(vn: str) -> str:
-        if vn not in num_vars:
+        if vn not in seen_num:
+            seen_num.add(vn)
             num_vars.append(vn)
         return vn
 

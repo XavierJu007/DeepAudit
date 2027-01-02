@@ -87,7 +87,7 @@ def _parse_fragment(lang: str, source: str) -> tuple[Node, int, bool]:
         candidates.append((f"class __SLW__ {{\n{dedented}\n}}\n", 1, False))
         candidates.append((f"class __SLW__ {{ void __sl_w__() {{\n{dedented}\n}} }}\n", 1, True))
     elif lang == "go":
-        if re.search(r"^\s*package\s+", dedented, re.M):
+        if re.search(r"^[ \t]*package[ \t]+", dedented, re.M):
             candidates.append((dedented, 0, False))
         else:
             candidates.append((f"package __slp__\n{dedented}\n", 1, False))
@@ -254,8 +254,8 @@ def _summary_get(summary: Any, key: str, default: Any = None) -> Any:
     return getattr(summary, key, default)
 
 
-def _is_string_literal_node(node: Node | None, lang: str) -> bool:
-    if node is None:
+def _is_string_literal_node(node: Node | None, lang: str, depth: int = 0) -> bool:
+    if node is None or depth >= 96:
         return False
     if node.type in {
         "raw_string_literal",
@@ -285,9 +285,9 @@ def _is_string_literal_node(node: Node | None, lang: str) -> bool:
     if node.type == "encapsed_string":
         return not any(c.type == "variable_name" for c in node.named_children)
     if node.type == "parenthesized_expression" and len(node.named_children) == 1:
-        return _is_string_literal_node(node.named_children[0], lang)
+        return _is_string_literal_node(node.named_children[0], lang, depth + 1)
     if node.type == "argument" and len(node.named_children) == 1:
-        return _is_string_literal_node(node.named_children[0], lang)
+        return _is_string_literal_node(node.named_children[0], lang, depth + 1)
     return False
 
 
@@ -302,7 +302,9 @@ def _string_literal_value(node: Node | None, lang: str) -> str | None:
     return txt
 
 
-def _normalize_var_key(node: Node, lang: str) -> str | None:
+def _normalize_var_key(node: Node, lang: str, depth: int = 0) -> str | None:
+    if depth >= 96:
+        return None
     ntype = node.type
     if ntype in {"identifier", "simple_identifier", "variable_name"}:
         return _node_text(node).strip()
@@ -327,7 +329,7 @@ def _normalize_var_key(node: Node, lang: str) -> str | None:
         "argument",
     }:
         for child in node.named_children:
-            key = _normalize_var_key(child, lang)
+            key = _normalize_var_key(child, lang, depth + 1)
             if key:
                 return key
     if ntype in {
@@ -343,7 +345,7 @@ def _normalize_var_key(node: Node, lang: str) -> str | None:
             or (node.named_children[0] if node.named_children else None)
         )
         if obj is not None:
-            return _normalize_var_key(obj, lang)
+            return _normalize_var_key(obj, lang, depth + 1)
     return None
 
 

@@ -29,8 +29,15 @@ class _FunctionFlowWalker(_CallEvalBase):
     """AST def-use tracker producing field-sensitive callee edges, sinks, closures, and sanitizer metadata."""
 
     def _eval_expr(self, node: Node | None) -> _FlowValue:
-        if node is None or node.type in _COMMENT_TYPES:
+        if node is None or node.type in _COMMENT_TYPES or self._eval_depth >= 96:
             return _FlowValue()
+        self._eval_depth += 1
+        try:
+            return self._eval_expr_inner(node)
+        finally:
+            self._eval_depth -= 1
+
+    def _eval_expr_inner(self, node: Node) -> _FlowValue:
         ntype = node.type
 
         if ntype in _CALL_NODE_TYPES:
@@ -258,7 +265,9 @@ class _FunctionFlowWalker(_CallEvalBase):
             rbare = rcallee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
             if rbare in {"prepare", "prepareStatement", "mysqli_prepare"} and rargs:
                 sql_idx = (
-                    1 if (self.lang == "php" and rbare == "mysqli_prepare" and len(rargs) >= 2) else 0
+                    1
+                    if (self.lang == "php" and rbare == "mysqli_prepare" and len(rargs) >= 2)
+                    else 0
                 )
                 lkey_prep = _normalize_var_key(lhs, self.lang)
                 if lkey_prep:
@@ -345,8 +354,15 @@ class _FunctionFlowWalker(_CallEvalBase):
         self._assign(lkey, rhs_flow)
 
     def _walk_stmt(self, node: Node) -> None:
-        if node.type in _COMMENT_TYPES:
+        if node.type in _COMMENT_TYPES or self._stmt_depth >= 96:
             return
+        self._stmt_depth += 1
+        try:
+            self._walk_stmt_inner(node)
+        finally:
+            self._stmt_depth -= 1
+
+    def _walk_stmt_inner(self, node: Node) -> None:
         ntype = node.type
         if ntype in {"raise_statement", "throw_statement"}:
             return
@@ -363,33 +379,35 @@ class _FunctionFlowWalker(_CallEvalBase):
             cond = node.child_by_field_name("condition")
             conseq = node.child_by_field_name("consequence")
             alt = node.child_by_field_name("alternative")
-            cond_txt = _node_text(cond)
-            strong_labels, weak_labels, checked_vars = self._check_guard_condition(cond_txt, cond)
-            is_neg = self._is_negative_guard(cond_txt)
-            if (strong_labels or weak_labels) and checked_vars:
-                if is_neg and self._has_early_exit(conseq):
-                    saved = self._clone_env()
-                    if conseq is not None:
-                        self._walk_stmt(conseq)
-                    self.env = saved
-                    if alt is not None:
-                        self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
-                        self._walk_stmt(alt)
-                        self.env = saved
-                    self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
-                    return
-                if not is_neg:
-                    saved = self._clone_env()
-                    self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
-                    if conseq is not None:
-                        self._walk_stmt(conseq)
-                    after_conseq = self._clone_env()
-                    self.env = saved
-                    if alt is not None:
-                        self._walk_stmt(alt)
-                        if self._has_early_exit(alt):
-                            self.env = after_conseq
-                    return
+            pos_s, neg_s, pos_w, neg_w = self._analyze_guard_expr(cond)
+            if pos_s or neg_s or pos_w or neg_w:
+                c_early = self._has_early_exit(conseq)
+                a_early = alt is not None and self._has_early_exit(alt)
+                saved_env = self._clone_env()
+                saved_clean = set(self.clean_fields)
+                if pos_s or pos_w:
+                    self._apply_guard_pairs(pos_s, pos_w)
+                if conseq is not None:
+                    self._walk_stmt(conseq)
+                after_c_env, after_c_clean = self._clone_env(), set(self.clean_fields)
+                self.env, self.clean_fields = (
+                    {k: v.copy() for k, v in saved_env.items()},
+                    set(saved_clean),
+                )
+                if neg_s or neg_w:
+                    self._apply_guard_pairs(neg_s, neg_w)
+                if alt is not None:
+                    self._walk_stmt(alt)
+                after_a_env, after_a_clean = self._clone_env(), set(self.clean_fields)
+                if c_early and not a_early:
+                    self.env, self.clean_fields = after_a_env, after_a_clean
+                elif a_early and not c_early:
+                    self.env, self.clean_fields = after_c_env, after_c_clean
+                elif not c_early and not a_early:
+                    self._merge_envs(after_c_env, after_c_clean, after_a_env, after_a_clean)
+                else:
+                    self.env, self.clean_fields = saved_env, saved_clean
+                return
             if conseq is not None:
                 self._walk_stmt(conseq)
             if alt is not None:
@@ -410,7 +428,11 @@ class _FunctionFlowWalker(_CallEvalBase):
                     val_node = v_recv
             val_key = _normalize_var_key(val_node, "rust") if val_node else None
             body_txt = _node_text(body)
-            if val_key and '"' in body_txt and re.search(r"_\s*=>\s*(?:return|panic!|Err)", body_txt):
+            if (
+                val_key
+                and '"' in body_txt
+                and re.search(r"_\s*=>\s*(?:return|panic!|Err)", body_txt)
+            ):
                 self._apply_guard_to_vars({val_key}, ["allowlist"], [])
             if body is not None:
                 for child in body.named_children:

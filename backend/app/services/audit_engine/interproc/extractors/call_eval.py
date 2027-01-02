@@ -78,9 +78,7 @@ class _CallEvalBase(_LangCallsBase):
                     dst_idx = cparams.index(kname) if kname in cparams else (len(pos_flows) + k_idx)
                     self._record_callee_arg(abs_line, target.dst_id, dst_idx, kf)
                     if cmeta is not None:
-                        ret_flow = ret_flow.merge(
-                            map_ret_fn(cmeta, dst_idx, "", kf, frozenset())
-                        )
+                        ret_flow = ret_flow.merge(map_ret_fn(cmeta, dst_idx, "", kf, frozenset()))
                 if not recv_flow.is_empty() and cmeta is None:
                     ret_flow = ret_flow.merge(recv_flow)
             if not ret_flow.is_empty() or any(t.dst_id in self.all_metas for t in targets):
@@ -101,6 +99,15 @@ class _CallEvalBase(_LangCallsBase):
         return combined
 
     def _eval_call(self, node: Node) -> _FlowValue:
+        if self._eval_depth >= 96:
+            return _FlowValue()
+        self._eval_depth += 1
+        try:
+            return self._eval_call_inner(node)
+        finally:
+            self._eval_depth -= 1
+
+    def _eval_call_inner(self, node: Node) -> _FlowValue:
         callee, receiver, args, kw_args = _call_target_and_args(node, self.lang)
         bare = callee.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
         abs_line = self._abs_line(node)

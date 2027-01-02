@@ -56,8 +56,8 @@ _SKIP_DIRS = frozenset(
 )
 
 _TEST_FILE_RE = re.compile(
-    r"(?:^test_.*\.py$|.*_test\.py$|.*_test\.go$|.*\.(?:test|spec)\.[cm]?[jt]sx?$"
-    r"|.*Tests?\.java$|^conftest\.py$)"
+    r"^(?:test_.*\.py|.*_test\.(?:py|go)|.*\.(?:test|spec)\.[cm]?[jt]sx?"
+    r"|.*Tests?\.java|conftest\.py)$"
 )
 
 _SOURCE_SUFFIXES = frozenset(
@@ -272,6 +272,7 @@ _GO_CTX_ARG_RE = re.compile(
     r"^(?:ctx|context\.Background\(\)|context\.TODO\(\)|[\w.]+\.Context\(\))$"
 )
 
+
 @dataclass(frozen=True)
 class StorageWriteSite:
     """A single discovered write site to SQL, Redis, or file/upload storage."""
@@ -298,6 +299,7 @@ class StorageWriteSite:
             "writer_routes": list(self.writer_routes),
             "snippet": self.snippet,
         }
+
 
 @dataclass(frozen=True)
 class StorageReadSink:
@@ -326,6 +328,7 @@ class StorageReadSink:
             "snippet": self.snippet,
         }
 
+
 @dataclass(frozen=True)
 class SecondOrderChain:
     """A linked externally writable storage write -> dangerous read sink chain."""
@@ -351,6 +354,7 @@ class SecondOrderChain:
             "summary": self.summary,
         }
 
+
 @dataclass(frozen=True)
 class ServerOnlyStorageFact:
     """Evidence that a storage target has only server-internal writers."""
@@ -369,6 +373,7 @@ class ServerOnlyStorageFact:
             "writer_files": list(self.writer_files),
             "reason": self.reason,
         }
+
 
 @dataclass(frozen=True)
 class SecondOrderReport:
@@ -424,6 +429,7 @@ class SecondOrderReport:
             )
         return seeds
 
+
 @dataclass
 class _SymbolSpan:
     name: str
@@ -431,6 +437,7 @@ class _SymbolSpan:
     line_start: int
     line_end: int
     decorators: str = ""
+
 
 @dataclass
 class _RawWrite:
@@ -447,6 +454,7 @@ class _RawWrite:
     explicit_internal: bool = False
     has_route_annot: bool = False
 
+
 @dataclass
 class _MyBatisStmt:
     kind: str  # insert | update | select | delete
@@ -459,12 +467,14 @@ class _MyBatisStmt:
     has_interp: bool
     snippet: str
 
+
 @dataclass
 class _RepoModelIndex:
     model_to_table: dict[str, str] = field(default_factory=dict)
     table_columns: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     mybatis_stmts: dict[tuple[str, str], _MyBatisStmt] = field(default_factory=dict)
     mybatis_by_id: dict[str, list[_MyBatisStmt]] = field(default_factory=lambda: defaultdict(list))
+
 
 @dataclass
 class _RouteIndex:
@@ -476,9 +486,11 @@ class _RouteIndex:
     )
     has_routes: bool = False
 
+
 def _camel_to_snake(name: str) -> str:
     s1 = cast(str, _so_attr("re", re).sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name))
     return cast(str, _so_attr("re", re).sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)).lower()
+
 
 def _short_symbol(symbol: str) -> str:
     cleaned = symbol.strip()
@@ -488,11 +500,13 @@ def _short_symbol(symbol: str) -> str:
         return cleaned.rsplit("::", 1)[-1]
     return cleaned
 
+
 def _clip_snippet(text: str) -> str:
     compact = cast(str, _so_attr("re", re).sub(r"\s+", " ", text).strip())
     if len(compact) <= _so_attr("_MAX_SNIPPET_CHARS", _MAX_SNIPPET_CHARS):
         return compact
     return compact[: _so_attr("_MAX_SNIPPET_CHARS", _MAX_SNIPPET_CHARS) - 3].rstrip() + "..."
+
 
 def _normalize_rel_path(raw: str | None) -> str:
     if not raw:
@@ -502,6 +516,7 @@ def _normalize_rel_path(raw: str | None) -> str:
         text = text[2:]
     return text.lstrip("/")
 
+
 def _normalize_table_name(raw: str | None) -> str:
     if not raw:
         return ""
@@ -509,9 +524,12 @@ def _normalize_table_name(raw: str | None) -> str:
     if "." in cleaned:
         cleaned = cleaned.rsplit(".", 1)[-1]
     cleaned = cleaned.strip().strip("`'\"[]").lower()
-    if cleaned in _so_attr("_SQL_NOISE_TABLES", _SQL_NOISE_TABLES) or not _so_attr("_TABLE_NAME_RE", _TABLE_NAME_RE).match(cleaned):
+    if cleaned in _so_attr("_SQL_NOISE_TABLES", _SQL_NOISE_TABLES) or not _so_attr(
+        "_TABLE_NAME_RE", _TABLE_NAME_RE
+    ).match(cleaned):
         return ""
     return cleaned
+
 
 def _normalize_column(raw: str | None) -> str:
     if not raw:
@@ -523,6 +541,7 @@ def _normalize_column(raw: str | None) -> str:
     if not cleaned or not _so_attr("re", re).match(r"^[A-Za-z_][A-Za-z0-9_]*$", cleaned):
         return ""
     return _so_attr("_camel_to_snake", _camel_to_snake)(cleaned)
+
 
 def _split_top_level_args(arg_text: str) -> list[str]:
     args: list[str] = []
@@ -564,6 +583,7 @@ def _split_top_level_args(arg_text: str) -> list[str]:
         args.append(tail)
     return args
 
+
 def _redis_key_and_field_args(expr: str) -> tuple[str, str]:
     parts = _so_attr("_split_top_level_args", _split_top_level_args)(expr)
     if not parts:
@@ -572,6 +592,7 @@ def _redis_key_and_field_args(expr: str) -> tuple[str, str]:
     key_arg = parts[idx] if idx < len(parts) else ""
     field_arg = parts[idx + 1] if idx + 1 < len(parts) else ""
     return key_arg, field_arg
+
 
 def _normalize_redis_key(expr: str, constants: dict[str, str]) -> str:
     first_arg, _ = _so_attr("_redis_key_and_field_args", _redis_key_and_field_args)(expr)
@@ -596,6 +617,7 @@ def _normalize_redis_key(expr: str, constants: dict[str, str]) -> str:
     if len(raw) < 2 or raw in {"key", "id", "val", "value", "data", "tmp"}:
         return ""
     return raw[:64]
+
 
 def _normalize_file_target(expr: str, constants: dict[str, str]) -> str:
     # Handle join helpers (os.path.join, path.join, filepath.Join, Paths.get, new File)
@@ -629,6 +651,7 @@ def _normalize_file_target(expr: str, constants: dict[str, str]) -> str:
         parts = parts[-2:]
     return "/".join(parts)[:80]
 
+
 def _extract_static_prefix(expr: str, constants: dict[str, str]) -> str:
     stripped = expr.strip()
     if stripped.startswith(("fmt.Sprintf(", "sprintf(", "String.format(")):
@@ -647,6 +670,7 @@ def _extract_static_prefix(expr: str, constants: dict[str, str]) -> str:
     if nested:
         return cast(str, nested.group(1))
     return ""
+
 
 def _split_first_arg(arg_text: str) -> str:
     depth = 0
@@ -682,6 +706,7 @@ def _split_first_arg(arg_text: str) -> str:
         else:
             buf.append(ch)
     return "".join(buf)
+
 
 def _iter_safe_files(repo_root: Path) -> tuple[list[tuple[str, str]], list[str]]:
     """Safely enumerate repository source files with strict symlink containment."""
@@ -748,7 +773,9 @@ def _iter_safe_files(repo_root: Path) -> tuple[list[tuple[str, str]], list[str]]
     if skipped_symlinks:
         notes.append(f"Skipped {skipped_symlinks} symlink or out-of-root path(s).")
     if skipped_large:
-        notes.append(f"Skipped {skipped_large} file(s) exceeding {_so_attr('_MAX_FILE_BYTES', _MAX_FILE_BYTES)} bytes.")
+        notes.append(
+            f"Skipped {skipped_large} file(s) exceeding {_so_attr('_MAX_FILE_BYTES', _MAX_FILE_BYTES)} bytes."
+        )
     if capped:
         notes.append(f"File scan capped at {_so_attr('_MAX_SCAN_FILES', _MAX_SCAN_FILES)} files.")
     return files, notes

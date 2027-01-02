@@ -324,6 +324,8 @@ def _check_probe_survival(
                     and "passwd" in norm_var.lower()
                 ):
                     return True, f"joined traversal escaped base directory ({probe.technique})"
+            if norm_var.startswith("//") or re_mod.match(r"^[a-zA-Z]:[/\\]", var):
+                return True, f"absolute drive or UNC path survived ({probe.technique})"
         return False, ""
 
     if sink_kind == "sql_injection":
@@ -429,6 +431,75 @@ def _check_probe_survival(
         for var in variants:
             if any(tok in var for tok in ("{{", "{%", "${", "#{", "<%", "__class__", "__mro__")):
                 return True, f"template expression token survived ({probe.technique})"
+        return False, ""
+
+    variants = [
+        output,
+        unquote_fn(output),
+        unquote_fn(unquote_fn(output)),
+        unicodedata_mod.normalize("NFKC", output),
+    ]
+    if sink_kind == "crlf":
+        for var in variants:
+            if any(ch in var for ch in ("\r", "\n", "\u2028", "\u2029")):
+                return True, f"line-break or Unicode separator survived ({probe.technique})"
+        return False, ""
+
+    if sink_kind == "ldapi":
+        for var in variants:
+            if "\x00" in var or any(ch in var for ch in ("*", "(", ")")):
+                return True, f"LDAP filter metacharacter survived ({probe.technique})"
+        if (
+            probe.technique == "ldap_hex_escaped_wildcard"
+            and "\\2a" in output.lower()
+            and "\\5c" not in output.lower()
+        ):
+            return True, "unescaped LDAP hex wildcard survived"
+        return False, ""
+
+    if sink_kind == "nosqli":
+        nosql_toks = (
+            "$where",
+            "$ne",
+            "$gt",
+            "$regex",
+            "$exists",
+            "$or",
+            "$expr",
+            "[$ne]",
+            "__proto__",
+            "constructor",
+        )
+        for var in variants:
+            if any(tok in var.lower() for tok in nosql_toks):
+                return True, f"NoSQL operator or prototype key survived ({probe.technique})"
+        return False, ""
+
+    if sink_kind == "xxe":
+        if "\x00" in output:
+            return True, f"null-interleaved XML probe survived ({probe.technique})"
+        for var in variants:
+            low = var.replace("\x00", "").lower()
+            if "<!doctype" in low or "<!entity" in low or "<xi:include" in low:
+                return True, f"XML entity or DOCTYPE directive survived ({probe.technique})"
+        return False, ""
+
+    if sink_kind == "deserialization":
+        deser_toks = (
+            "rO0AB",
+            "aced0005",
+            '"@type"',
+            '"$type"',
+            "!!python/",
+            "!ruby/",
+            "phar://",
+            "AAEAAAD",
+            "\x04\x08",
+            "cbuiltins\n",
+            'O:8:"stdClass"',
+        )
+        if any(tok in output for tok in deser_toks):
+            return True, f"deserialization magic marker or type tag survived ({probe.technique})"
         return False, ""
 
     return False, ""

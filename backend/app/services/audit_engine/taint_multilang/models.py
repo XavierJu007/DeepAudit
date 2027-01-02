@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from tree_sitter import Node
 from tree_sitter_language_pack import SupportedLanguage
 
 _LANG_MAP: dict[str, SupportedLanguage] = {
@@ -80,6 +81,48 @@ _PATH_CHECK_RE = re.compile(
 
 _BOUNDS_CHECK_RE = re.compile(r"(?:sizeof\s*\(|MAX_[A-Z0-9_]+|BUF_[A-Z0-9_]+|\bBUFSIZ\b)")
 _UNBOUNDED_SCANF_RE = re.compile(r"(?<!\d)%s")
+_STR_LIT_STRIP_RE = re.compile(r"""'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*"|`[^`]*`""")
+_NEG_NULL_RE = re.compile(
+    r"\bis\s+(?:None|False)\b|(?<![!=])===?\s*(?:None|null|undefined|nil|false|False|-1)\b"
+    r"|\.indexOf\([^()]*\)\s*<\s*0\b|\bnot\s+in\b"
+)
+_POS_NEQ_RE = re.compile(r"!==?\s*(?:None|null|undefined|nil|false|False|-1)\b")
+
+
+def _is_neg_guard(text: str) -> bool:
+    cleaned = _STR_LIT_STRIP_RE.sub('""', text)
+    return bool(
+        _NEG_NULL_RE.search(cleaned) or ("!=" in cleaned and not _POS_NEQ_RE.search(cleaned))
+    )
+
+
+def _c_bounds_is_neg(node: Node | None, cond_text: str) -> bool | None:
+    if node is not None and node.type == "binary_expression":
+        op_node = node.child_by_field_name("operator")
+        ln = node.child_by_field_name("left")
+        rn = node.child_by_field_name("right")
+        op = (
+            op_node.text.decode("utf-8", errors="replace").strip()
+            if op_node is not None and op_node.text is not None
+            else ""
+        )
+        if op in {"<", "<=", ">", ">="} and ln is not None and rn is not None:
+            ltxt = ln.text.decode("utf-8", errors="replace") if ln.text else ""
+            rtxt = rn.text.decode("utf-8", errors="replace") if rn.text else ""
+            l_bnd = bool(_BOUNDS_CHECK_RE.search(ltxt))
+            r_bnd = bool(_BOUNDS_CHECK_RE.search(rtxt))
+            if l_bnd and not r_bnd:
+                return op in {"<", "<="}
+            return op in {">", ">="}
+    m = re.search(r"(<=?|>=?)", cond_text)
+    if not m:
+        return None
+    op = m.group(1)
+    bnd_m = _BOUNDS_CHECK_RE.search(cond_text)
+    if bnd_m and bnd_m.end() <= m.start():
+        return op in {"<", "<="}
+    return op in {">", ">="}
+
 
 _FUNC_NODE_TYPES = frozenset(
     {

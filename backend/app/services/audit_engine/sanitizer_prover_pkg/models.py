@@ -129,5 +129,5 @@ def _is_python_candidate(snippet: str, lang: str | None) -> bool:
     try:
         ast_mod.parse(snippet)
         return True
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return False

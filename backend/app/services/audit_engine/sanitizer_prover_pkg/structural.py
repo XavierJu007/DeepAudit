@@ -180,6 +180,14 @@ _STRUCT_PATH_ENCODED_LITERAL_RE = re.compile(
     r"""(?:\.includes|contains)\s*\(\s*["']%(?:2e|2f|5c)["']\))"""
 )
 _STRUCT_PATH_UNDECODED_NORM_RE = re.compile(r"""\bos\.path\.(?:abspath|normpath)\s*\(""")
+_STRUCT_PATH_TRAILING_CONTAINMENT_RE = re.compile(
+    r"""(?:\.(?:startswith|startsWith|starts_with)\s*\(\s*"""
+    r"""(?:[^)\n,]{0,40}\+\s*(?:os\.sep|os\.path\.sep|path\.sep|filepath\.Separator|File\.separator|["'][\\/]["'])"""
+    r"""|(?!["'](?:\.\.)?[/\\]+["'])(?:"[^"\n]{1,120}(?:/|\\\\)"|'[^'\n]{1,120}(?:/|\\\\)'))\s*\)|"""
+    r"""\bstrings\.HasPrefix\s*\([^,\n]{1,64},\s*"""
+    r"""(?:[^)\n]{0,40}\+\s*(?:filepath\.Separator|os\.PathSeparator|["'][\\/]["'])"""
+    r"""|(?!["'](?:\.\.)?[/\\]+["'])(?:"[^"\n]{1,120}(?:/|\\\\)"|'[^'\n]{1,120}(?:/|\\\\)'))\s*\))"""
+)
 
 
 def _structural_findings(snippet: str, sink_kind: str, lang: str | None) -> list[dict[str, str]]:
@@ -207,6 +215,18 @@ def _structural_findings(snippet: str, sink_kind: str, lang: str | None) -> list
             )
         has_path_canon = bool(
             _sbp_attr("_STRUCT_PATH_CANON_STRONG_RE", _STRUCT_PATH_CANON_STRONG_RE).search(snippet)
+        ) or (
+            bool(
+                _sbp_attr("_STRUCT_PATH_UNDECODED_NORM_RE", _STRUCT_PATH_UNDECODED_NORM_RE).search(
+                    snippet
+                )
+            )
+            and bool(
+                _sbp_attr(
+                    "_STRUCT_PATH_TRAILING_CONTAINMENT_RE",
+                    _STRUCT_PATH_TRAILING_CONTAINMENT_RE,
+                ).search(snippet)
+            )
         )
         if not has_path_canon:
             if (

@@ -26,6 +26,7 @@ from ...taint_flow_multilang import (
     _node_text,
     _normalize_var_key,
 )
+from ...taint_multilang.models import _c_bounds_is_neg, _is_neg_guard
 from ..models import (
     _ALLOWLIST_COND_RE,
     _EXTRA_CSHARP_SINKS,
@@ -60,7 +61,9 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
         if base_val.is_empty():
             return
         severity = _SEVERITY_BY_SINK.get(sink_kind, "high")
-        snippet = _ex_attr("_line_snippet", _line_snippet)(self.file_lines, abs_line, self.repo_root)
+        snippet = _ex_attr("_line_snippet", _line_snippet)(
+            self.file_lines, abs_line, self.repo_root
+        )
         active_closures = self._active_closures()
         san_applies_fn = _ex_attr("_sanitizer_applies_to_sink", _sanitizer_applies_to_sink)
 
@@ -204,7 +207,11 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
                 return "path_normalize"
         if self.lang == "python" and bare in {"quote", "split"} and "shlex" in callee:
             return f"shlex.{bare}"
-        if self.lang == "python" and bare == "escape" and ("html" in callee or "markupsafe" in callee):
+        if (
+            self.lang == "python"
+            and bare == "escape"
+            and ("html" in callee or "markupsafe" in callee)
+        ):
             return "html_escape"
         if self.lang == "go" and bare == "Clean" and "filepath" in callee:
             return "filepath.Clean"
@@ -213,7 +220,11 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
         if self.lang == "csharp":
             if bare == "GetFileName" and "path" in callee.lower():
                 return "Path.GetFileName"
-            if bare == "Encode" and receiver is not None and "htmlencoder" in _node_text(receiver).lower():
+            if (
+                bare == "Encode"
+                and receiver is not None
+                and "htmlencoder" in _node_text(receiver).lower()
+            ):
                 return "HtmlEncoder"
             if bare == "HtmlEncode" and "HttpUtility" in callee:
                 return "HttpUtility.HtmlEncode"
@@ -229,27 +240,102 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
         if block is None:
             return False
         stack = [block]
-        while stack:
+        steps = 0
+        while stack and steps < 4096:
+            steps += 1
             cur = stack.pop()
             if cur.type in _EARLY_EXIT_TYPES:
                 return True
             if cur.type == "call_expression":
-                if re.search(r"\b(?:abort|exit|panic!|Err)\s*\(", _node_text(cur)):
+                if re.search(r"\b(?:abort|exit|panic!|Err)\s*\(", _node_text(cur)[:256]):
                     return True
             if cur.type not in _IF_NODE_TYPES:
                 stack.extend(cur.named_children)
         return False
 
     def _is_negative_guard(self, cond_text: str) -> bool:
-        norm = cond_text.strip()
-        while norm.startswith("(") and norm.endswith(")"):
-            norm = norm[1:-1].strip()
-        return bool(
-            re.search(
-                r"(?:^\s*(?:not\b|!)|\bnot\s+in\b|!=|>=|>|==\s*(?:NULL|null|None))",
-                norm,
-            )
+        return _is_neg_guard(cond_text)
+
+    def _analyze_atomic_guard_node(
+        self, node: Node
+    ) -> tuple[
+        list[tuple[set[str], list[str]]],
+        list[tuple[set[str], list[str]]],
+        list[tuple[set[str], list[str]]],
+        list[tuple[set[str], list[str]]],
+    ]:
+        if node.end_byte - node.start_byte > 4096:
+            return [], [], [], []
+        cond_text = _node_text(node)
+        strong_labels, weak_labels, checked_vars = self._check_guard_condition(cond_text, node)
+        if not checked_vars:
+            return [], [], [], []
+        if self.lang in {"c", "cpp"} and _BOUNDS_CHECK_RE.search(cond_text):
+            c_neg = _c_bounds_is_neg(node, cond_text)
+            is_neg = c_neg if c_neg is not None else self._is_negative_guard(cond_text)
+        else:
+            is_neg = self._is_negative_guard(cond_text)
+        pos_s = [(checked_vars, strong_labels)] if (strong_labels and not is_neg) else []
+        neg_s = [(checked_vars, strong_labels)] if (strong_labels and is_neg) else []
+        pos_w = [(checked_vars, weak_labels)] if (weak_labels and not is_neg) else []
+        neg_w = [(checked_vars, weak_labels)] if (weak_labels and is_neg) else []
+        return pos_s, neg_s, pos_w, neg_w
+
+    def _analyze_guard_expr(
+        self, cond_node: Node | None, depth: int = 0
+    ) -> tuple[
+        list[tuple[set[str], list[str]]],
+        list[tuple[set[str], list[str]]],
+        list[tuple[set[str], list[str]]],
+        list[tuple[set[str], list[str]]],
+    ]:
+        if cond_node is None or depth >= 64:
+            return [], [], [], []
+        nt = cond_node.type
+        if nt in {"parenthesized_expression", "condition_clause"} and cond_node.named_children:
+            return self._analyze_guard_expr(cond_node.named_children[0], depth + 1)
+        is_unary_bang = (
+            nt in {"unary_expression", "prefix_unary_expression", "unary", "unary_op_expression"}
+            and bool(cond_node.children)
+            and _node_text(cond_node.children[0]).strip() in {"!", "not"}
         )
+        if nt == "not_operator" or is_unary_bang:
+            arg = (
+                cond_node.child_by_field_name("argument")
+                or cond_node.child_by_field_name("operand")
+                or (cond_node.named_children[0] if cond_node.named_children else None)
+            )
+            if arg is not None:
+                ps, ns, pw, nw = self._analyze_guard_expr(arg, depth + 1)
+                return ns, ps, nw, pw
+        if nt in {"boolean_operator", "binary_expression", "logical_expression", "binary"}:
+            op_node = cond_node.child_by_field_name("operator")
+            op = _node_text(op_node).strip() if op_node is not None else ""
+            if op in {"and", "&&", "or", "||"}:
+                ln = cond_node.child_by_field_name("left")
+                rn = cond_node.child_by_field_name("right")
+                if ln is not None and rn is not None:
+                    lps, lns, lpw, lnw = self._analyze_guard_expr(ln, depth + 1)
+                    rps, rns, rpw, rnw = self._analyze_guard_expr(rn, depth + 1)
+                    if op in {"and", "&&"}:
+                        return lps + rps, [], lpw + rpw, []
+                    same_ps = (
+                        lps
+                        and rps
+                        and {v for vs, _ in lps for v in vs} == {v for vs, _ in rps for v in vs}
+                    )
+                    return (lps + rps if same_ps else []), lns + rns, [], lnw + rnw
+        return self._analyze_atomic_guard_node(cond_node)
+
+    def _apply_guard_pairs(
+        self,
+        strong_pairs: list[tuple[set[str], list[str]]],
+        weak_pairs: list[tuple[set[str], list[str]]],
+    ) -> None:
+        for var_names, labels in strong_pairs:
+            self._apply_guard_to_vars(var_names, labels, [])
+        for var_names, wlabels in weak_pairs:
+            self._apply_guard_to_vars(var_names, [], wlabels)
 
     def _check_guard_condition(
         self, cond_text: str, cond_node: Node | None
@@ -272,16 +358,25 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
                 strong_labels.append("allowlist")
             if self.lang == "python" and re.search(r"\bisinstance\s*\(", cond_text):
                 strong_labels.append("isinstance")
-            if self.lang in {"c", "cpp"} and _BOUNDS_CHECK_RE.search(cond_text) and re.search(r"[<>]=?", cond_text):
+            if (
+                self.lang in {"c", "cpp"}
+                and _BOUNDS_CHECK_RE.search(cond_text)
+                and re.search(r"[<>]=?", cond_text)
+            ):
                 strong_labels.append("bounds_check")
             if self.lang == "csharp" and _CS_TRYPARSE_RE.search(cond_text):
-                strong_labels.append("Guid.TryParse" if "Guid.TryParse" in cond_text else "int.TryParse")
+                strong_labels.append(
+                    "Guid.TryParse" if "Guid.TryParse" in cond_text else "int.TryParse"
+                )
             if self.lang == "rust":
                 if "starts_with(" in cond_text and (
                     ".canonicalize(" in cond_text
                     or (
                         cond_node is not None
-                        and any(v in self.rust_canonicalized_vars for v in self._iter_identifiers(cond_node))
+                        and any(
+                            v in self.rust_canonicalized_vars
+                            for v in self._iter_identifiers(cond_node)
+                        )
                     )
                 ):
                     strong_labels.append("canonicalize")
@@ -306,8 +401,8 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
                 nxt = cur.with_strong(label)
                 for extra in strong_labels[1:]:
                     self._add_guard(extra)
-                    for p in nxt.san:
-                        nxt.san[p].add(extra)
+                    for label_set in nxt.san_fields.values():
+                        label_set.add(extra)
                 self._assign(v, nxt)
             elif weak_labels:
                 nxt = cur
@@ -411,7 +506,10 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
                 if any(tok in _node_text(receiver).lower() for tok in ("context", "jndi", "ctx")):
                     spec = ("jndi", (0,))
             elif spec is None and bare == "evaluate" and receiver is not None:
-                if any(tok in _node_text(receiver).lower() for tok in ("groovy", "engine", "velocity", "mvel", "spel", "shell")):
+                if any(
+                    tok in _node_text(receiver).lower()
+                    for tok in ("groovy", "engine", "velocity", "mvel", "spel", "shell")
+                ):
                     spec = ("code_eval", (0,))
             elif spec is None and bare == "eval" and receiver is not None:
                 if any(tok in _node_text(receiver).lower() for tok in ("engine", "mvel", "script")):
@@ -426,11 +524,19 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
         elif self.lang == "php":
             spec = _PHP_SINKS.get(callee) or _PHP_SINKS.get(bare)
         elif self.lang == "csharp":
-            spec = _CSHARP_SINKS.get(callee) or _EXTRA_CSHARP_SINKS.get(callee) or _CSHARP_SINKS.get(bare)
+            spec = (
+                _CSHARP_SINKS.get(callee)
+                or _EXTRA_CSHARP_SINKS.get(callee)
+                or _CSHARP_SINKS.get(bare)
+            )
             if spec is not None and bare == "GetAsync" and receiver is not None:
                 recv_key = _normalize_var_key(receiver, self.lang)
                 recv_low = _node_text(receiver).lower()
-                if not ((recv_key and recv_key in self.http_client_vars) or "http" in recv_low or "client" in recv_low):
+                if not (
+                    (recv_key and recv_key in self.http_client_vars)
+                    or "http" in recv_low
+                    or "client" in recv_low
+                ):
                     spec = None
         elif self.lang == "rust":
             spec = _RUST_SINKS.get(callee)
@@ -439,6 +545,11 @@ class _GuardsAndRecordsBase(_FlowWalkerState):
             elif spec is None and bare == "get" and receiver is not None:
                 recv_key = _normalize_var_key(receiver, "rust")
                 recv_low = _node_text(receiver).lower()
-                if (recv_key and recv_key in self.http_client_vars) or "reqwest" in recv_low or "http_client" in recv_low or recv_low == "client":
+                if (
+                    (recv_key and recv_key in self.http_client_vars)
+                    or "reqwest" in recv_low
+                    or "http_client" in recv_low
+                    or recv_low == "client"
+                ):
                     spec = ("ssrf", (0,))
         return spec

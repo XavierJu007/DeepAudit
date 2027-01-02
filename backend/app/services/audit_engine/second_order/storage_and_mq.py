@@ -615,15 +615,39 @@ def _extract_balanced_call_body(text: str, open_paren_idx: int, max_chars: int =
 
 
 def _extract_csharp_spans(text: str) -> list[_SymbolSpan]:
+    import heapq
+
     lines = text.splitlines()
     spans: list[_SymbolSpan] = []
     class_name: str | None = None
     cm = _CS_CLASS_DECL_RE.search(text)
     if cm:
         class_name = cm.group(1)
+    sym_cls = _so_attr("_SymbolSpan", _SymbolSpan)
+    op_cl = [(ln.count("{"), ln.count("}")) for ln in lines]
+    pref = [0]
+    for op, cl in op_cl:
+        pref.append(pref[-1] + op - cl)
+    # Track unclosed methods on a max-heap by -target_pref so inner closes before outer in O(N log N).
+    open_heap: list[tuple[int, int]] = []
+    close_at_k: dict[int, list[int]] = {}
     pending_decos: list[str] = []
     i = 0
-    while i < len(lines):
+    n_lines = len(lines)
+    while i < n_lines:
+        cur_after = pref[i + 1]
+        while open_heap and -open_heap[0][0] >= cur_after:
+            _, s_idx = heapq.heappop(open_heap)
+            sp = spans[s_idx]
+            spans[s_idx] = sym_cls(
+                name=sp.name,
+                short_name=sp.short_name,
+                line_start=sp.line_start,
+                line_end=i + 1,
+                decorators=sp.decorators,
+            )
+        for s_idx in close_at_k.pop(i, ()):
+            heapq.heappush(open_heap, (-pref[i], s_idx))
         stripped = lines[i].strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             pending_decos.append(stripped)
@@ -635,23 +659,24 @@ def _extract_csharp_spans(text: str) -> list[_SymbolSpan]:
             if fn and fn not in _CS_RESERVED_NAMES and not stripped.endswith(";"):
                 full_name = f"{class_name}.{fn}" if class_name else fn
                 start = i + 1
-                depth = 0
-                seen_open = False
-                end = min(len(lines), start + 120)
-                for j in range(i, len(lines)):
-                    op = lines[j].count("{")
-                    cl = lines[j].count("}")
-                    if op > 0:
-                        seen_open = True
-                    depth += op - cl
-                    if seen_open and depth <= 0:
-                        end = j + 1
+                end = min(n_lines, start + 120)
+                first_open = -1
+                limit = min(n_lines, i + 7)
+                for k in range(i, limit):
+                    if op_cl[k][0] > 0:
+                        first_open = k
                         break
-                    if not seen_open and j - i > 6:
-                        end = j + 1
+                    if k - i > 6:
+                        end = k + 1
                         break
+                else:
+                    if limit > i and limit == n_lines and first_open == -1:
+                        end = min(n_lines, start + 120)
+                sp_idx = len(spans)
+                if first_open >= 0 and pref[first_open + 1] <= pref[i]:
+                    end = first_open + 1
                 spans.append(
-                    _so_attr("_SymbolSpan", _SymbolSpan)(
+                    sym_cls(
                         name=full_name,
                         short_name=fn,
                         line_start=start,
@@ -659,6 +684,11 @@ def _extract_csharp_spans(text: str) -> list[_SymbolSpan]:
                         decorators="\n".join(pending_decos),
                     )
                 )
+                if first_open >= 0 and pref[first_open + 1] > pref[i]:
+                    if first_open == i:
+                        heapq.heappush(open_heap, (-pref[i], sp_idx))
+                    else:
+                        close_at_k.setdefault(first_open, []).append(sp_idx)
                 pending_decos = []
                 i += 1
                 continue
@@ -671,8 +701,9 @@ def _extract_csharp_spans(text: str) -> list[_SymbolSpan]:
 def _extract_ruby_spans(text: str) -> list[_SymbolSpan]:
     lines = text.splitlines()
     spans: list[_SymbolSpan] = []
-    scope_stack: list[tuple[str, str, int]] = []  # (kind, name, depth_at_open)
+    scope_stack: list[tuple[str, str, int]] = []  # (kind, name_or_idx, depth_at_open)
     depth = 0
+    sym_cls = _so_attr("_SymbolSpan", _SymbolSpan)
 
     for idx, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
@@ -680,7 +711,17 @@ def _extract_ruby_spans(text: str) -> list[_SymbolSpan]:
             continue
         if _RB_END_RE.match(stripped):
             while scope_stack and scope_stack[-1][2] >= depth:
-                scope_stack.pop()
+                kind, val, _ = scope_stack.pop()
+                if kind == "def":
+                    sp_idx = int(val)
+                    sp = spans[sp_idx]
+                    spans[sp_idx] = sym_cls(
+                        name=sp.name,
+                        short_name=sp.short_name,
+                        line_start=sp.line_start,
+                        line_end=idx,
+                        decorators=sp.decorators,
+                    )
             depth = max(0, depth - 1)
             continue
         mod_m = _RB_MODULE_RE.match(stripped)
@@ -701,7 +742,7 @@ def _extract_ruby_spans(text: str) -> list[_SymbolSpan]:
             qual_cls = "::".join(scope_parts)
             full_name = f"{qual_cls}.{fn}" if qual_cls else fn
             spans.append(
-                _so_attr("_SymbolSpan", _SymbolSpan)(
+                sym_cls(
                     name=full_name,
                     short_name=fn,
                     line_start=idx,
@@ -713,35 +754,7 @@ def _extract_ruby_spans(text: str) -> list[_SymbolSpan]:
         if _RB_BLOCK_OPEN_RE.match(stripped) or _RB_DO_OPEN_RE.search(stripped):
             depth += 1
 
-    # Second pass: compute exact end lines for each def span.
-    fixed: list[_SymbolSpan] = []
-    for sp in spans:
-        block_depth = 0
-        end = sp.line_end
-        for j in range(sp.line_start - 1, len(lines)):
-            st = lines[j].strip()
-            if not st or st.startswith("#"):
-                continue
-            if j == sp.line_start - 1:
-                block_depth = 1
-                continue
-            if _RB_END_RE.match(st):
-                block_depth -= 1
-                if block_depth <= 0:
-                    end = j + 1
-                    break
-            elif _RB_BLOCK_OPEN_RE.match(st) or _RB_DO_OPEN_RE.search(st):
-                block_depth += 1
-        fixed.append(
-            _so_attr("_SymbolSpan", _SymbolSpan)(
-                name=sp.name,
-                short_name=sp.short_name,
-                line_start=sp.line_start,
-                line_end=end,
-                decorators=sp.decorators,
-            )
-        )
-    return fixed
+    return spans
 
 
 def _spans_for_file(rel: str, text: str) -> list[_SymbolSpan]:

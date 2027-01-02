@@ -46,11 +46,6 @@ _UNWRAP_METHODS = _fs("as_str as_ref to_string trim strip")
 _ID_TYPES = _fs("identifier simple_identifier variable_name shorthand_property_identifier_pattern")
 _ALLOWLIST_RE = re.compile(r"\b(?:ALLOWED|ALLOWLIST|WHITELIST|VALID_)\w*\b", re.I)
 _DENYLIST_RE = re.compile(r"\b(?:BLOCKED|DENY|BLACKLIST|DISALLOW)\w*\b", re.I)
-_NEG_NULL_RE = re.compile(
-    r"\bis\s+(?:None|False)\b|(?<![!=])===?\s*(?:None|null|undefined|nil|false|False|-1)\b"
-    r"|\.indexOf\([^()]*\)\s*<\s*0\b|\bnot\s+in\b"
-)
-_POS_NEQ_RE = re.compile(r"!==?\s*(?:None|null|undefined|nil|false|False|-1)\b")
 _NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _Guards = tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]
 _Snap = tuple[dict[str, set[str]], set[str]]
@@ -102,7 +97,7 @@ def _canon_path(node: Node | None, lang: str) -> str | None:
 
 
 def _is_neg_guard(text: str) -> bool:
-    return bool(_NEG_NULL_RE.search(text) or ("!=" in text and not _POS_NEQ_RE.search(text)))
+    return _m._is_neg_guard(text)
 
 
 def _is_safe_py_type(node: Node | None, depth: int = 0) -> bool:
@@ -619,8 +614,8 @@ class _TaintAnalyzerBase:
             if (cg := self._check_call_guard(node))[0]:
                 return cg
         if self.lang in {"c", "cpp"} and _m._BOUNDS_CHECK_RE.search(cond_text):
-            if re.search(r"[<>]=?", cond_text):
-                return self._var_guards("bounds_check", node, bool(re.search(r">=?", cond_text)))
+            if (bneg := _m._c_bounds_is_neg(node, cond_text)) is not None:
+                return self._var_guards("bounds_check", node, bneg)
         if self.lang == "csharp" and _st._CS_TRYPARSE_RE.search(cond_text):
             lbl = "Guid.TryParse" if "Guid.TryParse" in cond_text else "int.TryParse"
             return self._var_guards(lbl, node, False)
@@ -650,7 +645,7 @@ class _TaintAnalyzerBase:
         jn = jn and ".startsWith(" in ct
         if sem.classification == "weak_bypassable":
             if jn and sem.matched_pattern == "prefix_check_no_trailing_sep":
-                return self._var_guards("realpath/commonpath", node, "!=" in ct)
+                return self._var_guards("realpath/commonpath", node, _is_neg_guard(ct))
             self._record_bypassable_guard(ln_no, sem, ct)
             return [], [], []
         if _m._PATH_CHECK_RE.search(ct):
@@ -658,11 +653,11 @@ class _TaintAnalyzerBase:
             if peval.classification == "weak_bypassable" and not jn:
                 self._record_bypassable_guard(ln_no, peval, ct)
                 return [], [], []
-            return self._var_guards("realpath/commonpath", node, "!=" in ct)
+            return self._var_guards("realpath/commonpath", node, _is_neg_guard(ct))
         if sem.classification == "strong":
             pat = sem.matched_pattern
             if pat in {"commonpath/is_relative_to", "basename"}:
-                return self._var_guards("realpath/commonpath", node, "!=" in ct)
+                return self._var_guards("realpath/commonpath", node, _is_neg_guard(ct))
             if pat in _ALLOW_PATS:
                 return self._var_guards("allowlist", node, _is_neg_guard(ct))
             if pat == "constant_time_compare":

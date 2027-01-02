@@ -105,6 +105,8 @@ class _FlowWalkerState:
         self._active_closure_stack: list[dict[str, Any]] = []
         self._closure_return_stack: list[_FlowValue] = []
         self._visited_closure_nodes: set[int] = set()
+        self._eval_depth: int = 0
+        self._stmt_depth: int = 0
 
         self._targets_by_name: dict[str, list[_EdgeTarget]] = defaultdict(list)
         for t in out_targets:
@@ -271,7 +273,11 @@ class _FlowWalkerState:
     def _eval_arg_entries(self, arg: Node) -> list[tuple[str, _FlowValue, frozenset[str]]]:
         """Return ``[(dst_field, flow_value, excluded_fields)]`` for a call argument."""
         ap = canonicalize_access_path(arg, self.lang)
-        if ap and "." not in ap and arg.type in {"identifier", "simple_identifier", "variable_name"}:
+        if (
+            ap
+            and "." not in ap
+            and arg.type in {"identifier", "simple_identifier", "variable_name"}
+        ):
             excluded = self._collect_excluded_fields(ap)
             if ap in self.env:
                 return [("", self.env[ap].copy(), excluded)]
@@ -311,13 +317,29 @@ class _FlowWalkerState:
     def _clone_env(self) -> dict[str, _FlowValue]:
         return {k: v.copy() for k, v in self.env.items()}
 
+    def _merge_envs(
+        self,
+        a_env: dict[str, _FlowValue],
+        a_clean: set[str],
+        b_env: dict[str, _FlowValue],
+        b_clean: set[str],
+    ) -> None:
+        merged = {
+            k: a_env.get(k, _FlowValue()).merge(b_env.get(k, _FlowValue()))
+            for k in a_env.keys() | b_env.keys()
+        }
+        self.env = {k: v for k, v in merged.items() if not v.is_empty()}
+        self.clean_fields = a_clean & b_clean
+
     def _active_closures(self) -> tuple[dict[str, Any], ...]:
         return tuple(dict(h) for h in self._active_closure_stack)
 
     def _iter_identifiers(self, node: Node) -> list[str]:
         out: list[str] = []
         stack = [node]
-        while stack:
+        steps = 0
+        while stack and steps < 4096:
+            steps += 1
             cur = stack.pop()
             if cur.type in _COMMENT_TYPES:
                 continue

@@ -40,14 +40,14 @@ _SECRET_KEYS_PAT = (
 )
 _SECRET_VAL_RE = _C(
     rf"(?:(?:{_SECRET_KEYS_PAT})\s*=\s*[^\s;,'\"?$:{{}}]+"
-    r"|://[^:@/\s]+:[^@/\s]+@|\bbearer\s+[A-Za-z0-9._~+/=-]{8,})",
+    r"|://[^:@/\s]*:[^@/\s]+@|\bbearer\s+[A-Za-z0-9._~+/=-]{8,})",
     re.I,
 )
 _SNIP_KV_RE = _C(
     rf"\b({_SECRET_KEYS_PAT})\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s;,'\"?$:{{}}]+)",
     re.I,
 )
-_SNIP_URI_RE = _C(r"(://)[^:@/\s]+:[^@/\s]+@")
+_SNIP_URI_RE = _C(r"(://)[^:@/\s]*:[^@/\s]+@")
 _SNIP_BEARER_RE = _C(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
 _COMMA_RE = _C(r",(\s*[}\]])")
 _SNAKE_RE = _C(r"([a-z0-9])([A-Z])")
@@ -88,7 +88,7 @@ _ASPNET_BOOLS = frozenset(
     "requirehttpsmetadata validateissuer validateaudience validatelifetime validateissuersigningkey".split()
 )
 
-_GEM_RE = _C(r"""^\s*gem\s+['"]([A-Za-z0-9_.-]+)['"]""", re.M)
+_GEM_RE = _C(r"""^[ \t]*gem[ \t]+['"]([A-Za-z0-9_.-]+)['"]""", re.M)
 _RB_AUTH_RE = _C(r"\bbefore_action\s+:authenticate_[a-z_]+!")
 _RB_GEMS = (
     (_C(r"\b(?:devise_for|devise)\b"), "devise"),
@@ -129,7 +129,7 @@ _RS_TOKS = "axum:: actix_web:: rocket:: tower_http:: jsonwebtoken:: sqlx::".spli
 
 _NX_AO_CFG = "nextjs.server_actions.allowed_origins_configured"
 _NX_AO_VAL = "nextjs.server_actions.allowed_origins"
-_NEXT_USE_SRV_RE = _C(r"""^\s*['"]use server['"]\s*;?""", re.M)
+_NEXT_USE_SRV_RE = _C(r"""^[ \t]*['"]use server['"][ \t]*;?""", re.M)
 _NEXT_SA_RE = _C(r"\bserverActions\s*:\s*\{")
 _NEXT_AO_RE = _C(r"\ballowedOrigins\s*:\s*\[([^\]]{0,400})\]")
 _NEXT_APP_RE = _C(r"(?:^|/)app/.*/(?:page|layout|route|actions)\.(?:[tj]sx?|[mc]js)$")
@@ -309,13 +309,17 @@ def _parse_appsettings_json(text: str, rel: str, t: FrameworkTruthTable, fws: se
     if not isinstance(data, dict):
         return
     fws.add(_ASP)
-    norm_fn, cur = _ft_attr("_norm_key", _norm_key), 0
+    norm_fn, cur, cur_line = _ft_attr("_norm_key", _norm_key), 0, 1
     for full, val in _flatten_json(data):
         leaf = full.rsplit(".", 1)[-1]
         pos = cleaned.find(f'"{leaf}"', cur)
-        cur = pos + len(leaf) + 2 if pos >= 0 else cur
-        pos = cleaned.find(f'"{leaf}"') if pos < 0 else pos
-        ln, nf, ll = _ln(cleaned, pos) if pos >= 0 else 1, norm_fn(full), leaf.lower()
+        if pos >= 0:
+            cur_line += cleaned.count("\n", cur, pos)
+            cur, ln = pos + len(leaf) + 2, cur_line
+        else:
+            pos = cleaned.find(f'"{leaf}"')
+            ln = _ln(cleaned, pos) if pos >= 0 else 1
+        nf, ll = norm_fn(full), leaf.lower()
         if "connectionstrings" in nf or _is_sensitive(full, val):
             _e(t, rel, _ASP, full, val, ln, sc=True)
         elif ll == "allowedhosts":

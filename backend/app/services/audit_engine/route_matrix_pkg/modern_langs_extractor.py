@@ -135,21 +135,27 @@ def _extract_csharp(rel: str, text: str) -> list[_RawRoute]:
     stk: list[tuple[int, str, str, list[str], list[str]]] = []
     dep = 0
     for ln, (raw, code) in enumerate(zip(rl, mt.splitlines(), strict=True), 1):
-        lead = len(code) - len(code.lstrip())
-        s, ms = raw[lead:], code[lead:].rstrip()
-        while ms.startswith("[") and 0 <= (cl := ms.find("]")) < 512:
-            d, st0 = 0, 1
-            for j in range(1, cl + 1):
+        pos = len(code) - len(code.lstrip())
+        ms = code.rstrip()
+        while (
+            pos < len(ms)
+            and ms[pos] == "["
+            and 0 <= (cl := ms.find("]", pos, pos + 512)) - pos < 512
+        ):
+            d, st0 = 0, pos + 1
+            for j in range(pos + 1, cl + 1):
                 ch = ms[j] if j < cl else ","
                 d = max(0, d + (ch == "(") - (ch == ")"))
                 if ch == "," and d == 0:
-                    an, _, aa = s[st0:j].strip().partition("(")
+                    an, _, aa = raw[st0:j].strip().partition("(")
                     if an:
                         nm = an.strip().rsplit(".", 1)[-1].removesuffix("Attribute")
                         pend.append((nm, aa.rstrip(")"), ln))
                     st0 = j + 1
-            off = cl + 1 + len(ms[cl + 1 :]) - len(ms[cl + 1 :].lstrip())
-            s, ms = s[off:], ms[off:]
+            pos = cl + 1
+            while pos < len(ms) and ms[pos] in " \t":
+                pos += 1
+        ms = ms[pos:]
         cm = re.search(r"\bclass\s+(\w+)\b", ms)
         if cm and not ms[: cm.start()].rstrip().endswith(":"):
             base, cg, cp = "", list[str](), list[str]()
@@ -277,9 +283,11 @@ def _extract_rails_ctrl(text: str) -> dict[str, _RailsControllerInfo]:
                 if (cb := a or b) and (_RB_AUTH.search(cb) or _CG(cb)):
                     cc.before.append((cb, flt.get("only"), flt.get("except"), skip))
         elif cc and not ca and (dm := re.match(r"^\s*def\s+(\w+[!?=]?)", code)):
-            ca = dm.group(1)
-            cc.pub.add(ca) if _pub(lines, ln, ln, pc) else None
-            blks.append("a")
+            dn = dm.group(1)
+            cc.pub.add(dn) if _pub(lines, ln, ln, pc) else None
+            if not re.search(r"(?:;|\s)end$", code):
+                ca = dn
+                blks.append("a")
         else:
             if cc and ca:
                 acts = re.findall(r"\b(authorize!|authorize|policy_scope|require_admin)\b", code)
@@ -301,6 +309,7 @@ def _extract_rails_routes(rel: str, text: str) -> list[_RawRoute]:
     if PurePosixPath(rel).name != "routes.rb":
         return []
     routes, pc, lines = list[_RawRoute](), dict[int, bool](), text.splitlines()
+    # Stack frame: (kind, pref_no_ns, pref_with_ns, mod, last_res)
     stk: list[tuple[str, str, str, str, str]] = []
     for ln, raw in enumerate(lines, 1):
         if not (code := _rb_strip(raw).strip()):
@@ -308,29 +317,35 @@ def _extract_rails_routes(rel: str, text: str) -> list[_RawRoute]:
         if _RB_END.match(code):
             stk.pop() if stk else None
             continue
-        op, pref, mod = bool(_RB_DO.search(code)), "", ""
-        for idx, (_, ps, ms, _, ns) in enumerate(stk):
-            pref = _JP(pref, ps) if ps else pref
-            mc = idx + 1 < len(stk) and stk[idx + 1][0] in {"member", "collection"}
-            pref = _JP(pref, ns) if ns and not mc else pref
-            mod = f"{mod}/{ms}".strip("/") if ms else mod
-        pref = "" if pref == "/" else pref
-        lr = next((f[3] for f in reversed(stk) if f[3]), "")
+        op = bool(_RB_DO.search(code))
+        if stk:
+            _, _, p_ns, mod, lr = stk[-1]
+            pref = "" if p_ns == "/" else p_ns
+        else:
+            pref, mod, lr = "", "", ""
         pub = ["comment:public"] if _pub(lines, ln, ln, pc) else []
         if code in {"member do", "collection do"}:
-            stk.append((code.split()[0], ":id" if code.startswith("m") else "", "", lr, ""))
+            base_p = stk[-1][1] if stk else ""
+            ps = ":id" if code.startswith("m") else ""
+            np = _JP(base_p, ps) if ps else base_p
+            stk.append((code.split()[0], np, np, mod, lr))
             continue
         if not (rm := _RB_ROUTE.match(code)):
-            stk.append(("o", "", "", "", "")) if op or _RB_OPEN.match(code) else None
+            if op or _RB_OPEN.match(code):
+                stk.append(("o", pref, pref, mod, lr))
             continue
         v, rest = rm.group(1), rm.group(2)
         opts = {m.group(1): m.group(2) or m.group(3) for m in _RB_OPT.finditer(rest)}
         ld = re.match(r"""^\s*(?::(\w+)|["']([^"']+)["'])""", rest)
         lv = (ld.group(1) or ld.group(2)) if ld else ""
         if v == "namespace" and op and lv:
-            stk.append((v, lv, lv, "", ""))
+            np, nm = _JP(pref, lv), f"{mod}/{lv}".strip("/")
+            stk.append((v, np, np, nm, lr))
         elif v == "scope" and op:
-            stk.append((v, opts.get("path", lv), opts.get("module", ""), "", ""))
+            ps, ms = opts.get("path", lv), opts.get("module", "")
+            np = _JP(pref, ps) if ps else pref
+            nm = f"{mod}/{ms}".strip("/") if ms else mod
+            stk.append((v, np, np, nm, lr))
         elif v in {"resources", "resource"} and lv:
             flt = {m.group(1): _rb_syms(m.group(2)) for m in _RB_FLT.finditer(rest)}
             rp, ctrl = opts.get("path", lv), opts.get("controller", lv)
@@ -342,7 +357,10 @@ def _extract_rails_routes(rel: str, text: str) -> list[_RawRoute]:
                     routes.append(_rt(meth, p, rel, ln, f"{ctrl}#{act}", "rails", None, None, pub))
             if op:
                 sg = lv[:-3] + "y" if lv.endswith("ies") and len(lv) > 3 else lv.removesuffix("s")
-                stk.append((v, rp, "", lv, f":{sg}_id" if v == "resources" else ""))
+                np = _JP(pref, rp) if rp else pref
+                ns = f":{sg}_id" if v == "resources" else ""
+                nw = _JP(np, ns) if ns else np
+                stk.append((v, np, nw, mod, lv))
         elif sub := ("/" if v == "root" else lv):
             tm = re.search(r"""(?:\bto\s*:\s*|=>\s*)["']([^"']+)["']""", rest)
             tgt = tm.group(1) if tm else sub.strip("/")
@@ -418,8 +436,10 @@ def _extract_rust(rel: str, text: str) -> list[_RawRoute]:
         if cp >= cur_end:
             semi = m.find(";", cp + 1)
             cur_end, offs, lgs = (len(m) if semi == -1 else semi), [], []
-            for lm in re.finditer(r"\.(?:route_layer|layer)\s*\(([^)]*)\)", m[cp + 1 : cur_end]):
-                if g := _rs_mw(text[cp + 1 + lm.start(1) : cp + 1 + lm.end(1)]):
+            for lm in re.finditer(r"\.(?:route_layer|layer)\s*\(", m[cp + 1 : cur_end]):
+                lp = cp + 1 + lm.end() - 1
+                l_end = pr.get(lp, -1)
+                if l_end != -1 and (g := _rs_mw(text[lp + 1 : l_end])):
                     offs.append(cp + 1 + lm.start())
                     lgs.append(g)
         rp = _unq(args[0])
@@ -481,7 +501,10 @@ def _extract_rust(rel: str, text: str) -> list[_RawRoute]:
 
 def _gql_dirs(raw: str, m: str, pr: dict[int, int], off: int) -> tuple[list[str], list[str]]:
     gs, pub, i = list[str](), list[str](), 0
-    while (at := m.find("@", i)) != -1 and (im := _GQL_ID.match(m, at + 1)):
+    while (at := m.find("@", i)) != -1:
+        if not (im := _GQL_ID.match(m, at + 1)):
+            i = at + 1
+            continue
         dn, dl, end, da = im.group(0), im.group(0).lower(), im.end(), ""
         nw = _NON_WS.search(m, end, min(len(m), end + 64))
         if nw and m[nw.start()] == "(" and (cp := pr.get(off + nw.start(), -1)) != -1:
@@ -524,7 +547,10 @@ def _extract_graphql(rel: str, text: str) -> list[_RawRoute]:
             ds = pos = rtm.end() if rtm else pos + 1
             while (nw := _NON_WS.search(m, pos, ci)) and m[nw.start()] == "@":
                 if not (dm := _GQL_ID.match(m, nw.start() + 1)):
-                    break
+                    pos = nw.start() + 1
+                    while pos < ci and not m[pos].isspace() and m[pos] not in "@({}":
+                        pos += 1
+                    continue
                 pos, n2 = dm.end(), _NON_WS.search(m, dm.end(), ci)
                 c2 = pr.get(n2.start(), -1) if n2 and m[n2.start()] == "(" else -1
                 pos = c2 + 1 if 0 <= c2 < ci else pos
