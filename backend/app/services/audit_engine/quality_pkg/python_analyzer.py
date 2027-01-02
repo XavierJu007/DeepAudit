@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from typing import Any
 
 from .constants import _PY_RESOURCE_CALLS
 from .files_and_metrics import (
@@ -12,6 +12,24 @@ from .files_and_metrics import (
     _emit_god_class,
 )
 from .models import _AnalysisState, _make_finding, _qa_attr, _SourceFile
+
+_PY_SHADOW = frozenset({"id", "list", "dict", "str", "type", "input"})
+_PY_MAST: dict[type[ast.expr], str] = {
+    ast.List: "list literal",
+    ast.Dict: "dict literal",
+    ast.Set: "set literal",
+    ast.ListComp: "list comprehension",
+    ast.DictComp: "dict comprehension",
+    ast.SetComp: "set comprehension",
+}
+_PY_HTTP_LIBS = frozenset({"requests", "httpx"})
+_PY_HTTP_VERBS = frozenset("get post put patch delete head options request stream".split())
+_PY_MCTORS = frozenset(
+    (
+        "list builtins.list dict builtins.dict set builtins.set bytearray builtins.bytearray "
+        "collections.defaultdict collections.OrderedDict collections.Counter collections.deque"
+    ).split()
+)
 
 
 def _py_is_type_checking(node: ast.If) -> bool:
@@ -105,8 +123,10 @@ def _py_function_metrics(
             for stmt in node.body:
                 _walk(stmt, next_depth, False)
             if node.orelse:
-                if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If) and is_elif(
-                    node.orelse[0], lines
+                if (
+                    len(node.orelse) == 1
+                    and isinstance(node.orelse[0], ast.If)
+                    and is_elif(node.orelse[0], lines)
                 ):
                     _walk(node.orelse[0], next_depth, False)
                 else:
@@ -114,29 +134,21 @@ def _py_function_metrics(
                     for stmt in node.orelse:
                         _walk(stmt, next_depth, False)
             return
-        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)):
             cyclomatic += 1
             cognitive += 1 + depth
             next_depth = depth + 1
             _note_depth(next_depth, node.lineno)
             if isinstance(node, ast.While):
                 _walk(node.test, depth, False)
-            else:
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
                 _walk(node.iter, depth, False)
             for stmt in node.body:
                 _walk(stmt, next_depth, False)
-            if node.orelse:
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)) and node.orelse:
                 cognitive += 1
                 for stmt in node.orelse:
                     _walk(stmt, next_depth, False)
-            return
-        if isinstance(node, ast.ExceptHandler):
-            cyclomatic += 1
-            cognitive += 1 + depth
-            next_depth = depth + 1
-            _note_depth(next_depth, node.lineno)
-            for stmt in node.body:
-                _walk(stmt, next_depth, False)
             return
         if isinstance(node, ast.Match):
             cognitive += 1 + depth
@@ -169,15 +181,15 @@ def _py_function_metrics(
                 _walk(cond, depth, False)
             return
         if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id == fn_name:
-                cognitive += 1
-            elif (
+            fn_expr = node.func
+            is_self = (
                 is_method
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "self"
-                and node.func.attr == fn_name
-            ):
+                and isinstance(fn_expr, ast.Attribute)
+                and isinstance(fn_expr.value, ast.Name)
+                and fn_expr.value.id == "self"
+                and fn_expr.attr == fn_name
+            )
+            if (isinstance(fn_expr, ast.Name) and fn_expr.id == fn_name) or is_self:
                 cognitive += 1
         for child in ast.iter_child_nodes(node):
             _walk(child, depth, False)
@@ -196,209 +208,330 @@ def _py_is_swallowed_except(handler: ast.ExceptHandler) -> bool:
         if (
             isinstance(stmt, ast.Expr)
             and isinstance(stmt.value, ast.Constant)
-            and stmt.value.value is Ellipsis
+            and (stmt.value.value is Ellipsis or isinstance(stmt.value.value, str))
         ):
             continue
         return False
     return True
 
 
+def _py_except_severity(h: ast.ExceptHandler, exc_desc: str) -> str:
+    if h.type is None:
+        return "high"
+    is_tup = isinstance(h.type, ast.Tuple) and any(
+        _py_dotted_name(e) in {"Exception", "BaseException"} for e in h.type.elts
+    )
+    return "medium" if exc_desc in {"Exception", "BaseException"} or is_tup else "low"
+
+
+def _py_resolve_alias(dotted: str, alias_map: dict[str, str]) -> str:
+    if not dotted:
+        return ""
+    head, *rest = dotted.split(".")
+    res = alias_map.get(head, head)
+    return ".".join([res, *rest]) if rest else res
+
+
+def _py_has_valid_timeout(call: ast.Call) -> bool:
+    return any(
+        kw.arg is None
+        or (
+            kw.arg == "timeout"
+            and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+        )
+        for kw in call.keywords
+    )
+
+
+def _py_qfinding(
+    state: _AnalysisState,
+    path: str,
+    ln: tuple[int, int],
+    sym: str | None,
+    kind: str,
+    k: str,
+    v: str = "",
+    o: str = "",
+) -> None:
+    dm: dict[str, Any]
+    if kind == "m":
+        rid, vt, cat, sev = "qual-mutable-default", "mutable_default_arg", "structure", "medium"
+        ti, tzh = f"Mutable default for '{k}' in {o}", f"函数 {o} 参数 '{k}' 使用可变默认值"
+        sm, rem = f"Parameter `{k}` defaults to mutable `{v}`.", "Use `None` as default."
+        dm = {"param_name": k, "default_kind": v}
+    elif kind == "s":
+        rid, vt, cat, sev = "qual-shadow-builtin", "shadowed_builtin", "structure", "low"
+        ti, tzh = f"Shadowed builtin '{k}' ({v})", f"遮蔽 Python 内置标识符 '{k}' ({v})"
+        sm, rem = f"`{k}` shadows builtin `{k}` in {v} scope.", f"Rename `{k}`."
+        dm = {"builtin_name": k, "scope_kind": v}
+    elif kind == "t":
+        rid, vt, cat, sev = "qual-missing-timeout", "missing_timeout", "error_handling", "medium"
+        ti, tzh = f"Missing timeout on {k}()", f"出站 HTTP 请求 {k}() 缺少 timeout 参数"
+        sm, rem = f"`{k}()` omits `timeout=`.", "Pass an explicit `timeout=`."
+        dm = {"http_api": k}
+    elif kind == "u":
+        d = int(v)
+        rid, vt, cat = "qual-unreachable-code", "unreachable_code", "dead_code"
+        sev = "medium" if d >= 5 else "low"
+        ti, tzh = f"Unreachable code after {k}", f"{k} 之后存在不可达代码"
+        sm, rem = f"{d} line(s) follow `{k}`.", "Remove dead code or guard exit."
+        dm = {"dead_lines": d}
+    elif kind == "x":
+        rid, vt, cat, sev = "qual-swallowed-exception", "swallowed_exception", "error_handling", v
+        ti, tzh = f"Swallowed exception ({k})", f"异常被静默吞掉 ({k})"
+        sm, rem = f"Handler for `{k}` has only `pass`/`...`.", "Log, handle, or re-raise."
+        dm = {"exception_type": k}
+    else:
+        rid, vt, cat, sev = "qual-unclosed-resource", "resource_leak", "resource_leak", v
+        dm = {"resource_api": k}
+        if k.endswith(".acquire") and not k.endswith("().acquire"):
+            rn = k.removesuffix(".acquire")
+            ti, tzh = f"Lock without release: {k}()", f"锁 {k}() 缺少 release()"
+            sm, rem = f"`{k}()` lacks `.release()` in scope.", f"Use `with {rn}:` or `.release()`."
+        else:
+            ti, tzh = f"Unclosed resource from {k}()", f"资源未正确关闭：{k}()"
+            sm, rem = f"`{k}()` lacks `with` or `.{o}()`.", f"Use `with` or `.{o}()` in `finally`."
+    mk = _qa_attr("_make_finding", _make_finding)
+    state.findings.append(
+        mk(
+            rule_id=rid,
+            vulnerability_type=vt,
+            category=cat,
+            severity=sev,
+            title=ti,
+            title_zh=tzh,
+            file_path=path,
+            line_start=ln[0],
+            line_end=ln[1],
+            symbol_name=sym,
+            summary=sm,
+            domain_metrics=dm,
+            remediation=rem,
+        )
+    )
+
+
+def _py_check_scope_quality(
+    stmts: list[ast.stmt],
+    path: str,
+    sym: str | None,
+    scope_kind: str,
+    alias_map: dict[str, str],
+    state: _AnalysisState,
+    *,
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
+    skip_tc: bool = False,
+) -> None:
+    """Detect mutable defaults, builtin shadowing, and missing HTTP timeouts."""
+    is_tc = _qa_attr("_py_is_type_checking", _py_is_type_checking)
+    local_alias, seen, bad_cli, ok_cli = dict(alias_map), set[str](), set[str](), set[str]()
+
+    def _sp(n: ast.AST) -> tuple[int, int]:
+        ln = getattr(n, "lineno", 1)
+        return (ln, getattr(n, "end_lineno", ln) or ln)
+
+    def _sh(n: ast.AST, name: str, sk: str) -> None:
+        if name in _PY_SHADOW and name not in seen:
+            seen.add(name)
+            _py_qfinding(state, path, _sp(n), sym, "s", name, sk)
+
+    def _defaults(fn: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        pos = [*fn.args.posonlyargs, *fn.args.args]
+        off = len(pos) - len(fn.args.defaults)
+        pairs = [(pos[off + i].arg, d) for i, d in enumerate(fn.args.defaults)]
+        kw_zip = zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True)
+        pairs.extend((k.arg, d) for k, d in kw_zip if d is not None)
+        owner = sym or "<lambda>"
+        for pn, df in pairs:
+            kd = _PY_MAST.get(type(df))
+            if kd is None and isinstance(df, ast.Call):
+                res = _py_resolve_alias(_py_dotted_name(df.func), local_alias)
+                if res in _PY_MCTORS:
+                    kd = f"{res.rsplit('.', 1)[-1]}()"
+            if kd is not None:
+                _py_qfinding(state, path, _sp(df), sym, "m", pn, kd, owner)
+
+    def _names(tgt: ast.AST, sk: str) -> None:
+        ts: list[ast.AST] = [tgt]
+        while ts:
+            c = ts.pop()
+            if isinstance(c, ast.Name):
+                _sh(c, c.id, sk)
+            elif isinstance(c, (ast.Tuple, ast.List)):
+                ts.extend(reversed(c.elts))
+            elif isinstance(c, ast.Starred):
+                ts.append(c.value)
+
+    def _cli(vn: str, val: ast.expr | None) -> None:
+        if isinstance(val, ast.Call):
+            ctor = _py_resolve_alias(_py_dotted_name(val.func), local_alias)
+            hx = ctor in {"httpx.Client", "httpx.AsyncClient"}
+            if ctor == "requests.Session" or (hx and not _py_has_valid_timeout(val)):
+                bad_cli.add(vn)
+                ok_cli.discard(vn)
+            elif hx:
+                ok_cli.add(vn)
+                bad_cli.discard(vn)
+
+    if fn_node is not None:
+        _defaults(fn_node)
+        a = fn_node.args
+        for an in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg):
+            if an is not None:
+                _sh(an, an.arg, "parameter")
+
+    stack: list[ast.AST] = list(reversed(stmts))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.If) and skip_tc and is_tc(node):
+            stack.extend(reversed(node.orelse))
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _sh(node, node.name, scope_kind)
+            continue
+        if isinstance(node, ast.Lambda):
+            _defaults(node)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            tgts = (
+                node.targets
+                if isinstance(node, ast.Assign)
+                else ([node.target] if node.value else [])
+            )
+            for t in tgts:
+                _names(t, scope_kind)
+                if isinstance(t, ast.Name):
+                    _cli(t.id, node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.NamedExpr, ast.comprehension)):
+            _names(
+                node.target, "comprehension" if isinstance(node, ast.comprehension) else scope_kind
+            )
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for it in node.items:
+                if it.optional_vars is not None:
+                    _names(it.optional_vars, scope_kind)
+                    if isinstance(it.optional_vars, ast.Name):
+                        _cli(it.optional_vars.id, it.context_expr)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs)) and node.name:
+            _sh(node, node.name, scope_kind)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            base = node.module or "" if isinstance(node, ast.ImportFrom) else ""
+            for al in node.names:
+                if al.name == "*":
+                    continue
+                bn = al.asname or (al.name if base else al.name.split(".", 1)[0])
+                if base in {"requests", "httpx", "collections", "builtins"}:
+                    local_alias[bn] = f"{base}.{al.name}"
+                elif not base and isinstance(node, ast.Import):
+                    local_alias[bn] = al.name if al.asname else bn
+                _sh(node, bn, scope_kind)
+        elif isinstance(node, ast.Call):
+            res = _py_resolve_alias(_py_dotted_name(node.func), local_alias)
+            api: str | None = None
+            if "." in res:
+                pkg, m = res.rsplit(".", 1)
+                lib = pkg in _PY_HTTP_LIBS and (pkg == "httpx" or m != "stream")
+                if m in _PY_HTTP_VERBS and (lib or (pkg in bad_cli and pkg not in ok_cli)):
+                    api = res
+            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
+                ctor = _py_resolve_alias(_py_dotted_name(node.func.value.func), local_alias)
+                m = node.func.attr
+                s_ok = ctor == "requests.Session" and m in _PY_HTTP_VERBS - {"stream"}
+                h_ok = ctor in {"httpx.Client", "httpx.AsyncClient"} and m in _PY_HTTP_VERBS
+                if s_ok or (h_ok and not _py_has_valid_timeout(node.func.value)):
+                    api = f"{ctor}().{m}"
+            if api is not None and not _py_has_valid_timeout(node):
+                _py_qfinding(state, path, _sp(node), sym, "t", api)
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
 def _py_check_unreachable_in_block(
     stmts: list[ast.stmt], file_path: str, symbol_name: str | None, state: _AnalysisState
 ) -> None:
-    make_finding = _qa_attr("_make_finding", _make_finding)
     for idx, stmt in enumerate(stmts):
         if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
             if idx + 1 < len(stmts):
-                first_dead = stmts[idx + 1]
-                last_dead = stmts[-1]
-                dead_start = first_dead.lineno
-                dead_end = last_dead.end_lineno or last_dead.lineno
-                dead_lines = max(1, dead_end - dead_start + 1)
-                state.findings.append(
-                    make_finding(
-                        rule_id="qual-unreachable-code",
-                        vulnerability_type="unreachable_code",
-                        category="dead_code",
-                        severity="medium" if dead_lines >= 5 else "low",
-                        title=f"Unreachable code after {type(stmt).__name__.lower()}",
-                        title_zh=f"{type(stmt).__name__.lower()} 之后存在不可达代码",
-                        file_path=file_path,
-                        line_start=dead_start,
-                        line_end=dead_end,
-                        symbol_name=symbol_name,
-                        summary=(
-                            f"{dead_lines} line(s) immediately follow an unconditional "
-                            f"`{type(stmt).__name__.lower()}` statement and can never execute."
-                        ),
-                        domain_metrics={"dead_lines": dead_lines},
-                        remediation=(
-                            "Remove the dead statements or move the terminating control-flow "
-                            "statement behind the intended condition."
-                        ),
-                    )
-                )
+                d_s, d_e = stmts[idx + 1].lineno, stmts[-1].end_lineno or stmts[-1].lineno
+                d_l, kw = max(1, d_e - d_s + 1), type(stmt).__name__.lower()
+                _py_qfinding(state, file_path, (d_s, d_e), symbol_name, "u", kw, str(d_l))
             break
 
 
 def _py_check_scope_resources(
-    body: list[ast.stmt],
-    file_path: str,
-    symbol_name: str | None,
-    state: _AnalysisState,
+    body: list[ast.stmt], file_path: str, symbol_name: str | None, state: _AnalysisState
 ) -> None:
     """Detect Python open/sqlite3.connect/socket.socket/Lock.acquire lacking with or close/release."""
     dotted_name = _qa_attr("_py_dotted_name", _py_dotted_name)
     py_resource_calls = _qa_attr("_PY_RESOURCE_CALLS", _PY_RESOURCE_CALLS)
-    make_finding = _qa_attr("_make_finding", _make_finding)
+    safe_vars, closed_vars = set[str](), set[str]()
+    released_vars, returned_vars = set[str](), set[str]()
+    with_cids, ret_cids, skip_attr = set[int](), set[int](), set[int]()
+    assigned: dict[int, str] = {}
+    calls: list[ast.Call] = []
 
-    safe_vars: set[str] = set()
-    closed_vars: set[str] = set()
-    released_vars: set[str] = set()
-    with_call_ids: set[int] = set()
-    returned_call_ids: set[int] = set()
-    returned_vars: set[str] = set()
-
-    def _iter_scope(node: ast.AST) -> Iterator[ast.AST]:
+    stack: list[ast.AST] = list(reversed(body))
+    while stack:
+        node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return
-        yield node
-        for child in ast.iter_child_nodes(node):
-            yield from _iter_scope(child)
-
-    def _collect_context_refs(expr: ast.expr) -> None:
-        for sub in ast.walk(expr):
-            if isinstance(sub, ast.Call):
-                with_call_ids.add(id(sub))
-            elif isinstance(sub, ast.Name):
-                safe_vars.add(sub.id)
-
-    nodes: list[ast.AST] = []
-    for stmt in body:
-        nodes.extend(_iter_scope(stmt))
-
-    for node in nodes:
+            continue
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
-                _collect_context_refs(item.context_expr)
+                for sub in ast.walk(item.context_expr):
+                    if isinstance(sub, ast.Call):
+                        with_cids.add(id(sub))
+                    elif isinstance(sub, ast.Name):
+                        safe_vars.add(sub.id)
         elif isinstance(node, ast.Return) and node.value is not None:
             if isinstance(node.value, ast.Call):
-                returned_call_ids.add(id(node.value))
+                ret_cids.add(id(node.value))
             elif isinstance(node.value, ast.Name):
                 returned_vars.add(node.value.id)
             elif isinstance(node.value, (ast.Tuple, ast.List)):
-                for elt in node.value.elts:
-                    if isinstance(elt, ast.Name):
-                        returned_vars.add(elt.id)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "close":
-                target = dotted_name(node.func.value)
-                if target:
-                    closed_vars.add(target)
-            elif node.func.attr == "release":
-                target = dotted_name(node.func.value)
-                if target:
-                    released_vars.add(target)
-
-    # Track direct assignment targets for each call expression in the scope.
-    assigned_target: dict[int, str] = {}
-    skip_attr_assign: set[int] = set()
-    for node in nodes:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            for tgt in node.targets:
+                returned_vars.update(e.id for e in node.value.elts if isinstance(e, ast.Name))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+            for tgt in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(tgt, ast.Name):
-                    assigned_target[id(node.value)] = tgt.id
+                    assigned[id(node.value)] = tgt.id
                 elif isinstance(tgt, ast.Attribute):
-                    skip_attr_assign.add(id(node.value))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Call):
-            if isinstance(node.target, ast.Name):
-                assigned_target[id(node.value)] = node.target.id
-            elif isinstance(node.target, ast.Attribute):
-                skip_attr_assign.add(id(node.value))
+                    skip_attr.add(id(node.value))
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"close", "release"}:
+                if t := dotted_name(node.func.value):
+                    (closed_vars if node.func.attr == "close" else released_vars).add(t)
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
-    for node in nodes:
-        if not isinstance(node, ast.Call):
+    for node in calls:
+        if id(node) in with_cids or id(node) in ret_cids or id(node) in skip_attr:
             continue
-        if id(node) in with_call_ids or id(node) in returned_call_ids or id(node) in skip_attr_assign:
-            continue
-        dotted = dotted_name(node.func)
-        kind: str | None = None
-        expected_close = "close"
-        severity = "medium"
+        dotted, kind, exp, sev = dotted_name(node.func), None, "close", "medium"
         if dotted in py_resource_calls:
             kind = dotted
             if dotted in {"sqlite3.connect", "socket.socket"}:
-                severity = "high"
+                sev = "high"
         elif isinstance(node.func, ast.Attribute) and node.func.attr == "acquire":
-            # Distinguish lock.acquire() / Lock().acquire() from unrelated acquire() calls.
             recv = node.func.value
-            recv_name = dotted_name(recv)
-            if isinstance(recv, ast.Call):
-                callee = dotted_name(recv.func)
-                if callee.endswith(("Lock", "RLock", "Semaphore", "BoundedSemaphore")):
-                    kind = f"{callee}().acquire"
-                    expected_close = "release"
-                    severity = "high"
-            elif recv_name and ("lock" in recv_name.lower() or "sem" in recv_name.lower()):
-                if recv_name in released_vars:
+            rname = dotted_name(recv)
+            if isinstance(recv, ast.Call) and (callee := dotted_name(recv.func)).endswith(
+                ("Lock", "RLock", "Semaphore", "BoundedSemaphore")
+            ):
+                kind, exp, sev = f"{callee}().acquire", "release", "high"
+            elif rname and ("lock" in rname.lower() or "sem" in rname.lower()):
+                if rname in released_vars:
                     continue
-                state.findings.append(
-                    make_finding(
-                        rule_id="qual-unclosed-resource",
-                        vulnerability_type="resource_leak",
-                        category="resource_leak",
-                        severity="high",
-                        title=f"Lock acquired without matching release: {recv_name}.acquire()",
-                        title_zh=f"锁 {recv_name}.acquire() 缺少对应的 release()",
-                        file_path=file_path,
-                        line_start=node.lineno,
-                        line_end=node.end_lineno or node.lineno,
-                        symbol_name=symbol_name,
-                        summary=(
-                            f"`{recv_name}.acquire()` is called outside a `with` block and has "
-                            "no matching `.release()` in the same scope."
-                        ),
-                        domain_metrics={"resource_api": f"{recv_name}.acquire"},
-                        remediation=(
-                            f"Use `with {recv_name}:` or wrap the critical section in "
-                            f"`try: ... finally: {recv_name}.release()`."
-                        ),
-                    )
-                )
-                continue
+                kind, exp, sev = f"{rname}.acquire", "release", "high"
         if kind is None:
             continue
-        var = assigned_target.get(id(node))
-        if var is not None:
-            if var in safe_vars or var in returned_vars:
+        is_lock = kind.endswith(".acquire") and not kind.endswith("().acquire")
+        if not is_lock:
+            var = assigned.get(id(node))
+            if var is not None and (
+                var in safe_vars
+                or var in returned_vars
+                or (var in closed_vars if exp == "close" else var in released_vars)
+            ):
                 continue
-            if expected_close == "close" and var in closed_vars:
-                continue
-            if expected_close == "release" and var in released_vars:
-                continue
-        state.findings.append(
-            make_finding(
-                rule_id="qual-unclosed-resource",
-                vulnerability_type="resource_leak",
-                category="resource_leak",
-                severity=severity,
-                title=f"Unclosed resource from {kind}()",
-                title_zh=f"资源未正确关闭：{kind}()",
-                file_path=file_path,
-                line_start=node.lineno,
-                line_end=node.end_lineno or node.lineno,
-                symbol_name=symbol_name,
-                summary=(
-                    f"`{kind}()` is opened outside a `with` context manager without a matching "
-                    f"`.{expected_close}()` in the same scope."
-                ),
-                domain_metrics={"resource_api": kind},
-                remediation=(
-                    f"Manage `{kind}()` with a `with` statement or ensure "
-                    f"`.{expected_close}()` runs in a `finally` block."
-                ),
-            )
-        )
+        ln = (node.lineno, node.end_lineno or node.lineno)
+        _py_qfinding(state, file_path, ln, symbol_name, "r", kind, sev, exp)
 
 
 def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
@@ -411,11 +544,12 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
     check_unreachable = _qa_attr("_py_check_unreachable_in_block", _py_check_unreachable_in_block)
     check_scope_resources = _qa_attr("_py_check_scope_resources", _py_check_scope_resources)
     is_swallowed_except = _qa_attr("_py_is_swallowed_except", _py_is_swallowed_except)
-    make_finding = _qa_attr("_make_finding", _make_finding)
     emit_god_class = _qa_attr("_emit_god_class", _emit_god_class)
     fn_metrics = _qa_attr("_py_function_metrics", _py_function_metrics)
     count_code_lines = _qa_attr("_count_code_lines", _count_code_lines)
     emit_cx = _qa_attr("_emit_complexity_and_structure", _emit_complexity_and_structure)
+
+    alias_map: dict[str, str] = {}
 
     # Collect module-level imports (excluding TYPE_CHECKING blocks and function bodies).
     def _collect_imports(stmts: list[ast.stmt]) -> None:
@@ -423,15 +557,15 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             if isinstance(stmt, ast.If):
-                if is_type_checking(stmt):
-                    _collect_imports(stmt.orelse)
-                else:
+                if not is_type_checking(stmt):
                     _collect_imports(stmt.body)
-                    _collect_imports(stmt.orelse)
+                _collect_imports(stmt.orelse)
                 continue
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
                     src.imports.append((alias.name, stmt.lineno, "py_abs"))
+                    local_name = alias.asname or alias.name.split(".", 1)[0]
+                    alias_map[local_name] = alias.name if alias.asname else local_name
             elif isinstance(stmt, ast.ImportFrom):
                 base = stmt.module or ""
                 kind = f"py_rel:{stmt.level}" if stmt.level > 0 else "py_abs"
@@ -442,16 +576,21 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
                         continue
                     sub = f"{base}.{alias.name}" if base else alias.name
                     src.imports.append((sub, stmt.lineno, kind))
+                    if base in {"requests", "httpx", "collections", "builtins"}:
+                        alias_map[alias.asname or alias.name] = f"{base}.{alias.name}"
             elif isinstance(stmt, (ast.Try, ast.TryStar)):
-                _collect_imports(stmt.body)
-                for h in stmt.handlers:
-                    _collect_imports(h.body)
-                _collect_imports(stmt.orelse)
-                _collect_imports(stmt.finalbody)
+                for blk in (
+                    stmt.body,
+                    *(h.body for h in stmt.handlers),
+                    stmt.orelse,
+                    stmt.finalbody,
+                ):
+                    _collect_imports(blk)
 
     _collect_imports(tree.body)
     check_unreachable(tree.body, src.rel_path, None, state)
     check_scope_resources(tree.body, src.rel_path, None, state)
+    _py_check_scope_quality(tree.body, src.rel_path, None, "module", alias_map, state, skip_tc=True)
 
     def _walk_body_checks(stmts: list[ast.stmt], sym: str | None) -> None:
         check_unreachable(stmts, src.rel_path, sym, state)
@@ -468,46 +607,22 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
                 _walk_body_checks(stmt.body, sym)
                 for h in stmt.handlers:
                     if is_swallowed_except(h):
-                        exc_desc = ast.unparse(h.type) if h.type is not None else "bare except"
-                        sev = (
-                            "high"
-                            if h.type is None
-                            else ("medium" if exc_desc in {"Exception", "BaseException"} else "low")
-                        )
-                        state.findings.append(
-                            make_finding(
-                                rule_id="qual-swallowed-exception",
-                                vulnerability_type="swallowed_exception",
-                                category="error_handling",
-                                severity=sev,
-                                title=f"Swallowed exception ({exc_desc})",
-                                title_zh=f"异常被静默吞掉 ({exc_desc})",
-                                file_path=src.rel_path,
-                                line_start=h.lineno,
-                                line_end=h.end_lineno or h.lineno,
-                                symbol_name=sym,
-                                summary=(
-                                    f"Exception handler for `{exc_desc}` only contains `pass`/`...` "
-                                    "without logging, handling, or re-raising."
-                                ),
-                                domain_metrics={"exception_type": exc_desc},
-                                remediation=(
-                                    "Log the exception with context, handle the specific failure "
-                                    "mode, or re-raise it instead of silently suppressing errors."
-                                ),
-                            )
+                        ed = ast.unparse(h.type) if h.type is not None else "bare except"
+                        hl = (h.lineno, h.end_lineno or h.lineno)
+                        _py_qfinding(
+                            state, src.rel_path, hl, sym, "x", ed, _py_except_severity(h, ed)
                         )
                     _walk_body_checks(h.body, sym)
-                if stmt.orelse:
-                    _walk_body_checks(stmt.orelse, sym)
-                if stmt.finalbody:
-                    _walk_body_checks(stmt.finalbody, sym)
+                for tail in (stmt.orelse, stmt.finalbody):
+                    if tail:
+                        _walk_body_checks(tail, sym)
             elif isinstance(stmt, ast.Match):
                 for case in stmt.cases:
                     _walk_body_checks(case.body, sym)
 
     def _visit_def(node: ast.AST, class_prefix: str = "") -> None:
         if isinstance(node, ast.ClassDef):
+            cls_name = f"{class_prefix}{node.name}"
             methods = [
                 item
                 for item in node.body
@@ -516,13 +631,14 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
             emit_god_class(
                 state,
                 file_path=src.rel_path,
-                class_name=f"{class_prefix}{node.name}",
+                class_name=cls_name,
                 start_line=node.lineno,
                 end_line=node.end_lineno or node.lineno,
                 method_count=len(methods),
             )
+            _walk_body_checks(node.body, cls_name)
             for item in node.body:
-                _visit_def(item, class_prefix=f"{class_prefix}{node.name}.")
+                _visit_def(item, class_prefix=f"{cls_name}.")
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             full_name = f"{class_prefix}{node.name}"
@@ -543,6 +659,9 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
                 param_count=params,
                 max_depth=max_depth,
                 deepest_line=deepest_line,
+            )
+            _py_check_scope_quality(
+                node.body, src.rel_path, full_name, "variable", alias_map, state, fn_node=node
             )
             _walk_body_checks(node.body, full_name)
             check_scope_resources(node.body, src.rel_path, full_name, state)
