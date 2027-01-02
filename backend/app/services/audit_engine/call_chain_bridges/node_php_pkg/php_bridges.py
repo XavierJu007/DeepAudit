@@ -176,7 +176,9 @@ def _collect_laravel_dispatches(
             if cls_name in {"Bus", "Event", "Queue"}:
                 continue
             lineno = sym.line_start + sym_body.count("\n", 0, dm.start())
-            if resolve_php_method_id(graph, rel, cls_name, "handle", fallback_methods=("__invoke",)):
+            if resolve_php_method_id(
+                graph, rel, cls_name, "handle", fallback_methods=("__invoke",)
+            ):
                 laravel_job_dispatchers.append((sym.symbol_id, rel, lineno, cls_name))
             elif cls_name in laravel_event_listeners or cls_name in autodiscover_listeners:
                 laravel_event_dispatchers.append((sym.symbol_id, rel, lineno, cls_name))
@@ -245,9 +247,7 @@ def _process_laravel_controller_middleware(
     add_edge = _np_attr("_add_edge", _add_edge)
     add_guard = _np_attr("_add_guard", _add_guard)
 
-    local_classes = {
-        sym.name: sym.symbol_id for sym in syms if sym.kind in {"class", "interface"}
-    }
+    local_classes = {sym.name: sym.symbol_id for sym in syms if sym.kind in {"class", "interface"}}
     for _cname, cid in local_classes.items():
         ctors = graph.methods_by_class.get(cid, {}).get("__construct", ())
         if not ctors:

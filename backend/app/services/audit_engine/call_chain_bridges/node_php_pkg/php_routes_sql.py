@@ -67,9 +67,7 @@ def _process_php_routes(
             target_arg,
         ):
             route_mid = resolve_php_method_id(graph, rel, arr_m.group(1), arr_m.group(2))
-        elif at_m := re.search(
-            r"""['"]\\?([A-Za-z_\\][\w\\]*)@([A-Za-z_]\w*)['"]""", target_arg
-        ):
+        elif at_m := re.search(r"""['"]\\?([A-Za-z_\\][\w\\]*)@([A-Za-z_]\w*)['"]""", target_arg):
             route_mid = resolve_php_method_id(graph, rel, at_m.group(1), at_m.group(2))
         elif slash_m := re.fullmatch(
             r"""['"]([A-Za-z_][\w./\\]*)/([A-Za-z_]\w*)['"]""", target_arg

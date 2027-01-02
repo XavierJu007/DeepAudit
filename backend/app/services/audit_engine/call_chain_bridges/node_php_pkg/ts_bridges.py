@@ -136,8 +136,7 @@ def _collect_bull_producers_and_workers(
 
         if method_name == "addBulk":
             job_names = [
-                j.strip()
-                for _q, j in re.findall(r"""name\s*:\s*(['"`])([^'"`]+)\1""", args_text)
+                j.strip() for _q, j in re.findall(r"""name\s*:\s*(['"`])([^'"`]+)\1""", args_text)
             ]
             for jname in job_names or [""]:
                 bull_producers.append((caller.symbol_id, rel, lineno, qname, jname))
