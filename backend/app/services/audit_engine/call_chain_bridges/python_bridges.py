@@ -71,7 +71,7 @@ _FLASK_BEFORE_REQ_RE = re.compile(r"@[A-Za-z_][\w.]*\.before_request\b")
 
 _DJANGO_MW_BLOCK_RE = re.compile(r"\bMIDDLEWARE\s*=\s*(?:\[([^\]]*)\]|\(([^)]*)\))", re.S)
 _DJANGO_URL_RE = re.compile(
-    r"\b(?:path|re_path|url)\s*\(\s*r?['\"][^'\"]*['\"]\s*,\s*([A-Za-z_][\w.]*)(?:\.as_view\s*\(([^)]*)\))?"
+    r"\b(?:path|re_path|url)\s*\(\s*r?['\"][^'\"]*['\"]\s*,\s*([A-Za-z_]\w*(?:\.(?!as_view\b)[A-Za-z_]\w*)*)(?:\.as_view\s*\(([^)]*)\))?"
 )
 _DRF_ROUTER_REG_RE = re.compile(
     r"\b[A-Za-z_]\w*\.register\s*\(\s*r?['\"][^'\"]*['\"]\s*,\s*([A-Za-z_][\w.]*)"
@@ -172,6 +172,85 @@ _PY_PARTIAL_RE = re.compile(r"^(?:functools\.)?partial\s*\(")
 _PY_LAMBDA_RE = re.compile(r"^lambda\b[^:]*:(.*)$", re.S)
 _PY_CALL_RE = re.compile(r"\b([A-Za-z_][\w.]*)\s*\(")
 _PY_ASSIGN_CALL_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*([A-Za-z_][\w.]*)\s*\(")
+
+
+def _py_bracket_delta(line: str) -> int:
+    """Return net ``(closing - opening)`` bracket count outside strings and ``#`` comments."""
+    delta = 0
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch in ")]}":
+            delta += 1
+        elif ch in "([{":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _contiguous_decorator_lines(
+    lines: list[str],
+    line_start: int,
+    max_lookback: int = 12,
+) -> list[str]:
+    """Return contiguous decorator lines immediately preceding ``line_start`` (1-indexed)."""
+    if line_start <= 1 or not lines:
+        return []
+    idx = line_start - 1
+    if idx < len(lines) and lines[idx].lstrip().startswith("@"):
+        return []
+    start = min(idx - 1, len(lines) - 1)
+    stop = max(-1, idx - max_lookback - 1)
+    collected: list[str] = []
+    pending: list[str] = []
+    depth = 0
+    for i in range(start, stop, -1):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            if depth > 0:
+                continue
+            break
+        if stripped.startswith("#"):
+            continue
+        if depth == 0:
+            if stripped.startswith("@") and _py_bracket_delta(line) == 0:
+                collected.append(line)
+                continue
+            delta = _py_bracket_delta(line)
+            if delta > 0:
+                depth = delta
+                pending.append(line)
+                continue
+            break
+        pending.append(line)
+        depth += _py_bracket_delta(line)
+        if depth < 0:
+            pending.clear()
+            break
+        if depth == 0:
+            if stripped.startswith("@"):
+                collected.extend(pending)
+                pending.clear()
+                continue
+            pending.clear()
+            break
+    collected.reverse()
+    return collected
 
 
 def _extract_balanced(text: str, open_idx: int, open_ch: str = "(", close_ch: str = ")") -> str:
@@ -517,7 +596,7 @@ def _apply_fastapi_and_flask_bridges(
         for sym in syms:
             if sym.kind not in {"function", "method", "route"}:
                 continue
-            dec_lines = lines[max(0, sym.line_start - 5) : max(0, sym.line_start - 1)]
+            dec_lines = _contiguous_decorator_lines(lines, sym.line_start)
             dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + "\n".join(dec_lines)
             if hm := _FASTAPI_HTTP_MW_DEC_RE.search(dec_blob):
                 app_var = hm.group(1)
@@ -661,7 +740,7 @@ def _apply_django_drf_cbv_and_middleware(
                     cbv_class_ids.add(sym.symbol_id)
                     cbv_class_ids.update(graph.class_impls.get(sym.symbol_id, ()))
             elif sym.kind in {"function", "method"}:
-                dec_lines = lines[max(0, sym.line_start - 5) : max(0, sym.line_start - 1)]
+                dec_lines = _contiguous_decorator_lines(lines, sym.line_start)
                 dec_blob = " ".join(str(d) for d in sym.decorators) + "\n" + "\n".join(dec_lines)
                 if _DRF_API_VIEW_DEC_RE.search(dec_blob):
                     sym.is_entrypoint = True
@@ -774,7 +853,7 @@ def _apply_django_drf_cbv_and_middleware(
         auth_mixins = [b for b in bases if b in _DJANGO_AUTH_MIXINS]
 
         # Check class-level `@method_decorator(login_required, ...)`
-        c_dec_lines = clines[max(0, cnode.line_start - 4) : max(0, cnode.line_start - 1)]
+        c_dec_lines = _contiguous_decorator_lines(clines, cnode.line_start)
         c_dec_blob = " ".join(str(d) for d in cnode.decorators) + "\n" + "\n".join(c_dec_lines)
         if _DJANGO_METHOD_AUTH_DEC_RE.search(c_dec_blob):
             auth_mixins.append("method_decorator_auth")
@@ -801,7 +880,7 @@ def _apply_django_drf_cbv_and_middleware(
         for mname, mids in graph.methods_by_class.get(cid, {}).items():
             for mid in mids:
                 msym = graph.symbols[mid]
-                dec_lines = clines[max(0, msym.line_start - 4) : max(0, msym.line_start - 1)]
+                dec_lines = _contiguous_decorator_lines(clines, msym.line_start)
                 dec_blob = " ".join(str(d) for d in msym.decorators) + "\n" + "\n".join(dec_lines)
                 is_drf_action = bool(_DRF_ACTION_DEC_RE.search(dec_blob))
                 if (

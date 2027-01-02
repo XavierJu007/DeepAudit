@@ -24,7 +24,7 @@ class _ParsedRegex:
     multiline: bool
     ignorecase: bool
     dotall: bool
-    strict_dollar: bool  # True for JS/Go without multiline, or PHP /D or \z/\Z
+    strict_dollar: bool  # True for JS/Go without multiline, or PHP /D
 
 
 def _split_top_level_alt_spans(pat: str, start: int, end: int) -> list[tuple[int, int]] | None:
@@ -133,11 +133,8 @@ class _RegexParser:
         if alt_spans is not None:
             orig_n = self.n
             branches: list[tuple[Any, ...]] = []
-            saw_strict_z = False
             for b_start, b_end in alt_spans:
                 s_anc, e_anc, inner_start, inner_end = self._strip_branch_anchors(b_start, b_end)
-                if e_anc in {"z", "Z"}:
-                    saw_strict_z = True
                 self.pos = inner_start
                 self.n = inner_end
                 b_node = self._parse_seq(depth=0)
@@ -155,7 +152,7 @@ class _RegexParser:
                 multiline=self.multiline,
                 ignorecase=self.ignorecase,
                 dotall=self.dotall,
-                strict_dollar=self.strict_dollar or saw_strict_z,
+                strict_dollar=self.strict_dollar,
             )
 
         self.start_anchor, self.end_anchor, self.pos, self.n = self._strip_branch_anchors(
@@ -171,7 +168,7 @@ class _RegexParser:
             multiline=self.multiline,
             ignorecase=self.ignorecase,
             dotall=self.dotall,
-            strict_dollar=self.strict_dollar or self.end_anchor in {"z", "Z"},
+            strict_dollar=self.strict_dollar,
         )
 
     def _is_escaped(self, idx: int) -> bool:

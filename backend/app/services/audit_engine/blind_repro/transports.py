@@ -970,7 +970,9 @@ class _ChainStateTransport:
         include_auth = (
             self._allow_chain_auth and effective_role != "unauth" and not role_changed
         )
-        update_auth = effective_role != "unauth" and not role_changed
+        update_auth = (not role_changed) and (
+            self._step_role == "unauth" or effective_role != "unauth"
+        )
         return await self._probe_http_impl(
             method=method,
             path=path,

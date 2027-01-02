@@ -1257,8 +1257,10 @@ class TestRegexEngine:
             dotall=False,
             strict_dollar=False,
         ).parse()
-        assert parsed.multiline and parsed.ignorecase and parsed.dotall and parsed.strict_dollar
+        assert parsed.multiline and parsed.ignorecase and parsed.dotall and not parsed.strict_dollar
         assert parsed.node[0] == "alt"
+        assert parsed.node[1][0][2] == ""
+        assert parsed.node[1][1][2] == "z"
 
         # Escaped trailing '$' is literal, not an end anchor.
         esc_dollar = _RegexParser(
