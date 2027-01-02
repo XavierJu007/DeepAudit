@@ -24,6 +24,12 @@ from .models_and_scoring import (
     _RawRoute,
     empty_route_matrix,
 )
+from .modern_langs_extractor import (
+    _MODERN_LANG_SUFFIXES,
+    _apply_rails_controller_hints,
+    _extract_modern_lang_routes,
+    _RailsControllerInfo,
+)
 from .python_extractor import _apply_py_include_edges, _extract_python_routes
 
 _SKIP_DIRS = frozenset(
@@ -55,7 +61,24 @@ _TEST_FILE_RE = re.compile(
     r"(?:^test_.*\.py$|.*_test\.py$|.*_test\.go$|.*\.(?:test|spec)\.[cm]?[jt]sx?$"
     r"|.*Tests?\.java$|^conftest\.py$)"
 )
-_SOURCE_SUFFIXES = frozenset({".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".java"})
+_SOURCE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".go",
+        ".java",
+        ".cs",
+        ".rb",
+        ".rs",
+        ".graphql",
+        ".gql",
+    }
+)
 _MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ZIP_ENTRIES = 25000
 _DEFAULT_MAX_ZIP_BYTES = 64 * 1024 * 1024
@@ -113,6 +136,7 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
     js_fn = _rm_attr("_extract_js_ts_routes", _extract_js_ts_routes)
     go_fn = _rm_attr("_extract_go_routes", _extract_go_routes)
     java_fn = _rm_attr("_extract_java_routes", _extract_java_routes)
+    modern_lang_fn = _rm_attr("_extract_modern_lang_routes", _extract_modern_lang_routes)
 
     files: list[tuple[str, Path]] = collect_fn(project_root, max_files)
     modern_protocols = modern_fn(project_root, max_files=max_files)
@@ -126,6 +150,7 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
     py_routers: dict[tuple[str, str], _PyRouterDef] = {}
     py_edges: list[_PyIncludeEdge] = []
     go_edges: list[_GoGroupMountEdge] = []
+    rails_controllers: dict[str, _RailsControllerInfo] = {}
 
     for rel, full in files:
         try:
@@ -150,9 +175,14 @@ def extract_route_matrix(project_root: Path, *, max_files: int = 500) -> dict[st
             go_edges.extend(g_edges)
         elif suffix == ".java":
             raw_routes.extend(java_fn(rel, text))
+        elif suffix in _MODERN_LANG_SUFFIXES:
+            m_routes, m_ctrls = modern_lang_fn(rel, text, suffix)
+            raw_routes.extend(m_routes)
+            rails_controllers.update(m_ctrls)
 
     _apply_py_include_edges(raw_routes, py_routers, py_edges)
     _apply_go_group_mounts(raw_routes, go_edges)
+    _apply_rails_controller_hints(raw_routes, rails_controllers)
     routes = _finalize_routes(raw_routes)
     frameworks = sorted({str(r["framework"]) for r in routes})
     summary = {
