@@ -33,11 +33,11 @@ class CriticReviewRunnerMixin(_CriticHostMixin):
 
     async def _review_one(
         self,
-        finding: dict,
+        finding: dict[str, Any],
         *,
         verify: bool,
         candidate_tests: dict[str, list[str]],
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         should_fast_path = _resolve_critic_attr(
             "_should_fast_path_verifier", _should_fast_path_verifier
         )
@@ -207,12 +207,12 @@ class CriticReviewRunnerMixin(_CriticHostMixin):
 
     async def _review_critic_batch(
         self,
-        batch: list[dict],
+        batch: list[dict[str, Any]],
         *,
         candidate_tests: dict[str, list[str]],
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         if len(batch) == 1 or any(self._should_use_dual_critic(f) for f in batch):
-            results: list[dict] = []
+            results: list[dict[str, Any]] = []
             for finding in batch:
                 updated = await self._review_one(
                     finding, verify=False, candidate_tests=candidate_tests
@@ -352,7 +352,7 @@ class CriticReviewRunnerMixin(_CriticHostMixin):
             if (updated := post_snapshot["findings"].get(fid)) is not None
             and updated.get("critic_verdict") is None
         ]
-        fallback_reviewed: dict[str, dict] = {}
+        fallback_reviewed: dict[str, dict[str, Any]] = {}
         if (
             unreviewed_ids
             and not self.cancel.is_set()
@@ -378,7 +378,7 @@ class CriticReviewRunnerMixin(_CriticHostMixin):
                 if updated is not None:
                     fallback_reviewed[fid] = updated
             post_snapshot = await self.board.to_snapshot()
-        reviewed: list[dict] = []
+        reviewed: list[dict[str, Any]] = []
         for fid in ids:
             if fid in fallback_reviewed:
                 reviewed.append(fallback_reviewed[fid])
@@ -485,7 +485,7 @@ class CriticReviewRunnerMixin(_CriticHostMixin):
                 audit_domain=self.audit_domain,
                 batch_across_slices=self._is_small_security_repo(),
             )
-            batches_by_file: dict[str, list[list[dict]]] = defaultdict(list)
+            batches_by_file: dict[str, list[list[dict[str, Any]]]] = defaultdict(list)
             for batch in batches:
                 if not batch:
                     continue

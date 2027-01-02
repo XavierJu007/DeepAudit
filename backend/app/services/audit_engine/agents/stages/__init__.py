@@ -139,6 +139,7 @@ _MAX_POISONING_IN_NODE_RETRIES = 2
 
 _MAX_POISONING_TOTAL_RETRIES = 3
 
+
 def _project_repro_lessons_path(project_id: Any) -> Path:
     configured = (
         os.getenv("SHADOWLENS_PROJECT_MEMORY_DIR", "").strip()
@@ -149,6 +150,7 @@ def _project_repro_lessons_path(project_id: Any) -> Path:
         safe_key = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(project_id))[:80].strip("._") or "default"
         return base / "repro_lessons" / f"{safe_key}.json"
     return base / "repro_lessons.json"
+
 
 async def _await_value(awaitable: Awaitable[Any]) -> Any:
     return await awaitable
@@ -179,6 +181,7 @@ class _LoopBoundRepairLLM:
             return _run_awaitable_threadsafe(result, self._loop, timeout=45)
         return result
 
+
 class _LoopBoundSandboxProxy:
     """Thread-safe sync adapter bridging async sandbox.exec calls into asyncio.to_thread."""
 
@@ -208,9 +211,11 @@ class _LoopBoundSandboxProxy:
             return _run_awaitable_threadsafe(result, self._loop, timeout=15.0)
         return result
 
+
 def _is_verification_complete(finding: dict[str, Any]) -> bool:
     status = str(finding.get("verification_status") or "").strip().lower()
     return status in _orch_attr("_TERMINAL_VERIFICATION_STATUSES", _TERMINAL_VERIFICATION_STATUSES)
+
 
 def _should_fast_path_low_info_verifier(finding: Mapping[str, Any]) -> bool:
     """Return True when a Critic-confirmed low/info finding can skip dynamic Verifier loops."""
@@ -220,18 +225,21 @@ def _should_fast_path_low_info_verifier(finding: Mapping[str, Any]) -> bool:
         and not _orch_attr("_is_verification_complete", _is_verification_complete)(dict(finding))
     )
 
+
 def _should_fast_path_verifier(
     finding: Mapping[str, Any], *, audit_domain: str = "security"
 ) -> bool:
     """Return True when a Critic-reviewed finding can skip dynamic Verifier execution."""
-    if _orch_attr("_should_fast_path_low_info_verifier", _should_fast_path_low_info_verifier)(finding):
+    if _orch_attr("_should_fast_path_low_info_verifier", _should_fast_path_low_info_verifier)(
+        finding
+    ):
         return True
     return (
-        effective_finding_domain(finding, audit_domain=audit_domain)
-        in {"quality", "performance"}
+        effective_finding_domain(finding, audit_domain=audit_domain) in {"quality", "performance"}
         and finding.get("critic_verdict") in {"accepted", "downgraded"}
         and not _orch_attr("_is_verification_complete", _is_verification_complete)(dict(finding))
     )
+
 
 def _extract_truth_anomalies(truth_table: FrameworkTruthTable | None) -> list[str]:
     """Return repo-relative file paths for ground-truth anomalies to boost in slicing."""
@@ -260,6 +268,7 @@ def _extract_truth_anomalies(truth_table: FrameworkTruthTable | None) -> list[st
             _add(rule.file_path)
     return sorted(paths)
 
+
 def _evaluate_finding_confirmation(finding: Mapping[str, Any]) -> tuple[str, bool]:
     """Return (confirmation_state, is_verified) under the v14 zero-tolerance live gate."""
     if finding.get("critic_verdict") == "rejected_fp":
@@ -283,11 +292,13 @@ def _evaluate_finding_confirmation(finding: Mapping[str, Any]) -> tuple[str, boo
         return "confirmed", True
     return "needs_review", False
 
+
 def _finding_sink_file(finding: dict[str, Any]) -> str:
     chain = finding.get("evidence_chain") or ()
     if chain and isinstance(chain[-1], dict):
         return str(chain[-1].get("file_path") or "")
     return str(finding.get("file_path") or "")
+
 
 def _collect_related_candidates(
     live_findings: list[dict[str, Any]],
@@ -331,10 +342,11 @@ def _collect_related_candidates(
             )
     return related
 
-def _extract_recon_routes(recon_model: object | None) -> list[dict] | None:
+
+def _extract_recon_routes(recon_model: object | None) -> list[dict[str, Any]] | None:
     if recon_model is None:
         return None
-    routes: list[dict] = []
+    routes: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str, str]] = set()
 
     def _add(
@@ -354,7 +366,7 @@ def _extract_recon_routes(recon_model: object | None) -> list[dict] | None:
         if key in seen:
             return
         seen.add(key)
-        entry: dict[str, object] = {"file_path": fp, "line": ln, "method": m, "path": p}
+        entry: dict[str, Any] = {"file_path": fp, "line": ln, "method": m, "path": p}
         if handler:
             entry["handler"] = str(handler)
         routes.append(entry)
@@ -393,6 +405,7 @@ def _extract_recon_routes(recon_model: object | None) -> list[dict] | None:
                 _add(ep.get("file_path"), ep.get("line"), parts[0], parts[1])
     return routes or None
 
+
 def _candidate_test_files(file_path: str | None, tests: list[PurePosixPath]) -> list[str]:
     """Prefer a test of the same file, then its module, breaking ties by directory distance."""
     if not file_path:
@@ -429,6 +442,7 @@ def _candidate_test_files(file_path: str | None, tests: list[PurePosixPath]) -> 
         matches.append((rank, distance, path))
     return [path for _, _, path in sorted(matches)[:5]]
 
+
 def _build_role_overrides(
     llm_service: LLMService, role_routing: dict[str, dict[str, str | None]] | None
 ) -> dict[ModelRole, LLMService]:
@@ -463,6 +477,7 @@ def _build_role_overrides(
         overrides[ModelRole(role_name)] = routed
     return overrides
 
+
 def _append_reasoning_notes(existing: str | None, notes: list[str]) -> str | None:
     clean_notes = [note.strip() for note in notes if note and note.strip()]
     if not clean_notes:
@@ -474,6 +489,7 @@ def _append_reasoning_notes(existing: str | None, notes: list[str]) -> str | Non
     suffix = " | ".join(missing)
     return f"{base}\n[Balanced FP Gate] {suffix}" if base else f"[Balanced FP Gate] {suffix}"
 
+
 def _sanitize_ux_string(text: str, root: Path | None) -> str:
     cleaned = redact_secret_text(redact_secrets(text))
     if root is not None:
@@ -481,6 +497,7 @@ def _sanitize_ux_string(text: str, root: Path | None) -> str:
             if candidate and candidate in cleaned:
                 cleaned = cleaned.replace(candidate, "<repo>")
     return cleaned
+
 
 def _sanitize_ux_value(value: Any, root: Path | None) -> Any:
     if isinstance(value, str):
@@ -490,6 +507,7 @@ def _sanitize_ux_value(value: Any, root: Path | None) -> Any:
     if isinstance(value, dict):
         return {str(k): _sanitize_ux_value(v, root) for k, v in value.items()}
     return value
+
 
 def _items_from_collection(raw: Any) -> list[dict[str, Any]]:
     values: Iterable[Any]
@@ -507,7 +525,8 @@ def _items_from_collection(raw: Any) -> list[dict[str, Any]]:
             out.append(item.model_dump())
     return out
 
-def _is_recoverable_ephemeral_sandbox_checkpoint(checkpoint: dict | None) -> bool:
+
+def _is_recoverable_ephemeral_sandbox_checkpoint(checkpoint: dict[str, Any] | None) -> bool:
     if not isinstance(checkpoint, dict):
         return False
     state = checkpoint.get("state")
@@ -528,7 +547,8 @@ def _is_recoverable_ephemeral_sandbox_checkpoint(checkpoint: dict | None) -> boo
             return True
     return False
 
-def _is_recoverable_poisoning_checkpoint(checkpoint: dict | None) -> bool:
+
+def _is_recoverable_poisoning_checkpoint(checkpoint: dict[str, Any] | None) -> bool:
     if not isinstance(checkpoint, dict) or checkpoint.get("status") != "failed":
         return False
     state = checkpoint.get("state")

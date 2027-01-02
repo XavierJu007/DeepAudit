@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import defaultdict
 from copy import deepcopy
 from time import monotonic
@@ -21,6 +22,8 @@ from ...budget import AuditGateway
 from ...prompts import select_hunter_prompt
 from . import _resolve_stage_attr
 from .contracts import _HunterHostMixin
+
+logger = logging.getLogger(__name__)
 
 
 class HunterEnsembleMixin(_HunterHostMixin):
@@ -92,9 +95,7 @@ class HunterEnsembleMixin(_HunterHostMixin):
                 temperature=p_temp,
             )
 
-            pass_board = await AuditBlackboard.from_snapshot(
-                deepcopy(base_snapshot), self.task_dir
-            )
+            pass_board = await AuditBlackboard.from_snapshot(deepcopy(base_snapshot), self.task_dir)
             pass_board.artifacts = self.board.artifacts
             pass_memo = ToolResultMemo()
             pass_gateway = AuditGateway(p_llm, self.budget, cancel_event=self.cancel)
@@ -257,7 +258,12 @@ class HunterEnsembleMixin(_HunterHostMixin):
             for raw in rec.get("findings") or ():
                 try:
                     parsed_findings.append(CandidateFinding.model_validate(raw))
-                except Exception:
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping invalid ensemble pass %s finding: %s",
+                        rec.get("pass_index"),
+                        exc,
+                    )
                     continue
             outcomes.append(
                 EnsemblePassOutcome(

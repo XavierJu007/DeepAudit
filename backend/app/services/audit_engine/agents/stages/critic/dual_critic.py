@@ -35,7 +35,7 @@ from .contracts import (
 class DualCriticMixin(_CriticHostMixin):
     """Adaptive Dual-Critic eligibility check and parallel primary/skeptic reconciliation."""
 
-    def _should_use_dual_critic(self, finding: dict) -> bool:
+    def _should_use_dual_critic(self, finding: dict[str, Any]) -> bool:
         norm_domain = _resolve_critic_attr("normalize_audit_domain", normalize_audit_domain)
         adaptive_dual = _resolve_critic_attr(
             "should_use_adaptive_dual_critic", should_use_adaptive_dual_critic
@@ -100,11 +100,11 @@ class DualCriticMixin(_CriticHostMixin):
 
     async def _run_dual_critic(
         self,
-        finding: dict,
-        task: dict,
-        live_board: dict,
+        finding: dict[str, Any],
+        task: dict[str, Any],
+        live_board: dict[str, Any],
         base_prompt: str,
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         if self.gateway.fatal_error is not None:
             raise self.gateway.fatal_error
         if self.budget_limited or self.cancel.is_set():
@@ -178,7 +178,7 @@ class DualCriticMixin(_CriticHostMixin):
             system_prompt: str,
             gateway: AuditGateway,
             shadow_board: AuditBlackboard,
-        ) -> tuple[dict | None, CandidateFinding | None, str]:
+        ) -> tuple[dict[str, Any] | None, CandidateFinding | None, str]:
             ctx = ctx_cls(
                 tool_timeout_seconds=self.config.tool_timeout_seconds,
                 task_id=self.config.task_id,

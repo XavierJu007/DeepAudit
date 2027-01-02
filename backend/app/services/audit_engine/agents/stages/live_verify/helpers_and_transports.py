@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import urllib.parse
 from collections.abc import Awaitable, Mapping, Sequence
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from ....pipeline import AuditPipelineConfig
     from ....verifier_live_session import SharedVerifierAppSession
     from ...budget import AuditGateway
+
+logger = logging.getLogger(__name__)
 
 
 class _LiveVerifyHostMixin:
@@ -207,7 +210,8 @@ def _resolve_fallback_repro_llm(config: Any, gateway: Any, *, primary_llm: Any) 
     for role in (ModelRole.CRITIC, ModelRole.HUNTER):
         try:
             candidate = gateway.for_role(role)
-        except Exception:
+        except Exception as exc:
+            logger.debug("Fallback repro LLM lookup failed for role %s: %s", role, exc)
             continue
         if candidate is None or candidate is primary_llm:
             continue

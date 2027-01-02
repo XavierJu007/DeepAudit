@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import statistics
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -41,6 +42,8 @@ from . import (
 )
 from .contracts import _StageHostMixin
 
+logger = logging.getLogger(__name__)
+
 
 def _compute_file_hashes(root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
     hashes: dict[str, str] = {}
@@ -63,6 +66,7 @@ def _compute_file_hashes(root: Path, rel_paths: Iterable[str]) -> dict[str, str]
             continue
     return hashes
 
+
 _SLICE_MEMORY_REVIEW_FIELDS = frozenset(
     {
         "critic_verdict",
@@ -81,6 +85,7 @@ _SLICE_MEMORY_REVIEW_FIELDS = frozenset(
     }
 )
 
+
 def _strip_review_fields_for_slice_memory(finding: dict[str, Any]) -> dict[str, Any]:
     cleaned = {k: deepcopy(v) for k, v in finding.items() if k not in _SLICE_MEMORY_REVIEW_FIELDS}
     cleaned["hard_gate_passed"] = bool(finding.get("hard_gate_passed", True))
@@ -90,7 +95,7 @@ def _strip_review_fields_for_slice_memory(finding: dict[str, Any]) -> dict[str, 
 class MemoryCheckpointMixin(_StageHostMixin):
     """Snapshot/sync/checkpoint management, stage telemetry, and project/slice security memory."""
 
-    async def _snapshot(self, board: dict | None = None) -> AuditPipelineResult:
+    async def _snapshot(self, board: dict[str, Any] | None = None) -> AuditPipelineResult:
         board = board.copy() if board is not None else await self.board.to_snapshot()
         slices = list(board.pop("slices").values())
         self._mark_superseded(slices)
@@ -342,7 +347,9 @@ class MemoryCheckpointMixin(_StageHostMixin):
         self.repo_stats["slices_skipped_memory"] = 0
         try:
             self._triage_memory_digest = await asyncio.to_thread(
-                _orch_attr("ProjectSecurityMemory", ProjectSecurityMemory)().format_triage_memory_digest,
+                _orch_attr(
+                    "ProjectSecurityMemory", ProjectSecurityMemory
+                )().format_triage_memory_digest,
                 str(project_id),
             )
         except Exception as exc:
@@ -356,12 +363,16 @@ class MemoryCheckpointMixin(_StageHostMixin):
             else (self.index.file_paths() if getattr(self, "index", None) is not None else ())
         )
         try:
-            file_hashes = await asyncio.to_thread(_orch_attr("_compute_file_hashes", _compute_file_hashes), self.root, scope_files)
+            file_hashes = await asyncio.to_thread(
+                _orch_attr("_compute_file_hashes", _compute_file_hashes), self.root, scope_files
+            )
             self._scope_file_hashes = file_hashes
             if not file_hashes:
                 return
             cached = await asyncio.to_thread(
-                _orch_attr("ProjectSecurityMemory", ProjectSecurityMemory)().lookup_reusable_summaries,
+                _orch_attr(
+                    "ProjectSecurityMemory", ProjectSecurityMemory
+                )().lookup_reusable_summaries,
                 str(project_id),
                 file_hashes,
             )
@@ -430,7 +441,12 @@ class MemoryCheckpointMixin(_StageHostMixin):
                         await self.board.add_defense_primitive(
                             DefensePrimitive.model_validate(raw_def)
                         )
-                    except Exception:
+                    except Exception as exc:
+                        logger.debug(
+                            "Skipping invalid cached defense primitive for %s: %s",
+                            symbol_key,
+                            exc,
+                        )
                         continue
             hits += 1
             reused_files.add(file_path)
@@ -491,7 +507,11 @@ class MemoryCheckpointMixin(_StageHostMixin):
         if missing_files:
             try:
                 file_hashes.update(
-                    await asyncio.to_thread(_orch_attr("_compute_file_hashes", _compute_file_hashes), self.root, missing_files)
+                    await asyncio.to_thread(
+                        _orch_attr("_compute_file_hashes", _compute_file_hashes),
+                        self.root,
+                        missing_files,
+                    )
                 )
             except Exception as exc:
                 await self._warn(f"Project security memory hashing unavailable: {exc}")
@@ -536,7 +556,9 @@ class MemoryCheckpointMixin(_StageHostMixin):
             return
         try:
             written = await asyncio.to_thread(
-                _orch_attr("ProjectSecurityMemory", ProjectSecurityMemory)().record_verified_summaries,
+                _orch_attr(
+                    "ProjectSecurityMemory", ProjectSecurityMemory
+                )().record_verified_summaries,
                 project_id,
                 entries,
                 core_version="v11",
@@ -603,7 +625,9 @@ class MemoryCheckpointMixin(_StageHostMixin):
         if missing:
             try:
                 self._scope_file_hashes.update(
-                    await asyncio.to_thread(_orch_attr("_compute_file_hashes", _compute_file_hashes), self.root, missing)
+                    await asyncio.to_thread(
+                        _orch_attr("_compute_file_hashes", _compute_file_hashes), self.root, missing
+                    )
                 )
             except Exception as exc:
                 await self._warn(f"Slice memory target hashing unavailable: {exc}")
@@ -663,7 +687,9 @@ class MemoryCheckpointMixin(_StageHostMixin):
             return False
         restored: list[CandidateFinding] = []
         for raw in valid_findings:
-            cleaned = _orch_attr("_strip_review_fields_for_slice_memory", _strip_review_fields_for_slice_memory)(raw)
+            cleaned = _orch_attr(
+                "_strip_review_fields_for_slice_memory", _strip_review_fields_for_slice_memory
+            )(raw)
             cleaned["slice_id"] = slice_.slice_id
             cleaned.setdefault("author_agent_id", "project-security-memory")
             try:
@@ -723,7 +749,9 @@ class MemoryCheckpointMixin(_StageHostMixin):
         try:
             snapshot = await self.board.to_snapshot()
             slice_findings = [
-                _orch_attr("_strip_review_fields_for_slice_memory", _strip_review_fields_for_slice_memory)(raw)
+                _orch_attr(
+                    "_strip_review_fields_for_slice_memory", _strip_review_fields_for_slice_memory
+                )(raw)
                 for raw in (snapshot.get("findings") or {}).values()
                 if isinstance(raw, dict)
                 and raw.get("slice_id") == slice_.slice_id
@@ -808,9 +836,9 @@ class MemoryCheckpointMixin(_StageHostMixin):
             ):
                 counter.append({"source": "project_triage_memory", "evidence": msg})
             copied["counter_evidence"] = counter
-            copied["critic_reasoning"] = _orch_attr("_append_reasoning_notes", _append_reasoning_notes)(
-                copied.get("critic_reasoning"), [f"[project_triage_memory] {msg}"]
-            )
+            copied["critic_reasoning"] = _orch_attr(
+                "_append_reasoning_notes", _append_reasoning_notes
+            )(copied.get("critic_reasoning"), [f"[project_triage_memory] {msg}"])
             board_updates[fid] = (counter, copied["critic_reasoning"])
             updated_list.append(copied)
 
@@ -926,17 +954,13 @@ class MemoryCheckpointMixin(_StageHostMixin):
             self._last_progress_signature = progress_sig
             self._last_progress_at = datetime.now(UTC).isoformat()
 
-        critic_candidates = [
-            f for f in findings if f.get("author_agent_id") != "artifact-auditor"
-        ]
+        critic_candidates = [f for f in findings if f.get("author_agent_id") != "artifact-auditor"]
         critic_funnel = {
             "candidates": len(critic_candidates),
             "hard_gate_passed": sum(
                 1 for f in critic_candidates if bool(f.get("hard_gate_passed"))
             ),
-            "accepted": sum(
-                1 for f in critic_candidates if f.get("critic_verdict") == "accepted"
-            ),
+            "accepted": sum(1 for f in critic_candidates if f.get("critic_verdict") == "accepted"),
             "downgraded": sum(
                 1 for f in critic_candidates if f.get("critic_verdict") == "downgraded"
             ),

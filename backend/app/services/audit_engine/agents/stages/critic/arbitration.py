@@ -27,7 +27,9 @@ from .contracts import (
 class CriticArbitrationMixin(_CriticHostMixin):
     """Arbitration eligibility evaluation and fresh-context Arbiter agent runner."""
 
-    def _should_arbitrate(self, finding: dict, snapshot: dict) -> tuple[bool, str]:
+    def _should_arbitrate(
+        self, finding: dict[str, Any], snapshot: dict[str, Any]
+    ) -> tuple[bool, str]:
         max_arbs = int(_resolve_critic_attr("_MAX_ARBITRATIONS", _MAX_ARBITRATIONS))
         sev_rank = _resolve_critic_attr("_SEVERITY_RANK", _SEVERITY_RANK)
         std_arbs = sum(1 for item in self._arbitrations if not item.get("dual_critic_dispute"))
@@ -110,11 +112,11 @@ class CriticArbitrationMixin(_CriticHostMixin):
 
     async def _arbitrate_finding(
         self,
-        finding: dict,
+        finding: dict[str, Any],
         support_reason: str,
         *,
         dual_critic_dispute: bool = False,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if self.cancel.is_set() or self.budget_limited:
             return finding
         max_dual_arbs = int(
