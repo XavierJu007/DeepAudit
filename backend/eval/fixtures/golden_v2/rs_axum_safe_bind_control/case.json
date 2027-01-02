@@ -1,0 +1,14 @@
+{
+  "case_id": "rs_axum_safe_bind_control",
+  "kind": "negative_control",
+  "language": "rust",
+  "framework": "axum",
+  "category": "negative_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "src/routes.rs::lookup_catalog_item",
+  "sink_hint": "src/services.rs::find_catalog_item (parameterized sqlx::query $1 bind + static Command args)",
+  "description": "Hardened Axum service using AuthUser extractor, auth middleware, parameterized sqlx::query(\"SELECT ... WHERE sku = $1\").bind(q), and static Command binary arguments."
+}

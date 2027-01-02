@@ -1,0 +1,14 @@
+{
+  "case_id": "rs_axum_tokio_sqlx_sqli",
+  "kind": "true_positive",
+  "language": "rust",
+  "framework": "axum",
+  "category": "sql_injection",
+  "expected_cwes": ["CWE-89"],
+  "expected_rule_prefixes": ["ast-", "v34-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "src/routes.rs::search_reports",
+  "sink_hint": "src/repo.rs::fetch_matching_reports (sqlx::query(&format!(...)))",
+  "description": "Axum GET handler /api/reports/search forwards query parameter into tokio::spawn background worker and sqlx::query(&format!(...)) dynamic SQL."
+}

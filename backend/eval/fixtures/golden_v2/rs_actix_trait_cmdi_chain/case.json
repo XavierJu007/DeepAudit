@@ -1,0 +1,14 @@
+{
+  "case_id": "rs_actix_trait_cmdi_chain",
+  "kind": "true_positive",
+  "language": "rust",
+  "framework": "actix-web",
+  "category": "command_injection",
+  "expected_cwes": ["CWE-78"],
+  "expected_rule_prefixes": ["ast-", "v34-", "sem-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 3,
+  "entrypoint_hint": "src/handlers.rs::run_diagnostic",
+  "sink_hint": "src/executors.rs::exec_shell_command (Command::new(\"sh\").arg(\"-c\").arg(cmd))",
+  "description": "Actix-web POST handler /api/diagnostics/run dispatches through a trait object (&dyn ProbeRunner) to ShellProbeRunner::run_probe and Command::new(\"sh\").arg(\"-c\").arg(cmd)."
+}
