@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import zipfile
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -18,7 +19,12 @@ from urllib.parse import quote, unquote, urlparse
 
 from app.models.project import Project
 from app.services.archive import MAX_ARCHIVE_BYTES, ArchiveError, extract_zip
-from app.services.git_ssh_service import GitSSHOperations, is_valid_branch_name, run_git_clone
+from app.services.git_ssh_service import (
+    GitSSHOperations,
+    is_valid_branch_name,
+    run_git_clone,
+    run_git_remote,
+)
 from app.utils.async_utils import prepare_in_thread
 from app.utils.git_transport import git_http_client, gitblit_http_remote, validate_git_url
 from app.utils.redaction import redact_secrets
@@ -28,6 +34,73 @@ logger = logging.getLogger(__name__)
 _WORKSPACE_ROOT = Path("/tmp/deepaudit")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HARDENED_GIT_FLAGS: tuple[str, ...] = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
+    "-c",
+    "core.askPass=",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "diff.external=",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.fd.allow=never",
+)
+_UNSAFE_GIT_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_PROXY_COMMAND",
+    }
+)
+_UNSAFE_LOCAL_CONFIG_KEY_RE = re.compile(
+    r"^(?:url\..*\.(?:insteadof|pushinsteadof)|http\..*\.proxy|http\.proxy|"
+    r"http\..*\.followredirects|remote\.origin\.(?:proxy|vcs|uploadpack|receivepack))$"
+)
+
+
+def _isolated_git_env(*, allow_protocols: str | None = "") -> dict[str, str]:
+    """Build a sanitized environment that blocks user/system git config and hook overrides."""
+    env = {k: v for k, v in os.environ.items() if k not in _UNSAFE_GIT_ENV_KEYS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if allow_protocols is not None:
+        env["GIT_ALLOW_PROTOCOL"] = allow_protocols
+    return env
+
+
+def _strip_untrusted_git_metadata(destination: str | Path) -> None:
+    """Remove any `.git` files or directories extracted from untrusted ZIP archives."""
+    dest = Path(destination)
+    for dirpath, dirnames, filenames in os.walk(dest, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname.casefold() == ".git":
+                shutil.rmtree(current / dname, ignore_errors=True)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            if fname.casefold() == ".git":
+                with suppress(OSError):
+                    (current / fname).unlink(missing_ok=True)
 
 
 @dataclass
@@ -68,10 +141,11 @@ def resolve_git_commit_sha(root: Path) -> str | None:
         return None
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            ["git", "-C", str(root), *_HARDENED_GIT_FLAGS, "rev-parse", "--verify", "HEAD"],
             check=False,
             capture_output=True,
             text=True,
+            env=_isolated_git_env(),
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
@@ -97,10 +171,11 @@ def resolve_git_diff_scope(root: Path, diff_base: str) -> DiffScope:
 
     def _run_git(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            ["git", "-C", str(root), *_HARDENED_GIT_FLAGS, *args],
             check=False,
             capture_output=True,
             text=True,
+            env=_isolated_git_env(),
             timeout=timeout,
         )
 
@@ -113,17 +188,87 @@ def resolve_git_diff_scope(root: Path, diff_base: str) -> DiffScope:
                 refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
             else:
                 refspec = base
-            fetched = _run_git(
-                ["fetch", "--no-tags", "--depth=50", "origin", refspec],
-                timeout=30,
-            )
-            if fetched.returncode != 0:
-                detail = redact_secrets((fetched.stderr or "").strip())[:200]
-                warning = f"Best-effort fetch for diff base '{base}' failed: {detail}"
+            cfg_proc = _run_git(["config", "--local", "-z", "--list"], timeout=10)
+            origin_url = ""
+            unsafe_transport = cfg_proc.returncode != 0
+            if cfg_proc.returncode == 0:
+                for entry in cfg_proc.stdout.split("\x00"):
+                    if not entry:
+                        continue
+                    key, _, value = entry.partition("\n")
+                    key_low = key.strip().lower()
+                    if _UNSAFE_LOCAL_CONFIG_KEY_RE.match(key_low):
+                        unsafe_transport = True
+                        break
+                    if key_low == "remote.origin.url":
+                        origin_url = value.strip()
+            if unsafe_transport:
+                warning = (
+                    f"Best-effort fetch for diff base '{base}' skipped: "
+                    "untrusted git transport configuration."
+                )
+            elif not origin_url:
+                warning = (
+                    f"Best-effort fetch for diff base '{base}' skipped: "
+                    "no origin remote configured."
+                )
+            elif not validate_git_url(origin_url):
+                warning = (
+                    f"Best-effort fetch for diff base '{base}' blocked: "
+                    "untrusted origin remote URL."
+                )
+            else:
+                try:
+                    fetch_env = _isolated_git_env(allow_protocols=None)
+                    fetch_env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+                    fetched = run_git_remote(
+                        [
+                            "git",
+                            "-C",
+                            str(root),
+                            *_HARDENED_GIT_FLAGS,
+                            "fetch",
+                            "--no-tags",
+                            "--depth=50",
+                            "--",
+                        ],
+                        origin_url,
+                        refspec,
+                        env=fetch_env,
+                        timeout=30,
+                    )
+                    if fetched.returncode != 0:
+                        detail = redact_secrets((fetched.stderr or "").strip())[:200]
+                        warning = f"Best-effort fetch for diff base '{base}' failed: {detail}"
+                except ValueError as exc:
+                    warning = (
+                        f"Best-effort fetch for diff base '{base}' blocked: "
+                        f"{redact_secrets(str(exc))[:200]}"
+                    )
 
-        diff_proc = _run_git(["diff", "--unified=0", "--no-color", f"{base}...HEAD", "--"])
+        diff_proc = _run_git(
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--unified=0",
+                "--no-color",
+                f"{base}...HEAD",
+                "--",
+            ]
+        )
         if diff_proc.returncode != 0:
-            diff_proc = _run_git(["diff", "--unified=0", "--no-color", f"{base}..HEAD", "--"])
+            diff_proc = _run_git(
+                [
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--unified=0",
+                    "--no-color",
+                    f"{base}..HEAD",
+                    "--",
+                ]
+            )
         if diff_proc.returncode != 0:
             detail = redact_secrets((diff_proc.stderr or "").strip())[:200]
             return DiffScope(
@@ -196,6 +341,7 @@ def _extract_workspace(archive, destination, with_fingerprint, *, cancel_check):
         archive.seek(0)
     with zipfile.ZipFile(archive, "r") as zip_ref:
         extract_zip(zip_ref, destination, cancel_check=cancel_check)
+    _strip_untrusted_git_metadata(destination)
     return digest.hexdigest() if with_fingerprint else None
 
 
@@ -203,10 +349,11 @@ def workspace_fingerprint(root: Path) -> str:
     """Identify a checkout, or the contents of a directory supplied by a custom loader."""
     if (root / ".git").exists():
         head = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            ["git", "-C", str(root), *_HARDENED_GIT_FLAGS, "rev-parse", "--verify", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
+            env=_isolated_git_env(),
             timeout=10,
         ).stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):

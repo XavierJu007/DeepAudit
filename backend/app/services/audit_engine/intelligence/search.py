@@ -65,7 +65,9 @@ def workspace_path(path: str) -> str:
     return parsed.as_posix()
 
 
-async def checked_search_path(sandbox: SandboxProtocol, path: str) -> str:
+async def checked_search_path(sandbox: SandboxProtocol | None, path: str) -> str:
+    if sandbox is None:
+        raise RuntimeError("Sandbox unavailable")
     relative = workspace_path(path)
     if relative == ".":
         return "."
@@ -83,12 +85,14 @@ async def checked_search_path(sandbox: SandboxProtocol, path: str) -> str:
 
 
 async def workspace_files(
-    sandbox: SandboxProtocol,
+    sandbox: SandboxProtocol | None,
     exclude_dirs: Collection[str] = EXCLUDE_DIRS,
     *,
     timeout: float = 60,
 ) -> list[str]:
     """List in-scope paths once for sandbox-only language and manifest detection."""
+    if sandbox is None:
+        raise RuntimeError("Sandbox unavailable")
     cmd = ["rg", "--files", "--hidden", "--null", "--no-config", "--no-require-git"]
     for name in sorted({*exclude_dirs, "*.min.js"}):
         cmd.extend(["--glob", f"!{name}"])
@@ -173,7 +177,7 @@ def ast_match(item: dict) -> AstMatch:
 
 
 class SandboxSearchEngine:
-    def __init__(self, sandbox: SandboxProtocol, exclude_patterns: Collection[str] = ()):
+    def __init__(self, sandbox: SandboxProtocol | None, exclude_patterns: Collection[str] = ()):
         self.sandbox = sandbox
         self.exclude_patterns = normalized_exclude_patterns(exclude_patterns)
         self.exclude_globs = (*EXCLUDE_GLOBS, *(f"!{pattern}" for pattern in self.exclude_patterns))

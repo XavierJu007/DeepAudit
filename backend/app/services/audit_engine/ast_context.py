@@ -89,6 +89,10 @@ _ALLOWLIST_NAME_RE = re.compile(
     r"allow(?:ed)?_?(?:hosts?|domains?|origins?|urls?)|host_?allowlist|whitelist|validate_?host|is_?allowed_?host|check_?host|verify_?host|safe_?url",
     re.I,
 )
+_BLOCKLIST_NAME_RE = re.compile(
+    r"(?:block(?:ed|list)?|deny(?:list)?|disallow(?:ed)?|unallowed|blacklist|forbidden|banned)",
+    re.I,
+)
 _PATH_GUARD_NAME_RE = re.compile(
     r"is_relative_to|commonpath|safe_join|secure_filename|validate_?path|is_?safe_?path|resolve_?safe_?path|check_?path",
     re.I,
@@ -155,7 +159,36 @@ _JAVA_AUTH_ANNOTATIONS = frozenset({"PreAuthorize", "Secured", "RolesAllowed"})
 _JAVA_SQL_METHODS = frozenset({"prepareStatement", "prepareCall", "createNativeQuery"})
 _JAVA_COERCION_FUNCS = frozenset({"parseInt", "parseLong", "parseDouble", "fromString"})
 
-_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell"})
+_SHELL_BINARIES = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ash",
+        "csh",
+        "tcsh",
+        "fish",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+    }
+)
+_INTERPRETER_BIN_RE = re.compile(
+    r"^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php(?:\d+(?:\.\d+)*)?|lua|g?awk|mawk)(?:\.exe)?$",
+    re.I,
+)
+_WRAPPER_BINARIES = frozenset(
+    {"env", "sudo", "doas", "nohup", "timeout", "xargs", "nice", "strace"}
+)
+_INLINE_SHELL_FLAG_RE = re.compile(
+    r"^(?:-[a-z]*c[a-z]*|/c|-(?:command|encodedcommand|enc))$", re.I
+)
+_INLINE_INTERP_FLAG_RE = re.compile(r"^(?:-[a-z]*c|-e|-r|--eval|--exec)$", re.I)
 _NEXT_ROUTE_RE = re.compile(
     r"(?:^|/)(?:app/(?:.*/)?route\.[cm]?[jt]sx?$|pages/api/.*\.[cm]?[jt]sx?$)"
 )
@@ -322,7 +355,27 @@ def _is_tenant_or_authz_symbol(name: str) -> bool:
 
 
 def _is_allowlist_name(name: str) -> bool:
-    return bool(_ALLOWLIST_NAME_RE.search(name))
+    return bool(_ALLOWLIST_NAME_RE.search(name)) and not bool(_BLOCKLIST_NAME_RE.search(name))
+
+
+def _classify_subprocess_argv(cmd_val: str | None, arg_vals: list[str | None]) -> str | None:
+    """Return ``unsafe_subprocess``, ``safe_subprocess_list``, or ``None`` (uncertain/dynamic)."""
+    if not cmd_val:
+        return None
+    bin_name = PurePosixPath(cmd_val.replace("\\", "/")).name.lower()
+    if not bin_name:
+        return None
+    if bin_name in _SHELL_BINARIES:
+        if any(a is not None and _INLINE_SHELL_FLAG_RE.match(a.strip()) for a in arg_vals):
+            return "unsafe_subprocess"
+        return None
+    if _INTERPRETER_BIN_RE.match(bin_name):
+        if any(a is not None and _INLINE_INTERP_FLAG_RE.match(a.strip()) for a in arg_vals):
+            return "unsafe_subprocess"
+        return None
+    if bin_name in _WRAPPER_BINARIES:
+        return None
+    return "safe_subprocess_list"
 
 
 def _is_path_guard_name(name: str) -> bool:
@@ -625,6 +678,34 @@ def _py_inspect_function(
     dynamic_sql_vars: set[str] = set()
     has_resolve = False
 
+    def _discard_target(tgt: ast.AST) -> None:
+        if isinstance(tgt, ast.Name):
+            const_vars.discard(tgt.id)
+            const_str_map.pop(tgt.id, None)
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for elt in tgt.elts:
+                _discard_target(elt)
+
+    def _apply_assign_value(targets: list[ast.expr], value: ast.expr) -> None:
+        if _py_is_const_expr(value, const_vars):
+            val = _py_const_string_value(value, const_str_map)
+            for tgt in targets:
+                if isinstance(tgt, ast.Name):
+                    const_vars.add(tgt.id)
+                    dynamic_sql_vars.discard(tgt.id)
+                    if val is not None:
+                        const_str_map[tgt.id] = val
+                    else:
+                        const_str_map.pop(tgt.id, None)
+                else:
+                    _discard_target(tgt)
+        else:
+            is_dyn = _py_is_dynamic_sql(value, const_vars)
+            for tgt in targets:
+                _discard_target(tgt)
+                if is_dyn and isinstance(tgt, ast.Name):
+                    dynamic_sql_vars.add(tgt.id)
+
     def _visit(node: ast.AST) -> None:
         nonlocal has_resolve
         if (
@@ -633,26 +714,33 @@ def _py_inspect_function(
         ):
             return
         if isinstance(node, ast.Assign):
-            if _py_is_const_expr(node.value, const_vars):
-                val = _py_const_string_value(node.value, const_str_map)
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        const_vars.add(tgt.id)
-                        dynamic_sql_vars.discard(tgt.id)
-                        if val is not None:
-                            const_str_map[tgt.id] = val
+            _apply_assign_value(node.targets, node.value)
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is None:
+                _discard_target(node.target)
             else:
-                if _py_is_dynamic_sql(node.value, const_vars):
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name):
-                            dynamic_sql_vars.add(tgt.id)
-                            const_vars.discard(tgt.id)
-                            const_str_map.pop(tgt.id, None)
+                _apply_assign_value([node.target], node.value)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                tname = node.target.id
+                if tname in const_vars and _py_is_const_expr(node.value, const_vars):
+                    if isinstance(node.op, ast.Add) and tname in const_str_map:
+                        rhs_val = _py_const_string_value(node.value, const_str_map)
+                        if rhs_val is not None:
+                            const_str_map[tname] = const_str_map[tname] + rhs_val
+                        else:
+                            const_str_map.pop(tname, None)
+                    else:
+                        const_str_map.pop(tname, None)
                 else:
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name):
-                            const_vars.discard(tgt.id)
-                            const_str_map.pop(tgt.id, None)
+                    const_vars.discard(tname)
+                    const_str_map.pop(tname, None)
+                    if isinstance(node.op, (ast.Add, ast.Mod)) or _py_is_dynamic_sql(
+                        node.value, const_vars
+                    ):
+                        dynamic_sql_vars.add(tname)
+            else:
+                _discard_target(node.target)
         elif isinstance(node, ast.If):
             test_src = ast.unparse(node.test) if hasattr(ast, "unparse") else ""
             low = test_src.lower()
@@ -683,9 +771,13 @@ def _py_inspect_function(
                         detail=f"if {test_src[:100]}",
                     )
                 )
-            if _is_allowlist_name(test_src) or (
-                ("hostname" in low or "netloc" in low or "host" in low) and " in " in low
-            ):
+            is_literal_substr_in = (
+                isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Constant)
+                and isinstance(node.test.left.value, str)
+                and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.test.ops)
+            )
+            if _is_allowlist_name(test_src) and not is_literal_substr_in:
                 info.sink_defenses.append(
                     AstGuardInfo(
                         kind="ssrf_allowlist",
@@ -816,15 +908,14 @@ def _py_inspect_function(
                 shell_true = any(
                     kw.arg == "shell"
                     and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
+                    and bool(kw.value.value)
                     for kw in node.keywords
                 )
                 shell_unknown = any(
                     kw.arg == "shell" and not isinstance(kw.value, ast.Constant)
                     for kw in node.keywords
                 )
-                shell_cmd = bool(node.args and _py_is_shell_list_cmd(node.args[0]))
-                if shell_true or shell_cmd:
+                if shell_true:
                     info.unsafe_sinks.append(
                         AstGuardInfo(
                             kind="unsafe_subprocess",
@@ -839,25 +930,40 @@ def _py_inspect_function(
                     and node.args
                     and isinstance(node.args[0], (ast.List, ast.Tuple))
                 ):
-                    info.sink_defenses.append(
-                        AstGuardInfo(
-                            kind="safe_subprocess_list",
-                            symbol=dotted or name,
-                            file_path=rel_path,
-                            line=node.lineno,
-                            detail=f"{dotted or name}([...], shell=False)",
-                        )
-                    )
-                    if all(_py_is_const_expr(elt, const_vars) for elt in node.args[0].elts):
-                        info.sink_defenses.append(
+                    elts = node.args[0].elts
+                    cmd_val = _py_const_string_value(elts[0], const_str_map) if elts else None
+                    arg_vals = [_py_const_string_value(elt, const_str_map) for elt in elts[1:]]
+                    verdict = _classify_subprocess_argv(cmd_val, arg_vals)
+                    if verdict == "unsafe_subprocess":
+                        info.unsafe_sinks.append(
                             AstGuardInfo(
-                                kind="constant_only_input",
+                                kind="unsafe_subprocess",
                                 symbol=dotted or name,
                                 file_path=rel_path,
                                 line=node.lineno,
-                                detail=f"constant command args in {dotted or name}",
+                                detail=ast.unparse(node)[:120],
                             )
                         )
+                    elif verdict == "safe_subprocess_list":
+                        info.sink_defenses.append(
+                            AstGuardInfo(
+                                kind="safe_subprocess_list",
+                                symbol=dotted or name,
+                                file_path=rel_path,
+                                line=node.lineno,
+                                detail=f"{dotted or name}([...], shell=False)",
+                            )
+                        )
+                        if all(_py_is_const_expr(elt, const_vars) for elt in elts):
+                            info.sink_defenses.append(
+                                AstGuardInfo(
+                                    kind="constant_only_input",
+                                    symbol=dotted or name,
+                                    file_path=rel_path,
+                                    line=node.lineno,
+                                    detail=f"constant command args in {dotted or name}",
+                                )
+                            )
             if dotted in {"os.system", "os.popen"}:
                 info.unsafe_sinks.append(
                     AstGuardInfo(
@@ -1037,6 +1143,34 @@ def _ts_is_const_string(node: Any, const_vars: set[str]) -> bool:
     return False
 
 
+def _ts_const_string_value(node: Any, const_str_map: dict[str, str]) -> str | None:
+    if node is None:
+        return None
+    if node.type in {
+        "string",
+        "interpreted_string_literal",
+        "raw_string_literal",
+        "string_literal",
+    }:
+        raw = _node_text(node)
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"', "`"}:
+            return raw[1:-1]
+        return raw.strip("'\"`")
+    if node.type == "template_string":
+        if any(c.type == "template_substitution" for c in node.named_children):
+            return None
+        raw = _node_text(node)
+        return raw[1:-1] if len(raw) >= 2 and raw[0] == "`" and raw[-1] == "`" else raw
+    if node.type == "identifier":
+        return const_str_map.get(_node_text(node))
+    if node.type == "binary_expression":
+        left = _ts_const_string_value(node.child_by_field_name("left"), const_str_map)
+        right = _ts_const_string_value(node.child_by_field_name("right"), const_str_map)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
 def _ts_is_dynamic_sql(node: Any, const_vars: set[str]) -> bool:
     if node.type == "template_string":
         return any(c.type == "template_substitution" for c in node.named_children)
@@ -1047,6 +1181,48 @@ def _ts_is_dynamic_sql(node: Any, const_vars: set[str]) -> bool:
         if tail in {"Sprintf", "concat", "format"}:
             return True
     return False
+
+
+def _ts_apply_assignment(
+    vname: str,
+    val_node: Any,
+    const_vars: set[str],
+    const_str_map: dict[str, str],
+    dyn_sql_vars: set[str],
+    *,
+    op: str = "=",
+) -> None:
+    """Update or invalidate constant-string tracking on Tree-sitter assignments."""
+    if op == "+=":
+        if vname in const_vars and _ts_is_const_string(val_node, const_vars):
+            rhs_val = _ts_const_string_value(val_node, const_str_map)
+            if rhs_val is not None and vname in const_str_map:
+                const_str_map[vname] = const_str_map[vname] + rhs_val
+            else:
+                const_str_map.pop(vname, None)
+        else:
+            const_vars.discard(vname)
+            const_str_map.pop(vname, None)
+            dyn_sql_vars.add(vname)
+    elif op in {"=", ":="}:
+        if _ts_is_const_string(val_node, const_vars):
+            const_vars.add(vname)
+            dyn_sql_vars.discard(vname)
+            sval = _ts_const_string_value(val_node, const_str_map)
+            if sval is not None:
+                const_str_map[vname] = sval
+            else:
+                const_str_map.pop(vname, None)
+        else:
+            const_vars.discard(vname)
+            const_str_map.pop(vname, None)
+            if _ts_is_dynamic_sql(val_node, const_vars):
+                dyn_sql_vars.add(vname)
+    else:
+        const_vars.discard(vname)
+        const_str_map.pop(vname, None)
+        if _ts_is_dynamic_sql(val_node, const_vars):
+            dyn_sql_vars.add(vname)
 
 
 def _extract_js_ts_ast_info(rel_path: str, text: str, language: str) -> FileAstInfo:
@@ -1102,6 +1278,7 @@ def _extract_js_ts_ast_info(rel_path: str, text: str, language: str) -> FileAstI
             is_entrypoint=bool(extra_eps),
         )
         const_vars: set[str] = set()
+        const_str_map: dict[str, str] = {}
         dyn_sql_vars: set[str] = set()
         has_path_resolve = False
 
@@ -1114,13 +1291,28 @@ def _extract_js_ts_ast_info(rel_path: str, text: str, language: str) -> FileAstI
                     and val_node is not None
                     and name_node.type == "identifier"
                 ):
-                    vname = _node_text(name_node)
-                    if _ts_is_const_string(val_node, const_vars):
-                        const_vars.add(vname)
-                        dyn_sql_vars.discard(vname)
-                    elif _ts_is_dynamic_sql(val_node, const_vars):
-                        dyn_sql_vars.add(vname)
-                        const_vars.discard(vname)
+                    _ts_apply_assignment(
+                        _node_text(name_node),
+                        val_node,
+                        const_vars,
+                        const_str_map,
+                        dyn_sql_vars,
+                        op="=",
+                    )
+            elif sub.type in {"assignment_expression", "augmented_assignment_expression"}:
+                left = sub.child_by_field_name("left")
+                right = sub.child_by_field_name("right")
+                if left is not None and right is not None and left.type == "identifier":
+                    op_node = sub.child_by_field_name("operator")
+                    op = _node_text(op_node) if op_node is not None else "="
+                    _ts_apply_assignment(
+                        _node_text(left),
+                        right,
+                        const_vars,
+                        const_str_map,
+                        dyn_sql_vars,
+                        op=op,
+                    )
             elif sub.type == "if_statement":
                 cond = sub.child_by_field_name("condition")
                 cond_text = _node_text(cond) if cond is not None else ""
@@ -1137,8 +1329,9 @@ def _extract_js_ts_ast_info(rel_path: str, text: str, language: str) -> FileAstI
                             detail=f"if {cond_text[:100]}",
                         )
                     )
-                if _is_allowlist_name(cond_text) or (
-                    ("hostname" in low or "host" in low) and ("includes" in low or "has(" in low)
+                if _is_allowlist_name(cond_text) and not re.search(
+                    r"\b(?:host|hostname|netloc)\s*\.\s*(?:includes|indexOf|startsWith|endsWith)\s*\(",
+                    low,
                 ):
                     fn.sink_defenses.append(
                         AstGuardInfo(
@@ -1275,9 +1468,18 @@ def _extract_js_ts_ast_info(rel_path: str, text: str, language: str) -> FileAstI
                 elif tail in _JS_SAFE_PROC_FUNCS and args:
                     raw_sub = _node_text(sub)
                     has_shell_true = bool(re.search(r"\bshell\s*:\s*true\b", raw_sub))
+                    has_shell_unknown = bool(re.search(r"\bshell\s*:(?!\s*false\b)", raw_sub))
                     has_array_args = len(args) >= 2 and args[1].type == "array"
-                    is_shell_cmd = has_array_args and _ts_is_shell_array_cmd(args[0], args[1])
-                    if has_shell_true or is_shell_cmd:
+                    cmd_val = _ts_const_string_value(args[0], const_str_map)
+                    arg_vals = (
+                        [_ts_const_string_value(c, const_str_map) for c in args[1].named_children]
+                        if has_array_args
+                        else []
+                    )
+                    verdict = (
+                        _classify_subprocess_argv(cmd_val, arg_vals) if has_array_args else None
+                    )
+                    if has_shell_true or verdict == "unsafe_subprocess":
                         fn.unsafe_sinks.append(
                             AstGuardInfo(
                                 kind="unsafe_subprocess",
@@ -1287,7 +1489,11 @@ def _extract_js_ts_ast_info(rel_path: str, text: str, language: str) -> FileAstI
                                 detail=raw_sub[:120],
                             )
                         )
-                    elif has_array_args:
+                    elif (
+                        has_array_args
+                        and not has_shell_unknown
+                        and verdict == "safe_subprocess_list"
+                    ):
                         fn.sink_defenses.append(
                             AstGuardInfo(
                                 kind="safe_subprocess_list",
@@ -1529,6 +1735,7 @@ def _extract_go_ast_info(rel_path: str, text: str) -> FileAstInfo:
                 params=params,
             )
             const_vars: set[str] = set()
+            const_str_map: dict[str, str] = {}
             dyn_sql_vars: set[str] = set()
             has_clean = False
             local_middleware: list[AstGuardInfo] = []
@@ -1537,17 +1744,28 @@ def _extract_go_ast_info(rel_path: str, text: str) -> FileAstInfo:
                 if sub.type in {"short_var_declaration", "assignment_statement"}:
                     left = sub.child_by_field_name("left")
                     right = sub.child_by_field_name("right")
+                    op_node = sub.child_by_field_name("operator")
+                    op = _node_text(op_node) if op_node is not None else ":="
                     if left is not None and right is not None:
-                        lhs = _node_text(left).strip()
-                        rhs_nodes = right.named_children
-                        if rhs_nodes:
-                            rhs0 = rhs_nodes[0]
-                            if _ts_is_const_string(rhs0, const_vars):
-                                const_vars.add(lhs)
-                                dyn_sql_vars.discard(lhs)
-                            elif _ts_is_dynamic_sql(rhs0, const_vars):
-                                dyn_sql_vars.add(lhs)
-                                const_vars.discard(lhs)
+                        lhs_nodes = list(left.named_children)
+                        rhs_nodes = list(right.named_children)
+                        if len(lhs_nodes) == len(rhs_nodes):
+                            for lhs_n, rhs_n in zip(lhs_nodes, rhs_nodes, strict=False):
+                                if lhs_n.type == "identifier":
+                                    _ts_apply_assignment(
+                                        _node_text(lhs_n),
+                                        rhs_n,
+                                        const_vars,
+                                        const_str_map,
+                                        dyn_sql_vars,
+                                        op=op,
+                                    )
+                        else:
+                            for lhs_n in lhs_nodes:
+                                if lhs_n.type == "identifier":
+                                    lhs = _node_text(lhs_n)
+                                    const_vars.discard(lhs)
+                                    const_str_map.pop(lhs, None)
                 elif sub.type == "if_statement":
                     cond = sub.child_by_field_name("condition")
                     cond_text = _node_text(cond) if cond is not None else ""
@@ -1723,13 +1941,12 @@ def _extract_go_ast_info(rel_path: str, text: str) -> FileAstInfo:
                             )
                     if dotted in {"exec.Command", "exec.CommandContext"} and args:
                         cmd_idx = 1 if dotted.endswith("Context") and len(args) >= 2 else 0
-                        cmd_text = _node_text(args[cmd_idx]).strip('"').lower()
-                        second_text = (
-                            _node_text(args[cmd_idx + 1]).strip('"').lower()
-                            if len(args) > cmd_idx + 1
-                            else ""
-                        )
-                        if cmd_text in _SHELL_BINARIES and second_text in {"-c", "/c"}:
+                        cmd_val = _ts_const_string_value(args[cmd_idx], const_str_map)
+                        arg_vals = [
+                            _ts_const_string_value(a, const_str_map) for a in args[cmd_idx + 1 :]
+                        ]
+                        verdict = _classify_subprocess_argv(cmd_val, arg_vals)
+                        if verdict == "unsafe_subprocess":
                             fn.unsafe_sinks.append(
                                 AstGuardInfo(
                                     kind="unsafe_subprocess",
@@ -1739,7 +1956,7 @@ def _extract_go_ast_info(rel_path: str, text: str) -> FileAstInfo:
                                     detail=_node_text(sub)[:120],
                                 )
                             )
-                        else:
+                        elif verdict == "safe_subprocess_list":
                             fn.sink_defenses.append(
                                 AstGuardInfo(
                                     kind="safe_subprocess_list",
@@ -1894,20 +2111,37 @@ def _extract_java_ast_info(rel_path: str, text: str) -> FileAstInfo:
                 )
 
         const_vars: set[str] = set()
+        const_str_map: dict[str, str] = {}
         dyn_sql_vars: set[str] = set()
         has_normalize = False
+
         for sub in _walk_ts(body):
             if sub.type == "variable_declarator":
                 vn = sub.child_by_field_name("name")
                 vv = sub.child_by_field_name("value")
-                if vn is not None and vv is not None:
-                    vname = _node_text(vn)
-                    if _ts_is_const_string(vv, const_vars):
-                        const_vars.add(vname)
-                        dyn_sql_vars.discard(vname)
-                    elif _ts_is_dynamic_sql(vv, const_vars):
-                        dyn_sql_vars.add(vname)
-                        const_vars.discard(vname)
+                if vn is not None and vv is not None and vn.type == "identifier":
+                    _ts_apply_assignment(
+                        _node_text(vn),
+                        vv,
+                        const_vars,
+                        const_str_map,
+                        dyn_sql_vars,
+                        op="=",
+                    )
+            elif sub.type == "assignment_expression":
+                left = sub.child_by_field_name("left")
+                right = sub.child_by_field_name("right")
+                if left is not None and right is not None and left.type == "identifier":
+                    op_node = sub.child_by_field_name("operator")
+                    op = _node_text(op_node) if op_node is not None else "="
+                    _ts_apply_assignment(
+                        _node_text(left),
+                        right,
+                        const_vars,
+                        const_str_map,
+                        dyn_sql_vars,
+                        op=op,
+                    )
             elif sub.type == "if_statement":
                 cond = sub.child_by_field_name("condition")
                 cond_text = _node_text(cond) if cond is not None else ""
@@ -1922,7 +2156,10 @@ def _extract_java_ast_info(rel_path: str, text: str) -> FileAstInfo:
                             detail=f"if {cond_text[:100]}",
                         )
                     )
-                if _is_allowlist_name(cond_text) or ("gethost()" in low and "contains(" in low):
+                if _is_allowlist_name(cond_text) and not re.search(
+                    r"\bgethost\s*\(\s*\)\s*\.\s*(?:contains|indexOf|startsWith|endsWith)\s*\(",
+                    low,
+                ):
                     fn.sink_defenses.append(
                         AstGuardInfo(
                             kind="ssrf_allowlist",
@@ -1937,7 +2174,23 @@ def _extract_java_ast_info(rel_path: str, text: str) -> FileAstInfo:
                 tname = _node_text(type_node) if type_node is not None else ""
                 if _tail_ident(tname) == "ProcessBuilder":
                     raw = _node_text(sub)
-                    if re.search(r'"(?:sh|bash|cmd(?:\.exe)?)"\s*,\s*"(?:-c|/c)"', raw, re.I):
+                    pb_args = _ts_args(sub)
+                    argv_nodes = pb_args
+                    if len(pb_args) == 1 and pb_args[0].type == "method_invocation":
+                        mname_node = pb_args[0].child_by_field_name("name")
+                        mtail = _node_text(mname_node) if mname_node is not None else ""
+                        if mtail in {"asList", "of", "singletonList"}:
+                            argv_nodes = _ts_args(pb_args[0])
+                        else:
+                            argv_nodes = []
+                    cmd_val = (
+                        _ts_const_string_value(argv_nodes[0], const_str_map)
+                        if argv_nodes
+                        else None
+                    )
+                    arg_vals = [_ts_const_string_value(a, const_str_map) for a in argv_nodes[1:]]
+                    verdict = _classify_subprocess_argv(cmd_val, arg_vals)
+                    if verdict == "unsafe_subprocess":
                         fn.unsafe_sinks.append(
                             AstGuardInfo(
                                 kind="unsafe_subprocess",
@@ -1947,7 +2200,7 @@ def _extract_java_ast_info(rel_path: str, text: str) -> FileAstInfo:
                                 detail=raw[:120],
                             )
                         )
-                    else:
+                    elif verdict == "safe_subprocess_list":
                         fn.sink_defenses.append(
                             AstGuardInfo(
                                 kind="safe_subprocess_list",

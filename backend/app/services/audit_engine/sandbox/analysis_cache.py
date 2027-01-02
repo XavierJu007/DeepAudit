@@ -10,11 +10,20 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
-from dataclasses import dataclass
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +33,29 @@ _DEFAULT_EXCLUDES: frozenset[str] = frozenset(
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 _MANIFEST_NAME = "manifest.json"
 _HASH_CHUNK_BYTES = 65536
+_LOCKS_GUARD = threading.Lock()
+
+
+class _KeyLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_KEY_LOCKS: weakref.WeakValueDictionary[tuple[Path, str], _KeyLock] = weakref.WeakValueDictionary()
+
+
+def _cleanup_path(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def _default_cache_root() -> Path:
@@ -169,8 +201,12 @@ class CacheEntry:
 class CacheHit:
     entry: CacheEntry
     artifact_path: Path
+    _manager: AnalysisCacheManager | None = field(default=None, repr=False, compare=False)
 
     def read_bytes(self) -> bytes:
+        if self._manager is not None:
+            with self._manager._acquire_write_lock(self.entry.key):
+                return self.artifact_path.read_bytes()
         return self.artifact_path.read_bytes()
 
 
@@ -306,6 +342,54 @@ class AnalysisCacheManager:
         )
         return entry, resolved_artifact, entry.engine, False
 
+    @contextmanager
+    def _acquire_write_lock(self, key: str) -> Iterator[None]:
+        lock_key = (self._root, key)
+        with _LOCKS_GUARD:
+            holder = _KEY_LOCKS.get(lock_key)
+            if holder is None:
+                holder = _KeyLock()
+                _KEY_LOCKS[lock_key] = holder
+        with holder.lock:
+            if fcntl is None:
+                yield
+                return
+            lock_dir = self._root / ".locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = lock_dir / f"{key}.lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _is_valid_entry_for(
+        self,
+        entry: CacheEntry | None,
+        artifact_path: Path | None,
+        *,
+        key: str,
+        engine: str,
+        engine_version: str,
+        source_tree_hash: str,
+        query_pack_hash: str,
+        project_id: str,
+    ) -> bool:
+        return bool(
+            entry is not None
+            and artifact_path is not None
+            and entry.key == key
+            and entry.engine == engine
+            and entry.engine_version == engine_version
+            and entry.source_tree_hash == source_tree_hash
+            and entry.query_pack_hash == query_pack_hash
+            and entry.project_id == project_id
+        )
+
     def lookup(
         self,
         engine: str,
@@ -318,21 +402,25 @@ class AnalysisCacheManager:
         entry_dir = self._entry_dir(key)
         if not entry_dir.is_dir() or entry_dir.is_symlink():
             return None
-        entry, artifact_path, _, _ = self._load_and_validate_entry(entry_dir)
-        if (
-            entry is None
-            or artifact_path is None
-            or entry.key != key
-            or entry.engine != engine
-            or entry.engine_version != engine_version
-            or entry.source_tree_hash != source_tree_hash
-            or entry.query_pack_hash != query_pack_hash
-            or entry.project_id != project_id
-        ):
+        with self._acquire_write_lock(key):
+            if not entry_dir.is_dir() or entry_dir.is_symlink():
+                return None
+            entry, artifact_path, _, _ = self._load_and_validate_entry(entry_dir)
+            if self._is_valid_entry_for(
+                entry,
+                artifact_path,
+                key=key,
+                engine=engine,
+                engine_version=engine_version,
+                source_tree_hash=source_tree_hash,
+                query_pack_hash=query_pack_hash,
+                project_id=project_id,
+            ):
+                assert entry is not None and artifact_path is not None
+                return CacheHit(entry=entry, artifact_path=artifact_path, _manager=self)
             logger.warning("Removing corrupt or expired analysis cache entry %s", key[:12])
             shutil.rmtree(entry_dir, ignore_errors=True)
             return None
-        return CacheHit(entry=entry, artifact_path=artifact_path)
 
     def _write_entry(
         self,
@@ -351,50 +439,54 @@ class AnalysisCacheManager:
         final_dir = self._entry_dir(key)
         safe_name = _safe_filename(filename)
 
-        staging_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=self._root))
-        backup_dir: Path | None = None
-        try:
-            staged_artifact = staging_dir / safe_name
-            if source_path is not None:
-                shutil.copyfile(source_path, staged_artifact)
-            else:
-                staged_artifact.write_bytes(payload if payload is not None else b"")
-            size_bytes, content_sha256 = _sha256_file(staged_artifact)
-            entry = CacheEntry(
-                key=key,
-                engine=engine,
-                engine_version=engine_version,
-                source_tree_hash=source_tree_hash,
-                query_pack_hash=query_pack_hash,
-                project_id=project_id,
-                filename=safe_name,
-                content_sha256=content_sha256,
-                size_bytes=size_bytes,
-                created_at=time.time(),
-                status="READY",
-            )
-            (staging_dir / _MANIFEST_NAME).write_text(
-                json.dumps(entry.to_manifest(), separators=(",", ":")),
-                encoding="utf-8",
-            )
-            # On POSIX, os.replace cannot overwrite a non-empty directory; move existing aside first.
-            if final_dir.exists() or final_dir.is_symlink():
-                backup_dir = self._root / f".old-{uuid4().hex}"
-                os.replace(final_dir, backup_dir)
+        with self._acquire_write_lock(key):
+            staging_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=self._root))
+            backup_dir: Path | None = None
             try:
-                os.replace(staging_dir, final_dir)
-            except OSError:
-                if backup_dir is not None and backup_dir.exists():
-                    os.replace(backup_dir, final_dir)
-                    backup_dir = None
-                raise
-            if backup_dir is not None:
-                shutil.rmtree(backup_dir, ignore_errors=True)
-            return entry
-        except BaseException:
-            if staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
+                staged_artifact = staging_dir / safe_name
+                if source_path is not None:
+                    shutil.copyfile(source_path, staged_artifact)
+                else:
+                    staged_artifact.write_bytes(payload if payload is not None else b"")
+                size_bytes, content_sha256 = _sha256_file(staged_artifact)
+                entry = CacheEntry(
+                    key=key,
+                    engine=engine,
+                    engine_version=engine_version,
+                    source_tree_hash=source_tree_hash,
+                    query_pack_hash=query_pack_hash,
+                    project_id=project_id,
+                    filename=safe_name,
+                    content_sha256=content_sha256,
+                    size_bytes=size_bytes,
+                    created_at=time.time(),
+                    status="READY",
+                )
+                (staging_dir / _MANIFEST_NAME).write_text(
+                    json.dumps(entry.to_manifest(), separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                # On POSIX, os.replace cannot overwrite a non-empty directory; move existing aside first.
+                if final_dir.exists() or final_dir.is_symlink():
+                    backup_dir = self._root / f".old-{uuid4().hex}"
+                    try:
+                        os.replace(final_dir, backup_dir)
+                    except FileNotFoundError:
+                        backup_dir = None
+                try:
+                    os.replace(staging_dir, final_dir)
+                except OSError:
+                    if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
+                        try:
+                            os.replace(backup_dir, final_dir)
+                            backup_dir = None
+                        except OSError:
+                            pass
+                    raise
+                return entry
+            finally:
+                _cleanup_path(staging_dir)
+                _cleanup_path(backup_dir)
 
     def store(
         self,
@@ -464,8 +556,8 @@ class AnalysisCacheManager:
             deleted_entries += 1
         if self._root.is_dir():
             for child in self._root.iterdir():
-                if child.name.startswith((".tmp-", ".old-")) and child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
+                if child.name.startswith((".tmp-", ".old-")) or child.name == ".locks":
+                    _cleanup_path(child)
         return {"deleted_entries": deleted_entries, "freed_bytes": freed_bytes}
 
     def purge_expired(self, ttl_days: int | None = None) -> dict[str, int]:
@@ -494,6 +586,17 @@ class AnalysisCacheManager:
                 freed_bytes += _dir_size_bytes(entry_dir)
                 shutil.rmtree(entry_dir, ignore_errors=True)
                 deleted_entries += 1
+        if self._root.is_dir():
+            orphan_cutoff = min(cutoff, time.time() - 3600)
+            for child in self._root.iterdir():
+                if not child.name.startswith((".tmp-", ".old-")):
+                    continue
+                try:
+                    if child.stat().st_mtime < orphan_cutoff:
+                        freed_bytes += _dir_size_bytes(child) if child.is_dir() else 0
+                        _cleanup_path(child)
+                except OSError:
+                    continue
         return {"deleted_entries": deleted_entries, "freed_bytes": freed_bytes}
 
     def cache_stats(self) -> dict[str, Any]:

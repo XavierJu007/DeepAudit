@@ -155,9 +155,11 @@ class _Session:
             )
             await self.send({"method": "initialized", "params": {}})
 
-    async def open(self, sandbox: SandboxProtocol, path: str, uri: str, lang: str) -> bool:
+    async def open(self, sandbox: SandboxProtocol | None, path: str, uri: str, lang: str) -> bool:
         if uri in self.opened:
             return True
+        if sandbox is None:
+            return False
         async with asyncio.timeout(self.timeout):
             try:
                 path = await checked_search_path(sandbox, path)
@@ -249,7 +251,7 @@ class LSPBridge:
 
     def __init__(
         self,
-        sandbox: SandboxProtocol,
+        sandbox: SandboxProtocol | None,
         *,
         primary_languages: Iterable[str] | None = None,
         timeout: float = 8,
@@ -279,6 +281,8 @@ class LSPBridge:
     async def _primary_languages(self) -> set[str]:
         async with self._selection_lock:
             if self._primary is None:
+                if self.sandbox is None:
+                    return set()
                 paths = await workspace_files(self.sandbox, timeout=self.timeout)
                 counts = Counter(
                     LANGUAGE_BY_SUFFIX.get(PurePosixPath(path).suffix.lower()) for path in paths
@@ -325,7 +329,7 @@ class LSPBridge:
             process.stdin.close()
             if not clean_exit:
                 try:
-                    if self._factory is None:
+                    if self._factory is None and self.sandbox is not None:
                         with suppress(RuntimeError, OSError):
                             await self.sandbox.exec(
                                 ["/usr/local/bin/python", "-I", "-c", _STOP_REMOTE, session.tag],
@@ -346,7 +350,7 @@ class LSPBridge:
         suffix = PurePosixPath(path).suffix.lower()
         lang = LANGUAGE_BY_SUFFIX.get(suffix)
         command = COMMANDS.get(lang)
-        if self._closed or not command:
+        if self._closed or not command or (self.sandbox is None and self._factory is None):
             return None
         try:
             primary = await self._primary_languages()

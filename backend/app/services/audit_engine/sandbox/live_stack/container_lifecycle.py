@@ -921,8 +921,7 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
     def _start_node_app(self, client: docker.DockerClient) -> Any:
         deps_vol: Any = None
         pkg_path = self._project_root / 'package.json'
-        node_modules_dir = self._project_root / 'node_modules'
-        if pkg_path.is_file() and (not pkg_path.is_symlink()) and (not node_modules_dir.is_dir()):
+        if pkg_path.is_file() and (not pkg_path.is_symlink()):
             raw_pkg = _ls_attr('_safe_read_text', _safe_read_text)(pkg_path)
             pkg_data: Any = None
             with _ls_attr('suppress', suppress)(ValueError):
@@ -963,6 +962,30 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
         self._runtime_notes = ' '.join(notes)
         return app
 
+    def _start_php_app(self, client: docker.DockerClient) -> Any:
+        app_vol = self._create_ephemeral_volume(client, 'app')
+        run_cmd = list(self._blueprint.run_cmd or ['php', '-S', f'0.0.0.0:{self._blueprint.app_port}', '-t', '.'])
+        env = {'HOME': '/tmp', 'TMPDIR': '/tmp', 'PORT': str(self._blueprint.app_port), **self._blueprint.app_env, **self._runtime_env_overrides, **self._extra_env}
+        if self._blueprint.needs_redis:
+            env.setdefault('REDIS_HOST', 'redis')
+            env.setdefault('REDIS_PORT', '6379')
+        if self._blueprint.needs_mysql:
+            env.setdefault('MYSQL_HOST', 'mysql')
+            env.setdefault('MYSQL_PORT', '3306')
+        if self._blueprint.needs_postgres:
+            env.setdefault('POSTGRES_HOST', 'postgres')
+            env.setdefault('POSTGRES_PORT', '5432')
+        volumes: dict[str, dict[str, str]] = {app_vol.name: {'bind': '/workspace', 'mode': 'rw'}}
+        app = self._create_hardened_container(client, role='app', image=self._blueprint.image or _ls_attr('DEFAULT_BASE_SANDBOX_IMAGE', DEFAULT_BASE_SANDBOX_IMAGE), command=run_cmd, alias='app', mem_limit=self._mem_limit, pids_limit=self._pids_limit, read_only=True, user='65534:65534', environment=env, volumes=volumes, working_dir='/workspace', tmpfs={'/tmp': 'rw,nosuid,nodev,mode=1777,size=256m', '/var/tmp': 'rw,exec,nosuid,nodev,mode=1777,size=128m'})
+        self._upload_project_source(app, '/workspace')
+        sqlite_notes = self._apply_sqlite_db_seed_to_container(app)
+        app.start()
+        notes = [f'Isolated PHP ({self._blueprint.framework}) service at {self.base_url}.']
+        notes.extend(sqlite_notes)
+        notes.extend(self._runtime_override_notes)
+        self._runtime_notes = ' '.join(notes)
+        return app
+
     def _start_sync(self) -> None:
         root = self._project_root.resolve(strict=True)
         if not root.is_dir():
@@ -988,6 +1011,8 @@ class ManagedLiveStack(_CanaryAndProbeMixin):
                 self._app_container = self._start_go_app(client)
             elif lang == 'node':
                 self._app_container = self._start_node_app(client)
+            elif lang == 'php':
+                self._app_container = self._start_php_app(client)
             else:
                 raise ValueError(f'Unsupported stack blueprint language: {self._blueprint.language!r}')
             self._wait_app_ready_sync()
