@@ -1,0 +1,14 @@
+{
+  "case_id": "php_thinkphp_raw_sqli_chain",
+  "kind": "true_positive",
+  "language": "php",
+  "framework": "thinkphp",
+  "category": "sql_injection",
+  "expected_cwes": ["CWE-89"],
+  "expected_rule_prefixes": ["v34-", "ast-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "InvoiceSearchController::search",
+  "sink_hint": "app/repository/InvoiceRepository.php:Db::query/whereRaw",
+  "description": "ThinkPHP routes forward user search and status parameters through InvoiceSearchController and InvoiceQueryService into InvoiceRepository, executing dynamic Db::query() and whereRaw() SQL concatenation (CWE-89)."
+}

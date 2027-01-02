@@ -1,0 +1,14 @@
+{
+  "case_id": "php_laravel_phar_deser_chain",
+  "kind": "true_positive",
+  "language": "php",
+  "framework": "laravel",
+  "category": "deserialization",
+  "expected_cwes": ["CWE-502"],
+  "expected_rule_prefixes": ["v34-", "ast-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "ArchiveImportController::importManifest",
+  "sink_hint": "app/Support/PharArchiveReader.php:unserialize/file_exists(phar://)",
+  "description": "Laravel route and controller forward user-supplied archive blobs and paths through ArchiveManifestService to PharArchiveReader, triggering unsafe unserialize() without allowed_classes and phar:// file_exists() deserialization (CWE-502)."
+}

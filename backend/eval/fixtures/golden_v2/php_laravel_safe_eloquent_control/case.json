@@ -1,0 +1,14 @@
+{
+  "case_id": "php_laravel_safe_eloquent_control",
+  "kind": "negative_control",
+  "language": "php",
+  "framework": "laravel",
+  "category": "negative_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "OrderReportController::listOrders",
+  "sink_hint": "app/Services/OrderQueryService.php:Eloquent parameterized query / PreferenceDecoderService:allowed_classes=false",
+  "description": "Negative control implementing authenticated Laravel routes with explicit Request validation, tenant-scoped parameterized Eloquent and whereRaw bindings, json_decode(), and unserialize(..., ['allowed_classes' => false])."
+}
