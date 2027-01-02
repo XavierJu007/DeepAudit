@@ -32,7 +32,20 @@ _TEST_FILE_RE = re.compile(
 )
 
 _SEMANTIC_LANGS: frozenset[str] = frozenset(
-    {"python", "javascript", "typescript", "java", "kotlin", "go", "php", "csharp", "ruby", "rust"}
+    {
+        "python",
+        "javascript",
+        "typescript",
+        "java",
+        "kotlin",
+        "go",
+        "php",
+        "csharp",
+        "ruby",
+        "rust",
+        "c",
+        "cpp",
+    }
 )
 
 _LANG_ALIASES: dict[str, str] = {
@@ -44,6 +57,10 @@ _LANG_ALIASES: dict[str, str] = {
     "rails": "ruby",
     "kt": "kotlin",
     "kts": "kotlin",
+    "h": "c",
+    "cc": "cpp",
+    "cxx": "cpp",
+    "hpp": "cpp",
 }
 
 _TENANT_CONTEXT_RE = re.compile(
@@ -116,6 +133,7 @@ def _blank_comments(text: str, lang: str) -> str:
     is_csharp = lang == "csharp"
     is_ruby = lang == "ruby"
     is_rust = lang == "rust"
+    is_cpp = lang == "cpp"
     verbatim = False
     interp_stack: list[tuple[str, int]] = []
     brace_depth = 0
@@ -203,6 +221,9 @@ def _blank_comments(text: str, lang: str) -> str:
                 continue
 
         if ch in {"'", '"'}:
+            if is_cpp and ch == "'" and i > 0 and text[i - 1].isdigit() and nxt.isdigit():
+                i += 1
+                continue
             if is_rust and ch == "'":
                 # Skip Rust lifetime annotations like 'a / 'static so they don't eat code.
                 if i + 2 < n and text[i + 2] == "'":
@@ -373,12 +394,16 @@ def _is_static_literal_expr(expr: str, lang: str) -> bool:
         if p[0] == "`" and p[-1] == "`":
             if "${" in p and lang in {"javascript", "typescript"}:
                 return False
+            if "#{" in p and lang == "ruby":
+                return False
             continue
         if p[0] in {"'", '"'} and p[-1] == p[0] and len(p) >= 2:
             inner = p[1:-1]
             if lang == "kotlin" and ("$" in inner):
                 return False
             if lang == "php" and p[0] == '"' and "$" in inner:
+                return False
+            if lang == "ruby" and p[0] == '"' and "#{" in inner:
                 return False
             continue
         return False

@@ -24,7 +24,7 @@ from app.services.audit_engine.vuln_db.rules_packs import (
 )
 from app.services.audit_engine.vuln_db.semantic_rules import scan_semantic_rules
 
-ALL_TEN_LANGS: tuple[str, ...] = (
+ALL_SEMANTIC_LANGS: tuple[str, ...] = (
     "python",
     "javascript",
     "typescript",
@@ -35,6 +35,8 @@ ALL_TEN_LANGS: tuple[str, ...] = (
     "csharp",
     "ruby",
     "rust",
+    "c",
+    "cpp",
 )
 
 EXPECTED_EMIT_KEYS: frozenset[str] = frozenset(
@@ -61,7 +63,7 @@ EXPECTED_EMIT_KEYS: frozenset[str] = frozenset(
 
 
 def test_semantic_langs_and_aliases() -> None:
-    assert frozenset(ALL_TEN_LANGS) == _SEMANTIC_LANGS
+    assert frozenset(ALL_SEMANTIC_LANGS) == _SEMANTIC_LANGS
     expected_aliases = {
         "cs": "csharp",
         "c#": "csharp",
@@ -71,13 +73,33 @@ def test_semantic_langs_and_aliases() -> None:
         "rails": "ruby",
         "kt": "kotlin",
         "kts": "kotlin",
+        "h": "c",
+        "cc": "cpp",
+        "cxx": "cpp",
+        "hpp": "cpp",
     }
     for alias, canonical in expected_aliases.items():
         assert _LANG_ALIASES[alias] == canonical
         assert canonical in _SEMANTIC_LANGS
 
     # Verify facade accepts new aliases without throwing or skipping on unknown lang.
-    for lang in ("ruby", "rb", "rails", "kt", "kts", "csharp", "cs", "rust", "rs"):
+    for lang in (
+        "ruby",
+        "rb",
+        "rails",
+        "kt",
+        "kts",
+        "csharp",
+        "cs",
+        "rust",
+        "rs",
+        "c",
+        "h",
+        "cpp",
+        "cc",
+        "cxx",
+        "hpp",
+    ):
         assert isinstance(scan_semantic_rules("app/main.ext", "x = 1\n", lang), list)
 
 
@@ -248,6 +270,32 @@ def test_is_test_path_all_languages(path: str, expected: bool) -> None:
             ),
             ("// rust line", "/* rust", "block */", "// life"),
             ("fn f<'a>(s: &'static str)", "let c = '/';", "let q = '\\'';", '"https://a.test"'),
+        ),
+        (
+            "c",
+            (
+                "// c line\n"
+                "/* c\n"
+                "block */\n"
+                'const char *u = "https://a.test/*x*/"; // tail\n'
+                "char ch = '/'; // after-char\n"
+                "char esc = '\\''; // after-esc\n"
+            ),
+            ("// c line", "/* c", "block */", "// tail", "// after-char", "// after-esc"),
+            ('"https://a.test/*x*/"', "char ch = '/';", "char esc = '\\'';"),
+        ),
+        (
+            "cpp",
+            (
+                "// cpp line\n"
+                "/* cpp\n"
+                "block */\n"
+                "int limit = 1'000'000; // after-digit-sep\n"
+                'const char *u = "https://a.test/*x*/"; // tail\n'
+                "char ch = '0'; // after-char\n"
+            ),
+            ("// cpp line", "/* cpp", "block */", "// after-digit-sep", "// tail", "// after-char"),
+            ("1'000'000", '"https://a.test/*x*/"', "char ch = '0';"),
         ),
     ],
 )
@@ -549,6 +597,10 @@ def test_split_top_level_args() -> None:
         ('$@"SELECT {id}"', "csharp", False),
         ('@$"SELECT {id}"', "csharp", False),
         ('"static"', "ruby", True),
+        ("'#{uid}'", "ruby", True),
+        ('"SELECT #{uid}"', "ruby", False),
+        ("`echo #{uid}`", "ruby", False),
+        ("`echo static`", "ruby", True),
         ('"static"', "rust", True),
         ('"SELECT " + user_id', "python", False),
         ('"SELECT " +', "python", False),
@@ -582,7 +634,7 @@ def test_redact_literal_secret() -> None:
     assert "signing_key" in dynamic
 
 
-@pytest.mark.parametrize("lang", ALL_TEN_LANGS)
+@pytest.mark.parametrize("lang", ALL_SEMANTIC_LANGS)
 def test_emit_schema_dedup_redaction_and_truncation(lang: str) -> None:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
@@ -680,6 +732,14 @@ def test_emit_schema_dedup_redaction_and_truncation(lang: str) -> None:
 
 
 def test_redos_latency_64kb_under_50ms() -> None:
+    def _min_elapsed_ms(fn: Any, rounds: int = 3) -> float:
+        best = float("inf")
+        for _ in range(rounds):
+            start = time.perf_counter()
+            fn()
+            best = min(best, (time.perf_counter() - start) * 1000.0)
+        return best
+
     size = 64 * 1024
     func_payloads = [
         "public " * (size // 7),
@@ -693,14 +753,11 @@ def test_redos_latency_64kb_under_50ms() -> None:
         " " * size + "!",
     ]
     for payload in func_payloads:
-        start = time.perf_counter()
-        _FUNC_DECL_RE.match(payload)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        elapsed_ms = _min_elapsed_ms(lambda p=payload: _FUNC_DECL_RE.match(p))
         assert elapsed_ms < 50.0, f"_FUNC_DECL_RE took {elapsed_ms:.2f}ms"
 
-    t0 = time.perf_counter()
-    _TEST_FILE_RE.search("test_" + "a" * size)
-    assert (time.perf_counter() - t0) * 1000.0 < 50.0
+    test_payload = "test_" + "a" * size
+    assert _min_elapsed_ms(lambda: _TEST_FILE_RE.search(test_payload)) < 50.0
 
     comment_payloads = [
         ("ruby", '"' + "#{" * (size // 2)),
@@ -709,24 +766,18 @@ def test_redos_latency_64kb_under_50ms() -> None:
         ("csharp", "/* " + "a" * size),
         ("csharp", "//" + "a" * size),
         ("csharp", '@$"' + "a" * size),
+        ("c", "/* " + "a" * size),
+        ("cpp", "1'0" * (size // 3)),
     ]
     for lang, payload in comment_payloads:
-        start = time.perf_counter()
-        _blank_comments(payload, lang)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        elapsed_ms = _min_elapsed_ms(lambda lg=lang, p=payload: _blank_comments(p, lg))
         assert elapsed_ms < 50.0, f"_blank_comments({lang}) took {elapsed_ms:.2f}ms"
 
     paren_payload = "(" + "a" * size
-    start = time.perf_counter()
-    _extract_balanced_parens(paren_payload, 0)
-    assert (time.perf_counter() - start) * 1000.0 < 50.0
+    assert _min_elapsed_ms(lambda: _extract_balanced_parens(paren_payload, 0)) < 50.0
 
     arg_payload = "a," * (size // 2)
-    start = time.perf_counter()
-    _split_top_level_args(arg_payload)
-    assert (time.perf_counter() - start) * 1000.0 < 50.0
+    assert _min_elapsed_ms(lambda: _split_top_level_args(arg_payload)) < 50.0
 
     lit_payload = '"a"+' * (size // 4) + '"b"'
-    start = time.perf_counter()
-    _is_static_literal_expr(lit_payload, "python")
-    assert (time.perf_counter() - start) * 1000.0 < 50.0
+    assert _min_elapsed_ms(lambda: _is_static_literal_expr(lit_payload, "python")) < 50.0
