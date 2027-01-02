@@ -1524,7 +1524,7 @@ async def test_poc_replay_diff_eligibility_and_regression_pack(tmp_path: Path) -
         _make_finding_orm(fix_code="    return run_sql_safe(q)"), repo
     )
     assert "-    return run_sql(q)" in synth_diff
-    assert "+return run_sql_safe(q)" in synth_diff
+    assert "+    return run_sql_safe(q)" in synth_diff
 
     # Eligibility skips: empty poc, curl poc, empty diff, invalid diff.
     for finding_case, diff_case, expected_substr in [

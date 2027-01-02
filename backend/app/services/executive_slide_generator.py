@@ -44,9 +44,14 @@ def _format_loc(item: Mapping[str, Any]) -> str:
         return "—"
     if ls is None:
         return fp
+    ls_text = safe_redact(ls)
+    if not ls_text:
+        return fp
     if le is not None and le != ls:
-        return f"{fp}:{ls}-{le}"
-    return f"{fp}:{ls}"
+        le_text = safe_redact(le)
+        if le_text and le_text != ls_text:
+            return f"{fp}:{ls_text}-{le_text}"
+    return f"{fp}:{ls_text}"
 
 
 def _slide_labels(locale: str, audit_domain: str) -> dict[str, str]:
@@ -137,7 +142,9 @@ def _slide_labels(locale: str, audit_domain: str) -> dict[str, str]:
 
 
 def _build_sca_slide_html(sca: dict[str, Any], labels: dict[str, str], slide_num: int) -> str:
-    total_v = max(1, sca["reachable_confirmed"] + sca["imported_only"] + sca["unreachable_dependency"])
+    total_v = max(
+        1, sca["reachable_confirmed"] + sca["imported_only"] + sca["unreachable_dependency"]
+    )
     r_pct = sca["reachable_confirmed"] / total_v * 100
     i_pct = sca["imported_only"] / total_v * 100
     u_pct = sca["unreachable_dependency"] / total_v * 100
@@ -162,7 +169,7 @@ def _build_sca_slide_html(sca: dict[str, Any], labels: dict[str, str], slide_num
         f'<section class="slide" data-slide="{slide_num}">'
         f'<header class="slide-head">'
         f'<div class="eyebrow">{_esc(labels["kicker"])}</div>'
-        f'<h2>{_esc(labels["s4_sca_title"])}</h2>'
+        f"<h2>{_esc(labels['s4_sca_title'])}</h2>"
         f'<p class="slide-sub">{_esc(labels["s4_sca_sub"])}</p>'
         f"</header>"
         f'<div class="sca-hero-row">'
@@ -237,7 +244,9 @@ def generate_executive_slides(
         stats = {}
 
     suppressed_count = len(suppressed_findings or ())
-    project_name = safe_redact(task.get("project_name") or task.get("project") or "ShadowLens Project")
+    project_name = safe_redact(
+        task.get("project_name") or task.get("project") or "ShadowLens Project"
+    )
     branch = safe_redact(task.get("branch_name") or "—")
     commit_sha = safe_redact(str(task.get("commit_sha") or ""))[:12] or "—"
     generated_at = resolve_generated_timestamp(task)[:10]
@@ -248,7 +257,9 @@ def generate_executive_slides(
         enriched.append(
             {
                 "index": idx,
-                "title": safe_redact(f.get("title") or f.get("vulnerability_type") or f"Finding #{idx + 1}"),
+                "title": safe_redact(
+                    f.get("title") or f.get("vulnerability_type") or f"Finding #{idx + 1}"
+                ),
                 "severity": norm_severity(f.get("severity")),
                 "issue_domain": extract_issue_domain(f),
                 "location": _format_loc(f),
@@ -278,12 +289,12 @@ def generate_executive_slides(
         f'<div><div class="eyebrow">{_esc(labels["kicker"])}</div>'
         f'<h1 class="cover-project">{_esc(project_name)}</h1>'
         f'<p class="cover-title">{_esc(labels["title"])}</p></div>'
-        f'{render_score_gauge_svg(score_val, size=176, label=labels["score"])}'
+        f"{render_score_gauge_svg(score_val, size=176, label=labels['score'])}"
         "</div>"
         '<div class="cover-meta mono">'
-        f'<span><strong>{_esc(labels["branch"])}:</strong> {_esc(branch)}</span>'
-        f'<span><strong>{_esc(labels["commit"])}:</strong> {_esc(commit_sha)}</span>'
-        f'<span><strong>{_esc(labels["date"])}:</strong> {_esc(generated_at)}</span>'
+        f"<span><strong>{_esc(labels['branch'])}:</strong> {_esc(branch)}</span>"
+        f"<span><strong>{_esc(labels['commit'])}:</strong> {_esc(commit_sha)}</span>"
+        f"<span><strong>{_esc(labels['date'])}:</strong> {_esc(generated_at)}</span>"
         "</div>"
         "</section>"
     )
@@ -298,7 +309,7 @@ def generate_executive_slides(
         '<section class="slide" data-slide="1">'
         f'<header class="slide-head">'
         f'<div class="eyebrow">{_esc(labels["kicker"])}</div>'
-        f'<h2>{_esc(labels["s2_title"])}</h2>'
+        f"<h2>{_esc(labels['s2_title'])}</h2>"
         f'<p class="slide-sub">{_esc(labels["s2_sub"])}</p>'
         "</header>"
         '<div class="posture-split">'
@@ -336,7 +347,7 @@ def generate_executive_slides(
         '<section class="slide" data-slide="2">'
         f'<header class="slide-head">'
         f'<div class="eyebrow">{_esc(labels["kicker"])}</div>'
-        f'<h2>{_esc(labels["s3_title"])}</h2>'
+        f"<h2>{_esc(labels['s3_title'])}</h2>"
         f'<p class="slide-sub">{_esc(labels["s3_sub"])}</p>'
         "</header>"
         f"{p_body}"
@@ -348,11 +359,19 @@ def generate_executive_slides(
     # Slide 4 (and optional 5 when audit_domain == "all" and both SCA & hotspots exist)
     if norm_domain == "all" and sca is not None and hotspot_bars:
         slides.append(_build_sca_slide_html(sca, labels, len(slides)))
-        slides.append(_build_hotspot_slide_html(hotspot_kind, hotspot_bars, hotspot_metrics, labels, len(slides)))
+        slides.append(
+            _build_hotspot_slide_html(
+                hotspot_kind, hotspot_bars, hotspot_metrics, labels, len(slides)
+            )
+        )
     elif sca is not None and norm_domain in {"security", "all"}:
         slides.append(_build_sca_slide_html(sca, labels, len(slides)))
     else:
-        slides.append(_build_hotspot_slide_html(hotspot_kind, hotspot_bars, hotspot_metrics, labels, len(slides)))
+        slides.append(
+            _build_hotspot_slide_html(
+                hotspot_kind, hotspot_bars, hotspot_metrics, labels, len(slides)
+            )
+        )
 
     # Final Slide: Phased Remediation Roadmap
     def _rm_col(key: str, heading: str, cls: str) -> str:
@@ -377,13 +396,13 @@ def generate_executive_slides(
         f'<section class="slide" data-slide="{len(slides)}">'
         f'<header class="slide-head">'
         f'<div class="eyebrow">{_esc(labels["kicker"])}</div>'
-        f'<h2>{_esc(labels["s5_title"])}</h2>'
+        f"<h2>{_esc(labels['s5_title'])}</h2>"
         f'<p class="slide-sub">{_esc(labels["s5_sub"])}</p>'
         "</header>"
         '<div class="rm-grid">'
-        f'{_rm_col("P0", labels["p0"], "rm-p0")}'
-        f'{_rm_col("P1", labels["p1"], "rm-p1")}'
-        f'{_rm_col("P2", labels["p2"], "rm-p2")}'
+        f"{_rm_col('P0', labels['p0'], 'rm-p0')}"
+        f"{_rm_col('P1', labels['p1'], 'rm-p1')}"
+        f"{_rm_col('P2', labels['p2'], 'rm-p2')}"
         "</div>"
         "</section>"
     )

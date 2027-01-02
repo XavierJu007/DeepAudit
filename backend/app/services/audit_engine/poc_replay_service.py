@@ -457,8 +457,8 @@ def _extract_verification_artifact(finding: AgentFinding) -> dict[str, Any]:
 
 def build_unified_fix_diff(finding: AgentFinding, workspace_root: Path | None) -> str:
     """Return a valid unified diff from finding.fix_code, synthesizing one from disk if needed."""
-    raw_fix = (finding.fix_code or "").strip()
-    if not raw_fix:
+    raw_fix = (finding.fix_code or "").strip("\r\n")
+    if not raw_fix.strip():
         return ""
 
     if "--- " in raw_fix and "+++ " in raw_fix and "@@ " in raw_fix:
@@ -477,8 +477,13 @@ def build_unified_fix_diff(finding: AgentFinding, workspace_root: Path | None) -
         return ""
 
     root_resolved = workspace_root.resolve(strict=True)
-    target = (root_resolved / norm).resolve(strict=False)
-    if target.is_symlink() or not target.is_relative_to(root_resolved) or not target.is_file():
+    candidate = root_resolved
+    for part in PurePosixPath(norm).parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            return ""
+    target = candidate.resolve(strict=False)
+    if not target.is_relative_to(root_resolved) or not target.is_file():
         return ""
 
     try:

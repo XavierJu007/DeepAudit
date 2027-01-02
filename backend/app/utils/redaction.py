@@ -16,10 +16,11 @@ _PRIVATE_KEY = re.compile(
     re.S,
 )
 _URL_CREDENTIAL = re.compile(
-    r"(\b[a-z][a-z0-9+.-]{0,31}://)"
-    r"(?:(?:gh[pousr]_|github_pat_|glpat-)[^/\s@?#\\]*|"
-    r"(?:x-access-token|oauth2)(?::[^/\s@?#\\]*)?|"
-    r"[^/\s@?#\\:]+:[^/\s@?#\\]*)@",
+    r"(\b[a-z][a-z0-9+.-]{0,31}+://)"
+    r"(?:(?:gh[pousr]_|github_pat_|glpat-)[^/\s@?#\\:\"'`<>]*|"
+    r"(?:x-access-token|oauth2)(?::[^/\s?#\\\"'`<>]*)?|"
+    r":[^/\s?#\\\"'`<>]+|"
+    r"[^/\s@?#\\:\"'`<>]+:[^/\s?#\\\"'`<>]*)@",
     re.I,
 )
 _COOKIE_ATTR_NAMES = frozenset(
@@ -35,7 +36,9 @@ _CREDENTIAL_ASSIGNMENT = re.compile(r"""(?ix)
         (?:(?:access|refresh|auth|github|gitlab|gitea|bitbucket|gitblit)[-_]?)?token|
         password|passwd|(?:client[-_]?)?secret|key)
       \b["']? (?:[ \t]*:[ \t]*(?:str|string|bytes)[ \t]*(?==))? \s*[:=]\s*)
-    (?:"(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | `(?:\\.|[^`\\])*` |
+    (?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=\r|\n|\Z)) |
+       '(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=\r|\n|\Z)) |
+       `(?:\\[^\r\n]|[^`\\\r\n])*(?:`|\\?(?=\r|\n|\Z)) |
        (?:(?:bearer|basic|token)\s+)? (?:\[REDACTED(?:\s+len=\d+)?\]|[^\s,;&}"'\]])+)
 """)
 _CREDENTIAL_TOKEN = re.compile(
@@ -46,12 +49,37 @@ _CREDENTIAL_TOKEN = re.compile(
     r"https?://hooks\.slack\.com/services/[\w-]+(?:/[\w-]+)+|"
     r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+|"
     r"\b(?:sk[-_]|gsk_|xai-|gh[pousr]_|github_pat_|glpat-)[\w.+/=*-]+|"
-    r"(?-i:\bAIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-]))|"
-    r"(?-i:\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|LTAI[A-Za-z0-9]{12,30}|AKID[A-Za-z0-9]{13,40}|"
+    r"(?:sk-(?:proj|ant|or-v1|svcacct)-|sk_(?:live|test)_|github_pat_|glpat-)[\w.+/=*-]{8,}|"
+    r"(?:gh[pousr]_[A-Za-z0-9]{16,}|(?:gsk_|xai-)[A-Za-z0-9_-]{16,})|"
+    r"(?-i:AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-]))|"
+    r"(?-i:(?:(?:AKIA|ASIA)[A-Z0-9]{16}|LTAI[A-Za-z0-9]{12,30}|AKID[A-Za-z0-9]{13,40}|"
     r"AKLT[A-Za-z0-9_-]{16,50}|AKTP[A-Za-z0-9]{20,50})\b)|"
     r"\beyJ[\w-]+\.[\w-]+\.[\w-]+",
     re.I,
 )
+_GLUED_JWT_TAIL = re.compile(r"\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_JWT_HEADER_TAIL = re.compile(r"eyJ[A-Za-z0-9_-]{8,}$")
+
+
+def _redact_glued_jwt(text: str) -> str:
+    if ".eyJ" not in text:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for match in _GLUED_JWT_TAIL.finditer(text):
+        dot_pos = match.start()
+        if dot_pos < cursor:
+            continue
+        hdr = _JWT_HEADER_TAIL.search(text, max(cursor, dot_pos - 256), dot_pos)
+        if hdr is None:
+            continue
+        out.append(text[cursor : hdr.start()])
+        out.append(_REDACTED)
+        cursor = match.end()
+    if not out:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _redact_cookie_header_match(match: re.Match[str]) -> str:
@@ -91,7 +119,8 @@ def redact_secrets(text: str, *secrets: str | None) -> str:
         text = _COOKIE_HEADER.sub(_redact_cookie_header_match, text)
     elif "=" in text:
         text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[REDACTED]", text)
-    return _CREDENTIAL_TOKEN.sub(_REDACTED, text)
+    text = _CREDENTIAL_TOKEN.sub(_REDACTED, text)
+    return _redact_glued_jwt(text)
 
 
 redact_secret_text = redact_secrets

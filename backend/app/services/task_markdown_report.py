@@ -2,6 +2,7 @@
 
 import html
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Collection
@@ -111,7 +112,11 @@ def _counter_evidence_items(raw: Any) -> list[str]:
         elif isinstance(entry, dict):
             text = entry.get("reason") or entry.get("evidence") or entry.get("detail") or ""
             loc = entry.get("location") or entry.get("file_path") or ""
-            combined = f"{loc}: {text}" if loc and text else (text or json.dumps(entry, ensure_ascii=False))
+            combined = (
+                f"{loc}: {text}"
+                if loc and text
+                else (text or json.dumps(entry, ensure_ascii=False))
+            )
             if combined.strip():
                 items.append(combined.strip())
     return items
@@ -127,7 +132,11 @@ def build_task_markdown_report(
     t = ReportLocale(locale)
     project = project or t("项目", "Project")
     score = task.get("quality_score")
-    score_label = f"{score:.1f}/100" if score is not None else "—"
+    score_label = (
+        f"{float(score):.1f}/100"
+        if isinstance(score, int | float) and not isinstance(score, bool) and math.isfinite(score)
+        else "—"
+    )
     lines = [
         f"# ShadowLens {t('逐文件扫描报告', 'File-by-File Scan Report')}",
         "",
