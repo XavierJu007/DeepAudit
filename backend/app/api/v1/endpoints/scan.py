@@ -319,9 +319,7 @@ async def scan_zip(
                 if received > MAX_ARCHIVE_BYTES:
                     raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
                 buffer.write(chunk)
-        await save_project_zip(
-            project_id, str(upload_path), filename, owner_id=project.owner_id
-        )
+        await save_project_zip(project_id, str(upload_path), filename, owner_id=project.owner_id)
 
     stored_zip_path = await load_project_zip(project_id, owner_id=project.owner_id)
     if stored_zip_path is None:
@@ -585,7 +583,7 @@ class InstantAnalysisResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-async def get_user_config_dict(db: AsyncSession, user_id: str) -> dict:
+async def get_user_config_dict(db: AsyncSession, user_id: str) -> dict[str, Any]:
     """获取用户配置字典（包含解密敏感字段）"""
     await load_runtime_allowed_endpoints(db)
     result = await db.execute(select(UserConfig).where(UserConfig.user_id == user_id))
@@ -781,9 +779,7 @@ async def export_instant_report_pdf(
         re.sub(r"[^A-Za-z0-9_.-]+", "_", (analysis.language or "unknown").strip()).strip("._")[:32]
         or "unknown"
     )
-    safe_id = (
-        re.sub(r"[^A-Za-z0-9_.-]+", "_", (analysis.id or "")[:8]).strip("._") or "report"
-    )
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", (analysis.id or "")[:8]).strip("._") or "report"
     filename = f"instant-analysis-{safe_lang}-{safe_id}.pdf"
     encoded_filename = quote(filename, safe="")
     disposition = (

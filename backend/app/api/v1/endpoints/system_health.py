@@ -53,8 +53,8 @@ def _runtime_health_cache_fingerprint() -> tuple[Any, ...]:
     return (
         id(collect_runtime_health),
         id(runtime_doctor.collect_runtime_health),
-        id(runtime_doctor.create_docker_client),
-        id(runtime_doctor.shutil.which),
+        id(getattr(runtime_doctor, "create_docker_client", None)),
+        id(getattr(getattr(runtime_doctor, "shutil", None), "which", None)),
         id(getattr(runtime_doctor, "get_managed_sandbox_counts", None)),
         os.environ.get("SHADOWLENS_ANALYSIS_CACHE_DIR", ""),
     )

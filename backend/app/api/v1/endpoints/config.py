@@ -67,6 +67,7 @@ async def _refresh_runtime_allowed_endpoints(db: AsyncSession = Depends(get_db))
     """Refresh runtime endpoint allowlist from DB before Pydantic body validators run."""
     await load_runtime_allowed_endpoints(db)
 
+
 ReasoningEffort = Literal["", "none", "low", "medium", "high", "xhigh", "max"]
 OptionalContextWindow = Annotated[
     int | None,
@@ -289,8 +290,8 @@ class UserConfigResponse(BaseModel):
 
     id: str
     user_id: str
-    llmConfig: dict
-    otherConfig: dict
+    llmConfig: dict[str, Any]
+    otherConfig: dict[str, Any]
     created_at: str
     updated_at: str | None = None
     hasEnvApiKey: bool = False
@@ -303,7 +304,7 @@ class UserConfigResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-def get_default_config() -> dict:
+def get_default_config() -> dict[str, dict[str, Any]]:
     """获取系统默认配置"""
     return {
         "llmConfig": {
@@ -343,7 +344,9 @@ def get_default_config() -> dict:
     }
 
 
-def _masking_enforcement(llm_config: dict, other_config: dict) -> dict[str, Any]:
+def _masking_enforcement(
+    llm_config: dict[str, Any], other_config: dict[str, Any]
+) -> dict[str, Any]:
     base_url = (llm_config.get("llmBaseUrl") or "").strip()
     if not base_url:
         provider = (llm_config.get("llmProvider") or settings.LLM_PROVIDER).strip().lower()
@@ -355,7 +358,7 @@ def _masking_enforcement(llm_config: dict, other_config: dict) -> dict[str, Any]
     return enforcement.model_dump(by_alias=True)
 
 
-def _env_metadata(llm_config: dict) -> dict:
+def _env_metadata(llm_config: dict[str, Any]) -> dict[str, Any]:
     try:
         provider = LLMService._parse_provider(
             llm_config.get("llmProvider") or settings.LLM_PROVIDER
@@ -373,7 +376,7 @@ def _env_metadata(llm_config: dict) -> dict:
     }
 
 
-def _merge_llm_defaults(defaults: dict, saved: dict) -> dict:
+def _merge_llm_defaults(defaults: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
     merged = {**defaults, **saved}
     if saved.get("llmTopP") in (None, ""):
         merged["llmTopP"] = defaults["llmTopP"]
@@ -660,7 +663,7 @@ class LLMTestResponse(BaseModel):
     model: str | None = None
     response: str | None = None
     # 调试信息
-    debug: dict | None = None
+    debug: dict[str, Any] | None = None
 
 
 def _resolve_effective_llm_config(

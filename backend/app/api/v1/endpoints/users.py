@@ -77,7 +77,7 @@ async def _protect_last_admin(db: AsyncSession, user: User) -> None:
             raise HTTPException(status_code=400, detail="不能禁用或降级系统中最后一个活跃管理员")
 
 
-async def _apply_user_update(db: AsyncSession, user: User, update_data: dict) -> None:
+async def _apply_user_update(db: AsyncSession, user: User, update_data: dict[str, Any]) -> None:
     if "email" in update_data:
         email = update_data["email"]
         if email is None:
@@ -306,7 +306,7 @@ async def update_user(
     return user
 
 
-def _write_zip_metadata(path: Path, metadata: dict) -> None:
+def _write_zip_metadata(path: Path, metadata: dict[str, Any]) -> None:
     with zip_storage._atomic_file(path, "w") as output:
         json.dump(metadata, output)
 

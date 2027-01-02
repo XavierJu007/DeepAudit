@@ -253,9 +253,7 @@ async def get_task_stats(
         )
         .group_by(AuditIssue.issue_type)
     )
-    issues_by_type: dict[str, int] = {}
-    for issue_type, count in counts:
-        issues_by_type[issue_type] = count
+    issues_by_type: dict[str, int] = dict(counts.tuples().all())
 
     agent_rows = await db.execute(
         select(AgentFinding.vulnerability_type, AgentFinding.finding_metadata)

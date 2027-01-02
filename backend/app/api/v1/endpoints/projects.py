@@ -5,7 +5,7 @@ import uuid
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal
 
 from fastapi import (
     APIRouter,
@@ -286,8 +286,7 @@ async def read_projects(
                 ProjectMember.project_id.in_(shared_ids), ProjectMember.user_id == current_user.id
             )
         )
-        for project_id, role in memberships:
-            member_roles[project_id] = role
+        member_roles = dict(memberships.tuples().all())
     return [
         _serialize_project(p, resolve_project_role(p, current_user, member_roles.get(p.id)))
         for p in projects
@@ -645,7 +644,10 @@ async def get_project_files(
 
                 if repo_type == "gitblit":
                     gitblit_files = await get_gitblit_files(
-                        project.repository_url, target_branch, scanner_token, parsed_exclude_patterns
+                        project.repository_url,
+                        target_branch,
+                        scanner_token,
+                        parsed_exclude_patterns,
                     )
                     files = [{"path": f["path"], "size": f["size"]} for f in gitblit_files]
                 else:
@@ -1079,6 +1081,15 @@ async def get_project_zip_info(
     return {"has_file": False}
 
 
+def _open_temp_zip_writer(path: str) -> BinaryIO:
+    return open(path, "wb")
+
+
+def _cleanup_temp_zip(path: str) -> None:
+    if os.path.exists(path):
+        os.remove(path)
+
+
 @router.post("/{id}/zip")
 async def upload_project_zip(
     id: str,
@@ -1126,7 +1137,8 @@ async def upload_project_zip(
 
     try:
         total_bytes = 0
-        with open(temp_file_path, "wb") as buffer:
+        buffer = await asyncio.to_thread(_open_temp_zip_writer, temp_file_path)
+        try:
             while True:
                 chunk = await file.read(upload_chunk_bytes)
                 if not chunk:
@@ -1134,10 +1146,12 @@ async def upload_project_zip(
                 total_bytes += len(chunk)
                 if total_bytes > MAX_ARCHIVE_BYTES:
                     raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
-                buffer.write(chunk)
+                await asyncio.to_thread(buffer.write, chunk)
+        finally:
+            await asyncio.to_thread(buffer.close)
 
         # 检查文件大小
-        file_size = os.path.getsize(temp_file_path)
+        file_size = await asyncio.to_thread(os.path.getsize, temp_file_path)
         if file_size > MAX_ARCHIVE_BYTES:
             raise HTTPException(status_code=400, detail="文件大小不能超过500MB")
 
@@ -1153,8 +1167,7 @@ async def upload_project_zip(
         }
     finally:
         # 清理临时文件
-        if os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
+        await asyncio.to_thread(_cleanup_temp_zip, temp_file_path)
 
 
 @router.delete("/{id}/zip")
