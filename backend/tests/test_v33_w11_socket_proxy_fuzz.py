@@ -742,7 +742,7 @@ def test_fuzz_http_framing_and_header_smuggling() -> None:
             (b"a" * (max_hdr + 32), 400),
             (b"0\r\nX-Tr: " + b"T" * (max_hdr + 8192) + b"\r\n\r\n", 400),
             (b"0\r\n" + (b"X-T: " + b"T" * 120 + b"\r\n") * 700 + b"\r\n", 400),
-            (b"-1\r\n\r\n", 413),
+            (b"-1\r\n\r\n", 400),
         ]
         for bad_chunk, expected_code in malformed_chunked_bodies:
             raw = _http_request_bytes(
@@ -862,9 +862,10 @@ def test_fuzz_paths_percent_encoding_and_dot_segments() -> None:
             method = rng.choice(["GET", "POST", "PUT", "DELETE", "HEAD"])
             path = tmpl.format(p=pref, tok=tok)
             if path.startswith("//"):
-                # Avoid scheme-relative leading // (tracked separately as a confirmed prod bug).
-                path = "/v1.45" + path
-            denied_cases.append((method, path, 403))
+                denied_cases.append((method, path, 400))
+                denied_cases.append((method, "/v1.45" + path, 403))
+            else:
+                denied_cases.append((method, path, 403))
 
     # Percent-encoded resource IDs, single-dot container IDs, version tricks, and denied routes.
     explicit_denied: list[tuple[str, str, int]] = [
@@ -2109,3 +2110,345 @@ def test_fuzz_chunked_extensions_and_resource_scoping() -> None:
         ]
         assert len(creates_seen) == 1
         assert creates_seen[0]["HostConfig"].get("Privileged") is not True
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 11b Regressions for Confirmed Proxy Bugs #1-#5 (board #1295)
+# ---------------------------------------------------------------------------
+
+
+def test_w11b_bug1_fragment_parser_differential_rejected() -> None:
+    fragment_targets = [
+        ("POST", "/v1.45/containers/create?x=1#&name=docker-socket-proxy"),
+        ("POST", "/v1.45/containers/managed-cid-100/start#/../../../containers/create"),
+        ("GET", "/v1.45/_ping#frag"),
+        ("GET", "/_ping#"),
+        ("GET", "/v1.45/containers/json?all=1#&filters=x"),
+    ]
+    for method, target in fragment_targets:
+        with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+            PROXY_MOD.authorize_route(method, target)
+        assert exc_info.value.status == 400
+
+    valid_create = json.dumps(_base_container()).encode("utf-8")
+    priv_create = json.dumps(
+        {"Image": "alpine", "HostConfig": {"Privileged": True, "Binds": ["/:/host"]}}
+    ).encode("utf-8")
+
+    with _proxy_stack(max_concurrent_conns=8) as (daemon, proxy):
+        port = proxy.bound_port
+        cases = [
+            ("POST", "/v1.45/containers/create?x=1#&name=docker-socket-proxy", valid_create),
+            (
+                "POST",
+                "/v1.45/containers/managed-cid-100/start#/../../../containers/create",
+                priv_create,
+            ),
+            ("GET", "/v1.45/_ping#anything", b""),
+        ]
+        for method, target, body in cases:
+            resp = _raw_exchange(port, _http_request_bytes(method, target, body=body))
+            assert _status_code(resp) == 400, f"Fragment target {target!r} must return 400"
+        assert daemon.snapshot_seen() == []
+
+
+def test_w11b_bug2_leading_double_slash_scheme_relative_rejected() -> None:
+    leading_double_slash_cases = [
+        ("GET", "//../v1.45/_ping"),
+        ("GET", "//%2e%2e/v1.45/_ping"),
+        ("GET", "//%2f/v1.45/_ping"),
+        ("GET", "//\\evil/v1.45/_ping"),
+        ("POST", "//swarm/v1.45/containers/managed-cid-100/start"),
+        ("GET", "///v1.45/_ping"),
+        ("GET", "//"),
+    ]
+    for method, target in leading_double_slash_cases:
+        with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+            PROXY_MOD.authorize_route(method, target)
+        assert exc_info.value.status == 400
+
+    with _proxy_stack(max_concurrent_conns=8) as (daemon, proxy):
+        port = proxy.bound_port
+        for method, target in leading_double_slash_cases:
+            resp = _raw_exchange(port, _http_request_bytes(method, target))
+            assert _status_code(resp) == 400, f"Scheme-relative {target!r} must return 400"
+        assert daemon.snapshot_seen() == []
+
+
+def test_w11b_bug3_parse_strict_json_recursion_and_huge_int_return_400() -> None:
+    deep_obj = b'{"a":' * 10000 + b"1" + b"}" * 10000
+    deep_arr = b"[" * 10000 + b"1" + b"]" * 10000
+    huge_int = b'{"N":' + b"9" * 5000 + b"}"
+    huge_neg_int = b'{"N":-' + b"9" * 5000 + b"}"
+
+    for blob in (deep_obj, deep_arr, huge_int, huge_neg_int):
+        with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+            PROXY_MOD.parse_strict_json(blob)
+        assert exc_info.value.status == 400
+
+    with _proxy_stack(max_concurrent_conns=8) as (daemon, proxy):
+        port = proxy.bound_port
+        for blob in (deep_obj, deep_arr, huge_int, huge_neg_int):
+            resp = _raw_exchange(
+                port, _http_request_bytes("POST", "/v1.45/containers/create", body=blob)
+            )
+            assert _status_code(resp) == 400, f"Expected HTTP 400, got {resp[:80]!r}"
+            assert "invalid json" in _response_json(resp)["message"].lower()
+        assert daemon.snapshot_seen() == []
+        # Proxy must remain healthy after handling pathological JSON payloads.
+        assert _status_code(_raw_exchange(port, _http_request_bytes("GET", "/v1.45/_ping"))) == 200
+
+
+def test_w11b_bug4_regex_trailing_newline_rejected() -> None:
+    assert not PROXY_MOD._ID_RE.match("managed-cid-100\n")
+    assert not PROXY_MOD._VOLUME_NAME_RE.match("shadowlens-vol-1\n")
+    assert not PROXY_MOD._NAMED_BIND_RE.match("deepaudit-ws-1:/workspace:ro\n")
+    assert not PROXY_MOD._NAMED_BIND_RE.match("deepaudit-ws-1:/workspace\n")
+    assert not PROXY_MOD._is_managed_volume_name("deepaudit-ws-1\n")
+    assert not PROXY_MOD._is_managed_network_name("shadowlens-net-1\n")
+
+    with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+        PROXY_MOD.validate_network_membership({"Container": "managed-cid-100\n"})
+    assert exc_info.value.status == 400
+
+    for bad_create in (
+        _base_container(networking_config={"EndpointsConfig": {"shadowlens-net-1\n": {}}}),
+        _base_container(host_config={"NetworkMode": "shadowlens-net-1\n"}),
+        _base_container(host_config={"NetworkMode": "none\n"}),
+        _base_container(
+            host_config={"NetworkMode": "none", "Binds": ["deepaudit-ws-1:/workspace:ro\n"]}
+        ),
+        _base_container(
+            host_config={"NetworkMode": "none", "Binds": ["deepaudit-ws-1:/workspace\n"]}
+        ),
+        _base_container(
+            host_config={
+                "NetworkMode": "none",
+                "Mounts": [{"Type": "volume", "Source": "deepaudit-ws-1\n", "Target": "/w"}],
+            }
+        ),
+    ):
+        with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+            PROXY_MOD.validate_container_create(bad_create)
+        assert exc_info.value.status == 403
+
+    with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+        PROXY_MOD.validate_volume_create(
+            {"Name": "shadowlens-vol\n", "Labels": {"shadowlens.managed": "true"}}
+        )
+    assert exc_info.value.status == 403
+
+    with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+        PROXY_MOD.validate_network_create(
+            {
+                "Name": "shadowlens-net\n",
+                "Internal": True,
+                "Labels": {"shadowlens.managed": "true"},
+            }
+        )
+    assert exc_info.value.status == 403
+
+    with _proxy_stack(max_concurrent_conns=8) as (daemon, proxy):
+        port = proxy.bound_port
+        tcp_cases: list[tuple[str, dict[str, Any], int]] = [
+            ("/v1.45/networks/net-managed-1/connect", {"Container": "managed-cid-100\n"}, 400),
+            ("/v1.45/networks/net-managed-1/disconnect", {"Container": "managed-cid-100\n"}, 400),
+            (
+                "/v1.45/containers/create",
+                _base_container(networking_config={"EndpointsConfig": {"shadowlens-net-1\n": {}}}),
+                403,
+            ),
+            (
+                "/v1.45/containers/create",
+                _base_container(host_config={"NetworkMode": "shadowlens-net-1\n"}),
+                403,
+            ),
+            (
+                "/v1.45/containers/create",
+                _base_container(
+                    host_config={
+                        "NetworkMode": "none",
+                        "Binds": ["deepaudit-ws-1:/workspace:ro\n"],
+                    }
+                ),
+                403,
+            ),
+            (
+                "/v1.45/containers/create",
+                _base_container(
+                    host_config={"NetworkMode": "none", "Binds": ["deepaudit-ws-1:/workspace\n"]}
+                ),
+                403,
+            ),
+            (
+                "/v1.45/volumes/create",
+                {"Name": "shadowlens-vol\n", "Labels": {"shadowlens.managed": "true"}},
+                403,
+            ),
+            (
+                "/v1.45/networks/create",
+                {
+                    "Name": "shadowlens-net\n",
+                    "Internal": True,
+                    "Labels": {"shadowlens.managed": "true"},
+                },
+                403,
+            ),
+        ]
+        for target, payload, expected_status in tcp_cases:
+            resp = _raw_exchange(
+                port,
+                _http_request_bytes("POST", target, body=json.dumps(payload).encode("utf-8")),
+            )
+            assert _status_code(resp) == expected_status, (
+                f"Trailing newline case {target} {payload!r} expected {expected_status}"
+            )
+        # Zero requests (including upstream inspect GETs) should have been sent!
+        assert daemon.snapshot_seen() == []
+
+
+def test_w11b_bug5_strict_http_framing_headers_and_chunked_stream() -> None:
+    max_hdr = PROXY_MOD.MAX_HEADER_BYTES
+
+    with _proxy_stack(max_concurrent_conns=8) as (daemon, proxy):
+        port = proxy.bound_port
+
+        # A. Strict ASCII digits for Content-Length on both policy and non-policy routes.
+        bad_content_lengths = [
+            b"+5",
+            b"1_0",
+            b"\x0b5",
+            b"\x0c5",
+            b"5\x0b",
+            b"\xa05",
+            b"1 0",
+            b"-0",
+            b"0x5",
+        ]
+        for bad_cl in bad_content_lengths:
+            for req_line in (
+                b"GET /v1.45/_ping HTTP/1.1\r\n",
+                b"POST /v1.45/containers/create HTTP/1.1\r\n",
+            ):
+                wire = req_line + b"Host: docker\r\nContent-Length: " + bad_cl + b"\r\n\r\nhello"
+                resp = _raw_exchange(port, wire)
+                assert _status_code(resp) == 400, f"Bad CL {bad_cl!r} on {req_line!r} expected 400"
+
+        # B. Reject whitespace before ':', obs-fold, empty/invalid header names, and NUL/CR/LF/CTL values.
+        bad_header_lines = [
+            b"Content-Length : 0",
+            b"Host : docker",
+            b"Host\t: docker",
+            b" Transfer-Encoding: chunked",
+            b"\tTransfer-Encoding: chunked",
+            b" X-Folded: 1",
+            b": value",
+            b" : value",
+            b"X Bad: 1",
+            b"X\x00Bad: 1",
+            b"X(Bad): 1",
+            b"X-Test: a\x00b",
+            b"X-Test: a\x0bb",
+            b"X-Test: a\x7fb",
+            b"X-Test: a\rb",
+            b"X-Test: a\nb",
+        ]
+        for bad_line in bad_header_lines:
+            wire = b"GET /v1.45/_ping HTTP/1.1\r\nHost: docker\r\n" + bad_line + b"\r\n\r\n"
+            resp = _raw_exchange(port, wire)
+            assert _status_code(resp) == 400, f"Bad header line {bad_line!r} expected 400"
+
+        # C. Strict ASCII hex chunk sizes on policy route -> 400, 0 upstream calls.
+        bad_chunk_bodies = [
+            b"0x2\r\n{}\r\n0\r\n\r\n",
+            b"0X2\r\n{}\r\n0\r\n\r\n",
+            b"+2\r\n{}\r\n0\r\n\r\n",
+            b"-0\r\n\r\n",
+            b"-1\r\n\r\n",
+            b"1_0\r\n" + b"a" * 16 + b"\r\n0\r\n\r\n",
+            b" 2\r\n{}\r\n0\r\n\r\n",
+            b"\t2\r\n{}\r\n0\r\n\r\n",
+            b"2 \r\n{}\r\n0\r\n\r\n",
+            b"\x0b2\r\n{}\r\n0\r\n\r\n",
+        ]
+        for bad_chunk in bad_chunk_bodies:
+            wire = _http_request_bytes(
+                "POST",
+                "/v1.45/containers/create",
+                headers=[("Transfer-Encoding", "chunked")],
+                body=bad_chunk,
+            )
+            resp = _raw_exchange(port, wire, half_close=True)
+            assert _status_code(resp) == 400, f"Bad policy chunk {bad_chunk!r} expected 400"
+
+        assert daemon.snapshot_seen() == []
+
+        # D. Strict chunked validation on non-policy streaming route (_forward_chunked_stream).
+        stream_bad_chunks = [
+            *bad_chunk_bodies,
+            b"2\r\n{}XX0\r\n\r\n",
+            b"a" * (max_hdr + 32),
+            b"2;" + b"e" * (max_hdr + 32) + b"\r\n{}\r\n0\r\n\r\n",
+        ]
+        for bad_chunk in stream_bad_chunks:
+            wire = _http_request_bytes(
+                "PUT",
+                "/v1.45/containers/managed-cid-100/archive?path=/tmp",
+                headers=[("Transfer-Encoding", "chunked")],
+                body=bad_chunk,
+            )
+            resp = _raw_exchange(port, wire, half_close=True)
+            assert _status_code(resp) == 400, f"Bad stream chunk {bad_chunk[:24]!r} expected 400"
+        # None of the malformed chunk payloads may be delivered upstream.
+        assert not any(
+            b"{}" in body or b"XX" in body for m, _, body in daemon.snapshot_seen() if m == "PUT"
+        )
+
+        # E. Direct _forward_chunked_stream socketpair checks: 0 bytes forwarded on invalid input,
+        #    and valid RFC 9112 chunk with BWS before extension forwards cleanly.
+        for bad_stream in (
+            b"0x2\r\nhi\r\n0\r\n\r\n",
+            b"+2\r\nhi\r\n0\r\n\r\n",
+            b"-0\r\n\r\n",
+            b"1_0\r\n" + b"a" * 16 + b"\r\n0\r\n\r\n",
+            b"2\r\nhiXX0\r\n\r\n",
+            b"a" * (max_hdr + 32),
+        ):
+            src_r, src_w = socket.socketpair()
+            dst_r, dst_w = socket.socketpair()
+            try:
+                src_w.close()
+                dst_r.settimeout(0.2)
+                with pytest.raises(PROXY_MOD.PolicyDenied) as exc_info:
+                    proxy._forward_chunked_stream(src_r, dst_w, bad_stream)
+                assert exc_info.value.status == 400
+                dst_w.close()
+                assert dst_r.recv(4096) == b""
+            finally:
+                src_r.close()
+                dst_r.close()
+                dst_w.close()
+
+        src_r, src_w = socket.socketpair()
+        dst_r, dst_w = socket.socketpair()
+        try:
+            valid_chunked = b"2 ;ext=1\r\nhi\r\n0\r\n\r\n"
+            src_w.close()
+            proxy._forward_chunked_stream(src_r, dst_w, valid_chunked)
+            dst_w.close()
+            assert dst_r.recv(4096) == valid_chunked
+        finally:
+            src_r.close()
+            dst_r.close()
+            dst_w.close()
+
+        # F. Valid OWS (SP/HTAB) around Content-Length and valid chunked archive still succeed.
+        ok_ows = b"GET /v1.45/_ping HTTP/1.1\r\nHost: docker\r\nContent-Length: \t0 \t\r\n\r\n"
+        assert _status_code(_raw_exchange(port, ok_ows)) == 200
+        ok_archive = _http_request_bytes(
+            "PUT",
+            "/v1.45/containers/managed-cid-100/archive?path=/tmp",
+            headers=[("Transfer-Encoding", "chunked")],
+            body=b"3 ;ext=1\r\ntar\r\n0\r\n\r\n",
+        )
+        assert _status_code(_raw_exchange(port, ok_archive)) == 200

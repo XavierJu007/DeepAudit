@@ -59,14 +59,18 @@ UPSTREAM_INSPECT_TIMEOUT_S = 10.0
 UPSTREAM_RELAY_TIMEOUT_S = 600.0
 DEFAULT_MAX_CONCURRENT_CONNS = 64
 
-_VERSION_PREFIX_RE = re.compile(r"^(/v[0-9]+\.[0-9]+)(?=/|$)")
-_VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_VERSION_PREFIX_RE = re.compile(r"^(/v[0-9]+\.[0-9]+)(?=/|\Z)")
+_VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _NAMED_BIND_RE = re.compile(
-    r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,127}):(/[^:\x00]+)(?::([A-Za-z0-9,_-]+))?$"
+    r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,127}):(/[^:\x00\r\n]+)(?::([A-Za-z0-9,_-]+))?\Z"
 )
 _ID_SEG = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
-_ID_RE = re.compile(rf"^{_ID_SEG}$")
+_ID_RE = re.compile(rf"^{_ID_SEG}\Z")
 _IMAGE_SEG = r"[A-Za-z0-9._:@/-]+"
+_HEADER_NAME_RE = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+_HEADER_VALUE_RE = re.compile(rb"^[\t\x20-\x7e\x80-\xff]*\Z")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
+_ASCII_HEX_RE = re.compile(rb"^[0-9A-Fa-f]+\Z")
 
 _MANAGED_PREFIXES: tuple[str, ...] = ("deepaudit-", "shadowlens-")
 _MANAGED_LABEL_KEYS: tuple[str, ...] = ("deepaudit.managed", "shadowlens.managed")
@@ -131,84 +135,88 @@ class _RequestFraming(NamedTuple):
 
 
 _ALLOWED_ROUTES: tuple[_RouteSpec, ...] = (
-    _RouteSpec(frozenset({"GET", "HEAD"}), re.compile(r"^/_ping$")),
-    _RouteSpec(frozenset({"GET"}), re.compile(r"^/version$")),
-    _RouteSpec(frozenset({"GET"}), re.compile(r"^/info$")),
-    _RouteSpec(frozenset({"GET"}), re.compile(r"^/images/json$")),
-    _RouteSpec(frozenset({"GET"}), re.compile(rf"^/images/{_IMAGE_SEG}/json$")),
-    _RouteSpec(frozenset({"GET"}), re.compile(r"^/containers/json$"), filter_kind="containers"),
-    _RouteSpec(frozenset({"POST"}), re.compile(r"^/containers/create$"), policy_kind="container_create"),
+    _RouteSpec(frozenset({"GET", "HEAD"}), re.compile(r"^/_ping\Z")),
+    _RouteSpec(frozenset({"GET"}), re.compile(r"^/version\Z")),
+    _RouteSpec(frozenset({"GET"}), re.compile(r"^/info\Z")),
+    _RouteSpec(frozenset({"GET"}), re.compile(r"^/images/json\Z")),
+    _RouteSpec(frozenset({"GET"}), re.compile(rf"^/images/{_IMAGE_SEG}/json\Z")),
+    _RouteSpec(frozenset({"GET"}), re.compile(r"^/containers/json\Z"), filter_kind="containers"),
+    _RouteSpec(
+        frozenset({"POST"}), re.compile(r"^/containers/create\Z"), policy_kind="container_create"
+    ),
     _RouteSpec(
         frozenset({"GET"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/json$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/json\Z"),
         resource_kind="container",
     ),
     _RouteSpec(
         frozenset({"POST"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/(?:start|stop|kill|wait)$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/(?:start|stop|kill|wait)\Z"),
         resource_kind="container",
     ),
     _RouteSpec(
         frozenset({"POST"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/attach$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/attach\Z"),
         resource_kind="container",
         hijack_allowed=True,
     ),
     _RouteSpec(
         frozenset({"DELETE"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})\Z"),
         resource_kind="container",
     ),
     _RouteSpec(
         frozenset({"GET"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/logs$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/logs\Z"),
         resource_kind="container",
     ),
     _RouteSpec(
         frozenset({"GET", "HEAD", "PUT"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/archive$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/archive\Z"),
         resource_kind="container",
     ),
     _RouteSpec(
         frozenset({"POST"}),
-        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/exec$"),
+        re.compile(rf"^/containers/(?P<rid>{_ID_SEG})/exec\Z"),
         policy_kind="exec_create",
         resource_kind="container",
     ),
     _RouteSpec(
         frozenset({"POST"}),
-        re.compile(rf"^/exec/(?P<rid>{_ID_SEG})/start$"),
+        re.compile(rf"^/exec/(?P<rid>{_ID_SEG})/start\Z"),
         resource_kind="exec",
         hijack_allowed=True,
     ),
     _RouteSpec(
         frozenset({"GET"}),
-        re.compile(rf"^/exec/(?P<rid>{_ID_SEG})/json$"),
+        re.compile(rf"^/exec/(?P<rid>{_ID_SEG})/json\Z"),
         resource_kind="exec",
     ),
-    _RouteSpec(frozenset({"GET"}), re.compile(r"^/volumes$"), filter_kind="volumes"),
-    _RouteSpec(frozenset({"POST"}), re.compile(r"^/volumes/create$"), policy_kind="volume_create"),
+    _RouteSpec(frozenset({"GET"}), re.compile(r"^/volumes\Z"), filter_kind="volumes"),
+    _RouteSpec(frozenset({"POST"}), re.compile(r"^/volumes/create\Z"), policy_kind="volume_create"),
     _RouteSpec(
         frozenset({"GET", "DELETE"}),
-        re.compile(rf"^/volumes/(?P<rid>{_ID_SEG})$"),
+        re.compile(rf"^/volumes/(?P<rid>{_ID_SEG})\Z"),
         resource_kind="volume",
     ),
-    _RouteSpec(frozenset({"GET"}), re.compile(r"^/networks$"), filter_kind="networks"),
-    _RouteSpec(frozenset({"POST"}), re.compile(r"^/networks/create$"), policy_kind="network_create"),
+    _RouteSpec(frozenset({"GET"}), re.compile(r"^/networks\Z"), filter_kind="networks"),
+    _RouteSpec(
+        frozenset({"POST"}), re.compile(r"^/networks/create\Z"), policy_kind="network_create"
+    ),
     _RouteSpec(
         frozenset({"GET", "DELETE"}),
-        re.compile(rf"^/networks/(?P<rid>{_ID_SEG})$"),
+        re.compile(rf"^/networks/(?P<rid>{_ID_SEG})\Z"),
         resource_kind="network",
     ),
     _RouteSpec(
         frozenset({"POST"}),
-        re.compile(rf"^/networks/(?P<rid>{_ID_SEG})/connect$"),
+        re.compile(rf"^/networks/(?P<rid>{_ID_SEG})/connect\Z"),
         policy_kind="network_connect",
         resource_kind="network",
     ),
     _RouteSpec(
         frozenset({"POST"}),
-        re.compile(rf"^/networks/(?P<rid>{_ID_SEG})/disconnect$"),
+        re.compile(rf"^/networks/(?P<rid>{_ID_SEG})/disconnect\Z"),
         policy_kind="network_disconnect",
         resource_kind="network",
     ),
@@ -243,7 +251,7 @@ def parse_strict_json(raw: bytes) -> dict[str, Any]:
         parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except PolicyDenied:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise PolicyDenied(f"invalid JSON payload: {exc}", status=400) from None
     if not isinstance(parsed, dict):
         raise PolicyDenied("JSON request body must be an object", status=400)
@@ -460,16 +468,18 @@ def validate_container_create(payload: dict[str, Any]) -> None:
 
     net_mode_raw = hc.get("networkmode")
     if not isinstance(net_mode_raw, str) or not net_mode_raw.strip():
-        raise PolicyDenied("HostConfig.NetworkMode must explicitly specify 'none' or a managed network")
+        raise PolicyDenied(
+            "HostConfig.NetworkMode must explicitly specify 'none' or a managed network"
+        )
     raw_net = net_mode_raw.strip()
     norm_net = raw_net.lower()
     if norm_net in ("default", "host") or norm_net.startswith(("container:", "ns:")):
         raise PolicyDenied(f"HostConfig.NetworkMode={net_mode_raw!r} is forbidden")
     if _is_forbidden_infra_name(raw_net):
         raise PolicyDenied(f"HostConfig.NetworkMode={net_mode_raw!r} is forbidden")
-    if norm_net == "none":
+    if norm_net == "none" and net_mode_raw == raw_net:
         pass
-    elif norm_net == "bridge":
+    elif norm_net == "bridge" and net_mode_raw == raw_net:
         role = labels.get("shadowlens.role")
         if not (
             isinstance(role, str)
@@ -479,7 +489,7 @@ def validate_container_create(payload: dict[str, Any]) -> None:
             raise PolicyDenied(
                 "HostConfig.NetworkMode='bridge' is only permitted for ephemeral managed build containers"
             )
-    elif not _is_managed_network_name(raw_net):
+    elif not _is_managed_network_name(net_mode_raw):
         raise PolicyDenied(f"HostConfig.NetworkMode={net_mode_raw!r} is not a managed network")
 
     net_cfg_raw = ci.get("networkingconfig")
@@ -489,12 +499,12 @@ def validate_container_create(payload: dict[str, Any]) -> None:
         endpoints = _ci_map(net_cfg_raw).get("endpointsconfig")
         if endpoints is not None:
             if not isinstance(endpoints, dict):
-                raise PolicyDenied("NetworkingConfig.EndpointsConfig must be a JSON object", status=400)
+                raise PolicyDenied(
+                    "NetworkingConfig.EndpointsConfig must be a JSON object", status=400
+                )
             for ep_net in endpoints:
                 if not isinstance(ep_net, str) or not _is_managed_network_name(ep_net):
-                    raise PolicyDenied(
-                        f"NetworkingConfig endpoint network {ep_net!r} is forbidden"
-                    )
+                    raise PolicyDenied(f"NetworkingConfig endpoint network {ep_net!r} is forbidden")
 
     for list_key in (
         "capadd",
@@ -580,7 +590,9 @@ def validate_network_membership(payload: dict[str, Any]) -> None:
     if not isinstance(container, str) or not _ID_RE.match(container):
         raise PolicyDenied("Network connect/disconnect requires a valid Container ID", status=400)
     if _is_forbidden_infra_name(container):
-        raise PolicyDenied(f"Network membership change for infrastructure container {container!r} is forbidden")
+        raise PolicyDenied(
+            f"Network membership change for infrastructure container {container!r} is forbidden"
+        )
 
 
 _POLICY_VALIDATORS = {
@@ -594,8 +606,10 @@ _POLICY_VALIDATORS = {
 
 
 def _match_route(method: str, raw_target: str) -> _RouteMatch:
-    if not raw_target.startswith("/"):
-        raise PolicyDenied("request target must start with '/'", status=400)
+    if not raw_target.startswith("/") or raw_target.startswith("//"):
+        raise PolicyDenied("request target must start with a single '/'", status=400)
+    if "#" in raw_target:
+        raise PolicyDenied("fragment '#' not allowed in request target", status=400)
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_target):
         raise PolicyDenied("control characters in request target", status=400)
 
@@ -677,7 +691,7 @@ def _parse_headers(raw_head: bytes) -> tuple[str, str, str, list[tuple[str, str]
     lines = raw_head.split(b"\r\n")
     if not lines:
         raise PolicyDenied("empty HTTP request", status=400)
-    if b"\r" in lines[0] or b"\n" in lines[0]:
+    if b"\r" in lines[0] or b"\n" in lines[0] or b"\x00" in lines[0]:
         raise PolicyDenied("malformed HTTP request line", status=400)
     parts = lines[0].decode("latin1").split(" ")
     if len(parts) != 3 or parts[2] not in ("HTTP/1.0", "HTTP/1.1"):
@@ -685,10 +699,14 @@ def _parse_headers(raw_head: bytes) -> tuple[str, str, str, list[tuple[str, str]
     method, target, version = parts
     headers: list[tuple[str, str]] = []
     for raw_line in lines[1:]:
-        if b":" not in raw_line or b"\r" in raw_line or b"\n" in raw_line:
+        if b":" not in raw_line:
             raise PolicyDenied("malformed HTTP header line", status=400)
-        name, val = raw_line.split(b":", 1)
-        headers.append((name.decode("latin1").strip(), val.decode("latin1").strip()))
+        raw_name, raw_val = raw_line.split(b":", 1)
+        if not _HEADER_NAME_RE.match(raw_name):
+            raise PolicyDenied("invalid HTTP header name", status=400)
+        if not _HEADER_VALUE_RE.match(raw_val):
+            raise PolicyDenied("invalid HTTP header value", status=400)
+        headers.append((raw_name.decode("ascii"), raw_val.decode("latin1").strip(" \t")))
     return method, target, version, headers
 
 
@@ -724,27 +742,27 @@ def _extract_body_framing(headers: list[tuple[str, str]]) -> _RequestFraming:
     for name, val in headers:
         low = name.lower()
         if low == "content-length":
+            if not _ASCII_DIGITS_RE.match(val):
+                raise PolicyDenied("invalid Content-Length", status=400)
             try:
                 cl = int(val)
             except ValueError:
                 raise PolicyDenied("invalid Content-Length", status=400) from None
-            if cl < 0:
-                raise PolicyDenied("negative Content-Length", status=400)
             content_lengths.append(cl)
         elif low == "transfer-encoding":
             te_count += 1
-            if val.strip().lower() == "chunked":
+            if val.strip(" \t").lower() == "chunked":
                 is_chunked = True
             else:
                 raise PolicyDenied("unsupported Transfer-Encoding", status=400)
         elif low == "upgrade":
             has_upgrade_header = True
             for tok in val.split(","):
-                cleaned = tok.strip().lower()
+                cleaned = tok.strip(" \t").lower()
                 if cleaned:
                     upgrade_tokens.append(cleaned)
         elif low == "connection":
-            tokens = [tok.strip().lower() for tok in val.split(",") if tok.strip()]
+            tokens = [tok.strip(" \t").lower() for tok in val.split(",") if tok.strip(" \t")]
             if "upgrade" in tokens:
                 has_connection_upgrade = True
     if len(content_lengths) > 1 or te_count > 1 or (content_lengths and is_chunked):
@@ -778,6 +796,18 @@ def _read_exact_body(conn: socket.socket, initial: bytes, length: int, limit: in
     return body
 
 
+def _parse_chunk_size(raw_line: bytes) -> int:
+    if b"\r" in raw_line or b"\n" in raw_line or b"\x00" in raw_line:
+        raise PolicyDenied("malformed chunk header", status=400)
+    if b";" in raw_line:
+        size_token = raw_line.split(b";", 1)[0].rstrip(b" \t")
+    else:
+        size_token = raw_line
+    if not _ASCII_HEX_RE.match(size_token):
+        raise PolicyDenied("invalid chunk size", status=400)
+    return int(size_token, 16)
+
+
 def _read_chunked_body_with_remainder(
     conn: socket.socket, initial: bytes, limit: int
 ) -> tuple[bytes, bytes]:
@@ -793,41 +823,42 @@ def _read_chunked_body_with_remainder(
 
     while True:
         while b"\r\n" not in raw:
+            if len(raw) > MAX_HEADER_BYTES:
+                raise PolicyDenied("chunk header too large", status=400)
             chunk = conn.recv(4096)
             if not chunk:
                 raise PolicyDenied("truncated chunk header", status=400)
             raw.extend(chunk)
-            if len(raw) > MAX_HEADER_BYTES:
-                raise PolicyDenied("chunk header too large", status=400)
         line_end = raw.find(b"\r\n")
-        size_token = bytes(raw[:line_end]).split(b";", 1)[0].strip()
+        if line_end > MAX_HEADER_BYTES:
+            raise PolicyDenied("chunk header too large", status=400)
+        raw_line = bytes(raw[:line_end])
         del raw[: line_end + 2]
-        try:
-            chunk_size = int(size_token, 16)
-        except ValueError:
-            raise PolicyDenied("invalid chunk size", status=400) from None
-        if chunk_size < 0 or len(out) + chunk_size > limit:
+        chunk_size = _parse_chunk_size(raw_line)
+        if len(out) + chunk_size > limit:
             raise PolicyDenied("chunked body exceeds policy limit", status=413)
         if chunk_size == 0:
             trailer_bytes = 0
             while True:
                 while b"\r\n" not in raw:
+                    if trailer_bytes + len(raw) > MAX_HEADER_BYTES:
+                        raise PolicyDenied("chunk trailers exceed maximum size", status=400)
                     chunk = conn.recv(4096)
                     if not chunk:
                         return bytes(out), b""
                     raw.extend(chunk)
-                    trailer_bytes += len(chunk)
-                    if trailer_bytes > MAX_HEADER_BYTES:
-                        raise PolicyDenied("chunk trailers exceed maximum size", status=400)
                 t_end = raw.find(b"\r\n")
+                trailer_bytes += t_end + 2
+                if trailer_bytes > MAX_HEADER_BYTES:
+                    raise PolicyDenied("chunk trailers exceed maximum size", status=400)
                 t_line = bytes(raw[:t_end])
                 del raw[: t_end + 2]
                 if not t_line:
                     return bytes(out), bytes(raw)
         _fill(chunk_size + 2)
-        out.extend(raw[:chunk_size])
         if raw[chunk_size : chunk_size + 2] != b"\r\n":
             raise PolicyDenied("malformed chunk terminator", status=400)
+        out.extend(raw[:chunk_size])
         del raw[: chunk_size + 2]
 
 
@@ -1004,11 +1035,9 @@ class DockerSocketPolicyProxy:
         upstream = self._connect_upstream()
         try:
             upstream.settimeout(UPSTREAM_INSPECT_TIMEOUT_S)
-            req = (
-                f"GET {path} HTTP/1.1\r\n"
-                f"Host: docker\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode("latin1")
+            req = (f"GET {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").encode(
+                "latin1"
+            )
             upstream.sendall(req)
             raw_head, remainder = _read_until_header_end(upstream)
             _ver, status_code, _reason, resp_headers = _parse_response_head(raw_head)
@@ -1138,7 +1167,9 @@ class DockerSocketPolicyProxy:
                         if _is_forbidden_infra_name(cname):
                             raise PolicyDenied(f"container name {cname!r} is forbidden")
                     for net_ref in _extract_create_networks(payload):
-                        self._verify_managed_network(net_ref, route.api_prefix, not_found_status=403)
+                        self._verify_managed_network(
+                            net_ref, route.api_prefix, not_found_status=403
+                        )
                 else:
                     self._verify_target_resource(route, upper_method)
                     if route.policy_kind in ("network_connect", "network_disconnect"):
@@ -1270,13 +1301,13 @@ class DockerSocketPolicyProxy:
         out_headers.append(("Connection", "close"))
         status_line = f"{ver} {status_code}" + (f" {reason}" if reason else "")
         head_blob = (
-            f"{status_line}\r\n"
-            + "".join(f"{k}: {v}\r\n" for k, v in out_headers)
-            + "\r\n"
+            f"{status_line}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
         ).encode("latin1")
         conn.settimeout(CLIENT_READ_TIMEOUT_S)
         conn.sendall(head_blob)
-        self._relay_single_response_body(conn, upstream, resp_headers, resp_remainder, status_code, method)
+        self._relay_single_response_body(
+            conn, upstream, resp_headers, resp_remainder, status_code, method
+        )
 
     def _relay_single_response_body(
         self,
@@ -1341,9 +1372,7 @@ class DockerSocketPolicyProxy:
             status_line = f"{ver} {status_code}" + (f" {reason}" if reason else "")
             client.sendall(
                 (
-                    f"{status_line}\r\n"
-                    + "".join(f"{k}: {v}\r\n" for k, v in out_headers)
-                    + "\r\n"
+                    f"{status_line}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
                 ).encode("latin1")
             )
             self._relay_single_response_body(
@@ -1351,7 +1380,9 @@ class DockerSocketPolicyProxy:
             )
             return
 
-        body = _read_upstream_body(upstream, resp_headers, remainder, status_code, MAX_LIST_BODY_BYTES)
+        body = _read_upstream_body(
+            upstream, resp_headers, remainder, status_code, MAX_LIST_BODY_BYTES
+        )
         try:
             parsed = json.loads(body.decode("utf-8")) if body.strip() else []
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1392,7 +1423,13 @@ class DockerSocketPolicyProxy:
             (k, v)
             for k, v in resp_headers
             if k.lower()
-            not in ("content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection")
+            not in (
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "keep-alive",
+                "proxy-connection",
+            )
         ]
         out_headers.append(("Content-Length", str(len(out_body))))
         out_headers.append(("Connection", "close"))
@@ -1400,9 +1437,7 @@ class DockerSocketPolicyProxy:
         client.settimeout(CLIENT_READ_TIMEOUT_S)
         client.sendall(
             (
-                f"{status_line}\r\n"
-                + "".join(f"{k}: {v}\r\n" for k, v in out_headers)
-                + "\r\n"
+                f"{status_line}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
             ).encode("latin1")
             + out_body
         )
@@ -1413,34 +1448,35 @@ class DockerSocketPolicyProxy:
         raw = bytearray(initial)
         while True:
             while b"\r\n" not in raw:
+                if len(raw) > MAX_HEADER_BYTES:
+                    raise PolicyDenied("chunk header too large", status=400)
                 chunk = src.recv(16384)
                 if not chunk:
                     raise PolicyDenied("truncated chunked stream", status=400)
                 raw.extend(chunk)
             line_end = raw.find(b"\r\n")
-            header_line = bytes(raw[: line_end + 2])
-            size_token = bytes(raw[:line_end]).split(b";", 1)[0].strip()
+            if line_end > MAX_HEADER_BYTES:
+                raise PolicyDenied("chunk header too large", status=400)
+            raw_line = bytes(raw[:line_end])
+            header_line = raw_line + b"\r\n"
             del raw[: line_end + 2]
-            try:
-                chunk_size = int(size_token, 16)
-            except ValueError:
-                raise PolicyDenied("invalid chunk size in stream", status=400) from None
-            if chunk_size < 0:
-                raise PolicyDenied("invalid chunk size in stream", status=400)
-            dst.sendall(header_line)
+            chunk_size = _parse_chunk_size(raw_line)
             if chunk_size == 0:
+                dst.sendall(header_line)
                 trailer_bytes = 0
                 while True:
                     while b"\r\n" not in raw:
+                        if trailer_bytes + len(raw) > MAX_HEADER_BYTES:
+                            raise PolicyDenied("chunk trailers exceed maximum size", status=400)
                         more = src.recv(4096)
                         if not more:
                             dst.sendall(b"\r\n")
                             return
                         raw.extend(more)
-                        trailer_bytes += len(more)
-                        if trailer_bytes > MAX_HEADER_BYTES:
-                            raise PolicyDenied("chunk trailers exceed maximum size", status=400)
                     t_end = raw.find(b"\r\n")
+                    trailer_bytes += t_end + 2
+                    if trailer_bytes > MAX_HEADER_BYTES:
+                        raise PolicyDenied("chunk trailers exceed maximum size", status=400)
                     t_line = bytes(raw[: t_end + 2])
                     del raw[: t_end + 2]
                     dst.sendall(t_line)
@@ -1452,6 +1488,9 @@ class DockerSocketPolicyProxy:
                 if not more:
                     raise PolicyDenied("truncated chunk payload", status=400)
                 raw.extend(more)
+            if raw[chunk_size : chunk_size + 2] != b"\r\n":
+                raise PolicyDenied("malformed chunk terminator", status=400)
+            dst.sendall(header_line)
             dst.sendall(bytes(raw[:needed]))
             del raw[:needed]
 
