@@ -206,7 +206,7 @@ async def fetch_file_content(
     cfg = _sc_attr("settings", settings)
     limit = cfg.MAX_FILE_SIZE_BYTES if max_bytes is None else max_bytes
     http_client = _sc_attr("git_http_client", git_http_client)
-    real_async_client = _sc_attr("_REAL_ASYNC_CLIENT", _REAL_ASYNC_CLIENT)
+    real_async_client: type[Any] = _sc_attr("_REAL_ASYNC_CLIENT", _REAL_ASYNC_CLIENT)
     redact = _sc_attr("redact_secrets", redact_secrets)
     async with http_client(timeout=30) as client:
         try:

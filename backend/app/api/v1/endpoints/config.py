@@ -202,10 +202,6 @@ class LLMConfigSchema(BaseModel):
             role_key = str(role or "").strip()
             if role_key not in ROLE_MODEL_KEYS:
                 raise ValueError(f"不支持的角色模型路由键: {role_key}")
-            if raw_spec is None:
-                continue
-            if not isinstance(raw_spec, dict):
-                raise ValueError(f"角色 {role_key} 的模型配置必须是对象")
             entry: dict[str, Any] = {}
             if "provider" in raw_spec:
                 provider = str(raw_spec.get("provider") or "").strip()

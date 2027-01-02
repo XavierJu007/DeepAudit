@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -420,7 +420,7 @@ class ProjectSecurityMemory:
     def record_verified_summaries(
         self,
         project_id: str,
-        entries: list[dict[str, Any]],
+        entries: Sequence[object],
         *,
         core_version: str = DEFAULT_CORE_VERSION,
     ) -> int:

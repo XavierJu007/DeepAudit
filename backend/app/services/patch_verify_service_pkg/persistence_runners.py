@@ -119,7 +119,7 @@ def _resolve_execution_spec(
         profile_name = cast(str | None, profile.name)
         if not raw_argv:
             return True, profile_name, None, None, subdir, timeout, network_disabled
-        image = validate_image(cast(str, profile.docker_image))
+        image = validate_image(profile.docker_image)
         argv = validate_argv(raw_argv)
         return True, profile_name, image, argv, subdir, timeout, network_disabled
 
@@ -294,7 +294,7 @@ async def persist_dual_proof_verification(
         timeout_seconds = int(timeout_raw or DEFAULT_TIMEOUT_SECONDS)
         profile_command_argv = cast(Sequence[Any] | None, profile.command_argv)
         test_profile = {
-            "docker_image": cast(str, profile.docker_image),
+            "docker_image": profile.docker_image,
             "command_argv": list(profile_command_argv) if profile_command_argv is not None else [],
             "working_subdir": cast(str | None, profile.working_subdir),
             "timeout_seconds": timeout_seconds,

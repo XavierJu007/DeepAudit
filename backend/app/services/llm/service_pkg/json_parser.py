@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from app.utils.redaction import redact_secrets
@@ -75,7 +76,7 @@ class LLMJsonParserMixin(_LLMServiceHostMixin):
                 lines.append(char)
             return "".join(lines)
 
-        attempts = [
+        attempts: list[Callable[[], Any]] = [
             lambda: json.loads(text),
             lambda: json.loads(fix_json_format(clean_text(text))),
             lambda: self._extract_from_markdown(text),

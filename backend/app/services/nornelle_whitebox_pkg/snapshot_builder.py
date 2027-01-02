@@ -349,7 +349,7 @@ def _collect_interproc_taint_hints(
     except ImportError:
         return []
     try:
-        report = build_interprocedural_taint_report(root, supergraph)
+        report: object = build_interprocedural_taint_report(root, supergraph)
     except Exception:
         return []
     if not isinstance(report, Mapping):
