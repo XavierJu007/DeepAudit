@@ -87,11 +87,36 @@ _V34_W19A_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
     ),
 )
 
+_V34_W20C_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
+    (_AUDIT / "copilot_service.py", _AUDIT / "copilot_pkg"),
+    (_AUDIT / "vuln_db" / "store.py", _AUDIT / "vuln_db" / "store_pkg"),
+    (_SERVICES / "nornelle_stream_hub.py", _SERVICES / "nornelle_stream_pkg"),
+    (
+        _AUDIT / "agents" / "stages" / "memory_checkpoint.py",
+        _AUDIT / "agents" / "stages" / "memory_checkpoint_pkg",
+    ),
+    (_AUDIT / "coverage_fuzzer.py", _AUDIT / "coverage_fuzzer_pkg"),
+    (
+        _APP / "api" / "v1" / "endpoints" / "config.py",
+        _APP / "api" / "v1" / "endpoints" / "config_pkg",
+    ),
+    (
+        _APP / "api" / "v1" / "endpoints" / "research_workbench.py",
+        _APP / "api" / "v1" / "endpoints" / "research_workbench_pkg",
+    ),
+    (_SERVICES / "outbound_notify.py", _SERVICES / "outbound_notify_pkg"),
+    (_AUDIT / "vuln_db" / "scanner.py", _AUDIT / "vuln_db" / "scanner_pkg"),
+    (_AUDIT / "auth_poc_harness.py", _AUDIT / "auth_poc_pkg"),
+    (_AUDIT / "verifier_live_session.py", _AUDIT / "verifier_live_pkg"),
+    (_AUDIT / "poc_template_synthesizer.py", _AUDIT / "poc_template_pkg"),
+)
+
 _ALL_DECOMPOSITIONS = (
     *_V33_W3_DECOMPOSITIONS,
     *_V33_W4_DECOMPOSITIONS,
     *_V33_W9_DECOMPOSITIONS,
     *_V34_W19A_DECOMPOSITIONS,
+    *_V34_W20C_DECOMPOSITIONS,
 )
 
 
@@ -100,6 +125,7 @@ def test_v33_wave3_and_wave4_facades_and_subpackages_stay_within_loc_budgets() -
     assert len(_V33_W4_DECOMPOSITIONS) == 10
     assert len(_V33_W9_DECOMPOSITIONS) == 12
     assert len(_V34_W19A_DECOMPOSITIONS) == 12
+    assert len(_V34_W20C_DECOMPOSITIONS) == 12
     for facade_path, subpkg_dir in _ALL_DECOMPOSITIONS:
         assert facade_path.is_file(), f"Missing facade: {facade_path}"
         assert subpkg_dir.is_dir(), f"Missing subpackage: {subpkg_dir}"
