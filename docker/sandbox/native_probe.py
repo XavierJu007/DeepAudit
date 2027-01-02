@@ -35,6 +35,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import subprocess
@@ -53,6 +54,9 @@ MAX_SEEDS = 16
 MAX_SEED_LEN = 8192
 MAX_FRAMES = 20
 MAX_OUTPUT_LEN = 4096
+MAX_PIPE_CAPTURE_BYTES = 256 * 1024
+_PIPE_HEAD_BYTES = 64 * 1024
+_PIPE_TAIL_BYTES = MAX_PIPE_CAPTURE_BYTES - _PIPE_HEAD_BYTES
 MAX_SUMMARY_LEN = 512
 MAX_PATTERN_LEN = 4096
 MAX_LENGTHS = 12
@@ -140,6 +144,74 @@ def _truncate(value: Any, limit: int = MAX_OUTPUT_LEN) -> str:
     return text[:limit]
 
 
+class _BoundedCapture:
+    """Keep bounded head + tail bytes from a child pipe without unbounded RAM growth."""
+
+    def __init__(
+        self,
+        *,
+        head_limit: int = _PIPE_HEAD_BYTES,
+        tail_limit: int = _PIPE_TAIL_BYTES,
+    ) -> None:
+        self._head_limit = head_limit
+        self._tail_limit = tail_limit
+        self._head = bytearray()
+        self._tail = bytearray()
+        self.truncated = False
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if len(self._head) < self._head_limit:
+            take = min(len(chunk), self._head_limit - len(self._head))
+            self._head.extend(chunk[:take])
+            chunk = chunk[take:]
+        if not chunk:
+            return
+        if self._tail_limit <= 0:
+            self.truncated = True
+            return
+        if len(chunk) >= self._tail_limit:
+            self.truncated = True
+            self._tail = bytearray(chunk[-self._tail_limit :])
+            return
+        overflow = len(self._tail) + len(chunk) - self._tail_limit
+        if overflow > 0:
+            self.truncated = True
+            del self._tail[:overflow]
+        self._tail.extend(chunk)
+
+    def getbytes(self) -> bytes:
+        if not self.truncated:
+            return bytes(self._head) + bytes(self._tail)
+        return bytes(self._head) + b"\n...[truncated]...\n" + bytes(self._tail)
+
+
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _close_stream(sel: selectors.BaseSelector, stream: Any) -> None:
+    if stream is None:
+        return
+    try:
+        sel.unregister(stream)
+    except (KeyError, ValueError):
+        pass
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
 def _run_bounded(
     cmd: list[str],
     *,
@@ -148,30 +220,149 @@ def _run_bounded(
     timeout: float,
     input_data: str | bytes | None = None,
     text: bool = True,
+    max_capture_bytes: int = MAX_PIPE_CAPTURE_BYTES,
 ) -> subprocess.CompletedProcess[Any]:
-    """Run an untrusted command in its own process group and SIGKILL descendants on timeout."""
+    """Run an untrusted command with bounded pipe capture and SIGKILL on timeout."""
+    head_limit = min(_PIPE_HEAD_BYTES, max_capture_bytes // 4)
+    tail_limit = max(0, max_capture_bytes - head_limit)
+    out_cap = _BoundedCapture(head_limit=head_limit, tail_limit=tail_limit)
+    err_cap = _BoundedCapture(head_limit=head_limit, tail_limit=tail_limit)
+
+    stdin_bytes: bytes | None = None
+    if input_data is not None:
+        stdin_bytes = input_data.encode("utf-8") if isinstance(input_data, str) else bytes(input_data)
+
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
         env=env,
-        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=text,
+        text=False,
         start_new_session=True,
     )
+    sel = selectors.DefaultSelector()
+    stdin_offset = 0
+    stdin_view = memoryview(stdin_bytes) if stdin_bytes is not None else None
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    exited_at: float | None = None
+
+    def _finish_bytes(raw: bytes) -> str | bytes:
+        return raw.decode("utf-8", errors="replace") if text else raw
+
     try:
-        stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            sel.register(proc.stdout, selectors.EVENT_READ, data=("out", out_cap))
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel.register(proc.stderr, selectors.EVENT_READ, data=("err", err_cap))
+        if proc.stdin is not None:
+            if not stdin_bytes:
+                proc.stdin.close()
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, data=("in", None))
+
+        while sel.get_map():
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                _kill_process_group(proc)
+                # Bounded post-kill drain so detached setsid() grandchildren cannot hang us.
+                drain_end = time.monotonic() + 0.2
+                while sel.get_map() and time.monotonic() < drain_end:
+                    for key, _ in sel.select(timeout=0.05):
+                        kind, cap = key.data
+                        if kind in ("out", "err") and cap is not None:
+                            try:
+                                chunk = os.read(key.fileobj.fileno(), 65536)  # type: ignore[union-attr]
+                            except (BlockingIOError, OSError):
+                                chunk = b""
+                            if chunk:
+                                cap.append(chunk)
+                            else:
+                                _close_stream(sel, key.fileobj)
+                        else:
+                            _close_stream(sel, key.fileobj)
+                for key in list(sel.get_map().values()):
+                    _close_stream(sel, key.fileobj)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                exc = subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=_finish_bytes(out_cap.getbytes()),
+                    stderr=_finish_bytes(err_cap.getbytes()),
+                )
+                raise exc
+
+            if exited_at is None and proc.poll() is not None:
+                exited_at = now
+            if exited_at is not None and (now - exited_at) >= 0.25:
+                break
+
+            wait_s = min(remaining, 0.05 if exited_at is not None else 0.1)
+            for key, _ in sel.select(timeout=wait_s):
+                kind, cap = key.data
+                if kind == "in" and stdin_view is not None:
+                    try:
+                        written = os.write(
+                            key.fileobj.fileno(),  # type: ignore[union-attr]
+                            stdin_view[stdin_offset : stdin_offset + 65536],
+                        )
+                        stdin_offset += written
+                        if stdin_offset >= len(stdin_view):
+                            _close_stream(sel, key.fileobj)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_stream(sel, key.fileobj)
+                elif cap is not None:
+                    try:
+                        chunk = os.read(key.fileobj.fileno(), 65536)  # type: ignore[union-attr]
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_stream(sel, key.fileobj)
+                        continue
+                    if not chunk:
+                        _close_stream(sel, key.fileobj)
+                    else:
+                        cap.append(chunk)
+
+        for key in list(sel.get_map().values()):
+            _close_stream(sel, key.fileobj)
+
+        wait_rem = max(0.05, deadline - time.monotonic())
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = proc.communicate()
-        exc.stdout = stdout
-        exc.stderr = stderr
-        raise
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            returncode = proc.wait(timeout=wait_rem)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            raise subprocess.TimeoutExpired(
+                cmd,
+                timeout,
+                output=_finish_bytes(out_cap.getbytes()),
+                stderr=_finish_bytes(err_cap.getbytes()),
+            ) from None
+    finally:
+        for key in list(sel.get_map().values()):
+            _close_stream(sel, key.fileobj)
+        sel.close()
+
+    return subprocess.CompletedProcess(
+        cmd,
+        returncode,
+        _finish_bytes(out_cap.getbytes()),
+        _finish_bytes(err_cap.getbytes()),
+    )
 
 
 def _clamp_float(value: Any, default: float, low: float, high: float) -> float:
@@ -226,7 +417,7 @@ def _isolated_env(workdir: Path, *, extra: dict[str, str] | None = None) -> dict
 def _normalize_args(raw_args: Any) -> list[str]:
     if not isinstance(raw_args, list):
         return []
-    return [str(arg)[:MAX_ARG_LEN] for arg in raw_args[:MAX_ARGS]]
+    return [str(arg).replace("\x00", "")[:MAX_ARG_LEN] for arg in raw_args[:MAX_ARGS]]
 
 
 def _normalize_seeds(raw_seeds: Any) -> list[str]:
@@ -391,20 +582,19 @@ def _run_c_cpp_asan(job: dict[str, Any]) -> dict[str, Any]:
             "-O1",
             "-g",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer",
         ]
         if std:
             compile_cmd.append(f"-std={std}")
         compile_cmd.extend(["-o", str(bin_path), str(src_path)])
 
-        compile_proc = subprocess.run(
+        compile_proc = _run_bounded(
             compile_cmd,
             cwd=str(workdir),
             env=_isolated_env(workdir),
-            capture_output=True,
-            text=True,
             timeout=compile_timeout_s,
-            check=False,
+            text=True,
         )
         if compile_proc.returncode != 0 or not bin_path.is_file():
             return {
@@ -449,6 +639,8 @@ def _run_c_cpp_asan(job: dict[str, Any]) -> dict[str, Any]:
             cmd = [str(bin_path), *args]
             stdin_data: str | None = payload
             if input_mode == "argv":
+                if "\x00" in payload:
+                    continue
                 cmd.append(payload)
                 stdin_data = ""
             iterations_run += 1
@@ -552,14 +744,12 @@ def _run_rust_check(job: dict[str, Any]) -> dict[str, Any]:
             compile_cmd.append("--test")
         compile_cmd.extend(["-o", str(bin_path), str(src_path)])
 
-        compile_proc = subprocess.run(
+        compile_proc = _run_bounded(
             compile_cmd,
             cwd=str(workdir),
             env=_isolated_env(workdir),
-            capture_output=True,
-            text=True,
             timeout=compile_timeout_s,
-            check=False,
+            text=True,
         )
         if compile_proc.returncode != 0 or not bin_path.is_file():
             return {
@@ -595,6 +785,8 @@ def _run_rust_check(job: dict[str, Any]) -> dict[str, Any]:
             cmd = [str(bin_path), *args]
             stdin_data: str | None = payload
             if not is_test_mode and input_mode == "argv":
+                if "\x00" in payload:
+                    continue
                 cmd.append(payload)
                 stdin_data = ""
             iterations_run += 1
@@ -807,20 +999,19 @@ def _run_libfuzzer_c_cpp(job: dict[str, Any]) -> dict[str, Any]:
             "-O1",
             "-g",
             "-fsanitize=fuzzer,address,undefined",
+            "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer",
         ]
         if std:
             compile_cmd.append(f"-std={std}")
         compile_cmd.extend(["-o", str(bin_path), str(src_path)])
 
-        compile_proc = subprocess.run(
+        compile_proc = _run_bounded(
             compile_cmd,
             cwd=str(workdir),
             env=_isolated_env(workdir),
-            capture_output=True,
-            text=True,
             timeout=compile_timeout_s,
-            check=False,
+            text=True,
         )
         if compile_proc.returncode != 0 or not bin_path.is_file():
             return {
@@ -848,7 +1039,7 @@ def _run_libfuzzer_c_cpp(job: dict[str, Any]) -> dict[str, Any]:
             workdir,
             extra={
                 "ASAN_OPTIONS": f"detect_leaks=0:exitcode={ASAN_EXIT_CODE}",
-                "UBSAN_OPTIONS": f"print_stacktrace=1:exitcode={UBSAN_EXIT_CODE}",
+                "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:exitcode={UBSAN_EXIT_CODE}",
             },
         )
         fuzz_cmd = [
@@ -1002,15 +1193,13 @@ def _run_redos_probe(job: dict[str, Any]) -> dict[str, Any]:
                 {"pattern": pattern, "match_func": match_func, "candidate": candidate}
             )
             try:
-                proc = subprocess.run(
+                proc = _run_bounded(
                     [sys.executable, "-I", "-c", _REDOS_CHILD_CODE],
                     cwd=str(workdir),
                     env=env,
-                    input=child_job,
-                    capture_output=True,
-                    text=True,
+                    input_data=child_job,
                     timeout=timeout_s,
-                    check=False,
+                    text=True,
                 )
             except subprocess.TimeoutExpired:
                 timed_out_at = length

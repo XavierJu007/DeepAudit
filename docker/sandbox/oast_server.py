@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import hmac
 import json
 import os
@@ -45,6 +46,11 @@ MAX_SMTP_LINES = 16
 MAX_FIELD_LEN = 512
 MAX_QUERY_LEN = 1024
 MAX_PREVIEW_LEN = 1024
+DEFAULT_MAX_CONCURRENT_CONNS = 32
+HTTP_SOCKET_TIMEOUT_S = 5.0
+HTTP_BODY_DEADLINE_S = 5.0
+TCP_CONN_DEADLINE_S = 5.0
+RMI_CONN_DEADLINE_S = 3.0
 
 _SMTP_OK_VERBS = frozenset({"EHLO", "HELO", "MAIL", "RCPT", "RSET", "NOOP"})
 
@@ -79,11 +85,26 @@ def _detect_advertise_ip() -> str:
     return "127.0.0.1"
 
 
-def _recv_exact(conn: socket.socket, size: int) -> bytes:
+def _set_remaining_timeout(conn: socket.socket, deadline: float, cap: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("connection deadline exceeded")
+    conn.settimeout(min(cap, remaining))
+
+
+def _recv_exact(
+    conn: socket.socket,
+    size: int,
+    *,
+    deadline: float | None = None,
+    per_recv_timeout: float = 2.0,
+) -> bytes:
     """Read exactly ``size`` bytes from ``conn`` or return fewer on EOF."""
     chunks: list[bytes] = []
     remaining = size
     while remaining > 0:
+        if deadline is not None:
+            _set_remaining_timeout(conn, deadline, per_recv_timeout)
         chunk = conn.recv(remaining)
         if not chunk:
             break
@@ -375,8 +396,10 @@ def handle_ldap_request(data: bytes, *, peer: str, store: EventStore) -> bytes |
     return None
 
 
-def _recv_ldap_message(conn: socket.socket) -> bytes | None:
-    first = _recv_exact(conn, 2)
+def _recv_ldap_message(
+    conn: socket.socket, *, deadline: float | None = None
+) -> bytes | None:
+    first = _recv_exact(conn, 2, deadline=deadline)
     if len(first) < 2:
         return None
     tag, length_byte = first[0], first[1]
@@ -390,7 +413,7 @@ def _recv_ldap_message(conn: socket.socket) -> bytes | None:
         num_octets = length_byte & 0x7F
         if num_octets > 4:
             raise ValueError("oversized LDAP length header")
-        len_bytes = _recv_exact(conn, num_octets)
+        len_bytes = _recv_exact(conn, num_octets, deadline=deadline)
         if len(len_bytes) < num_octets:
             raise ValueError("truncated LDAP length header")
         header = first + len_bytes
@@ -398,7 +421,7 @@ def _recv_ldap_message(conn: socket.socket) -> bytes | None:
 
     if length > MAX_LDAP_MSG_BYTES:
         raise ValueError("LDAP message too large")
-    body = _recv_exact(conn, length)
+    body = _recv_exact(conn, length, deadline=deadline)
     if len(body) < length:
         raise ValueError("truncated LDAP message body")
     return header + body
@@ -419,19 +442,20 @@ def _handle_rmi_conn(conn: socket.socket, addr: Any, store: EventStore) -> None:
     peer = _format_peer(addr)
     peer_ip = addr[0] if isinstance(addr, tuple) and addr else "127.0.0.1"
     peer_port = int(addr[1]) if isinstance(addr, tuple) and len(addr) >= 2 else 0
+    deadline = time.monotonic() + RMI_CONN_DEADLINE_S
     try:
-        conn.settimeout(2.0)
-        head = _recv_exact(conn, 7)
+        head = _recv_exact(conn, 7, deadline=deadline, per_recv_timeout=2.0)
         if len(head) < 4 or head[:4] != b"JRMI":
             return
+        _set_remaining_timeout(conn, deadline, 1.0)
         conn.sendall(build_rmi_protocol_ack(peer_ip, peer_port))
 
         trailing = b""
-        conn.settimeout(0.5)
         chunks: list[bytes] = []
         total = 0
         while total < MAX_RMI_PREVIEW_BYTES:
             try:
+                _set_remaining_timeout(conn, deadline, 0.5)
                 chunk = conn.recv(min(512, MAX_RMI_PREVIEW_BYTES - total))
             except (TimeoutError, OSError):
                 break
@@ -449,7 +473,7 @@ def _handle_rmi_conn(conn: socket.socket, addr: Any, store: EventStore) -> None:
                 "peer": peer,
             }
         )
-    except OSError:
+    except (TimeoutError, OSError):
         return
     finally:
         try:
@@ -461,8 +485,9 @@ def _handle_rmi_conn(conn: socket.socket, addr: Any, store: EventStore) -> None:
 def _handle_smtp_conn(conn: socket.socket, addr: Any, domain: str, store: EventStore) -> None:
     peer = _format_peer(addr)
     collected = bytearray()
+    deadline = time.monotonic() + TCP_CONN_DEADLINE_S
     try:
-        conn.settimeout(1.5)
+        _set_remaining_timeout(conn, deadline, 1.5)
         conn.sendall(f"220 {domain} ESMTP\r\n".encode("ascii", errors="replace"))
         buf = b""
         in_data = False
@@ -471,6 +496,7 @@ def _handle_smtp_conn(conn: socket.socket, addr: Any, domain: str, store: EventS
         while len(collected) < MAX_SMTP_BYTES and lines_seen < MAX_SMTP_LINES:
             if b"\n" not in buf:
                 try:
+                    _set_remaining_timeout(conn, deadline, 1.5)
                     chunk = conn.recv(min(1024, MAX_SMTP_BYTES - len(collected)))
                 except (TimeoutError, OSError):
                     if buf:
@@ -495,6 +521,7 @@ def _handle_smtp_conn(conn: socket.socket, addr: Any, domain: str, store: EventS
             lines_seen += 1
             text_line = raw_line.decode("latin1").strip()
 
+            _set_remaining_timeout(conn, deadline, 1.5)
             if in_data:
                 if text_line == ".":
                     in_data = False
@@ -510,7 +537,7 @@ def _handle_smtp_conn(conn: socket.socket, addr: Any, domain: str, store: EventS
             elif verb == "QUIT":
                 conn.sendall(b"221 Bye\r\n")
                 break
-    except OSError:
+    except (TimeoutError, OSError):
         pass
     finally:
         if collected:
@@ -543,11 +570,17 @@ def _make_http_handler(
 ) -> type[BaseHTTPRequestHandler]:
     class _OastHTTPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_SOCKET_TIMEOUT_S
+
+        def setup(self) -> None:
+            super().setup()
+            self.close_connection = True
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+            self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -564,9 +597,23 @@ def _make_http_handler(
                 content_length = max(0, int(raw_cl))
             except (TypeError, ValueError):
                 return b""
-            if content_length == 0:
+            to_read = min(content_length, MAX_HTTP_BODY_BYTES)
+            if to_read == 0:
                 return b""
-            return self.rfile.read(min(content_length, MAX_HTTP_BODY_BYTES))
+            deadline = time.monotonic() + HTTP_BODY_DEADLINE_S
+            chunks: list[bytes] = []
+            remaining = to_read
+            while remaining > 0:
+                try:
+                    _set_remaining_timeout(self.connection, deadline, HTTP_SOCKET_TIMEOUT_S)
+                    chunk = self.rfile.read1(remaining)
+                except (TimeoutError, OSError):
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
 
         def _handle(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
@@ -666,9 +713,37 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        conn_sem: threading.BoundedSemaphore,
+        executor: concurrent.futures.ThreadPoolExecutor,
+    ) -> None:
+        self._conn_sem = conn_sem
+        self._executor = executor
+        super().__init__(server_address, handler_cls)
+
+    def _bounded_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            self._executor.submit(self._bounded_request_thread, request, client_address)
+        except RuntimeError:
+            self._conn_sem.release()
+            self.shutdown_request(request)
+
 
 class OastServer:
-    """Runs all 5 OAST protocol listeners concurrently on daemon threads."""
+    """Runs all 5 OAST protocol listeners concurrently on a bounded worker pool."""
 
     def __init__(
         self,
@@ -683,6 +758,7 @@ class OastServer:
         tcp_port: int = 2525,
         events_token: str = "",
         max_events: int = 2048,
+        max_concurrent_conns: int = DEFAULT_MAX_CONCURRENT_CONNS,
     ) -> None:
         self.bind = bind
         self.domain = domain.rstrip(".").lower()
@@ -694,6 +770,9 @@ class OastServer:
         self._req_tcp_port = int(tcp_port)
         self.events_token = events_token
         self.store = EventStore(max_events=max_events)
+        self._max_concurrent_conns = max(1, int(max_concurrent_conns))
+        self._conn_sem = threading.BoundedSemaphore(self._max_concurrent_conns)
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
 
         self._stop_event = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -716,6 +795,21 @@ class OastServer:
         self._sockets.append(sock)
         return sock
 
+    def _run_bounded_conn(
+        self,
+        handler: Callable[[socket.socket, Any], None],
+        conn: socket.socket,
+        addr: Any,
+    ) -> None:
+        try:
+            handler(conn, addr)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._conn_sem.release()
+
     def _accept_loop(
         self,
         sock: socket.socket,
@@ -728,8 +822,21 @@ class OastServer:
                 continue
             except OSError:
                 break
-            t = threading.Thread(target=handler, args=(conn, addr), daemon=True)
-            t.start()
+            executor = self._executor
+            if executor is None or not self._conn_sem.acquire(blocking=False):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                executor.submit(self._run_bounded_conn, handler, conn, addr)
+            except RuntimeError:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def _dns_udp_loop(self, sock: socket.socket) -> None:
         while not self._stop_event.is_set():
@@ -755,15 +862,15 @@ class OastServer:
 
     def _handle_dns_tcp_conn(self, conn: socket.socket, addr: Any) -> None:
         peer = _format_peer(addr)
+        deadline = time.monotonic() + RMI_CONN_DEADLINE_S
         try:
-            conn.settimeout(2.0)
-            len_hdr = _recv_exact(conn, 2)
+            len_hdr = _recv_exact(conn, 2, deadline=deadline)
             if len(len_hdr) < 2:
                 return
             (msg_len,) = struct.unpack("!H", len_hdr)
             if msg_len == 0 or msg_len > MAX_DNS_PACKET_BYTES:
                 return
-            payload = _recv_exact(conn, msg_len)
+            payload = _recv_exact(conn, msg_len, deadline=deadline)
             if len(payload) < msg_len:
                 return
             resp = handle_dns_packet(
@@ -775,8 +882,9 @@ class OastServer:
                 store=self.store,
             )
             if resp:
+                _set_remaining_timeout(conn, deadline, 1.0)
                 conn.sendall(struct.pack("!H", len(resp)) + resp)
-        except OSError:
+        except (TimeoutError, OSError):
             return
         finally:
             try:
@@ -786,17 +894,18 @@ class OastServer:
 
     def _handle_ldap_conn(self, conn: socket.socket, addr: Any) -> None:
         peer = _format_peer(addr)
+        deadline = time.monotonic() + TCP_CONN_DEADLINE_S
         try:
-            conn.settimeout(2.0)
             for _ in range(8):
-                msg = _recv_ldap_message(conn)
+                msg = _recv_ldap_message(conn, deadline=deadline)
                 if msg is None:
                     break
                 resp = handle_ldap_request(msg, peer=peer, store=self.store)
                 if resp is None:
                     break
+                _set_remaining_timeout(conn, deadline, 1.5)
                 conn.sendall(resp)
-        except (ValueError, OSError):
+        except (ValueError, TimeoutError, OSError):
             return
         finally:
             try:
@@ -806,6 +915,10 @@ class OastServer:
 
     def start(self) -> None:
         try:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._max_concurrent_conns,
+                thread_name_prefix="oast-worker",
+            )
             dns_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             dns_udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             dns_udp.bind((self.bind, self._req_dns_port))
@@ -833,7 +946,10 @@ class OastServer:
                 events_token=self.events_token,
             )
             self._http_server = _ReusableThreadingHTTPServer(
-                (self.bind, self._req_http_port), handler_cls
+                (self.bind, self._req_http_port),
+                handler_cls,
+                conn_sem=self._conn_sem,
+                executor=self._executor,
             )
             self.http_port = int(self._http_server.server_address[1])
 
@@ -882,6 +998,9 @@ class OastServer:
         for t in self._threads:
             t.join(timeout=1.5)
         self._threads.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
 
     def wait_forever(self) -> None:
         while not self._stop_event.is_set():

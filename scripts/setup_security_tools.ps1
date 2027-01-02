@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     DeepAudit 安全工具一键安装脚本 (Windows 增强版)
@@ -30,9 +30,10 @@ param(
     [switch]$DockerOnly,
     [switch]$VerifyOnly,
     [switch]$IncludeOptional,
-    [switch]$Verbose,
     [switch]$Help
 )
+
+$script:VerboseMode = $PSBoundParameters.ContainsKey('Verbose')
 
 # ============================================================
 # 配置
@@ -143,6 +144,19 @@ function Download-WithRetry {
     return $false
 }
 
+function Invoke-Pip {
+    param(
+        [Parameter(ValueFromRemainingArguments = $true)]
+        [string[]]$PipArgs
+    )
+    if ($script:PipCmd) {
+        & $script:PipCmd @PipArgs
+    }
+    else {
+        & $script:PythonCmd -m pip @PipArgs
+    }
+}
+
 # 带重试的 pip 安装
 function Install-PipPackageWithRetry {
     param([string]$Package)
@@ -152,14 +166,14 @@ function Install-PipPackageWithRetry {
 
         try {
             # 尝试常规安装
-            $result = & $script:PipCmd install $Package --quiet 2>&1
+            $result = Invoke-Pip install $Package --quiet 2>&1
             if ($LASTEXITCODE -eq 0) {
                 Write-ColorOutput "$Package 安装成功" "Success"
                 return $true
             }
 
             # 尝试 --user 安装
-            $result = & $script:PipCmd install $Package --user --quiet 2>&1
+            $result = Invoke-Pip install $Package --user --quiet 2>&1
             if ($LASTEXITCODE -eq 0) {
                 Write-ColorOutput "$Package 安装成功 (--user)" "Success"
                 return $true
@@ -168,7 +182,7 @@ function Install-PipPackageWithRetry {
             # 第一次失败后尝试升级 pip
             if ($attempt -eq 1) {
                 Write-ColorOutput "升级 pip 后重试..." "Debug"
-                & $script:PipCmd install --upgrade pip --quiet 2>&1 | Out-Null
+                Invoke-Pip install --upgrade pip --quiet 2>&1 | Out-Null
             }
         }
         catch {
@@ -193,7 +207,9 @@ function Detect-PythonEnvironment {
     if ($env:VIRTUAL_ENV) {
         Write-ColorOutput "检测到虚拟环境: $env:VIRTUAL_ENV" "Info"
         $script:PythonCmd = "python"
-        $script:PipCmd = "pip"
+        if (Test-Command "pip") {
+            $script:PipCmd = "pip"
+        }
     }
     # 检查 python
     elseif (Test-Command "python") {
@@ -208,18 +224,12 @@ function Detect-PythonEnvironment {
         if (Test-Command "pip") {
             $script:PipCmd = "pip"
         }
-        else {
-            $script:PipCmd = "python -m pip"
-        }
     }
     # 检查 python3
     elseif (Test-Command "python3") {
         $script:PythonCmd = "python3"
         if (Test-Command "pip3") {
             $script:PipCmd = "pip3"
-        }
-        else {
-            $script:PipCmd = "python3 -m pip"
         }
     }
     else {
@@ -234,7 +244,7 @@ function Detect-PythonEnvironment {
         Write-ColorOutput "Python: $version" "Success"
 
         # 确保 pip 可用
-        $pipVersion = & $script:PipCmd --version 2>&1
+        $pipVersion = Invoke-Pip --version 2>&1
         if ($LASTEXITCODE -ne 0) {
             Write-ColorOutput "pip 不可用，尝试安装..." "Warning"
             & $script:PythonCmd -m ensurepip --upgrade 2>&1 | Out-Null
@@ -413,19 +423,24 @@ function Install-SystemTools {
 
 function Install-Gitleaks {
     $arch = if ((Get-SystemArchitecture) -eq "x64") { "x64" } else { "x32" }
-    $url = "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_windows_${arch}.zip"
-    $zipFile = "$env:TEMP\gitleaks.zip"
+    $artifact = "gitleaks_${GITLEAKS_VERSION}_windows_${arch}.zip"
+    $url = "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/$artifact"
+    $tmpDir = Join-Path $env:TEMP ("shadowlens_gitleaks_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $zipFile = Join-Path $tmpDir $artifact
 
-    if (Download-WithRetry -Url $url -OutFile $zipFile -Description "Gitleaks") {
-        try {
+    try {
+        if (Download-WithRetry -Url $url -OutFile $zipFile -Description "Gitleaks") {
             Expand-Archive -Path $zipFile -DestinationPath $ToolsDir -Force
-            Remove-Item $zipFile -Force -ErrorAction SilentlyContinue
             Write-ColorOutput "Gitleaks 安装成功" "Success"
             return $true
         }
-        catch {
-            Write-ColorOutput "Gitleaks 解压失败: $_" "Error"
-        }
+    }
+    catch {
+        Write-ColorOutput "Gitleaks 解压失败: $_" "Error"
+    }
+    finally {
+        Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     return $false
 }
@@ -444,20 +459,25 @@ function Install-OsvScanner {
 
 function Install-TruffleHog {
     $arch = if ((Get-SystemArchitecture) -eq "x64") { "amd64" } else { "386" }
-    $url = "https://github.com/trufflesecurity/trufflehog/releases/download/v$TRUFFLEHOG_VERSION/trufflehog_${TRUFFLEHOG_VERSION}_windows_${arch}.tar.gz"
-    $tarFile = "$env:TEMP\trufflehog.tar.gz"
+    $artifact = "trufflehog_${TRUFFLEHOG_VERSION}_windows_${arch}.tar.gz"
+    $url = "https://github.com/trufflesecurity/trufflehog/releases/download/v$TRUFFLEHOG_VERSION/$artifact"
+    $tmpDir = Join-Path $env:TEMP ("shadowlens_trufflehog_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $tarFile = Join-Path $tmpDir $artifact
 
-    if (Download-WithRetry -Url $url -OutFile $tarFile -Description "TruffleHog") {
-        try {
+    try {
+        if (Download-WithRetry -Url $url -OutFile $tarFile -Description "TruffleHog") {
             # 使用 tar (Windows 10 1803+)
             tar -xzf $tarFile -C $ToolsDir 2>$null
-            Remove-Item $tarFile -Force -ErrorAction SilentlyContinue
             Write-ColorOutput "TruffleHog 安装成功" "Success"
             return $true
         }
-        catch {
-            Write-ColorOutput "TruffleHog 解压失败 (需要 Windows 10 1803+)" "Warning"
-        }
+    }
+    catch {
+        Write-ColorOutput "TruffleHog 解压失败 (需要 Windows 10 1803+)" "Warning"
+    }
+    finally {
+        Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     return $false
 }
@@ -479,9 +499,10 @@ function Install-WithPackageManager {
         $response = Read-Host "是否自动安装 Scoop (推荐)? [Y/n]"
         if ($response -ne 'n' -and $response -ne 'N') {
             try {
-                Write-ColorOutput "安装 Scoop..." "Info"
+                Write-ColorOutput "安装 Scoop (HTTPS)..." "Info"
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
                 Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
-                Invoke-RestMethod get.scoop.sh | Invoke-Expression
+                Invoke-RestMethod -Uri "https://get.scoop.sh" | Invoke-Expression
                 $hasScoop = $true
                 Write-ColorOutput "Scoop 安装成功" "Success"
             }
@@ -569,30 +590,30 @@ function Install-DockerSandbox {
 
     Write-ColorOutput "Docker 已运行" "Success"
 
-    # 构建沙盒镜像
+    # 构建沙盒基础镜像 (Dockerfile.base -> deepaudit/sandbox-base:latest)
     $sandboxDir = Join-Path $ProjectRoot "docker\sandbox"
-    $dockerfile = Join-Path $sandboxDir "Dockerfile"
+    $dockerfileBase = Join-Path $sandboxDir "Dockerfile.base"
 
-    if (-not (Test-Path $dockerfile)) {
-        Write-ColorOutput "创建沙盒 Dockerfile..." "Info"
-        New-SandboxDockerfile -Path $sandboxDir
+    if (-not (Test-Path $dockerfileBase)) {
+        Write-ColorOutput "未找到沙盒 Dockerfile.base: $dockerfileBase" "Error"
+        return $false
     }
 
-    Write-ColorOutput "构建 DeepAudit 沙盒镜像..." "Info"
+    Write-ColorOutput "构建 DeepAudit 沙盒基础镜像 (deepaudit/sandbox-base:latest)..." "Info"
 
     Push-Location $sandboxDir
     try {
         for ($attempt = 1; $attempt -le $MAX_RETRIES; $attempt++) {
             Write-ColorOutput "构建镜像 (尝试 $attempt/$MAX_RETRIES)..." "Info"
 
-            docker build -t deepaudit-sandbox:latest -f Dockerfile . 2>&1
+            docker build -t deepaudit/sandbox-base:latest -t deepaudit/sandbox:latest -f Dockerfile.base . 2>&1
 
             if ($LASTEXITCODE -eq 0) {
-                Write-ColorOutput "沙盒镜像构建成功: deepaudit-sandbox:latest" "Success"
+                Write-ColorOutput "沙盒镜像构建成功: deepaudit/sandbox-base:latest" "Success"
 
                 # 验证
                 Write-ColorOutput "验证沙盒镜像..." "Info"
-                docker run --rm deepaudit-sandbox:latest python3 --version
+                docker run --rm --network none deepaudit/sandbox-base:latest python3 --version
                 Write-ColorOutput "Python 环境正常" "Success"
 
                 return $true
@@ -714,12 +735,12 @@ function Test-Installation {
 
     # Docker 沙盒检查
     if (Test-Command "docker") {
-        $imageExists = docker image inspect deepaudit-sandbox:latest 2>&1
+        $imageExists = docker image inspect deepaudit/sandbox-base:latest 2>&1
         if ($LASTEXITCODE -eq 0) {
-            Write-ColorOutput "Docker 沙盒镜像: deepaudit-sandbox:latest ✓" "Success"
+            Write-ColorOutput "Docker 沙盒镜像: deepaudit/sandbox-base:latest ✓" "Success"
         }
         else {
-            Write-ColorOutput "Docker 沙盒镜像未构建" "Warning"
+            Write-ColorOutput "Docker 沙盒镜像未构建 (deepaudit/sandbox-base:latest)" "Warning"
         }
     }
 
@@ -768,7 +789,7 @@ function Update-EnvConfig {
 # =============================================
 # 沙盒配置 (自动添加)
 # =============================================
-SANDBOX_IMAGE=deepaudit-sandbox:latest
+SANDBOX_IMAGE=deepaudit/sandbox-base:latest
 SANDBOX_MEMORY_LIMIT=512m
 SANDBOX_CPU_LIMIT=1.0
 SANDBOX_TIMEOUT=60
@@ -845,8 +866,7 @@ function Show-Menu {
 # ============================================================
 
 function Main {
-    # 设置全局变量
-    $script:VerboseMode = $Verbose
+    # 设置全局变量 ($script:VerboseMode 已在脚本顶层通过 $PSBoundParameters 设置)
     $script:InstallOptional = $IncludeOptional
 
     # 处理命令行参数

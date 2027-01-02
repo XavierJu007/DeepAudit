@@ -14,6 +14,19 @@ on:
         required: false
         type: boolean
         default: false
+
+  # 允许定时发布等内部工作流复用（GITHUB_TOKEN 推送 tag 不会触发 push 事件）
+  workflow_call:
+    inputs:
+      version:
+        description: '版本号 (例如: v4.0.0)'
+        required: true
+        type: string
+      prerelease:
+        description: '是否为预发布版本'
+        required: false
+        type: boolean
+        default: false
   
   # 当推送 tag 时自动触发（格式：v*.*.* ）
   push:
@@ -86,30 +99,62 @@ jobs:
       # 9. 确定版本号
       - name: 确定版本号
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-            IS_PRERELEASE="${{ github.event.inputs.prerelease }}"
+          set -euo pipefail
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          if ! LC_ALL=C grep -Eq '^[a-z0-9][a-z0-9._-]{0,127}$' <<<"$OWNER"; then
+            echo "Invalid repository owner for GHCR tag" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; then
+            VERSION="$INPUT_VERSION"
+            if [ "$INPUT_PRERELEASE" = "true" ]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
           else
-            VERSION="${GITHUB_REF#refs/tags/}"
+            VERSION="$REF_NAME"
             IS_PRERELEASE="false"
           fi
+          case "$VERSION" in
+            *$'\n'*|*$'\r'*)
+              echo "Invalid release version: must match ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$" >&2
+              exit 1
+              ;;
+          esac
+          if ! LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' <<<"$VERSION"; then
+            echo "Invalid release version: must match ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
           VERSION_NO_V="${VERSION#v}"
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-          echo "IS_PRERELEASE=$IS_PRERELEASE" >> $GITHUB_OUTPUT
-          echo "VERSION_NO_V=$VERSION_NO_V" >> $GITHUB_OUTPUT
+          {
+            echo "owner=$OWNER"
+            echo "VERSION=$VERSION"
+            echo "IS_PRERELEASE=$IS_PRERELEASE"
+            echo "VERSION_NO_V=$VERSION_NO_V"
+          } >> "$GITHUB_OUTPUT"
       
       # 10. 打包构建产物
       - name: 打包构建产物
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
+          set -euo pipefail
           # 创建发布目录
           mkdir -p release
           
           # 打包前端构建产物
-          tar -czf release/deepaudit-frontend-${{ steps.version.outputs.VERSION }}.tar.gz -C frontend/dist .
+          tar -czf "release/deepaudit-frontend-${VERSION}.tar.gz" -C frontend/dist .
           
           # 打包后端源码
-          tar -czf release/deepaudit-backend-${{ steps.version.outputs.VERSION }}.tar.gz \
+          tar -czf "release/deepaudit-backend-${VERSION}.tar.gz" \
             --exclude=backend/.venv \
             --exclude=backend/.env \
             --exclude=backend/__pycache__ \
@@ -117,7 +162,7 @@ jobs:
             backend/
           
           # 打包 Docker 配置文件（包含 Agent 模式配置）
-          tar -czf release/deepaudit-docker-${{ steps.version.outputs.VERSION }}.tar.gz \
+          tar -czf "release/deepaudit-docker-${VERSION}.tar.gz" \
             docker-compose.yml \
             backend/Dockerfile \
             backend/.dockerignore \
@@ -129,7 +174,7 @@ jobs:
             docker/sandbox/
           
           # 打包完整源码（包括配置文件）
-          tar -czf release/deepaudit-source-${{ steps.version.outputs.VERSION }}.tar.gz \
+          tar -czf "release/deepaudit-source-${VERSION}.tar.gz" \
             --exclude=frontend/node_modules \
             --exclude=frontend/dist \
             --exclude=backend/.venv \
@@ -183,8 +228,8 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/deepaudit-frontend:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ github.repository_owner }}/deepaudit-frontend:latest
+            ghcr.io/${{ steps.version.outputs.owner }}/deepaudit-frontend:${{ steps.version.outputs.VERSION }}
+            ghcr.io/${{ steps.version.outputs.owner }}/deepaudit-frontend:latest
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
       
@@ -197,8 +242,8 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/deepaudit-backend:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ github.repository_owner }}/deepaudit-backend:latest
+            ghcr.io/${{ steps.version.outputs.owner }}/deepaudit-backend:${{ steps.version.outputs.VERSION }}
+            ghcr.io/${{ steps.version.outputs.owner }}/deepaudit-backend:latest
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
       
@@ -212,18 +257,24 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/deepaudit-sandbox:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ github.repository_owner }}/deepaudit-sandbox:latest
+            ghcr.io/${{ steps.version.outputs.owner }}/deepaudit-sandbox:${{ steps.version.outputs.VERSION }}
+            ghcr.io/${{ steps.version.outputs.owner }}/deepaudit-sandbox:latest
           cache-from: type=gha,scope=sandbox
           cache-to: type=gha,mode=max,scope=sandbox
       
       # 18. 更新 README 中的版本号
       - name: 更新 README 版本号
         if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION_NO_V }}
         run: |
-          VERSION="${{ steps.version.outputs.VERSION_NO_V }}"
+          set -euo pipefail
+          if ! LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' <<<"$VERSION"; then
+            echo "Invalid VERSION_NO_V for README update" >&2
+            exit 1
+          fi
           for f in README.md README_CN.md README_JA.md; do
-            [ -f "$f" ] && sed -i "s/version-[0-9]*\.[0-9]*\.[0-9]*/version-$VERSION/g" "$f"
+            [ -f "$f" ] && sed -i "s/version-[0-9]*\.[0-9]*\.[0-9]*/version-${VERSION}/g" "$f"
           done
           
           git config user.name "github-actions[bot]"

@@ -15,7 +15,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD for this deployment}
       - POSTGRES_DB=deepaudit
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
@@ -52,8 +52,9 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/deepaudit
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD for this deployment}@db:5432/deepaudit
       - REDIS_URL=redis://redis:6379/0
+      # Recommend setting a strong REDIS_PASSWORD in production .env
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - AGENT_ENABLED=true
       - SANDBOX_ENABLED=true
@@ -90,10 +91,15 @@ services:
       - AZURE_API_KEY=${AZURE_API_KEY:-}
       - ALLOW_CUSTOM_MODEL_ENDPOINTS=${ALLOW_CUSTOM_MODEL_ENDPOINTS:-true}
       - LLM_BASE_URL=${LLM_BASE_URL:-}
-      # 禁用代理
+      # 禁用代理 - 必须同时设置大小写变量
       - HTTP_PROXY=
       - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - all_proxy=
+      - ALL_PROXY=
       - NO_PROXY=*
+      - no_proxy=*
     depends_on:
       db:
         condition: service_healthy
@@ -110,7 +116,7 @@ services:
     restart: "no"
     environment:
       - SECRET_KEY=${SECRET_KEY:?Set a persistent SECRET_KEY for this deployment}
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/deepaudit
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD for this deployment}@db:5432/deepaudit
     command: [".venv/bin/alembic", "upgrade", "head"]
     depends_on:
       db:

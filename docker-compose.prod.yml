@@ -12,7 +12,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD for this deployment}
       - POSTGRES_DB=deepaudit
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
@@ -49,8 +49,9 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/deepaudit
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD for this deployment}@db:5432/deepaudit
       - REDIS_URL=redis://redis:6379/0
+      # Recommend setting a strong REDIS_PASSWORD in production .env
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - AGENT_ENABLED=true
       - SANDBOX_ENABLED=true
@@ -112,7 +113,7 @@ services:
     restart: "no"
     environment:
       - SECRET_KEY=${SECRET_KEY:?Set a persistent SECRET_KEY for this deployment}
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/deepaudit
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD for this deployment}@db:5432/deepaudit
     command: [".venv/bin/alembic", "upgrade", "head"]
     depends_on:
       db:

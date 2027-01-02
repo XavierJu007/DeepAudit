@@ -1,18 +1,19 @@
 # =============================================
 # DeepAudit v4.0.5 Docker Compose 开发者补充配置
 # =============================================
-# 部署: docker compose up -d
-# 注意: 仅用于开发者调试，生产环境请勿使用
+# 部署: docker compose --profile debug up -d
+# 注意: 仅用于本机开发者调试（仅监听 127.0.0.1），生产环境请勿使用
 
 services:
   # =============================================
-  # 开发者调试服务
+  # 开发者调试服务（默认不随 docker compose up 自动启动）
   # =============================================
   adminer:
     image: adminer:latest
+    profiles: ["debug"]
     restart: unless-stopped
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
     depends_on:
       db:
         condition: service_healthy

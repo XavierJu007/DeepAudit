@@ -338,39 +338,32 @@ def test_docker_compose_hardened_yaml_least_privilege_socket_proxy():
     assert isinstance(data, dict)
 
     proxy = data["services"]["docker-socket-proxy"]
-    assert proxy["image"].startswith("tecnativa/docker-socket-proxy")
+    assert proxy["build"]["context"] == "./docker/socket-proxy"
+    assert (REPO_ROOT / "docker" / "socket-proxy" / "proxy.py").is_file()
+    assert (REPO_ROOT / "docker" / "socket-proxy" / "Dockerfile").is_file()
+    assert proxy["read_only"] is True
+    assert proxy["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in proxy["security_opt"]
     assert "ports" not in proxy
     assert proxy["networks"] == ["docker-proxy-internal"]
-
-    env = proxy["environment"]
-    assert isinstance(env, dict)
-    for allowed in ("CONTAINERS", "EXEC", "VOLUMES", "IMAGES", "POST"):
-        assert str(env[allowed]) == "1", f"Expected {allowed}=1"
-    for denied in (
-        "PRIVILEGED",
-        "SWARM",
-        "NODES",
-        "SECRETS",
-        "AUTH",
-        "SYSTEM",
-        "BUILD",
-        "COMMIT",
-        "CONFIGS",
-        "SERVICES",
-        "TASKS",
-        "NETWORKS",
-    ):
-        assert str(env[denied]) == "0", f"Expected {denied}=0"
+    env = proxy.get("environment") or {}
+    assert "PRIVILEGED" not in env
 
     net = data["networks"]["docker-proxy-internal"]
     assert net["driver"] == "bridge"
     assert net["internal"] is True
+
+    assert "ports" not in data["services"]["db"]
+    assert "ports" not in data["services"]["redis"]
 
     backend = data["services"]["backend"]
     backend_vols = backend.get("volumes") or []
     assert all("/var/run/docker.sock" not in str(v) for v in backend_vols)
     backend_env = backend.get("environment") or []
     assert any("DOCKER_HOST=tcp://docker-socket-proxy:2375" == str(item) for item in backend_env)
+    assert any(str(item).startswith("SECRET_KEY=${SECRET_KEY:?") for item in backend_env)
+    assert "healthcheck" in backend
+    assert data["services"]["frontend"]["depends_on"]["backend"]["condition"] == "service_healthy"
 
 
 # ---------------------------------------------------------------------------

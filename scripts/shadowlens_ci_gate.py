@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
+_MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 _LEVEL_TO_SEVERITY = {
     "error": "high",
     "warning": "medium",
@@ -120,10 +121,52 @@ def _extract_diff_findings(doc: Any) -> tuple[list[dict[str, Any]], dict[str, An
     return findings, summary
 
 
+def _sanitize_url(raw_url: str) -> str:
+    """Strip userinfo, query, and fragment before logging or reporting a URL."""
+    parts = urllib.parse.urlsplit(raw_url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _origin_tuple(raw_url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(raw_url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+class _NoCrossOriginAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin or scheme-downgrade redirects so Bearer tokens never leak."""
+
+    def __init__(self, origin: tuple[str, str, int]) -> None:
+        self._origin = origin
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        target = urllib.parse.urlsplit(resolved)
+        if target.scheme.lower() not in {"http", "https"} or _origin_tuple(resolved) != self._origin:
+            raise urllib.error.HTTPError(
+                _sanitize_url(req.full_url),
+                code,
+                "Refused cross-origin or scheme-downgrade redirect for authenticated API request",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def _api_base(api_url: str, task_type: str, task_id: str) -> str:
     parsed = urllib.parse.urlparse(api_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"Invalid --api-url (must be http/https): {api_url!r}")
+        raise ValueError(f"Invalid --api-url (must be http/https): {_sanitize_url(api_url)!r}")
     root = api_url.rstrip("/")
     prefix = root if root.endswith("/api/v1") else f"{root}/api/v1"
     segment = "agent-tasks" if task_type == "agent" else "tasks"
@@ -131,6 +174,7 @@ def _api_base(api_url: str, task_type: str, task_id: str) -> str:
 
 
 def _fetch_json(url: str, token: str) -> Any:
+    safe_url = _sanitize_url(url)
     request = urllib.request.Request(
         url,
         headers={
@@ -139,17 +183,25 @@ def _fetch_json(url: str, token: str) -> Any:
         },
         method="GET",
     )
+    opener = urllib.request.build_opener(_NoCrossOriginAuthRedirect(_origin_tuple(url)))
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            raw = response.read().decode("utf-8")
+        with opener.open(request, timeout=30) as response:
+            raw_bytes = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"API response exceeded {_MAX_RESPONSE_BYTES} bytes for {safe_url}"
+                )
+            raw = raw_bytes.decode("utf-8")
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"API request failed with HTTP {exc.code} for {url}") from None
+        raise RuntimeError(
+            f"API request failed with HTTP {exc.code} ({exc.reason}) for {safe_url}"
+        ) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"API request failed for {url}: {exc}") from None
+        raise RuntimeError(f"API request failed for {safe_url}: {exc}") from None
     try:
         return json.loads(raw)
     except ValueError as exc:
-        raise ValueError(f"API returned invalid JSON for {url}: {exc}") from None
+        raise ValueError(f"API returned invalid JSON for {safe_url}: {exc}") from None
 
 
 def _escape_md_cell(value: Any) -> str:

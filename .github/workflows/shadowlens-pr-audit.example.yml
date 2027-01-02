@@ -65,8 +65,9 @@ jobs:
     name: ShadowLens Security Diff & SARIF Gate
     runs-on: ubuntu-latest
     env:
+      PYTHONSAFEPATH: "1"
+      PYTHONNOUSERSITE: "1"
       SHADOWLENS_URL: ${{ inputs.shadowlens_url || vars.SHADOWLENS_URL }}
-      SHADOWLENS_TOKEN: ${{ secrets.SHADOWLENS_TOKEN }}
       PROJECT_ID: ${{ inputs.project_id || vars.SHADOWLENS_PROJECT_ID }}
       BASELINE_TASK_ID: ${{ inputs.baseline_task_id || '' }}
       FAIL_ON: ${{ inputs.fail_on || 'critical,high' }}
@@ -79,35 +80,56 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Checkout trusted ShadowLens CLI runtime
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+          path: .shadowlens-cli
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install ShadowLens CLI runtime
-        working-directory: backend
-        run: python3 -m pip install --upgrade pip && python3 -m pip install -e .
+        working-directory: .shadowlens-cli/backend
+        run: python3 -I -m pip install --upgrade pip && python3 -I -m pip install .
 
       - name: Run ShadowLens PR Audit & Export SARIF
         id: audit
+        env:
+          SHADOWLENS_TOKEN: ${{ secrets.SHADOWLENS_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
           DIFF_BASE="${GITHUB_BASE_REF:-main}"
-          python3 scripts/shadowlens_cli.py audit \
+          python3 -I .shadowlens-cli/scripts/shadowlens_cli.py audit \
             --project-id "$PROJECT_ID" \
             --profile "$AUDIT_PROFILE" \
             --branch "$BRANCH" \
             --diff-base "$DIFF_BASE" \
             --sarif-out shadowlens.sarif \
             --json > shadowlens-task.json
-          TASK_ID="$(python3 -c 'import json; print(json.load(open("shadowlens-task.json"))["id"])')"
+          TASK_ID="$(python3 -I -c 'import json; print(json.load(open("shadowlens-task.json"))["id"])')"
+          case "$TASK_ID" in
+            *$'\n'*|*$'\r'*)
+              echo "Invalid task_id returned by ShadowLens API." >&2
+              exit 1
+              ;;
+          esac
+          if ! LC_ALL=C grep -Eq '^[A-Za-z0-9._-]+$' <<<"$TASK_ID"; then
+            echo "Invalid task_id returned by ShadowLens API." >&2
+            exit 1
+          fi
           echo "task_id=${TASK_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Run Regression Diff & Offline SARIF Gate
         id: gate
         env:
+          SHADOWLENS_TOKEN: ${{ secrets.SHADOWLENS_TOKEN }}
           TASK_ID: ${{ steps.audit.outputs.task_id }}
         shell: bash
         run: |
@@ -123,10 +145,10 @@ jobs:
           if [ -n "$BASELINE_TASK_ID" ]; then
             DIFF_ARGS+=(--baseline-task-id "$BASELINE_TASK_ID")
           fi
-          python3 scripts/shadowlens_cli.py "${DIFF_ARGS[@]}" > shadowlens-diff.json
+          python3 -I .shadowlens-cli/scripts/shadowlens_cli.py "${DIFF_ARGS[@]}" > shadowlens-diff.json
           DIFF_EXIT=$?
 
-          python3 scripts/shadowlens_cli.py sarif shadowlens.sarif \
+          python3 -I .shadowlens-cli/scripts/shadowlens_cli.py sarif shadowlens.sarif \
             --fail-on "$FAIL_ON" \
             --max-count "$MAX_COUNT" \
             --summary-md shadowlens-sarif-summary.md \
@@ -151,7 +173,7 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.sha || github.sha || '' }}
         shell: bash
         run: |
-          python3 - <<'PY'
+          env -u PYTHONPATH PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 python3 - <<'PY'
           import json
           from pathlib import Path
 
@@ -192,11 +214,11 @@ jobs:
           if [ -n "$BASE_REF" ] && [ -n "$HEAD_REF" ]; then
             PR_AUDIT_ARGS+=(--base-ref "$BASE_REF" --head-ref "$HEAD_REF")
           fi
-          python3 scripts/shadowlens_cli.py "${PR_AUDIT_ARGS[@]}" > shadowlens-pr-audit.json
+          python3 -I .shadowlens-cli/scripts/shadowlens_cli.py "${PR_AUDIT_ARGS[@]}" > shadowlens-pr-audit.json
           PR_AUDIT_EXIT=$?
           echo "pr_audit_exit=${PR_AUDIT_EXIT}" >> "$GITHUB_OUTPUT"
 
-          python3 - <<'PY'
+          env -u PYTHONPATH PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 python3 - <<'PY'
           import html
           import json
           import os
@@ -324,11 +346,15 @@ jobs:
 
       - name: Enforce PR Regression Gate
         env:
-          DIFF_EXIT: ${{ steps.gate.outputs.diff_exit }}
-          SARIF_EXIT: ${{ steps.gate.outputs.sarif_exit }}
-          PR_AUDIT_EXIT: ${{ steps.pr_audit.outputs.pr_audit_exit }}
+          DIFF_EXIT: ${{ steps.gate.outputs.diff_exit || '1' }}
+          SARIF_EXIT: ${{ steps.gate.outputs.sarif_exit || '1' }}
+          PR_AUDIT_EXIT: ${{ steps.pr_audit.outputs.pr_audit_exit || '1' }}
         shell: bash
         run: |
+          if [ ! -s shadowlens.sarif ]; then
+            echo "ShadowLens SARIF output missing or empty (fail-closed)." >&2
+            exit 2
+          fi
           if [ "$DIFF_EXIT" != "0" ] || [ "$SARIF_EXIT" != "0" ] || [ "$PR_AUDIT_EXIT" != "0" ]; then
             echo "ShadowLens PR regression gate failed (diff=${DIFF_EXIT}, sarif=${SARIF_EXIT}, pr_audit=${PR_AUDIT_EXIT})." >&2
             exit 2

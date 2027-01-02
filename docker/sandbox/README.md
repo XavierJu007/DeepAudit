@@ -116,21 +116,23 @@ bash docker/sandbox/build.sh builder
 
 - **Non-root image user**: All sandbox images drop to `USER sandbox` (`uid=1000`, `gid=1000`) with `HOME=/home/sandbox` and `WORKDIR=/workspace`.
 - **Offline execution**: `PersistentSandbox` starts containers with `network_mode="none"`, bundled Semgrep rules under `/opt/rules/semgrep`, and telemetry/version checks disabled (`SEMGREP_SEND_METRICS=off`, `SEMGREP_ENABLE_VERSION_CHECK=0`).
-- **Least privilege & kernel hardening**: Runtime containers enforce `user="1000:1000"`, `read_only=True` (`SandboxSpec.read_only_root=True` by default), `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `ipc_mode="private"`, `privileged=False`, `devices=[]`, `init=True`, `memswap_limit=memory_limit` (swap disabled), and explicit ulimits (`core=0`, `nofile=1024`, `fsize=256 MiB`). A restrictive seccomp profile is also provided in `docker/sandbox/seccomp.json`.
+- **Least privilege & kernel hardening**: Runtime containers enforce `user="1000:1000"`, `read_only=True` (`SandboxSpec.read_only_root=True` by default), `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `ipc_mode="private"`, `privileged=False`, `devices=[]`, `init=True`, `memswap_limit=memory_limit` (swap disabled), explicit ulimits (`core=0`, `nofile=1024`, `fsize=256 MiB`), and Docker's default seccomp profile. An optional hardened seccomp profile blocking `CLONE_NEW*` flags and returning `ENOSYS` for `clone3` is also provided in `docker/sandbox/seccomp.json` for operators who pass `--security-opt seccomp=docker/sandbox/seccomp.json`.
 - **Filesystem, archive & env-boundary isolation**: Target source code in `/workspace` is sealed read-only (`0555` via `/bin/chmod` or read-only volume subpath mount) after enforcing archive size/inode safety caps (`512 MiB`, `50,000` files) and skipping symlinks/FIFOs/device nodes. Writable scratch space is limited to bounded `nosuid,nodev` tmpfs mounts (`/work` 256m, `/tmp` 256m, `/home/sandbox` 64m `noexec`; `/var/tmp` 256m `exec` for Joern JNI / Go compiler). `PersistentSandbox.exec()` rejects accidental host-secret environment variables (`SECRET_KEY`, `DATABASE_URL`, `AWS_*`, `DOCKER_HOST`, `*_API_KEY`, `*_TOKEN`, etc.).
 
 ## 5. Hardened Production Deployment (`docker-compose.hardened.yml`)
 
-For production deployments, avoid mounting `/var/run/docker.sock` directly into the `backend` container. Use the standalone hardened Compose file `docker-compose.hardened.yml`, which places `tecnativa/docker-socket-proxy` on an `internal: true` bridge network (`docker-proxy-internal`) with zero host port exposure:
+For production deployments, avoid mounting `/var/run/docker.sock` directly into the `backend` container. Use the standalone hardened Compose file `docker-compose.hardened.yml`, which places ShadowLens's JSON-body-validating Docker Socket Policy Proxy (`docker/socket-proxy/proxy.py`) on an `internal: true` bridge network (`docker-proxy-internal`) with zero host port exposure:
 
 ```bash
 # Validate the hardened stack configuration
-docker compose -f docker-compose.hardened.yml config
+SECRET_KEY="<32+ random bytes>" POSTGRES_PASSWORD="<strong-db-pass>" REDIS_PASSWORD="<strong-redis-pass>" \
+  docker compose -f docker-compose.hardened.yml config
 
-# Start ShadowLens with least-privilege Docker API mediation (no raw socket in backend)
-docker compose -f docker-compose.hardened.yml up -d
+# Start ShadowLens with JSON-policy-enforcing Docker API mediation (no raw socket in backend)
+SECRET_KEY="<32+ random bytes>" POSTGRES_PASSWORD="<strong-db-pass>" REDIS_PASSWORD="<strong-redis-pass>" \
+  docker compose -f docker-compose.hardened.yml up -d
 ```
 
-- **Allowed proxy APIs only**: `CONTAINERS=1`, `EXEC=1`, `VOLUMES=1`, `IMAGES=1`, `POST=1`.
-- **Explicitly blocked APIs**: `PRIVILEGED=0`, `SWARM=0`, `NODES=0`, `SECRETS=0`, `AUTH=0`, `SYSTEM=0`, `BUILD=0`, `COMMIT=0`, `CONFIGS=0`, `SERVICES=0`, `TASKS=0`, `NETWORKS=0`.
-- **Backend wiring**: `backend` connects via `DOCKER_HOST=tcp://docker-socket-proxy:2375` with zero `/var/run/docker.sock` bind mount. Keep `docker-compose.yml` for local development.
+- **Enforced JSON-body policy**: Rejects `HostConfig.Privileged=true`, host bind mounts (`Binds` host paths and `Mounts` with `Type != volume|tmpfs`), `PidMode`/`IpcMode`/`UTSMode`/`UsernsMode`/`CgroupnsMode` host/container sharing, `NetworkMode=host|container:*`, `CapAdd`, `Devices`, `VolumesFrom`, `Sysctls`, `MaskedPaths`/`ReadonlyPaths` overrides, unconfined `SecurityOpt`, privileged `exec`, volume `DriverOpts`, and non-internal networks (`POST /networks/create` requires `Internal=true` on `bridge` only).
+- **Allowlisted API surface**: Permits only the Docker endpoints required by ShadowLens (`/_ping`, `/version`, `/info`, read-only `/images/*`, `/containers/*`, `/exec/*`, `/volumes/*`, and internal-only `/networks/*`); denies `/swarm`, `/nodes`, `/secrets`, `/configs`, `/services`, `/tasks`, `/auth`, `/build`, `/commit`, `/plugins`, `/system`, image pulls, and container export/update.
+- **Backend wiring**: `backend` connects via `DOCKER_HOST=tcp://docker-socket-proxy:2375` with zero `/var/run/docker.sock` bind mount, and `db`/`redis` expose zero host ports. Keep `docker-compose.yml` for local development.

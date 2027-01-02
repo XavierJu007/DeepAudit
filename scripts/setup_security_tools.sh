@@ -443,6 +443,46 @@ install_binary_tools() {
     install_osv_scanner_binary
 }
 
+verify_sha256_manifest() {
+    local target_file="$1"
+    local artifact_name="$2"
+    local checksums_url="$3"
+    local tmp_dir="$4"
+    local checksums_file="$tmp_dir/checksums.txt"
+
+    if ! download_with_retry "$checksums_url" "$checksums_file" "${artifact_name} SHA256"; then
+        log_error "无法下载 ${artifact_name} 的 SHA-256 校验文件，已中止安装"
+        return 1
+    fi
+
+    local expected_hash=""
+    expected_hash="$(awk -v name="$artifact_name" '$2 == name || $2 == "*"name { print $1; exit }' "$checksums_file")"
+    if [[ ! "$expected_hash" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        log_error "未在校验文件中找到 ${artifact_name} 的有效 SHA-256 值"
+        return 1
+    fi
+
+    local actual_hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_hash="$(sha256sum "$target_file" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_hash="$(shasum -a 256 "$target_file" | awk '{print $1}')"
+    else
+        log_error "缺少 sha256sum/shasum 工具，无法验证 ${artifact_name} 完整性"
+        return 1
+    fi
+
+    local actual_lc=""
+    local expected_lc=""
+    actual_lc="$(printf '%s' "$actual_hash" | tr '[:upper:]' '[:lower:]')"
+    expected_lc="$(printf '%s' "$expected_hash" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$actual_lc" != "$expected_lc" ]]; then
+        log_error "${artifact_name} SHA-256 校验失败 (expected=${expected_hash}, actual=${actual_hash})"
+        return 1
+    fi
+    return 0
+}
+
 install_gitleaks_binary() {
     log_info "下载 Gitleaks 二进制..."
 
@@ -455,22 +495,29 @@ install_gitleaks_binary() {
         *)           arch_suffix="linux_x64" ;;
     esac
 
-    local url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${arch_suffix}.tar.gz"
-    local tmp_file="/tmp/gitleaks.tar.gz"
+    local artifact="gitleaks_${GITLEAKS_VERSION}_${arch_suffix}.tar.gz"
+    local base_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+    local url="${base_url}/${artifact}"
+    local checksums_url="${base_url}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d)"
+    local tmp_file="$tmp_dir/$artifact"
 
-    if download_with_retry "$url" "$tmp_file" "Gitleaks"; then
-        tar -xzf "$tmp_file" -C "$TOOLS_DIR" gitleaks 2>/dev/null || {
-            # 某些版本可能没有子目录
-            tar -xzf "$tmp_file" -C "/tmp" 2>/dev/null
-            mv /tmp/gitleaks "$TOOLS_DIR/" 2>/dev/null || true
-        }
-        chmod +x "$TOOLS_DIR/gitleaks"
-        rm -f "$tmp_file"
-        add_to_path "$TOOLS_DIR"
-        log_success "Gitleaks 二进制安装成功"
-        return 0
+    if download_with_retry "$url" "$tmp_file" "Gitleaks" \
+        && verify_sha256_manifest "$tmp_file" "$artifact" "$checksums_url" "$tmp_dir"; then
+        mkdir -p "$tmp_dir/extract"
+        tar -xzf "$tmp_file" -C "$tmp_dir/extract" gitleaks 2>/dev/null \
+            || tar -xzf "$tmp_file" -C "$tmp_dir/extract"
+        if [[ -f "$tmp_dir/extract/gitleaks" ]]; then
+            install -m 0755 "$tmp_dir/extract/gitleaks" "$TOOLS_DIR/gitleaks"
+            rm -rf "$tmp_dir"
+            add_to_path "$TOOLS_DIR"
+            log_success "Gitleaks 二进制安装成功"
+            return 0
+        fi
     fi
 
+    rm -rf "$tmp_dir"
     return 1
 }
 
@@ -486,16 +533,24 @@ install_osv_scanner_binary() {
         *)           arch_suffix="linux_amd64" ;;
     esac
 
-    local url="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_${arch_suffix}"
-    local target="$TOOLS_DIR/osv-scanner"
+    local artifact="osv-scanner_${arch_suffix}"
+    local base_url="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
+    local url="${base_url}/${artifact}"
+    local checksums_url="${base_url}/osv-scanner_${OSV_SCANNER_VERSION}_SHA256SUMS"
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d)"
+    local tmp_file="$tmp_dir/$artifact"
 
-    if download_with_retry "$url" "$target" "OSV-Scanner"; then
-        chmod +x "$target"
+    if download_with_retry "$url" "$tmp_file" "OSV-Scanner" \
+        && verify_sha256_manifest "$tmp_file" "$artifact" "$checksums_url" "$tmp_dir"; then
+        install -m 0755 "$tmp_file" "$TOOLS_DIR/osv-scanner"
+        rm -rf "$tmp_dir"
         add_to_path "$TOOLS_DIR"
         log_success "OSV-Scanner 二进制安装成功"
         return 0
     fi
 
+    rm -rf "$tmp_dir"
     return 1
 }
 
@@ -511,21 +566,29 @@ install_trufflehog_binary() {
         *)           arch_suffix="linux_amd64" ;;
     esac
 
-    local url="https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_${arch_suffix}.tar.gz"
-    local tmp_file="/tmp/trufflehog.tar.gz"
+    local artifact="trufflehog_${TRUFFLEHOG_VERSION}_${arch_suffix}.tar.gz"
+    local base_url="https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}"
+    local url="${base_url}/${artifact}"
+    local checksums_url="${base_url}/trufflehog_${TRUFFLEHOG_VERSION}_checksums.txt"
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d)"
+    local tmp_file="$tmp_dir/$artifact"
 
-    if download_with_retry "$url" "$tmp_file" "TruffleHog"; then
-        tar -xzf "$tmp_file" -C "$TOOLS_DIR" trufflehog 2>/dev/null || {
-            tar -xzf "$tmp_file" -C "/tmp" 2>/dev/null
-            mv /tmp/trufflehog "$TOOLS_DIR/" 2>/dev/null || true
-        }
-        chmod +x "$TOOLS_DIR/trufflehog"
-        rm -f "$tmp_file"
-        add_to_path "$TOOLS_DIR"
-        log_success "TruffleHog 二进制安装成功"
-        return 0
+    if download_with_retry "$url" "$tmp_file" "TruffleHog" \
+        && verify_sha256_manifest "$tmp_file" "$artifact" "$checksums_url" "$tmp_dir"; then
+        mkdir -p "$tmp_dir/extract"
+        tar -xzf "$tmp_file" -C "$tmp_dir/extract" trufflehog 2>/dev/null \
+            || tar -xzf "$tmp_file" -C "$tmp_dir/extract"
+        if [[ -f "$tmp_dir/extract/trufflehog" ]]; then
+            install -m 0755 "$tmp_dir/extract/trufflehog" "$TOOLS_DIR/trufflehog"
+            rm -rf "$tmp_dir"
+            add_to_path "$TOOLS_DIR"
+            log_success "TruffleHog 二进制安装成功"
+            return 0
+        fi
     fi
 
+    rm -rf "$tmp_dir"
     return 1
 }
 
@@ -586,37 +649,30 @@ install_docker_sandbox() {
 
     log_success "Docker 已运行"
 
-    # 构建沙盒镜像
+    # 构建沙盒镜像（优先委托给 docker/sandbox/build.sh base --tag-legacy）
     local sandbox_dir="$PROJECT_ROOT/docker/sandbox"
-    local dockerfile="$sandbox_dir/Dockerfile"
+    local build_script="$sandbox_dir/build.sh"
+    local dockerfile_base="$sandbox_dir/Dockerfile.base"
 
-    if [[ ! -f "$dockerfile" ]]; then
-        log_warning "沙盒 Dockerfile 不存在，创建默认配置..."
-        mkdir -p "$sandbox_dir"
-        create_sandbox_dockerfile "$sandbox_dir"
-    fi
-
-    log_info "构建 DeepAudit 沙盒镜像..."
-
-    cd "$sandbox_dir"
+    log_info "构建 DeepAudit 沙盒基础镜像 (deepaudit/sandbox-base:latest)..."
 
     # 带重试的构建
     for attempt in $(seq 1 $MAX_RETRIES); do
         log_info "构建镜像 (尝试 $attempt/$MAX_RETRIES)..."
 
-        if docker build -t deepaudit-sandbox:latest -f Dockerfile . 2>&1; then
-            log_success "沙盒镜像构建成功: deepaudit-sandbox:latest"
-
-            # 验证
-            log_info "验证沙盒镜像..."
-            if docker run --rm deepaudit-sandbox:latest python3 --version; then
-                log_success "Python 环境正常"
+        if [[ -x "$build_script" || -f "$build_script" ]]; then
+            if bash "$build_script" base --tag-legacy 2>&1; then
+                log_success "沙盒镜像构建成功: deepaudit/sandbox-base:latest (alias: deepaudit/sandbox:latest)"
+                return 0
             fi
-            if docker run --rm deepaudit-sandbox:latest node --version 2>/dev/null; then
-                log_success "Node.js 环境正常"
+        elif [[ -f "$dockerfile_base" ]]; then
+            if docker build -t deepaudit/sandbox-base:latest -t deepaudit/sandbox:latest -f "$dockerfile_base" "$sandbox_dir" 2>&1; then
+                log_success "沙盒镜像构建成功: deepaudit/sandbox-base:latest"
+                return 0
             fi
-
-            return 0
+        else
+            log_error "未找到 $build_script 或 $dockerfile_base"
+            return 1
         fi
 
         log_warning "构建失败，重试..."
@@ -707,7 +763,7 @@ verify_installation() {
             esac
             version="${version:0:28}"
             printf "%-18s ${GREEN}%-12s${NC} %-30s\n" "$tool" "已安装" "$version"
-            ((installed++))
+            installed=$((installed + 1))
         else
             printf "%-18s ${YELLOW}%-12s${NC} %-30s\n" "$tool" "未安装" "-"
         fi
@@ -717,12 +773,15 @@ verify_installation() {
 
     # Docker 沙盒检查
     if command_exists docker && docker info &>/dev/null; then
-        if docker image inspect deepaudit-sandbox:latest &>/dev/null; then
+        if docker image inspect deepaudit/sandbox-base:latest &>/dev/null; then
             echo ""
-            log_success "Docker 沙盒镜像: deepaudit-sandbox:latest ✓"
+            log_success "Docker 沙盒镜像: deepaudit/sandbox-base:latest ✓"
+        elif docker image inspect deepaudit/sandbox:latest &>/dev/null; then
+            echo ""
+            log_success "Docker 沙盒镜像: deepaudit/sandbox:latest ✓"
         else
             echo ""
-            log_warning "Docker 沙盒镜像未构建"
+            log_warning "Docker 沙盒镜像未构建 (deepaudit/sandbox-base:latest)"
         fi
     fi
 
@@ -766,7 +825,7 @@ update_env_config() {
 # =============================================
 # 沙盒配置 (自动添加)
 # =============================================
-SANDBOX_IMAGE=deepaudit-sandbox:latest
+SANDBOX_IMAGE=deepaudit/sandbox-base:latest
 SANDBOX_MEMORY_LIMIT=512m
 SANDBOX_CPU_LIMIT=1.0
 SANDBOX_TIMEOUT=60

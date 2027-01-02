@@ -10,12 +10,20 @@ docker compose -f "$REPO_ROOT/docker-compose.yml" config >/dev/null
 echo "  OK: docker-compose.yml"
 
 SECRET_KEY="${SECRET_KEY:-ci-dummy-secret-key-for-config-check}" \
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-ci-dummy-postgres-password-for-config-check}" \
   docker compose -f "$REPO_ROOT/docker-compose.prod.yml" config >/dev/null
 echo "  OK: docker-compose.prod.yml"
 
 SECRET_KEY="${SECRET_KEY:-ci-dummy-secret-key-for-config-check}" \
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-ci-dummy-postgres-password-for-config-check}" \
   docker compose -f "$REPO_ROOT/docker-compose.prod.cn.yml" config >/dev/null
 echo "  OK: docker-compose.prod.cn.yml"
+
+SECRET_KEY="${SECRET_KEY:-ci-dummy-secret-key-for-config-check}" \
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-ci-dummy-postgres-password-for-config-check}" \
+REDIS_PASSWORD="${REDIS_PASSWORD:-ci-dummy-redis-password-for-config-check}" \
+  docker compose -f "$REPO_ROOT/docker-compose.hardened.yml" config >/dev/null
+echo "  OK: docker-compose.hardened.yml"
 
 if [ -d "$REPO_ROOT/frontend/dist" ]; then
   echo "[verify-deploy] Checking frontend/dist bundle guards..."

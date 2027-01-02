@@ -24,8 +24,13 @@ MAX_TIMEOUT_MS = 60_000
 VALID_MODES = frozenset({"dom_xss", "stored_xss", "reflected_xss", "postmessage", "csrf"})
 VALID_SETUP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 CSRF_ACCEPTED_STATUSES = frozenset({200, 201, 202, 204, 301, 302, 303, 307, 308})
 CSRF_FIELD_RE = re.compile(r"(?:csrf|xsrf|authenticity_token|^_?token$)", re.I)
+CSRF_REJECTION_PATH_RE = re.compile(
+    r"(?:^|/)(?:log[-_]?in|sign[-_]?in|auth(?:enticate)?|sso|oauth|error|errors|denied|forbidden|unauthori[sz]ed|401|403|csrf[-_]?error)(?:/|$|\.)",
+    re.I,
+)
 CSRF_HEADER_NAMES = frozenset({"x-csrf-token", "x-xsrf-token", "x-csrftoken", "csrf-token"})
 SENSITIVE_KV_RE = re.compile(
     r"(?i)(\b(?:authorization|proxy-authorization|set-cookie|cookie|api[-_ ]?key|token|password|passwd|secret)\s*[:=]\s*)([^\s,;&\"']+)"
@@ -112,11 +117,45 @@ def _origin_tuple(url: str) -> tuple[str, str, int] | None:
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.hostname:
         return None
-    if parsed.port is not None:
+    try:
         port = parsed.port
-    else:
+    except ValueError:
+        return None
+    if port is None:
         port = 443 if scheme == "https" else 80
     return (scheme, parsed.hostname.lower(), port)
+
+
+def _is_same_origin_redirect(
+    current_url: str, location: str, target_origin: tuple[str, str, int]
+) -> bool:
+    if not location:
+        return True
+    resolved = urllib.parse.urljoin(current_url, location)
+    return _origin_tuple(resolved) == target_origin
+
+
+def _is_csrf_rejection_redirect(status: int, location: str | None) -> bool:
+    if status not in REDIRECT_STATUSES or not location:
+        return False
+    parsed = urllib.parse.urlsplit(location)
+    if CSRF_REJECTION_PATH_RE.search(parsed.path or ""):
+        return True
+    query = (parsed.query or "").lower()
+    return any(tok in query for tok in ("error=", "csrf=", "unauthorized=", "login="))
+
+
+def _merge_cdp_headers(
+    base_headers: dict[str, Any], extra_headers: dict[str, str]
+) -> list[dict[str, str]]:
+    merged: dict[str, str] = {str(k): str(v) for k, v in base_headers.items()}
+    lower_keys = {k.lower(): k for k in merged}
+    for key, val in extra_headers.items():
+        existing = lower_keys.get(key.lower())
+        if existing is not None:
+            merged.pop(existing, None)
+        merged[key] = val
+    return [{"name": k, "value": v} for k, v in merged.items()]
 
 
 def _emit(
@@ -224,6 +263,7 @@ def _execute_setup_requests(
     target_url: str,
     target_origin: tuple[str, str, int],
     timeout_ms: int,
+    base_headers: dict[str, str] | None = None,
 ) -> None:
     if not isinstance(setup_requests, list):
         return
@@ -235,9 +275,17 @@ def _execute_setup_requests(
             raise ValueError("unsupported_setup_method")
         raw_url = str(req.get("url") or target_url)
         url = _resolve_same_origin_url(raw_url, target_url, target_origin)
+        merged_headers = dict(base_headers or {})
+        req_headers = _sanitize_headers(req.get("headers"))
+        lower_keys = {k.lower(): k for k in merged_headers}
+        for key, val in req_headers.items():
+            existing = lower_keys.get(key.lower())
+            if existing is not None:
+                merged_headers.pop(existing, None)
+            merged_headers[key] = val
         kwargs: dict[str, Any] = {
             "method": method,
-            "headers": _sanitize_headers(req.get("headers")),
+            "headers": merged_headers,
             "timeout": timeout_ms,
             "max_redirects": 0,
         }
@@ -304,7 +352,6 @@ def run_probe(job: dict[str, Any]) -> dict[str, Any]:
     canary_triggered = False
     evidence_kind = "none"
     confirmed = False
-    csrf_state: dict[str, bool] = {"sent_cookie": False, "sent_csrf_header": False}
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -318,33 +365,77 @@ def run_probe(job: dict[str, Any]) -> dict[str, Any]:
             ],
         )
         try:
+            # Never set extra_http_headers on the context: inject job["headers"]
+            # strictly per verified same-origin request in CDP Request stage so
+            # auth headers cannot leak across cross-origin requests or redirects.
             context = browser.new_context(
                 service_workers="block",
                 accept_downloads=False,
                 bypass_csp=False,
-                extra_http_headers=job["headers"] or None,
             )
 
-            def _origin_guard(route: Any) -> None:
-                req = route.request
-                if _origin_tuple(req.url) != target_origin:
-                    route.abort()
-                    return
-                if mode == "csrf" and req.method.upper() in STATE_CHANGING_METHODS:
-                    lower_headers = {k.lower(): v for k, v in req.headers.items()}
-                    if lower_headers.get("cookie"):
-                        csrf_state["sent_cookie"] = True
-                    if any(h in lower_headers for h in CSRF_HEADER_NAMES):
-                        csrf_state["sent_csrf_header"] = True
-                route.continue_()
+            extra_headers: dict[str, str] = job["headers"]
 
-            context.route("**/*", _origin_guard)
+            def _attach_cdp_origin_guard(target_page: Any) -> None:
+                cdp = context.new_cdp_session(target_page)
+                cdp.send(
+                    "Fetch.enable",
+                    {
+                        "patterns": [
+                            {"urlPattern": "*", "requestStage": "Request"},
+                            {"urlPattern": "*", "requestStage": "Response"},
+                        ]
+                    },
+                )
+
+                def _on_paused(ev: dict[str, Any]) -> None:
+                    req_id = ev["requestId"]
+                    req = ev.get("request") or {}
+                    url = str(req.get("url") or "")
+                    status = ev.get("responseStatusCode")
+                    try:
+                        if status is None:
+                            if _origin_tuple(url) != target_origin:
+                                cdp.send(
+                                    "Fetch.failRequest",
+                                    {"requestId": req_id, "errorReason": "BlockedByClient"},
+                                )
+                                return
+                            if extra_headers:
+                                hdrs = _merge_cdp_headers(req.get("headers") or {}, extra_headers)
+                                cdp.send(
+                                    "Fetch.continueRequest",
+                                    {"requestId": req_id, "headers": hdrs},
+                                )
+                            else:
+                                cdp.send("Fetch.continueRequest", {"requestId": req_id})
+                            return
+
+                        if int(status) in REDIRECT_STATUSES:
+                            resp_headers = {
+                                str(h.get("name") or "").lower(): str(h.get("value") or "")
+                                for h in (ev.get("responseHeaders") or [])
+                            }
+                            loc = resp_headers.get("location", "")
+                            if loc and not _is_same_origin_redirect(url, loc, target_origin):
+                                cdp.send(
+                                    "Fetch.failRequest",
+                                    {"requestId": req_id, "errorReason": "BlockedByClient"},
+                                )
+                                return
+                        cdp.send("Fetch.continueResponse", {"requestId": req_id})
+                    except Exception:
+                        pass
+
+                cdp.on("Fetch.requestPaused", _on_paused)
 
             cookies = _normalize_cookies(job["cookies"], target_url, target_origin)
             if cookies:
                 context.add_cookies(cookies)
 
+            context.on("page", _attach_cdp_origin_guard)
             page = context.new_page()
+            _attach_cdp_origin_guard(page)
             page.set_default_timeout(timeout_ms)
             page.add_init_script(INIT_CANARY_SCRIPT)
 
@@ -392,23 +483,63 @@ def run_probe(job: dict[str, Any]) -> dict[str, Any]:
                         f"{inputs_html}</form></body></html>"
                     )
                     page.set_content(form_html, wait_until="load")
-                    with page.expect_response(
-                        lambda r: _origin_tuple(r.url) == target_origin, timeout=timeout_ms
-                    ) as resp_info:
-                        page.evaluate("() => document.getElementById('sl-csrf').submit()")
-                    response = resp_info.value
-                    final_status = response.status
-                    if (
-                        csrf_state["sent_cookie"]
-                        and not has_csrf_field
-                        and not csrf_state["sent_csrf_header"]
-                        and final_status in CSRF_ACCEPTED_STATUSES
-                    ):
-                        confirmed = True
-                        evidence_kind = "csrf_state_change_accepted"
-                        dom_matches.append(
-                            f"cross-origin form POST accepted with status {final_status} without csrf token"
-                        )
+                    csrf_responses: list[Any] = []
+                    csrf_failures: list[str] = []
+
+                    def _on_csrf_resp(resp: Any) -> None:
+                        if (
+                            not csrf_responses
+                            and _origin_tuple(resp.url) == target_origin
+                            and resp.request.method.upper() in STATE_CHANGING_METHODS
+                        ):
+                            csrf_responses.append(resp)
+
+                    def _on_csrf_fail(req: Any) -> None:
+                        if (
+                            not csrf_failures
+                            and _origin_tuple(req.url) == target_origin
+                            and req.method.upper() in STATE_CHANGING_METHODS
+                        ):
+                            csrf_failures.append(str(req.failure or "request_failed"))
+
+                    page.on("response", _on_csrf_resp)
+                    page.on("requestfailed", _on_csrf_fail)
+                    # Use HTMLFormElement.prototype.submit to avoid DOM clobbering
+                    # when form fields contain an input named "submit".
+                    page.evaluate(
+                        "() => HTMLFormElement.prototype.submit.call(document.getElementById('sl-csrf'))"
+                    )
+                    waited_ms = 0
+                    while not csrf_responses and not csrf_failures and waited_ms < timeout_ms:
+                        step = min(50, timeout_ms - waited_ms)
+                        page.wait_for_timeout(step)
+                        waited_ms += step
+
+                    if csrf_responses:
+                        response = csrf_responses[0]
+                        final_status = response.status
+                        # Inspect all_headers() so browser-managed Cookie headers are visible.
+                        req_headers = {
+                            k.lower(): v for k, v in response.request.all_headers().items()
+                        }
+                        sent_cookie = bool(req_headers.get("cookie"))
+                        sent_csrf_header = any(h in req_headers for h in CSRF_HEADER_NAMES)
+                        resp_location = response.headers.get("location")
+                        rejected_redirect = _is_csrf_rejection_redirect(final_status, resp_location)
+                        if (
+                            sent_cookie
+                            and not has_csrf_field
+                            and not sent_csrf_header
+                            and final_status in CSRF_ACCEPTED_STATUSES
+                            and not rejected_redirect
+                        ):
+                            confirmed = True
+                            evidence_kind = "csrf_state_change_accepted"
+                            dom_matches.append(
+                                f"cross-origin form POST accepted with status {final_status} without csrf token"
+                            )
+                        else:
+                            evidence_kind = "csrf_blocked_or_unconfirmed"
                     else:
                         evidence_kind = "csrf_blocked_or_unconfirmed"
                 else:
@@ -430,7 +561,12 @@ def run_probe(job: dict[str, Any]) -> dict[str, Any]:
 
             if mode == "stored_xss":
                 _execute_setup_requests(
-                    page, job["setup_requests"], target_url, target_origin, timeout_ms
+                    page,
+                    job["setup_requests"],
+                    target_url,
+                    target_origin,
+                    timeout_ms,
+                    base_headers=job["headers"],
                 )
                 nav_url = target_url
             else:
