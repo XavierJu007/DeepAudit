@@ -124,8 +124,8 @@ def _detect_file_kind(rel_posix: str, source: str) -> str | None:
     if name.endswith((".tf", ".tofu")):
         return "terraform"
     if is_yaml and not name.startswith(("docker-compose", "compose.", "compose.y")):
-        if _RX["k8s_apiver"].search(source) and _RX["k8s_kind_any"].search(source):
-            return "k8s"
+        has_k8s = _RX["k8s_apiver"].search(source) and _RX["k8s_kind_any"].search(source)
+        return "k8s" if has_k8s else None
     return None
 
 
@@ -134,14 +134,14 @@ def _strip_yaml_comment(line: str) -> str:
     while i < n:
         ch = line[i]
         if quote:
-            i += 2 if quote == '"' and ch == "\\" else 1
-            quote = "" if ch == quote else quote
-            continue
-        if ch in "'\"":
-            quote = ch
+            esc = quote == '"' and ch == "\\"
+            i, quote = (i + 2, quote) if esc else (i + 1, "" if ch == quote else quote)
+        elif ch in "'\"":
+            i, quote = i + 1, ch
         elif ch == "#":
             return line[:i].rstrip()
-        i += 1
+        else:
+            i += 1
     return line.rstrip()
 
 
@@ -178,8 +178,7 @@ def _scan_gha(orig_lines: list[str], emit: _Emitter) -> None:
                     msg = f"GitHub Actions uses unpinned mutable action ref @{ref}"
                     emit("v34-cicd-gha-unpinned-action-ref", ln, msg)
         if in_chk and not pr_chk_ln and (rm := _RX["gha_ref"].match(clean)):
-            if _RX["gha_pr_head"].search(rm.group(1)):
-                pr_chk_ln = ln
+            pr_chk_ln = ln if _RX["gha_pr_head"].search(rm.group(1)) else 0
         if run_m := _RX["gha_run"].match(clean):
             rhs = run_m.group(2).strip()
             if _RX["gha_scalar"].match(rhs):
@@ -238,6 +237,8 @@ def _scan_dockerfile(orig_lines: list[str], emit: _Emitter) -> None:
 
     last_from = priv_ln = 0
     last_user: tuple[int, str] | None = None
+    safe_lines: list[str] | None = None
+    safe_sfx = tuple(_DK_SAFE_SFX.split())
     for ln, instr in instrs:
         if _RX["dk_from"].match(instr):
             last_from, last_user, priv_ln = ln, None, 0
@@ -265,18 +266,17 @@ def _scan_dockerfile(orig_lines: list[str], emit: _Emitter) -> None:
             secrets: list[tuple[str, str]] = []
             for k, v in _parse_env_arg_pairs(kw, env_m.group(2)):
                 ku = k.upper()
-                ok_k = any(t in ku for t in _DK_SEC_SUBS) and not ku.endswith(
-                    tuple(_DK_SAFE_SFX.split())
-                )
+                ok_k = any(t in ku for t in _DK_SEC_SUBS) and not ku.endswith(safe_sfx)
                 if v and ok_k and not _RX["dk_placehold"].match(v):
                     secrets.append((k, v))
             if secrets:
                 redacted = redact_secret_text(orig_lines[ln - 1])
                 for _, rv in secrets:
                     redacted = redacted.replace(rv, "<redacted>")
-                safe = [*orig_lines[: ln - 1], redacted, *orig_lines[ln:]]
+                safe_lines = list(orig_lines) if safe_lines is None else safe_lines
+                safe_lines[ln - 1] = redacted
                 msg = f"Dockerfile embeds literal secret in {kw} {secrets[0][0]}"
-                emit("v34-cicd-docker-secret-env-arg", ln, msg, lines=safe)
+                emit("v34-cicd-docker-secret-env-arg", ln, msg, lines=safe_lines)
 
     if last_user is not None and last_user[1].lower() in {"root", "0", "0:0"}:
         emit("v34-cicd-docker-privileged-root-user", last_user[0])
@@ -285,12 +285,10 @@ def _scan_dockerfile(orig_lines: list[str], emit: _Emitter) -> None:
 
 
 def _scan_k8s_rbac(parsed: list[tuple[int, int, str]], emit: _Emitter) -> None:
-    r_ind = i_ind = l_ind = -1
-    hit = False
+    r_ind, i_ind, l_ind, hit = -1, -1, -1, False
     for ln, ind, s in parsed:
         if r_ind >= 0 and ind <= r_ind and not s.startswith("-"):
-            r_ind = i_ind = l_ind = -1
-            hit = False
+            r_ind, i_ind, l_ind, hit = -1, -1, -1, False
         if s == "rules:":
             r_ind, i_ind, l_ind, hit = ind, -1, -1, False
         elif r_ind >= 0:
@@ -350,9 +348,7 @@ def _scan_k8s_doc(doc_lines: list[tuple[int, str]], emit: _Emitter) -> None:
     parsed: list[tuple[int, int, str]] = []
     kind = ""
     for ln, raw in doc_lines:
-        if _RX["k8s_helm"].match(raw):
-            continue
-        clean = _strip_yaml_comment(raw)
+        clean = "" if _RX["k8s_helm"].match(raw) else _strip_yaml_comment(raw)
         if s := clean.strip():
             ind = len(clean) - len(clean.lstrip(" "))
             if not kind and ind <= 2 and (km := _RX["k8s_kind"].match(s)):
@@ -441,14 +437,18 @@ def _collect_blocks(
 
 
 def _extract_json_stmts(block_lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    base, text = block_lines[0][0], "\n".join(line for _, line in block_lines)
+    ln_at, ln_pos, cursor = block_lines[0][0], 0, 0
+    text = "\n".join(line for _, line in block_lines)
     stmts: list[tuple[int, str]] = []
     n = len(text)
     for key_m in _RX["tf_stmt"].finditer(text):
+        if key_m.start() < cursor:
+            continue
         i = key_m.end()
         while i < n and text[i] in " \t\r\n":
             i += 1
         if i >= n or text[i] not in "[{":
+            cursor = i
             continue
         in_arr = text[i] == "["
         i, depth, start, in_str = i + int(in_arr), 0, -1, False
@@ -464,13 +464,15 @@ def _extract_json_stmts(block_lines: list[tuple[int, str]]) -> list[tuple[int, s
             elif ch == "}":
                 depth -= 1
                 if depth == 0 and start >= 0:
-                    stmts.append((base + text.count("\n", 0, start), text[start : i + 1]))
+                    ln_at, ln_pos = ln_at + text.count("\n", ln_pos, start), start
+                    stmts.append((ln_at, text[start : i + 1]))
                     start = -1
                     if not in_arr:
                         break
             elif ch == "]" and depth == 0 and in_arr:
                 break
             i += 1
+        cursor = i
     return stmts
 
 
@@ -481,10 +483,9 @@ def _ingress_open_line(lines: list[tuple[int, str]]) -> int:
         open_ln = open_ln or (ln if _RX["tf_cidr"].search(line) else 0)
         proto_all = proto_all or bool(_RX["tf_proto_all"].search(line))
         ports.extend(int(pm.group(1)) for pm in _RX["tf_port"].finditer(line))
-    if not open_ln:
-        return 0
-    in_range = len(ports) >= 2 and any(min(ports) <= p <= max(ports) for p in _TF_PORTS)
-    return open_ln if (proto_all or (len(ports) == 1 and ports[0] in _TF_PORTS) or in_range) else 0
+    in_rng = len(ports) >= 2 and any(min(ports) <= p <= max(ports) for p in _TF_PORTS)
+    ok = proto_all or (len(ports) == 1 and ports[0] in _TF_PORTS) or in_rng
+    return open_ln if open_ln and ok else 0
 
 
 def _scan_terraform(source: str, emit: _Emitter) -> None:
@@ -501,8 +502,7 @@ def _scan_terraform(source: str, emit: _Emitter) -> None:
         elif rtype == "aws_vpc_security_group_ingress_rule":
             sg_blocks = [blines]
         elif rtype == "aws_security_group_rule":
-            if _RX["tf_sg_in"].search("\n".join(x for _, x in blines)):
-                sg_blocks = [blines]
+            sg_blocks = [blines] if _RX["tf_sg_in"].search("\n".join(x for _, x in blines)) else []
         for ing in sg_blocks:
             if hit := _ingress_open_line(ing):
                 emit("v34-cicd-tf-sg-open-sensitive-port", hit)
@@ -523,8 +523,8 @@ def _scan_terraform(source: str, emit: _Emitter) -> None:
                     emit("v34-cicd-tf-rds-public-access", ln)
         ebs_blocks = [blines] if rtype == "aws_ebs_volume" else []
         if rtype in _TF_EBS_HOSTS:
-            ebs_names = {"root_block_device", "ebs_block_device"}
-            ebs_blocks = [sub for _, sub in _collect_blocks(blines, _RX["tf_sub"], ebs_names)]
+            ebs_k = {"root_block_device", "ebs_block_device"}
+            ebs_blocks = [sub for _, sub in _collect_blocks(blines, _RX["tf_sub"], ebs_k)]
         for ebs in ebs_blocks:
             for ln, line in ebs:
                 if _RX["tf_ebs_unenc"].search(line):
@@ -548,7 +548,7 @@ def scan_cloud_cicd_rules(rel_posix: str, source: str) -> list[dict[str, Any]]:
     is_skip = not source or not parts or _is_test_path(rel_posix)
     if is_skip or any(p.lower() in {"fixture", "mock"} for p in parts[:-1]):
         return []
-    if (kind := _detect_file_kind(rel_posix, source)) is None:
+    if not (rtype := _detect_file_kind(rel_posix, source)):
         return []
     orig = source.splitlines()
     out: list[dict[str, Any]] = []
@@ -578,20 +578,19 @@ def scan_cloud_cicd_rules(rel_posix: str, source: str) -> list[dict[str, Any]]:
             remediation=rem,
         )
 
-    if kind == "gha":
+    if rtype == "gha":
         _scan_gha(orig, emit)
-    elif kind == "dockerfile":
+    elif rtype == "dockerfile":
         _scan_dockerfile(orig, emit)
-    elif kind == "k8s":
+    elif rtype == "k8s":
         doc: list[tuple[int, str]] = []
         for ln, line in [*enumerate(orig, start=1), (0, "---")]:
-            if line.strip() == "---":
-                if doc:
-                    _scan_k8s_doc(doc, emit)
-                    doc = []
-            else:
+            if line.strip() != "---":
                 doc.append((ln, line))
-    elif kind == "terraform":
+            elif doc:
+                _scan_k8s_doc(doc, emit)
+                doc = []
+    elif rtype == "terraform":
         _scan_terraform(source, emit)
     return out
 

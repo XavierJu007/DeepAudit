@@ -869,6 +869,24 @@ def test_tf_rule18_rds_public_access_positive_and_negative() -> None:
             * 210
             + '    {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::b"}\n  ]\n}\nEOF\n}\n',
         ),
+        (
+            "infra/unclosed_stmt_array.tf",
+            'resource "aws_iam_policy" "p" {\n  policy = <<EOF\n'
+            + '"Statement": [' * 4800
+            + "\nEOF\n}\n",
+        ),
+        (
+            "infra/unclosed_stmt_obj.tf",
+            'resource "aws_iam_policy" "p" {\n  policy = <<EOF\n'
+            + '"Statement": {' * 4800
+            + "\nEOF\n}\n",
+        ),
+        (
+            "infra/many_tiny_stmts.tf",
+            'resource "aws_iam_policy" "p" {\n  policy = <<EOF\n{"Statement": [\n'
+            + "{},\n" * 17000
+            + "]}\nEOF\n}\n",
+        ),
     ],
 )
 def test_64kb_redos_linear_time_under_50ms(rel_posix: str, payload: str) -> None:
