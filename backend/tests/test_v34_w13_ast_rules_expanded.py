@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from app.services.audit_engine.vuln_db import OfflineVulnDbStore, scan_code_with_offline_db
@@ -473,3 +474,35 @@ public class Controller {
         "ast-csharp-deser-unsafe-formatter",
         "sem-csharp-binary-formatter",
     }.issubset(ids)
+
+
+def test_regex_and_scanner_redos_latency_64kb() -> None:
+    from app.services.audit_engine.vuln_db import ast_rules
+
+    payloads = [
+        "from " + (" " * 65500) + ";",
+        "require" + (" " * 65500) + ";",
+        (" " * 65500) + "jinja2",
+    ]
+    for rx in (
+        ast_rules._JS_CHILD_PROCESS_IMPORT_RE,
+        ast_rules._JS_VM_IMPORT_RE,
+        ast_rules._PY_JINJA2_IMPORT_RE,
+    ):
+        for payload in payloads:
+            best = min(_time_call(lambda r=rx, p=payload: r.search(p)) for _ in range(3))
+            assert best < 0.05
+
+    js_64kb = "from " + (" " * 65500) + "\n"
+    best_js = min(
+        _time_call(lambda: scan_file_with_ast_rules("web/big.js", js_64kb, "javascript"))
+        for _ in range(3)
+    )
+    assert best_js < 0.05
+
+
+def _time_call(fn: object) -> float:
+    assert callable(fn)
+    t0 = time.perf_counter()
+    fn()
+    return time.perf_counter() - t0

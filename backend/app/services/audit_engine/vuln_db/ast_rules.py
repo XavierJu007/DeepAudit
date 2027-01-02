@@ -142,9 +142,9 @@ _PHP_ALLOWED_CLASSES_FALSE_RE = re.compile(
     r"""["']allowed_classes["']\s*=>\s*false\b""", re.IGNORECASE
 )
 _JS_CHILD_PROCESS_IMPORT_RE = re.compile(
-    r"""(?:require|from)\s*\(?\s*["'](?:node:)?child_process["']"""
+    r"""(?:\brequire\s*\(\s*|\bfrom\s+)["'](?:node:)?child_process["']"""
 )
-_JS_VM_IMPORT_RE = re.compile(r"""(?:require|from)\s*\(?\s*["'](?:node:)?vm["']""")
+_JS_VM_IMPORT_RE = re.compile(r"""(?:\brequire\s*\(\s*|\bfrom\s+)["'](?:node:)?vm["']""")
 _JS_HTML_SANITIZE_RE = re.compile(r"\b(?:DOMPurify\.sanitize|sanitizeHtml|escapeHtml|xss)\s*\(")
 _GO_HTML_SANITIZE_RE = re.compile(r"\b(?:EscapeString|HTMLEscapeString|bluemonday|Sanitize)\b")
 _PY_JINJA2_IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+jinja2\b", re.MULTILINE)
