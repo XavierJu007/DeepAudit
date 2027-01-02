@@ -1,5 +1,5 @@
 import axios from "axios";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FlaskConical, Gauge, GitCompare } from "lucide-react";
 import { toast } from "sonner";
@@ -42,9 +42,14 @@ export default function BenchmarkLabPage() {
   const [comparison, setComparison] = useState<BenchmarkComparisonResponse | null>(null);
   const [loadingCompare, setLoadingCompare] = useState(true);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const runsReqIdRef = useRef(0);
+  const compareReqIdRef = useRef(0);
+  const activeSuiteRef = useRef<BenchmarkSuite>(selectedSuite);
+  activeSuiteRef.current = selectedSuite;
 
   const loadRuns = useCallback(
     async (suite: BenchmarkSuite = selectedSuite) => {
+      const reqId = ++runsReqIdRef.current;
       setLoadingRuns(true);
       setRunsError(null);
       try {
@@ -52,6 +57,7 @@ export default function BenchmarkLabPage() {
           suite === "offline"
             ? await getBenchmarkLabRuns()
             : await getBenchmarkLabRuns(undefined, suite);
+        if (reqId !== runsReqIdRef.current) return;
         const list = Array.isArray(data?.runs) ? data.runs : [];
         setRuns(list);
         setSelectedRunId((prev) => {
@@ -59,6 +65,7 @@ export default function BenchmarkLabPage() {
           return list[0]?.run_id ?? null;
         });
       } catch (err) {
+        if (reqId !== runsReqIdRef.current) return;
         setRunsError(
           extractApiError(
             err,
@@ -68,7 +75,9 @@ export default function BenchmarkLabPage() {
           ),
         );
       } finally {
-        setLoadingRuns(false);
+        if (reqId === runsReqIdRef.current) {
+          setLoadingRuns(false);
+        }
       }
     },
     [selectedSuite, translate],
@@ -76,14 +85,17 @@ export default function BenchmarkLabPage() {
 
   const loadComparison = useCallback(
     async (targetProjectId: string) => {
+      const reqId = ++compareReqIdRef.current;
       setLoadingCompare(true);
       setCompareError(null);
       try {
         const res = await getBenchmarkComparison(
           targetProjectId ? { project_id: targetProjectId } : undefined,
         );
+        if (reqId !== compareReqIdRef.current) return;
         setComparison(res);
       } catch (err) {
+        if (reqId !== compareReqIdRef.current) return;
         setCompareError(
           extractApiError(
             err,
@@ -93,7 +105,9 @@ export default function BenchmarkLabPage() {
           ),
         );
       } finally {
-        setLoadingCompare(false);
+        if (reqId === compareReqIdRef.current) {
+          setLoadingCompare(false);
+        }
       }
     },
     [translate],
@@ -133,8 +147,10 @@ export default function BenchmarkLabPage() {
         suite === "offline"
           ? await runOfflineBenchmark()
           : await runOfflineBenchmark(suite);
-      setRuns((prev) => [run, ...prev.filter((item) => item.run_id !== run.run_id)]);
-      setSelectedRunId(run.run_id);
+      if (activeSuiteRef.current === suite) {
+        setRuns((prev) => [run, ...prev.filter((item) => item.run_id !== run.run_id)]);
+        setSelectedRunId(run.run_id);
+      }
       if (run.v14_corpus && (suite === "v14_cve_corpus" || !run.call_chain?.total_cases)) {
         toast.success(
           translate("agent:benchmarkV14RunSuccess", {
@@ -157,14 +173,18 @@ export default function BenchmarkLabPage() {
         const busyMsg = translate("agent:benchmarkAlreadyRunning", {
           defaultValue: "已有离线基准评测任务正在运行，请稍后刷新。",
         });
-        setRunsError(busyMsg);
+        if (activeSuiteRef.current === suite) {
+          setRunsError(busyMsg);
+        }
         toast.warning(busyMsg);
       } else {
         const msg = extractApiError(
           err,
           translate("agent:benchmarkRunFailed", { defaultValue: "离线基准评测执行失败" }),
         );
-        setRunsError(msg);
+        if (activeSuiteRef.current === suite) {
+          setRunsError(msg);
+        }
         toast.error(msg);
       }
     } finally {

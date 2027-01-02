@@ -26,8 +26,19 @@ export function useEditProjectDialog(user: ProjectActor, onSaved: () => void) {
   const [editZipFile, setEditZipFile] = useState<File | null>(null);
   const [loadingEditZipInfo, setLoadingEditZipInfo] = useState(false);
   const editZipInputRef = useRef<HTMLInputElement>(null);
+  const zipReqIdRef = useRef(0);
+
+  const handleOpenChange = (open: boolean) => {
+    setShowEditDialog(open);
+    if (!open) {
+      zipReqIdRef.current += 1;
+      setLoadingEditZipInfo(false);
+      setEditZipInfo(null);
+    }
+  };
 
   const handleEditClick = async (project: Project) => {
+    const reqId = ++zipReqIdRef.current;
     setProjectToEdit(project);
     setEditForm({
       name: project.name,
@@ -40,17 +51,22 @@ export function useEditProjectDialog(user: ProjectActor, onSaved: () => void) {
     });
     setEditZipFile(null);
     setEditZipInfo(null);
+    setLoadingEditZipInfo(false);
     setShowEditDialog(true);
 
     if (project.source_type === "zip") {
       setLoadingEditZipInfo(true);
       try {
         const zipInfo = await getZipFileInfo(project.id);
+        if (zipReqIdRef.current !== reqId) return;
         setEditZipInfo(zipInfo);
       } catch (error) {
+        if (zipReqIdRef.current !== reqId) return;
         console.error("Could not load ZIP details:", sanitizeLogData(error));
       } finally {
-        setLoadingEditZipInfo(false);
+        if (zipReqIdRef.current === reqId) {
+          setLoadingEditZipInfo(false);
+        }
       }
     }
   };
@@ -77,10 +93,9 @@ export function useEditProjectDialog(user: ProjectActor, onSaved: () => void) {
       }
 
       toast.success(translate("projects:projectUpdated", { name: editForm.name }));
-      setShowEditDialog(false);
+      handleOpenChange(false);
       setProjectToEdit(null);
       setEditZipFile(null);
-      setEditZipInfo(null);
       onSaved();
     } catch (error) {
       console.error("Failed to update project:", sanitizeLogData(error));
@@ -113,7 +128,7 @@ export function useEditProjectDialog(user: ProjectActor, onSaved: () => void) {
 
   return {
     open: showEditDialog,
-    onOpenChange: setShowEditDialog,
+    onOpenChange: handleOpenChange,
     project: projectToEdit,
     canManageSource: editCaps.can_manage_source,
     editForm,

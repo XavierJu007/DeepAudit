@@ -680,8 +680,8 @@ describe("useSshKeyState", () => {
       });
     });
 
-    act(() => {
-      result.current.handleCopyPublicKey();
+    await act(async () => {
+      await result.current.handleCopyPublicKey();
     });
     expect(writeText).toHaveBeenCalledWith("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest shadowlens");
     expect(toastSuccessSpy).toHaveBeenCalledWith("Public key copied to clipboard");
@@ -699,8 +699,8 @@ describe("useSshKeyState", () => {
     });
     expect(result.current.sshKey).toEqual({ has_key: false });
 
-    act(() => {
-      result.current.handleCopyPublicKey();
+    await act(async () => {
+      await result.current.handleCopyPublicKey();
     });
     expect(writeText).not.toHaveBeenCalled();
   });

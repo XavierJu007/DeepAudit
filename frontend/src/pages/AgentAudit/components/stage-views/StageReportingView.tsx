@@ -573,6 +573,7 @@ export function StageReportingView({
       {/* Multi-Run Attack Surface Drift Comparison */}
       {(Boolean(baselineCandidates?.length) || Boolean(projectId)) && (
         <AttackSurfaceDriftPanel
+          key={task.id}
           projectId={projectId}
           task={task}
           baselineCandidates={baselineCandidates}

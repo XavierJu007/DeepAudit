@@ -51,7 +51,36 @@ export function useReportExport({ open, onOpenChange, task, findings }: UseRepor
   const previewRequest = useRef(0);
   const printFrame = useRef<HTMLIFrameElement | null>(null);
 
-  const cacheKey = JSON.stringify([task?.id, activeFormat, uiLocale(), exportOptions]);
+  const findingsSignature = useMemo(() => {
+    let suppressedCount = 0;
+    let hash = 0x811c9dc5;
+    const feed = (value: unknown) => {
+      const text = value == null ? "" : typeof value === "string" ? value : JSON.stringify(value);
+      for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+      }
+      hash ^= 0x1e;
+      hash = Math.imul(hash, 0x01000193);
+    };
+    for (const item of findings) {
+      if (item?.suppressed === true) suppressedCount += 1;
+      feed(item?.id);
+      feed(item?.status);
+      feed(item?.verification_status);
+      feed(item?.suppressed === true ? "1" : "0");
+      feed(item?.suppression_rule);
+      feed(item?.poc_code);
+      feed(item?.poc_script);
+      feed(item?.poc_steps);
+      feed(item?.poc_output);
+      feed(item?.expected_observation);
+      feed(item?.verification_artifact);
+    }
+    return `${findings.length}:${suppressedCount}:${(hash >>> 0).toString(36)}`;
+  }, [findings]);
+
+  const cacheKey = JSON.stringify([task?.id, activeFormat, uiLocale(), exportOptions, findingsSignature]);
   const isPreviewable = FORMAT_META[activeFormat].previewable;
   const preview: ActivePreviewState = !isPreviewable
     ? { content: "", isBackendHtml: false, loading: false, error: null }

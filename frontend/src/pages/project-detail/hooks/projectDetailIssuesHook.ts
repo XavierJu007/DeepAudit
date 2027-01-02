@@ -51,6 +51,7 @@ export function useProjectDetailIssues({
   const [issuesSummary, setIssuesSummary] = useState<IssuesSummary>(createEmptyIssuesSummary);
   const issuesReqIdRef = useRef(0);
   const issuesAbortRef = useRef<AbortController | null>(null);
+  const activeIdRef = useRef<string | null | undefined>(id);
 
   const loadLatestIssues = useCallback(async () => {
     issuesAbortRef.current?.abort();
@@ -87,6 +88,7 @@ export function useProjectDetailIssues({
       setLatestIssues([]);
       setLatestFindings([]);
       setFailedIssueFetches(0);
+      setLoadingIssues(false);
       return;
     }
 
@@ -157,13 +159,16 @@ export function useProjectDetailIssues({
   }, [auditTasks, agentTasks]);
 
   useEffect(() => {
+    activeIdRef.current = id;
     issuesAbortRef.current?.abort();
     issuesReqIdRef.current += 1;
     setLatestIssues([]);
     setLatestFindings([]);
     setFailedIssueFetches(0);
     setIssuesSummary(createEmptyIssuesSummary());
+    setLoadingIssues(false);
     return () => {
+      activeIdRef.current = null;
       issuesReqIdRef.current += 1;
       issuesAbortRef.current?.abort();
     };
@@ -196,13 +201,15 @@ export function useProjectDetailIssues({
           });
         }
         toast.success(translateRef.current("common:statusUpdated"));
-        await loadLatestIssues();
+        if (activeIdRef.current === id) {
+          await loadLatestIssues();
+        }
       } catch (error) {
         console.error("Failed to update status:", error);
         toast.error(translateRef.current("common:couldNotUpdateStatus"));
       }
     },
-    [loadLatestIssues],
+    [id, loadLatestIssues],
   );
 
   return {

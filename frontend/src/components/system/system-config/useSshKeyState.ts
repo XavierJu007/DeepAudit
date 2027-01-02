@@ -109,10 +109,13 @@ export function useSshKeyState() {
     }
   };
 
-  const handleCopyPublicKey = () => {
-    if (sshKey.public_key) {
-      navigator.clipboard.writeText(sshKey.public_key);
+  const handleCopyPublicKey = async () => {
+    if (!sshKey.public_key) return;
+    try {
+      await navigator.clipboard.writeText(sshKey.public_key);
       toast.success(translate("system:publicKeyCopiedToClipboard"));
+    } catch {
+      toast.error(translate("agent:copyFailed"));
     }
   };
 

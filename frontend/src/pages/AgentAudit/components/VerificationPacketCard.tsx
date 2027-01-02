@@ -1186,6 +1186,7 @@ export function VerificationPacketCard({
 
       {replayOpen && effectiveTaskId && (
         <PocReplayWorkshop
+          key={`${effectiveTaskId}:${effectiveFinding.id}`}
           open={replayOpen}
           onOpenChange={(next) => {
             setReplayOpen(next);
