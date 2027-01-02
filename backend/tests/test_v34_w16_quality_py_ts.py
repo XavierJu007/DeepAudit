@@ -189,6 +189,8 @@ def test_ts_missing_timeout_and_empty_catch(tmp_path: Path) -> None:
             "  await fetch('/api/v2', { signal: null });",
             "  await axios.get('/u');",
             "  await axios.post('/u', { a: 1 }, { timeout: 0 });",
+            "  await axios('/api/v1');",
+            "  await axios({ url: '/api/v1' });",
             "  const cli = axios.create({ baseURL: '/b' });",
             "  await cli.get('/items');",
             "  try { work(); } catch (err) { /* empty comment */ }",
@@ -199,7 +201,7 @@ def test_ts_missing_timeout_and_empty_catch(tmp_path: Path) -> None:
     )
     f_bad = _scan(tmp_path / "bad", "net.ts", bad)
     to = _by_vtype(f_bad, "missing_timeout")
-    assert len(to) == 5
+    assert len(to) == 7
     sw = _by_vtype(f_bad, "swallowed_exception")
     # 1 top-level catch + 1 in-fn comment catch + 1 semicolon catch + 1 .catch(() => {})
     assert len(sw) == 4
@@ -211,6 +213,8 @@ def test_ts_missing_timeout_and_empty_catch(tmp_path: Path) -> None:
             "  await fetch('/api/2', { signal });",
             "  await fetch('/api/3', { ...opts });",
             "  await axios.get('/u', { timeout: 5000 });",
+            "  await axios('/api/v1', { timeout: 2000 });",
+            "  await axios({ url: '/api/v1', timeout: 2000 });",
             "  const cli = axios.create({ timeout: 2500 });",
             "  await cli.get('/items');",
             "  try { work(); } catch (err) { console.error(err); }",
@@ -337,3 +341,34 @@ def test_64kb_adversarial_inputs_under_50ms() -> None:
     chain_elapsed = time.perf_counter() - t2
     assert chain_elapsed < 0.05, f"TS 64KB flat chain took {chain_elapsed * 1000:.1f}ms"
     assert _by_vtype(chain_state.findings, "nested_promise_chain") == []
+
+    # Regression #1555: nested .then() O(D^2), assignment/object ntext O(N^2), Python RecursionError
+    adversarial_ts = [
+        ("ts_nested_then_62k", "p" + ".then(()=>p" * 5200 + ".then(()=>1)" + ")" * 5200 + ";\n"),
+        ("ts_chain_assign_65k", "a = " * 16384 + "1;\n"),
+        ("ts_nested_timeout_66k", "fetch(u,{timeout:" * 3500 + "1" + "})" * 3500 + ";\n"),
+    ]
+    for label, text in adversarial_ts:
+        s_in = _SourceFile(
+            rel_path=f"{label}.ts", language="typescript", text=text, lines=text.splitlines()
+        )
+        s_out = _AnalysisState()
+        t_start = time.perf_counter()
+        _analyze_ts_file(s_in, s_out)
+        ms = (time.perf_counter() - t_start) * 1000.0
+        assert ms < 50.0, f"{label} took {ms:.2f}ms"
+        if label == "ts_nested_then_62k":
+            np = _by_vtype(s_out.findings, "nested_promise_chain")
+            assert len(np) == 1 and np[0]["domain_metrics"]["promise_nesting_depth"] == 5201
+
+    for py_label, deep_py in [
+        ("py_add_16k", "x = " + "1 + " * 16000 + "1\n"),
+        ("py_attr_2k", "x" + ".a" * 2000 + "()\n"),
+    ]:
+        p_in = _SourceFile(
+            rel_path=f"{py_label}.py", language="python", text=deep_py, lines=deep_py.splitlines()
+        )
+        p_out = _AnalysisState()
+        t_p = time.perf_counter()
+        _analyze_python_file(p_in, p_out)
+        assert (time.perf_counter() - t_p) < 0.05

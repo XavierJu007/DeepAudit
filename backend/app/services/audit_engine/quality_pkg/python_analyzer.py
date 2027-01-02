@@ -30,6 +30,16 @@ _PY_MCTORS = frozenset(
         "collections.defaultdict collections.OrderedDict collections.Counter collections.deque"
     ).split()
 )
+_PY_LEAF_AST = (ast.Name, ast.Constant, ast.expr_context, ast.Pass, ast.Break, ast.Continue)
+_PY_DEFS: tuple[type[ast.AST], ...] = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_PY_FLOW = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)
+_PY_COMPOUND: tuple[type[ast.AST], ...] = (*_PY_DEFS, *_PY_FLOW, ast.Try, ast.TryStar, ast.Match)
+
+
+def _py_push(stack: list[ast.AST], node: ast.AST) -> None:
+    ch = [c for c in ast.iter_child_nodes(node) if not isinstance(c, _PY_LEAF_AST)]
+    ch.reverse()
+    stack.extend(ch)
 
 
 def _py_is_type_checking(node: ast.If) -> bool:
@@ -40,12 +50,14 @@ def _py_is_type_checking(node: ast.If) -> bool:
 
 
 def _py_dotted_name(node: ast.expr) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = _py_dotted_name(node.value)
-        return f"{base}.{node.attr}" if base else node.attr
-    return ""
+    parts: list[str] = []
+    cur: ast.expr = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
 
 
 def _py_count_boolop_sequences(node: ast.BoolOp) -> int:
@@ -227,9 +239,9 @@ def _py_except_severity(h: ast.ExceptHandler, exc_desc: str) -> str:
 def _py_resolve_alias(dotted: str, alias_map: dict[str, str]) -> str:
     if not dotted:
         return ""
-    head, *rest = dotted.split(".")
+    head, sep, rest = dotted.partition(".")
     res = alias_map.get(head, head)
-    return ".".join([res, *rest]) if rest else res
+    return f"{res}{sep}{rest}" if sep else res
 
 
 def _py_has_valid_timeout(call: ast.Call) -> bool:
@@ -324,7 +336,7 @@ def _py_check_scope_quality(
 ) -> None:
     """Detect mutable defaults, builtin shadowing, and missing HTTP timeouts."""
     is_tc = _qa_attr("_py_is_type_checking", _py_is_type_checking)
-    local_alias, seen, bad_cli, ok_cli = dict(alias_map), set[str](), set[str](), set[str]()
+    local_alias, seen, bad_cli, ok_cli = alias_map, set[str](), set[str](), set[str]()
 
     def _sp(n: ast.AST) -> tuple[int, int]:
         ln = getattr(n, "lineno", 1)
@@ -391,13 +403,10 @@ def _py_check_scope_quality(
             continue
         if isinstance(node, ast.Lambda):
             _defaults(node)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            tgts = (
-                node.targets
-                if isinstance(node, ast.Assign)
-                else ([node.target] if node.value else [])
-            )
-            for t in tgts:
+        elif isinstance(node, ast.Assign) or (
+            isinstance(node, ast.AnnAssign) and node.value is not None
+        ):
+            for t in node.targets if isinstance(node, ast.Assign) else (node.target,):
                 _names(t, scope_kind)
                 if isinstance(t, ast.Name):
                     _cli(t.id, node.value)
@@ -414,6 +423,8 @@ def _py_check_scope_quality(
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs)) and node.name:
             _sh(node, node.name, scope_kind)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if local_alias is alias_map:
+                local_alias = dict(alias_map)
             base = node.module or "" if isinstance(node, ast.ImportFrom) else ""
             for al in node.names:
                 if al.name == "*":
@@ -424,24 +435,26 @@ def _py_check_scope_quality(
                 elif not base and isinstance(node, ast.Import):
                     local_alias[bn] = al.name if al.asname else bn
                 _sh(node, bn, scope_kind)
+            continue
         elif isinstance(node, ast.Call):
-            res = _py_resolve_alias(_py_dotted_name(node.func), local_alias)
-            api: str | None = None
-            if "." in res:
-                pkg, m = res.rsplit(".", 1)
-                lib = pkg in _PY_HTTP_LIBS and (pkg == "httpx" or m != "stream")
-                if m in _PY_HTTP_VERBS and (lib or (pkg in bad_cli and pkg not in ok_cli)):
-                    api = res
-            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
-                ctor = _py_resolve_alias(_py_dotted_name(node.func.value.func), local_alias)
-                m = node.func.attr
-                s_ok = ctor == "requests.Session" and m in _PY_HTTP_VERBS - {"stream"}
-                h_ok = ctor in {"httpx.Client", "httpx.AsyncClient"} and m in _PY_HTTP_VERBS
-                if s_ok or (h_ok and not _py_has_valid_timeout(node.func.value)):
-                    api = f"{ctor}().{m}"
-            if api is not None and not _py_has_valid_timeout(node):
-                _py_qfinding(state, path, _sp(node), sym, "t", api)
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            if not isinstance(node.func, ast.Name) or node.func.id in local_alias:
+                res = _py_resolve_alias(_py_dotted_name(node.func), local_alias)
+                api: str | None = None
+                if "." in res:
+                    pkg, m = res.rsplit(".", 1)
+                    lib = pkg in _PY_HTTP_LIBS and (pkg == "httpx" or m != "stream")
+                    if m in _PY_HTTP_VERBS and (lib or (pkg in bad_cli and pkg not in ok_cli)):
+                        api = res
+                elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
+                    ctor = _py_resolve_alias(_py_dotted_name(node.func.value.func), local_alias)
+                    m = node.func.attr
+                    s_ok = ctor == "requests.Session" and m in _PY_HTTP_VERBS - {"stream"}
+                    h_ok = ctor in {"httpx.Client", "httpx.AsyncClient"} and m in _PY_HTTP_VERBS
+                    if s_ok or (h_ok and not _py_has_valid_timeout(node.func.value)):
+                        api = f"{ctor}().{m}"
+                if api is not None and not _py_has_valid_timeout(node):
+                    _py_qfinding(state, path, _sp(node), sym, "t", api)
+        _py_push(stack, node)
 
 
 def _py_check_unreachable_in_block(
@@ -498,7 +511,7 @@ def _py_check_scope_resources(
             if isinstance(node.func, ast.Attribute) and node.func.attr in {"close", "release"}:
                 if t := dotted_name(node.func.value):
                     (closed_vars if node.func.attr == "close" else released_vars).add(t)
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        _py_push(stack, node)
 
     for node in calls:
         if id(node) in with_cids or id(node) in ret_cids or id(node) in skip_attr:
@@ -537,7 +550,7 @@ def _py_check_scope_resources(
 def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
     try:
         tree = ast.parse(src.text, filename=src.rel_path)
-    except SyntaxError:
+    except (SyntaxError, RecursionError, ValueError):
         return
 
     is_type_checking = _qa_attr("_py_is_type_checking", _py_is_type_checking)
@@ -623,18 +636,14 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
     def _visit_def(node: ast.AST, class_prefix: str = "") -> None:
         if isinstance(node, ast.ClassDef):
             cls_name = f"{class_prefix}{node.name}"
-            methods = [
-                item
-                for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-            ]
+            mc = sum(1 for x in node.body if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)))
             emit_god_class(
                 state,
                 file_path=src.rel_path,
                 class_name=cls_name,
                 start_line=node.lineno,
                 end_line=node.end_lineno or node.lineno,
-                method_count=len(methods),
+                method_count=mc,
             )
             _walk_body_checks(node.body, cls_name)
             for item in node.body:
@@ -665,21 +674,19 @@ def _analyze_python_file(src: _SourceFile, state: _AnalysisState) -> None:
             )
             _walk_body_checks(node.body, full_name)
             check_scope_resources(node.body, src.rel_path, full_name, state)
-            for stmt in node.body:
-                for child in _py_direct_nested_defs(stmt):
-                    _visit_def(child, class_prefix=f"{full_name}.")
+            pending: list[ast.AST] = [s for s in reversed(node.body) if isinstance(s, _PY_COMPOUND)]
+            while pending:
+                cur = pending.pop()
+                if isinstance(cur, _PY_DEFS):
+                    _visit_def(cur, class_prefix=f"{full_name}.")
+                else:
+                    ch = [c for c in ast.iter_child_nodes(cur) if isinstance(c, _PY_COMPOUND)]
+                    ch.reverse()
+                    pending.extend(ch)
             return
         if hasattr(node, "body") and isinstance(node.body, list):
             for stmt in node.body:
                 _visit_def(stmt, class_prefix=class_prefix)
-
-    def _py_direct_nested_defs(stmt: ast.AST) -> list[ast.AST]:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return [stmt]
-        found: list[ast.AST] = []
-        for child in ast.iter_child_nodes(stmt):
-            found.extend(_py_direct_nested_defs(child))
-        return found
 
     _walk_body_checks(tree.body, None)
     for stmt in tree.body:

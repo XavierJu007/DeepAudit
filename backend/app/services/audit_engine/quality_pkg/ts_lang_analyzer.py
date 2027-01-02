@@ -58,17 +58,29 @@ _TS_UNWRAP = frozenset(
 _TS_SKIP_EXPR = frozenset(
     "await_expression assignment_expression augmented_assignment_expression".split()
 )
+_TS_WALK_JSTS = frozenset(
+    (
+        "class_declaration class assignment_expression function_declaration "
+        "method_definition variable_declarator catch_clause call_expression expression_statement"
+    ).split()
+)
+_TS_WALK_OTHER = frozenset("class_declaration import_spec method_declaration".split())
 
 
-def _ts_iter_walk(root: Any) -> list[Any]:
+def _ts_iter_walk(root: Any, keep_types: frozenset[str] | None = None) -> list[Any]:
     out: list[Any] = []
     append = out.append
     cur = root.walk()
     depth, visited = 0, False
     while True:
         if not visited:
-            append(cur.node)
-            if cur.goto_first_child():
+            nd = cur.node
+            if keep_types is None:
+                if nd.named_child_count:
+                    append(nd)
+            elif nd.type in keep_types:
+                append(nd)
+            if nd.named_child_count and cur.goto_first_child():
                 depth += 1
                 continue
         if cur.goto_next_sibling():
@@ -129,9 +141,12 @@ def _ts_obj_has_timeout(obj_node: Any) -> bool:
             return True
         if child.type == "pair":
             kn, vn = child.child_by_field_name("key"), child.child_by_field_name("value")
-            if kn is not None and (k := node_text(kn).strip().strip("'\"")) in keys:
-                vt = node_text(vn).strip() if vn is not None else "null"
-                return not (vt in {"null", "undefined"} or (k == "timeout" and vt == "0"))
+            if kn is not None and (kn.end_byte - kn.start_byte) <= 32:
+                if (k := node_text(kn).strip().strip("'\"")) in keys:
+                    if vn is not None and (vn.end_byte - vn.start_byte) > 32:
+                        return True
+                    vt = node_text(vn).strip() if vn is not None else "null"
+                    return not (vt in {"null", "undefined"} or (k == "timeout" and vt == "0"))
     return False
 
 
@@ -242,12 +257,13 @@ def _ts_check_js_ts_quality(nodes: list[Any], file_path: str, state: _AnalysisSt
             cls_ends.append((n.end_byte, int(n.id)))
         elif nt == "assignment_expression":
             lt_n, rt_n = n.child_by_field_name("left"), n.child_by_field_name("right")
-            if lt_n is not None and rt_n is not None:
-                lt, rt = ntext(lt_n).strip(), ntext(rt_n).strip()
-                if lt == "axios.defaults.timeout" and rt not in {"0", "null", "undefined"}:
-                    has_ax_def = True
+            if lt_n is not None and rt_n is not None and (lt_n.end_byte - lt_n.start_byte) <= 64:
+                lt = ntext(lt_n).strip()
                 if "." in lt:
                     mut.add(lt.split(".", 1)[0])
+                if lt == "axios.defaults.timeout" and (rt_n.end_byte - rt_n.start_byte) <= 32:
+                    if ntext(rt_n).strip() not in {"0", "null", "undefined"}:
+                        has_ax_def = True
         elif nt in {"function_declaration", "method_definition"} and _ts_is_async(n):
             if (nm := n.child_by_field_name("name")) is not None:
                 if nt == "function_declaration":
@@ -256,7 +272,7 @@ def _ts_check_js_ts_quality(nodes: list[Any], file_path: str, state: _AnalysisSt
                     ameth[cls_ends[-1][1]].add(ntext(nm).strip())
         elif nt == "variable_declarator":
             nm, vn = n.child_by_field_name("name"), n.child_by_field_name("value")
-            if nm is not None and vn is not None:
+            if nm is not None and vn is not None and (nm.end_byte - nm.start_byte) <= 64:
                 vname, vu = ntext(nm).strip(), _ts_unwrap_expr(vn)
                 if vu.type == "object":
                     c_ok[vname] = _ts_obj_has_timeout(vu)
@@ -312,8 +328,8 @@ def _ts_check_js_ts_quality(nodes: list[Any], file_path: str, state: _AnalysisSt
 
     cls_ends.clear()
     fn_ends: list[tuple[int, Any]] = []
-    pending_then: list[tuple[int, int, Any | None, Any | None]] = []
-    active_then: list[tuple[int, int, Any | None, Any | None]] = []
+    pending_then: list[tuple[int, int, int, Any | None, Any | None]] = []
+    active_then: list[tuple[int, int, int, Any | None, Any | None]] = []
     outer_depths: dict[int, tuple[Any, int, Any | None]] = {}
 
     for n in nodes:
@@ -331,11 +347,11 @@ def _ts_check_js_ts_quality(nodes: list[Any], file_path: str, state: _AnalysisSt
 
         if nt in {"class_declaration", "class"}:
             cls_ends.append((n.end_byte, int(n.id)))
-            active_then.append((sb, n.end_byte, None, None))
+            active_then.append((sb, n.end_byte, 0, None, None))
         elif nt in ftypes:
             fn_ends.append((n.end_byte, n))
             if nt in {"function_declaration", "method_definition"}:
-                active_then.append((sb, n.end_byte, None, None))
+                active_then.append((sb, n.end_byte, 0, None, None))
         elif nt == "catch_clause":
             cb = next((c for c in n.named_children if c.type in {"statement_block", "block"}), None)
             has_e = cb is not None and any(c.type == "empty_statement" for c in cb.named_children)
@@ -352,7 +368,7 @@ def _ts_check_js_ts_quality(nodes: list[Any], file_path: str, state: _AnalysisSt
                 args = targs(n)
                 if len(args) <= 1 or not _cfg_ok(args[1]):
                     _ts_qfinding(state, file_path, n, "to", dotted, sym_arg=fn_node)
-            elif tail in _TS_AXIOS_M and (args := targs(n)):
+            elif (dotted == "axios" or tail in _TS_AXIOS_M) and (args := targs(n)):
                 is_r, recv = dotted == "axios", dotted.rsplit(".", 1)[0] if "." in dotted else ""
                 unb = (is_r or dotted.startswith("axios.")) and not has_ax_def
                 if unb or (recv in bad_c and recv not in ok_c):
@@ -366,18 +382,17 @@ def _ts_check_js_ts_quality(nodes: list[Any], file_path: str, state: _AnalysisSt
             elif tail == "then":
                 fn = n.child_by_field_name("function")
                 if fn is not None and fn.type == "member_expression":
-                    cur_d, cur_o, cur_ofn = 1, n, fn_node
-                    for item in reversed(active_then):
-                        if (o_it := item[2]) is None:
-                            break
-                        cur_d += 1
-                        cur_o, cur_ofn = o_it, item[3]
-                    if cur_d >= 3:
+                    if active_then and active_then[-1][2] > 0:
+                        _, _, pd, po, pofn = active_then[-1]
+                        cur_d, cur_o, cur_ofn = pd + 1, po, pofn
+                    else:
+                        cur_d, cur_o, cur_ofn = 1, n, fn_node
+                    if cur_d >= 3 and cur_o is not None:
                         p = outer_depths.get(cur_o.id)
                         if p is None or cur_d > p[1]:
                             outer_depths[cur_o.id] = (cur_o, cur_d, cur_ofn)
                     if (ca := n.child_by_field_name("arguments")) is not None:
-                        pending_then.append((ca.start_byte, ca.end_byte, cur_o, cur_ofn))
+                        pending_then.append((ca.start_byte, ca.end_byte, cur_d, cur_o, cur_ofn))
         elif nt == "expression_statement" and n.named_children:
             expr = _ts_unwrap_expr(n.named_children[0])
             op = expr.child_by_field_name("operator") if expr.type == "unary_expression" else None
@@ -586,9 +601,10 @@ def _analyze_ts_file(src: _SourceFile, state: _AnalysisState) -> None:
     tree = parser.parse(src.text.encode("utf-8", errors="replace"))
     root = tree.root_node
 
-    nodes = _ts_iter_walk(root) if walk_ts is _walk_ts else list(walk_ts(root))
-
     is_jsts = src.language in {"javascript", "typescript", "tsx"}
+    keep_types = func_types | (_TS_WALK_JSTS if is_jsts else _TS_WALK_OTHER)
+    nodes = _ts_iter_walk(root, keep_types) if walk_ts is _walk_ts else list(walk_ts(root))
+
     if is_jsts:
         for node in root.named_children:
             if node.type == "import_statement" and any(
