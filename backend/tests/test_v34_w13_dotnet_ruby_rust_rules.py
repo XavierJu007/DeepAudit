@@ -471,7 +471,9 @@ class SafeBillingController < ApplicationController
   skip_before_action :verify_authenticity_token, only: [:webhook], if: :verify_webhook_signature?
 
   def update
+    note = "Never call .permit! on untrusted params"
     current_user.update!(params.require(:user).permit(:display_name, :billing_email))
+    note
   end
 end
 """
@@ -722,6 +724,21 @@ def test_schema_aliases_and_test_path_skipping() -> None:
             "stress_eval_line.rb",
             "ruby",
             '"' + ("eval " * 13100),
+        ),
+        (
+            "stress_escaped_dq.rb",
+            "ruby",
+            r"\"" * 32000 + " # c",
+        ),
+        (
+            "stress_escaped_sq.rb",
+            "ruby",
+            r"\'" * 32000 + " # c",
+        ),
+        (
+            "stress_escaped_bt.rb",
+            "ruby",
+            r"\`" * 32000 + " # c",
         ),
         (
             "stress.rs",

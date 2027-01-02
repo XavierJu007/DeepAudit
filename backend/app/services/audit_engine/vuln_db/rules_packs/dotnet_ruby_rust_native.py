@@ -70,69 +70,39 @@ class _ScanCtx(NamedTuple):
 
     def emit(self, rule_id: str, line: int) -> None:
         s = _RULES[rule_id]
+        # fmt: off
         _emit(
-            self.out,
-            self.seen,
-            rule_id=rule_id,
-            title=s.title,
-            title_zh=s.title_zh,
-            description=s.description,
-            cwe_id=s.cwe_id,
-            severity=s.severity,
-            category=s.category,
-            language=self.language,
-            confidence=s.confidence,
-            file_path=self.file_path,
-            line=line,
-            orig_lines=self.orig_lines,
-            remediation=s.remediation,
+            self.out, self.seen, rule_id=rule_id, title=s.title, title_zh=s.title_zh,
+            description=s.description, cwe_id=s.cwe_id, severity=s.severity, category=s.category,
+            language=self.language, confidence=s.confidence, file_path=self.file_path,
+            line=line, orig_lines=self.orig_lines, remediation=s.remediation,
         )
+        # fmt: on
 
 
 # fmt: off
 _RULES: dict[str, _RuleSpec] = {
-    "v34-dotnet-unsafe-deserializer": _RuleSpec("C# unsafe legacy binary/SOAP deserializer", "C# 使用 BinaryFormatter/LosFormatter 等不安全反序列化器",
-        "BinaryFormatter/LosFormatter/NetDataContractSerializer/SoapFormatter allow RCE on untrusted input.", "CWE-502", "critical", "deserialization", "high", "Use System.Text.Json.JsonSerializer with explicit DTO types."),
-    "v34-dotnet-newtonsoft-typename-handling": _RuleSpec("Newtonsoft.Json unsafe TypeNameHandling configuration", "Newtonsoft.Json 启用不安全的 TypeNameHandling 配置",
-        "TypeNameHandling.All/Auto/Objects/Arrays permits arbitrary .NET gadget instantiation.", "CWE-502", "critical", "deserialization", "high", "Set TypeNameHandling = TypeNameHandling.None or use an allowlisting ISerializationBinder."),
-    "v34-dotnet-ef-raw-sqli": _RuleSpec("EF Core FromSqlRaw/ExecuteSqlRaw dynamic SQL interpolation", "EF Core FromSqlRaw/ExecuteSqlRaw 动态拼接存在 SQL 注入风险",
-        "FromSqlRaw/ExecuteSqlRaw receives interpolated or concatenated SQL instead of bound parameters.", "CWE-89", "critical", "sql_injection", "high", "Use FromSqlInterpolated/ExecuteSqlInterpolated or constant SQL with {0} parameters."),
-    "v34-dotnet-process-shell-exec": _RuleSpec("C# Process.Start invokes shell interpreter with dynamic arguments", "C# Process.Start 调用 cmd/sh 并拼接动态参数存在命令注入",
-        "Spawning cmd/sh/powershell with -c or /c and dynamic arguments enables OS command injection.", "CWE-78", "critical", "command_injection", "high", "Invoke binaries directly with UseShellExecute = false and ProcessStartInfo.ArgumentList."),
-    "v34-dotnet-xxe-xml-parser": _RuleSpec("C# XmlDocument/XmlTextReader vulnerable to XXE", "C# XmlDocument/XmlTextReader 未禁用外部实体解析 (XXE)",
-        "XML parser enables DTD/external entity resolution without DtdProcessing.Prohibit and XmlResolver = null.", "CWE-611", "high", "xxe", "high", "Set DtdProcessing = DtdProcessing.Prohibit and XmlResolver = null."),
-    "v34-dotnet-allow-anonymous-sensitive": _RuleSpec("ASP.NET [AllowAnonymous] exposed on sensitive admin endpoint", "ASP.NET 敏感管理端点误标 [AllowAnonymous]",
-        "A sensitive administrative or privileged controller action bypasses authentication via [AllowAnonymous].", "CWE-306", "high", "auth", "high", "Remove [AllowAnonymous] and enforce [Authorize(Roles = ...)] or a strict policy."),
-    "v34-dotnet-missing-antiforgery-token": _RuleSpec("ASP.NET MVC state-changing action missing [ValidateAntiForgeryToken]", "ASP.NET MVC 状态变更接口缺少 [ValidateAntiForgeryToken] 防护",
-        "State-changing MVC action ([HttpPost]/[HttpPut]/[HttpDelete]/[HttpPatch]) lacks antiforgery validation.", "CWE-352", "medium", "csrf", "medium", "Add [ValidateAntiForgeryToken] on the action or [AutoValidateAntiforgeryToken] on the controller."),
-    "v34-dotnet-razor-html-raw-xss": _RuleSpec("Razor @Html.Raw renders unencoded dynamic content (XSS)", "Razor @Html.Raw 渲染未编码动态内容存在 XSS 风险",
-        "Html.Raw disables Razor automatic HTML encoding on dynamic content.", "CWE-79", "high", "xss", "high", "Use default Razor encoding (@Model.Field) or sanitize/encode via HtmlEncoder."),
-    "v34-dotnet-ldap-injection": _RuleSpec("C# DirectorySearcher builds LDAP filter with dynamic input", "C# DirectorySearcher 动态拼接 LDAP 过滤器存在注入风险",
-        "DirectorySearcher.Filter interpolates or concatenates unescaped input into an LDAP search filter.", "CWE-90", "high", "ldap_injection", "high", "Encode values with Encoder.LdapFilterEncode or RFC 4515 escaping."),
-    "v34-ruby-unsafe-deserialization": _RuleSpec("Ruby unsafe Marshal.load or YAML.load deserialization", "Ruby 使用 Marshal.load/YAML.load 不安全反序列化",
-        "Marshal.load/restore and YAML.load/unsafe_load instantiate arbitrary Ruby objects and can cause RCE.", "CWE-502", "critical", "deserialization", "high", "Use JSON.parse or YAML.safe_load with permitted_classes."),
-    "v34-ruby-dynamic-code-exec": _RuleSpec("Ruby dynamic eval or reflection send with untrusted input", "Ruby eval/send 动态代码执行或方法分发注入",
-        "eval, instance_eval, class_eval, send, or public_send receives dynamic input without allowlisting.", "CWE-94", "critical", "code_injection", "high", "Avoid eval on untrusted input and restrict dynamic dispatch to a symbol allowlist."),
-    "v34-ruby-erb-ssti": _RuleSpec("Ruby ERB.new compiles dynamic template string (SSTI)", "Ruby ERB.new 渲染动态模板存在服务端模板注入 (SSTI)",
-        "Passing dynamic or untrusted strings to ERB.new(...).result allows arbitrary Ruby execution.", "CWE-1336", "critical", "ssti", "high", "Use static templates with bound variables or a sandboxed engine like Liquid."),
-    "v34-ruby-activerecord-sqli": _RuleSpec("Rails ActiveRecord SQL injection via interpolation or raw params", "Rails ActiveRecord 动态插值或直接传入参数存在 SQL 注入",
-        "ActiveRecord query method interpolates dynamic input or passes raw params directly into SQL clauses.", "CWE-89", "critical", "sql_injection", "high", "Use hash conditions, '?' placeholders, and allowlisted ORDER BY columns."),
-    "v34-ruby-rails-csrf-bypass": _RuleSpec("Rails controller skips verify_authenticity_token CSRF protection", "Rails 控制器跳过 verify_authenticity_token CSRF 防护",
-        "skip_before_action :verify_authenticity_token disables Rails built-in CSRF protection.", "CWE-352", "high", "csrf", "high", "Keep protect_from_forgery enabled or gate skipping strictly on verified HMAC/token auth."),
-    "v34-ruby-rails-mass-assignment": _RuleSpec("Rails params.permit! allows unrestricted mass assignment", "Rails params.permit! 允许无限制批量赋值 (Mass Assignment)",
-        "Calling .permit! permits every request parameter, allowing overwrite of privileged attributes.", "CWE-915", "high", "mass_assignment", "high", "Replace .permit! with explicit strong parameters like params.require(:user).permit(:name)."),
-    "v34-ruby-command-injection": _RuleSpec("Ruby shell command execution with dynamic input", "Ruby Kernel.open/IO.popen/反引号/system 存在命令注入风险",
-        "Dynamic input reaches a shell-invoking API (Kernel.open pipe, IO.popen, backticks, or system/exec).", "CWE-78", "critical", "command_injection", "high", "Use multi-arg array forms like system('bin', arg) or IO.popen(['bin', arg])."),
-    "v34-ruby-xss-raw-html-safe": _RuleSpec("Rails html_safe or raw() renders unescaped dynamic HTML (XSS)", "Rails html_safe 或 raw() 输出未转义动态内容存在 XSS 风险",
-        "Marking dynamic strings as html_safe or passing them to raw() bypasses Rails HTML escaping.", "CWE-79", "high", "xss", "high", "Use default ERB escaping (<%= val %>) or sanitize user HTML via sanitize()."),
-    "v34-rust-command-shell-injection": _RuleSpec("Rust Command spawns shell interpreter with dynamic command string", "Rust Command 调用 shell 执行动态命令存在注入风险",
-        "Command::new('sh'|'bash'|'/bin/sh') with '-c' and a dynamic command permits shell injection.", "CWE-78", "critical", "command_injection", "high", "Execute the target binary directly via Command::new(bin).arg(arg)."),
-    "v34-rust-sqlx-sqli": _RuleSpec("Rust sqlx::query constructed dynamically with format!", "Rust sqlx::query 使用 format! 动态拼接 SQL 存在注入风险",
-        "Passing format!(...) or concatenated SQL to sqlx::query bypasses parameterized query binding.", "CWE-89", "critical", "sql_injection", "high", "Use a static SQL literal with $1/? placeholders and .bind()."),
-    "v34-rust-unsafe-ffi-memory": _RuleSpec("Rust unchecked std::mem::transmute or slice::from_raw_parts in unsafe FFI", "Rust unsafe 块中缺少校验的 transmute 或 from_raw_parts 内存安全风险",
-        "std::mem::transmute or slice::from_raw_parts is invoked in unsafe code without invariant guards.", "CWE-119", "high", "memory_safety", "medium", "Check !ptr.is_null() / NonNull and bounds before from_raw_parts; avoid unchecked transmute."),
-    "v34-rust-reqwest-danger-certs": _RuleSpec("Rust reqwest disables TLS certificate validation", "Rust reqwest 配置 danger_accept_invalid_certs(true) 跳过证书校验",
-        "Setting danger_accept_invalid_certs(true) or danger_accept_invalid_hostnames(true) enables MITM.", "CWE-295", "high", "tls", "high", "Remove danger_accept_invalid_certs(true) and trust custom CAs via add_root_certificate()."),
+    "v34-dotnet-unsafe-deserializer": _RuleSpec("C# unsafe legacy binary/SOAP deserializer", "C# 使用 BinaryFormatter/LosFormatter 等不安全反序列化器", "BinaryFormatter/LosFormatter/NetDataContractSerializer/SoapFormatter allow RCE on untrusted input.", "CWE-502", "critical", "deserialization", "high", "Use System.Text.Json.JsonSerializer with explicit DTO types."),
+    "v34-dotnet-newtonsoft-typename-handling": _RuleSpec("Newtonsoft.Json unsafe TypeNameHandling configuration", "Newtonsoft.Json 启用不安全的 TypeNameHandling 配置", "TypeNameHandling.All/Auto/Objects/Arrays permits arbitrary .NET gadget instantiation.", "CWE-502", "critical", "deserialization", "high", "Set TypeNameHandling = TypeNameHandling.None or use an allowlisting ISerializationBinder."),
+    "v34-dotnet-ef-raw-sqli": _RuleSpec("EF Core FromSqlRaw/ExecuteSqlRaw dynamic SQL interpolation", "EF Core FromSqlRaw/ExecuteSqlRaw 动态拼接存在 SQL 注入风险", "FromSqlRaw/ExecuteSqlRaw receives interpolated or concatenated SQL instead of bound parameters.", "CWE-89", "critical", "sql_injection", "high", "Use FromSqlInterpolated/ExecuteSqlInterpolated or constant SQL with {0} parameters."),
+    "v34-dotnet-process-shell-exec": _RuleSpec("C# Process.Start invokes shell interpreter with dynamic arguments", "C# Process.Start 调用 cmd/sh 并拼接动态参数存在命令注入", "Spawning cmd/sh/powershell with -c or /c and dynamic arguments enables OS command injection.", "CWE-78", "critical", "command_injection", "high", "Invoke binaries directly with UseShellExecute = false and ProcessStartInfo.ArgumentList."),
+    "v34-dotnet-xxe-xml-parser": _RuleSpec("C# XmlDocument/XmlTextReader vulnerable to XXE", "C# XmlDocument/XmlTextReader 未禁用外部实体解析 (XXE)", "XML parser enables DTD/external entity resolution without DtdProcessing.Prohibit and XmlResolver = null.", "CWE-611", "high", "xxe", "high", "Set DtdProcessing = DtdProcessing.Prohibit and XmlResolver = null."),
+    "v34-dotnet-allow-anonymous-sensitive": _RuleSpec("ASP.NET [AllowAnonymous] exposed on sensitive admin endpoint", "ASP.NET 敏感管理端点误标 [AllowAnonymous]", "A sensitive administrative or privileged controller action bypasses authentication via [AllowAnonymous].", "CWE-306", "high", "auth", "high", "Remove [AllowAnonymous] and enforce [Authorize(Roles = ...)] or a strict policy."),
+    "v34-dotnet-missing-antiforgery-token": _RuleSpec("ASP.NET MVC state-changing action missing [ValidateAntiForgeryToken]", "ASP.NET MVC 状态变更接口缺少 [ValidateAntiForgeryToken] 防护", "State-changing MVC action ([HttpPost]/[HttpPut]/[HttpDelete]/[HttpPatch]) lacks antiforgery validation.", "CWE-352", "medium", "csrf", "medium", "Add [ValidateAntiForgeryToken] on the action or [AutoValidateAntiforgeryToken] on the controller."),
+    "v34-dotnet-razor-html-raw-xss": _RuleSpec("Razor @Html.Raw renders unencoded dynamic content (XSS)", "Razor @Html.Raw 渲染未编码动态内容存在 XSS 风险", "Html.Raw disables Razor automatic HTML encoding on dynamic content.", "CWE-79", "high", "xss", "high", "Use default Razor encoding (@Model.Field) or sanitize/encode via HtmlEncoder."),
+    "v34-dotnet-ldap-injection": _RuleSpec("C# DirectorySearcher builds LDAP filter with dynamic input", "C# DirectorySearcher 动态拼接 LDAP 过滤器存在注入风险", "DirectorySearcher.Filter interpolates or concatenates unescaped input into an LDAP search filter.", "CWE-90", "high", "ldap_injection", "high", "Encode values with Encoder.LdapFilterEncode or RFC 4515 escaping."),
+    "v34-ruby-unsafe-deserialization": _RuleSpec("Ruby unsafe Marshal.load or YAML.load deserialization", "Ruby 使用 Marshal.load/YAML.load 不安全反序列化", "Marshal.load/restore and YAML.load/unsafe_load instantiate arbitrary Ruby objects and can cause RCE.", "CWE-502", "critical", "deserialization", "high", "Use JSON.parse or YAML.safe_load with permitted_classes."),
+    "v34-ruby-dynamic-code-exec": _RuleSpec("Ruby dynamic eval or reflection send with untrusted input", "Ruby eval/send 动态代码执行或方法分发注入", "eval, instance_eval, class_eval, send, or public_send receives dynamic input without allowlisting.", "CWE-94", "critical", "code_injection", "high", "Avoid eval on untrusted input and restrict dynamic dispatch to a symbol allowlist."),
+    "v34-ruby-erb-ssti": _RuleSpec("Ruby ERB.new compiles dynamic template string (SSTI)", "Ruby ERB.new 渲染动态模板存在服务端模板注入 (SSTI)", "Passing dynamic or untrusted strings to ERB.new(...).result allows arbitrary Ruby execution.", "CWE-1336", "critical", "ssti", "high", "Use static templates with bound variables or a sandboxed engine like Liquid."),
+    "v34-ruby-activerecord-sqli": _RuleSpec("Rails ActiveRecord SQL injection via interpolation or raw params", "Rails ActiveRecord 动态插值或直接传入参数存在 SQL 注入", "ActiveRecord query method interpolates dynamic input or passes raw params directly into SQL clauses.", "CWE-89", "critical", "sql_injection", "high", "Use hash conditions, '?' placeholders, and allowlisted ORDER BY columns."),
+    "v34-ruby-rails-csrf-bypass": _RuleSpec("Rails controller skips verify_authenticity_token CSRF protection", "Rails 控制器跳过 verify_authenticity_token CSRF 防护", "skip_before_action :verify_authenticity_token disables Rails built-in CSRF protection.", "CWE-352", "high", "csrf", "high", "Keep protect_from_forgery enabled or gate skipping strictly on verified HMAC/token auth."),
+    "v34-ruby-rails-mass-assignment": _RuleSpec("Rails params.permit! allows unrestricted mass assignment", "Rails params.permit! 允许无限制批量赋值 (Mass Assignment)", "Calling .permit! permits every request parameter, allowing overwrite of privileged attributes.", "CWE-915", "high", "mass_assignment", "high", "Replace .permit! with explicit strong parameters like params.require(:user).permit(:name)."),
+    "v34-ruby-command-injection": _RuleSpec("Ruby shell command execution with dynamic input", "Ruby Kernel.open/IO.popen/反引号/system 存在命令注入风险", "Dynamic input reaches a shell-invoking API (Kernel.open pipe, IO.popen, backticks, or system/exec).", "CWE-78", "critical", "command_injection", "high", "Use multi-arg array forms like system('bin', arg) or IO.popen(['bin', arg])."),
+    "v34-ruby-xss-raw-html-safe": _RuleSpec("Rails html_safe or raw() renders unescaped dynamic HTML (XSS)", "Rails html_safe 或 raw() 输出未转义动态内容存在 XSS 风险", "Marking dynamic strings as html_safe or passing them to raw() bypasses Rails HTML escaping.", "CWE-79", "high", "xss", "high", "Use default ERB escaping (<%= val %>) or sanitize user HTML via sanitize()."),
+    "v34-rust-command-shell-injection": _RuleSpec("Rust Command spawns shell interpreter with dynamic command string", "Rust Command 调用 shell 执行动态命令存在注入风险", "Command::new('sh'|'bash'|'/bin/sh') with '-c' and a dynamic command permits shell injection.", "CWE-78", "critical", "command_injection", "high", "Execute the target binary directly via Command::new(bin).arg(arg)."),
+    "v34-rust-sqlx-sqli": _RuleSpec("Rust sqlx::query constructed dynamically with format!", "Rust sqlx::query 使用 format! 动态拼接 SQL 存在注入风险", "Passing format!(...) or concatenated SQL to sqlx::query bypasses parameterized query binding.", "CWE-89", "critical", "sql_injection", "high", "Use a static SQL literal with $1/? placeholders and .bind()."),
+    "v34-rust-unsafe-ffi-memory": _RuleSpec("Rust unchecked std::mem::transmute or slice::from_raw_parts in unsafe FFI", "Rust unsafe 块中缺少校验的 transmute 或 from_raw_parts 内存安全风险", "std::mem::transmute or slice::from_raw_parts is invoked in unsafe code without invariant guards.", "CWE-119", "high", "memory_safety", "medium", "Check !ptr.is_null() / NonNull and bounds before from_raw_parts; avoid unchecked transmute."),
+    "v34-rust-reqwest-danger-certs": _RuleSpec("Rust reqwest disables TLS certificate validation", "Rust reqwest 配置 danger_accept_invalid_certs(true) 跳过证书校验", "Setting danger_accept_invalid_certs(true) or danger_accept_invalid_hostnames(true) enables MITM.", "CWE-295", "high", "tls", "high", "Remove danger_accept_invalid_certs(true) and trust custom CAs via add_root_certificate()."),
 }
 
 # Compiled linear-time regex tables (ZERO nested quantifiers)
@@ -166,8 +136,7 @@ _CS_LDAP_CTOR_RE = re.compile(r"\bnew\s+DirectorySearcher\s*\(")
 _CS_LDAP_ASSIGN_RE = re.compile(r"(?:\.|\b)Filter\s*=\s*([^;\n}]{1,240})")
 _CS_LDAP_SAFE_RE = re.compile(r"\b(?:LdapFilterEncode|LdapDistinguishedNameEncode|AntiXssEncoder|EscapeLdap\w*|LdapEncode\w*|SanitizeLdap\w*)\b")
 
-_RB_STR_RE = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`""")
-_RB_COMMENT_RE = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|#[^\n]*""")
+_RB_TOK_RE = re.compile(r"""\\.|#\{|["'`#\n]""")
 _RB_STATIC_RE = re.compile(r"""^(?::[A-Za-z_]\w*[!?=]?|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")$""")
 _RB_DEF_RE = re.compile(r"\bdef\s+$")
 _RB_DEF_SYM_RE = re.compile(r"\bdef\s+$|:\s*$")
@@ -186,7 +155,6 @@ _RB_PERMIT_RE = re.compile(r"\.permit!(?!\w)")
 _RB_CMD_RE = re.compile(r"(?:(?:\bKernel\.open|\bIO\.popen|\bOpen3\.capture\w*|\bKernel\.(?:system|exec))|(?<![.\w:])(?:open|system|exec))\b")
 _RB_BACKTICK_RE = re.compile(r"`[^`\n]{1,240}`|%x\([^)\n]{1,240}\)|%x\{[^}\n]{1,240}\}|%x\[[^\]\n]{1,240}\]")
 _RB_HTML_SAFE_RE = re.compile(r"\.html_safe\b")
-_RB_END_STR_RE = re.compile(r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")$""")
 _RB_RAW_RE = re.compile(r"(?:(?<![.\w:])|\bhelpers\.)raw\s*\(")
 _RB_XSS_SAFE_RE = re.compile(r"\b(?:sanitize|strip_tags|html_escape|escapeHTML|ERB::Util\.h|CGI\.escapeHTML|Loofah)\b|\bh\s*\(")
 
@@ -224,17 +192,20 @@ def _bounded_parens(text: str, open_idx: int) -> str:
     return _extract_balanced_parens(text[open_idx:end], 0)[0]
 
 
-def _blank_extra_comments(text: str, lang: str) -> str:
-    if lang == "csharp" and "@*" in text:
-        buf, pos = list(text), text.find("@*")
-        while pos != -1:
-            end = text.find("*@", pos + 2)
-            stop = len(text) if end == -1 else end + 2
-            buf[pos:stop] = [ch if ch == "\n" else " " for ch in buf[pos:stop]]
-            pos = text.find("@*", stop)
-        return "".join(buf)
-    if lang != "ruby":
+def _blank_razor_comments(text: str) -> str:
+    if "@*" not in text:
         return text
+    buf, pos = list(text), text.find("@*")
+    while pos != -1:
+        end = text.find("*@", pos + 2)
+        stop = len(text) if end == -1 else end + 2
+        buf[pos:stop] = [ch if ch == "\n" else " " for ch in buf[pos:stop]]
+        pos = text.find("@*", stop)
+    return "".join(buf)
+
+
+def _scan_ruby_lex(text: str) -> tuple[str, list[int], list[int]]:
+    """Single-pass O(N) Ruby comment blanker and static string span collector."""
     res = text
     if "\n=begin" in res or res.startswith("=begin"):
         out_lines, in_doc = [], False
@@ -245,11 +216,36 @@ def _blank_extra_comments(text: str, lang: str) -> str:
             if in_doc and (s == "=end" or s.startswith(("=end ", "=end\t"))):
                 in_doc = False
         res = "".join(out_lines)
-    if "#" not in res:
-        return res
-    return _RB_COMMENT_RE.sub(
-        lambda m: " " * len(m.group(0)) if m.group(0).startswith("#") else m.group(0), res
-    )
+    quote, s_start, has_interp, c_start = "", 0, False, -1
+    comments: list[tuple[int, int]] = []
+    str_s: list[int] = []
+    str_e: list[int] = []
+    for m in _RB_TOK_RE.finditer(res):
+        tok = m.group(0)
+        if c_start != -1:
+            if tok == "\n":
+                comments.append((c_start, m.start()))
+                c_start = -1
+        elif quote:
+            if tok == "#{" and quote != "'":
+                has_interp = True
+            elif tok == quote:
+                if not has_interp:
+                    str_s.append(s_start)
+                    str_e.append(m.end())
+                quote = ""
+        elif tok[0] == "#":
+            c_start = m.start()
+        elif tok in {"'", '"', "`"}:
+            quote, s_start, has_interp = tok, m.start(), False
+    if c_start != -1:
+        comments.append((c_start, len(res)))
+    if comments:
+        buf = list(res)
+        for cs, ce in comments:
+            buf[cs:ce] = [" "] * (ce - cs)
+        res = "".join(buf)
+    return res, str_s, str_e
 
 
 def _is_ruby_static(expr: str) -> bool:
@@ -434,14 +430,9 @@ def _in_span(starts: list[int], ends: list[int], pos: int) -> bool:
     return idx >= 0 and pos < ends[idx]
 
 
-def _scan_ruby(ctx: _ScanCtx) -> None:
+def _scan_ruby(ctx: _ScanCtx, str_s: list[int], str_e: list[int]) -> None:
     clean = ctx.clean
-    spans = [
-        (sm.start(), sm.end())
-        for sm in _RB_STR_RE.finditer(clean)
-        if not (sm.group(0).startswith(('"', "`")) and "#{" in sm.group(0))
-    ]
-    str_s, str_e = [s for s, _ in spans], [e for _, e in spans]
+    end_to_start = dict(zip(str_e, str_s, strict=True))
 
     def _skip(ln: int, cwe: str, pos: int) -> bool:
         return ctx.seen_cwe(ln, cwe) or _in_span(str_s, str_e, pos)
@@ -496,11 +487,15 @@ def _scan_ruby(ctx: _ScanCtx) -> None:
 
     for m in _RB_SKIP_CSRF_RE.finditer(clean):
         ln = ctx.line_at(m.start())
-        if not _RB_CSRF_GATE_RE.search(ctx.clean_lines[ln - 1]):
+        if not _skip(ln, "CWE-352", m.start()) and not _RB_CSRF_GATE_RE.search(
+            ctx.clean_lines[ln - 1]
+        ):
             ctx.emit("v34-ruby-rails-csrf-bypass", ln)
 
     for m in _RB_PERMIT_RE.finditer(clean):
-        ctx.emit("v34-ruby-rails-mass-assignment", ctx.line_at(m.start()))
+        ln = ctx.line_at(m.start())
+        if not _skip(ln, "CWE-915", m.start()):
+            ctx.emit("v34-ruby-rails-mass-assignment", ln)
 
     for m in _RB_CMD_RE.finditer(clean):
         ln, line_txt, col_s, col_e = ctx.match_line(m)
@@ -537,13 +532,14 @@ def _scan_ruby(ctx: _ScanCtx) -> None:
 
     for m in _RB_HTML_SAFE_RE.finditer(clean):
         ln, line_txt, col_s, _ = ctx.match_line(m)
-        if ctx.seen_cwe(ln, "CWE-79"):
+        if _skip(ln, "CWE-79", m.start()):
             continue
         prefix = line_txt[max(0, col_s - _MAX_CALL_SCAN) : col_s].rstrip()
-        lit = _RB_END_STR_RE.search(prefix)
-        is_lit = (
-            lit and "#{" not in lit.group(0) and not prefix[: lit.start()].rstrip().endswith("+")
-        )
+        end_pos = ctx.line_starts[ln - 1] + len(line_txt[:col_s].rstrip())
+        s_start = end_to_start.get(end_pos)
+        is_lit = s_start is not None and not clean[
+            max(ctx.line_starts[ln - 1], s_start - 24) : s_start
+        ].rstrip().endswith("+")
         if not _RB_XSS_SAFE_RE.search(prefix) and not is_lit:
             ctx.emit("v34-ruby-xss-raw-html-safe", ln)
 
@@ -598,16 +594,15 @@ def _scan_rust(ctx: _ScanCtx) -> None:
             ctx.emit("v34-rust-sqlx-sqli", ln)
 
     if "transmute" in clean or "from_raw_parts" in clean:
-        for tm in _RS_TRANSMUTE_RE.finditer(clean):
-            ln = ctx.line_at(tm.start())
-            pre_ctx = ctx.pre(ln, 12)
-            if _RS_UNSAFE_KW_RE.search(pre_ctx) and not _RS_SIZE_GUARD_RE.search(pre_ctx):
-                ctx.emit("v34-rust-unsafe-ffi-memory", ln)
-        for fm in _RS_RAW_PARTS_RE.finditer(clean):
-            ln = ctx.line_at(fm.start())
-            pre_ctx = ctx.pre(ln, 12)
-            if _RS_UNSAFE_KW_RE.search(pre_ctx) and not _RS_PTR_GUARD_RE.search(pre_ctx):
-                ctx.emit("v34-rust-unsafe-ffi-memory", ln)
+        for pat, guard in (
+            (_RS_TRANSMUTE_RE, _RS_SIZE_GUARD_RE),
+            (_RS_RAW_PARTS_RE, _RS_PTR_GUARD_RE),
+        ):
+            for fm in pat.finditer(clean):
+                ln = ctx.line_at(fm.start())
+                pre_ctx = ctx.pre(ln, 12)
+                if _RS_UNSAFE_KW_RE.search(pre_ctx) and not guard.search(pre_ctx):
+                    ctx.emit("v34-rust-unsafe-ffi-memory", ln)
 
     for m in _RS_CERTS_RE.finditer(clean):
         ctx.emit("v34-rust-reqwest-danger-certs", ctx.line_at(m.start()))
@@ -627,9 +622,13 @@ def scan_dotnet_ruby_rust_rules(
     if not norm_lang:
         return []
 
-    clean = _blank_extra_comments(
-        blanked if blanked else _blank_comments(source, norm_lang), norm_lang
-    )
+    base_clean = blanked if blanked else _blank_comments(source, norm_lang)
+    str_s: list[int] = []
+    str_e: list[int] = []
+    if norm_lang == "ruby":
+        clean, str_s, str_e = _scan_ruby_lex(base_clean)
+    else:
+        clean = _blank_razor_comments(base_clean) if norm_lang == "csharp" else base_clean
     ctx = _ScanCtx(
         rel_posix,
         clean,
@@ -640,5 +639,8 @@ def scan_dotnet_ruby_rust_rules(
         [],
         set(),
     )
-    {"csharp": _scan_dotnet, "ruby": _scan_ruby, "rust": _scan_rust}[norm_lang](ctx)
+    if norm_lang == "ruby":
+        _scan_ruby(ctx, str_s, str_e)
+    else:
+        (_scan_dotnet if norm_lang == "csharp" else _scan_rust)(ctx)
     return ctx.out
