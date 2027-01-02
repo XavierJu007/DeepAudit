@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from typing import Any
 
 from . import (
@@ -840,3 +841,1673 @@ def _scan_mass_assignment(
                     "before creating or updating records."
                 ),
             )
+    _scan_auth_and_logic_expanded(file_path, clean, clean_lines, orig_lines, lang, out, seen)
+
+
+# ---------------------------------------------------------------------------
+# Wave 13 Expanded Authentication & Business-Logic Rules (v34-auth-* / v34-logic-*)
+# ---------------------------------------------------------------------------
+
+_JS_ARROW_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s+)?\("
+)
+
+_ROUTE_HANDLER_RE = re.compile(
+    r"""^\s*(?:app|router)\.(?:post|put|patch|delete|get)\s*\(\s*["']([^"']+)["']"""
+)
+
+_JWT_LOWERCASE_FALSE_RE = re.compile(
+    r"""(?:["']verify_signature["']|\bverify_signature)\s*[:=]\s*false\b"""
+)
+_JWT_DECODE_GENERIC_RE = re.compile(r"\b(jwt|JWT)\.decode\s*\(")
+_JWT_PY_DECODE_RE = re.compile(r"\bjwt\.decode\s*\(")
+_JWT_JS_VERIFY_RE = re.compile(r"\bjwt\.verify\s*\(")
+_JWT_UNVERIFIED_CLAIMS_RE = re.compile(r"\b(?:jwt\.)?get_unverified_claims\s*\(")
+
+_CONST_TIME_SAFE_RE = re.compile(
+    r"\b(?:compare_digest|timingSafeEqual|MessageDigest\.isEqual|hmac\.Equal|"
+    r"ConstantTimeCompare|hash_equals|secure_compare|fixedTimeEquals)\b"
+)
+_CMP_OP_RE = re.compile(r"(?<![=!<>])(===|!==|==|!=)(?!=)")
+_EQUALS_CALL_RE = re.compile(r"\b([A-Za-z_][\w.]{0,60})\.equals(?:IgnoreCase)?\s*\(")
+_SIMPLE_LHS_RE = re.compile(r"\b([A-Za-z_][\w.]{0,64})\s*$")
+_SIMPLE_RHS_RE = re.compile(
+    r"""^\s*([A-Za-z_][\w.]{0,64}|"[^"\n\\]{0,80}"|'[^'\n\\]{0,80}')(?=\s|$|[;,?:)\]}])"""
+)
+
+_TIMING_STRONG_IDENT_RE = re.compile(
+    r"\b(?:[a-z0-9_]{0,40}_)?(?:[Hh][Mm][Aa][Cc]|[Ss]ignature|"
+    r"[Hh]mac_?[Dd]igest|[Ee]xpected_?[Dd]igest|[Cc]omputed_?[Dd]igest|"
+    r"[Aa]pi_?[Kk]ey|[Ss]ecret|[Aa]uth_?[Tt]oken|[Rr]eset_?[Tt]oken|"
+    r"[Cc]srf_?[Tt]oken|[Vv]erify_?[Tt]oken|[Ss]ession_?[Tt]oken|[Bb]earer_?[Tt]oken|"
+    r"[Ww]ebhook_?[Ss]ecret|[Aa]ccess_?[Tt]oken|[Rr]efresh_?[Tt]oken|"
+    r"[Oo]tp_?[Cc]ode|[Vv]erify_?[Cc]ode|[Pp]asscode|[Ee]xpected_?[Ss]ig|"
+    r"[Ee]xpected_?[Mm]ac|[Cc]omputed_?[Hh]mac|[Cc]omputed_?[Ss]ig|"
+    r"[Ss]tored_?[Kk]ey|[Ss]tored_?[Tt]oken|[Cc]lient_?[Ss]ecret|sig)"
+    r"(?:_[A-Za-z0-9_]{1,40}|[A-Z][A-Za-z0-9_]{0,40})?\b"
+)
+_TIMING_SOFT_TOKEN_RE = re.compile(r"\b(?:token|sig|secret|digest|mac|hmac|api_?key|otp)\b", re.I)
+_TIMING_PEER_RE = re.compile(
+    r"\b(?:expected|stored|computed|actual|provided|received|valid|saved|header|"
+    r"user|session|db|token|sig|secret|digest|mac|hmac|key)\w*\b",
+    re.IGNORECASE,
+)
+_TIMING_NON_SECRET_RE = re.compile(
+    r"\b(?:token_?type|token_?version|key_?id|kid|key_?name|token_?id|public_?key|"
+    r"status|role|alg|algorithm|scheme|grant_?type|mode|kind|"
+    r"progress_?sig|last_progress_signature)\b"
+    r"|(?:_length|_len|_size|_count|_status|_used|_type|_version|_mode|_kind|_name|_id|"
+    r"\.type|\.length|\.status|\.id)\b"
+    r"|\.get\s*\(\s*[\"'](?:file_path|path|line|type|name|status|rule_id|cwe_id)[\"']\s*\)",
+    re.IGNORECASE,
+)
+_NON_SECRET_EXPR_PREFIX_RE = re.compile(
+    r"^(?:len\s*\(|typeof\s+|type\s*\(|isinstance\s*\(|redact_)|\.(?:length|size|count)\b"
+)
+_LITERAL_ONLY_RE = re.compile(
+    r"""^(?:["'][^"']*["']|`[^`]*`|\d+(?:\.\d+)?|true|false|null|none|nil|undefined)$""",
+    re.IGNORECASE,
+)
+
+_BACKDOOR_IDENT_RE = re.compile(
+    r"\b(?:[A-Za-z0-9_]{0,40}(?:token|api[_-]?key|secret|password|passwd|passphrase|backdoor|bypass|"
+    r"magic[_-]?key|master[_-]?key|admin[_-]?key|admin[_-]?token|auth[_-]?key|"
+    r"debug[_-]?key)[A-Za-z0-9_]{0,40}|x[_-]api[_-]key)\b",
+    re.IGNORECASE,
+)
+_BACKDOOR_SAFE_VALUES: frozenset[str] = frozenset(
+    {
+        "",
+        "bearer",
+        "basic",
+        "none",
+        "null",
+        "undefined",
+        "true",
+        "false",
+        "oauth2",
+        "jwt",
+        "hmac",
+        "sha256",
+        "hs256",
+        "rs256",
+        "es256",
+        "dev",
+        "test",
+        "prod",
+        "production",
+        "development",
+        "/dev/null",
+        "<redacted>",
+        "redacted",
+        "placeholder",
+        "your-api-key-here",
+        "changeme",
+        "unknown",
+        "unset",
+        "string",
+        "number",
+        "boolean",
+        "object",
+        "function",
+        "symbol",
+        "bigint",
+        "heading",
+        "paragraph",
+    }
+)
+
+_PRIV_ASSIGN_RE = re.compile(
+    r"""
+    \b(?:is_admin|isAdmin|is_superuser|isSuperuser|is_staff|isStaff|
+       bypass_auth|bypassAuth|skip_auth|skipAuth)\b
+    \s*=\s*(?=\S)
+    [^;\n]{0,120}
+    \b(?:request\.(?:args|GET|POST|form|json|data|headers|cookies|params)|
+       req\.(?:query|body|headers|cookies|params)|ctx\.query|params\[|
+       c\.(?:Query|GetHeader)|\$_(?:GET|POST|REQUEST|COOKIE))
+    """,
+    re.VERBOSE,
+)
+_PRIV_COND_REQ_RE = re.compile(
+    r"""
+    \b(?:if|elif)\b(?:\s*\(|\s+)(?=\S)[^;\n=]{0,80}
+    \b(?:request\.(?:args|GET|POST|form|json|data|headers|cookies|params)|
+       req\.(?:query|body|headers|cookies|params)|ctx\.query|params\[|
+       c\.(?:Query|GetHeader)|\$_(?:GET|POST|REQUEST|COOKIE))
+    [^;\n=]{0,80}
+    \b(?:admin|superuser|staff|bypass|debug|override|role)\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_PRIV_GRANT_RE = re.compile(
+    r"""
+    \b(?:is_admin|isAdmin|is_superuser|isSuperuser|is_staff|isStaff|
+       bypass_auth|bypassAuth|skip_auth|skipAuth)\s*=\s*(?:True|true)\b
+    | \b(?:user\.)?role\s*=\s*["']admin["']
+    | \breturn\s+(?:True|true)\b
+    """,
+    re.VERBOSE,
+)
+
+_RESET_CTX_RE = re.compile(
+    r"\b(?:reset|forgot|verify|verification|invite|magic|recovery|confirmation|otp)\b",
+    re.IGNORECASE,
+)
+_RESET_LHS_TARGET_RE = re.compile(
+    r"\b[A-Za-z0-9_]{0,40}(?:token|otp|code|nonce|link)[A-Za-z0-9_]{0,40}\b",
+    re.IGNORECASE,
+)
+_RESET_TOKEN_STRICT_RE = re.compile(
+    r"\b(?:reset_?token|password_?reset|forgot_?password|recovery_?token|"
+    r"verification_?token|verify_?token|invite_?token|magic_?link|confirmation_?token)\b",
+    re.IGNORECASE,
+)
+_CSPRNG_RE = re.compile(
+    r"\b(?:secrets\.|os\.urandom|crypto\.randomBytes|crypto\.randomUUID|"
+    r"crypto\.getRandomValues|SecureRandom|random_bytes|random_int|uuid4|crypto/rand)\b"
+)
+_WEAK_HASH_CALL_RE = re.compile(
+    r"""
+    \b(?:hashlib\.(?:md5|sha1)|crypto\.createHash\s*\(\s*["'](?:md5|sha1)["']|
+       MessageDigest\.getInstance\s*\(\s*["'](?:MD5|SHA-?1)["']|(?:md5|sha1))\s*\(
+    """,
+    re.VERBOSE,
+)
+_SHA256_CALL_RE = re.compile(
+    r"""\b(?:hashlib\.sha256|crypto\.createHash\s*\(\s*["']sha256["'])\s*\("""
+)
+_PREDICTABLE_INPUT_RE = re.compile(
+    r"\b(?:email|username|user_?id|userId|time\.time|Date\.now|timestamp|microtime|"
+    r"currentTimeMillis)\b",
+    re.IGNORECASE,
+)
+_PREDICTABLE_UUID_TS_RE = re.compile(
+    r"\b(?:uuid\.uuid(?:1|3|5)|time\.time|Date\.now|System\.currentTimeMillis|"
+    r"time\.Now\s*\(\s*\)\s*\.Unix)\s*\("
+)
+_EXPIRY_VAR_ASSIGN_RE = re.compile(
+    r"\b(?:expires?_?at|expiresAt|expiry|expiration|ttl|exp|created_?at|issued_?at|now)\s*="
+)
+_TOKEN_HASH_LHS_RE = re.compile(
+    r"\b(?:token_?hash|hashed_?token|hash_?token|key_?hash|digest|pw_?hash|password_?hash)\s*="
+)
+
+_RESET_FUNC_NAME_RE = re.compile(
+    r"(?:reset_?password|forgot_?password|request_?(?:password_)?reset|create_?reset_?token|"
+    r"generate_?reset|send_?reset|verify_?reset|confirm_?reset|complete_?reset|password_?reset|"
+    r"resetPassword|forgotPassword|requestPasswordReset|confirmPasswordReset)",
+    re.IGNORECASE,
+)
+_RESET_CONFIRM_NAME_RE = re.compile(
+    r"(?:confirm_?(?:password_)?reset|complete_?(?:password_)?reset|reset_?password|"
+    r"confirmPasswordReset|resetPassword)",
+    re.IGNORECASE,
+)
+_RESET_EXPIRY_GUARD_RE = re.compile(
+    r"(?:expires?_?at|expiresAt|expiry|expiration|expire_?at|valid_?until|validUntil|"
+    r"timedelta|Duration|setex)|\b(?:ttl|max_?age|maxAge)\b|"
+    r"\.expire\s*\(|\bEX\s*=|\bexp\s*[:=]|\b(?:created_?at|issued_?at)\s*[+\-<>]",
+    re.IGNORECASE,
+)
+_PASSWORD_UPDATE_RE = re.compile(
+    r"""
+    \b(?:hashed_?password|password_?hash|user\.password|account\.password)\s*=
+    | \.(?:set_password|setPassword)\s*\(
+    | \bUPDATE\s+\w+\s+SET\b[^;\n]{0,200}\bpassword\b
+    | \bdata\s*:\s*\{[^;\n]{0,200}\b(?:password|passwordHash|hashedPassword)\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_RESET_INVALIDATION_RE = re.compile(
+    r"""
+    \b(?:reset_?token|password_?reset_?token|recovery_?token|resetToken)\s*=\s*
+      (?:None|null|nil|undefined|["']["'])
+    | \.(?:delete|deleteOne|deleteMany|deleteById|destroy|remove|pop|del)\s*\(
+    | \bDELETE\s+FROM\b
+    | \b(?:used|consumed|revoked|invalidated)\s*[:=]\s*(?:True|true|1)\b
+    | \b(?:used_at|usedAt)\s*[:=]
+    | \b(?:invalidate|revoke)_?\w*\s*\(
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+_LOGIN_NAME_RE = re.compile(
+    r"(?:^|/)(?:login|signin|sign_in|handle_login|post_login|do_login|login_user|"
+    r"authenticate_user|user_login|loginHandler|signIn|handleLogin|postLogin)$",
+    re.IGNORECASE,
+)
+_LOGIN_EXCLUDE_RE = re.compile(
+    r"(?:logout|signout|log_out|register|signup|forgot|reset|refresh|status)",
+    re.IGNORECASE,
+)
+_SESSION_IDENTITY_WRITE_RE = re.compile(
+    r"""
+    \b(?:request\.)?session\s*\[\s*["'](?:user|user_id|uid|username|email|auth|
+       logged_in|account_id|role)["']\s*\]\s*=
+    | \breq\.session\.(?:user|userId|uid|username|email|auth|loggedIn|accountId|role)\s*=
+    | \bsession\.setAttribute\s*\(\s*["'](?:user|userId|username|principal|auth|role)["']
+    | \$_SESSION\s*\[\s*["'](?:user|user_id|uid|username|auth|logged_in)["']\s*\]\s*=
+    | \bsession\.(?:Set|Put)\s*\(\s*["'](?:user|user_id|uid|auth)["']
+    | \bsession\s*\[\s*:(?:user_id|user|current_user)\s*\]\s*=
+    """,
+    re.VERBOSE,
+)
+_SESSION_REGEN_RE = re.compile(
+    r"""
+    \b(?:regenerate|regenerate_id|session_regenerate_id|cycle_key|changeSessionId|
+       reset_session|RenewToken|renew_token|rotate_session|SignInAsync|auth_login)\b
+    | \bsession\.(?:invalidate|clear)\s*\(
+    | \bgetSession\s*\(\s*true\s*\)
+    | \bdjango\.contrib\.auth\.login\s*\(
+    """,
+    re.VERBOSE,
+)
+
+_API_MUTATION_CTX_RE = re.compile(
+    r"""
+    @(?:app|router)\.(?:put|patch|delete)\s*\(
+    | \b(?:app|router)\.(?:put|patch|delete)\s*\(
+    | @(?:Put|Patch|Delete)Mapping\b
+    | @MutationMapping\b
+    | @strawberry\.mutation\b
+    | \bMutation\s*:\s*\{
+    | \[Http(?:Put|Patch|Delete)\b
+    | \b(?:current_user|req\.user|ctx\.user|get_current_user|auth_user)\b
+    """,
+    re.VERBOSE,
+)
+_OWNERSHIP_FILTER_RE = re.compile(
+    r"\b(?:user_id|userId|owner_id|ownerId|author_id|authorId|created_by|createdBy|"
+    r"account_id|accountId|member_id|memberId|tenant_id|tenantId|org_id|orgId|"
+    r"workspace_id|workspaceId)\b"
+)
+_OWNERSHIP_GUARD_WINDOW_RE = re.compile(
+    r"""
+    \.\s*(?:user_id|userId|owner_id|ownerId|author_id|authorId|created_by|createdBy)\s*
+      (?:!=|!==|==|===|\.equals\s*\()
+    | \b(?:require_owner|check_owner|verify_ownership|assert_owner|authorize_owner|
+         is_owner|require_admin|is_admin|is_superuser)\b
+    | hasRole\s*\(\s*["']ADMIN["']
+    """,
+    re.VERBOSE,
+)
+_RAW_SQL_MUTATE_ID_RE = re.compile(
+    r"""\b(?:UPDATE\s+[`"'\[]*([A-Za-z_]\w*)[`"'\]]*\s+SET|DELETE\s+FROM\s+[`"'\[]*([A-Za-z_]\w*)[`"'\]]*)\s+[^;\n]{0,240}?\bWHERE\b(?P<where>[^;\n]{1,240})""",
+    re.IGNORECASE,
+)
+
+_COMMERCE_FUNC_CTX_RE = re.compile(
+    r"\b(?:checkout|cart|order|purchase|buy|billing|invoice|payment|refund|transfer|"
+    r"withdraw|deposit|debit|credit|line_item|add_item|calculate_total|create_order|"
+    r"createOrder|place_order|placeOrder)\b",
+    re.IGNORECASE,
+)
+_QTY_MULT_RE = re.compile(
+    r"""
+    \b(?:price|unit_?price|unitPrice|rate|cost|fee)\b\s*\*\s*(?:[A-Za-z_]\w*\.)?(?:qty|quantity|units|item_count)\b
+    | \b(?:qty|quantity|units|item_count)\b\s*\*\s*(?:[A-Za-z_]\w*\.)?(?:price|unit_?price|unitPrice|rate|cost|fee)\b
+    | \b(?:balance|credits|wallet|funds)\s*-=\s*(?:[A-Za-z_]\w*\.)?(?:amount|qty|quantity)\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_QTY_POSITIVE_GUARD_RE = re.compile(
+    r"""
+    \b(?:qty|quantity|units|item_count|amount)\b[^;\n]{0,40}(?:<=?\s*0|<\s*1|>=?\s*1|>\s*0)
+    | (?:0\s*>=?\s*|1\s*<=?\s*)\b(?:qty|quantity|units|item_count|amount)\b
+    | \b(?:PositiveInt|MinValueValidator\s*\(\s*1|@Min\s*\(\s*1|@Positive)\b
+    | \bField\s*\([^)\n]*(?:\bgt\s*=\s*0|\bge\s*=\s*1)
+    | \.(?:positive|min)\s*\(\s*1?\s*\)
+    | \b(?:Math\.max|max)\s*\(\s*1\s*,
+    """,
+    re.VERBOSE,
+)
+
+_BILLING_PRICE_FUNC_RE = re.compile(
+    r"\b(?:checkout|payment|charge|create_order|createOrder|place_order|placeOrder|"
+    r"billing|invoice|stripe|pay_order|process_payment|subscribe)\b",
+    re.IGNORECASE,
+)
+_CLIENT_PRICE_READ_RE = re.compile(
+    r"""
+    \b(?:req\.(?:body|query)|request\.(?:json|data|form|args|POST|GET)|payload|body|params)\b
+    [^;\n]{0,60}
+    \b(?:price|unit_?price|unitPrice|total|total_?amount|totalAmount|subtotal|discount|amount)\b
+    | \b(?:const|let|var)\s*\{[^}\n]{0,80}\b(?:price|unitPrice|total|totalAmount|amount|discount)\b[^}\n]{0,80}\}\s*=\s*(?:req\.body|body|payload)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_PRICE_SINK_RE = re.compile(
+    r"""
+    \b(?:total|amount|charge_amount|final_total|subtotal)\s*=
+    | \b(?:PaymentIntent|paymentIntents|Charge)\.create\s*\(
+    | \bOrder(?:\.objects)?\.create\s*\(
+    | \b(?:charge|createPayment|processPayment)\s*\(
+    """,
+    re.VERBOSE,
+)
+_SERVER_PRICE_LOOKUP_RE = re.compile(
+    r"\b(?:Product\.(?:objects|findById|findUnique|findOne)|Plan\.(?:objects|findById)|"
+    r"prisma\.(?:product|plan)|get_product|fetch_price|PRICE_MAP|PRICING|"
+    r"product\.price|plan\.price|plan\.amount|sku\.price)\b"
+)
+
+_SPOOFABLE_IP_HEADER_RE = re.compile(
+    r"""["'](?:X-Forwarded-For|x-forwarded-for|HTTP_X_FORWARDED_FOR|X-Real-IP|x-real-ip|"""
+    r"""HTTP_X_REAL_IP|X-Client-IP|x-client-ip|True-Client-IP|true-client-ip|"""
+    r"""CF-Connecting-IP|cf-connecting-ip)["']"""
+)
+_IP_SECURITY_CTX_RE = re.compile(
+    r"\b(?:rate_?limit|ratelimit|limiter|throttle|allowlist|whitelist|allowed_?ips?|"
+    r"trusted_?ips?|blocked_?ips?|blacklist|ban|block|brute|attempt|quota|incr|"
+    r"admin|internal|is_internal|ip_address|ip_network|in_cidr|auth|login)\b"
+    r"|\b(?:==|===|\.includes|\.has)\b",
+    re.IGNORECASE,
+)
+_IP_TRUSTED_PROXY_RE = re.compile(
+    r"\b(?:TRUSTED_PROXIES|trusted_proxies|trustedProxies|PROXY_ALLOWLIST|ProxyFix|"
+    r"ForwardedHeadersOptions|KnownProxies|is_trusted_proxy|isTrustedProxy)\b"
+    r"|\bremote_addr\s+in\b|\bremoteAddress\s+in\b|\btrust\s+proxy\b",
+    re.IGNORECASE,
+)
+
+_COOKIE_SETTING_BAD_RE = re.compile(
+    r"\b(?:SESSION_COOKIE_HTTPONLY|SESSION_COOKIE_SECURE|REMEMBER_COOKIE_HTTPONLY|"
+    r"REMEMBER_COOKIE_SECURE)\s*=\s*False\b"
+    r"|\bSESSION_COOKIE_SAMESITE\s*=\s*None\b"
+)
+_COOKIE_CALL_RE = re.compile(
+    r"\b(?:set_cookie|res\.cookie|cookies\.set|setcookie|http\.SetCookie|"
+    r"ResponseCookie\.from|new\s+Cookie)\s*\("
+)
+_AUTH_COOKIE_NAME_RE = re.compile(
+    r"(?:session|sess|sid|auth|jwt|access_?token|refresh_?token|id_?token|remember_?me)",
+    re.IGNORECASE,
+)
+_NON_AUTH_COOKIE_NAME_RE = re.compile(
+    r"(?:csrf|xsrf|theme|lang|locale|consent|pref)",
+    re.IGNORECASE,
+)
+
+
+def _split_camel_snake(text: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).replace("_", " ")
+
+
+def _iter_function_windows(
+    clean_lines: list[str],
+    lang: str,
+) -> list[tuple[str, int, int, str]]:
+    """Return bounded (name, start_lineno_1based, end_idx_0based, body) for functions/handlers."""
+    windows: list[tuple[str, int, int, str]] = []
+    n = len(clean_lines)
+    is_python = lang == "python"
+
+    for idx, line_txt in enumerate(clean_lines):
+        lineno = idx + 1
+        func_name = ""
+        decl_m = _sr_attr("_FUNC_DECL_RE", _FUNC_DECL_RE).match(line_txt)
+        if decl_m:
+            func_name = decl_m.group(1) or decl_m.group(2) or ""
+        else:
+            arrow_m = _JS_ARROW_FUNC_RE.match(line_txt)
+            if arrow_m:
+                func_name = arrow_m.group(1)
+            else:
+                route_m = _ROUTE_HANDLER_RE.match(line_txt)
+                if route_m:
+                    func_name = route_m.group(1)
+        if not func_name:
+            continue
+
+        if is_python:
+            def_indent = len(line_txt) - len(line_txt.lstrip())
+            end_idx = min(n, idx + 80)
+            for j in range(idx + 1, end_idx):
+                raw = clean_lines[j]
+                stripped = raw.lstrip()
+                if not stripped:
+                    continue
+                if (len(raw) - len(stripped)) <= def_indent and stripped.startswith(
+                    ("def ", "async def ", "class ", "@")
+                ):
+                    end_idx = j
+                    break
+            windows.append((func_name, lineno, end_idx, "\n".join(clean_lines[idx:end_idx])))
+            continue
+
+        # Brace-delimited languages: track block depth starting from the declaration line.
+        depth = 0
+        seen_open = False
+        end_idx = min(n, idx + 80)
+        for j in range(idx, min(n, idx + 120)):
+            ln = clean_lines[j]
+            opens = ln.count("{")
+            closes = ln.count("}")
+            if opens > 0:
+                seen_open = True
+            depth += opens - closes
+            if seen_open and depth <= 0:
+                end_idx = j + 1
+                break
+        windows.append((func_name, lineno, end_idx, "\n".join(clean_lines[idx:end_idx])))
+
+    return windows
+
+
+def _build_line_locator(clean: str) -> list[int]:
+    """Build 0-based line start offsets for O(log L) offset->line lookup."""
+    starts: list[int] = [0]
+    pos = clean.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = clean.find("\n", pos + 1)
+    return starts
+
+
+def _fast_line(line_starts: list[int], offset: int) -> int:
+    return bisect_right(line_starts, max(0, offset))
+
+
+def _extract_call_args(text: str, open_idx: int, max_scan: int = 600) -> tuple[str, int]:
+    """Bounded balanced-paren extraction so unclosed-paren bombs remain O(1) per site."""
+    end_limit = min(len(text), open_idx + max_scan)
+    next_close = text.find(")", open_idx + 1, end_limit)
+    if next_close == -1:
+        return "", open_idx + 1
+    if (
+        text.find("(", open_idx + 1, next_close) == -1
+        and text.find("'", open_idx + 1, next_close) == -1
+        and text.find('"', open_idx + 1, next_close) == -1
+        and text.find("`", open_idx + 1, next_close) == -1
+    ):
+        return text[open_idx + 1 : next_close], next_close
+    args_str, rel_close = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
+        text[open_idx:end_limit], 0
+    )
+    return str(args_str), open_idx + int(rel_close)
+
+
+def _compute_quote_mask(text: str) -> list[bool]:
+    """Mark character indices inside string literals using C-speed find/slice ops."""
+    n = len(text)
+    masked = [False] * n
+    idx = 0
+    while idx < n:
+        q_s = text.find("'", idx)
+        q_d = text.find('"', idx)
+        q_b = text.find("`", idx)
+        start = -1
+        for pos in (q_s, q_d, q_b):
+            if pos != -1 and (start == -1 or pos < start):
+                start = pos
+        if start == -1:
+            break
+        quote = text[start]
+        if quote == "`":
+            q_end = text.find("`", start + 1)
+            end = n if q_end == -1 else q_end + 1
+            masked[start:end] = [True] * (end - start)
+            idx = end
+            continue
+        q_end = text.find(quote, start + 1)
+        if q_end != -1 and "\\" not in text[start + 1 : q_end]:
+            end = q_end + 1
+            masked[start:end] = [True] * (end - start)
+            idx = end
+            continue
+        masked[start] = True
+        j = start + 1
+        while j < n:
+            ch = text[j]
+            masked[j] = True
+            if ch == "\\":
+                if j + 1 < n:
+                    masked[j + 1] = True
+                j += 2
+                continue
+            if ch == quote:
+                j += 1
+                break
+            j += 1
+        idx = j
+    return masked
+
+
+def _extract_cmp_operands(
+    line_txt: str,
+    op_start: int,
+    op_end: int,
+    in_quote: list[bool],
+) -> tuple[str, str]:
+    """Extract balanced left and right operand expressions around an equality operator."""
+    stop_chars = frozenset({";", ",", "?", ":"})
+    max_operand_span = 256
+
+    depth = 0
+    i = op_start - 1
+    lhs_limit = max(0, op_start - max_operand_span)
+    lhs_start = lhs_limit
+    while i >= lhs_limit:
+        if in_quote[i]:
+            i -= 1
+            continue
+        ch = line_txt[i]
+        if ch in {")", "]", "}"}:
+            depth += 1
+        elif ch in {"(", "[", "{"}:
+            if depth == 0:
+                lhs_start = i + 1
+                break
+            depth -= 1
+        elif depth == 0:
+            if ch in stop_chars:
+                lhs_start = i + 1
+                break
+            if ch == "=" and (i == 0 or line_txt[i - 1] not in {"=", "!", "<", ">"}):
+                lhs_start = i + 1
+                break
+            if ch in {"&", "|"} and i > 0 and line_txt[i - 1] == ch:
+                lhs_start = i + 1
+                break
+        i -= 1
+
+    lhs = line_txt[lhs_start:op_start].strip()
+    for kw in ("if ", "elif ", "while ", "return ", "assert ", "unless ", "not "):
+        if lhs.startswith(kw):
+            lhs = lhs[len(kw) :].lstrip()
+            break
+    for kw in ("and ", "or "):
+        if lhs.startswith(kw):
+            lhs = lhs[len(kw) :].lstrip()
+            break
+    if lhs.startswith("!"):
+        lhs = lhs[1:].strip()
+
+    depth = 0
+    j = op_end
+    rhs_limit = min(len(line_txt), op_end + max_operand_span)
+    rhs_end = rhs_limit
+    while j < rhs_limit:
+        if in_quote[j]:
+            j += 1
+            continue
+        ch = line_txt[j]
+        if ch in {"(", "[", "{"}:
+            depth += 1
+        elif ch in {")", "]", "}"}:
+            if depth == 0:
+                rhs_end = j
+                break
+            depth -= 1
+        elif depth == 0:
+            if ch in stop_chars:
+                rhs_end = j
+                break
+            if ch in {"&", "|"} and j + 1 < len(line_txt) and line_txt[j + 1] == ch:
+                rhs_end = j
+                break
+        j += 1
+
+    rhs = line_txt[op_end:rhs_end].strip()
+    if rhs[:1] not in {"'", '"', "`"}:
+        if " and " in rhs:
+            rhs = rhs.split(" and ", 1)[0].strip()
+        if " or " in rhs:
+            rhs = rhs.split(" or ", 1)[0].strip()
+    return lhs, rhs
+
+
+def _redact_single_literal(orig_lines: list[str], lineno: int, literal: str) -> list[str]:
+    """Return a copy of orig_lines with a specific secret literal redacted on lineno."""
+    if lineno < 1 or lineno > len(orig_lines):
+        return orig_lines
+    updated = list(orig_lines)
+    updated[lineno - 1] = updated[lineno - 1].replace(literal, '"<redacted>"', 1)
+    return updated
+
+
+def _scan_jwt_auth_gaps(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+    line_starts: list[int],
+) -> None:
+    if "jwt" not in clean and "JWT" not in clean and "unverified_claims" not in clean:
+        return
+
+    # 1. Unverified JWT decoding gaps not covered by memory_and_crypto
+    for m in _JWT_LOWERCASE_FALSE_RE.finditer(clean):
+        lineno = _fast_line(line_starts, m.start())
+        ctx_prose = "\n".join(clean_lines[max(0, lineno - 3) : lineno])
+        if _sr_attr("re", re).search(
+            r"\b(?:title|title_zh|description|remediation)\s*=", ctx_prose
+        ):
+            continue
+        _sr_attr("_emit", _emit)(
+            out,
+            seen,
+            rule_id="v34-auth-jwt-unverified-decode",
+            title="JWT signature verification explicitly disabled (verify_signature: false)",
+            title_zh="JWT 签名验证被显式禁用 (verify_signature: false)",
+            description=(
+                "JWT decoding disables cryptographic signature verification via "
+                "verify_signature: false, allowing forged claims."
+            ),
+            cwe_id="CWE-347",
+            severity="critical",
+            category="auth",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Enable signature verification and enforce an explicit algorithms allowlist.",
+        )
+
+    for m in _JWT_DECODE_GENERIC_RE.finditer(clean):
+        prefix = m.group(1)
+        lineno = _fast_line(line_starts, m.start())
+        args_str, _ = _extract_call_args(clean, m.end() - 1)
+        if not args_str:
+            continue
+        args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+        is_unverified = False
+        if prefix == "jwt" and _sr_attr("re", re).search(r"\bverify\s*=\s*false\b", args_str):
+            is_unverified = True
+        elif lang == "ruby" and len(args) >= 3 and args[2].strip() == "false":
+            is_unverified = True
+        elif prefix == "JWT" and lang in {"java", "kotlin"}:
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=10, max_after=15
+            )
+            window = "\n".join(clean_lines[ws:we])
+            if not _sr_attr("re", re).search(r"\bJWT\.require\s*\(|\.verify\s*\(", window):
+                is_unverified = True
+        if is_unverified:
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-auth-jwt-unverified-decode",
+                title="JWT decoded without signature verification",
+                title_zh="JWT 未校验签名即解析载荷",
+                description=(
+                    f"{prefix}.decode() parses JWT claims without verifying the token signature."
+                ),
+                cwe_id="CWE-347",
+                severity="critical",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Verify the JWT signature using a trusted key and strict algorithm allowlist "
+                    "(e.g. JWT.require(...).build().verify(token) or verify=True)."
+                ),
+            )
+
+    if lang == "python":
+        for m in _JWT_UNVERIFIED_CLAIMS_RE.finditer(clean):
+            lineno = _fast_line(line_starts, m.start())
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=10, max_after=20
+            )
+            window = "\n".join(clean_lines[ws:we])
+            if _sr_attr("re", re).search(r"\bjwt\.(?:decode|verify)\s*\(", window):
+                continue
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-auth-jwt-unverified-decode",
+                title="JWT get_unverified_claims() used without verification",
+                title_zh="直接读取未验签 JWT 声明 get_unverified_claims()",
+                description=(
+                    "get_unverified_claims() returns claims without verifying the JWT signature "
+                    "and no jwt.decode()/jwt.verify() call appears in the enclosing function."
+                ),
+                cwe_id="CWE-347",
+                severity="critical",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation="Use jwt.decode(token, key, algorithms=[...]) to verify claims.",
+            )
+
+    # 2. jwt.decode / jwt.verify missing explicit algorithms allowlist
+    call_re: re.Pattern[str] | None = None
+    if lang == "python":
+        call_re = _JWT_PY_DECODE_RE
+    elif lang in {"javascript", "typescript"}:
+        call_re = _JWT_JS_VERIFY_RE
+    if call_re is None:
+        return
+
+    for m in call_re.finditer(clean):
+        lineno = _fast_line(line_starts, m.start())
+        args_str, _ = _extract_call_args(clean, m.end() - 1)
+        if not args_str:
+            continue
+        if _sr_attr("re", re).search(
+            r"verify_signature|\bverify\s*=\s*(?:False|false)\b|\balgorithms\b", args_str
+        ):
+            continue
+        args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+        has_var_opts = "**" in args_str or (
+            len(args) >= 3 and not args[2].lstrip().startswith("{") and "=" not in args[2]
+        )
+        if has_var_opts:
+            ws, _ = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=12, max_after=1
+            )
+            if _sr_attr("re", re).search(r"\balgorithms\b", "\n".join(clean_lines[ws:lineno])):
+                continue
+        _sr_attr("_emit", _emit)(
+            out,
+            seen,
+            rule_id="v34-auth-jwt-missing-algorithms",
+            title="JWT verification call omits explicit algorithms allowlist",
+            title_zh="JWT 验签调用缺少显式 algorithms 算法白名单",
+            description=(
+                "JWT verification omits an explicit algorithms allowlist, risking algorithm "
+                "downgrade or key-type confusion attacks."
+            ),
+            cwe_id="CWE-347",
+            severity="high",
+            category="auth",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation=(
+                "Pass an explicit algorithm allowlist, e.g. algorithms=['RS256'] or "
+                "{ algorithms: ['HS256'] }."
+            ),
+        )
+
+
+def _is_timing_unsafe_pair(lhs: str, rhs: str) -> bool:
+    if not lhs or not rhs:
+        return False
+    if lhs[:1] in {"'", '"', "`"} or rhs[:1] in {"'", '"', "`"}:
+        return False
+    if _LITERAL_ONLY_RE.match(lhs) or _LITERAL_ONLY_RE.match(rhs):
+        return False
+    if _NON_SECRET_EXPR_PREFIX_RE.search(lhs) or _NON_SECRET_EXPR_PREFIX_RE.search(rhs):
+        return False
+    if _TIMING_NON_SECRET_RE.search(lhs) or _TIMING_NON_SECRET_RE.search(rhs):
+        return False
+    if _TIMING_STRONG_IDENT_RE.search(lhs) or _TIMING_STRONG_IDENT_RE.search(rhs):
+        return True
+    return (bool(_TIMING_SOFT_TOKEN_RE.search(lhs)) and bool(_TIMING_PEER_RE.search(rhs))) or (
+        bool(_TIMING_SOFT_TOKEN_RE.search(rhs)) and bool(_TIMING_PEER_RE.search(lhs))
+    )
+
+
+def _scan_timing_and_backdoors(
+    file_path: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    for lineno, line_txt in enumerate(clean_lines, start=1):
+        # 3. Timing-unsafe comparison & 13. Hardcoded backdoor literal check
+        emitted_backdoor = False
+        has_cmp = any(op in line_txt for op in ("==", "!=", ".equals(", ".equalsIgnoreCase("))
+        if (
+            has_cmp
+            and not _CONST_TIME_SAFE_RE.search(line_txt)
+            and not _sr_attr("re", re).search(r"\.(?:where|filter)\s*\(", line_txt)
+            and (
+                _TIMING_STRONG_IDENT_RE.search(line_txt)
+                or _TIMING_SOFT_TOKEN_RE.search(line_txt)
+                or _BACKDOOR_IDENT_RE.search(line_txt)
+            )
+        ):
+            in_quote = _compute_quote_mask(line_txt)
+            emitted_timing = False
+            pairs: list[tuple[str, str]] = []
+            line_len = len(line_txt)
+            for op_m in _CMP_OP_RE.finditer(line_txt):
+                op_s, op_e = op_m.start(), op_m.end()
+                if in_quote[op_s]:
+                    continue
+                lm = _SIMPLE_LHS_RE.search(line_txt[max(0, op_s - 68) : op_s])
+                rm = _SIMPLE_RHS_RE.match(line_txt[op_e : min(line_len, op_e + 88)])
+                if lm and rm:
+                    pairs.append((lm.group(1), rm.group(1)))
+                else:
+                    pairs.append(_extract_cmp_operands(line_txt, op_s, op_e, in_quote))
+            for eq_m in _EQUALS_CALL_RE.finditer(line_txt):
+                arg_str, _ = _extract_call_args(line_txt, eq_m.end() - 1)
+                if arg_str:
+                    pairs.append((eq_m.group(1), arg_str.strip()))
+
+            for lhs, rhs in pairs:
+                if not emitted_timing and _is_timing_unsafe_pair(lhs, rhs):
+                    _sr_attr("_emit", _emit)(
+                        out,
+                        seen,
+                        rule_id="v34-auth-timing-unsafe-comparison",
+                        title="Timing-unsafe comparison of secret, HMAC, or auth token",
+                        title_zh="密钥/HMAC/认证令牌使用非恒定时间比较 (时序侧信道风险)",
+                        description=(
+                            "Comparing secrets, HMAC signatures, or tokens with ==/!=/.equals() "
+                            "leaks prefix bytes via timing side channels."
+                        ),
+                        cwe_id="CWE-208",
+                        severity="high",
+                        category="crypto",
+                        language=lang,
+                        confidence="high",
+                        file_path=file_path,
+                        line=lineno,
+                        orig_lines=orig_lines,
+                        remediation=(
+                            "Use constant-time comparison: hmac.compare_digest (Python), "
+                            "crypto.timingSafeEqual (Node.js), MessageDigest.isEqual (Java), "
+                            "hmac.Equal (Go), or hash_equals (PHP)."
+                        ),
+                    )
+                    emitted_timing = True
+                if not emitted_backdoor:
+                    ident_side = ""
+                    lit_side = ""
+                    if rhs[:1] in {"'", '"', "`"} and len(rhs) >= 5 and _LITERAL_ONLY_RE.match(rhs):
+                        ident_side, lit_side = lhs, rhs
+                    elif (
+                        lhs[:1] in {"'", '"', "`"} and len(lhs) >= 5 and _LITERAL_ONLY_RE.match(lhs)
+                    ):
+                        ident_side, lit_side = rhs, lhs
+                    if ident_side and lit_side:
+                        inner = lit_side[1:-1]
+                        reject_ctx = "\n".join(
+                            clean_lines[lineno - 1 : min(len(clean_lines), lineno + 2)]
+                        )
+                        is_reject_guard = bool(
+                            _sr_attr("re", re).search(
+                                r"\b(?:raise|throw)\b|\bstatus\s*\(\s*40[13]\s*\)",
+                                reject_ctx,
+                            )
+                        )
+                        if (
+                            not is_reject_guard
+                            and not _NON_SECRET_EXPR_PREFIX_RE.search(ident_side)
+                            and inner.lower() not in _BACKDOOR_SAFE_VALUES
+                            and not _TIMING_NON_SECRET_RE.search(ident_side)
+                            and _BACKDOOR_IDENT_RE.search(ident_side)
+                        ):
+                            safe_lines = _redact_single_literal(orig_lines, lineno, lit_side)
+                            _sr_attr("_emit", _emit)(
+                                out,
+                                seen,
+                                rule_id="v34-auth-hardcoded-backdoor-bypass",
+                                title="Hardcoded token or backdoor literal compared in auth check",
+                                title_zh="认证逻辑存在硬编码密钥/后门令牌比对绕过风险",
+                                description=(
+                                    "Authentication or authorization check compares input against "
+                                    "a hardcoded string literal, creating a static backdoor."
+                                ),
+                                cwe_id="CWE-798",
+                                severity="critical",
+                                category="auth",
+                                language=lang,
+                                confidence="high",
+                                file_path=file_path,
+                                line=lineno,
+                                orig_lines=safe_lines,
+                                remediation=(
+                                    "Remove hardcoded bypass tokens and verify credentials "
+                                    "against a secrets manager or cryptographic key store using "
+                                    "constant-time comparison."
+                                ),
+                                redact_secret=True,
+                            )
+                            emitted_backdoor = True
+                if emitted_timing and emitted_backdoor:
+                    break
+
+        # 14. Client-controlled admin/privilege flag from request parameter
+        if emitted_backdoor:
+            continue
+        if _PRIV_ASSIGN_RE.search(line_txt):
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-auth-client-controlled-privilege",
+                title="Privilege or admin flag assigned directly from untrusted request input",
+                title_zh="管理员/特权标志直接来源于不可信请求参数",
+                description=(
+                    "A privilege flag (e.g. is_admin, isAdmin, bypass_auth) is populated from "
+                    "untrusted request parameters, headers, or body."
+                ),
+                cwe_id="CWE-807",
+                severity="critical",
+                category="authz",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Derive privilege and role flags strictly from verified server-side user "
+                    "records or signed session claims, never from request parameters."
+                ),
+            )
+            continue
+
+        if _PRIV_COND_REQ_RE.search(line_txt):
+            lookahead = "\n".join(clean_lines[lineno - 1 : min(len(clean_lines), lineno + 3)])
+            if _PRIV_GRANT_RE.search(lookahead):
+                _sr_attr("_emit", _emit)(
+                    out,
+                    seen,
+                    rule_id="v34-auth-client-controlled-privilege",
+                    title="Request parameter triggers admin/auth bypass privilege grant",
+                    title_zh="请求参数或请求头可触发管理员权限/认证绕过",
+                    description=(
+                        "Condition inspects a client-controlled parameter or header to grant "
+                        "admin privileges or bypass authentication."
+                    ),
+                    cwe_id="CWE-807",
+                    severity="critical",
+                    category="authz",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=lineno,
+                    orig_lines=orig_lines,
+                    remediation=(
+                        "Remove query/header debug admin overrides and enforce server-side RBAC."
+                    ),
+                )
+
+
+def _scan_reset_and_session(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    # 4. Predictable password reset / verification token (md5/sha1/uuid1/timestamp)
+    for lineno, line_txt in enumerate(clean_lines, start=1):
+        if _CSPRNG_RE.search(line_txt) or _TOKEN_HASH_LHS_RE.search(line_txt):
+            continue
+        matched_weak = False
+        if _WEAK_HASH_CALL_RE.search(line_txt):
+            matched_weak = True
+        elif _SHA256_CALL_RE.search(line_txt):
+            m_sha = _SHA256_CALL_RE.search(line_txt)
+            assert m_sha is not None
+            args_str, _ = _extract_call_args(line_txt, m_sha.end() - 1)
+            if _PREDICTABLE_INPUT_RE.search(args_str) and not _sr_attr("re", re).search(
+                r"\b(?:raw_?token|token|secret|nonce|random|bytes|urandom)\b",
+                args_str,
+                _sr_attr("re", re).IGNORECASE,
+            ):
+                matched_weak = True
+        elif _PREDICTABLE_UUID_TS_RE.search(line_txt):
+            if not _EXPIRY_VAR_ASSIGN_RE.search(line_txt) and not _sr_attr("re", re).search(
+                r"[<>]=?", line_txt
+            ):
+                matched_weak = True
+        if not matched_weak:
+            continue
+
+        ws, _ = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+            clean_lines, lineno, lang, max_before=20, max_after=0
+        )
+        header = clean_lines[ws] if ws < len(clean_lines) else ""
+        ctx_blob = _split_camel_snake(
+            "\n".join(clean_lines[max(0, lineno - 3) : min(len(clean_lines), lineno + 2)])
+            + "\n"
+            + header
+        )
+        if not _RESET_LHS_TARGET_RE.search(line_txt) and not _RESET_TOKEN_STRICT_RE.search(
+            ctx_blob
+        ):
+            continue
+        if not _RESET_TOKEN_STRICT_RE.search(ctx_blob) and not _RESET_CTX_RE.search(ctx_blob):
+            continue
+        _sr_attr("_emit", _emit)(
+            out,
+            seen,
+            rule_id="v34-auth-predictable-reset-token",
+            title="Predictable hash or timestamp used for password reset/auth token",
+            title_zh="使用可预测哈希或时间戳生成密码重置/认证令牌",
+            description=(
+                "Password reset or verification token is derived from MD5/SHA1, UUIDv1, or a "
+                "timestamp instead of a cryptographically secure random generator."
+            ),
+            cwe_id="CWE-330",
+            severity="high",
+            category="crypto",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation=(
+                "Generate reset and verification tokens with a CSPRNG (e.g. secrets.token_urlsafe(32) "
+                "or crypto.randomBytes(32)) and store only a SHA-256 digest."
+            ),
+        )
+
+    # 5, 6, 7: Function-level reset token expiry/single-use and session fixation
+    for func_name, start_lineno, end_idx, body in _iter_function_windows(clean_lines, lang):
+        body_lines = clean_lines[start_lineno - 1 : end_idx]
+        if len(body_lines) < 2:
+            continue
+
+        has_reset_token = bool(_RESET_TOKEN_STRICT_RE.search(body)) or (
+            bool(_RESET_FUNC_NAME_RE.search(func_name))
+            and bool(_sr_attr("re", re).search(r"\btoken\b", body, _sr_attr("re", re).I))
+        )
+        if has_reset_token:
+            has_token_op = bool(
+                _sr_attr("re", re).search(
+                    r"(?:=|create|save|insert|set|update|filter|find|get|SELECT|UPDATE)",
+                    body,
+                    _sr_attr("re", re).IGNORECASE,
+                )
+            )
+            if has_token_op and not _RESET_EXPIRY_GUARD_RE.search(body):
+                emit_line = start_lineno
+                for offset, ln in enumerate(body_lines):
+                    if _RESET_TOKEN_STRICT_RE.search(ln) or "token" in ln.lower():
+                        emit_line = start_lineno + offset
+                        break
+                _sr_attr("_emit", _emit)(
+                    out,
+                    seen,
+                    rule_id="v34-auth-reset-token-no-expiry",
+                    title="Password reset token lacks expiration or TTL enforcement",
+                    title_zh="密码重置令牌缺少有效期或过期校验",
+                    description=(
+                        f"Password reset function '{func_name}' issues or consumes a reset token "
+                        "without setting or checking an expiration timestamp or TTL."
+                    ),
+                    cwe_id="CWE-613",
+                    severity="high",
+                    category="auth",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=emit_line,
+                    orig_lines=orig_lines,
+                    remediation=(
+                        "Bind every password reset token to a short TTL (e.g. 15 minutes) and "
+                        "reject expired tokens before resetting credentials."
+                    ),
+                )
+
+            pw_m = _PASSWORD_UPDATE_RE.search(body)
+            is_confirm = bool(_RESET_CONFIRM_NAME_RE.search(func_name)) or bool(
+                _RESET_TOKEN_STRICT_RE.search(body)
+            )
+            if pw_m and is_confirm and not _RESET_INVALIDATION_RE.search(body):
+                pw_line = (
+                    start_lineno
+                    + _sr_attr("_line_of_offset", _line_of_offset)(body, pw_m.start())
+                    - 1
+                )
+                _sr_attr("_emit", _emit)(
+                    out,
+                    seen,
+                    rule_id="v34-auth-reset-token-reusable",
+                    title="Password reset token not invalidated after password update",
+                    title_zh="密码重置完成后未作废或删除重置令牌 (可重复使用)",
+                    description=(
+                        f"Function '{func_name}' updates the user password from a reset flow "
+                        "without deleting or marking the reset token as used."
+                    ),
+                    cwe_id="CWE-640",
+                    severity="high",
+                    category="auth",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=pw_line,
+                    orig_lines=orig_lines,
+                    remediation=(
+                        "Atomically delete or mark the reset token as used in the same "
+                        "transaction when updating the password."
+                    ),
+                )
+
+        # 7. Session fixation in login handler
+        is_login_fn = bool(_LOGIN_NAME_RE.search(func_name)) and not bool(
+            _LOGIN_EXCLUDE_RE.search(func_name)
+        )
+        if not is_login_fn and start_lineno >= 2:
+            deco = "\n".join(clean_lines[max(0, start_lineno - 3) : start_lineno - 1])
+            if _sr_attr("re", re).search(
+                r"""["'][^"']*/(?:login|signin)["']""", deco, _sr_attr("re", re).I
+            ):
+                is_login_fn = True
+        if is_login_fn:
+            sess_m = _SESSION_IDENTITY_WRITE_RE.search(body)
+            if sess_m and not _SESSION_REGEN_RE.search(body):
+                sess_line = (
+                    start_lineno
+                    + _sr_attr("_line_of_offset", _line_of_offset)(body, sess_m.start())
+                    - 1
+                )
+                _sr_attr("_emit", _emit)(
+                    out,
+                    seen,
+                    rule_id="v34-auth-session-fixation",
+                    title="Login handler binds session identity without regenerating session ID",
+                    title_zh="登录处理器写入会话状态前未重置/轮换 Session ID (会话固定风险)",
+                    description=(
+                        f"Login handler '{func_name}' writes authenticated identity into an "
+                        "existing session without calling regenerate/cycle_key/changeSessionId."
+                    ),
+                    cwe_id="CWE-384",
+                    severity="high",
+                    category="auth",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=sess_line,
+                    orig_lines=orig_lines,
+                    remediation=(
+                        "Regenerate the session identifier upon authentication (e.g. "
+                        "req.session.regenerate, request.session.cycle_key(), request.changeSessionId(), "
+                        "or session_regenerate_id(true))."
+                    ),
+                )
+
+
+def _scan_idor_mutations(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    if not _API_MUTATION_CTX_RE.search(clean):
+        return
+
+    def _has_ownership_guard(lineno: int, predicate: str) -> bool:
+        if _OWNERSHIP_FILTER_RE.search(predicate):
+            return True
+        if _sr_attr("re", re).search(
+            r"\b(?:current_user|req\.user|ctx\.user|principal|auth_user)\.id\b", predicate
+        ):
+            return True
+        ws = max(0, lineno - 8)
+        we = min(len(clean_lines), lineno + 6)
+        return bool(_OWNERSHIP_GUARD_WINDOW_RE.search("\n".join(clean_lines[ws:we])))
+
+    def _emit_idor(lineno: int, desc: str) -> None:
+        _sr_attr("_emit", _emit)(
+            out,
+            seen,
+            rule_id="v34-auth-idor-mutation-no-ownership",
+            title="REST/GraphQL UPDATE or DELETE by ID missing ownership check",
+            title_zh="REST/GraphQL 按 ID 执行更新或删除操作缺少所有权校验 (IDOR)",
+            description=desc,
+            cwe_id="CWE-639",
+            severity="high",
+            category="authz",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation=(
+                "Scope the UPDATE/DELETE predicate with the authenticated user/owner ID "
+                "(e.g. WHERE id = ? AND user_id = ?) or verify record ownership before mutating."
+            ),
+        )
+
+    # Raw SQL UPDATE/DELETE ... WHERE id = ... across all languages
+    line_starts = _build_line_locator(clean)
+    for m in _RAW_SQL_MUTATE_ID_RE.finditer(clean):
+        table = m.group(1) or m.group(2) or ""
+        if _sr_attr("_TENANT_SELF_MODEL_RE", _TENANT_SELF_MODEL_RE).match(table):
+            continue
+        where_clause = m.group("where")
+        if not _sr_attr("re", re).search(r"\bid\s*=", where_clause, _sr_attr("re", re).IGNORECASE):
+            continue
+        lineno = _fast_line(line_starts, m.start())
+        if _has_ownership_guard(lineno, where_clause):
+            continue
+        _emit_idor(
+            lineno,
+            f"Raw SQL mutation on '{table}' filters by id without user/owner filter.",
+        )
+
+    if lang == "python":
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?P<model>[A-Za-z_]\w*)\.objects\.filter\s*\(", clean
+        ):
+            model = m.group("model")
+            args_str, close_idx = _extract_call_args(clean, m.end() - 1)
+            if not args_str:
+                continue
+            chain = clean[close_idx : min(len(clean), close_idx + 80)].split("\n", 1)[0]
+            if not _sr_attr("re", re).search(r"\.(?:update|delete)\s*\(", chain):
+                continue
+            if not _sr_attr("re", re).search(r"\b(?:id|pk)\s*=", args_str):
+                continue
+            lineno = _fast_line(line_starts, m.start())
+            if _has_ownership_guard(lineno, args_str):
+                continue
+            _emit_idor(
+                lineno,
+                f"Django ORM '{model}.objects.filter(...)' mutates by id/pk without ownership filter.",
+            )
+        for m in _sr_attr("re", re).finditer(
+            r"\bsession\.query\s*\(\s*(?P<model>[A-Za-z_]\w*)\s*\)\s*\.filter(?:_by)?\s*\(",
+            clean,
+        ):
+            model = m.group("model")
+            args_str, close_idx = _extract_call_args(clean, m.end() - 1)
+            if not args_str:
+                continue
+            chain = clean[close_idx : min(len(clean), close_idx + 80)].split("\n", 1)[0]
+            if not _sr_attr("re", re).search(r"\.(?:update|delete)\s*\(", chain):
+                continue
+            if not _sr_attr("re", re).search(r"\bid\b", args_str):
+                continue
+            lineno = _fast_line(line_starts, m.start())
+            if _has_ownership_guard(lineno, args_str):
+                continue
+            _emit_idor(
+                lineno,
+                f"SQLAlchemy '{model}' mutation filters by id without user/owner filter.",
+            )
+
+    elif lang in {"javascript", "typescript"}:
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?P<model>[A-Za-z_]\w*)\.(?:findByIdAndUpdate|findByIdAndDelete|findByIdAndRemove)\s*\(",
+            clean,
+        ):
+            model = m.group("model")
+            args_str, _ = _extract_call_args(clean, m.end() - 1)
+            if not args_str:
+                continue
+            lineno = _fast_line(line_starts, m.start())
+            if _has_ownership_guard(lineno, args_str):
+                continue
+            _emit_idor(
+                lineno,
+                f"{model}.{m.group(0).split('.')[-1].rstrip('(')}() mutates by ID without ownership check.",
+            )
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?P<model>[A-Za-z_]\w*)\.(?:update|updateOne|delete|deleteOne|destroy)\s*\(",
+            clean,
+        ):
+            model = m.group("model")
+            args_str, _ = _extract_call_args(clean, m.end() - 1)
+            if not args_str:
+                continue
+            if not _sr_attr("re", re).search(
+                r"\b(?:where\s*:\s*\{[^}]*\b_?id\b|\b_id\s*:)", args_str
+            ):
+                continue
+            lineno = _fast_line(line_starts, m.start())
+            if _has_ownership_guard(lineno, args_str):
+                continue
+            _emit_idor(
+                lineno,
+                f"{model} mutation filters by id without user/owner isolation.",
+            )
+
+    elif lang in {"java", "kotlin"}:
+        for m in _sr_attr("re", re).finditer(
+            r"\b(?P<repo>[A-Za-z_]\w*(?:Repository|Repo))\.deleteById\s*\(", clean
+        ):
+            repo = m.group("repo")
+            args_str, _ = _extract_call_args(clean, m.end() - 1)
+            if not args_str:
+                continue
+            lineno = _fast_line(line_starts, m.start())
+            if _has_ownership_guard(lineno, args_str):
+                continue
+            _emit_idor(
+                lineno,
+                f"{repo}.deleteById() deletes record without verifying owner/user scope.",
+            )
+
+
+def _scan_billing_logic(
+    file_path: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    for func_name, start_lineno, end_idx, body in _iter_function_windows(clean_lines, lang):
+        body_lines = clean_lines[start_lineno - 1 : end_idx]
+        norm_func = _split_camel_snake(func_name)
+
+        # 9. Negative / unvalidated quantity or debit amount
+        if _COMMERCE_FUNC_CTX_RE.search(norm_func) or _COMMERCE_FUNC_CTX_RE.search(body):
+            qty_m = _QTY_MULT_RE.search(body)
+            if qty_m and not _QTY_POSITIVE_GUARD_RE.search(body):
+                qty_line = (
+                    start_lineno
+                    + _sr_attr("_line_of_offset", _line_of_offset)(body, qty_m.start())
+                    - 1
+                )
+                _sr_attr("_emit", _emit)(
+                    out,
+                    seen,
+                    rule_id="v34-logic-negative-quantity",
+                    title="Checkout/billing uses quantity or amount without positive-bound check",
+                    title_zh="结账或计费逻辑使用数量/金额未校验正数范围 (负数数量漏洞)",
+                    description=(
+                        f"Function '{func_name}' computes billing totals or balance debits "
+                        "without asserting quantity/amount > 0, enabling negative quantity credit."
+                    ),
+                    cwe_id="CWE-840",
+                    severity="high",
+                    category="business_logic",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=qty_line,
+                    orig_lines=orig_lines,
+                    remediation=(
+                        "Enforce quantity >= 1 (and integer bounds) server-side before "
+                        "computing totals or mutating balances."
+                    ),
+                )
+
+        # 10. Client-supplied price / total trusted in checkout or payment
+        if _BILLING_PRICE_FUNC_RE.search(norm_func) or _BILLING_PRICE_FUNC_RE.search(body):
+            if not _SERVER_PRICE_LOOKUP_RE.search(body) and _PRICE_SINK_RE.search(body):
+                for offset, ln in enumerate(body_lines):
+                    if _CLIENT_PRICE_READ_RE.search(ln):
+                        _sr_attr("_emit", _emit)(
+                            out,
+                            seen,
+                            rule_id="v34-logic-client-supplied-price",
+                            title="Checkout or payment trusts client-supplied price/total",
+                            title_zh="结账或支付逻辑直接信任客户端传入的价格或总金额",
+                            description=(
+                                f"Function '{func_name}' reads price, total, or discount from "
+                                "client input for payment/order creation without server catalog lookup."
+                            ),
+                            cwe_id="CWE-602",
+                            severity="critical",
+                            category="business_logic",
+                            language=lang,
+                            confidence="high",
+                            file_path=file_path,
+                            line=start_lineno + offset,
+                            orig_lines=orig_lines,
+                            remediation=(
+                                "Look up authoritative prices and tax/discount rules from server-side "
+                                "catalog/database records and compute totals exclusively on the server."
+                            ),
+                        )
+                        break
+
+
+def _scan_ip_and_cookies(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+    line_starts: list[int],
+) -> None:
+    # 11. Spoofable X-Forwarded-For / X-Real-IP trusted directly
+    for m in _SPOOFABLE_IP_HEADER_RE.finditer(clean):
+        lineno = _fast_line(line_starts, m.start())
+        line_txt = clean_lines[lineno - 1]
+        if not _sr_attr("re", re).search(
+            r"\b(?:headers|header|META|SERVER|request|req|ctx)\b|\.(?:get|Get)\s*\(|\[",
+            line_txt,
+        ):
+            continue
+        if _sr_attr("re", re).search(r"\b(?:logger|logging|console\.log|audit_log)\.", line_txt):
+            ws_chk, we_chk = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=3, max_after=3
+            )
+            if not _IP_SECURITY_CTX_RE.search("\n".join(clean_lines[ws_chk:we_chk])):
+                continue
+        ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+            clean_lines, lineno, lang, max_before=12, max_after=18
+        )
+        window = "\n".join(clean_lines[ws:we])
+        if not _IP_SECURITY_CTX_RE.search(window):
+            continue
+        if _IP_TRUSTED_PROXY_RE.search(window):
+            continue
+        _sr_attr("_emit", _emit)(
+            out,
+            seen,
+            rule_id="v34-auth-spoofable-client-ip",
+            title="Spoofable X-Forwarded-For/X-Real-IP trusted without proxy allowlist",
+            title_zh="未校验可信代理直接信任 X-Forwarded-For/X-Real-IP 客户端 IP",
+            description=(
+                "Rate limiting, IP allowlisting, or auth logic reads a spoofable forwarding "
+                "header directly without verifying the immediate peer against trusted proxies."
+            ),
+            cwe_id="CWE-290",
+            severity="high",
+            category="auth",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation=(
+                "Only honor X-Forwarded-For/X-Real-IP when the direct socket peer IP is in an "
+                "explicit TRUSTED_PROXIES allowlist, taking the rightmost untrusted hop."
+            ),
+        )
+
+    # 12. Insecure session cookie flags (missing HttpOnly / Secure / SameSite)
+    for m in _COOKIE_SETTING_BAD_RE.finditer(clean):
+        lineno = _fast_line(line_starts, m.start())
+        _sr_attr("_emit", _emit)(
+            out,
+            seen,
+            rule_id="v34-auth-insecure-session-cookie",
+            title="Session cookie security setting explicitly disabled",
+            title_zh="会话 Cookie 安全属性 (HttpOnly/Secure/SameSite) 被显式关闭",
+            description="Global session cookie configuration disables HttpOnly, Secure, or SameSite.",
+            cwe_id="CWE-614",
+            severity="high",
+            category="auth",
+            language=lang,
+            confidence="high",
+            file_path=file_path,
+            line=lineno,
+            orig_lines=orig_lines,
+            remediation="Set SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, and SameSite='Lax'/'Strict'.",
+        )
+
+    if lang in {"javascript", "typescript"}:
+        for m in _sr_attr("re", re).finditer(r"\bsession\s*\(", clean):
+            args_str, _ = _extract_call_args(clean, m.end() - 1)
+            if not args_str or not _sr_attr("re", re).search(r"\bcookie\s*:\s*\{", args_str):
+                continue
+            lineno = _fast_line(line_starts, m.start())
+            has_httponly = bool(
+                _sr_attr("re", re).search(
+                    r"\bhttpOnly\s*:\s*true\b", args_str, _sr_attr("re", re).I
+                )
+            )
+            has_secure = bool(
+                _sr_attr("re", re).search(
+                    r"\bsecure\s*:\s*(?:true|[^,\n}]*(?:prod|production|isProd))",
+                    args_str,
+                    _sr_attr("re", re).I,
+                )
+            )
+            has_samesite = bool(
+                _sr_attr("re", re).search(
+                    r"""\bsameSite\s*:\s*(?:["'](?:lax|strict)["']|true\b)""",
+                    args_str,
+                    _sr_attr("re", re).I,
+                )
+            )
+            if not (has_httponly and has_secure and has_samesite):
+                _sr_attr("_emit", _emit)(
+                    out,
+                    seen,
+                    rule_id="v34-auth-insecure-session-cookie",
+                    title="Express session cookie missing HttpOnly, Secure, or SameSite",
+                    title_zh="Express 会话 Cookie 缺少 HttpOnly、Secure 或 SameSite 安全属性",
+                    description=(
+                        "Session middleware cookie configuration omits or disables HttpOnly, "
+                        "Secure, or SameSite protection."
+                    ),
+                    cwe_id="CWE-614",
+                    severity="high",
+                    category="auth",
+                    language=lang,
+                    confidence="high",
+                    file_path=file_path,
+                    line=lineno,
+                    orig_lines=orig_lines,
+                    remediation=(
+                        "Configure cookie: { httpOnly: true, secure: true, sameSite: 'lax' }."
+                    ),
+                )
+
+    for m in _COOKIE_CALL_RE.finditer(clean):
+        lineno = _fast_line(line_starts, m.start())
+        args_str, close_idx = _extract_call_args(clean, m.end() - 1)
+        if not args_str:
+            continue
+        tail = clean[close_idx : min(len(clean), close_idx + 240)].split(";", 1)[0]
+        full_spec = args_str + "\n" + tail
+        if "http.SetCookie" in m.group(0) and "&http.Cookie" not in args_str:
+            ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
+                clean_lines, lineno, lang, max_before=8, max_after=2
+            )
+            full_spec = "\n".join(clean_lines[ws:we])
+        elif "new" in m.group(0):
+            full_spec = (
+                args_str + "\n" + "\n".join(clean_lines[lineno : min(len(clean_lines), lineno + 6)])
+            )
+
+        first_arg = (_sr_attr("_split_top_level_args", _split_top_level_args)(args_str) or [""])[0]
+        cookie_target = first_arg + " " + full_spec[:120]
+        if _NON_AUTH_COOKIE_NAME_RE.search(first_arg):
+            continue
+        if not _AUTH_COOKIE_NAME_RE.search(cookie_target):
+            continue
+
+        has_httponly_bad = bool(
+            _sr_attr("re", re).search(
+                r"\bhttp_?only\s*[:=]\s*(?:False|false)\b|\.httpOnly\s*\(\s*false\s*\)|"
+                r"\.setHttpOnly\s*\(\s*false\s*\)",
+                full_spec,
+                _sr_attr("re", re).IGNORECASE,
+            )
+        )
+        has_secure_bad = bool(
+            _sr_attr("re", re).search(
+                r"\bsecure\s*[:=]\s*(?:False|false)\b|\.secure\s*\(\s*false\s*\)|"
+                r"\.setSecure\s*\(\s*false\s*\)",
+                full_spec,
+                _sr_attr("re", re).IGNORECASE,
+            )
+        )
+        has_httponly = bool(
+            _sr_attr("re", re).search(
+                r"\bhttp_?only\s*[:=]\s*(?:True|true)\b|\.httpOnly\s*\(\s*true\s*\)|"
+                r"\.setHttpOnly\s*\(\s*true\s*\)",
+                full_spec,
+                _sr_attr("re", re).IGNORECASE,
+            )
+        )
+        has_secure = bool(
+            _sr_attr("re", re).search(
+                r"\bsecure\s*[:=]\s*(?:True|true|[^,\n;}]*(?:prod|production|is_?prod|not\s+debug))|"
+                r"\.secure\s*\(\s*true\s*\)|\.setSecure\s*\(\s*true\s*\)",
+                full_spec,
+                _sr_attr("re", re).IGNORECASE,
+            )
+        )
+        has_samesite = bool(
+            _sr_attr("re", re).search(
+                r"\bsame_?site\s*[:=]\s*(?:[\"'](?:lax|strict)[\"']|http\.SameSite)|"
+                r"\.sameSite\s*\(\s*[\"'](?:Lax|Strict)[\"']\s*\)",
+                full_spec,
+                _sr_attr("re", re).IGNORECASE,
+            )
+        )
+        if lang == "php" and "setcookie" in m.group(0):
+            php_args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+            if (
+                len(php_args) >= 7
+                and php_args[5].strip().lower() == "true"
+                and php_args[6].strip().lower() == "true"
+            ):
+                has_secure = True
+                has_httponly = True
+        if lang in {"java", "kotlin"} and "new" in m.group(0):
+            # Standard Servlet Cookie has no built-in SameSite setter prior to Servlet 6.
+            has_samesite = True
+
+        if has_httponly_bad or has_secure_bad or not (has_httponly and has_secure and has_samesite):
+            _sr_attr("_emit", _emit)(
+                out,
+                seen,
+                rule_id="v34-auth-insecure-session-cookie",
+                title="Session cookie missing HttpOnly, Secure, or SameSite protection",
+                title_zh="会话 Cookie 缺少 HttpOnly、Secure 或 SameSite 安全标志",
+                description=(
+                    "Authentication or session cookie omits or disables HttpOnly, Secure, or "
+                    "SameSite attributes, exposing tokens to XSS theft or CSRF/plaintext leakage."
+                ),
+                cwe_id="CWE-614",
+                severity="high",
+                category="auth",
+                language=lang,
+                confidence="high",
+                file_path=file_path,
+                line=lineno,
+                orig_lines=orig_lines,
+                remediation=(
+                    "Set HttpOnly=true, Secure=true, and SameSite='Lax' (or 'Strict') on all "
+                    "session and authentication cookies."
+                ),
+            )
+
+
+def _scan_auth_and_logic_expanded(
+    file_path: str,
+    clean: str,
+    clean_lines: list[str],
+    orig_lines: list[str],
+    lang: str,
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    line_starts = _build_line_locator(clean)
+    _scan_jwt_auth_gaps(file_path, clean, clean_lines, orig_lines, lang, out, seen, line_starts)
+    _scan_timing_and_backdoors(file_path, clean_lines, orig_lines, lang, out, seen)
+    _scan_reset_and_session(file_path, clean, clean_lines, orig_lines, lang, out, seen)
+    _scan_idor_mutations(file_path, clean, clean_lines, orig_lines, lang, out, seen)
+    _scan_billing_logic(file_path, clean_lines, orig_lines, lang, out, seen)
+    _scan_ip_and_cookies(file_path, clean, clean_lines, orig_lines, lang, out, seen, line_starts)
