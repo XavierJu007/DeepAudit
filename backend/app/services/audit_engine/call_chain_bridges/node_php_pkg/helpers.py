@@ -358,22 +358,49 @@ def _symbol_has_inline_use_server(lines: list[str], sym: Any) -> bool:
 def _wildcard_event_matches(pattern: str, topic: str) -> bool:
     if pattern == "**":
         return True
-    parts = pattern.split(".")
-    regex_parts: list[str] = []
-    for p in parts:
-        if p == "**":
-            regex_parts.append(r".+")
-        elif p == "*":
-            regex_parts.append(r"[^.]+")
+    p_parts = pattern.split(".")
+    t_parts = topic.split(".")
+    pn = len(p_parts)
+    tn = len(t_parts)
+    pi = 0
+    ti = 0
+    star_pi = -1
+    star_ti = -1
+
+    while ti < tn:
+        if pi < pn and p_parts[pi] == "**":
+            if "\n" in t_parts[ti]:
+                return False
+            first_empty = t_parts[ti] == ""
+            ti += 1
+            if first_empty:
+                if ti >= tn or "\n" in t_parts[ti]:
+                    return False
+                ti += 1
+            pi += 1
+            star_pi = pi
+            star_ti = ti
+        elif pi < pn and (
+            (p_parts[pi] == "*" and t_parts[ti] != "")
+            or (p_parts[pi] not in {"*", "**"} and p_parts[pi] == t_parts[ti])
+        ):
+            pi += 1
+            ti += 1
+        elif star_pi != -1:
+            if "\n" in t_parts[star_ti]:
+                return False
+            star_ti += 1
+            ti = star_ti
+            pi = star_pi
         else:
-            regex_parts.append(re.escape(p))
-    return bool(re.fullmatch(r"\.".join(regex_parts), topic))
+            return False
+    return pi == pn
 
 
 def _decorator_blob(sym: Any, lines: list[str], lookback: int = 4) -> str:
     decs = " ".join(str(d) for d in sym.decorators)
     prefix_lines: list[str] = []
-    idx = sym.line_start - 2
+    idx = min(sym.line_start - 2, len(lines) - 1)
     steps = 0
     while idx >= 0 and steps < lookback:
         stripped = lines[idx].strip()

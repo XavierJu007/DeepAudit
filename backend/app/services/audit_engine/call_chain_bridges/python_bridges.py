@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
         def _find_preferred_symbol(self, from_file: str, name: str) -> str | None: ...
 
+
 _GENERIC_UTILITY_NAMES = frozenset(
     {
         "log",
@@ -168,7 +169,7 @@ _PY_CREATE_TASK_RE = re.compile(r"\b(?:asyncio|[A-Za-z_]\w*)\.(?:create_task|ens
 _PY_EXECUTOR_RE = re.compile(r"\b[A-Za-z_]\w*\.run_in_executor\s*\(")
 _PY_TO_THREAD_RE = re.compile(r"\b(?:asyncio\.to_thread|[A-Za-z_]\w*\.submit)\s*\(")
 _PY_THREAD_PROC_RE = re.compile(r"\b(?:(?:threading|multiprocessing)\.)?(?:Thread|Process)\s*\(")
-_PY_PARTIAL_RE = re.compile(r"^(?:functools\.)?partial\s*\(")
+_PY_PARTIAL_RE = re.compile(r"(?:functools\.)?partial\s*\(")
 _PY_LAMBDA_RE = re.compile(r"^lambda\b[^:]*:(.*)$", re.S)
 _PY_CALL_RE = re.compile(r"\b([A-Za-z_][\w.]*)\s*\(")
 _PY_ASSIGN_CALL_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*([A-Za-z_][\w.]*)\s*\(")
@@ -1249,17 +1250,63 @@ def _apply_python_async_tasks(
 ) -> None:
     """Wire Python async/background dispatch (Celery, BackgroundTasks, asyncio, executor, Thread)."""
 
-    def _unwrap_callable_expr(expr: str) -> tuple[str | None, bool]:
+    def _unwrap_callable_expr(expr: str, max_depth: int = 2048) -> tuple[str | None, bool]:
         """Return ``(callee_expr, is_approximate)`` from a callable/partial/lambda expression."""
         s = expr.strip()
         if not s:
             return None, False
-        if pm := _PY_PARTIAL_RE.match(s):
-            inner = _extract_balanced(s, pm.end() - 1)
-            p_args = _split_top_level_args(inner)
-            if p_args:
-                return _unwrap_callable_expr(p_args[0])
+        pos = 0
+        n = len(s)
+        partials = 0
+        while partials < max_depth:
+            while pos < n and s[pos].isspace():
+                pos += 1
+            pm = _PY_PARTIAL_RE.match(s, pos)
+            if not pm:
+                break
+            partials += 1
+            pos = pm.end()
+            while pos < n and (s[pos].isspace() or s[pos] == ","):
+                pos += 1
+        else:
             return None, False
+
+        if partials > 0:
+            # Extract the first top-level argument of the innermost `partial(...)` in one pass.
+            start = pos
+            depth = 0
+            i = pos
+            while i < n:
+                ch = s[i]
+                if ch in ('"', "'"):
+                    quote = ch
+                    if s[i : i + 3] == quote * 3:
+                        end = s.find(quote * 3, i + 3)
+                        i = n if end < 0 else end + 3
+                        continue
+                    i += 1
+                    while i < n:
+                        if s[i] == "\\":
+                            i += 2
+                            continue
+                        if s[i] == quote:
+                            i += 1
+                            break
+                        i += 1
+                    continue
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    break
+                i += 1
+            s = s[start:i].strip()
+            if not s:
+                return None, False
+
         if lm := _PY_LAMBDA_RE.match(s):
             lbody = lm.group(1).strip()
             if cm := _PY_CALL_RE.search(lbody):

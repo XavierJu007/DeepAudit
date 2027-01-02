@@ -257,8 +257,12 @@ _TS_CLASS_RE = re.compile(
 
 
 _JVM_CLASS_RE = re.compile(
-    r"\b(?:class|interface|object)\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*"
-    r"(?:(?:extends\s+([^{:]+?))?(?:\s+implements\s+([^{:]+))?|:\s*([^{]+))?\s*(?:\{|$)"
+    r"\b(?:class|interface|object)\s+([A-Za-z_]\w*)(?:<[^>]*>)?"
+    r"(?:"
+    r"(?:\s+extends\s+([^\s{:]+(?:\s+(?!implements\b)[^\s{:]+)*))?"
+    r"(?:\s+implements\s+([^\s{:]+(?:\s+[^\s{:]+)*))?"
+    r"|\s*:\s*([^\s{]+(?:\s+[^\s{]+)*)"
+    r")\s*(?:\{|$)"
 )
 
 
@@ -367,7 +371,8 @@ _PHP_THIS_ASSIGN_RE = re.compile(
 
 
 _CPP_CLASS_RE = re.compile(
-    r"\b(?:class|struct)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*([^{;]+?)\s*(?:\{|$)"
+    r"\b(?:class|struct)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*"
+    r"([^\s{;]+(?:\s+[^\s{;]+)*)\s*(?:\{|$)"
 )
 
 
@@ -453,9 +458,7 @@ _CS_FIELD_RE = re.compile(
 )
 
 
-_CS_CTOR_ASSIGN_RE = re.compile(
-    r"\b(?:this\.)?([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*(?:;|\?\?)"
-)
+_CS_CTOR_ASSIGN_RE = re.compile(r"\b(?:this\.)?([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*(?:;|\?\?)")
 
 
 _CS_CTRL_ATTR_RE = re.compile(r"\[(?:ApiController|Route)\b")
@@ -862,9 +865,7 @@ def _extract_param_names(signature: str, language: str) -> list[str]:
         return []
     params: list[str] = []
     raw_items = (
-        _split_top_level_commas(match.group(1))
-        if language == "rust"
-        else match.group(1).split(",")
+        _split_top_level_commas(match.group(1)) if language == "rust" else match.group(1).split(",")
     )
     for raw in raw_items:
         token = raw.strip()
@@ -892,10 +893,12 @@ def _extract_param_names(signature: str, language: str) -> list[str]:
                     if re.match(r"^[A-Za-z_]\w*$", ident):
                         params.append(ident)
                 continue
-            name = lhs.lstrip("*&").split()[-1] if lhs else ""
+            lhs_parts = lhs.lstrip("*&").split()
+            name = lhs_parts[-1] if lhs_parts else ""
         else:
             name = token.split(":", 1)[0].strip()
-            name = name.lstrip("*&").split()[-1] if name else ""
+            name_parts = name.lstrip("*&").split()
+            name = name_parts[-1] if name_parts else ""
         name = name.lstrip("*&").strip()
         if name in {"self", "cls", "this", "void"}:
             continue
@@ -946,9 +949,7 @@ class _CallSupergraphHostMixin:
         classes_by_name: dict[str, list[str]]
         methods_by_class: dict[str, dict[str, list[str]]]
         class_impls: dict[str, list[str]]
-        imports_by_file: dict[
-            str, list[tuple[str | None, str | None, str | None, str | None]]
-        ]
+        imports_by_file: dict[str, list[tuple[str | None, str | None, str | None, str | None]]]
         out_edges: dict[str, list[SupergraphEdge]]
         in_edges: dict[str, list[SupergraphEdge]]
         _edge_keys: set[tuple[str, str, str]]

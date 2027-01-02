@@ -40,6 +40,8 @@ from app.services.audit_engine.call_chain.bridge_resolver_pkg.symbol_lookup impo
 )
 from app.services.audit_engine.call_chain.graph_builder import CallSupergraph
 from app.services.audit_engine.call_chain.models import (
+    _CPP_CLASS_RE,
+    _JVM_CLASS_RE,
     _extract_balanced_call_args,
     _extract_param_names,
     _normalize_rel,
@@ -79,10 +81,15 @@ from app.services.audit_engine.call_chain_bridges.cross_service_pkg.text_utils i
 )
 from app.services.audit_engine.call_chain_bridges.go_bridges import (
     _find_closure_body,
+    _resolve_go_callable,
     _scan_balanced,
 )
 from app.services.audit_engine.call_chain_bridges.go_bridges import (
     _split_top_level_args as _go_split_top_level_args,
+)
+from app.services.audit_engine.call_chain_bridges.node_php_pkg.constants import (
+    _LARAVEL_JOB_STATIC_DISPATCH_RE,
+    _NEST_INJECT_PARAM_RE,
 )
 from app.services.audit_engine.call_chain_bridges.node_php_pkg.helpers import (
     _decorator_blob,
@@ -268,9 +275,8 @@ def test_pure_parsers_and_splitters_malformed_truncated_deeply_nested() -> None:
         assert isinstance(_strip_rust_path(sample), str)
         assert isinstance(_strip_rust_type(sample), str)
         assert isinstance(_normalize_rel(sample[:40]), str)
-        safe_sig = sample.replace("*", "x").replace("&", "y")
         for lang in ("python", "typescript", "java", "csharp", "go", "php", "rust"):
-            assert isinstance(_extract_param_names(safe_sig, lang), list)
+            assert isinstance(_extract_param_names(sample, lang), list)
 
         for style in ("c", "hash", "yaml"):
             cleaned = strip_comments_preserve_lines(sample, style=style)
@@ -732,7 +738,7 @@ def test_end_to_end_code_index_and_all_bridges_malformed_truncated_fuzz(tmp_path
         finally:
             idx.close()
 
-    # Direct deeply-nested (safe-depth) bracket/decorator/closure stress across bridges
+    # Direct deeply-nested bracket/decorator/closure stress across bridges (depth >= 1100)
     deep_graph = CallSupergraph(tmp_path / "deep")
     (tmp_path / "deep").mkdir()
     _add_sym(
@@ -751,7 +757,7 @@ def test_end_to_end_code_index_and_all_bridges_malformed_truncated_fuzz(tmp_path
         line_start=5,
         line_end=6,
     )
-    nested_partial = "partial(" * 60 + "target" + ")" * 60
+    nested_partial = "partial(" * 1200 + "target" + ")" * 1200
     apply_python_bridges(
         deep_graph,
         file_lines={
@@ -771,9 +777,9 @@ def test_end_to_end_code_index_and_all_bridges_malformed_truncated_fuzz(tmp_path
 
     deep_go = (
         "package main\nfunc f() {\n"
-        + "r.Group(func(r chi.Router) {\n" * 40
+        + "r.Group(func(r chi.Router) {\n" * 1100
         + 'r.GET("/deep", h)\n'
-        + "})\n" * 40
+        + "})\n" * 1100
         + "}\n"
     )
     _add_sym(
@@ -783,8 +789,8 @@ def test_end_to_end_code_index_and_all_bridges_malformed_truncated_fuzz(tmp_path
         name="h",
         language="go",
         family="go",
-        line_start=100,
-        line_end=101,
+        line_start=2204,
+        line_end=2205,
     )
     apply_go_bridges(deep_graph, file_lines={"deep.go": deep_go.splitlines()}, syms_by_file={})
     assert deep_graph.symbols["go_h"].is_entrypoint is True
@@ -802,8 +808,8 @@ def test_end_to_end_code_index_and_all_bridges_malformed_truncated_fuzz(tmp_path
 def test_pathological_regex_and_scanner_inputs_bounded_runtime(tmp_path: Path) -> None:
     start_t = time.perf_counter()
 
-    # 4a. Wildcard event matching within safe bounded segment counts (n <= 10)
-    for n in range(1, 10):
+    # 4a. Wildcard event matching beyond previous exponential ReDoS threshold (n up to 34)
+    for n in range(1, 35):
         pat = ".".join(["**"] * n) + ".done"
         assert _wildcard_event_matches(pat, ".".join(["x"] * n) + ".done") is True
         assert _wildcard_event_matches(pat, ".".join(["x"] * n) + ".fail") is False
@@ -2450,3 +2456,288 @@ def test_events_signals_grpc_go_and_native_fnptr_fuzz(tmp_path: Path) -> None:
     assert any(
         e.dst_id == "jv_ev_m" and e.edge_kind == "event_topic" for e in graph.out_edges["jv_ctrl_m"]
     )
+
+
+def test_wave11b_confirmed_bug_regressions(tmp_path: Path) -> None:
+    """Strict regression coverage for all 9 Wave 11 confirmed bridge/resolver bugs."""
+    # 1. Rust qualifier="crate" (empty rel_parts) must not raise TypeError, and resolves crate::handler.
+    rust_repo = tmp_path / "rust_crate"
+    rust_repo.mkdir()
+    (rust_repo / "src").mkdir()
+    (rust_repo / "src" / "lib.rs").write_text("pub fn crate_handler() {}\n", encoding="utf-8")
+    (rust_repo / "src" / "routes.rs").write_text(
+        'pub fn routes() { Router::new().route("/", get(crate::crate_handler)); }\n',
+        encoding="utf-8",
+    )
+    r_idx = CodeIndex(rust_repo, tmp_path / "rust.sqlite")
+    try:
+        r_idx.build()
+        r_sg = CallSupergraph.from_code_index(r_idx)
+    finally:
+        r_idx.close()
+    assert resolve_rust_module_target(r_sg, "src/routes.rs", "crate", "missing_fn") is None
+    handler_sid = resolve_rust_module_target(r_sg, "src/routes.rs", "crate", "crate_handler")
+    assert handler_sid is not None
+    assert r_sg.symbols[handler_sid].is_entrypoint is True
+    assert any(
+        e.dst_id == handler_sid
+        for sid in r_sg.by_file.get("src/routes.rs", ())
+        for e in r_sg.out_edges.get(sid, ())
+    )
+
+    # 2. _unwrap_callable_expr bounded iterative loop handles >2048 partials without RecursionError.
+    py_graph = CallSupergraph(tmp_path / "py_partial")
+    _add_sym(py_graph, symbol_id="pf", file_path="p.py", name="f", line_start=1, line_end=3)
+    _add_sym(py_graph, symbol_id="pt", file_path="p.py", name="target", line_start=4, line_end=5)
+    t0 = time.perf_counter()
+    apply_python_bridges(
+        py_graph,
+        file_lines={
+            "p.py": [
+                "def f():",
+                "    asyncio.create_task(" + "partial(" * 2500 + "target" + ")" * 2500 + ")",
+                "def target():",
+                "    pass",
+            ]
+        },
+        syms_by_file={"p.py": [py_graph.symbols["pf"], py_graph.symbols["pt"]]},
+    )
+    assert time.perf_counter() - t0 < 1.0
+
+    # 3. Go router/closure/DI fixes: O(2^d) Group, unclosed r.GET( O(N^2), cyclic DI 24-hop blowup.
+    go_graph = CallSupergraph(tmp_path / "go_reg")
+    _add_sym(
+        go_graph,
+        symbol_id="gh",
+        file_path="g.go",
+        name="h",
+        language="go",
+        family="go",
+        line_start=50,
+        line_end=51,
+    )
+    blowup_src = (
+        "package main\nfunc f() {\n"
+        + "r.Group(func())\nr.Group(func())\n" * 18
+        + '{\nr.GET("/x", h)\n}\n}\n'
+    )
+    t0 = time.perf_counter()
+    apply_go_bridges(go_graph, file_lines={"g.go": blowup_src.splitlines()}, syms_by_file={})
+    assert time.perf_counter() - t0 < 0.5
+    assert go_graph.symbols["gh"].is_entrypoint is True
+    assert _find_closure_body("r.Group(func())\n{ x }", 8, end_off=15) is None
+
+    t0 = time.perf_counter()
+    apply_go_bridges(
+        CallSupergraph(tmp_path / "go_unclosed"),
+        file_lines={"u.go": ["    r.GET("] * 3000},
+        syms_by_file={},
+    )
+    assert time.perf_counter() - t0 < 0.5
+
+    di_graph = CallSupergraph(tmp_path / "go_di")
+    for cname in ("NodeA", "NodeB"):
+        _add_sym(
+            di_graph,
+            symbol_id=cname,
+            file_path="di.go",
+            name=cname,
+            kind="struct",
+            language="go",
+            family="go",
+            line_start=1,
+            line_end=3,
+        )
+        di_graph._di_field_types[(cname, "next")] = ["NodeA", "NodeB"]
+    _add_sym(
+        di_graph,
+        symbol_id="di_run",
+        file_path="di.go",
+        name="Run",
+        kind="method",
+        parent_name="NodeA",
+        language="go",
+        family="go",
+        line_start=4,
+        line_end=5,
+    )
+    _add_sym(
+        di_graph,
+        symbol_id="di_caller",
+        file_path="di.go",
+        name="callIt",
+        language="go",
+        family="go",
+        line_start=6,
+        line_end=8,
+    )
+    t0 = time.perf_counter()
+    resolved_di = _resolve_go_callable(
+        di_graph,
+        "di.go",
+        "a." + "next." * 24 + "Run",
+        7,
+        ["", "", "", "", "", "func callIt(a NodeA) {", "}", ""],
+        {},
+        {"": ["di.go"]},
+    )
+    assert time.perf_counter() - t0 < 0.2
+    assert resolved_di == "di_run"
+
+    # 4. _wildcard_event_matches linear glob matching on 30+ `**` segments & exact semantics.
+    t0 = time.perf_counter()
+    assert (
+        _wildcard_event_matches(".".join(["**"] * 30) + ".done", ".".join(["x"] * 30) + ".fail")
+        is False
+    )
+    assert (
+        _wildcard_event_matches(".".join(["**"] * 30) + ".done", ".".join(["x"] * 30) + ".done")
+        is True
+    )
+    assert time.perf_counter() - t0 < 0.1
+    assert _wildcard_event_matches("a.**.b", "a.b") is False
+    assert _wildcard_event_matches("a.**.b", "a..b") is False
+    assert _wildcard_event_matches("a.**.b", "a.x.y.b") is True
+
+    # 5. _decorator_blob clamps sym.line_start > len(lines) + 1 without IndexError.
+    out_of_range_sym = _SymbolNode(
+        "s_oor",
+        "ctrl.ts",
+        "act",
+        "Ctrl.act",
+        "method",
+        "Ctrl",
+        "act()",
+        50,
+        55,
+        ["@Post()"],
+        "typescript",
+        "javascript",
+        False,
+        False,
+    )
+    assert "@Post()" in _decorator_blob(out_of_range_sym, ["@Get()", "act()"])
+    assert _decorator_blob(out_of_range_sym, []) == "@Post()\nact()"
+
+    # 6. Pathological ReDoS regexes & unclosed Route::get( quadratic rescan.
+    t0 = time.perf_counter()
+    assert _JVM_CLASS_RE.search("public class Foo extends " + " " * 2000 + " : Bar {}") is None
+    assert _CPP_CLASS_RE.search("class Foo : " + " " * 2000 + ";") is None
+    assert _NEST_INJECT_PARAM_RE.search("@Inject(" + " " * 2000 + ") 123") is None
+    assert _LARAVEL_JOB_STATIC_DISPATCH_RE.search("A\\" * 10000) is None
+    m_lar = _LARAVEL_JOB_STATIC_DISPATCH_RE.search(r"\App\Jobs\SendMail::dispatch($x)")
+    assert m_lar is not None and m_lar.group(1) == "SendMail"
+    apply_node_php_bridges(
+        CallSupergraph(tmp_path / "php_unclosed"),
+        file_lines={"routes.php": ["<?php"] + ["Route::get("] * 3000},
+        syms_by_file={},
+    )
+    assert time.perf_counter() - t0 < 0.5
+
+    java_repo = tmp_path / "java_redos"
+    java_repo.mkdir()
+    (java_repo / "Foo.java").write_text(
+        "public class Foo extends " + " " * 1500 + " : Bar {}\n", encoding="utf-8"
+    )
+    t0 = time.perf_counter()
+    j_idx = CodeIndex(java_repo, tmp_path / "java.sqlite")
+    try:
+        j_idx.build()
+        CallSupergraph.from_code_index(j_idx)
+    finally:
+        j_idx.close()
+    assert time.perf_counter() - t0 < 1.0
+
+    # 7. infra_manifests rejects Unicode superscripts and >4300-digit ports cleanly.
+    infra_repo = tmp_path / "infra_ports"
+    infra_repo.mkdir()
+    (infra_repo / "docker-compose.yml").write_text(
+        "services:\n"
+        "  bad_ports:\n"
+        "    ports:\n"
+        "      - '²:6379'\n"
+        f"      - '{'9' * 5000}:6379'\n"
+        f"      - published: {'9' * 5000}\n"
+        "      - target: ²\n",
+        encoding="utf-8",
+    )
+    (infra_repo / "k8s").mkdir()
+    (infra_repo / "k8s" / "svc.yaml").write_text(
+        "apiVersion: v1\n"
+        "kind: Service\n"
+        "spec:\n"
+        "  type: NodePort\n"
+        "  ports:\n"
+        f"    - port: {'9' * 5000}\n"
+        "    - targetPort: ²\n"
+        f"    - hostPort: {'9' * 5000}\n",
+        encoding="utf-8",
+    )
+    infra_findings = scan_infra_manifests(infra_repo)
+    assert len(infra_findings) == 2
+    assert all("6379" in f["detail"] for f in infra_findings)
+
+    # 8. _extract_param_names guards empty token after lstrip("*&").
+    assert _extract_param_names("fn(*: int)", "python") == []
+    assert _extract_param_names("def f(**, a):", "python") == ["a"]
+    assert _extract_param_names("fn(&)", "python") == []
+    assert _extract_param_names("fn f(&: Foo)", "rust") == []
+    assert _extract_param_names("def g(*args, **kwargs):", "python") == ["args", "kwargs"]
+    assert _extract_param_names("fn f(&mut self, item: &Item)", "rust") == ["item"]
+
+    # 9. Python gRPC stub regex does not let earlier `:` across lines hijack stub capture.
+    grpc_repo = tmp_path / "py_grpc_colon"
+    grpc_repo.mkdir()
+    (grpc_repo / "orders.proto").write_text(
+        'syntax = "proto3";\nservice OrderService { rpc CreateOrder (Req) returns (Resp); }\n',
+        encoding="utf-8",
+    )
+    g_sg = CallSupergraph(grpc_repo)
+    _add_sym(
+        g_sg,
+        symbol_id="g_srv_cls",
+        file_path="srv.py",
+        name="OrderServiceServicer",
+        kind="class",
+        line_start=1,
+        line_end=3,
+    )
+    _add_sym(
+        g_sg,
+        symbol_id="g_srv_m",
+        file_path="srv.py",
+        name="CreateOrder",
+        kind="method",
+        parent_name="OrderServiceServicer",
+        line_start=2,
+        line_end=3,
+    )
+    _add_sym(
+        g_sg,
+        symbol_id="g_cli",
+        file_path="cli.py",
+        name="handle",
+        kind="method",
+        parent_name="Client",
+        line_start=2,
+        line_end=4,
+    )
+    g_stats = apply_cross_service_bridges(
+        g_sg,
+        file_lines={
+            "srv.py": [
+                "class OrderServiceServicer:",
+                "    def CreateOrder(self, req, ctx):",
+                "        return None",
+            ],
+            "cli.py": [
+                "class Client:",
+                "    def handle(self, req: dict):",
+                "        stub = OrderServiceStub(channel)",
+                "        return stub.CreateOrder(req)",
+            ],
+        },
+        syms_by_file={fp: [g_sg.symbols[s] for s in sids] for fp, sids in g_sg.by_file.items()},
+    )
+    assert g_stats["grpc_edges"] == 1
+    assert any(e.dst_id == "g_srv_m" and e.edge_kind == "rpc_call" for e in g_sg.out_edges["g_cli"])

@@ -33,6 +33,16 @@ from .constants import (
 from .repo_graph import _read_bounded_text, _walk_repo_files
 from .text_utils import strip_comments_preserve_lines
 
+_ASCII_PORT_RE = re.compile(r"^[0-9]{1,5}$")
+
+
+def _parse_port_token(raw: str) -> int | None:
+    """Parse a bounded ASCII decimal port token (1..65535), returning None otherwise."""
+    if not _ASCII_PORT_RE.fullmatch(raw):
+        return None
+    port = int(raw)
+    return port if 1 <= port <= 65535 else None
+
 
 def _extract_exposed_compose_port(line_text: str) -> int | None:
     """Parse a Docker Compose short-form ``ports:`` list item; return sensitive exposed port or None."""
@@ -58,7 +68,7 @@ def _extract_exposed_compose_port(line_text: str) -> int | None:
         if len(parts) == 3:
             host_ip = parts[0].lower()
             rest = ":".join(parts[1:])
-        elif len(parts) == 2 and not parts[0].isdigit():
+        elif len(parts) == 2 and not _ASCII_PORT_RE.fullmatch(parts[0]):
             # e.g. 127.0.0.1:6379 or 0.0.0.0:6379
             host_ip = parts[0].lower()
             rest = parts[1]
@@ -69,8 +79,9 @@ def _extract_exposed_compose_port(line_text: str) -> int | None:
     port_nums: list[int] = []
     for token in rest.split(":"):
         base_tok = token.split("-", 1)[0].strip()
-        if base_tok.isdigit():
-            port_nums.append(int(base_tok))
+        port = _parse_port_token(base_tok)
+        if port is not None:
+            port_nums.append(port)
     for p in port_nums:
         if p in sensitive_ports:
             return p
@@ -153,10 +164,12 @@ def _scan_compose_manifest(
             hip_m = re.match(r"""^\s*-?\s*host_ip\s*:\s*["']?([^"'\s]+)["']?\s*$""", clean)
             if hip_m:
                 long_host_ip = hip_m.group(1).strip()
-            pub_m = re.match(r"""^\s*-?\s*(?:published|target)\s*:\s*["']?(\d+)["']?\s*$""", clean)
+            pub_m = re.match(
+                r"""^\s*-?\s*(?:published|target)\s*:\s*["']?([0-9]{1,5})["']?\s*$""", clean
+            )
             if pub_m:
-                cand_port = int(pub_m.group(1))
-                if cand_port in sensitive_ports:
+                cand_port = _parse_port_token(pub_m.group(1))
+                if cand_port is not None and cand_port in sensitive_ports:
                     long_port = cand_port
                     long_port_line = idx
 
@@ -268,8 +281,8 @@ def _scan_k8s_manifest(
                     }
                 )
             elif hp_m := _K8S_HOST_PORT_RE.match(clean):
-                port = int(hp_m.group(1))
-                if port in sensitive_ports:
+                port = _parse_port_token(hp_m.group(1))
+                if port is not None and port in sensitive_ports:
                     findings.append(
                         {
                             "rule_id": "infra-exposed-sensitive-port",
@@ -286,8 +299,8 @@ def _scan_k8s_manifest(
             elif doc_kind == "Service" and svc_exposed_type:
                 sp_m = _K8S_SVC_PORT_RE.match(clean)
                 if sp_m:
-                    port = int(sp_m.group(1))
-                    if port in sensitive_ports:
+                    port = _parse_port_token(sp_m.group(1))
+                    if port is not None and port in sensitive_ports:
                         findings.append(
                             {
                                 "rule_id": "infra-exposed-sensitive-port",

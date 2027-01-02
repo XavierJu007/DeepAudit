@@ -48,10 +48,15 @@ def _process_php_routes(
     add_edge = _np_attr("_add_edge", _add_edge)
     add_guard = _np_attr("_add_guard", _add_guard)
 
+    skip_until = 0
     for rm in _PHP_ROUTE_RE.finditer(source):
+        if rm.start() < skip_until:
+            continue
         verb = rm.group(1).lower()
         lineno = source.count("\n", 0, rm.start()) + 1
-        args_text, close_idx = extract_balanced_parens(source, rm.end() - 1)
+        open_idx = rm.end() - 1
+        args_text, close_idx = extract_balanced_parens(source, open_idx)
+        skip_until = close_idx + 1 if close_idx > open_idx else len(source)
         args = split_top_level_args(args_text)
         target_idx = 2 if verb == "match" else 1
         if len(args) <= target_idx:
@@ -133,10 +138,15 @@ def _process_thinkphp_dynamic_sql(
     add_guard = _np_attr("_add_guard", _add_guard)
     record_metadata = _np_attr("_record_metadata", _record_metadata)
 
+    skip_until = 0
     for m in _PHP_STATIC_SQL_CALL_RE.finditer(source):
+        if m.start() < skip_until:
+            continue
         call_name = f"Db::{m.group(1)}" if m.group(1) else str(m.group(2))
         lineno = source.count("\n", 0, m.start()) + 1
-        args_text, _ = extract_balanced_parens(source, m.end() - 1)
+        open_idx = m.end() - 1
+        args_text, close_idx = extract_balanced_parens(source, open_idx)
+        skip_until = close_idx + 1 if close_idx > open_idx else len(source)
         args = split_top_level_args(args_text)
         if not args:
             continue

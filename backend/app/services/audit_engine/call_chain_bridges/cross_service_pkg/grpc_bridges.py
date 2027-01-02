@@ -273,7 +273,7 @@ def _apply_grpc_proto_bridges(
 
             elif lang == "python":
                 for m in re.finditer(
-                    rf"\b(?:self\.)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:[A-Za-z_][\w.]*\.)?{re.escape(svc)}Stub\s*\(",
+                    rf"\b(?:self\.)?([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][\w.]*\.)?{re.escape(svc)}Stub\s*\(",
                     clean_src,
                 ):
                     client_vars.add(m.group(1))

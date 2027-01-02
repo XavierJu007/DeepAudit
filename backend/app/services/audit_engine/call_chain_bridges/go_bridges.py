@@ -30,6 +30,7 @@ if TYPE_CHECKING:
             self, file_path: str, type_name: str, lang_family: str
         ) -> list[str]: ...
 
+
 _GENERIC_UTILITY_NAMES = frozenset(
     {
         "log",
@@ -156,9 +157,11 @@ _GO_RECV_SIG_RE = re.compile(r"\bfunc\s*\(\s*([A-Za-z_]\w*)\s+\*?([A-Za-z_]\w*)\
 _GO_RET_TYPE_RE = re.compile(r"\)\s*\*?(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*(?:\{|$)")
 
 
-def _scan_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> tuple[str, int]:
+def _scan_balanced(
+    text: str, open_idx: int, open_ch: str, close_ch: str, end_off: int | None = None
+) -> tuple[str, int]:
     """Return ``(inner_text, close_idx)`` for a balanced delimiter pair, skipping strings/comments."""
-    n = len(text)
+    n = len(text) if end_off is None else min(len(text), end_off)
     if open_idx < 0 or open_idx >= n or text[open_idx] != open_ch:
         return "", open_idx
     depth = 0
@@ -265,13 +268,20 @@ def _is_string_literal(expr: str) -> bool:
     return (len(s) >= 2) and ((s[0] == '"' and s[-1] == '"') or (s[0] == "`" and s[-1] == "`"))
 
 
-def _find_closure_body(text: str, func_open_paren: int) -> tuple[int, int, str] | None:
+def _find_closure_body(
+    text: str, func_open_paren: int, end_off: int | None = None
+) -> tuple[int, int, str] | None:
     """Given the ``(`` of ``func(...) ... { ... }``, return ``(open_brace, close_brace, body)``."""
-    _, close_paren = _scan_balanced(text, func_open_paren, "(", ")")
-    brace_idx = text.find("{", close_paren + 1)
+    limit = len(text) if end_off is None else min(len(text), end_off)
+    if func_open_paren < 0 or func_open_paren >= limit or text[func_open_paren] != "(":
+        return None
+    _, close_paren = _scan_balanced(text, func_open_paren, "(", ")", limit)
+    if close_paren >= limit or text[close_paren] != ")":
+        return None
+    brace_idx = text.find("{", close_paren + 1, limit)
     if brace_idx < 0:
         return None
-    body, close_brace = _scan_balanced(text, brace_idx, "{", "}")
+    body, close_brace = _scan_balanced(text, brace_idx, "{", "}", limit)
     return brace_idx, close_brace, body
 
 
@@ -425,13 +435,19 @@ def _resolve_go_callable(
 
     # Walk intermediate fields like `h.svc.Run` -> resolve `h` type, then field `svc` type.
     if len(parts) >= 3 and owner_types:
-        cur_types = owner_types
+        cur_types = list(dict.fromkeys(owner_types))
         for field_name in parts[1:-1]:
             next_types: list[str] = []
+            seen_next: set[str] = set()
             for ot in cur_types:
                 for tid in graph._resolve_type_ids(rel, ot, "go"):
-                    next_types.extend(graph._di_field_types.get((tid, field_name), ()))
+                    for ftype in graph._di_field_types.get((tid, field_name), ()):
+                        if ftype not in seen_next:
+                            seen_next.add(ftype)
+                            next_types.append(ftype)
             cur_types = next_types
+            if not cur_types:
+                break
         owner_types = cur_types
 
     for ot in owner_types:
@@ -543,28 +559,158 @@ def _apply_go_routers(
                         record_middleware=True,
                     )
 
-    def _process_block(
-        start_off: int,
-        end_off: int,
-        group_mws: dict[str, list[str]],
-        group_parent: dict[str, str] | None = None,
-    ) -> None:
-        parents: dict[str, str] = dict(group_parent or {})
+    # Precompute matching `(`->`)` and `{`->`}` offsets once in O(N) so deep groups stay linear.
+    pairs: dict[int, int] = {}
+    p_stk: list[int] = []
+    b_stk: list[int] = []
+    src_len = len(source)
+    pos = 0
+    while pos < src_len:
+        ch = source[pos]
+        if ch == "/" and pos + 1 < src_len:
+            nxt = source[pos + 1]
+            if nxt == "/":
+                nl = source.find("\n", pos + 2)
+                pos = src_len if nl < 0 else nl + 1
+                continue
+            if nxt == "*":
+                end = source.find("*/", pos + 2)
+                pos = src_len if end < 0 else end + 2
+                continue
+        if ch in ('"', "'"):
+            quote = ch
+            pos += 1
+            while pos < src_len:
+                if source[pos] == "\\":
+                    pos += 2
+                    continue
+                if source[pos] == quote:
+                    pos += 1
+                    break
+                pos += 1
+            continue
+        if ch == "`":
+            end = source.find("`", pos + 1)
+            pos = src_len if end < 0 else end + 1
+            continue
+        if ch == "(":
+            p_stk.append(pos)
+        elif ch == ")" and p_stk:
+            pairs[p_stk.pop()] = pos
+        elif ch == "{":
+            b_stk.append(pos)
+        elif ch == "}" and b_stk:
+            pairs[b_stk.pop()] = pos
+        pos += 1
 
-        def _effective_mws(var_name: str) -> list[str]:
+    def _first_comma_at_depth0(text: str) -> int:
+        depth = 0
+        idx = 0
+        n = len(text)
+        while idx < n:
+            ch = text[idx]
+            if ch in ('"', "'"):
+                idx += 1
+                while idx < n:
+                    if text[idx] == "\\":
+                        idx += 2
+                        continue
+                    if text[idx] == ch:
+                        idx += 1
+                        break
+                    idx += 1
+                continue
+            if ch == "`":
+                end = text.find("`", idx + 1)
+                idx = n if end < 0 else end + 1
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                return idx
+            idx += 1
+        return -1
+
+    def _find_closure_bounds(func_paren: int, limit: int) -> tuple[int, int] | None:
+        func_close = pairs.get(func_paren)
+        if func_close is None or func_close >= limit:
+            return None
+        brace_idx = source.find("{", func_close + 1, limit)
+        if brace_idx < 0:
+            return None
+        b_close = pairs.get(brace_idx)
+        if b_close is None or b_close >= limit:
+            return brace_idx, limit
+        return brace_idx, b_close
+
+    max_router_depth = 2048
+    # Stack entries: (start_off, end_off, group_mws, parents, depth)
+    stack: list[tuple[int, int, dict[str, list[str]], dict[str, str], int]] = [
+        (0, src_len, defaultdict(list), {}, 0)
+    ]
+
+    while stack:
+        start_off, end_off, group_mws, parents, depth = stack.pop()
+        if depth > max_router_depth or start_off >= end_off:
+            continue
+
+        def _effective_mws(
+            var_name: str,
+            _parents: dict[str, str] = parents,
+            _group_mws: dict[str, list[str]] = group_mws,
+        ) -> list[str]:
             chain_vars: list[str] = []
             cur: str | None = var_name
             seen: set[str] = set()
             while cur and cur not in seen:
                 seen.add(cur)
                 chain_vars.append(cur)
-                cur = parents.get(cur)
+                cur = _parents.get(cur)
             merged: list[str] = []
             for v in reversed(chain_vars):
-                for mw in group_mws.get(v, ()):
+                for mw in _group_mws.get(v, ()):
                     if mw not in merged:
                         merged.append(mw)
             return merged
+
+        def _schedule_closure(
+            search_from: int,
+            close_paren: int,
+            end_limit: int,
+            skip_until: int,
+            recv: str,
+            base_mws: list[str],
+            _group_mws: dict[str, list[str]] = group_mws,
+            _parents: dict[str, str] = parents,
+            _depth: int = depth,
+        ) -> tuple[bool, int]:
+            func_pos = source.find("func", search_from, close_paren)
+            func_paren = source.find("(", func_pos, close_paren) if func_pos >= 0 else -1
+            if func_paren < 0:
+                return False, skip_until
+            f_close = pairs.get(func_paren)
+            param_txt = (
+                source[func_paren + 1 : f_close]
+                if f_close is not None and f_close < close_paren
+                else ""
+            )
+            sub_var = param_txt.strip().split()[0] if param_txt.strip() else recv
+            bounds = _find_closure_bounds(func_paren, close_paren)
+            if bounds is None:
+                return False, skip_until
+            b_open, b_close = bounds
+            next_skip = max(skip_until, (b_close + 1) if b_close < end_limit else end_limit)
+            nested_mws: dict[str, list[str]] = defaultdict(list)
+            for k, v in _group_mws.items():
+                nested_mws[k] = list(v)
+            nested_mws[sub_var] = list(base_mws)
+            nested_parents = {k: v for k, v in _parents.items() if k != sub_var}
+            if next_skip < end_limit:
+                stack.append((next_skip, end_limit, _group_mws, _parents, _depth))
+            stack.append((b_open + 1, b_close, nested_mws, nested_parents, _depth + 1))
+            return True, next_skip
 
         skip_until = start_off
         for m in _GO_ROUTER_CALL_RE.finditer(source, start_off, end_off):
@@ -575,7 +721,14 @@ def _apply_go_routers(
             with_chain = m.group("with_chain") or ""
             meth = m.group("meth")
             open_paren = m.end() - 1
-            args_text, close_paren = _scan_balanced(source, open_paren, "(", ")")
+            raw_close = pairs.get(open_paren)
+            # Advance skip_until past this call (or end_off if unclosed) before any `continue`.
+            if raw_close is not None and raw_close < end_off:
+                close_paren = raw_close
+                skip_until = max(skip_until, close_paren + 1)
+            else:
+                close_paren = end_off
+                skip_until = end_off
             lineno = source.count("\n", 0, m.start()) + 1
 
             # Collect any chained `.With(mw1, mw2)` before this call.
@@ -585,7 +738,41 @@ def _apply_go_routers(
                     chained_mws.extend(_extract_mw_exprs(_split_top_level_args(wm.group(1))))
 
             base_mws = list(dict.fromkeys([*_effective_mws(recv), *chained_mws]))
-            args = _split_top_level_args(args_text)
+            inner_slice = source[open_paren + 1 : close_paren]
+
+            if meth == "Group":
+                # Chi `r.Group(func(r chi.Router) { ... })` vs Echo/Gin/Fiber `g := e.Group("/p", mws...)`
+                if inner_slice.lstrip().startswith("func"):
+                    pushed, skip_until = _schedule_closure(
+                        open_paren + 1, close_paren, end_off, skip_until, recv, base_mws
+                    )
+                    if pushed:
+                        break
+                    continue
+                if lhs:
+                    args = _split_top_level_args(inner_slice)
+                    group_mws[lhs] = list(dict.fromkeys([*base_mws, *_extract_mw_exprs(args)]))
+                    if lhs != recv:
+                        parents[lhs] = recv
+                continue
+
+            if meth == "Route":
+                # Chi `r.Route("/prefix", func(sub chi.Router) { ... })`
+                comma_idx = _first_comma_at_depth0(inner_slice)
+                if comma_idx >= 0 and inner_slice[comma_idx + 1 :].lstrip().startswith("func"):
+                    pushed, skip_until = _schedule_closure(
+                        open_paren + 1 + comma_idx,
+                        close_paren,
+                        end_off,
+                        skip_until,
+                        recv,
+                        base_mws,
+                    )
+                    if pushed:
+                        break
+                continue
+
+            args = _split_top_level_args(inner_slice)
 
             if meth == "Use":
                 added = _extract_mw_exprs(args)
@@ -599,50 +786,6 @@ def _apply_go_routers(
                     group_mws[lhs] = list(dict.fromkeys([*base_mws, *_extract_mw_exprs(args)]))
                     if lhs != recv:
                         parents[lhs] = recv
-                continue
-
-            if meth == "Group":
-                # Chi `r.Group(func(r chi.Router) { ... })` vs Echo/Gin/Fiber `g := e.Group("/p", mws...)`
-                if args and args[0].lstrip().startswith("func"):
-                    func_pos = source.find("func", open_paren, close_paren)
-                    func_paren = source.find("(", func_pos, close_paren) if func_pos >= 0 else -1
-                    if func_paren >= 0:
-                        param_txt, _ = _scan_balanced(source, func_paren, "(", ")")
-                        sub_var = param_txt.strip().split()[0] if param_txt.strip() else recv
-                        body_res = _find_closure_body(source, func_paren)
-                        if body_res is not None:
-                            b_open, b_close, _ = body_res
-                            nested_mws: dict[str, list[str]] = defaultdict(list)
-                            for k, v in group_mws.items():
-                                nested_mws[k] = list(v)
-                            nested_mws[sub_var] = list(base_mws)
-                            nested_parents = {k: v for k, v in parents.items() if k != sub_var}
-                            _process_block(b_open + 1, b_close, nested_mws, nested_parents)
-                            skip_until = max(skip_until, close_paren + 1)
-                elif lhs:
-                    group_mws[lhs] = list(dict.fromkeys([*base_mws, *_extract_mw_exprs(args)]))
-                    if lhs != recv:
-                        parents[lhs] = recv
-                continue
-
-            if meth == "Route":
-                # Chi `r.Route("/prefix", func(sub chi.Router) { ... })`
-                if len(args) >= 2 and args[1].lstrip().startswith("func"):
-                    func_pos = source.find("func", open_paren, close_paren)
-                    func_paren = source.find("(", func_pos, close_paren) if func_pos >= 0 else -1
-                    if func_paren >= 0:
-                        param_txt, _ = _scan_balanced(source, func_paren, "(", ")")
-                        sub_var = param_txt.strip().split()[0] if param_txt.strip() else recv
-                        body_res = _find_closure_body(source, func_paren)
-                        if body_res is not None:
-                            b_open, b_close, _ = body_res
-                            nested_mws = defaultdict(list)
-                            for k, v in group_mws.items():
-                                nested_mws[k] = list(v)
-                            nested_mws[sub_var] = list(base_mws)
-                            nested_parents = {k: v for k, v in parents.items() if k != sub_var}
-                            _process_block(b_open + 1, b_close, nested_mws, nested_parents)
-                            skip_until = max(skip_until, close_paren + 1)
                 continue
 
             if meth == "Mount":
@@ -671,10 +814,6 @@ def _apply_go_routers(
                 route_mws = _extract_mw_exprs(handler_args[:-1])
 
             _link_handler_and_mws(handler_expr, [*base_mws, *route_mws], lineno)
-            if close_paren > open_paren:
-                skip_until = max(skip_until, close_paren + 1)
-
-    _process_block(0, len(source), defaultdict(list))
 
     # Propagate Chi `r.Mount("/sub", subRouter())` middlewares to handlers registered inside `subRouter`.
     for target_expr, mws, lineno in mounted_subrouters:
@@ -954,7 +1093,7 @@ def _apply_go_async_closures(
             func_pos = source.find("func", open_paren, close_paren)
             func_paren = source.find("(", func_pos, close_paren) if func_pos >= 0 else -1
             if func_paren >= 0:
-                res = _find_closure_body(source, func_paren)
+                res = _find_closure_body(source, func_paren, close_paren)
                 if res is not None:
                     b_open, b_close, body = res
                     _link_closure_targets(caller, b_open, b_close, body, "errgroup_closure")

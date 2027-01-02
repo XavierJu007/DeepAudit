@@ -166,7 +166,12 @@ def resolve_rust_module_target(
     candidates: list[str] = []
     if raw_parts[0] == "crate":
         rel_parts = raw_parts[1:]
-        bases = [posixpath.join("src", *rel_parts), posixpath.join(*rel_parts)]
+        if rel_parts:
+            bases = [posixpath.join("src", *rel_parts), posixpath.join(*rel_parts)]
+        elif from_file in {"src/lib.rs", "src/main.rs", "lib.rs", "main.rs"}:
+            bases = [from_file]
+        else:
+            bases = ["src/lib.rs", "src/main.rs", "lib.rs", "main.rs"]
     elif raw_parts[0] == "self":
         rel_parts = raw_parts[1:]
         bases = [posixpath.join(from_dir, *rel_parts)] if rel_parts else [from_file]

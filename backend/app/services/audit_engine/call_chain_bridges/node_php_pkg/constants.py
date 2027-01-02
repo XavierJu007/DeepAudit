@@ -24,7 +24,7 @@ _NEXT_HOOK_ACTION_RE = re.compile(
 _TS_CALL_SITE_RE = re.compile(r"\b(?:([A-Za-z_$][\w$]*)\s*\.\s*)?([A-Za-z_$][\w$]*)\s*\(")
 
 _NEST_INJECT_PARAM_RE = re.compile(
-    r"@Inject\s*\(\s*([^)]+?)\s*\)\s*"
+    r"@Inject\s*\(\s*([^\s)]+(?:\s+[^\s)]+)*)\s*\)\s*"
     r"(?:(?:private|protected|public|readonly)\s+)*"
     r"([A-Za-z_$][\w$]*)\s*[!?]?(?:\s*:\s*([A-Za-z_$][\w$]*))?"
 )
@@ -93,7 +93,7 @@ _PHP_PREPARE_RE = re.compile(r"->prepare\s*\(\s*(['\"])([^'\"]*)\1\s*\)")
 _PHP_SAFE_GUARD_RE = re.compile(r"\b(?:basename|escapeshellarg|escapeshellcmd|in_array)\s*\(")
 
 _LARAVEL_JOB_STATIC_DISPATCH_RE = re.compile(
-    r"(?:\\?[A-Za-z_\\][\w\\]*\\)?([A-Z][A-Za-z0-9_]*)::(?:dispatch|dispatchSync|dispatchAfterResponse|dispatchIf|dispatchUnless)\s*\("
+    r"\b([A-Z][A-Za-z0-9_]*)::dispatch(?:Sync|AfterResponse|If|Unless)?\s*\("
 )
 _LARAVEL_BUS_DISPATCH_RE = re.compile(
     r"\b(?:(?:Bus|Queue)::(?:dispatch|dispatchSync|dispatchNow|push)|(?:\$this->)?dispatch(?:_sync|_now)?)\s*\("
