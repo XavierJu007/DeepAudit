@@ -24,6 +24,7 @@ import json
 import random
 import string
 import time
+import warnings
 from typing import Any
 
 import httpx
@@ -31,6 +32,7 @@ import pytest
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import event, select
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import deps
@@ -1001,8 +1003,11 @@ async def test_db_import_rejects_bad_ids_repo_urls_versions_and_size_cap(
             assert r_big.status_code == 413
             monkeypatch.setattr(database_ep, "MAX_IMPORT_BYTES", 50 * 1024 * 1024)
 
-            # Invalid JSON / top-level shapes / versions -> 400
+            # Invalid UTF-8 / JSON / top-level shapes / versions -> 400
             bad_raw_payloads: list[Any] = [
+                b"\xff\xfe\x00\x01",
+                b"\x80\x81\x82",
+                b'{"data":{"version":"2.0","user":{"id":"u1","name":"\xe4\xb8',
                 b"{not json",
                 b"[]",
                 b"123",
@@ -1012,6 +1017,10 @@ async def test_db_import_rejects_bad_ids_repo_urls_versions_and_size_cap(
                 {"data": []},
                 {"data": {"version": "9.9", "user": {"id": "u1"}}},
                 {"data": {"version": [], "user": {"id": "u1"}}},
+                {"data": {"version": "2.0", "user": "u1"}},
+                {"data": {"version": "2.0", "user": ["u1"]}},
+                {"data": {"version": "2.0", "user": 123}},
+                {"data": {"version": "2.0", "user": True}},
             ]
             for _ in range(12):
                 corrupt = json.dumps(_backup("u1", projects=[{"id": "p1", "name": "ok"}]))
@@ -1023,6 +1032,70 @@ async def test_db_import_rejects_bad_ids_repo_urls_versions_and_size_cap(
                     "/api/v1/database/import", files=_upload_json(raw), headers=headers
                 )
                 assert resp.status_code == 400, (raw, resp.status_code, resp.text)
+
+            # Missing or null user must return 403 (not 500 AttributeError).
+            for missing_user_payload in (
+                {"data": {"version": "2.0"}},
+                {"data": {"version": "2.0", "user": None}},
+            ):
+                resp = await client.post(
+                    "/api/v1/database/import",
+                    files=_upload_json(missing_user_payload),
+                    headers=headers,
+                )
+                assert resp.status_code == 403, (missing_user_payload, resp.status_code, resp.text)
+
+            # Non-list containers and non-dict elements across core sections -> 400.
+            for section in ("projects", "tasks", "issues", "instant_analyses"):
+                for bad_value in (
+                    "oops",
+                    {},
+                    {"id": "x1"},
+                    123,
+                    True,
+                    None,
+                    [None],
+                    ["x1"],
+                    [123],
+                    [[]],
+                ):
+                    resp = await client.post(
+                        "/api/v1/database/import",
+                        files=_upload_json(_backup("u1", **{section: bad_value})),
+                        headers=headers,
+                    )
+                    assert resp.status_code == 400, (
+                        section,
+                        bad_value,
+                        resp.status_code,
+                        resp.text,
+                    )
+
+            # Non-empty string parent FK required on tasks (project_id) and issues (task_id).
+            for section, fk_field, row_id in (
+                ("tasks", "project_id", "t-bad-fk"),
+                ("issues", "task_id", "i-bad-fk"),
+            ):
+                bad_fk_rows: list[dict[str, Any]] = [{"id": row_id}]
+                for bad_fk in (None, "", "   ", 123, [], {}):
+                    bad_fk_rows.append({"id": row_id, fk_field: bad_fk})
+                for row in bad_fk_rows:
+                    rollback_pid = f"p-rb-{section}"
+                    payload = _backup(
+                        "u1",
+                        projects=[{"id": rollback_pid, "name": "RB", "source_type": "zip"}],
+                        **{section: [row]},
+                    )
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", SAWarning)
+                        resp = await client.post(
+                            "/api/v1/database/import", files=_upload_json(payload), headers=headers
+                        )
+                    sa_warnings = [w for w in caught if issubclass(w.category, SAWarning)]
+                    assert resp.status_code == 400, (section, row, resp.status_code, resp.text)
+                    assert not sa_warnings, (section, row, [str(w.message) for w in sa_warnings])
+                    async with sessions() as db:
+                        assert await db.get(Project, rollback_pid) is None
 
             # Invalid IDs across project/task/issue/analysis sections -> 400
             for bad_id in (
@@ -1128,8 +1201,16 @@ async def test_db_import_rejects_bad_ids_repo_urls_versions_and_size_cap(
                 )
                 assert resp.status_code == 400, (bad_ts, resp.status_code, resp.text)
 
-            # Non-dict user_config.llm_config / other_config -> 400
+            # Non-dict user_config / llm_config / other_config -> 400; null user_config -> 200.
             for bad_uc in (
+                "bad",
+                "",
+                [],
+                ["x"],
+                123,
+                0,
+                False,
+                True,
                 {"llm_config": "bad", "other_config": {}},
                 {"llm_config": {}, "other_config": []},
                 {"llm_config": {"roleModels": "bad"}, "other_config": {}},
@@ -1142,6 +1223,13 @@ async def test_db_import_rejects_bad_ids_repo_urls_versions_and_size_cap(
                     headers=headers,
                 )
                 assert resp.status_code == 400, (bad_uc, resp.status_code, resp.text)
+
+            null_uc = await client.post(
+                "/api/v1/database/import",
+                files=_upload_json(_backup("u1", user_config=None)),
+                headers=headers,
+            )
+            assert null_uc.status_code == 200, null_uc.text
 
             # Same agent_task ID repeated in the same project is idempotent; across projects -> 400.
             dup_same_parent = _backup(

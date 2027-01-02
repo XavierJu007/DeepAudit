@@ -146,7 +146,9 @@ def _validate_import_programming_languages(raw: Any) -> list[str]:
     if raw is None:
         return []
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
-        raise HTTPException(status_code=400, detail="备份中的 programming_languages 必须为字符串数组")
+        raise HTTPException(
+            status_code=400, detail="备份中的 programming_languages 必须为字符串数组"
+        )
     return raw
 
 
@@ -163,6 +165,7 @@ def _validate_import_repository_url(raw_url: Any, repo_type: Any) -> str | None:
     except ValueError:
         raise HTTPException(status_code=400, detail="备份中包含无效或不受支持的仓库 URL") from None
     return cleaned
+
 
 _AgentRow = AgentTask | AuditSlice | AuditSastSignal | AgentFinding
 
@@ -620,8 +623,21 @@ async def import_database(
             raise HTTPException(status_code=400, detail="不支持的备份版本")
 
         # 验证用户ID（只能导入自己的数据）
-        if data.get("user", {}).get("id") != current_user.id:
+        user_data = data.get("user")
+        if user_data is not None and not isinstance(user_data, dict):
+            raise HTTPException(status_code=400, detail="无效的导入文件格式")
+        if (user_data or {}).get("id") != current_user.id:
             raise HTTPException(status_code=403, detail="只能导入自己的数据")
+
+        for section in ("projects", "tasks", "issues", "instant_analyses"):
+            if section in data:
+                rows = data[section]
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    raise HTTPException(status_code=400, detail=f"无效的备份记录 {section}")
+
+        user_config = data.get("user_config")
+        if user_config is not None and not isinstance(user_config, dict):
+            raise HTTPException(status_code=400, detail="备份中的用户配置无效")
 
         imported_count = {
             "projects": 0,
@@ -697,6 +713,8 @@ async def import_database(
                 if not existing_task:
                     # 检查项目是否存在
                     original_id = t_data.get("project_id")
+                    if not isinstance(original_id, str) or not original_id.strip():
+                        raise HTTPException(status_code=400, detail="无效的任务项目 ID")
                     task_project = await db.get(Project, remapped_ids.get(original_id, original_id))
                     if task_project and task_project.owner_id != current_user.id:
                         raise HTTPException(status_code=403, detail="无权向此项目导入任务")
@@ -732,7 +750,10 @@ async def import_database(
                 )
                 if not existing_issue:
                     # 检查任务是否存在
-                    issue_task = await db.get(AuditTask, i_data.get("task_id"))
+                    issue_task_id = i_data.get("task_id")
+                    if not isinstance(issue_task_id, str) or not issue_task_id.strip():
+                        raise HTTPException(status_code=400, detail="无效的问题任务 ID")
+                    issue_task = await db.get(AuditTask, issue_task_id)
                     if issue_task:
                         issue_project = await db.get(Project, issue_task.project_id)
                         if (
@@ -743,7 +764,7 @@ async def import_database(
                             raise HTTPException(status_code=403, detail="无权向此任务导入问题")
                         issue = AuditIssue(
                             id=issue_id,
-                            task_id=i_data.get("task_id"),
+                            task_id=issue_task_id,
                             file_path=i_data.get("file_path"),
                             line_number=i_data.get("line_number"),
                             column_number=i_data.get("column_number"),
@@ -791,7 +812,7 @@ async def import_database(
         await db.flush()
 
         # 5. 导入用户配置（合并）
-        if "user_config" in data and data["user_config"]:
+        if user_config:
             await load_runtime_allowed_endpoints(db)
             config_result = await db.execute(
                 select(UserConfig).where(UserConfig.user_id == current_user.id)
@@ -803,8 +824,8 @@ async def import_database(
                 db.add(config)
             existing_llm = json.loads(config.llm_config or "{}")
             existing_other = json.loads(config.other_config or "{}")
-            incoming_llm = data["user_config"].get("llm_config", {})
-            incoming_other = data["user_config"].get("other_config", {})
+            incoming_llm = user_config.get("llm_config", {})
+            incoming_other = user_config.get("other_config", {})
             if not isinstance(incoming_llm, dict) or not isinstance(incoming_other, dict):
                 raise HTTPException(status_code=400, detail="备份中的用户配置无效")
             validated_llm, validated_other = _validate_imported_user_config(
@@ -841,7 +862,7 @@ async def import_database(
 
         return {"message": "数据导入成功", "imported": imported_count}
 
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         await db.rollback()
         raise HTTPException(status_code=400, detail="无效的 JSON 文件格式") from None
     except InvalidToken:
