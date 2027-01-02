@@ -719,6 +719,11 @@ def test_regexes_linear_time_on_64kb_adversarial_inputs() -> None:
         'Bucket: aws.String("' + "x" * 65500,
         "Comment.where(" + '"' * 65000,
         "r.hset(" + "{a:1," * 10000,
+        "var x = " + "a." * 32768 + "b;",
+        "foo.bar_" * 8192,
+        "a()." * 16000 + "b;",
+        "A::" * 20000 + "B",
+        "a.b." * 16000 + "Add(",
     ]
     for name, pat in regex_objects:
         for idx, data in enumerate(payloads):
@@ -726,6 +731,26 @@ def test_regexes_linear_time_on_64kb_adversarial_inputs() -> None:
             pat.search(data)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             assert elapsed_ms < 50.0, f"{name} took {elapsed_ms:.1f}ms on payload[{idx}]"
+
+    # End-to-end 64KB dotted-chain checks against real _extract_writes_and_reads.
+    from app.services.audit_engine.second_order.models import _RepoModelIndex
+
+    dotted_cs = "var x = " + "a." * 32768 + "b;\n"
+    dotted_js_s3 = (
+        'import { S3Client } from "@aws-sdk/client-s3";\nconst x = ' + "a." * 32768 + "b;\n"
+    )
+    dotted_js_redis = 'import { createClient } from "redis";\nconst x = ' + "a." * 32768 + "b;\n"
+    dotted_rb = "x = " + "A::" * 20000 + "B\n"
+    for rel, content in (
+        ("Controllers/FooController.cs", dotted_cs),
+        ("app.js", dotted_js_s3),
+        ("cache.js", dotted_js_redis),
+        ("app/controllers/foo_controller.rb", dotted_rb),
+    ):
+        t0 = time.perf_counter()
+        storage_and_mq._extract_writes_and_reads([(rel, content)], _RepoModelIndex())
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"_extract_writes_and_reads({rel}) took {elapsed_ms:.1f}ms"
 
 
 def test_zero_type_ignore_in_owned_modules() -> None:

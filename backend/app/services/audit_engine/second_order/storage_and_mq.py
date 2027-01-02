@@ -151,7 +151,7 @@ _REDIS_RECEIVER_RE = re.compile(
 )
 
 _REDIS_WRITE_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*(?:\(\))?)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\(\))?(?:\.[A-Za-z_]\w*(?:\(\))?)*)\s*\.\s*"
     r"(set|Set|setex|SetEx|SetEX|setnx|SetNX|psetex|hset|hSet|HSet|hmset|hMSet|HMSet|"
     r"put|putIfAbsent|lpush|lPush|LPush|rpush|rPush|RPush|leftPush|rightPush|"
     r"sadd|sAdd|SAdd|zadd|zAdd|ZAdd|append|setCacheObject|setCacheList|setCacheMap)"
@@ -164,7 +164,7 @@ _REDIS_DO_WRITE_RE = re.compile(
 )
 
 _REDIS_READ_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*(?:\(\))?)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\(\))?(?:\.[A-Za-z_]\w*(?:\(\))?)*)\s*\.\s*"
     r"(get|Get|mget|mGet|MGet|hget|hGet|HGet|hgetall|hGetAll|HGetAll|hmget|hMGet|HMGet|"
     r"lpop|lPop|LPop|rpop|rPop|RPop|blpop|blPop|BLPop|brpop|brPop|BRPop|"
     r"lrange|lRange|LRange|getCacheObject|getCacheList|getCacheMap)"
@@ -183,7 +183,7 @@ _REDIS_VAR_ASSIGN_RE = re.compile(
 )
 
 _FILE_WRITE_RE = re.compile(
-    r"(?:\b([A-Za-z_][\w.]*)\s*\.\s*(transferTo|save|write_text|write_bytes)\s*\(([^;\n]{1,220})"
+    r"(?:(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*(transferTo|save|write_text|write_bytes)\s*\(([^;\n]{1,220})"
     r"|\b(Files\.(?:write|writeString|copy)|FileUtils\.(?:writeByteArrayToFile|writeStringToFile|copyFile)|"
     r"new\s+FileOutputStream|os\.WriteFile|ioutil\.WriteFile|os\.Create|"
     r"c\.SaveUploadedFile|ctx\.SaveUploadedFile|default_storage\.save|"
@@ -193,7 +193,7 @@ _FILE_WRITE_RE = re.compile(
 )
 
 _FILE_READ_RE = re.compile(
-    r"(?:\b([A-Za-z_][\w.]*)\s*\.\s*(read_text|read_bytes)\s*\(([^;\n]{0,180})"
+    r"(?:(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*(read_text|read_bytes)\s*\(([^;\n]{0,180})"
     r"|\b(Files\.(?:readAllBytes|readString|readAllLines|newInputStream|newBufferedReader)|"
     r"FileUtils\.(?:readFileToByteArray|readFileToString)|"
     r"new\s+FileInputStream|new\s+FileReader|os\.ReadFile|ioutil\.ReadFile|os\.Open|"
@@ -281,7 +281,7 @@ _EXTRA_REDIS_VAR_ASSIGN_RE = re.compile(
 )
 
 _EXTRA_REDIS_READ_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*(?:\(\))?)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\(\))?(?:\.[A-Za-z_]\w*(?:\(\))?)*)\s*\.\s*"
     r"(leftPop|rightPop|getAndDelete|entries)"
     r"\s*\(\s*([^;\n]{1,220})"
 )
@@ -351,33 +351,37 @@ _CS_NON_DBSET_PROPS = frozenset(
 )
 
 _CS_DBSET_WRITE_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*"
     r"(Add|AddAsync|AddRange|AddRangeAsync|Update|UpdateRange|Attach)\s*\("
 )
 
 _CS_SET_GENERIC_WRITE_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*)\s*\.\s*Set\s*<\s*([A-Za-z_]\w*)\s*>\s*\(\s*\)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*Set\s*<\s*([A-Za-z_]\w*)\s*>\s*\(\s*\)\s*\.\s*"
     r"(Add|AddAsync|AddRange|Update|UpdateRange)\s*\("
 )
 
-_CS_DIRECT_CTX_WRITE_RE = re.compile(r"\b([A-Za-z_][\w.]*)\s*\.\s*(Add|AddAsync|Update)\s*\(")
+_CS_DIRECT_CTX_WRITE_RE = re.compile(
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*(Add|AddAsync|Update)\s*\("
+)
 
-_CS_SAVE_CHANGES_RE = re.compile(r"\b([A-Za-z_][\w.]*)\s*\.\s*SaveChanges(?:Async)?\s*\(")
+_CS_SAVE_CHANGES_RE = re.compile(
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*SaveChanges(?:Async)?\s*\("
+)
 
 _CS_DBSET_READ_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*"
     r"(FromSqlRaw|FromSqlInterpolated|ToList|ToListAsync|FirstOrDefault|FirstOrDefaultAsync|"
     r"First|FirstAsync|Single|SingleAsync|SingleOrDefault|SingleOrDefaultAsync|Find|FindAsync|"
     r"Where|AsNoTracking|AsQueryable)\s*\("
 )
 
 _CS_SET_GENERIC_READ_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*)\s*\.\s*Set\s*<\s*([A-Za-z_]\w*)\s*>\s*\(\s*\)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*Set\s*<\s*([A-Za-z_]\w*)\s*>\s*\(\s*\)\s*\.\s*"
     r"(FromSqlRaw|ToList|ToListAsync|FirstOrDefault|FirstOrDefaultAsync|Find|FindAsync|Where)\s*\("
 )
 
 _CS_DAPPER_READ_RE = re.compile(
-    r"\b[A-Za-z_][\w.]*\s*\.\s*"
+    r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\.\s*"
     r"(Query|QueryAsync|QueryFirst|QueryFirstOrDefault|QueryFirstAsync|"
     r"QueryFirstOrDefaultAsync|QuerySingle|QuerySingleAsync)"
     r"\s*<\s*([A-Za-z_]\w*)\s*>\s*\("
@@ -387,7 +391,7 @@ _CS_VAR_NEW_RE = re.compile(r"\b(?:var|([A-Za-z_]\w*))\s+([a-z_]\w*)\s*=\s*new\s
 
 _CS_VAR_TRACKED_READ_RE = re.compile(
     r"(?<![\w<>,.?\[\]])(?:var|[A-Za-z_][\w<>,.?\[\]]{0,64})\s+([a-z_]\w*)\s*=\s*(?:await\s+)?"
-    r"([A-Za-z_][\w.]*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*"
+    r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*"
     r"(?:FirstOrDefault|FirstOrDefaultAsync|First|FirstAsync|Single|SingleAsync|"
     r"SingleOrDefault|SingleOrDefaultAsync|Find|FindAsync)\s*\("
 )
@@ -403,7 +407,7 @@ _CS_CONST_RHS_RE = re.compile(
 )
 
 _CSHTML_MODEL_RE = re.compile(
-    r"@model\s+(?:[A-Za-z_][\w.]*<\s*)?(?:[A-Za-z_][\w.]*\.)?([A-Z][A-Za-z0-9_]*)"
+    r"@model\s+(?:(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*<\s*)?(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.)?([A-Z][A-Za-z0-9_]*)"
 )
 
 _RB_CLASS_RE = re.compile(
@@ -465,12 +469,12 @@ _RB_NON_MODEL_CLASSES = frozenset(
 )
 
 _RB_AR_CLASS_WRITE_RE = re.compile(
-    r"\b([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)\s*\.\s*"
+    r"(?<![A-Za-z0-9_:])([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)\s*\.\s*"
     r"(create!?|update!?|update_all|insert|insert_all|upsert|find_or_create_by!?)\s*\(([^;\n]{0,260})"
 )
 
 _RB_AR_VAR_ASSIGN_RE = re.compile(
-    r"\b([a-z_]\w*)\s*=\s*([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)\s*\.\s*"
+    r"\b([a-z_]\w*)\s*=\s*([A-Z][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*)\s*\.\s*"
     r"(?:new|find|find_by!?|where|first|last|create!?)\b([^;\n]{0,220})"
 )
 
@@ -479,7 +483,7 @@ _RB_AR_VAR_WRITE_RE = re.compile(
 )
 
 _RB_AR_READ_RE = re.compile(
-    r"\b([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)\s*\.\s*"
+    r"(?<![A-Za-z0-9_:])([A-Z][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*)\s*\.\s*"
     r"(find_by_sql|where|find_by!?|find|all|first|last|pluck|order)\b"
 )
 
@@ -490,7 +494,7 @@ _RB_HASHROCKET_RE = re.compile(r":([a-z_][a-z0-9_]*)\s*=>")
 _RB_SIDEKIQ_IMPORT_RE = re.compile(r"\bSidekiq::(?:Worker|Job)\b|\bsidekiq_options\b")
 
 _RB_SIDEKIQ_ENQUEUE_RE = re.compile(
-    r"\b([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)"
+    r"(?<![A-Za-z0-9_:])([A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*)"
     r"(?:\s*\.\s*set\s*\([^)]{0,120}\))?\s*\.\s*"
     r"(perform_async|perform_in|perform_at|perform_bulk)\s*\("
 )
@@ -507,7 +511,7 @@ _S3_RECEIVER_RE = re.compile(
 )
 
 _S3_CALL_RE = re.compile(
-    r"\b([A-Za-z_][\w.]*)\s*\.\s*"
+    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.\s*"
     r"(put_object|get_object|PutObject|PutObjectWithContext|GetObject|GetObjectWithContext|"
     r"putObject|getObject|getObjectAsBytes)\s*\("
 )
