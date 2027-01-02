@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from app.services.finding_localization_service import apply_translation_overlay
+from app.utils.redaction import _CREDENTIAL_KEY, _REDACTED
 
 from . import _hr_attr
 from .diff_and_charts import (
@@ -260,6 +261,28 @@ def _extract_fuzz_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _redact_evidence_value(value: Any, redact: Callable[[Any], str]) -> Any:
+    if isinstance(value, Mapping):
+        name = value.get("name")
+        sensitive_header = isinstance(name, str) and bool(_CREDENTIAL_KEY.search(name))
+        return {
+            redact(k): (
+                _REDACTED
+                if (isinstance(k, str) and _CREDENTIAL_KEY.search(k))
+                or (k == "value" and sensitive_header)
+                else _redact_evidence_value(v, redact)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        if len(value) == 2 and isinstance(value[0], str) and _CREDENTIAL_KEY.search(value[0]):
+            return [redact(value[0]), _REDACTED]
+        return [_redact_evidence_value(item, redact) for item in value]
+    if isinstance(value, int | float | bool) or value is None:
+        return value
+    return redact(value)
+
+
 def _extract_topology_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
     data = _hr_attr("_extract_proof_mapping", _extract_proof_mapping)(raw, "topology_proof")
     if not data:
@@ -281,10 +304,11 @@ def _extract_topology_proof(raw: Mapping[str, Any]) -> dict[str, Any]:
     raw_evidence = data.get("evidence")
     evidence_text = ""
     if isinstance(raw_evidence, Mapping) and raw_evidence:
-        safe_ev = {
-            redact(k): redact(v)
-            for k, v in list(raw_evidence.items())[:12]
-        }
+        limited = dict(list(raw_evidence.items())[:12])
+        safe_ev = _redact_evidence_value(limited, redact)
+        evidence_text = json.dumps(safe_ev, ensure_ascii=False, sort_keys=True)
+    elif isinstance(raw_evidence, list | tuple) and raw_evidence:
+        safe_ev = _redact_evidence_value(raw_evidence[:12], redact)
         evidence_text = json.dumps(safe_ev, ensure_ascii=False, sort_keys=True)
     elif raw_evidence not in (None, "", [], {}):
         evidence_text = redact(raw_evidence)

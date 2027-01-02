@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -51,6 +51,7 @@ DEFAULT_STREAM_PATH_GRPC = "/shadowlens.v1.StreamService/LiveStream"
 STREAM_CAPABILITIES: tuple[str, ...] = ("heartbeat", "reverse_slice", "diff_cone", "events")
 
 _SESSION_QUEUE_MAXSIZE = 256
+_MAX_INFLIGHT_WHITEBOX_RPCS = 8
 _RECENT_EVENTS_MAXLEN = 25
 _MAX_CONSECUTIVE_BLANK_LINES = 64
 _PERM_CACHE_TTL_SECONDS = 15.0
@@ -419,17 +420,55 @@ class NornelleStreamHub:
             delivered += 1
         return delivered
 
-    def snapshot_status(self) -> dict[str, Any]:
-        """Return strictly redacted stream hub metrics and recent events."""
+    def snapshot_status(
+        self,
+        *,
+        viewer_user_id: str | None = None,
+        allowed_project_ids: Collection[str] | None = None,
+        is_admin: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return strictly redacted stream hub metrics and recent events.
+
+        When ``is_admin`` is ``False`` or caller scoping arguments are supplied,
+        ``sessions`` is filtered to ``viewer_user_id`` (with ``active_connections``
+        reflecting visible sessions) and ``recent_events`` is filtered to
+        ``allowed_project_ids`` (empty when omitted). Unscoped calls (all
+        arguments ``None``) or ``is_admin=True`` return the full hub snapshot.
+        """
+        scoped = is_admin is False or (
+            is_admin is not True
+            and (viewer_user_id is not None or allowed_project_ids is not None)
+        )
+        allowed_set = (
+            {str(pid) for pid in allowed_project_ids}
+            if allowed_project_ids is not None
+            else None
+        )
         with self._lock:
             avg_ms = (
                 round(self._reverse_slice_total_ms / self._reverse_slice_count, 2)
                 if self._reverse_slice_count > 0
                 else 0.0
             )
+            if scoped:
+                sessions = [
+                    sess.to_public_dict()
+                    for sess in self._sessions.values()
+                    if viewer_user_id is not None and sess.user_id == viewer_user_id
+                ]
+                recent_events = [
+                    dict(item)
+                    for item in self._recent_events
+                    if allowed_set is not None and item.get("project_id") in allowed_set
+                ]
+                active_connections = len(sessions)
+            else:
+                sessions = [sess.to_public_dict() for sess in self._sessions.values()]
+                recent_events = [dict(item) for item in self._recent_events]
+                active_connections = len(self._sessions)
             return {
-                "active_connections": len(self._sessions),
-                "sessions": [sess.to_public_dict() for sess in self._sessions.values()],
+                "active_connections": active_connections,
+                "sessions": sessions,
                 "frames_in": self._frames_in,
                 "frames_out": self._frames_out,
                 "heartbeats_in": self._heartbeats_in,
@@ -439,7 +478,7 @@ class NornelleStreamHub:
                 "reverse_slice_cache_hits": self._reverse_slice_cache_hits,
                 "diff_cone_count": self._diff_cone_count,
                 "verifypack_writebacks": self._verifypack_writebacks,
-                "recent_events": [dict(item) for item in self._recent_events],
+                "recent_events": recent_events,
             }
 
     def reset_for_tests(self) -> None:
@@ -544,12 +583,14 @@ class NornelleStreamASGIApp:
         self,
         transport: str = STREAM_TRANSPORT_NDJSON,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_concurrent_rpcs: int = _MAX_INFLIGHT_WHITEBOX_RPCS,
     ) -> None:
         norm = transport.strip().lower()
         if norm not in (STREAM_TRANSPORT_NDJSON, STREAM_TRANSPORT_GRPC):
             raise ValueError(f"Unsupported stream transport: {transport}")
         self.transport = norm
         self.max_frame_bytes = _normalize_max_frame_bytes(max_frame_bytes)
+        self.max_concurrent_rpcs = max(1, int(max_concurrent_rpcs))
 
     async def __call__(
         self,
@@ -658,20 +699,62 @@ class NornelleStreamASGIApp:
 
         in_flight: set[asyncio.Task[None]] = set()
         writer_task: asyncio.Task[None] | None = None
+        writer_failed = asyncio.Event()
         disconnected = False
         grpc_status = b"0"
         grpc_message = ""
 
         async def _writer_loop() -> None:
-            while True:
-                wire = await session.queue.get()
-                if wire is None:
-                    break
-                await send({"type": "http.response.body", "body": wire, "more_body": True})
+            try:
+                while True:
+                    wire = await session.queue.get()
+                    if wire is None:
+                        break
+                    await send({"type": "http.response.body", "body": wire, "more_body": True})
+            except asyncio.CancelledError:
+                writer_failed.set()
+                raise
+            except Exception as exc:
+                writer_failed.set()
+                logger.debug(
+                    "Nornelle stream writer terminated for session=%s: %s",
+                    session.session_id,
+                    redact_safe_text(exc, max_len=160),
+                )
+
+        async def _put_queue(item: bytes | None) -> bool:
+            if writer_failed.is_set():
+                return False
+            try:
+                session.queue.put_nowait(item)
+                return True
+            except asyncio.QueueFull:
+                pass
+            put_task = asyncio.create_task(session.queue.put(item))
+            fail_task = asyncio.create_task(writer_failed.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {put_task, fail_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if put_task in done and not put_task.cancelled():
+                    put_task.result()
+                    return not writer_failed.is_set()
+                return False
+            except BaseException:
+                for t in (put_task, fail_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(put_task, fail_task, return_exceptions=True)
+                raise
 
         async def _enqueue(message: dict[str, Any], *, heartbeat: bool = False) -> None:
             wire, fell_back = _encode_envelope(message, self.transport, self.max_frame_bytes)
-            await session.queue.put(wire)
+            if not await _put_queue(wire):
+                return
             nornelle_stream_hub.record_frame_out(session, heartbeat=heartbeat and not fell_back)
 
         try:
@@ -750,6 +833,21 @@ class NornelleStreamASGIApp:
                     return
 
                 if kind in ("reverse_slice_request", "diff_cone_request"):
+                    if len(in_flight) >= self.max_concurrent_rpcs:
+                        err_envelope = {
+                            "kind": "error",
+                            "timestamp": now_rfc3339(),
+                            "error": (
+                                f"too many concurrent whitebox requests "
+                                f"(limit {self.max_concurrent_rpcs})"
+                            ),
+                        }
+                        if msg_id:
+                            err_envelope["id"] = msg_id
+                        if project_id:
+                            err_envelope["project_id"] = project_id
+                        await _enqueue(err_envelope)
+                        return
                     task = asyncio.create_task(
                         self._handle_whitebox_rpc(session, kind, msg, _enqueue)
                     )
@@ -769,7 +867,29 @@ class NornelleStreamASGIApp:
                 await _enqueue(err_envelope)
 
             while True:
-                event = await receive()
+                if writer_failed.is_set():
+                    disconnected = True
+                    break
+                recv_task = asyncio.create_task(receive())
+                fail_task = asyncio.create_task(writer_failed.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {recv_task, fail_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except BaseException:
+                    for t in (recv_task, fail_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(recv_task, fail_task, return_exceptions=True)
+                    raise
+                if writer_failed.is_set() or recv_task not in done or recv_task.cancelled():
+                    disconnected = True
+                    break
+                event = recv_task.result()
                 event_type = event.get("type")
                 if event_type == "http.disconnect":
                     disconnected = True
@@ -787,7 +907,13 @@ class NornelleStreamASGIApp:
                         else:
                             frames, blank_lines = self._feed_ndjson_chunk(buf, chunk, blank_lines)
                         for raw_frame in frames:
+                            if writer_failed.is_set():
+                                disconnected = True
+                                break
                             await _dispatch_raw_frame(raw_frame)
+                        if disconnected or writer_failed.is_set():
+                            disconnected = True
+                            break
 
                     if not more_body:
                         if self.transport == STREAM_TRANSPORT_GRPC:
@@ -815,28 +941,30 @@ class NornelleStreamASGIApp:
                     )
                     break
 
-            if not disconnected and in_flight:
+            if not disconnected and not writer_failed.is_set() and in_flight:
                 await asyncio.gather(*list(in_flight), return_exceptions=True)
 
-            if not disconnected and writer_task is not None:
-                await session.queue.put(None)
-                await writer_task
+            if not disconnected and not writer_failed.is_set() and writer_task is not None:
+                enqueued_eof = await _put_queue(None)
+                if enqueued_eof:
+                    await writer_task
                 writer_task = None
 
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
-                if supports_trailers:
-                    trailer_headers = [(b"grpc-status", grpc_status)]
-                    if grpc_status != b"0" and grpc_message:
-                        trailer_headers.append(
-                            (b"grpc-message", quote(grpc_message, safe="").encode("ascii"))
+                if enqueued_eof and not writer_failed.is_set():
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    if supports_trailers:
+                        trailer_headers = [(b"grpc-status", grpc_status)]
+                        if grpc_status != b"0" and grpc_message:
+                            trailer_headers.append(
+                                (b"grpc-message", quote(grpc_message, safe="").encode("ascii"))
+                            )
+                        await send(
+                            {
+                                "type": "http.response.trailers",
+                                "headers": trailer_headers,
+                                "more_trailers": False,
+                            }
                         )
-                    await send(
-                        {
-                            "type": "http.response.trailers",
-                            "headers": trailer_headers,
-                            "more_trailers": False,
-                        }
-                    )
         finally:
             pending: list[asyncio.Task[Any]] = list(in_flight)
             if writer_task is not None and not writer_task.done():

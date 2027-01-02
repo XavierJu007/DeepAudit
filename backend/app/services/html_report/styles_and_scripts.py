@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 from app.services.audit_engine.audit_domain import (
@@ -273,6 +274,20 @@ def normalize_cwe_id(cwe_id: str | None) -> str | None:
     return f"CWE-{num}"
 
 
+_VULN_TYPE_PREFIX_TOKENS: frozenset[str] = frozenset({"deserial", "crypto"})
+_VULN_TYPE_PLURAL_TOKENS: frozenset[str] = frozenset({"secret", "credential"})
+
+
+@lru_cache(maxsize=128)
+def _vuln_token_pattern(token: str) -> re.Pattern[str]:
+    escaped = re.escape(token)
+    if token in _VULN_TYPE_PREFIX_TOKENS:
+        return re.compile(rf"(?<![a-z0-9]){escaped}")
+    if token in _VULN_TYPE_PLURAL_TOKENS:
+        return re.compile(rf"(?<![a-z0-9]){escaped}s?(?![a-z0-9])")
+    return re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
+
+
 def infer_cwe(finding: Mapping[str, Any]) -> str | None:
     explicit = _hr_attr('normalize_cwe_id', normalize_cwe_id)(finding.get("cwe_id"))
     if explicit:
@@ -282,7 +297,7 @@ def infer_cwe(finding: Mapping[str, Any]) -> str | None:
         if not text:
             continue
         for token, cwe in _VULN_TYPE_TO_CWE:
-            if token in text:
+            if _vuln_token_pattern(token).search(text):
                 return cwe
     return None
 
@@ -712,12 +727,13 @@ def build_compliance_matrix(
         sev = _hr_attr('norm_severity', norm_severity)(finding.get("severity"))
         severity_counts[sev] += 1
 
-        cwe = _hr_attr('infer_cwe', infer_cwe)(finding)
-        owasp_id, _ = _hr_attr('map_cwe_to_owasp', map_cwe_to_owasp)(cwe)
-        owasp_counts[owasp_id] = owasp_counts.get(owasp_id, 0) + 1
+        if _hr_attr('extract_issue_domain', extract_issue_domain)(finding) == "security":
+            cwe = _hr_attr('infer_cwe', infer_cwe)(finding)
+            owasp_id, _ = _hr_attr('map_cwe_to_owasp', map_cwe_to_owasp)(cwe)
+            owasp_counts[owasp_id] = owasp_counts.get(owasp_id, 0) + 1
 
-        if cwe and cwe in CWE_TOP_25_2024:
-            cwe_counts[cwe] = cwe_counts.get(cwe, 0) + 1
+            if cwe and cwe in CWE_TOP_25_2024:
+                cwe_counts[cwe] = cwe_counts.get(cwe, 0) + 1
 
         if _hr_attr('_extract_dual_proof_outcome', _extract_dual_proof_outcome)(finding, dp_by_id) == "VERIFIED_FIX":
             dual_proof_verified += 1

@@ -507,6 +507,15 @@ def update_alert_channel(
 ) -> dict[str, Any] | None:
     """Validate and atomically update an existing alert channel."""
     safe_project_id = _safe_storage_id(project_id, "project_id")
+    validated_url: str | None = None
+    if "url" in updates and updates["url"] is not None:
+        with _STORE_LOCK:
+            exists = any(
+                ch.get("id") == channel_id for ch in _load_channels_unlocked(safe_project_id)
+            )
+        if not exists:
+            return None
+        validated_url = validate_outbound_webhook_url(str(updates["url"]), resolver=resolver)
     with _STORE_LOCK:
         channels = _load_channels_unlocked(safe_project_id)
         for idx, existing in enumerate(channels):
@@ -523,8 +532,8 @@ def update_alert_channel(
                 if norm_provider not in ALERT_PROVIDERS:
                     raise ValueError(f"Unsupported alert provider: {updates['provider']!r}")
                 updated["provider"] = norm_provider
-            if "url" in updates and updates["url"] is not None:
-                updated["url"] = validate_outbound_webhook_url(str(updates["url"]), resolver=resolver)
+            if validated_url is not None:
+                updated["url"] = validated_url
             if clear_secret:
                 updated["encrypted_secret"] = None
             elif "secret" in updates and updates["secret"] is not None:
@@ -709,19 +718,30 @@ def _channel_matches(
     return _SEVERITY_RANK[highest] >= min_rank
 
 
+def _apply_extra_secret_redaction(value: Any, extra_secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value, *extra_secrets)
+    if isinstance(value, dict):
+        return {
+            (redact_secrets(k, *extra_secrets) if isinstance(k, str) else k): (
+                _apply_extra_secret_redaction(v, extra_secrets)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_apply_extra_secret_redaction(item, extra_secrets) for item in value]
+    return value
+
+
 def _redact_summary_payload(task_summary: dict[str, Any], *extra_secrets: str | None) -> dict[str, Any]:
     sanitized = redact_log_value(task_summary)
     if not isinstance(sanitized, dict):
         return {}
-    if extra_secrets:
-        serialized = json.dumps(sanitized, ensure_ascii=False)
-        cleaned = redact_secrets(serialized, *extra_secrets)
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            return {}
+    active_secrets = tuple(s for s in extra_secrets if s)
+    if active_secrets:
+        redacted = _apply_extra_secret_redaction(sanitized, active_secrets)
+        if isinstance(redacted, dict):
+            return redacted
     return sanitized
 
 
@@ -869,7 +889,9 @@ async def send_alert_channel(
     redact_tokens = (secret, raw_url, *_extract_url_query_secrets(raw_url))
 
     try:
-        validated_url = validate_outbound_webhook_url(raw_url, resolver=resolver)
+        validated_url = await asyncio.to_thread(
+            validate_outbound_webhook_url, raw_url, resolver=resolver
+        )
         redacted_summary = _redact_summary_payload(task_summary, *redact_tokens)
         title, body_md, color = _format_alert_message(resolved_project_id, event, redacted_summary)
         title = redact_secrets(title, *redact_tokens)

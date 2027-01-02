@@ -431,8 +431,9 @@ def _render_attack_path_svg(
     width = pad_x * 2 + count * node_w + max(0, count - 1) * gap_x
     height = pad_y * 2 + node_h
 
+    safe_title = _hr_attr("safe_redact", safe_redact)(title)
     parts = [
-        f'<svg class="dag-svg" role="img" aria-label="{_hr_attr('_esc', _esc)(title)}" '
+        f'<svg class="dag-svg" role="img" aria-label="{_hr_attr("_esc", _esc)(safe_title)}" '
         f'viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
         "<defs>",
     ]

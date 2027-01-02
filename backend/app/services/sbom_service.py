@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from app.services.audit_engine.reachable_sca import _is_test_path
 from app.services.audit_engine.vuln_db.scanner import (
     _MANIFEST_PARSERS,
     _MAX_MANIFEST_BYTES,
@@ -23,6 +24,24 @@ from app.services.audit_engine.vuln_db.store import OfflineVulnDbStore
 _SBOM_NAMESPACE = uuid.UUID("a3f7f0e2-5d41-4c9a-9f6b-1e8d7b2c4a10")
 _SAFE_NAME_RE = re.compile(r"[^a-z0-9_-]+")
 _CWE_NUM_RE = re.compile(r"(\d+)")
+_MAX_SOURCE_SCAN_BYTES = 1_048_576
+_REACHABLE_SCA_EXT_TO_ECOSYSTEMS: dict[str, tuple[str, ...]] = {
+    ".py": ("pypi",),
+    ".js": ("npm",),
+    ".jsx": ("npm",),
+    ".mjs": ("npm",),
+    ".cjs": ("npm",),
+    ".ts": ("npm",),
+    ".tsx": ("npm",),
+    ".mts": ("npm",),
+    ".cts": ("npm",),
+    ".java": ("maven",),
+    ".go": ("go", "golang"),
+}
+_REACHABLE_SCA_SUPPORTED_ECOSYSTEMS: frozenset[str] = frozenset(
+    {"pypi", "npm", "maven", "go", "golang"}
+)
+_UNSUPPORTED_JVM_EXTS: frozenset[str] = frozenset({".kt", ".kts", ".scala", ".groovy"})
 _ECOSYSTEM_TO_PURL: dict[str, str] = {
     "pypi": "pypi",
     "npm": "npm",
@@ -166,6 +185,40 @@ def _collect_dependencies(root: Path) -> list[tuple[str, str, str, str]]:
     return collected
 
 
+def _detect_scanned_ecosystems(root: Path) -> set[str]:
+    """Return ecosystems with at least one scannable production source file under *root*."""
+    scanned: set[str] = set()
+    has_unsupported_jvm = False
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [
+            d for d in sorted(dirnames) if d not in _SKIP_DIRS and not (current / d).is_symlink()
+        ]
+        for filename in sorted(filenames):
+            fpath = current / filename
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            rel_posix = fpath.relative_to(root).as_posix()
+            if _is_test_path(rel_posix):
+                continue
+            ext = fpath.suffix.lower()
+            if ext in _UNSUPPORTED_JVM_EXTS:
+                has_unsupported_jvm = True
+                continue
+            ecos = _REACHABLE_SCA_EXT_TO_ECOSYSTEMS.get(ext)
+            if not ecos:
+                continue
+            try:
+                if fpath.stat().st_size > _MAX_SOURCE_SCAN_BYTES:
+                    continue
+            except OSError:
+                continue
+            scanned.update(ecos)
+    if has_unsupported_jvm:
+        scanned.discard("maven")
+    return scanned
+
+
 def generate_cyclonedx_sbom(
     project_root: Path,
     project_name: str,
@@ -181,11 +234,14 @@ def generate_cyclonedx_sbom(
     active_store = store if store is not None else OfflineVulnDbStore()
     reachability_by_id: dict[str, tuple[str, int, int]] = {}
     source_files_scanned = 0
+    scanned_ecosystems: set[str] = set()
     if include_reachability:
         from app.services.reachable_sca import analyze_reachable_sca
 
         sca_result = analyze_reachable_sca(root, online_osv=False, store=active_store)
         source_files_scanned = int(sca_result["summary"].get("source_files_scanned") or 0)
+        if source_files_scanned > 0:
+            scanned_ecosystems = _detect_scanned_ecosystems(root)
         rank = {"reachable_confirmed": 0, "imported_only": 1, "unreachable_dependency": 2}
         for hit in sca_result.get("findings", ()):
             vid_key = str(hit["cve_id"]).upper()
@@ -208,6 +264,7 @@ def generate_cyclonedx_sbom(
     vuln_map: dict[str, dict[str, Any]] = {}
     vuln_affects: dict[str, dict[str, str]] = {}
     vuln_manifests: dict[str, set[str]] = {}
+    vuln_ecosystems: dict[str, set[str]] = {}
 
     for eco, pkg, version, manifest_rel in _collect_dependencies(root):
         purl, group, comp_name = _build_purl_and_parts(eco, pkg, version)
@@ -260,9 +317,11 @@ def generate_cyclonedx_sbom(
                 vuln_map[vid] = entry
                 vuln_affects[vid] = {}
                 vuln_manifests[vid] = set()
+                vuln_ecosystems[vid] = set()
                 vuln_map[vid]["_fixed_version"] = fixed_version
             vuln_affects[vid][purl] = version
             vuln_manifests[vid].add(manifest_rel)
+            vuln_ecosystems[vid].add(eco.strip().lower())
 
     components: list[dict[str, Any]] = []
     for purl in sorted(comp_map):
@@ -292,29 +351,62 @@ def generate_cyclonedx_sbom(
             detail += f" Fixed in {fixed_version}."
         analysis: dict[str, Any] = {"state": "in_triage", "detail": detail}
         if include_reachability:
-            reach_status, call_count, import_count = reachability_by_id.get(
-                vid.upper(), ("unreachable_dependency", 0, 0)
+            reach_hit = reachability_by_id.get(vid.upper())
+            affected_ecos = vuln_ecosystems.get(vid) or set()
+            ecos_supported = bool(affected_ecos) and affected_ecos.issubset(
+                _REACHABLE_SCA_SUPPORTED_ECOSYSTEMS
             )
+            ecos_scanned = ecos_supported and affected_ecos.issubset(scanned_ecosystems)
             props = list(entry.get("properties") or ())
-            props.append({"name": "shadowlens:reachability", "value": reach_status})
-            props.append({"name": "shadowlens:call_sites_count", "value": str(call_count)})
-            entry["properties"] = props
-            if source_files_scanned == 0:
-                analysis["detail"] = f"{detail} No source files available for reachability check."
-            elif reach_status == "reachable_confirmed":
+            if reach_hit is not None and reach_hit[0] == "reachable_confirmed":
+                reach_status, call_count, _import_count = reach_hit
+                props.append({"name": "shadowlens:reachability", "value": reach_status})
+                props.append({"name": "shadowlens:call_sites_count", "value": str(call_count)})
                 analysis["state"] = "exploitable"
                 analysis["detail"] = (
                     f"{detail} Reachability confirmed ({call_count} call site(s))."
                 )
-            elif reach_status == "imported_only":
+            elif reach_hit is not None and reach_hit[0] == "imported_only":
+                reach_status, call_count, import_count = reach_hit
+                props.append({"name": "shadowlens:reachability", "value": reach_status})
+                props.append({"name": "shadowlens:call_sites_count", "value": str(call_count)})
                 analysis["state"] = "in_triage"
                 analysis["detail"] = (
                     f"{detail} Package imported ({import_count} site(s)), no vulnerable symbol call matched."
                 )
-            else:
+            elif (
+                reach_hit is not None
+                and reach_hit[0] == "unreachable_dependency"
+                and source_files_scanned > 0
+                and ecos_scanned
+            ):
+                reach_status, call_count, _import_count = reach_hit
+                props.append({"name": "shadowlens:reachability", "value": reach_status})
+                props.append({"name": "shadowlens:call_sites_count", "value": str(call_count)})
                 analysis["state"] = "not_affected"
                 analysis["justification"] = "code_not_reachable"
                 analysis["detail"] = f"{detail} Dependency not imported in production source."
+            elif not ecos_supported:
+                props.append(
+                    {"name": "shadowlens:reachability", "value": "reachability_unsupported"}
+                )
+                props.append({"name": "shadowlens:call_sites_count", "value": "0"})
+                eco_list = ", ".join(sorted(affected_ecos)) or "unknown"
+                analysis["detail"] = (
+                    f"{detail} Reachability analysis is not supported for ecosystem(s): {eco_list}."
+                )
+            else:
+                props.append({"name": "shadowlens:reachability", "value": "unknown"})
+                props.append({"name": "shadowlens:call_sites_count", "value": "0"})
+                if source_files_scanned == 0 or not ecos_scanned:
+                    analysis["detail"] = (
+                        f"{detail} No source files available for reachability check."
+                    )
+                else:
+                    analysis["detail"] = (
+                        f"{detail} Reachability analysis did not evaluate this advisory."
+                    )
+            entry["properties"] = props
         entry["analysis"] = analysis
         vulnerabilities.append(entry)
 

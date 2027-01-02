@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -153,28 +154,61 @@ def _extract_issue_domain(finding: Any) -> str:
     )
 
 
+def _normalize_pr_api_base(url: str) -> tuple[str, int, str] | None:
+    raw = str(url or "").strip()
+    if not raw or "?" in raw or "#" in raw or "\\" in raw:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        return None
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        return None
+    raw_path = parsed.path or ""
+    if "//" in raw_path:
+        return None
+    if raw_path:
+        segments = [seg for seg in raw_path.split("/") if seg]
+        if any(seg in (".", "..") for seg in segments):
+            return None
+        norm_path = "/" + "/".join(segments) if segments else ""
+    else:
+        norm_path = ""
+    return (host, port, norm_path)
+
+
 def is_trusted_pr_api_base(api_base: str, provider: str) -> bool:
     """Return True when ``api_base`` matches the provider default or operator allowlist."""
     norm_provider = str(provider).strip().lower()
     default_base = _DEFAULT_API_BASES.get(norm_provider)
     if not default_base:
         return False
-    raw = str(api_base or "").strip().rstrip("/")
+    raw = str(api_base or "").strip()
     if not raw:
         return True
-    parsed = urlsplit(raw)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
+    candidate = _normalize_pr_api_base(raw)
+    if candidate is None:
         return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    origin = f"https://{parsed.hostname.lower()}{f':{parsed.port}' if parsed.port else ''}"
-    allowed = {default_base.rstrip("/")}
+    allowed: set[tuple[str, int, str]] = set()
+    norm_default = _normalize_pr_api_base(default_base)
+    if norm_default is not None:
+        allowed.add(norm_default)
     extra_raw = os.getenv("SHADOWLENS_TRUSTED_PR_API_BASES", "")
     for entry in extra_raw.split(","):
-        cleaned = entry.strip().rstrip("/")
-        if cleaned:
-            allowed.add(cleaned.lower())
-    return raw.lower() in allowed or origin in allowed
+        norm_entry = _normalize_pr_api_base(entry)
+        if norm_entry is not None:
+            allowed.add(norm_entry)
+    return candidate in allowed
 
 
 def _is_finding_suppressed(
@@ -575,11 +609,26 @@ async def publish_pr_review(
         else _validate_repo_segments(repo, min_parts=2)
     )
     repo_clean = "/".join(repo_parts)
-    resolved_api_base = validate_outbound_webhook_url(
-        (api_base or _DEFAULT_API_BASES[norm_provider]).strip(),
-        resolver=resolver,
-        resolve_dns=not dry_run,
-    ).rstrip("/")
+    raw_api_base = (api_base or _DEFAULT_API_BASES[norm_provider]).strip()
+    if "?" in raw_api_base or "#" in raw_api_base:
+        raise ValueError("PR/MR API base URL must not contain query or fragment")
+    if dry_run:
+        resolved_api_base = validate_outbound_webhook_url(
+            raw_api_base,
+            resolver=resolver,
+            resolve_dns=False,
+        ).rstrip("/")
+    else:
+        if not is_trusted_pr_api_base(raw_api_base, norm_provider):
+            raise ValueError("Custom PR/MR API base URL is not in the trusted allowlist")
+        resolved_api_base = (
+            await asyncio.to_thread(
+                validate_outbound_webhook_url,
+                raw_api_base,
+                resolver=resolver,
+                resolve_dns=True,
+            )
+        ).rstrip("/")
 
     clean_token = token.strip() if isinstance(token, str) and token.strip() else None
     if not dry_run and not clean_token:

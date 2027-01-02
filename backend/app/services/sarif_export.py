@@ -15,7 +15,7 @@ from app.services.finding_diff import (
     normalize_rel_path,
     normalize_severity,
 )
-from app.utils.redaction import redact_secrets
+from app.utils.redaction import _CREDENTIAL_KEY, _REDACTED, redact_secrets
 
 _SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 _SARIF_VERSION = "2.1.0"
@@ -30,7 +30,9 @@ def _safe_sarif_rel_path(raw: Any) -> str:
     text = str(raw).strip().replace("\\", "/")
     if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return ""
-    if _WINDOWS_DRIVE_RE.match(text):
+    if text.startswith("/workspace/"):
+        text = text[len("/workspace/") :]
+    if text.startswith("/") or _WINDOWS_DRIVE_RE.match(text):
         return ""
     norm = normalize_rel_path(text)
     if not norm or norm == ".." or norm.startswith("../") or "/../" in norm:
@@ -269,15 +271,30 @@ def _build_region(item: Any, kind: Literal["audit", "agent"]) -> dict[str, Any] 
     return region
 
 
-def _redact_tree(value: Any) -> Any:
+def _redact_tree(value: Any, *, parent_key: str | None = None) -> Any:
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, Mapping):
-        return {
-            redact_secrets(k) if isinstance(k, str) else k: _redact_tree(v)
-            for k, v in value.items()
-        }
+        name = value.get("name")
+        sensitive_header = isinstance(name, str) and bool(_CREDENTIAL_KEY.search(name))
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            clean_k = redact_secrets(k) if isinstance(k, str) else k
+            is_oast_canary = (
+                parent_key == "oast_proof" and isinstance(k, str) and k.lower() == "token"
+            )
+            if is_oast_canary:
+                out[clean_k] = _redact_tree(v)
+            elif (isinstance(k, str) and _CREDENTIAL_KEY.search(k)) or (
+                k == "value" and sensitive_header
+            ):
+                out[clean_k] = _REDACTED
+            else:
+                out[clean_k] = _redact_tree(v, parent_key=k if isinstance(k, str) else None)
+        return out
     if isinstance(value, list | tuple):
+        if len(value) == 2 and isinstance(value[0], str) and _CREDENTIAL_KEY.search(value[0]):
+            return [redact_secrets(value[0]), _REDACTED]
         return [_redact_tree(v) for v in value]
     return value
 

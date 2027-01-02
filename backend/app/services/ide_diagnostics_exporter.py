@@ -68,7 +68,9 @@ def _safe_rel_path(raw: Any) -> str:
     text = str(raw).strip().replace("\\", "/")
     if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return ""
-    if _WINDOWS_DRIVE_RE.match(text):
+    if text.startswith("/workspace/"):
+        text = text[len("/workspace/") :]
+    if text.startswith("/") or _WINDOWS_DRIVE_RE.match(text):
         return ""
     norm = normalize_rel_path(text)
     if not norm or norm == ".." or norm.startswith("../") or "/../" in norm:
@@ -310,10 +312,19 @@ def _parse_unified_diff_to_changes(patch_text: str, *, fallback_rel_path: str) -
         removed_count = 0
         added_lines = []
 
-    for line in lines:
-        if in_hunk and old_remaining == 0 and new_remaining == 0:
-            _flush()
-            in_hunk = False
+    for idx, line in enumerate(lines):
+        if in_hunk:
+            is_new_file = line.startswith("diff --git ") or (
+                line.startswith("--- ")
+                and idx + 1 < len(lines)
+                and lines[idx + 1].startswith("+++ ")
+            )
+            if (old_remaining == 0 and new_remaining == 0) or is_new_file:
+                _flush()
+                in_hunk = False
+                if line.startswith("diff --git "):
+                    current_old_path = ""
+                    current_rel_path = ""
 
         if not in_hunk:
             if line.startswith("--- "):
@@ -356,6 +367,11 @@ def _parse_unified_diff_to_changes(patch_text: str, *, fallback_rel_path: str) -
             orig_line += 1
             old_remaining = max(old_remaining - 1, 0)
             new_remaining = max(new_remaining - 1, 0)
+        elif line == "" and old_remaining > 0 and new_remaining > 0:
+            _flush()
+            orig_line += 1
+            old_remaining -= 1
+            new_remaining -= 1
         elif line.startswith("-"):
             if span_start is None:
                 span_start = orig_line
