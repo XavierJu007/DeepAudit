@@ -1,5 +1,11 @@
 const REDACTED = "[REDACTED]";
-const credentialKey = /(?:authorization|cookies?|passwords?|passwd|api[_-]?keys?|tokens?|secrets?|custom[_-]?headers)(?:[_-]?(?:key|value|hash|confirmation))?$/i;
+const CREDENTIAL_KEY_BODY =
+  "(?:authorization|cookies?|passwords?|passwd|api[_-]?keys?|tokens?|secrets?|custom[_-]?headers)(?:[_-]?(?:key|value|hash|confirmation))?";
+const credentialKey = new RegExp(`${CREDENTIAL_KEY_BODY}$`, "i");
+const credentialAssignmentRe = new RegExp(
+  `((?<![\\w-])[\\w-]*${CREDENTIAL_KEY_BODY}["']?\\s*[:=]\\s*)(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s&;,"'}]+)`,
+  "gi",
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -15,7 +21,7 @@ function redactText(text: string): string {
     .replace(/(?:https?:\/\/|\/)[^\s"'<>]+/gi, sanitizeLogUrl)
     .replace(/\b((?:proxy-)?authorization|(?:set-)?cookie)\s*:\s*[^\r\n]*/gi, "$1: [REDACTED]")
     .replace(/\b(Bearer|Basic)\s+[^\s"'<>;,\]}]+/gi, "$1 [REDACTED]")
-    .replace(/(\b[\w-]*(?:authorization|cookies?|password|passwd|api[_-]?key|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&;,"'}]+)/gi, "$1[REDACTED]");
+    .replace(credentialAssignmentRe, "$1[REDACTED]");
 }
 
 /** Make a detached, JSON-safe copy before handing data to storage, listeners or the console. */
@@ -43,7 +49,7 @@ export function sanitizeLogData(input: unknown): unknown {
           // Fetch header tuples and split console arguments can put the value after its label.
           const previous = value[index - 1];
           const label = typeof previous === "string" ? previous.replace(/\s*[:=]?\s*(?:%[soO])?\s*$/, "") : "";
-          return credentialKey.test(label) || /\bBearer$/i.test(label) ? REDACTED : scrub(item);
+          return credentialKey.test(label) || /\b(?:Bearer|Basic)$/i.test(label) ? REDACTED : scrub(item);
         });
       }
       if (value.isAxiosError || value.name === "AxiosError" || (isRecord(value.response) && "status" in value.response)) {

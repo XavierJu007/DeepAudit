@@ -419,7 +419,7 @@ export function SecurityControlsSection({ controls, onOpenSource }: SecurityCont
               <ul className="divide-y divide-border/40 text-xs">
                 {group.controls.map((ctrl, idx) => {
                   const filePath = ctrl.file_path?.trim() || null;
-                  const lineNo = typeof ctrl.line === "number" && ctrl.line > 0 ? ctrl.line : null;
+                  const lineNo = typeof ctrl.line === "number" && Number.isFinite(ctrl.line) && ctrl.line > 0 ? ctrl.line : null;
                   const loc = locationLabel(filePath, lineNo);
                   const tone = controlStatusTone(ctrl.status);
                   const rawCat = ctrl.category?.trim();

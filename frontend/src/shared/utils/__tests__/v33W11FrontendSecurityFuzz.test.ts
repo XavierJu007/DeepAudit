@@ -178,9 +178,16 @@ function assertNoActiveDomInjection(doc: Document, options: { allowHeaderSvg?: b
 
 function isStrictRootRelativePath(value: string): boolean {
   if (!value.startsWith("/")) return false;
-  if (/^\/[\\/]/.test(value)) return false;
-  if (/^\/[\t\r\n]+[\\/]/.test(value)) return false;
-  return true;
+  if (/^\/[\\/\s]/.test(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) return false;
+  }
+  try {
+    return new URL(value, "https://shadowlens.invalid").origin === "https://shadowlens.invalid";
+  } catch {
+    return false;
+  }
 }
 
 beforeEach(async () => {
@@ -202,8 +209,6 @@ describe("w11 frontend security fuzz: report-export/htmlReport.ts", () => {
     expect(safeReportUrl("")).toBeNull();
     expect(safeReportUrl("   ")).toBeNull();
 
-    // Note: /\\, /\t/, /\n/, /\r/ protocol-relative bypasses tracked as w11-sec-12 bug #1
-    // (htmlReport.ts:26-27) for follow-up w11-fix-* regression coverage.
     const blockedUrls = [
       "javascript:alert(1)",
       "JaVaScRiPt:alert(1)",
@@ -220,6 +225,15 @@ describe("w11 frontend security fuzz: report-export/htmlReport.ts", () => {
       "//evil.example/path",
       "///evil.example/path",
       "  //evil.example/path",
+      "/\\evil.example/path",
+      "/\t/evil.example/path",
+      "/\n/evil.example/path",
+      "/\r/evil.example/path",
+      "/ /evil.example/path",
+      "/\u0000/evil.example/path",
+      "/\u00a0/evil.example/path",
+      "/reports\\evil.example",
+      "/reports\t/evil.example",
       "relative/path.html",
       "example.com/path",
     ];
@@ -247,7 +261,7 @@ describe("w11 frontend security fuzz: report-export/htmlReport.ts", () => {
       if (mode === 0) {
         candidate = `${prefix}${obfuscateScheme(rng.pick(DANGEROUS_SCHEMES), rng)}:${rng.pick(["alert(1)", "//evil.example", "text/html,<svg>", "///etc/passwd"])}`;
       } else if (mode === 1) {
-        candidate = `${prefix}${rng.pick(["//", "///", "////"])}evil-${rng.hex(4)}.example/${rng.hex(4)}`;
+        candidate = `${prefix}${rng.pick(["//", "///", "////", "/\\", "/\t/", "/\n/", "/\r/", "/ /", "/\u0000/", "/\u00a0/"])}evil-${rng.hex(4)}.example/${rng.hex(4)}`;
       } else if (mode === 2) {
         candidate = `${prefix}${obfuscateScheme(rng.pick(["http", "https", "mailto"]), rng)}:${rng.bool() ? "//" : ""}example-${rng.hex(3)}.org/${rng.hex(4)}`;
       } else if (mode === 3) {
@@ -338,6 +352,10 @@ describe("w11 frontend security fuzz: report-export/htmlReport.ts", () => {
       "[js](javascript:alert(1))",
       "[ent](&#106;avascript:alert(1))",
       "[proto-rel](<//evil.example>)",
+      "[bs](/\\evil.example)",
+      "[tab](</\t/evil.example>)",
+      "[nl](</\n/evil.example>)",
+      "[cr](</\r/evil.example>)",
       "[ok](https://example.org/doc \"Doc\\\" onmouseover=\\\"1\")",
       "```js\"onerror=\"alert(1)\n<script>alert(1)</script>\n```",
       "| <svg onload=1> |\n| --- |\n| [x](javascript:alert(1)) |",
@@ -560,32 +578,26 @@ describe("w11 frontend security fuzz: logRedaction.ts", () => {
 
   it("fuzzes sanitizeLogData to redact secrets across strings, tuples, objects, errors, JSON, and circular graphs", () => {
     const rng = createRng(MASTER_SEED ^ 0x302);
-    // Keys redacted consistently by both credentialKey (:2) and redactText (:18).
-    // Note: password_hash, token_value, api_key_confirmation, custom_headers in free text
-    // and ["Basic", sec] / ["Authorization: Basic", sec] tuples tracked as w11-sec-12 bugs #2-#3.
     const credKeys = [
       "Authorization",
       "Proxy-Authorization",
       "Cookie",
       "Set-Cookie",
       "password",
+      "password_hash",
       "passwd",
       "apiKey",
       "api_key",
-      "access_token",
-      "clientSecret",
-    ] as const;
-    const objectOnlyCredKeys = [
-      "password_hash",
       "api_key_confirmation",
+      "access_token",
       "token_value",
+      "clientSecret",
       "custom_headers",
     ] as const;
 
     for (let i = 0; i < 200; i++) {
       const sec = `SL_FUZZ_SEC_${i}_${rng.hex(8)}`;
       const key = rng.pick(credKeys);
-      const objKey = rng.pick(objectOnlyCredKeys);
       const samples: unknown[] = [
         `Authorization: Bearer ${sec}`,
         `Proxy-Authorization: Basic ${sec}`,
@@ -594,21 +606,25 @@ describe("w11 frontend security fuzz: logRedaction.ts", () => {
         `Bearer ${sec}`,
         `Basic ${sec}`,
         `${key}=${sec}&ok=1`,
+        `token_value=${sec}&ok=1`,
+        `password_hash=${sec}&ok=1`,
+        `api_key_confirmation=${sec}&ok=1`,
+        `custom_headers=${sec}&ok=1`,
         `${key}="${sec}\\"tail"`,
         `${key}: '${sec}'`,
         `https://alice:${sec}@api.example.org/v1?token=${sec}#state=${sec}`,
         JSON.stringify({ [key]: sec, nested: { url: `/cb?code=${sec}` } }),
-        JSON.stringify({ [objKey]: sec }),
         JSON.stringify({ __proto__: { token: sec } }),
         `{"${key}":"${sec}", broken`,
+        `{"token_value":"${sec}", broken`,
         { [key]: sec, keep: "visible" },
-        { [objKey]: sec, keep: "visible" },
         { config: { headers: { "X-Tenant": sec } }, ok: true },
         [key, sec],
-        [objKey, sec],
         [`${key}: %s`, sec],
         ["Bearer", sec],
         ["Authorization: Bearer", sec],
+        ["Basic", sec],
+        ["Authorization: Basic", sec],
         {
           isAxiosError: true,
           message: `failed Bearer ${sec}`,
@@ -667,13 +683,13 @@ describe("w11 frontend security fuzz: logRedaction.ts", () => {
     expect(sanitizeLogData(nullProto)).toEqual({ api_key: "[REDACTED]", note: "ok" });
   });
 
-  it("processes repeated credential-like prefixes without crashing or hanging (quadratic scaling tracked as bug #4)", () => {
-    const adversarial = "token-".repeat(1500) + "x";
+  it("processes repeated credential-like prefixes in linear time", () => {
+    const adversarial = "token-".repeat(6000) + "x";
     const start = performance.now();
     const result = sanitizeLogData(adversarial);
     const elapsedMs = performance.now() - start;
     expect(result).toBe(adversarial);
-    expect(elapsedMs).toBeLessThan(1000);
+    expect(elapsedMs).toBeLessThan(20);
   });
 });
 
@@ -683,29 +699,56 @@ describe("w11 frontend security fuzz: live-activity-rail/grouping.ts", () => {
     const translate = (key: string, opts?: Record<string, unknown>) =>
       typeof opts?.defaultValue === "string" ? opts.defaultValue : key;
 
-    // Note: Object.prototype artifact_type values (__proto__, constructor, toString, valueOf, hasOwnProperty)
-    // tracked as w11-sec-12 bug #5 (live-activity-rail/format.ts:431).
-    // "prototype" is not on Object.prototype and stays a safe string fallback.
-    const safeProtoState = reduceTrace(emptyTrace(), [
-      {
-        id: "proto-safe",
-        event_type: "artifact_submitted",
-        agent_id: "hunter-proto",
-        payload: { artifact_type: "prototype" },
-        sequence: 1,
-        timestamp: "2026-01-01T12:00:00Z",
-      },
-    ]);
-    const safeProtoGroups = collectRoleActivityGroups(
-      safeProtoState,
-      [makeTreeNode({ agent_id: "hunter-proto", agent_name: "prototype", role: "hunter" })],
+    const protoKeys = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"] as const;
+    const protoEvents = protoKeys.map((key, idx) => ({
+      id: `proto-${idx}`,
+      event_type: "artifact_submitted",
+      agent_id: `hunter-proto-${idx}`,
+      payload: { artifact_type: key },
+      sequence: idx + 1,
+      timestamp: "2026-01-01T12:00:00Z",
+    }));
+    const protoState = reduceTrace(emptyTrace(), protoEvents);
+    for (const [idx, key] of protoKeys.entries()) {
+      protoState.rows.push({
+        kind: "event",
+        key: `proto-ev-${idx}`,
+        order: protoKeys.length + idx,
+        agent: `hunter-proto-${idx}`,
+        timestamp: "2026-01-01T12:01:00Z",
+        eventType: key,
+        text: "",
+        detail: "",
+      });
+      protoState.positions.push({
+        row: protoKeys.length + idx,
+        agent: `hunter-proto-${idx}`,
+        order: protoKeys.length + idx,
+      });
+    }
+    const protoGroups = collectRoleActivityGroups(
+      protoState,
+      protoKeys.map((key, idx) =>
+        makeTreeNode({ agent_id: `hunter-proto-${idx}`, agent_name: key, role: "hunter" }),
+      ),
       new Map(),
       translate,
     );
-    for (const roleGroup of safeProtoGroups) {
+    expect(protoGroups.length).toBeGreaterThan(0);
+    for (const roleGroup of protoGroups) {
       for (const item of roleGroup.items) {
         expect(typeof item.text).toBe("string");
         expect(item.text.length).toBeGreaterThan(0);
+        expect(item.text).not.toContain("function Object()");
+        expect(item.text).not.toContain("[native code]");
+      }
+      for (const agentGroup of roleGroup.agentGroups) {
+        for (const item of agentGroup.items) {
+          expect(typeof item.text).toBe("string");
+          expect(item.text.length).toBeGreaterThan(0);
+          expect(item.text).not.toContain("function Object()");
+          expect(item.text).not.toContain("[native code]");
+        }
       }
     }
 
@@ -927,8 +970,9 @@ describe("w11 frontend security fuzz: stage-architect/SecurityControlsSection.ts
     expect(derived[0].name).toBe("<script>alert(1)</script>");
 
     // Render hostile controls into jsdom and assert zero active DOM injection + bounded line numbers
-    // Note: line: Infinity tracked as w11-sec-12 bug #6 (SecurityControlsSection.tsx:422).
     const controls: ProjectMapSecurityControl[] = [
+      { name: "inf-line", file_path: "a.ts", line: Infinity },
+      { name: "neg-inf-line", file_path: "b.ts", line: -Infinity },
       ...HTML_XSS_PAYLOADS.map((payload, idx) => ({
         name: payload,
         category: idx % 3 === 0 ? payload : idx % 3 === 1 ? PROTO_KEYS[idx % PROTO_KEYS.length] : "authz",
@@ -968,6 +1012,8 @@ describe("w11 frontend security fuzz: stage-architect/SecurityControlsSection.ts
       expect(Number.isFinite(target.lineEnd), `non-finite lineEnd passed to onOpenSource: ${target.lineEnd}`).toBe(true);
       expect(target.lineEnd).toBeGreaterThanOrEqual(target.lineStart);
     }
+    expect(onOpenSource).toHaveBeenCalledWith({ filePath: "a.ts", lineStart: 1, lineEnd: 1 });
+    expect(onOpenSource).toHaveBeenCalledWith({ filePath: "b.ts", lineStart: 1, lineEnd: 1 });
     unmount();
 
     // Without onOpenSource, zero buttons are rendered even for hostile paths

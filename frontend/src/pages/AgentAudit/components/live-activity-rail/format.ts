@@ -428,7 +428,10 @@ export function translateTraceEventRow(
 ): string {
   const effectiveType = row.eventType === "artifact_submitted" && row.artifactType ? row.artifactType : row.eventType;
   const linked = row.findingId ? findingsById.get(row.findingId) : undefined;
-  const label = traceLabels[effectiveType] ?? traceLabels[row.eventType] ?? formatTitle(effectiveType);
+  const label =
+    (Object.prototype.hasOwnProperty.call(traceLabels, effectiveType) ? traceLabels[effectiveType] : undefined) ??
+    (Object.prototype.hasOwnProperty.call(traceLabels, row.eventType) ? traceLabels[row.eventType] : undefined) ??
+    formatTitle(effectiveType);
   const rawText = row.text === "submit_artifact" ? "" : sanitizeInline(formatTitle(row.text || ""), 42);
   if (linked?.title) {
     const shortTitle = sanitizeInline(formatTitle(linked.title), 32);

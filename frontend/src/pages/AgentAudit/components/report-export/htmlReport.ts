@@ -20,11 +20,30 @@ const escapeHtml = (value: string): string =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
+const REPORT_BASE_URL = "https://shadowlens.invalid";
+
+const hasUnsafePathChars = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) return true;
+  }
+  return false;
+};
+
 export const safeReportUrl = (href?: string | null): string | null => {
   if (!href) return null;
   const trimmed = href.trim();
-  if (trimmed.startsWith("//")) return null;
-  if (trimmed.startsWith("#") || trimmed.startsWith("/")) return trimmed;
+  if (!trimmed) return null;
+  if (trimmed.startsWith("#")) return trimmed;
+  if (trimmed.startsWith("/")) {
+    if (/^\/[\\/\s]/.test(trimmed) || hasUnsafePathChars(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed, REPORT_BASE_URL);
+      return parsed.origin === REPORT_BASE_URL ? trimmed : null;
+    } catch {
+      return null;
+    }
+  }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === "http:" ||
