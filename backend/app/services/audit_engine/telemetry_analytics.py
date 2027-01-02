@@ -161,8 +161,10 @@ def _extract_node_token_parts(
     total = _safe_nonneg_int(node.tokens_used)
     ckpt = node.checkpoint_state if isinstance(node.checkpoint_state, dict) else {}
     usage_dict = ckpt.get("usage") if isinstance(ckpt.get("usage"), dict) else {}
-    state_dict = ckpt.get("state") if isinstance(ckpt.get("state"), dict) else {}
-    state_usage = state_dict.get("usage") if isinstance(state_dict.get("usage"), dict) else {}
+    raw_state = ckpt.get("state")
+    state_dict = raw_state if isinstance(raw_state, dict) else {}
+    raw_state_usage = state_dict.get("usage")
+    state_usage = raw_state_usage if isinstance(raw_state_usage, dict) else {}
 
     prompt = 0
     completion = 0
@@ -372,21 +374,21 @@ def _collect_event_signals(
         if not tool_name:
             continue
 
-        bucket = tool_stats[tool_name]
+        tool_bucket = tool_stats[tool_name]
         call_id = str(payload.get("call_id") or meta.get("call_id") or "").strip()
         is_result_ev = ev_type in _RESULT_EVENT_TYPES or ev.tool_duration_ms is not None
 
         if is_result_ev:
-            bucket["call_count"] += 1
+            tool_bucket["call_count"] += 1
             if call_id:
-                bucket["result_call_ids"].add(call_id)
+                tool_bucket["result_call_ids"].add(call_id)
             raw_dur = ev.tool_duration_ms
             if raw_dur is None:
                 raw_dur = payload.get("duration_ms")
             if raw_dur is None:
                 raw_dur = meta.get("duration_ms")
             if raw_dur is not None:
-                bucket["durations"].append(_safe_nonneg_int(raw_dur))
+                tool_bucket["durations"].append(_safe_nonneg_int(raw_dur))
 
             out_dict = _extract_dict(ev.tool_output)
             payload_out_dict = _extract_dict(payload.get("output"))
@@ -429,11 +431,11 @@ def _collect_event_signals(
 
             is_timeout = structured_timeout or text_timeout
             if is_timeout:
-                bucket["timeout_count"] += 1
+                tool_bucket["timeout_count"] += 1
             if is_error or is_timeout:
-                bucket["error_count"] += 1
+                tool_bucket["error_count"] += 1
         elif ev_type == "tool_call":
-            bucket["orphan_call_events"].append(call_id)
+            tool_bucket["orphan_call_events"].append(call_id)
 
     # Derive phase durations from event timestamps for stages without AgentTreeNode timings
     phase_event_durations: dict[str, int] = defaultdict(int)
@@ -443,6 +445,7 @@ def _collect_event_signals(
             default=None,
         )
         for idx, (ph, start_ts) in enumerate(phase_transitions):
+            end_ts: datetime | None
             if idx + 1 < len(phase_transitions):
                 end_ts = phase_transitions[idx + 1][1]
             else:
@@ -625,7 +628,7 @@ def build_telemetry_heatmap_from_records(
                 sb["tokens_completion"] = c
                 sb["tokens_cached"] = k
 
-    stage_breakdown = [
+    stage_breakdown: list[dict[str, Any]] = [
         {
             "stage": stage,
             "duration_ms": bucket["duration_ms"],

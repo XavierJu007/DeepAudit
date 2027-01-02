@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote, unquote, urlparse
 
 from app.models.project import Project
@@ -340,7 +341,13 @@ def resolve_git_diff_scope(root: Path, diff_base: str) -> DiffScope:
     )
 
 
-def _extract_workspace(archive, destination, with_fingerprint, *, cancel_check):
+def _extract_workspace(
+    archive: BinaryIO,
+    destination: str,
+    with_fingerprint: bool,
+    *,
+    cancel_check: Callable[[], bool],
+) -> str | None:
     digest = sha256()
     if with_fingerprint:
         archive.seek(0)

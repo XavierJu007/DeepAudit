@@ -898,12 +898,14 @@ def _audit_live_tools(tools: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             continue
         name = str(tool.get("name") or "")
         desc = str(tool.get("description") or "")
-        schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
+        raw_schema = tool.get("inputSchema")
+        schema = raw_schema if isinstance(raw_schema, dict) else {}
         combined = f"{name} {desc}".lower()
         caps = [
             cap for cap, kws in _MCP_TOOL_CAP_PATTERNS.items() if any(kw in combined for kw in kws)
         ]
-        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        raw_props = schema.get("properties")
+        props = raw_props if isinstance(raw_props, dict) else {}
         weak_schema = not schema or (
             bool(props)
             and any(

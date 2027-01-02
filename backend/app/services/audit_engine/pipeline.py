@@ -15,7 +15,7 @@ from app.services.llm import LLMService
 from .agents.prompts import normalize_output_language
 from .blackboard import AuditSlice, CandidateFinding, SastSignal
 from .runtime import TaskEventBus
-from .runtime.gateway import ModelRole, TokenTotals
+from .runtime.gateway import ModelRole
 
 ADAPTIVE_TIER_ROLE_KEYS: tuple[str, ...] = (
     "hunter_fast",
@@ -103,12 +103,12 @@ class AuditPipelineConfig(BaseModel):
 
     @field_validator("output_language", mode="before")
     @classmethod
-    def _normalize_output_language(cls, value):
+    def _normalize_output_language(cls, value: Any) -> Literal["zh-CN", "en-US"] | None:
         return normalize_output_language(value)
 
     @field_validator("timeout_seconds", "agent_timeout_seconds", mode="before")
     @classmethod
-    def unlimited_timeout(cls, value):
+    def unlimited_timeout(cls, value: Any) -> Any:
         if isinstance(value, str):
             stripped = value.strip()
             if not stripped:
@@ -118,7 +118,7 @@ class AuditPipelineConfig(BaseModel):
 
     @field_validator("target_files")
     @classmethod
-    def empty_selection_is_full_repo(cls, value):
+    def empty_selection_is_full_repo(cls, value: list[str] | None) -> list[str] | None:
         return value or None
 
 
@@ -174,7 +174,12 @@ class AuditCoverage(BaseModel):
     engine_selection: dict | None = None
 
 
-class AuditUsage(TokenTotals):
+class AuditUsage(BaseModel):
+    prompt_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
     cost_usd: float | None = Field(None, ge=0)
 
 

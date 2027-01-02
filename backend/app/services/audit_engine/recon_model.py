@@ -423,7 +423,9 @@ def _trace_candidate_paths(
                 callers_cache[rel_path] = []
         return callers_cache[rel_path]
 
-    def trace_via_code_index(sink_file: str, sink_line: int, sink_label: str):
+    def trace_via_code_index(
+        sink_file: str, sink_line: int, sink_label: str
+    ) -> tuple[str, str, list[str]] | None:
         if code_index is None:
             return None
         enclosing = None
@@ -451,7 +453,9 @@ def _trace_candidate_paths(
                 queue.append((parent, [*chain, p_label]))
         return None
 
-    def trace_via_repo_index(sink_file: str, sink_label: str):
+    def trace_via_repo_index(
+        sink_file: str, sink_label: str
+    ) -> tuple[str, str, list[str]] | None:
         queue = deque([(sink_file, [sink_label])])
         visited = {sink_file}
         while queue:
@@ -684,7 +688,7 @@ def _build_baseline_project_map(
 
     langs_str = ", ".join(languages[:5]) or "unknown"
     fw_str = ", ".join(frameworks[:6])
-    named_mods = [m["name"] for m in modules if m["name"] != "."][:5]
+    named_mods = [str(m["name"]) for m in modules if m["name"] != "."][:5]
     overview_parts = [f"Indexed {files_indexed} file(s) ({langs_str})"]
     if fw_str:
         overview_parts.append(f"using {fw_str}")
@@ -1645,7 +1649,8 @@ def format_recon_prompt_context(
         if not isinstance(payload, dict) or not payload:
             return
         hotspots_raw = payload.get("hotspots")
-        metrics = payload.get("metrics_summary") if isinstance(payload.get("metrics_summary"), dict) else {}
+        raw_metrics = payload.get("metrics_summary")
+        metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
         hotspots_list = [
             (str(path), float(score))
             for path, score in (hotspots_raw.items() if isinstance(hotspots_raw, dict) else ())

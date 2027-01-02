@@ -77,7 +77,7 @@ def normalize_audit_domain(raw: Any, default: AuditDomain = "security") -> Audit
     if isinstance(raw, str):
         cleaned = raw.strip().lower()
         if cleaned in AUDIT_DOMAINS:
-            return cleaned  # type: ignore[return-value]
+            return cleaned
     return default
 
 
@@ -86,7 +86,7 @@ def normalize_issue_domain(raw: Any, default: IssueDomain = "security") -> Issue
     if isinstance(raw, str):
         cleaned = raw.strip().lower()
         if cleaned in ISSUE_DOMAINS:
-            return cleaned  # type: ignore[return-value]
+            return cleaned
     return default
 
 
@@ -168,7 +168,7 @@ def classify_finding_domain(
     if explicit_set and isinstance(raw_domain, str):
         cleaned = raw_domain.strip().lower()
         if cleaned in ISSUE_DOMAINS:
-            return cleaned  # type: ignore[return-value]
+            return cleaned
 
     vuln_text = str(vuln_type).strip()
     if vuln_text:

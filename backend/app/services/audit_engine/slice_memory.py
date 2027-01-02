@@ -300,11 +300,11 @@ def compute_auth_route_config_fingerprint(
 
     hashed_files: list[list[str]] = []
     for rel in sorted(candidate_paths):
-        sha = norm_hashes.get(rel)
-        if not sha and isinstance(root, Path):
-            sha = _sha256_disk_file(root, rel)
-        if sha:
-            hashed_files.append([rel, sha])
+        file_sha = norm_hashes.get(rel)
+        if not file_sha and isinstance(root, Path):
+            file_sha = _sha256_disk_file(root, rel)
+        if file_sha:
+            hashed_files.append([rel, file_sha])
 
     payload = {
         "version": "auth_route_cfg_v2",

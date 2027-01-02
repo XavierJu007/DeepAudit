@@ -372,7 +372,8 @@ def _finding_to_dict(finding: Any) -> dict[str, Any] | None:
     if isinstance(finding, dict):
         return finding
     if hasattr(finding, "model_dump"):
-        return finding.model_dump()
+        dumped = finding.model_dump()
+        return dumped if isinstance(dumped, dict) else None
     return None
 
 

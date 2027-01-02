@@ -1,12 +1,12 @@
 """Wait for sibling reservations before declaring a concurrent audit out of tokens."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from typing import Any
 
 from ..runtime import BudgetExhaustedError, LLMGateway, TokenBudget
-from ..runtime.gateway import TokenTotals
+from ..runtime.gateway import ModelRole, TokenTotals
 
 
 class _PendingSettlement(Exception):
@@ -116,11 +116,33 @@ class AuditTokenBudget(TokenBudget):
 
 
 class AuditGateway(LLMGateway):
-    async def stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+    async def stream(
+        self,
+        role: ModelRole,
+        agent_id: str,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
         while True:
             self._check_cancelled()
             try:
-                async with aclosing(super().stream(*args, **kwargs)) as response:
+                async with aclosing(
+                    super().stream(
+                        role,
+                        agent_id,
+                        messages,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        reasoning_effort=reasoning_effort,
+                    )
+                ) as response:
                     async for chunk in response:
                         yield chunk
                 return

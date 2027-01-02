@@ -1355,11 +1355,11 @@ def compose_attack_chains(
     ] = []
     subsumed_2hop: dict[tuple[str, str], int] = {}
     for triple, pairs in raw_3hop:
-        conf, shared, unlinked, ungrounded = _evaluate(triple, pairs)
+        conf, eval_shared, unlinked, ungrounded = _evaluate(triple, pairs)
         comp_sev = _compute_composite_severity(triple, conf)
         if comp_sev in {"high", "critical"} and any(n.severity in {"low", "info"} for n in triple):
             continue
-        evaluated_3hop.append((triple, conf, comp_sev, shared, unlinked, ungrounded))
+        evaluated_3hop.append((triple, conf, comp_sev, eval_shared, unlinked, ungrounded))
         rank = _CONFIDENCE_RANK[conf]
         for pair_ids in (
             (triple[0].finding_id, triple[1].finding_id),
@@ -1372,8 +1372,8 @@ def compose_attack_chains(
     evaluated_all: list[
         tuple[tuple[_PreparedFinding, ...], str, str, list[str], list[Any], list[str]]
     ] = list(evaluated_3hop)
-    for pair_nodes, pairs in raw_2hop:
-        conf, shared, unlinked, ungrounded = _evaluate(pair_nodes, pairs)
+    for pair_nodes, pair_sets in raw_2hop:
+        conf, eval_shared, unlinked, ungrounded = _evaluate(pair_nodes, pair_sets)
         comp_sev = _compute_composite_severity(pair_nodes, conf)
         if comp_sev in {"high", "critical"} and any(
             n.severity in {"low", "info"} for n in pair_nodes
@@ -1382,7 +1382,7 @@ def compose_attack_chains(
         key = (pair_nodes[0].finding_id, pair_nodes[1].finding_id)
         if subsumed_2hop.get(key, 0) >= _CONFIDENCE_RANK[conf]:
             continue
-        evaluated_all.append((pair_nodes, conf, comp_sev, shared, unlinked, ungrounded))
+        evaluated_all.append((pair_nodes, conf, comp_sev, eval_shared, unlinked, ungrounded))
 
     built: list[dict[str, Any]] = []
     for (

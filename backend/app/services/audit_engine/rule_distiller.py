@@ -647,7 +647,8 @@ def _extract_transcript_poc_hints(record: Mapping[str, Any]) -> list[str]:
     for entry in transcript:
         if not isinstance(entry, Mapping):
             continue
-        req = entry.get("request") if isinstance(entry.get("request"), Mapping) else entry
+        raw_req = entry.get("request")
+        req = raw_req if isinstance(raw_req, Mapping) else entry
         headers = req.get("headers")
         if isinstance(headers, Mapping):
             for k, v in headers.items():

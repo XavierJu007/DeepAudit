@@ -219,7 +219,7 @@ def is_local_or_private_target(url: str) -> bool:
         return False
     for record in records:
         sockaddr = record[4]
-        if sockaddr and sockaddr[0]:
+        if sockaddr and isinstance(sockaddr[0], str) and sockaddr[0]:
             try:
                 if _is_non_public_ip(sockaddr[0]):
                     return True
