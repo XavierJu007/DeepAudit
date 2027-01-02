@@ -48,7 +48,10 @@ _ECOSYSTEM_CANONICAL: dict[str, str] = {
     "rust": "crates.io",
     "packagist": "Packagist",
     "rubygems": "RubyGems",
+    "ruby": "RubyGems",
+    "gem": "RubyGems",
     "nuget": "NuGet",
+    "dotnet": "NuGet",
 }
 _VALID_SEVERITIES = frozenset(_SEVERITY_RANK)
 _BUNDLE_LOCK = threading.RLock()
@@ -1087,7 +1090,7 @@ class OfflineVulnDbStore:
         offset: int = 0,
     ) -> dict[str, Any]:
         ql = q.strip().lower()
-        eco_l = ecosystem.strip().lower()
+        eco_l = _canonical_ecosystem(ecosystem).lower() if ecosystem.strip() else ""
         pkg_l = package.strip().lower()
         sev_l = severity.strip().lower()
 
