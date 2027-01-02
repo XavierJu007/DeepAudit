@@ -41,7 +41,7 @@ class EncryptionService:
 
     _instance: Optional["EncryptionService"] = None
 
-    def __new__(cls):
+    def __new__(cls) -> "EncryptionService":
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
@@ -152,7 +152,9 @@ def _is_encrypted_with_primary(value: str) -> bool:
 def protect_embedding_key(other_config: dict) -> dict:
     """Encrypt or rotate the embedding credential onto the primary key."""
     embedding = other_config.get("embedding_config")
-    key = embedding.get("api_key") if isinstance(embedding, dict) else None
+    if not isinstance(embedding, dict):
+        return other_config
+    key = embedding.get("api_key")
     if not isinstance(key, str) or not key or _is_encrypted_with_primary(key):
         return other_config
     return {**other_config, "embedding_config": {**embedding, "api_key": reencrypt_value(key)}}

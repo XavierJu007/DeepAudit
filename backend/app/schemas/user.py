@@ -18,17 +18,20 @@ def normalize_username(value: str | None) -> str | None:
     return cleaned
 
 
-class UserBase(BaseModel):
+class _UserCommonBase(BaseModel):
     email: EmailStr | None = None
     username: str | None = None
     is_active: bool | None = True
-    is_superuser: bool = False
     full_name: str | None = None
     phone: str | None = None
     avatar_url: str | None = None
-    role: SystemRole = "member"
     github_username: str | None = None
     gitlab_username: str | None = None
+
+
+class UserBase(_UserCommonBase):
+    is_superuser: bool = False
+    role: SystemRole = "member"
 
 
 def _validate_password(password: str, minimum: int) -> str:
@@ -37,7 +40,7 @@ def _validate_password(password: str, minimum: int) -> str:
     return password
 
 
-class UserCreate(UserBase):
+class UserCreate(_UserCommonBase):
     email: EmailStr
     password: str
     full_name: str
@@ -55,7 +58,7 @@ class UserCreate(UserBase):
         return _validate_password(value, minimum=6)
 
 
-class UserUpdate(UserBase):
+class UserUpdate(_UserCommonBase):
     role: SystemRole | None = None
     is_superuser: bool | None = None
     is_active: bool | None = None

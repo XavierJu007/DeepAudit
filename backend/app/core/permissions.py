@@ -4,7 +4,7 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from fastapi import HTTPException
-from sqlalchemy import and_, exists, or_, select, true
+from sqlalchemy import ColumnElement, and_, exists, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -101,6 +101,8 @@ async def get_project_effective_role(db: AsyncSession, project: Project, user: U
 
 
 def has_project_permission(effective_role: str | None, permission: ProjectPermission) -> bool:
+    if effective_role is None:
+        return False
     return permission in _ROLE_PERMISSIONS.get(effective_role, ())
 
 
@@ -169,7 +171,7 @@ async def require_task_mutation_permission(
     raise HTTPException(status_code=403, detail=detail)
 
 
-def accessible_projects_filter(user: User, *, scope: str = "all"):
+def accessible_projects_filter(user: User, *, scope: str = "all") -> ColumnElement[bool]:
     if is_system_admin(user) and scope == "all":
         return true()
     return or_(

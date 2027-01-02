@@ -1,4 +1,4 @@
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BeforeValidator, EmailStr, Field, SecretStr, field_validator, validator
 from pydantic_settings import BaseSettings
@@ -11,6 +11,9 @@ OptionalTopP = Annotated[
 
 
 class Settings(BaseSettings):
+    if TYPE_CHECKING:
+        def __init__(self, **values: Any) -> None: ...
+
     PROJECT_NAME: str = "ShadowLens"
     API_V1_STR: str = "/api/v1"
 

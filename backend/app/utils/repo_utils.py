@@ -1,6 +1,6 @@
 import re
 from base64 import b64encode
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import ParseResult, quote, unquote, urlparse
 
 from app.core.config import settings
 
@@ -60,7 +60,7 @@ def trusted_repository_origin(url: str, repo_type: str) -> str:
         raise ValueError(f"{repo_type} 来源配置必须仅包含协议、主机及可选端口")
     parsed = urlparse(url)
 
-    def origin(parts):
+    def origin(parts: ParseResult) -> tuple[str, str | None, int | None]:
         port = (
             parts.port if parts.port is not None else {"https": 443, "http": 80}.get(parts.scheme)
         )

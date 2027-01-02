@@ -41,6 +41,7 @@ def parse_git_target(url: str, repo_type: str | None = None) -> GitTarget:
     if _UNSAFE.search(unquote(url)):
         raise ValueError(_BAD_URL)
 
+    username: str | None
     if url.startswith("git@"):
         match = re.fullmatch(rf"git@({_HOST}):([^:-].*)", url)
         if not match:
