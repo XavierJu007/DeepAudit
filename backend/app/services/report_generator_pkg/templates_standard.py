@@ -388,7 +388,7 @@ STANDARD_REPORT_TEMPLATE = """
         <div class="score-box">
             <div class="score-left">
                 <span class="score-label">{{ t('代码质量评分', 'Code Quality Score') }}</span>
-                <span class="score-val mono">{{ score|int }}</span>
+                <span class="score-val mono">{% if score is number and score is not sameas true and score is not sameas false and score == score and score > -1e9 and score < 1e9 %}{{ score|int }}{% else %}0{% endif %}</span>
                 <span class="score-max">/ 100</span>
             </div>
             <div class="score-right">

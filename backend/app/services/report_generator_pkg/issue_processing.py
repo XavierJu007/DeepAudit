@@ -40,14 +40,19 @@ def process_issues(
     redact = _rg_attr("redact_secrets", redact_secrets)
 
     processed: list[dict[str, Any]] = []
-    sorted_issues = sorted(
-        issues, key=lambda x: _SEVERITY_ORDER.get(x.get("severity", "low"), 4)
-    )
+
+    def _sev_key(issue: dict[str, Any]) -> str:
+        raw = issue.get("severity")
+        key = str(raw if raw is not None else "low").strip().lower()
+        return key or "low"
+
+    sorted_issues = sorted(issues, key=lambda x: _SEVERITY_ORDER.get(_sev_key(x), 4))
 
     for i in sorted_issues:
         item = i.copy()
-        item["severity"] = item.get("severity", "low")
-        item["severity_label"] = _SEVERITY_LABELS.get(item["severity"], "UNKNOWN")
+        sev_key = _sev_key(item)
+        item["severity"] = sev_key if sev_key in _SEVERITY_LABELS else "info"
+        item["severity_label"] = _SEVERITY_LABELS.get(sev_key, "UNKNOWN")
         item["line"] = (
             item.get("line_start")
             if item.get("line_start") is not None
@@ -55,9 +60,9 @@ def process_issues(
         )
         line_end = item.get("line_end")
         if item["line"] is not None and line_end is not None and line_end != item["line"]:
-            item["line_range"] = f"{item['line']}-{line_end}"
+            item["line_range"] = esc(redact(f"{item['line']}-{line_end}"))
         elif item["line"] is not None:
-            item["line_range"] = str(item["line"])
+            item["line_range"] = esc(redact(str(item["line"])))
         else:
             item["line_range"] = None
         raw_status = item.get("status")
@@ -66,7 +71,7 @@ def process_issues(
         # 确保代码片段存在 (处理可能的字段名差异)
         code = item.get("code_snippet") or item.get("code") or item.get("context")
         if isinstance(code, list):
-            code = "\n".join(code)
+            code = "\n".join(str(part) for part in code)
         item["code_snippet"] = esc(redact(str(code))) if code else None
 
         # 确保 description 不为 None

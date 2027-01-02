@@ -79,7 +79,7 @@ REPORT_JS = """(function () {
     "patch_verified",
     "unverified"
   ];
-  var tierSeen = {};
+  var tierSeen = Object.create(null);
   var tierList = [];
   canonicalTiers.forEach(function (t) {
     if (t && !tierSeen[t]) {
@@ -87,9 +87,9 @@ REPORT_JS = """(function () {
       tierList.push(t);
     }
   });
-  var owaspMap = {};
-  var cweSet = {};
-  var findingByIdx = {};
+  var owaspMap = Object.create(null);
+  var cweSet = Object.create(null);
+  var findingByIdx = Object.create(null);
   var extraTiers = [];
   findings.forEach(function (f) {
     findingByIdx[String(f.index)] = f;
@@ -125,7 +125,7 @@ REPORT_JS = """(function () {
   noMatchText.textContent = labels.no_match || "No findings match the active filters.";
   noMatchEl.appendChild(noMatchText);
 
-  var cardByIdx = {};
+  var cardByIdx = Object.create(null);
   var cards = container.querySelectorAll(".finding-card");
   for (var i = 0; i < cards.length; i++) {
     cardByIdx[cards[i].getAttribute("data-idx")] = cards[i];

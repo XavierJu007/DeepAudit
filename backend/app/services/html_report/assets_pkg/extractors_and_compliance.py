@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
@@ -24,6 +25,29 @@ from .cwe_and_domains import (
 from .escaping_and_i18n import safe_redact
 
 
+def _safe_nonneg_int(val: Any, fallback: int) -> int:
+    if val is None or isinstance(val, bool):
+        return fallback
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        return max(0, int(val)) if math.isfinite(val) else fallback
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.isascii() and stripped.isdigit() and len(stripped) <= 9:
+            return int(stripped)
+    return fallback
+
+
+def _safe_finite_pct(val: Any, fallback: float) -> float:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return fallback
+    num = float(val)
+    if not math.isfinite(num):
+        return fallback
+    return max(0.0, min(100.0, num))
+
+
 def extract_reachable_sca_summary(
     repo_stats: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
@@ -44,37 +68,19 @@ def extract_reachable_sca_summary(
     raw_summary = raw.get("summary")
     summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
 
-    rc_raw = summary.get("reachable_confirmed")
-    reachable = int(
-        rc_raw
-        if rc_raw is not None
-        else sum(1 for c in cve_list if str(c.get("reachability")) == "reachable_confirmed")
+    rc_fallback = sum(1 for c in cve_list if str(c.get("reachability")) == "reachable_confirmed")
+    reachable = _safe_nonneg_int(summary.get("reachable_confirmed"), rc_fallback)
+    imp_fallback = sum(1 for c in cve_list if str(c.get("reachability")) == "imported_only")
+    imported = _safe_nonneg_int(summary.get("imported_only"), imp_fallback)
+    unr_fallback = sum(
+        1 for c in cve_list if str(c.get("reachability")) == "unreachable_dependency"
     )
-    imported_raw = summary.get("imported_only")
-    imported = int(
-        imported_raw
-        if imported_raw is not None
-        else sum(1 for c in cve_list if str(c.get("reachability")) == "imported_only")
-    )
-    unreachable_raw = summary.get("unreachable_dependency")
-    unreachable = int(
-        unreachable_raw
-        if unreachable_raw is not None
-        else sum(1 for c in cve_list if str(c.get("reachability")) == "unreachable_dependency")
-    )
-    total_vulns_raw = summary.get("total_vulnerabilities")
-    total_vulns = int(
-        total_vulns_raw
-        if total_vulns_raw is not None
-        else max(len(cve_list), reachable + imported + unreachable)
-    )
-    total_deps = int(summary.get("total_dependencies") or 0)
-    noise_raw = summary.get("noise_reduction_pct")
-    noise_pct = float(
-        noise_raw
-        if noise_raw is not None
-        else (round((unreachable / total_vulns) * 100.0, 1) if total_vulns else 0.0)
-    )
+    unreachable = _safe_nonneg_int(summary.get("unreachable_dependency"), unr_fallback)
+    total_fallback = max(len(cve_list), reachable + imported + unreachable)
+    total_vulns = _safe_nonneg_int(summary.get("total_vulnerabilities"), total_fallback)
+    total_deps = _safe_nonneg_int(summary.get("total_dependencies"), 0)
+    noise_fallback = round((unreachable / total_vulns) * 100.0, 1) if total_vulns else 0.0
+    noise_pct = _safe_finite_pct(summary.get("noise_reduction_pct"), noise_fallback)
     return {
         "total_dependencies": total_deps,
         "total_vulnerabilities": total_vulns,
@@ -121,7 +127,9 @@ def extract_hotspots_data(
                 bars = [
                     (redact_fn(path), max(0.0, min(100.0, float(score))))
                     for path, score in raw_hotspots.items()
-                    if isinstance(score, (int, float)) and not isinstance(score, bool)
+                    if isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and math.isfinite(float(score))
                 ]
             elif isinstance(raw_hotspots, Sequence) and not isinstance(raw_hotspots, (str, bytes)):
                 for entry in raw_hotspots:
@@ -130,7 +138,12 @@ def extract_hotspots_data(
                             entry.get("file_path") or entry.get("name") or entry.get("label") or ""
                         )
                         sc = entry.get("score")
-                        if lbl and isinstance(sc, (int, float)) and not isinstance(sc, bool):
+                        if (
+                            lbl
+                            and isinstance(sc, (int, float))
+                            and not isinstance(sc, bool)
+                            and math.isfinite(float(sc))
+                        ):
                             bars.append((redact_fn(lbl), max(0.0, min(100.0, float(sc)))))
             bars.sort(key=lambda kv: (-kv[1], kv[0]))
             if bars or metrics:
@@ -361,7 +374,7 @@ def build_compliance_matrix(
         dp_summary = repo_stats.get("dual_proof_summary")
         if isinstance(dp_summary, Mapping):
             raw_count = dp_summary.get("verified_fix")
-            if isinstance(raw_count, int) and raw_count > 0:
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
                 dual_proof_verified = raw_count
 
     return {

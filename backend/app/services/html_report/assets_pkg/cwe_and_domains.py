@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -38,7 +39,10 @@ def normalize_cwe_id(cwe_id: str | None) -> str | None:
     match = _resolve_asset_attr("_CWE_RE", _CWE_RE).search(raw)
     if not match:
         return None
-    num = int(match.group(1))
+    digits = match.group(1)
+    if len(digits) > 9:
+        return None
+    num = int(digits)
     if num <= 0:
         return None
     return f"CWE-{num}"
@@ -221,7 +225,10 @@ def extract_score_value(task: Mapping[str, Any]) -> float | None:
         raw = task.get("quality_score")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    return max(0.0, min(100.0, float(raw)))
+    val = float(raw)
+    if not math.isfinite(val):
+        return None
+    return max(0.0, min(100.0, val))
 
 
 def resolve_generated_timestamp(task: Mapping[str, Any]) -> str:
