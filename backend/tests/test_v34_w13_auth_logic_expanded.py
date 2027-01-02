@@ -661,6 +661,8 @@ def test_redos_64kb_adversarial_latency_under_50ms() -> None:
         "hmac_secret" * 5500 + " = ",
         "UPDATE users SET " * 4000,
         "if request.args " * 4000,
+        "if (req.query.a " * 4000,
+        "const { " + " " * 65500,
         "is_admin = " + " " * 65500,
         "a" * 65500,
     ]

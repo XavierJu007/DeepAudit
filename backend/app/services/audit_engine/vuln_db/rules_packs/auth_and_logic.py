@@ -969,16 +969,14 @@ _PRIV_ASSIGN_RE = re.compile(
     """,
     re.VERBOSE,
 )
-_PRIV_COND_REQ_RE = re.compile(
-    r"""
-    \b(?:if|elif)\b(?:\s*\(|\s+)(?=\S)[^;\n=]{0,80}
-    \b(?:request\.(?:args|GET|POST|form|json|data|headers|cookies|params)|
-       req\.(?:query|body|headers|cookies|params)|ctx\.query|params\[|
-       c\.(?:Query|GetHeader)|\$_(?:GET|POST|REQUEST|COOKIE))
-    [^;\n=]{0,80}
-    \b(?:admin|superuser|staff|bypass|debug|override|role)\b
-    """,
-    re.IGNORECASE | re.VERBOSE,
+_PRIV_IF_RE = re.compile(r"\b(?:if|elif)\b")
+_PRIV_REQ_SRC_RE = re.compile(
+    r"\b(?:request\.(?:args|GET|POST|form|json|data|headers|cookies|params)|"
+    r"req\.(?:query|body|headers|cookies|params)|ctx\.query|params\[|"
+    r"c\.(?:Query|GetHeader)|\$_(?:GET|POST|REQUEST|COOKIE))"
+)
+_PRIV_KW_RE = re.compile(
+    r"\b(?:admin|superuser|staff|bypass|debug|override|role)\b", re.IGNORECASE
 )
 _PRIV_GRANT_RE = re.compile(
     r"""
@@ -1170,12 +1168,20 @@ _BILLING_PRICE_FUNC_RE = re.compile(
 )
 _CLIENT_PRICE_READ_RE = re.compile(
     r"""
-    \b(?:req\.(?:body|query)|request\.(?:json|data|form|args|POST|GET)|payload|body|params)\b
-    [^;\n]{0,60}
-    \b(?:price|unit_?price|unitPrice|total|total_?amount|totalAmount|subtotal|discount|amount)\b
-    | \b(?:const|let|var)\s*\{[^}\n]{0,80}\b(?:price|unitPrice|total|totalAmount|amount|discount)\b[^}\n]{0,80}\}\s*=\s*(?:req\.body|body|payload)
+    \b(?:req\.(?:body|query)|request\.(?:json|data|form|args|POST|GET)|payload|body|params)
+    (?:
+        \.(?:price|unit_?price|unitPrice|total|total_?amount|totalAmount|subtotal|discount|amount)\b
+      | (?:\[\s*["']|\.get\s*\(\s*["'])
+        (?:price|unit_?price|unitPrice|total|total_?amount|totalAmount|subtotal|discount|amount)
+        ["']
+    )
+    | \b(?:const|let|var)\s*\{[^}\n]{1,80}\}\s*=\s*(?:req\.body|body|payload)\b
     """,
     re.IGNORECASE | re.VERBOSE,
+)
+_CLIENT_PRICE_FIELD_RE = re.compile(
+    r"\b(?:price|unit_?price|unitPrice|total|total_?amount|totalAmount|subtotal|discount|amount)\b",
+    re.IGNORECASE,
 )
 _PRICE_SINK_RE = re.compile(
     r"""
@@ -1456,6 +1462,21 @@ def _extract_cmp_operands(
         if " or " in rhs:
             rhs = rhs.split(" or ", 1)[0].strip()
     return lhs, rhs
+
+
+def _has_priv_cond_req(line_txt: str) -> bool:
+    """Linear-time check for if/elif inspecting a request param/header with privilege keyword."""
+    if "if" not in line_txt and "elif" not in line_txt:
+        return False
+    m_if = _PRIV_IF_RE.search(line_txt)
+    if not m_if:
+        return False
+    for m_req in _PRIV_REQ_SRC_RE.finditer(line_txt, m_if.end()):
+        tail = line_txt[m_req.end() : min(len(line_txt), m_req.end() + 48)]
+        tail = tail.split("=", 1)[0].split(";", 1)[0]
+        if _PRIV_KW_RE.search(tail):
+            return True
+    return False
 
 
 def _redact_single_literal(orig_lines: list[str], lineno: int, literal: str) -> list[str]:
@@ -1807,7 +1828,7 @@ def _scan_timing_and_backdoors(
             )
             continue
 
-        if _PRIV_COND_REQ_RE.search(line_txt):
+        if _has_priv_cond_req(line_txt):
             lookahead = "\n".join(clean_lines[lineno - 1 : min(len(clean_lines), lineno + 3)])
             if _PRIV_GRANT_RE.search(lookahead):
                 _sr_attr("_emit", _emit)(
@@ -2238,7 +2259,7 @@ def _scan_billing_logic(
         if _BILLING_PRICE_FUNC_RE.search(norm_func) or _BILLING_PRICE_FUNC_RE.search(body):
             if not _SERVER_PRICE_LOOKUP_RE.search(body) and _PRICE_SINK_RE.search(body):
                 for offset, ln in enumerate(body_lines):
-                    if _CLIENT_PRICE_READ_RE.search(ln):
+                    if _CLIENT_PRICE_READ_RE.search(ln) and _CLIENT_PRICE_FIELD_RE.search(ln):
                         _sr_attr("_emit", _emit)(
                             out,
                             seen,
