@@ -149,17 +149,123 @@ def test_scheduled_release_uses_workflow_call_and_safe_octal_math() -> None:
 
 
 class _FakeDockerDaemon:
-    """Minimal Unix-domain-socket mock Docker daemon for live proxy testing."""
+    """HTTP/1.1 AF_UNIX mock Docker daemon with keep-alive, inspect, and hijack support."""
 
-    def __init__(self, sock_path: Path) -> None:
+    def __init__(self, sock_path: Path, *, chunked_lists: bool = False) -> None:
         self.sock_path = sock_path
+        self.chunked_lists = chunked_lists
         self.seen: list[tuple[str, str, bytes]] = []
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(sock_path))
         self._sock.listen(32)
         self._sock.settimeout(0.2)
         self._thread = threading.Thread(target=self._loop, daemon=True)
+
+        self.containers: dict[str, dict[str, Any]] = {
+            "proxy-cid-001": {
+                "Id": "proxy-cid-001",
+                "Name": "/docker-socket-proxy",
+                "Names": ["/docker-socket-proxy"],
+                "Labels": {"com.docker.compose.service": "docker-socket-proxy"},
+                "Config": {"Labels": {"com.docker.compose.service": "docker-socket-proxy"}},
+            },
+            "db-cid-002": {
+                "Id": "db-cid-002",
+                "Name": "/shadowlens-db-1",
+                "Names": ["/shadowlens-db-1"],
+                "Labels": {"com.docker.compose.service": "db"},
+                "Config": {"Labels": {"com.docker.compose.service": "db"}},
+            },
+            "redis-cid-003": {
+                "Id": "redis-cid-003",
+                "Name": "/redis",
+                "Names": ["/redis"],
+                "Labels": None,
+                "Config": {"Labels": None},
+            },
+            "spoof-proxy-cid": {
+                "Id": "spoof-proxy-cid",
+                "Name": "/shadowlens-docker-socket-proxy-1",
+                "Names": ["/shadowlens-docker-socket-proxy-1"],
+                "Labels": {"shadowlens.managed": "true"},
+                "Config": {"Labels": {"shadowlens.managed": "true"}},
+            },
+            "managed-cid-100": {
+                "Id": "managed-cid-100",
+                "Name": "/deepaudit-task-abc",
+                "Names": ["/deepaudit-task-abc"],
+                "Labels": {"deepaudit.managed": "true", "deepaudit.task_id": "t1"},
+                "Config": {"Labels": {"deepaudit.managed": "true", "deepaudit.task_id": "t1"}},
+            },
+            "managed-redis-101": {
+                "Id": "managed-redis-101",
+                "Name": "/shadowlens-v13-abc-redis",
+                "Names": ["/shadowlens-v13-abc-redis"],
+                "Labels": {"shadowlens.managed": "true", "shadowlens.role": "redis"},
+                "Config": {"Labels": {"shadowlens.managed": "true", "shadowlens.role": "redis"}},
+            },
+        }
+        self.execs: dict[str, dict[str, Any]] = {
+            "exec-managed-ok": {"ID": "exec-managed-ok", "ContainerID": "managed-cid-100"},
+            "exec-raced-404": {"ID": "exec-raced-404", "ContainerID": "managed-cid-100"},
+            "exec-raced-chunked-404": {
+                "ID": "exec-raced-chunked-404",
+                "ContainerID": "managed-cid-100",
+            },
+            "exec-detach-200": {"ID": "exec-detach-200", "ContainerID": "managed-cid-100"},
+            "exec-proxy-evil": {"ID": "exec-proxy-evil", "ContainerID": "proxy-cid-001"},
+            "exec-db-evil": {"ID": "exec-db-evil", "ContainerID": "db-cid-002"},
+        }
+        self.volumes: dict[str, dict[str, Any]] = {
+            "postgres_data": {
+                "Name": "postgres_data",
+                "Labels": {"com.docker.compose.volume": "postgres_data"},
+            },
+            "redis_data": {"Name": "redis_data", "Labels": None},
+            "backend_uploads": {"Name": "backend_uploads", "Labels": None},
+            "deepaudit-ws-1": {
+                "Name": "deepaudit-ws-1",
+                "Labels": {"deepaudit.managed": "true"},
+            },
+            "shadowlens-base-m2": {
+                "Name": "shadowlens-base-m2",
+                "Labels": {"shadowlens.prewarm_base": "true"},
+            },
+        }
+        self.networks: dict[str, dict[str, Any]] = {
+            "net-proxy-internal": {
+                "Id": "net-proxy-internal",
+                "Name": "docker-proxy-internal",
+                "Internal": True,
+                "Labels": {"com.docker.compose.network": "docker-proxy-internal"},
+            },
+            "net-deepaudit": {
+                "Id": "net-deepaudit",
+                "Name": "deepaudit-network",
+                "Internal": False,
+                "Labels": {"com.docker.compose.network": "deepaudit-network"},
+            },
+            "net-bridge": {
+                "Id": "net-bridge",
+                "Name": "bridge",
+                "Internal": False,
+                "Labels": None,
+            },
+            "net-managed-1": {
+                "Id": "net-managed-1",
+                "Name": "shadowlens-net-1",
+                "Internal": True,
+                "Labels": {"shadowlens.managed": "true"},
+            },
+            "net-managed-bad": {
+                "Id": "net-managed-bad",
+                "Name": "shadowlens-noninternal",
+                "Internal": False,
+                "Labels": {"shadowlens.managed": "true"},
+            },
+        }
 
     def start(self) -> None:
         self._thread.start()
@@ -182,48 +288,193 @@ class _FakeDockerDaemon:
                 break
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
+    def _lookup_container(self, ref: str) -> dict[str, Any] | None:
+        if ref in self.containers:
+            return self.containers[ref]
+        for rec in self.containers.values():
+            if rec["Name"].lstrip("/") == ref:
+                return rec
+        return None
+
+    def _lookup_network(self, ref: str) -> dict[str, Any] | None:
+        if ref in self.networks:
+            return self.networks[ref]
+        for rec in self.networks.values():
+            if rec["Name"] == ref:
+                return rec
+        return None
+
+    @staticmethod
+    def _send_response(
+        conn: socket.socket,
+        status: str,
+        payload: Any,
+        *,
+        keep_alive: bool = False,
+        chunked: bool = False,
+    ) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        conn_hdr = "" if keep_alive else "Connection: close\r\n"
+        if chunked:
+            chunks = (
+                f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
+                if body
+                else b"0\r\n\r\n"
+            )
+            conn.sendall(
+                f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n{conn_hdr}\r\n".encode("ascii") + chunks
+            )
+            return
+        conn.sendall(
+            f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n{conn_hdr}\r\n".encode("ascii") + body
+        )
+
     def _handle(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(2.0)
             buf = bytearray()
-            while b"\r\n\r\n" not in buf:
-                chunk = conn.recv(4096)
-                if not chunk:
+            while True:
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                idx = buf.find(b"\r\n\r\n")
+                head = bytes(buf[:idx]).decode("latin1")
+                del buf[: idx + 4]
+                lines = head.split("\r\n")
+                method, target, _ver = lines[0].split(" ")
+                hdrs: dict[str, str] = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                cl = int(hdrs.get("content-length", "0"))
+                while len(buf) < cl:
+                    more = conn.recv(4096)
+                    if not more:
+                        break
+                    buf.extend(more)
+                body = bytes(buf[:cl])
+                del buf[:cl]
+
+                with self._lock:
+                    self.seen.append((method, target, body))
+
+                path = re.sub(r"^/v[0-9]+\.[0-9]+(?=/|$)", "", target.split("?", 1)[0]) or "/"
+                wants_close = hdrs.get("connection", "").lower() == "close"
+                keep_alive = not wants_close
+
+                if method == "GET" and path == "/containers/json":
+                    self._send_response(
+                        conn,
+                        "200 OK",
+                        list(self.containers.values()),
+                        keep_alive=keep_alive,
+                        chunked=self.chunked_lists,
+                    )
+                elif method == "GET" and path == "/volumes":
+                    self._send_response(
+                        conn,
+                        "200 OK",
+                        {"Volumes": list(self.volumes.values()), "Warnings": None},
+                        keep_alive=keep_alive,
+                        chunked=self.chunked_lists,
+                    )
+                elif method == "GET" and path == "/networks":
+                    self._send_response(
+                        conn,
+                        "200 OK",
+                        list(self.networks.values()),
+                        keep_alive=keep_alive,
+                        chunked=self.chunked_lists,
+                    )
+                elif method == "GET" and path.startswith("/containers/") and path.endswith("/json"):
+                    cid = path.split("/")[2]
+                    rec = self._lookup_container(cid)
+                    if rec is None:
+                        self._send_response(
+                            conn, "404 Not Found", {"message": "no such container"}, keep_alive=keep_alive
+                        )
+                    else:
+                        self._send_response(conn, "200 OK", rec, keep_alive=keep_alive)
+                elif method == "GET" and path.startswith("/exec/") and path.endswith("/json"):
+                    eid = path.split("/")[2]
+                    rec = self.execs.get(eid)
+                    if rec is None:
+                        self._send_response(
+                            conn, "404 Not Found", {"message": "no such exec"}, keep_alive=keep_alive
+                        )
+                    else:
+                        self._send_response(conn, "200 OK", rec, keep_alive=keep_alive)
+                elif method == "GET" and path.startswith("/volumes/"):
+                    vid = path.split("/")[2]
+                    rec = self.volumes.get(vid)
+                    if rec is None:
+                        self._send_response(
+                            conn, "404 Not Found", {"message": "no such volume"}, keep_alive=keep_alive
+                        )
+                    else:
+                        self._send_response(conn, "200 OK", rec, keep_alive=keep_alive)
+                elif method == "GET" and path.startswith("/networks/"):
+                    nid = path.split("/")[2]
+                    rec = self._lookup_network(nid)
+                    if rec is None:
+                        self._send_response(
+                            conn, "404 Not Found", {"message": "no such network"}, keep_alive=keep_alive
+                        )
+                    else:
+                        self._send_response(conn, "200 OK", rec, keep_alive=keep_alive)
+                elif method == "POST" and path == "/exec/exec-raced-404/start":
+                    # Simulate real dockerd returning 404 WITHOUT Connection: close on Upgrade.
+                    self._send_response(
+                        conn,
+                        "404 Not Found",
+                        {"message": "No such exec instance"},
+                        keep_alive=True,
+                    )
+                    continue
+                elif method == "POST" and path == "/exec/exec-raced-chunked-404/start":
+                    self._send_response(
+                        conn,
+                        "404 Not Found",
+                        {"message": "No such chunked exec instance"},
+                        keep_alive=True,
+                        chunked=True,
+                    )
+                    continue
+                elif method == "POST" and path == "/exec/exec-detach-200/start":
+                    self._send_response(conn, "200 OK", {"detached": True}, keep_alive=True)
+                    continue
+                elif hdrs.get("upgrade", "").lower() == "tcp" and (
+                    path.endswith("/start") or path.endswith("/attach")
+                ):
+                    conn.sendall(
+                        b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\n"
+                        b"Connection: Upgrade\r\nUpgrade: tcp\r\n\r\nHIJACK_OK:" + body
+                    )
+                    if path.endswith("/attach"):
+                        conn.settimeout(1.0)
+                        try:
+                            stdin_chunk = bytes(buf) or conn.recv(4096)
+                            if stdin_chunk:
+                                conn.sendall(b"|STDIN:" + stdin_chunk)
+                        except OSError:
+                            pass
                     return
-                buf.extend(chunk)
-            idx = buf.find(b"\r\n\r\n")
-            head = bytes(buf[:idx]).decode("latin1")
-            rem = bytes(buf[idx + 4 :])
-            lines = head.split("\r\n")
-            method, target, _ver = lines[0].split(" ")
-            hdrs = {}
-            for line in lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    hdrs[k.strip().lower()] = v.strip()
-            cl = int(hdrs.get("content-length", "0"))
-            body = bytearray(rem)
-            while len(body) < cl:
-                more = conn.recv(4096)
-                if not more:
-                    break
-                body.extend(more)
-            self.seen.append((method, target, bytes(body[:cl])))
+                else:
+                    status = "201 Created" if path.endswith("/create") or path.endswith("/exec") else "200 OK"
+                    self._send_response(
+                        conn,
+                        status,
+                        {"ok": True, "method": method, "target": target},
+                        keep_alive=keep_alive,
+                    )
 
-            if hdrs.get("upgrade", "").lower() == "tcp":
-                conn.sendall(
-                    b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\n"
-                    b"Connection: Upgrade\r\nUpgrade: tcp\r\n\r\nHIJACK_OK:" + bytes(body[:cl])
-                )
-                return
-
-            payload = json.dumps({"ok": True, "method": method, "target": target}).encode("utf-8")
-            status = "201 Created" if target.endswith("/create") else "200 OK"
-            conn.sendall(
-                f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
-                f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
-                + payload
-            )
+                if not keep_alive:
+                    return
         except OSError:
             pass
         finally:
@@ -235,7 +486,7 @@ class _FakeDockerDaemon:
 
 def _http_call(
     port: int, method: str, path: str, body: dict[str, Any] | bytes | None = None
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, Any]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
     try:
         headers: dict[str, str] = {}
@@ -254,15 +505,13 @@ def _http_call(
         conn.close()
 
 
-def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls(
-    tmp_path: Path,
-) -> None:
+def _make_proxy_stack(*, chunked_lists: bool = False) -> tuple[Any, _FakeDockerDaemon, Any, Path]:
     proxy_mod = _load_module("shadowlens_docker_socket_proxy", "docker/socket-proxy/proxy.py")
     # Keep Unix socket path short (macOS AF_UNIX limit ~104 chars).
-    sock_path = Path(f"/tmp/sl_docker_mock_{os.getpid()}_{time.time_ns() % 100000}.sock")
+    sock_path = Path(f"/tmp/sl_docker_mock_{os.getpid()}_{time.time_ns() % 1_000_000}.sock")
     if sock_path.exists():
         sock_path.unlink()
-    daemon = _FakeDockerDaemon(sock_path)
+    daemon = _FakeDockerDaemon(sock_path, chunked_lists=chunked_lists)
     proxy = proxy_mod.DockerSocketPolicyProxy(
         bind_host="127.0.0.1",
         bind_port=0,
@@ -271,10 +520,16 @@ def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls(
     )
     daemon.start()
     proxy.start()
+    return proxy_mod, daemon, proxy, sock_path
+
+
+def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls() -> None:
+    _proxy_mod, daemon, proxy, sock_path = _make_proxy_stack()
     try:
         port = proxy.bound_port
+        managed_labels = {"deepaudit.managed": "true", "deepaudit.task_id": "t1"}
 
-        # Allowed ShadowLens calls: _ping, info (P1-1), internal bridge network (P1-1), hardened container
+        # Allowed ShadowLens calls: _ping, info, managed internal network/volume, hardened containers
         st, _ = _http_call(port, "GET", "/_ping")
         assert st == 200
         st, _ = _http_call(port, "GET", "/v1.45/info")
@@ -283,7 +538,22 @@ def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls(
             port,
             "POST",
             "/v1.45/networks/create",
-            {"Name": "shadowlens-net-1", "Driver": "bridge", "Internal": True},
+            {
+                "Name": "shadowlens-net-2",
+                "Driver": "bridge",
+                "Internal": True,
+                "Labels": {"shadowlens.managed": "true"},
+            },
+        )
+        assert st == 201
+        st, _ = _http_call(
+            port,
+            "POST",
+            "/v1.45/volumes/create",
+            {
+                "Name": "shadowlens-pv-abc123",
+                "Labels": {"shadowlens.managed": "true", "deepaudit.ephemeral": "true"},
+            },
         )
         assert st == 201
         st, _ = _http_call(
@@ -292,6 +562,7 @@ def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls(
             "/v1.45/containers/create",
             {
                 "Image": "deepaudit/sandbox-base:latest",
+                "Labels": managed_labels,
                 "HostConfig": {
                     "Privileged": False,
                     "CapDrop": ["ALL"],
@@ -307,55 +578,273 @@ def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls(
         )
         assert st == 201
 
-        seen_before_attacks = len(daemon.seen)
+        # Allowed: no-new-privileges=true + managed internal network + NetworkingConfig
+        st, _ = _http_call(
+            port,
+            "POST",
+            "/v1.45/containers/create",
+            {
+                "Image": "deepaudit/sandbox-browser:latest",
+                "Labels": {"shadowlens.managed": "true", "shadowlens.role": "browser_verifier"},
+                "HostConfig": {
+                    "NetworkMode": "shadowlens-net-1",
+                    "SecurityOpt": ["no-new-privileges=true"],
+                },
+                "NetworkingConfig": {"EndpointsConfig": {"shadowlens-net-1": {"Aliases": ["app"]}}},
+            },
+        )
+        assert st == 201
 
-        # P0-2 attacks: every container-escape primitive MUST be rejected BEFORE reaching dockerd!
+        # Allowed: ManagedLiveStack ephemeral build containers on bridge
+        for build_role in ("maven-build", "py-deps-build", "go-build", "node-deps-build"):
+            st, _ = _http_call(
+                port,
+                "POST",
+                "/v1.45/containers/create",
+                {
+                    "Image": "maven:3.9-eclipse-temurin-17",
+                    "Labels": {
+                        "shadowlens.managed": "true",
+                        "deepaudit.managed": "true",
+                        "shadowlens.ephemeral": "true",
+                        "shadowlens.role": build_role,
+                    },
+                    "HostConfig": {
+                        "NetworkMode": "bridge",
+                        "SecurityOpt": ["no-new-privileges:true"],
+                        "Mounts": [
+                            {"Type": "volume", "Source": "shadowlens-m2-cache-1", "Target": "/m2"}
+                        ],
+                    },
+                },
+            )
+            assert st == 201, f"Expected 201 for managed ephemeral build role {build_role}"
+
+        seen_creates_before = sum(
+            1 for m, t, _ in daemon.seen if m == "POST" and "/containers/create" in t
+        )
+
+        # P0-2 attacks: every escape, missing label, seccomp/nnp bypass, unmanaged volume,
+        # and non-managed network MUST be rejected BEFORE reaching POST /containers/create!
         attack_containers = [
-            {"Image": "x", "HostConfig": {"Privileged": True}},
-            {"image": "x", "hostconfig": {"privileged": True}},  # Go case-insensitive JSON key
-            {"Image": "x", "HostConfig": {"Binds": ["/:/host"]}},
-            {"Image": "x", "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]}},
+            # Missing / false / compose labels
+            {"Image": "x", "HostConfig": {"NetworkMode": "none"}},
+            {"Image": "x", "Labels": {}, "HostConfig": {"NetworkMode": "none"}},
             {
                 "Image": "x",
-                "HostConfig": {"Mounts": [{"Type": "bind", "Source": "/", "Target": "/h"}]},
+                "Labels": {"deepaudit.managed": "false"},
+                "HostConfig": {"NetworkMode": "none"},
             },
-            {"Image": "x", "HostConfig": {"PidMode": "host"}},
-            {"Image": "x", "HostConfig": {"NetworkMode": "host"}},
-            {"Image": "x", "HostConfig": {"IpcMode": "host"}},
-            {"Image": "x", "HostConfig": {"CapAdd": ["SYS_ADMIN"]}},
-            {"Image": "x", "HostConfig": {"Devices": [{"PathOnHost": "/dev/sda"}]}},
-            {"Image": "x", "HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}},
-            {"Image": "x", "HostConfig": {"MaskedPaths": []}},
-            {"Image": "x", "HostConfig": {"VolumesFrom": ["backend"]}},
+            {
+                "Image": "x",
+                "Labels": {"shadowlens.managed": "true", "com.docker.compose.service": "backend"},
+                "HostConfig": {"NetworkMode": "none"},
+            },
+            # Missing HostConfig (would default to bridge)
+            {"Image": "x", "Labels": managed_labels},
+            # Classic container-escape primitives
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "Privileged": True}},
+            {"image": "x", "labels": managed_labels, "hostconfig": {"networkmode": "none", "privileged": True}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "Binds": ["/:/host"]}},
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {
+                    "NetworkMode": "none",
+                    "Binds": ["/tmp/shadowlens-pv-1/workspace:/workspace:rw"],
+                },
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {
+                    "NetworkMode": "none",
+                    "Binds": ["/var/run/docker.sock:/var/run/docker.sock"],
+                },
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {
+                    "NetworkMode": "none",
+                    "Mounts": [{"Type": "bind", "Source": "/", "Target": "/h"}],
+                },
+            },
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "PidMode": "host"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "host"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "container:db"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "IpcMode": "host"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "CapAdd": ["SYS_ADMIN"]}},
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "Devices": [{"PathOnHost": "/dev/sda"}]},
+            },
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "MaskedPaths": []}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none", "VolumesFrom": ["backend"]}},
+            # P0-2 SecurityOpt allowlist bypasses (inline JSON seccomp, Go ParseBool falsy nnp, etc.)
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {
+                    "NetworkMode": "none",
+                    "SecurityOpt": ['seccomp={"defaultAction":"SCMP_ACT_ALLOW"}'],
+                },
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["seccomp=unconfined"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["no-new-privileges=0"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["no-new-privileges:0"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["no-new-privileges=f"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["no-new-privileges=false"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["apparmor=unconfined"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["label=disable"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "SecurityOpt": ["systempaths=unconfined"]},
+            },
+            # P0-2 Unmanaged named volumes (postgres_data, redis_data, backend_uploads, arbitrary)
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "Binds": ["postgres_data:/var/lib/postgresql/data"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "Binds": ["redis_data:/data"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none", "Binds": ["backend_uploads:/uploads"]},
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {
+                    "NetworkMode": "none",
+                    "Mounts": [{"Type": "volume", "Source": "postgres_data", "Target": "/data"}],
+                },
+            },
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {
+                    "NetworkMode": "none",
+                    "Mounts": [{"Type": "volume", "Source": "", "Target": "/anon"}],
+                },
+            },
+            # P0-2 Non-managed NetworkMode & NetworkingConfig bypasses
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": ""}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "default"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "bridge"}},
+            {
+                "Image": "x",
+                "Labels": {**managed_labels, "shadowlens.role": "app", "shadowlens.ephemeral": "true"},
+                "HostConfig": {"NetworkMode": "bridge"},
+            },
+            {
+                "Image": "x",
+                "Labels": {**managed_labels, "shadowlens.role": "maven-build"},  # missing ephemeral=true
+                "HostConfig": {"NetworkMode": "bridge"},
+            },
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "docker-proxy-internal"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "deepaudit-network"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "shadowlens_deepaudit-network"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "unmanaged-net"}},
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "shadowlens-noninternal"}},
+            {
+                "Image": "x",
+                "Labels": managed_labels,
+                "HostConfig": {"NetworkMode": "none"},
+                "NetworkingConfig": {"EndpointsConfig": {"docker-proxy-internal": {}}},
+            },
         ]
         for payload in attack_containers:
             st, _ = _http_call(port, "POST", "/v1.45/containers/create", payload)
             assert st == 403, f"Expected 403 for {payload}"
+
+        # Forbidden infra container name via query param -> 403
+        st, _ = _http_call(
+            port,
+            "POST",
+            "/v1.45/containers/create?name=docker-socket-proxy",
+            {"Image": "x", "Labels": managed_labels, "HostConfig": {"NetworkMode": "none"}},
+        )
+        assert st == 403
 
         # Duplicate JSON key smuggling must return 400
         st, _ = _http_call(
             port,
             "POST",
             "/v1.45/containers/create",
-            b'{"HostConfig":{"Privileged":false,"privileged":true}}',
+            b'{"Labels":{"deepaudit.managed":"true"},"HostConfig":{"NetworkMode":"none","Privileged":false,"privileged":true}}',
         )
         assert st == 400
 
-        # Privileged exec, volume DriverOpts bind escape, non-internal network creation -> 403
-        st, _ = _http_call(port, "POST", "/v1.45/containers/abc/exec", {"Privileged": True})
+        # Privileged exec, unmanaged volume/network creation, non-internal network -> 403
+        st, _ = _http_call(port, "POST", "/v1.45/containers/managed-cid-100/exec", {"Privileged": True})
         assert st == 403
         st, _ = _http_call(
             port,
             "POST",
             "/v1.45/volumes/create",
-            {"Name": "evil", "DriverOpts": {"type": "none", "o": "bind", "device": "/"}},
+            {
+                "Name": "shadowlens-evil",
+                "Labels": managed_labels,
+                "DriverOpts": {"type": "none", "o": "bind", "device": "/"},
+            },
+        )
+        assert st == 403
+        st, _ = _http_call(
+            port,
+            "POST",
+            "/v1.45/volumes/create",
+            {"Name": "postgres_data", "Labels": managed_labels},
         )
         assert st == 403
         st, _ = _http_call(
             port,
             "POST",
             "/v1.45/networks/create",
-            {"Name": "public-net", "Driver": "bridge", "Internal": False},
+            {"Name": "shadowlens-pub", "Driver": "bridge", "Internal": False, "Labels": managed_labels},
+        )
+        assert st == 403
+        st, _ = _http_call(
+            port,
+            "POST",
+            "/v1.45/networks/create",
+            {"Name": "deepaudit-network", "Driver": "bridge", "Internal": True, "Labels": managed_labels},
         )
         assert st == 403
 
@@ -372,30 +861,314 @@ def test_docker_socket_policy_proxy_blocks_escapes_and_allows_hardened_calls(
             st, _ = _http_call(port, method, bad_path)
             assert st == 403, f"Expected 403 for {method} {bad_path}"
 
-        # Confirm ZERO blocked attacks reached upstream dockerd!
-        assert len(daemon.seen) == seen_before_attacks
+        # Confirm ZERO blocked container creates reached upstream dockerd!
+        seen_creates_after = sum(
+            1 for m, t, _ in daemon.seen if m == "POST" and "/containers/create" in t
+        )
+        assert seen_creates_after == seen_creates_before
+    finally:
+        proxy.stop()
+        daemon.stop()
+        if sock_path.exists():
+            sock_path.unlink()
 
-        # Verify Upgrade: tcp hijacking works for exec_start
-        raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+
+def test_docker_socket_proxy_blocks_fake_upgrade_and_non_101_hijack_tunnel() -> None:
+    """P0-1: fake Upgrade on non-hijack routes and non-101 hijack responses cannot open a tunnel."""
+    _proxy_mod, daemon, proxy, sock_path = _make_proxy_stack()
+    try:
+        port = proxy.bound_port
+        smuggled_create = (
+            b'{"Image":"alpine","HostConfig":{"Privileged":true,"Binds":["/:/host"],"PidMode":"host"}}'
+        )
+        smuggled_req = (
+            f"POST /v1.45/containers/create HTTP/1.1\r\n"
+            f"Host: docker\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(smuggled_create)}\r\n\r\n".encode("ascii")
+            + smuggled_create
+        )
+
+        # 1. Fake Upgrade on GET /_ping + pipelined privileged POST /containers/create -> 403
+        for upgrade_val in ("fake", "tcp"):
+            raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            try:
+                raw.sendall(
+                    f"GET /_ping HTTP/1.1\r\nHost: docker\r\n"
+                    f"Connection: Upgrade\r\nUpgrade: {upgrade_val}\r\n\r\n".encode("ascii")
+                    + smuggled_req
+                )
+                resp = b""
+                while chunk := raw.recv(4096):
+                    resp += chunk
+                assert resp.startswith(b"HTTP/1.1 403 Forbidden")
+            finally:
+                raw.close()
+
+        # 2. Upgrade header on policy_kind != None route (POST /containers/create) -> 403
+        valid_body = json.dumps(
+            {
+                "Image": "deepaudit/sandbox-base:latest",
+                "Labels": {"deepaudit.managed": "true"},
+                "HostConfig": {"NetworkMode": "none"},
+            }
+        ).encode("utf-8")
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         try:
-            req_body = b'{"Tty":false,"Detach":false}'
-            raw_sock.sendall(
-                f"POST /v1.45/exec/exec123/start HTTP/1.1\r\n"
-                f"Host: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n"
-                f"Content-Length: {len(req_body)}\r\n\r\n".encode("ascii")
-                + req_body
+            raw.sendall(
+                f"POST /v1.45/containers/create HTTP/1.1\r\nHost: docker\r\n"
+                f"Connection: Upgrade\r\nUpgrade: tcp\r\n"
+                f"Content-Length: {len(valid_body)}\r\n\r\n".encode("ascii")
+                + valid_body
             )
-            chunks: list[bytes] = []
-            while True:
-                data = raw_sock.recv(4096)
-                if not data:
-                    break
-                chunks.append(data)
-            joined = b"".join(chunks)
-            assert b"HTTP/1.1 101 UPGRADED" in joined
-            assert b"HIJACK_OK:" + req_body in joined
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 403 Forbidden")
         finally:
-            raw_sock.close()
+            raw.close()
+
+        # 3. Non-tcp Upgrade on allowed hijack route -> 400
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                b"POST /v1.45/exec/exec-managed-ok/start HTTP/1.1\r\nHost: docker\r\n"
+                b"Connection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 400 Bad Request")
+        finally:
+            raw.close()
+
+        # 4. Nonexistent exec ID with Upgrade: tcp + pipelined privileged create -> 404, socket closed
+        exec_body = b'{"Tty":false,"Detach":false}'
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                f"POST /v1.45/exec/nonexistent/start HTTP/1.1\r\nHost: docker\r\n"
+                f"Connection: Upgrade\r\nUpgrade: tcp\r\n"
+                f"Content-Length: {len(exec_body)}\r\n\r\n".encode("ascii")
+                + exec_body
+                + smuggled_req
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 404 Not Found")
+        finally:
+            raw.close()
+
+        # 5. Raced 404 on /exec/{id}/start (exec passed inspect, then upstream returns 404 WITHOUT
+        #    Connection: close) + pipelined privileged POST /containers/create -> relays 404 with
+        #    Connection: close, closes both sockets immediately, NEVER forwards smuggled request!
+        t0 = time.monotonic()
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                f"POST /v1.45/exec/exec-raced-404/start HTTP/1.1\r\nHost: docker\r\n"
+                f"Connection: Upgrade\r\nUpgrade: tcp\r\n"
+                f"Content-Length: {len(exec_body)}\r\n\r\n".encode("ascii")
+                + exec_body
+                + smuggled_req
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 404 Not Found")
+            assert b"Connection: close" in resp
+            assert b"No such exec instance" in resp
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            raw.close()
+
+        # 5b. Chunked non-101 404 on /exec/{id}/start without Connection: close -> closes both
+        t0 = time.monotonic()
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                f"POST /v1.45/exec/exec-raced-chunked-404/start HTTP/1.1\r\nHost: docker\r\n"
+                f"Connection: Upgrade\r\nUpgrade: tcp\r\n"
+                f"Content-Length: {len(exec_body)}\r\n\r\n".encode("ascii")
+                + exec_body
+                + smuggled_req
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 404 Not Found")
+            assert b"Connection: close" in resp
+            assert b"No such chunked exec instance" in resp
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            raw.close()
+
+        # 6. Non-101 200 OK on /exec/{id}/start with Upgrade: tcp + pipelined create -> closes both
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                f"POST /v1.45/exec/exec-detach-200/start HTTP/1.1\r\nHost: docker\r\n"
+                f"Connection: Upgrade\r\nUpgrade: tcp\r\n"
+                f"Content-Length: {len(exec_body)}\r\n\r\n".encode("ascii")
+                + exec_body
+                + smuggled_req
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 200 OK")
+            assert b"Connection: close" in resp
+        finally:
+            raw.close()
+
+        # Confirm ZERO smuggled /containers/create requests ever reached upstream dockerd!
+        assert not any("/containers/create" in t for _, t, _ in daemon.seen)
+
+        # 7. Allowed managed exec_start hijack (101 UPGRADED) relays bidirectionally!
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                f"POST /v1.45/exec/exec-managed-ok/start HTTP/1.1\r\nHost: docker\r\n"
+                f"Connection: Upgrade\r\nUpgrade: tcp\r\n"
+                f"Content-Length: {len(exec_body)}\r\n\r\n".encode("ascii")
+                + exec_body
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert b"HTTP/1.1 101 UPGRADED" in resp
+            assert b"HIJACK_OK:" + exec_body in resp
+        finally:
+            raw.close()
+
+        # 8. Allowed managed container attach hijack (101 UPGRADED) relays stdin after 101!
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                b"POST /v1.45/containers/managed-cid-100/attach?stdin=1&stream=1 HTTP/1.1\r\n"
+                b"Host: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nJOB_STDIN\n"
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert b"HTTP/1.1 101 UPGRADED" in resp
+            assert b"HIJACK_OK:|STDIN:JOB_STDIN\n" in resp
+        finally:
+            raw.close()
+    finally:
+        proxy.stop()
+        daemon.stop()
+        if sock_path.exists():
+            sock_path.unlink()
+
+
+def test_docker_socket_proxy_enforces_managed_resource_scoping_and_list_filtering() -> None:
+    """P0-2: proxy scopes inspect/exec/archive/volume/network ops and filters list endpoints."""
+    _proxy_mod, daemon, proxy, sock_path = _make_proxy_stack(chunked_lists=True)
+    try:
+        port = proxy.bound_port
+
+        # 1. List endpoints filter out docker-socket-proxy, db, redis, postgres_data, infra nets
+        st, ctrs = _http_call(port, "GET", "/v1.45/containers/json?all=1")
+        assert st == 200
+        assert {c["Id"] for c in ctrs} == {"managed-cid-100", "managed-redis-101"}
+
+        st, vols_resp = _http_call(port, "GET", "/v1.45/volumes")
+        assert st == 200
+        assert {v["Name"] for v in vols_resp["Volumes"]} == {"deepaudit-ws-1"}
+
+        st, nets = _http_call(port, "GET", "/v1.45/networks")
+        assert st == 200
+        assert {n["Name"] for n in nets} == {"shadowlens-net-1"}
+
+        # 2. Unmanaged / proxy / compose containers are unreachable for exec, archive, attach, delete
+        blocked_container_calls: list[tuple[str, str, dict[str, Any] | None]] = [
+            ("POST", "/v1.45/containers/proxy-cid-001/exec", {"Cmd": ["id"]}),
+            ("POST", "/v1.45/containers/docker-socket-proxy/exec", {"Cmd": ["id"]}),
+            ("POST", "/v1.45/containers/spoof-proxy-cid/exec", {"Cmd": ["id"]}),
+            ("POST", "/v1.45/containers/db-cid-002/exec", {"Cmd": ["psql"]}),
+            ("GET", "/v1.45/containers/proxy-cid-001/archive?path=/etc/passwd", None),
+            ("PUT", "/v1.45/containers/proxy-cid-001/archive?path=/tmp", None),
+            ("POST", "/v1.45/containers/db-cid-002/kill", None),
+            ("DELETE", "/v1.45/containers/proxy-cid-001", None),
+            ("GET", "/v1.45/containers/proxy-cid-001/json", None),
+            ("POST", "/v1.45/exec/exec-proxy-evil/start", {"Detach": True}),
+            ("GET", "/v1.45/exec/exec-proxy-evil/json", None),
+            ("POST", "/v1.45/exec/exec-db-evil/start", {"Detach": True}),
+        ]
+        for method, path, body in blocked_container_calls:
+            st, _ = _http_call(port, method, path, body)
+            assert st == 403, f"Expected 403 for {method} {path}"
+
+        # Unmanaged container attach with Upgrade: tcp -> 403
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        try:
+            raw.sendall(
+                b"POST /v1.45/containers/db-cid-002/attach?stdin=1&stream=1 HTTP/1.1\r\n"
+                b"Host: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+            )
+            resp = b""
+            while chunk := raw.recv(4096):
+                resp += chunk
+            assert resp.startswith(b"HTTP/1.1 403 Forbidden")
+        finally:
+            raw.close()
+
+        # 3. Unmanaged volumes & prewarm-base DELETE blocked; prewarm-base GET & 404 preserved
+        for method, path in (
+            ("GET", "/v1.45/volumes/postgres_data"),
+            ("DELETE", "/v1.45/volumes/postgres_data"),
+            ("DELETE", "/v1.45/volumes/redis_data"),
+            ("DELETE", "/v1.45/volumes/backend_uploads"),
+            ("DELETE", "/v1.45/volumes/shadowlens-base-m2"),
+        ):
+            st, _ = _http_call(port, method, path)
+            assert st == 403, f"Expected 403 for {method} {path}"
+
+        st, _ = _http_call(port, "GET", "/v1.45/volumes/shadowlens-base-m2")
+        assert st == 200
+        st, _ = _http_call(port, "GET", "/v1.45/volumes/deepaudit-ws-1")
+        assert st == 200
+        st, _ = _http_call(port, "GET", "/v1.45/volumes/deepaudit-does-not-exist")
+        assert st == 404
+
+        # 4. Network connect/disconnect requires BOTH network and container to be managed
+        for method, path, body in (
+            ("POST", "/v1.45/networks/net-proxy-internal/connect", {"Container": "managed-cid-100"}),
+            ("POST", "/v1.45/networks/deepaudit-network/connect", {"Container": "managed-cid-100"}),
+            ("POST", "/v1.45/networks/bridge/connect", {"Container": "managed-cid-100"}),
+            ("POST", "/v1.45/networks/net-managed-bad/connect", {"Container": "managed-cid-100"}),
+            ("POST", "/v1.45/networks/net-managed-1/connect", {"Container": "proxy-cid-001"}),
+            ("POST", "/v1.45/networks/net-managed-1/connect", {"Container": "db-cid-002"}),
+            ("POST", "/v1.45/networks/net-managed-1/disconnect", {"Container": "db-cid-002"}),
+            ("DELETE", "/v1.45/networks/net-proxy-internal", None),
+            ("GET", "/v1.45/networks/deepaudit-network", None),
+        ):
+            st, _ = _http_call(port, method, path, body)
+            assert st == 403, f"Expected 403 for {method} {path} {body}"
+
+        # Confirm NONE of the blocked mutating calls reached upstream dockerd!
+        mutating_hits = [
+            (m, t)
+            for m, t, _ in daemon.seen
+            if m in ("POST", "PUT", "DELETE")
+        ]
+        assert mutating_hits == []
+
+        # 5. Allowed managed operations succeed end-to-end
+        st, _ = _http_call(port, "POST", "/v1.45/containers/managed-cid-100/exec", {"Cmd": ["id"]})
+        assert st == 201
+        st, _ = _http_call(port, "POST", "/v1.45/containers/managed-redis-101/exec", {"Cmd": ["redis-cli", "ping"]})
+        assert st == 201
+        st, _ = _http_call(port, "GET", "/v1.45/containers/managed-cid-100/archive?path=/workspace")
+        assert st == 200
+        st, _ = _http_call(
+            port,
+            "POST",
+            "/v1.45/networks/net-managed-1/connect",
+            {"Container": "managed-cid-100"},
+        )
+        assert st == 200
     finally:
         proxy.stop()
         daemon.stop()
