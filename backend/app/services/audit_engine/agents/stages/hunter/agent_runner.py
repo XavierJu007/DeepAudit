@@ -66,11 +66,13 @@ class AgentRunnerMixin(_HunterHostMixin):
             else self.config.audit_temperature
         )
         is_isolated_board = board_override is not None
-        if self.gateway.fatal_error is not None:
-            raise self.gateway.fatal_error
-        if active_gateway.fatal_error is not None:
-            self.gateway.fatal_error = active_gateway.fatal_error
-            raise active_gateway.fatal_error
+        initial_fatal = self.gateway.fatal_error
+        if initial_fatal is not None:
+            raise initial_fatal
+        active_fatal = active_gateway.fatal_error
+        if active_fatal is not None:
+            self.gateway.fatal_error = active_fatal
+            raise active_fatal
         if self.budget_limited or self.cancel.is_set():
             return
         finding_id_list = list(finding_ids)

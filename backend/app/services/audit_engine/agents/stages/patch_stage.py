@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -92,7 +92,7 @@ def _merge_missing_roles(target_jar: Any, source_jar: Any) -> None:
             username=sess.get("username"),
         )
 
-def _format_counter_evidence(items: list[dict]) -> list[str]:
+def _format_counter_evidence(items: Sequence[Any]) -> list[str]:
     formatted: list[str] = []
     for item in items:
         if not isinstance(item, dict):

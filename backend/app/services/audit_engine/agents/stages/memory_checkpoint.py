@@ -1039,8 +1039,6 @@ class MemoryCheckpointMixin(_StageHostMixin):
                 self.repo_stats["poisoning_alerts_count"] = raw_count
 
     def _apply_architecture_plan_artifacts(self, plan_artifact: dict[str, Any]) -> None:
-        if not isinstance(plan_artifact, dict):
-            return
         root = getattr(self, "root", None)
         raw_recon = plan_artifact.get("entrypoint_reconciliation")
         if isinstance(raw_recon, dict):

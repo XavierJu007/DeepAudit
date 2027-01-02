@@ -667,10 +667,6 @@ class _AssignedSubmission(SubmitArtifactTool):
                             "missing_poc_evidence",
                             "For confirmed tier_a_poc, supply poc_script and/or reproduction_steps.",
                         )
-                else:
-                    return ToolExecutionResult.failure(
-                        "unsupported_tier", "Use the tier supported by observed evidence."
-                    )
                 if payload.verification_status == "confirmed" and not (
                     payload.remediation_guide and payload.fix_diff
                 ):

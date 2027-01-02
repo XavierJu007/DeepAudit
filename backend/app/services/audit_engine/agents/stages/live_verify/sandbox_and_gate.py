@@ -35,7 +35,7 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
     """Sandbox and shared target-app lifecycle, dual-proof verification, and confirmation gate."""
 
     async def _ensure_shared_live_app(self, sandbox: Any) -> SharedVerifierAppSession | None:
-        if sandbox is None or self._shared_live_app_attempted:
+        if sandbox is None:
             return self._shared_live_app
         if self.config.verification_level != "sandbox":
             return None
@@ -121,14 +121,11 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
             await self._warn(redact_secrets(f"Failed to stop shared verifier app: {exc}")[:200])
 
     async def _ensure_verification_sandbox(self) -> Any:
-        if self.sandbox is not None:
-            await self._ensure_shared_live_app(self.sandbox)
-            return self.sandbox
-        if not self.config.use_sandbox or self.config.verification_level != "sandbox":
-            return None
         async with self._sandbox_lock:
             if self.sandbox is not None:
                 sandbox = self.sandbox
+            elif not self.config.use_sandbox or self.config.verification_level != "sandbox":
+                return None
             else:
                 sandbox = self._owned_sandbox
                 if sandbox is None:

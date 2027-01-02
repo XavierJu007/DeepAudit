@@ -718,7 +718,7 @@ class RiskWeightedSlicer:
         ) and self.audit_profile != "quick":
 
             def _build_seed_slices(
-                raw_seeds: list[dict[str, Any]],
+                raw_seeds: Iterable[Any],
                 *,
                 source_tag: str,
                 forced_slice_type: SliceType | None,
