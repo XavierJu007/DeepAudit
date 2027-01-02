@@ -360,6 +360,7 @@ async function bad(url, body) {
     await fetch(url);
     await fetch(url, { method: "GET" });
     await fetch(url, { timeout: undefined });
+    await fetch(url, { headers: { timeout: 100 } });
     await axios.get(url);
     await axios.post(url, body, emptyCfg);
     await axios.get(url, { timeout: 0 });
@@ -389,7 +390,9 @@ func call(u string) {
     http.Get(u)
     _ = &http.Client{}
     c2 := &http.Client{Timeout: 0}
+    var c3 = &http.Client{Transport: &http.Transport{IdleConnTimeout: 10}, Timeout: 0}
     _ = c2
+    _ = c3
 }
 """
     go_good = """
@@ -427,10 +430,10 @@ func ok() {
     assert len(by_file.get("py_deferred_uo.py", [])) == 1
     assert "py_good.py" not in by_file
     assert "py_no_uo.py" not in by_file
-    assert len(by_file.get("ts_bad.ts", [])) == 7
+    assert len(by_file.get("ts_bad.ts", [])) == 8
     assert "ts_good.ts" not in by_file
     assert "ts_defaults.ts" not in by_file
-    assert len(by_file.get("go_bad.go", [])) == 3
+    assert len(by_file.get("go_bad.go", [])) == 4
     assert "go_good.go" not in by_file
     _assert_valid_findings(state.findings)
 
@@ -523,18 +526,58 @@ def test_64kb_adversarial_inputs_performance_and_no_false_positives(tmp_path: Pa
     py_comment_64k = ('# except: pass\n_ = "requests.get(url)"\n') * 1700
     rb_comment_64k = ('# rescue => nil\ns = "rescue nil"\n') * 2000
 
-    cases = [
-        ("adv_unclosed.js", js_unclosed, "javascript"),
-        ("adv_nested.ts", js_nested, "typescript"),
-        ("adv_go.go", go_adv, "go"),
-        ("adv_py.py", py_comment_64k, "python"),
-        ("adv_rb.rb", rb_comment_64k, "ruby"),
+    cases: list[tuple[str, str, str, int, int]] = [
+        ("adv_unclosed.js", js_unclosed, "javascript", 65536, 0),
+        ("adv_nested.ts", js_nested, "typescript", 65536, 0),
+        ("adv_go.go", go_adv, "go", 65536, 0),
+        ("adv_py.py", py_comment_64k, "python", 65536, 0),
+        ("adv_rb.rb", rb_comment_64k, "ruby", 65536, 0),
+        ("go_spaces_64k.go", "package p\n" + " " * 65536, "go", 65536, 0),
+        ("go_ident_64k.go", "package p\n" + "a" * 65536, "go", 65536, 0),
+        ("rs_pub_nl_64k.rs", "pub(\n" * 13108, "rust", 65536, 0),
+        ("js_unclosed_cfg.ts", "fetch(u);\n" + "a" * 65536, "typescript", 65536, 1),
+        (
+            "js_nested_cfg.ts",
+            "fetch(u);\n" + "a={" * 16400 + "1" + "}" * 16400,
+            "typescript",
+            65536,
+            1,
+        ),
+        ("js_nested_fetch.ts", "fetch(u,{" * 6000 + "a:1" + "})" * 6000, "typescript", 65536, 1),
+        (
+            "go_nested_client.go",
+            "package p\nvar x = " + "&http.Client{T:" * 4100 + "nil" + "}" * 4100,
+            "go",
+            65536,
+            1,
+        ),
+        ("dense_catch.js", "try{}catch{}\n" * 5500, "javascript", 65536, 5500),
+        ("dense_fetch.ts", "fetch(u)\n" * 7300, "typescript", 65536, 7300),
+        ("dense_ruby.rb", "x rescue nil\n" * 5100, "ruby", 65536, 5100),
+        (
+            "dense_go.go",
+            "package p\nfunc f() {\n" + "http.Get(u)\n" * 5500 + "}\n",
+            "go",
+            65536,
+            5500,
+        ),
+        ("dense_rust.rs", "use crate::b;\n" * 4700, "rust", 65536, 0),
+        ("dense_js_imp.ts", "import './a';\n" * 4700, "typescript", 65536, 0),
+        ("dense_php_use.php", "<?php\n" + "use A\\B\\C;\n" * 6000, "php", 65536, 0),
+        ("py_deep_attr_2k.py", "import requests\nx = a" + ".b" * 2000 + "()\n", "python", 4000, 0),
+        (
+            "py_deep_except.py",
+            "try:\n  work()\nexcept " + "a" + ".b" * 2000 + ":\n  pass\n",
+            "python",
+            4000,
+            1,
+        ),
     ]
-    for fp, content, lang in cases:
-        assert len(content.encode("utf-8")) >= 64 * 1024
+    for fp, content, lang, min_bytes, expected in cases:
+        assert len(content.encode("utf-8")) >= min_bytes
         st = _AnalysisState()
         t0 = time.perf_counter()
         added = _detect_architecture_smells([_src(fp, content, lang)], tmp_path, st)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert added == 0, f"Unexpected finding on {fp}: {st.findings}"
+        assert added == expected, f"{fp}: expected {expected}, got {added}"
         assert elapsed_ms < 50.0, f"{fp} took {elapsed_ms:.2f}ms (>= 50ms)"
