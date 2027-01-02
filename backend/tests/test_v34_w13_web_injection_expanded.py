@@ -176,6 +176,15 @@ class LdapSvcSafe {
 """
     assert scan_semantic_rules("src/LdapSvcSafe.java", java_ldap_safe, "java") == []
 
+    py_regex_in_ldap_file = '''
+import re
+import ldap3
+
+def check_filter_literal(args_str: str) -> bool:
+    return bool(re.search(r"""\\bfilter\\s*=\\s*\\w+""", args_str))
+'''
+    assert scan_semantic_rules("app/ldap_helper.py", py_regex_in_ldap_file, "python") == []
+
     # XPath positive & negative controls
     py_xpath_vuln = """
 from lxml import etree
@@ -323,22 +332,27 @@ function matchItems(req, items) {
         scan_semantic_rules("src/search.js", js_redos_vuln, "javascript")
     )
 
-    py_redos_safe = """
+    py_redos_safe = '''
 import re
+
+_SENSITIVE_FIELD_NAMES = "role|is_admin|balance"
+_JWT_ALG_RE = re.compile(r"""["'](HS256|RS256)["']""")
+_FIELDS_RE = re.compile(rf"\\b(?:{_SENSITIVE_FIELD_NAMES})\\b")
 
 def filter_logs_safe(request, lines):
     pat = request.args.get("pattern", "")
     rx = re.compile(re.escape(pat))
     strict = re.compile(r"^[a-z0-9_-]{1,32}$")
     return [ln for ln in lines if rx.search(ln) and strict.match(ln)]
-"""
+'''
     assert scan_semantic_rules("app/search_safe.py", py_redos_safe, "python") == []
 
     js_redos_safe = """
 function matchItemsSafe(req, items) {
   const safe = String(req.query.q || "").replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
   const rx = new RegExp(safe, "i");
-  return items.filter((item) => rx.test(item));
+  const inlineRx = new RegExp(`(${req.query.q.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")})`, "gi");
+  return items.filter((item) => rx.test(item) || inlineRx.test(item));
 }
 """
     assert scan_semantic_rules("src/search_safe.js", js_redos_safe, "javascript") == []
@@ -398,6 +412,26 @@ def fetch_webhook_safe(target_url, item_id):
     return a, b
 """
     assert scan_semantic_rules("app/webhook_safe.py", py_ssrf_safe, "python") == []
+
+    ts_ssrf_relative_safe = """
+import axios from "axios";
+export async function loadClientSafe(id: string) {
+  const a = await fetch(`/api/users/${id}`);
+  const b = await fetch("/api/users/" + encodeURIComponent(id));
+  const c = await axios.get(`/api/tasks/${id}`);
+  return { a, b, c };
+}
+"""
+    assert scan_semantic_rules("src/api_client.ts", ts_ssrf_relative_safe, "typescript") == []
+
+    ts_ssrf_proto_rel_vuln = """
+export async function fetchProtoRel(host: string) {
+  return fetch(`//${host}/secret`);
+}
+"""
+    assert "v34-web-ssrf-unvalidated-url" in _rules(
+        scan_semantic_rules("src/proto_rel.ts", ts_ssrf_proto_rel_vuln, "typescript")
+    )
 
     # ZIP-slip across Python and Java
     py_zip_vuln = """
@@ -487,15 +521,27 @@ function listOrders(db, req) {
 
     py_order_safe = """
 ALLOWED_SORT_COLS = {"created": "created_at", "title": "title"}
+ALLOWED = {"name": "name"}
 
-def list_items_safe(cur, sort_key, raw_limit):
+def list_items_safe(cur, sort_key, raw_limit, rel):
     col = ALLOWED_SORT_COLS.get(sort_key, "created_at")
     lim = int(raw_limit)
     sql = f"SELECT id, title FROM items ORDER BY {col} LIMIT {lim}"
     cur.execute(sql)
+    col2 = ALLOWED[sort_key]
+    cur.execute(f"SELECT * FROM t ORDER BY {col2}")
+    if len(rel) > 100:
+        raise ValueError(f"File exceeds readable size limit: {rel}")
     return cur.fetchall()
 """
     assert scan_semantic_rules("app/items_safe.py", py_order_safe, "python") == []
+
+    ts_i18n_safe = """
+export const SYSTEM_COPY = {
+  hint: "Effective limit: {{limit}} tokens per request; offset: {{offset}}",
+};
+"""
+    assert scan_semantic_rules("src/system.ts", ts_i18n_safe, "typescript") == []
 
     # postMessage wildcard + missing origin check
     js_pm_vuln = """

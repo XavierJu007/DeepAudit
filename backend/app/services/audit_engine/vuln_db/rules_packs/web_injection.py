@@ -662,6 +662,9 @@ _LDAP_CALL_RE = re.compile(
     r"""\b(?:search|search_s|search_st|search_ext|search_ext_s|"""
     r"""ldap_search|ldap_list|ldap_read|NewSearchRequest)\s*\("""
 )
+_LDAP_REGEX_RECEIVER_RE = re.compile(
+    r"""(?:^|[^\w.])(?:re|re_mod|regex|pattern|_re|rx|[A-Z0-9_]*_RE)\.\s*$"""
+)
 _LDAP_FILTER_ATTR_RE = re.compile(
     r"""\(\s*(?:uid|cn|sn|mail|sAMAccountName|userPrincipalName|objectClass|memberOf|dn|[|&!]\s*\()\s*="""
 )
@@ -692,17 +695,17 @@ _XPATH_SAFE_RE = re.compile(
 # 5. CRLF HTTP header injection
 _HEADER_SET_CALL_RE = re.compile(
     r"""(?:\b(?:res|resp|response|reply|httpResp)\.(?:setHeader|addHeader|set_header|add_header|set|header)|"""
-    r"""\bheaders\.(?:add|set|append)|"""
+    r"""\b(?:response|resp|res|reply)\.headers\.(?:add|set|append)|"""
     r"""\b(?:setHeader|addHeader|set_header|add_header)|"""
     r"""\bw\.Header\(\)\.(?:Set|Add)|"""
     r"""(?<![.\w])header)\s*\("""
 )
 _HEADER_SUBSCRIPT_RE = re.compile(
-    r"""\b(?:headers|response|resp|res)\s*\[\s*["'](Set-Cookie|Location|Content-Disposition|Refresh|Access-Control-Allow-Origin|X-[A-Za-z0-9-]+)["']\s*\]\s*=\s*([^\n;]+)"""
-    r"""|\bheaders\s*\[\s*["']([^"'\n]+)["']\s*\]\s*=\s*([^\n;]+)"""
+    r"""\b(?:response|resp|res|reply)(?:\.headers)?\s*\[\s*["']([^"'\n]+)["']\s*\]\s*=\s*([^\n;]+)"""
+    r"""|\bheaders\s*\[\s*["'](Set-Cookie|Location|Content-Disposition|Refresh|Access-Control-Allow-Origin)["']\s*\]\s*=\s*([^\n;]+)"""
 )
 _SENSITIVE_HEADER_NAME_RE = re.compile(
-    r"""^(?:set-cookie|location|content-disposition|refresh|access-control-allow-origin|x-[a-z0-9-]+)$""",
+    r"""^(?:set-cookie|location|content-disposition|refresh|access-control-allow-origin)$""",
     re.IGNORECASE,
 )
 _CRLF_SAFE_RE = re.compile(
@@ -725,8 +728,8 @@ _CSV_WRITE_CALL_RE = re.compile(
 _CSV_SAFE_RE = re.compile(
     r"""(?:["']=[+\-@\\tr]+["']|["'][=+\-@]["']\s*,\s*["'][=+\-@]["']|"""
     r"""\[[^\n"'/\[\]]{0,40}=[+\-@][^\n"'/\[\]]{0,40}\]|"""
-    r"""\b(?:sanitize_csv|escape_csv|csv_escape|csv_sanitize|"""
-    r"""neutralize_csv|defuse_csv|escapeFormula|escape_formula|sanitizeCell|sanitize_cell)\b)"""
+    r"""\b_?(?:sanitize|escape|neutralize|defuse)_(?:csv|cell|formula)\w*\b|"""
+    r"""\b(?:csv_escape|csv_sanitize|escapeFormula|sanitizeCell)\b)"""
 )
 
 # 7. ReDoS user-supplied regex compilation
@@ -740,16 +743,19 @@ _REGEX_COMPILE_CALL_RE = re.compile(
 _USER_REGEX_VAR_RE = re.compile(
     r"""\b(?:user_?(?:pattern|regex|re|expr|input|query)|"""
     r"""(?:pattern|regex)_?(?:input|param|query|str)|"""
-    r"""raw_?(?:pattern|regex)|search_?(?:pattern|regex)|"""
+    r"""search_?(?:pattern|regex)|"""
     r"""userPattern|userRegex|userInput|patternInput|regexInput|searchPattern)\b"""
 )
 _REDOS_SAFE_RE = re.compile(
     r"""\b(?:re\.escape|escapeRegExp|escapeRegex|escape_regex|Pattern\.quote|"""
     r"""regexp\.QuoteMeta|Regex\.Escape|preg_quote|re2\.|google_re2|new\s+RE2|"""
     r"""TimeSpan\.From|MatchTimeout|ALLOWED_PATTERNS|ALLOWED_REGEX\w*|ALLOWLIST)\b|"""
-    r"""\.replace\s*\(\s*/\[[^\n/\[\]]{4,60}\]/g|"""
+    r"""\.replace\s*\(\s*/\[(?:\\.|[^/\]\\\n]){4,60}\]/g|"""
     r"""\bre\.fullmatch\s*\(\s*r?["']\^?\[[^\n"'\[\]]{1,60}\]"""
 )
+_INTERP_INNER_EXPR_RE = re.compile(r"""\$?\{([^{}\n]{1,80})\}""")
+_ALL_CAPS_CONST_RE = re.compile(r"""^[A-Z_][A-Z0-9_]{1,}$""")
+_ENV_CONFIG_URL_RE = re.compile(r"""^(?:os\.environ|os\.getenv|process\.env\.|env\.)""")
 
 # 8. SSRF outbound HTTP without host/IP validation (skips agent fetch context so existing agent SSRF rule keeps priority)
 _AGENT_FETCH_SKIP_RE = re.compile(
@@ -763,7 +769,9 @@ _SSRF_HTTP_CALL_RE = re.compile(
     r"""axios\.(?:get|post|put|delete|head|request)|"""
     r"""http\.(?:Get|Post|Head|NewRequest)|fetch)\s*\("""
 )
-_FIXED_ORIGIN_URL_RE = re.compile(r"""^(?:f?["']|`)\s*https?://[A-Za-z0-9.-]+(?::\d+)?/""")
+_FIXED_ORIGIN_URL_RE = re.compile(
+    r"""^(?:[rRuUbBfF]?["'`])(?:https?://[A-Za-z0-9.-]+(?::\d+)?/|/(?!/|[{$"'`]))"""
+)
 _SSRF_SAFE_GUARD_RE = re.compile(
     r"""\b(?:is_private|is_loopback|is_link_local|is_global|is_multicast|is_reserved|"""
     r"""ipaddress\.|ALLOWED_HOSTS|allowed_hosts|ALLOWED_DOMAINS|allowed_domains|"""
@@ -824,6 +832,10 @@ _SQL_CLAUSE_INTERP_RE = re.compile(
     r"""(?:\{[A-Za-z0-9_]*\}|\$\{[A-Za-z_][^}\n]*\}|%[sd]\b|\$[A-Za-z_]\w*|["']\s*(?:\+|\.)\s*[A-Za-z_(])""",
     re.IGNORECASE,
 )
+_SQL_QUERY_CTX_RE = re.compile(
+    r"""\b(?:SELECT|FROM|UPDATE|DELETE|INSERT|WHERE|ORDER\s+BY|GROUP\s+BY|HAVING)\b""",
+    re.IGNORECASE,
+)
 _ORM_ORDER_CALL_RE = re.compile(r"""\.(?:order_by|orderBy|Order|group_by|groupBy)\s*\(""")
 _ORDER_VAR_NAME_RE = re.compile(
     r"""\b(?:sort|sort_by|sortBy|order|order_by|orderBy|sort_col|sortCol|sort_dir|sortDir|group_by|groupBy|limit|offset)\b"""
@@ -831,9 +843,10 @@ _ORDER_VAR_NAME_RE = re.compile(
 _ORDER_ALLOWLIST_RE = re.compile(
     r"""(?:\b(?:ALLOWED_SORT\w*|ALLOWED_ORDER\w*|ALLOWED_COL\w*|ALLOWED_FIELDS|"""
     r"""SORT_MAP|SORT_COLUMNS|ORDER_MAP|ORDER_BY_MAP|COLUMN_MAP|VALID_SORT\w*|"""
+    r"""SORT_ALLOWLIST|ORDER_ALLOWLIST|WHITELIST|"""
     r"""allowedSort\w*|allowedOrder\w*|allowedCol\w*|sortMap|orderMap|columnMap)\b|"""
-    r"""\b(?:SORT_MAP|ORDER_MAP|COLUMN_MAP|ALLOWED_\w+)\s*(?:\[|\.get\s*\()|"""
-    r"""\bnot\s+in\s+(?:\{|\[|[A-Z_]{3,}))"""
+    r"""\b(?:SORT_MAP|ORDER_MAP|COLUMN_MAP|ALLOWED(?:_\w+)?|WHITELIST)\s*(?:\[|\.get\s*\(|\.has\s*\(|\.includes\s*\()|"""
+    r"""\b(?:in|not\s+in)\s+(?:\{|\[|ALLOWED\b|WHITELIST\b|[A-Z_]{3,}))"""
 )
 _INT_COERCE_RE = re.compile(
     r"""\b(?:int|parseInt|Number|strconv\.Atoi|Integer\.parseInt|intval)\s*\("""
@@ -912,14 +925,167 @@ def _emit_web(
     )
 
 
+def _split_args_safe(arg_str: str, lang: str) -> list[str]:
+    """Split call argument text on top-level commas, respecting Python triple quotes."""
+    if lang != "python" or ('"""' not in arg_str and "'''" not in arg_str):
+        return list(_sr_attr("_split_top_level_args", _split_top_level_args)(arg_str))
+    parts: list[str] = []
+    depth = 0
+    quote: str | None = None
+    triple = False
+    start = 0
+    i = 0
+    n = len(arg_str)
+    while i < n:
+        ch = arg_str[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if triple:
+                if arg_str[i : i + 3] == quote * 3:
+                    quote = None
+                    triple = False
+                    i += 3
+                    continue
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            if arg_str[i : i + 3] == ch * 3:
+                quote = ch
+                triple = True
+                i += 3
+                continue
+            quote = ch
+            triple = False
+        elif ch in {"(", "[", "{"}:
+            depth += 1
+        elif ch in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(arg_str[start:i].strip())
+            start = i + 1
+        i += 1
+    tail = arg_str[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_call_args_str(text: str, open_idx: int, lang: str) -> str:
+    """Extract balanced (...) call arguments, handling Python triple-quoted strings cleanly."""
+    if lang != "python":
+        args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(text, open_idx)
+        return str(args_str)
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return ""
+    depth = 0
+    quote: str | None = None
+    triple = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if triple:
+                if text[i : i + 3] == quote * 3:
+                    quote = None
+                    triple = False
+                    i += 3
+                    continue
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            if text[i : i + 3] == ch * 3:
+                quote = ch
+                triple = True
+                i += 3
+                continue
+            quote = ch
+            triple = False
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        i += 1
+    return text[open_idx + 1 :]
+
+
+def _is_single_py_static_token(token: str) -> bool:
+    """Return True if *token* is a single static Python string literal (single/triple/raw)."""
+    s = token.strip()
+    if not s:
+        return False
+    m = re.match(r"""^([rRuUbBfF]{0,2})('''|""" + '"""' + r"""|['"])""", s)
+    if not m:
+        return False
+    prefix, delim = m.group(1), m.group(2)
+    if len(s) < 2 * len(delim) + len(prefix) or not s.endswith(delim):
+        return False
+    if "f" in prefix.lower():
+        inner = s[len(prefix) + len(delim) : -len(delim)]
+        return "{" not in inner
+    return True
+
+
 def _is_static_expr(expr: str, lang: str) -> bool:
-    """Extend shared literal checker to recognize Python raw/byte/unicode string literals."""
+    """Extend shared literal checker to handle Python raw, triple-quoted, and adjacent strings."""
     s = expr.strip()
     if not s:
         return True
-    if lang == "python" and _PY_STATIC_PREFIX_RE.match(s):
-        stripped = _PY_STATIC_PREFIX_RE.sub("", s, count=1)
-        if len(stripped) >= 2 and stripped[0] in {"'", '"'} and stripped[-1] == stripped[0]:
+    if lang == "python":
+        if _is_single_py_static_token(s):
+            return True
+        # Handle Python implicit adjacent string literal concatenation (e.g. r"a" "\n" r"b").
+        tokens: list[str] = []
+        i = 0
+        n = len(s)
+        valid_adj = True
+        while i < n:
+            while i < n and s[i] in {" ", "\t", "\r", "\n", "+"}:
+                i += 1
+            if i >= n:
+                break
+            m = re.match(r"""([rRuUbBfF]{0,2})('''|""" + '"""' + r"""|['"])""", s[i:])
+            if not m:
+                valid_adj = False
+                break
+            prefix, delim = m.group(1), m.group(2)
+            j = i + len(prefix) + len(delim)
+            closed = False
+            while j < n:
+                if s[j] == "\\":
+                    j += 2
+                    continue
+                if len(delim) == 3:
+                    if s[j : j + 3] == delim:
+                        j += 3
+                        closed = True
+                        break
+                elif s[j] == delim:
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                valid_adj = False
+                break
+            tok = s[i:j]
+            if not _is_single_py_static_token(tok):
+                valid_adj = False
+                break
+            tokens.append(tok)
+            i = j
+        if valid_adj and tokens:
             return True
     return bool(_sr_attr("_is_static_literal_expr", _is_static_literal_expr)(s, lang))
 
@@ -1152,10 +1318,13 @@ def _scan_ldap_and_xpath(
     # Rule 3: LDAP filter injection
     if _LDAP_CTX_RE.search(clean):
         for m in _LDAP_CALL_RE.finditer(clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
-                clean, m.end() - 1
-            )
-            args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+            call_name = m.group(0).rstrip("( ").lower()
+            if call_name == "search":
+                recv_ctx = clean[max(0, m.start() - 24) : m.start()]
+                if _LDAP_REGEX_RECEIVER_RE.search(recv_ctx):
+                    continue
+            args_str = _extract_call_args_str(clean, m.end() - 1, lang)
+            args = _split_args_safe(args_str, lang)
             if not args:
                 continue
             dyn_filter = False
@@ -1164,7 +1333,15 @@ def _scan_ldap_and_xpath(
                     continue
                 if _LDAP_FILTER_ATTR_RE.search(arg) or (
                     _DYN_INTERP_RE.search(arg)
-                    and re_mod.search(r"""(?:uid|cn|mail|filter|sAMAccountName)""", arg, re.I)
+                    and (
+                        call_name != "search"
+                        and re_mod.search(r"""(?:uid|cn|mail|filter|sAMAccountName)""", arg, re.I)
+                        or bool(
+                            re_mod.search(
+                                r"""\(\s*(?:uid|cn|mail|sAMAccountName|[A-Za-z_]+\s*=)""", arg, re.I
+                            )
+                        )
+                    )
                 ):
                     dyn_filter = True
                     break
@@ -1196,6 +1373,8 @@ def _scan_ldap_and_xpath(
 
         # Also catch LDAP filter string assigned to a variable (e.g. f"(uid={user})") in LDAP files
         for lineno, line_txt in enumerate(clean_lines, start=1):
+            if "re.compile" in line_txt or 'r"""' in line_txt or "r'''" in line_txt:
+                continue
             if not _LDAP_FILTER_ATTR_RE.search(line_txt) or not _DYN_INTERP_RE.search(line_txt):
                 continue
             ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
@@ -1336,10 +1515,11 @@ def _scan_crlf_and_csv(
     # Rule 5: CRLF HTTP header injection
     if "Header" in clean or "header" in clean or ".set(" in clean:
         for m in _HEADER_SET_CALL_RE.finditer(clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
-                clean, m.end() - 1
-            )
-            args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+            call_head = clean[max(0, m.start() - 12) : m.start()]
+            if re_mod.search(r"\b(?:req|request)\.$", call_head):
+                continue
+            args_str = _extract_call_args_str(clean, m.end() - 1, lang)
+            args = _split_args_safe(args_str, lang)
             if not args:
                 continue
             if len(args) == 1:
@@ -1449,7 +1629,7 @@ def _scan_crlf_and_csv(
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
-                clean_lines, lineno, lang, max_before=20, max_after=3
+                clean_lines, lineno, lang, max_before=20, max_after=8
             )
             window = "\n".join(clean_lines[ws:we])
             if _CSV_SAFE_RE.search(window):
@@ -1515,10 +1695,8 @@ def _scan_redos_ssrf_zipslip(
             )
         }
         for m in _REGEX_COMPILE_CALL_RE.finditer(clean):
-            args_str, _ = _sr_attr("_extract_balanced_parens", _extract_balanced_parens)(
-                clean, m.end() - 1
-            )
-            args = _sr_attr("_split_top_level_args", _split_top_level_args)(args_str)
+            args_str = _extract_call_args_str(clean, m.end() - 1, lang)
+            args = _split_args_safe(args_str, lang)
             if not args:
                 continue
             is_cs_static_match = "Regex." in m.group(0) and len(args) >= 2
@@ -1527,19 +1705,45 @@ def _scan_redos_ssrf_zipslip(
                 continue
             if _REDOS_SAFE_RE.search(args_str):
                 continue
-            is_tainted = bool(
+            has_direct_user = bool(
                 _USER_TAINT_EXPR_RE.search(pat_arg)
                 or _USER_REGEX_VAR_RE.search(pat_arg)
-                or _DYN_INTERP_RE.search(pat_arg)
                 or pat_arg in tainted_regex_vars
             )
-            if not is_tainted:
-                continue
+            has_dyn_interp = bool(_DYN_INTERP_RE.search(pat_arg))
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
                 clean_lines, lineno, lang, max_before=15, max_after=2
             )
-            if _REDOS_SAFE_RE.search("\n".join(clean_lines[ws:we])):
+            window = "\n".join(clean_lines[ws:we])
+            if has_dyn_interp and not has_direct_user:
+                check_expr = (
+                    pat_arg.replace("{{", "").replace("}}", "") if lang == "python" else pat_arg
+                )
+                inner_exprs = _INTERP_INNER_EXPR_RE.findall(check_expr)
+                if inner_exprs and all(
+                    _ALL_CAPS_CONST_RE.match(ex.strip())
+                    or "re.escape(" in ex
+                    or "escapeRegExp(" in ex
+                    or bool(re_mod.search(rf"\b{re_mod.escape(ex.strip())}\s*:\s*int\b", window))
+                    for ex in inner_exprs
+                ):
+                    has_dyn_interp = False
+                elif lang == "python" and inner_exprs and not _USER_TAINT_EXPR_RE.search(window):
+                    if all(
+                        "escape" in ex
+                        or bool(
+                            re_mod.search(
+                                rf"\b{re_mod.escape(ex.strip())}\s*:\s*(?:str|int|tuple)\b",
+                                window,
+                            )
+                        )
+                        for ex in inner_exprs
+                    ):
+                        has_dyn_interp = False
+            if not (has_direct_user or has_dyn_interp):
+                continue
+            if _REDOS_SAFE_RE.search(window):
                 continue
             _emit_web(
                 out,
@@ -1587,7 +1791,12 @@ def _scan_redos_ssrf_zipslip(
                 if not um:
                     continue
                 url_arg = um.group(1).strip()
-            if not url_arg or _is_static_expr(url_arg, lang) or _FIXED_ORIGIN_URL_RE.match(url_arg):
+            if (
+                not url_arg
+                or _is_static_expr(url_arg, lang)
+                or _FIXED_ORIGIN_URL_RE.match(url_arg)
+                or _ENV_CONFIG_URL_RE.match(url_arg)
+            ):
                 continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
@@ -1749,12 +1958,28 @@ def _scan_sql_order_postmessage_markup(
         for m in _SQL_CLAUSE_INTERP_RE.finditer(clean):
             clause = m.group(1).upper()
             match_txt = m.group(0)
+            if "{{" in match_txt:
+                continue
             lineno = _sr_attr("_line_of_offset", _line_of_offset)(clean, m.start())
             line_txt = clean_lines[lineno - 1]
+            if "{{" in line_txt and "}}" in line_txt:
+                continue
             if re_mod.search(r"\{\s*\d*\s*\}|%[sd]\b", match_txt) and not re_mod.search(
                 r"""(?:f["']|["']\s*%\s*[A-Za-z_(]|\.format\s*\(|fmt\.Sprintf|String\.format|\$["'])""",
                 line_txt,
             ):
+                continue
+            stmt_ctx = "\n".join(
+                clean_lines[max(0, lineno - 4) : min(len(clean_lines), lineno + 2)]
+            )
+            if clause in {"LIMIT", "OFFSET"}:
+                if not re_mod.search(
+                    r"\b(?:SELECT|FROM|UPDATE|DELETE|WHERE|ORDER\s+BY|GROUP\s+BY)\b",
+                    stmt_ctx,
+                    re.IGNORECASE,
+                ):
+                    continue
+            elif m.group(1).islower() and not _SQL_QUERY_CTX_RE.search(stmt_ctx):
                 continue
             ws, we = _sr_attr("_find_enclosing_window", _find_enclosing_window)(
                 clean_lines, lineno, lang, max_before=15, max_after=3
