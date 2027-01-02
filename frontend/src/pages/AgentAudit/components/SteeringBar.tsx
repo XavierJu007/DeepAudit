@@ -97,6 +97,7 @@ export function SteeringBar({
 
   async function dispatch(action: TaskControlAction, extra?: { directive?: string; engine?: string }) {
     if (!canControl || sendingAction) return;
+    if ((action === "SKIP_ENGINE" || action === "RUN_ENGINE") && !extra?.engine?.trim()) return;
     setSendingAction(action);
     setActionError(null);
     try {
@@ -174,8 +175,11 @@ export function SteeringBar({
               type="button"
               size="sm"
               variant="outline"
-              disabled={sendingAction !== null}
-              onClick={() => void dispatch("SKIP_ENGINE", skipEngineArg ? { engine: skipEngineArg } : undefined)}
+              disabled={sendingAction !== null || !skipEngineArg}
+              onClick={() => {
+                if (!skipEngineArg) return;
+                void dispatch("SKIP_ENGINE", { engine: skipEngineArg });
+              }}
               className="h-7 gap-1 border-border bg-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
             >
               {sendingAction === "SKIP_ENGINE" ? <Loader2 className="size-3 motion-safe:animate-spin" /> : <SkipForward className="size-3" />}

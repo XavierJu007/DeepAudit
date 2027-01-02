@@ -117,6 +117,7 @@ export {
 export function VerificationPacketCard({
   finding,
   taskId,
+  projectId,
   legacy = false,
   configuredRoles,
   hasRoleCredentials,
@@ -1202,6 +1203,7 @@ export function VerificationPacketCard({
           open={sweepOpen}
           onOpenChange={setSweepOpen}
           taskId={effectiveTaskId}
+          projectId={projectId}
           finding={effectiveFinding}
           onOpenSource={onOpenSource}
           onSlicesExpanded={onSlicesExpanded}

@@ -314,7 +314,7 @@ function readNumber(text: string, start: number): number {
 export function resolveCodeLanguage(language?: string, filePath?: string): CodeLanguage {
   if (language) {
     const normalized = language.trim().toLowerCase();
-    if (normalized in LANGUAGE_ALIASES) {
+    if (Object.prototype.hasOwnProperty.call(LANGUAGE_ALIASES, normalized)) {
       return LANGUAGE_ALIASES[normalized];
     }
   }
@@ -322,7 +322,7 @@ export function resolveCodeLanguage(language?: string, filePath?: string): CodeL
     const dot = filePath.lastIndexOf(".");
     if (dot !== -1 && dot < filePath.length - 1) {
       const ext = filePath.slice(dot + 1).toLowerCase();
-      if (ext in LANGUAGE_ALIASES) {
+      if (Object.prototype.hasOwnProperty.call(LANGUAGE_ALIASES, ext)) {
         return LANGUAGE_ALIASES[ext];
       }
     }

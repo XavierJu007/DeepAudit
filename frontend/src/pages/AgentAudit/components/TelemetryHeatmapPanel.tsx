@@ -1,5 +1,5 @@
 import axios from "axios";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
@@ -74,7 +74,8 @@ export function TelemetryHeatmapPanel({
   const { t: translate } = useTranslation();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [data, setData] = useState<TaskTelemetryHeatmap | null>(null);
-  const [loadedTaskId, setLoadedTaskId] = useState<string | null>(null);
+  const loadedKeyRef = useRef<string | null>(null);
+  const prevTaskIdRef = useRef(taskId);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -145,8 +146,15 @@ export function TelemetryHeatmapPanel({
   );
 
   useEffect(() => {
+    if (prevTaskIdRef.current !== taskId) {
+      prevTaskIdRef.current = taskId;
+      loadedKeyRef.current = null;
+      setData(null);
+      setError(null);
+    }
     if (!expanded || !taskId) return;
-    if (loadedTaskId === taskId && reloadNonce === 0 && data) return;
+    const requestKey = `${taskId}:${reloadNonce}`;
+    if (loadedKeyRef.current === requestKey) return;
 
     const controller = new AbortController();
     setLoading(true);
@@ -155,8 +163,8 @@ export function TelemetryHeatmapPanel({
     getTaskTelemetryHeatmap(taskId, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
+        loadedKeyRef.current = requestKey;
         setData(res);
-        setLoadedTaskId(taskId);
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted || axios.isCancel(err)) return;
@@ -179,7 +187,7 @@ export function TelemetryHeatmapPanel({
     return () => {
       controller.abort();
     };
-  }, [expanded, taskId, loadedTaskId, reloadNonce, data, translate]);
+  }, [expanded, taskId, reloadNonce, translate]);
 
   const maxStageTokens = useMemo(
     () => Math.max(1, ...(data?.stage_breakdown ?? []).map((item) => item.tokens_total || 0)),

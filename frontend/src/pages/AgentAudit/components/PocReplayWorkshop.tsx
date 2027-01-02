@@ -419,6 +419,68 @@ export function parseHeadersInput(raw: string): { headers: Record<string, string
   return { headers, error: false };
 }
 
+const DUAL_PROOF_PASS_OUTCOMES = new Set(["VERIFIED_FIX", "PATCH_VERIFIED", "VERIFIED", "PASSED"]);
+const DUAL_PROOF_FAIL_OUTCOMES = new Set([
+  "FIX_INCOMPLETE",
+  "REGRESSION_DETECTED",
+  "STILL_VULNERABLE",
+  "PATCH_NOT_APPLICABLE",
+  "PATCH_FAILED",
+  "PATCH_APPLY_ERROR",
+  "TESTS_FAILED",
+  "FAILED",
+  "ERROR",
+  "REJECTED",
+]);
+
+function dualProofOutcomeTone(outcome: string): string {
+  const norm = outcome.trim().toUpperCase();
+  if (DUAL_PROOF_PASS_OUTCOMES.has(norm)) {
+    return "border-emerald-500/60 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300";
+  }
+  if (DUAL_PROOF_FAIL_OUTCOMES.has(norm)) {
+    return "border-destructive/60 bg-destructive/5 text-destructive";
+  }
+  return "border-amber-500/60 bg-amber-500/5 text-amber-800 dark:text-amber-200";
+}
+
+function isPrivateOrLoopbackTargetUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  let host: string;
+  try {
+    host = new URL(trimmed).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  } catch {
+    return false;
+  }
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "localhost.localdomain" ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host.endsWith(".local") ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+  return host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:");
+}
+
 function extractApiError(error: unknown, fallback: string): string {
   if (isAxiosError(error)) {
     const detail = error.response?.data?.detail;
@@ -1014,6 +1076,21 @@ export function PocReplayWorkshop({
                     })}
                     className="h-9 border-border/70 bg-background font-mono text-xs"
                   />
+                  {isPrivateOrLoopbackTargetUrl(httpUrl) && (
+                    <p
+                      role="note"
+                      data-testid="http-replay-private-target-warning"
+                      className="flex items-start gap-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                    >
+                      <AlertTriangle className="mt-0.5 size-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        {translate("agent:replayHttpWarningTitle", {
+                          defaultValue: "授权目标与 SSRF 安全提醒",
+                        })}
+                        : {httpUrl.trim()}
+                      </span>
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1906,30 +1983,33 @@ export function PocReplayWorkshop({
                   </p>
                 )}
 
-                {regressionPack.dual_proof_result && (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-l-2 border-emerald-500/60 bg-emerald-500/5 px-2.5 py-1.5 font-mono text-xs text-emerald-700 dark:text-emerald-300">
-                    <span className="font-sans font-semibold">
-                      {translate("agent:regressionPackDualProofOutcome", {
-                        defaultValue: "双证校验结果",
-                      })}
-                      :
-                    </span>
-                    <span>
-                      {String(
-                        (regressionPack.dual_proof_result as Record<string, unknown>).outcome ??
-                          "OK",
+                {regressionPack.dual_proof_result && (() => {
+                  const dualProof = regressionPack.dual_proof_result as Record<string, unknown>;
+                  const outcome =
+                    typeof dualProof.outcome === "string" && dualProof.outcome.trim()
+                      ? dualProof.outcome.trim()
+                      : "unknown";
+                  return (
+                    <div
+                      data-dual-proof-outcome={outcome}
+                      className={cn(
+                        "flex flex-wrap items-center gap-x-3 gap-y-1 border-l-2 px-2.5 py-1.5 font-mono text-xs",
+                        dualProofOutcomeTone(outcome),
                       )}
-                    </span>
-                    {typeof (regressionPack.dual_proof_result as Record<string, unknown>)
-                      .summary === "string" && (
-                      <span className="font-sans text-foreground/85">
-                        {String(
-                          (regressionPack.dual_proof_result as Record<string, unknown>).summary,
-                        )}
+                    >
+                      <span className="font-sans font-semibold">
+                        {translate("agent:regressionPackDualProofOutcome", {
+                          defaultValue: "双证校验结果",
+                        })}
+                        :
                       </span>
-                    )}
-                  </div>
-                )}
+                      <span>{outcome}</span>
+                      {typeof dualProof.summary === "string" && (
+                        <span className="font-sans text-foreground/85">{dualProof.summary}</span>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {activePackContent.content ? (
                   packTab === "diff" ? (

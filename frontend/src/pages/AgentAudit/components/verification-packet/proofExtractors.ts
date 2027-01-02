@@ -4,6 +4,7 @@ import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 export interface VerificationPacketCardProps {
   finding: AgentFinding;
   taskId?: string;
+  projectId?: string;
   legacy?: boolean;
   configuredRoles?: Array<RoleCredentialSlot | string> | null;
   hasRoleCredentials?: boolean;

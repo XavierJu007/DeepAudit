@@ -658,6 +658,7 @@ function VerificationCard({
       <VerificationPacketCard
         finding={finding}
         taskId={taskId ?? finding.task_id}
+        projectId={projectId}
         legacy={legacy}
         onOpenSource={onOpenSource}
         onSlicesExpanded={refresh}
@@ -905,9 +906,11 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const [prOnlyNew, setPrOnlyNew] = useState(true);
   const [prPostStatus, setPrPostStatus] = useState(false);
   const [prPreview, setPrPreview] = useState<PRReviewResponse | null>(null);
+  const [prPreviewKey, setPrPreviewKey] = useState<string | null>(null);
   const [prError, setPrError] = useState("");
   const [prLoading, setPrLoading] = useState(false);
   const [prPublishing, setPrPublishing] = useState(false);
+  const prRequestIdRef = useRef(0);
   const activeCount = useMemo(
     () => mergedFindings.filter(item => item.suppressed !== true).length,
     [mergedFindings],
@@ -931,10 +934,32 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const vulnerabilityTypes = useMemo(() => (
     [...new Set(mergedFindings.map(finding => finding.vulnerability_type).filter(Boolean))].sort((a, b) => a.localeCompare(b))
   ), [mergedFindings]);
+  const currentPrKey = JSON.stringify([
+    prProvider,
+    prRepo.trim(),
+    prNumber.trim(),
+    prCommitSha.trim(),
+    prOnlyNew,
+    prPostStatus,
+  ]);
   function resetPrPreview() {
+    prRequestIdRef.current += 1;
     setPrPreview(null);
+    setPrPreviewKey(null);
     setPrError("");
+    setPrLoading(false);
   }
+  useEffect(() => {
+    prRequestIdRef.current += 1;
+    setPrPreview(null);
+    setPrPreviewKey(null);
+    setPrError("");
+    setPrLoading(false);
+    setPrPublishing(false);
+    return () => {
+      prRequestIdRef.current += 1;
+    };
+  }, [resolvedTaskId]);
   async function handleRevokeSuppression(ruleId: string) {
     if (!projectId || !canTriage || revokingRuleId) return;
     setRevokingRuleId(ruleId);
@@ -956,12 +981,14 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       setPrError(translate("agent:prReviewValidationError"));
       return;
     }
+    const reqKey = currentPrKey;
     if (dryRun) {
       setPrLoading(true);
     } else {
-      if (!canTriage || !prPreview?.dry_run) return;
+      if (!canTriage || !prPreview?.dry_run || prPreviewKey !== reqKey) return;
       setPrPublishing(true);
     }
+    const reqId = ++prRequestIdRef.current;
     setPrError("");
     const trimmedSha = prCommitSha.trim();
     try {
@@ -974,22 +1001,28 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
         post_commit_status: prPostStatus,
         dry_run: dryRun,
       });
+      if (reqId !== prRequestIdRef.current) return;
       if (dryRun) {
         setPrPreview(response);
+        setPrPreviewKey(reqKey);
       } else {
         toast.success(
           translate("agent:prReviewPublishedSuccess", { count: response.inline_comments_count }),
         );
         setPrModalOpen(false);
         setPrPreview(null);
+        setPrPreviewKey(null);
       }
     } catch (err) {
+      if (reqId !== prRequestIdRef.current) return;
       const msg = await extractErrorDetail(err, translate("agent:prReviewFailed"));
       setPrError(msg);
       toast.error(msg);
     } finally {
-      setPrLoading(false);
-      setPrPublishing(false);
+      if (reqId === prRequestIdRef.current) {
+        setPrLoading(false);
+        setPrPublishing(false);
+      }
     }
   }
   function changeFilter(key: keyof typeof filters, value: string) {
@@ -1085,6 +1118,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
   const items = groups[group];
   const initial = focusId && !focused && !chosenGroup ? undefined : items.find(item => item.id === focused?.id) ?? items[0];
   const expanded = openId === undefined ? initial?.id : openId;
+  const expandedIndex = expanded ? items.findIndex(item => item.id === expanded) : -1;
   const focusedItemIndex = focused ? items.findIndex(item => item.id === focused.id) : -1;
   const useScrollableFindings = items.length > 50;
   const findingsVirtual = useVirtualList<HTMLDivElement>({
@@ -1093,6 +1127,19 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
     overscan: 6,
     fallbackCount: Math.max(50, focusedItemIndex + 1),
   });
+  const virtualItems = findingsVirtual.virtualItems;
+  const firstVirtualIndex = virtualItems[0]?.index ?? 0;
+  const lastVirtualIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
+  const pinExpandedBefore =
+    useScrollableFindings && expandedIndex >= 0 && expandedIndex < firstVirtualIndex;
+  const pinExpandedAfter =
+    useScrollableFindings && expandedIndex >= 0 && expandedIndex > lastVirtualIndex;
+  const adjustedPaddingTop = pinExpandedBefore
+    ? Math.max(0, findingsVirtual.paddingTop - 88)
+    : findingsVirtual.paddingTop;
+  const adjustedPaddingBottom = pinExpandedAfter
+    ? Math.max(0, findingsVirtual.paddingBottom - 88)
+    : findingsVirtual.paddingBottom;
   useEffect(() => {
     if (focusedItemIndex >= 0 && useScrollableFindings) {
       findingsVirtual.scrollToIndex(focusedItemIndex, "auto");
@@ -1264,10 +1311,23 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
       ref={useScrollableFindings ? findingsVirtual.containerRef : undefined}
       className={cn("space-y-2", useScrollableFindings && "custom-scrollbar max-h-[75vh] overflow-y-auto pr-1")}
     >
-      {findingsVirtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: findingsVirtual.paddingTop }} />}
-      {findingsVirtual.virtualItems.map(({ index }) => {
-        const item = items[index];
-        if (!item) return null;
+      {(() => {
+        const entries: Array<number | "pad-top" | "pad-bottom"> = [];
+        if (pinExpandedBefore) entries.push(expandedIndex);
+        if (adjustedPaddingTop > 0) entries.push("pad-top");
+        for (const v of virtualItems) entries.push(v.index);
+        if (adjustedPaddingBottom > 0) entries.push("pad-bottom");
+        if (pinExpandedAfter) entries.push(expandedIndex);
+        return entries.map((entry) => {
+          if (entry === "pad-top") {
+            return <div key="pad-top" aria-hidden="true" style={{ height: adjustedPaddingTop }} />;
+          }
+          if (entry === "pad-bottom") {
+            return <div key="pad-bottom" aria-hidden="true" style={{ height: adjustedPaddingBottom }} />;
+          }
+          const index = entry;
+          const item = items[index];
+          if (!item) return null;
         const open = expanded === item.id;
         const prominentCounterEvidence =
           !!item.counter_evidence?.length &&
@@ -1547,10 +1607,19 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
             <VerificationCard finding={item} legacy={legacy} canTriage={canTriage} taskId={resolvedTaskId} projectId={projectId} canVerify={canVerify} issueDomain={itemDomain} onOpenSource={onOpenSource} refresh={refresh} />
           </div>}
         </article>;
-      })}
-      {findingsVirtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: findingsVirtual.paddingBottom }} />}
+        });
+      })()}
     </div>
-    <Dialog open={prModalOpen} onOpenChange={setPrModalOpen}>
+    <Dialog
+      open={prModalOpen}
+      onOpenChange={(next) => {
+        setPrModalOpen(next);
+        if (!next) {
+          resetPrPreview();
+          setPrPublishing(false);
+        }
+      }}
+    >
       <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-card border-border">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
@@ -1731,7 +1800,7 @@ export function FindingsPanel({ findings, legacy, canTriage, focusId, refresh, t
           <Button
             type="button"
             size="sm"
-            disabled={!canTriage || !prPreview?.dry_run || prLoading || prPublishing}
+            disabled={!canTriage || !prPreview?.dry_run || prPreviewKey !== currentPrKey || prLoading || prPublishing}
             onClick={() => void handlePrReview(false)}
             className="gap-1.5"
           >

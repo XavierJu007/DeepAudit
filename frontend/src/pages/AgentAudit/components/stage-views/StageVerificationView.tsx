@@ -410,10 +410,14 @@ export function StageVerificationView({
           {/* ManagedLiveStack status / degradation line */}
           {liveAuthzData.stack && (
             <div
-              data-live-stack-status={liveAuthzData.stack.booted ? "booted" : "degraded"}
+              data-live-stack-status={liveAuthzData.stack.status}
               className={cn(
                 "space-y-1.5 border-l-2 pl-3 text-xs",
-                liveAuthzData.stack.booted ? "border-success/60" : "border-warning/75",
+                liveAuthzData.stack.status === "booted"
+                  ? "border-success/60"
+                  : liveAuthzData.stack.status === "degraded"
+                    ? "border-warning/75"
+                    : "border-border",
               )}
             >
               <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
@@ -422,7 +426,11 @@ export function StageVerificationView({
                     aria-hidden="true"
                     className={cn(
                       "size-1.5 shrink-0 rounded-full",
-                      liveAuthzData.stack.booted ? "bg-success" : "bg-warning",
+                      liveAuthzData.stack.status === "booted"
+                        ? "bg-success"
+                        : liveAuthzData.stack.status === "degraded"
+                          ? "bg-warning"
+                          : "bg-muted-foreground/60",
                     )}
                   />
                   <span className="font-mono text-[11px] font-semibold text-foreground">
@@ -433,12 +441,18 @@ export function StageVerificationView({
                   <span
                     className={cn(
                       "text-[11px] font-medium",
-                      liveAuthzData.stack.booted ? "text-success" : "text-warning",
+                      liveAuthzData.stack.status === "booted"
+                        ? "text-success"
+                        : liveAuthzData.stack.status === "degraded"
+                          ? "text-warning"
+                          : "text-muted-foreground",
                     )}
                   >
-                    {liveAuthzData.stack.booted
+                    {liveAuthzData.stack.status === "booted"
                       ? translate("agent:v15LiveStackBooted")
-                      : translate("agent:v15LiveStackDegraded")}
+                      : liveAuthzData.stack.status === "degraded"
+                        ? translate("agent:v15LiveStackDegraded")
+                        : translate("agent:skipped")}
                   </span>
                 </div>
                 <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
@@ -450,6 +464,12 @@ export function StageVerificationView({
                   })}
                 </span>
               </div>
+
+              {liveAuthzData.stack.reason && (
+                <p className="break-words text-[11px] text-muted-foreground">
+                  {liveAuthzData.stack.reason}
+                </p>
+              )}
 
               {liveAuthzData.stack.errorHeadline && (
                 <div className="space-y-1">

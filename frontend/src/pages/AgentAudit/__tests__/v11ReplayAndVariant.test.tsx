@@ -329,6 +329,7 @@ describe("VariantSweepDialog", () => {
         open
         onOpenChange={vi.fn()}
         taskId="task-v11b"
+        projectId="proj-main"
         finding={finding({
           id: "f-sqli",
           task_id: "task-v11b",
@@ -369,20 +370,23 @@ describe("VariantSweepDialog", () => {
       lineEnd: 44,
     });
 
-    // Multi-select matches and promote to expand slices
+    // Multi-select matches: sibling-project match is disabled and cannot be promoted or opened against taskId
     const promoteBtn = screen.getByRole("button", { name: "加入追加深挖切片 (0)" });
     expect(promoteBtn).toBeDisabled();
 
-    await user.click(screen.getByRole("checkbox", { name: /app\/reports\/export\.py:42-44/ }));
-    await user.click(screen.getByRole("checkbox", { name: /billing\/query\.py:19/ }));
+    expect(screen.queryByRole("button", { name: "billing/query.py:19" })).not.toBeInTheDocument();
+    const siblingCheckbox = screen.getByRole("checkbox", { name: /billing\/query\.py:19/ });
+    expect(siblingCheckbox).toBeDisabled();
 
-    const activePromoteBtn = screen.getByRole("button", { name: "加入追加深挖切片 (2)" });
+    await user.click(screen.getByRole("checkbox", { name: /app\/reports\/export\.py:42-44/ }));
+
+    const activePromoteBtn = screen.getByRole("button", { name: "加入追加深挖切片 (1)" });
     expect(activePromoteBtn).toBeEnabled();
     await user.click(activePromoteBtn);
 
     await waitFor(() => expect(expandSpy).toHaveBeenCalledTimes(1));
     expect(expandSpy).toHaveBeenCalledWith("task-v11b", {
-      file_paths: ["app/reports/export.py", "billing/query.py"],
+      file_paths: ["app/reports/export.py"],
     });
     expect(onSlicesExpanded).toHaveBeenCalledTimes(1);
   });

@@ -198,7 +198,9 @@ export interface LiveAuthzPanelData {
   anomalies: LiveAuthzAnomalyRow[];
   stack: {
     mode: string;
+    status: "booted" | "skipped" | "degraded";
     booted: boolean;
+    reason: string | null;
     errorHeadline: string;
     errorDetail: string | null;
     attempted: number;
@@ -257,17 +259,36 @@ export function extractLiveAuthzPanelData(task: AgentTask): LiveAuthzPanelData |
   if (blindRepro) {
     const mode = typeof blindRepro.mode === "string" ? blindRepro.mode.trim() : "";
     const rawError = typeof blindRepro.error === "string" ? blindRepro.error.trim() : "";
+    const rawReason = typeof blindRepro.reason === "string" ? blindRepro.reason.trim() : "";
     if (mode && (mode !== "disabled" || rawError.length > 0)) {
+      const attempted = readNonNegativeCount(blindRepro.attempted) ?? 0;
+      const liveReproduced = readNonNegativeCount(blindRepro.live_reproduced) ?? 0;
+      const unreproducible = readNonNegativeCount(blindRepro.unreproducible_likely_fp) ?? 0;
+      const envError = readNonNegativeCount(blindRepro.env_error) ?? 0;
+      const hasExecutionActivity =
+        attempted > 0 ||
+        liveReproduced > 0 ||
+        unreproducible > 0 ||
+        envError > 0 ||
+        provisionedRoles.length > 0;
+      const status: "booted" | "skipped" | "degraded" =
+        rawError.length > 0
+          ? "degraded"
+          : mode === "skipped" || !hasExecutionActivity
+            ? "skipped"
+            : "booted";
       const errSummary = rawError ? summarizeStackError(rawError) : { headline: "", detail: null };
       stack = {
         mode,
-        booted: rawError.length === 0,
+        status,
+        booted: status === "booted",
+        reason: rawReason || null,
         errorHeadline: errSummary.headline,
         errorDetail: errSummary.detail,
-        attempted: readNonNegativeCount(blindRepro.attempted) ?? 0,
-        liveReproduced: readNonNegativeCount(blindRepro.live_reproduced) ?? 0,
-        unreproducible: readNonNegativeCount(blindRepro.unreproducible_likely_fp) ?? 0,
-        envError: readNonNegativeCount(blindRepro.env_error) ?? 0,
+        attempted,
+        liveReproduced,
+        unreproducible,
+        envError,
       };
     }
   }

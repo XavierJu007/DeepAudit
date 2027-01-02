@@ -29,6 +29,7 @@ export interface VariantSweepDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   taskId: string;
+  projectId?: string;
   finding: AgentFinding;
   onOpenSource?: (loc: SourceLocationTarget) => void;
   onSlicesExpanded?: () => void;
@@ -51,6 +52,7 @@ export function VariantSweepDialog({
   open,
   onOpenChange,
   taskId,
+  projectId,
   finding,
   onOpenSource,
   onSlicesExpanded,
@@ -64,23 +66,43 @@ export function VariantSweepDialog({
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [promoting, setPromoting] = useState(false);
 
+  const resolvedProjectId =
+    projectId ??
+    (typeof (finding as AgentFinding & { project_id?: unknown }).project_id === "string"
+      ? ((finding as AgentFinding & { project_id?: string }).project_id ?? undefined)
+      : undefined);
+
+  const isSameProjectMatch = (match: VariantSweepMatch): boolean => {
+    const withFlag = match as VariantSweepMatch & { is_same_project?: unknown };
+    if (typeof withFlag.is_same_project === "boolean") return withFlag.is_same_project;
+    if (resolvedProjectId) return match.project_id === resolvedProjectId;
+    return false;
+  };
+
   const rankedMatches = useMemo(() => {
     const list = result?.matches ?? [];
     return [...list].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
   }, [result?.matches]);
 
+  const promotableMatches = useMemo(
+    () => rankedMatches.filter((match) => isSameProjectMatch(match)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rankedMatches, resolvedProjectId],
+  );
+
   const selectedFilePaths = useMemo(() => {
     const unique = new Set<string>();
-    for (const match of rankedMatches) {
+    for (const match of promotableMatches) {
       if (selectedKeys.has(matchKey(match)) && match.file_path.trim()) {
         unique.add(match.file_path.trim());
       }
     }
     return [...unique];
-  }, [rankedMatches, selectedKeys]);
+  }, [promotableMatches, selectedKeys]);
 
   const allSelected =
-    rankedMatches.length > 0 && selectedKeys.size === rankedMatches.length;
+    promotableMatches.length > 0 &&
+    promotableMatches.every((match) => selectedKeys.has(matchKey(match)));
 
   function toggleMatch(key: string) {
     setSelectedKeys((prev) => {
@@ -95,7 +117,7 @@ export function VariantSweepDialog({
     if (allSelected) {
       setSelectedKeys(new Set());
     } else {
-      setSelectedKeys(new Set(rankedMatches.map(matchKey)));
+      setSelectedKeys(new Set(promotableMatches.map(matchKey)));
     }
   }
 
@@ -287,7 +309,7 @@ export function VariantSweepDialog({
                   )}
                 </div>
 
-                {rankedMatches.length > 0 && (
+                {promotableMatches.length > 0 && (
                   <button
                     type="button"
                     disabled={promoting}
@@ -313,7 +335,8 @@ export function VariantSweepDialog({
                 <ul className="divide-y divide-border/50 border-y border-border/60">
                   {rankedMatches.map((match) => {
                     const key = matchKey(match);
-                    const checked = selectedKeys.has(key);
+                    const sameProject = isSameProjectMatch(match);
+                    const checked = sameProject && selectedKeys.has(key);
                     const loc = locationLabel(match.file_path, match.line_start, match.line_end);
                     return (
                       <li
@@ -328,17 +351,20 @@ export function VariantSweepDialog({
                             <ChoiceIndicator
                               type="checkbox"
                               checked={checked}
-                              disabled={promoting}
+                              disabled={promoting || !sameProject}
                               aria-label={translate("agent:variantSweepSelectMatch", {
                                 location: loc,
                                 defaultValue: `选择变体 ${loc}`,
                               })}
-                              onChange={() => toggleMatch(key)}
+                              onChange={() => {
+                                if (!sameProject) return;
+                                toggleMatch(key);
+                              }}
                             />
                             <span className="shrink-0 border border-border/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                               {match.project_name}
                             </span>
-                            {onOpenSource ? (
+                            {onOpenSource && sameProject ? (
                               <button
                                 type="button"
                                 onClick={() =>

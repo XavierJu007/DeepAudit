@@ -187,6 +187,7 @@ const escapeHtml = (value: string): string =>
 const safeReportUrl = (href?: string | null): string | null => {
   if (!href) return null;
   const trimmed = href.trim();
+  if (trimmed.startsWith("//")) return null;
   if (trimmed.startsWith("#") || trimmed.startsWith("/")) return trimmed;
   try {
     const parsed = new URL(trimmed);
@@ -197,6 +198,89 @@ const safeReportUrl = (href?: string | null): string | null => {
     return null;
   }
 };
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp)(?:;charset=[^;,]+)?;base64,[A-Za-z0-9+/=\s]+$/i;
+
+const safeReportImageUrl = (href?: string | null): string | null => {
+  if (!href) return null;
+  const trimmed = href.trim();
+  return SAFE_DATA_IMAGE_RE.test(trimmed) ? trimmed : null;
+};
+
+const ENRICHABLE_FINDING_FIELDS = [
+  "verification_status",
+  "verification_artifact",
+  "poc_code",
+  "poc_script",
+  "poc_steps",
+  "poc_output",
+  "expected_observation",
+  "suppressed",
+  "suppression_rule",
+] as const;
+
+function enrichJsonReport(
+  rawData: unknown,
+  task: AgentTask | null,
+  findings: AgentFinding[],
+): unknown {
+  const report = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+  if (!report || typeof report !== "object" || Array.isArray(report)) return rawData;
+  const record = report as Record<string, unknown>;
+  const byId = new Map<string, AgentFinding>();
+  for (const item of findings) {
+    if (item?.id) byId.set(item.id, item);
+  }
+  const nextFindings = Array.isArray(record.findings)
+    ? record.findings.map((entry) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+        const findingObj = entry as Record<string, unknown>;
+        const match = typeof findingObj.id === "string" ? byId.get(findingObj.id) : undefined;
+        if (!match) return entry;
+        let patched: Record<string, unknown> | null = null;
+        for (const key of ENRICHABLE_FINDING_FIELDS) {
+          if (findingObj[key] == null && match[key] != null) {
+            if (!patched) patched = { ...findingObj };
+            patched[key] = match[key];
+          }
+        }
+        return patched ?? entry;
+      })
+    : record.findings;
+
+  const hasSuppressedArray =
+    Array.isArray(record.suppressed_findings) && record.suppressed_findings.length > 0;
+  const hasInlineSuppressed =
+    Array.isArray(nextFindings) &&
+    nextFindings.some(
+      (item) => item && typeof item === "object" && (item as Record<string, unknown>).suppressed === true,
+    );
+  const localSuppressed =
+    !hasSuppressedArray && !hasInlineSuppressed
+      ? findings.filter((item) => item.suppressed === true)
+      : null;
+
+  const repoStats = record.repo_stats as Record<string, unknown> | null | undefined;
+  const hasChains =
+    (Array.isArray(record.composed_attack_chains) && record.composed_attack_chains.length > 0) ||
+    (repoStats &&
+      typeof repoStats === "object" &&
+      Array.isArray(repoStats.composed_attack_chains) &&
+      repoStats.composed_attack_chains.length > 0);
+  const taskChains = task?.repo_stats?.composed_attack_chains;
+  const fallbackChains =
+    !hasChains && Array.isArray(taskChains) && taskChains.length > 0 ? taskChains : null;
+
+  if (nextFindings === record.findings && !localSuppressed?.length && !fallbackChains) {
+    return report;
+  }
+  return {
+    ...record,
+    findings: nextFindings,
+    ...(localSuppressed && localSuppressed.length > 0 ? { suppressed_findings: localSuppressed } : {}),
+    ...(fallbackChains ? { composed_attack_chains: fallbackChains } : {}),
+  };
+}
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -538,7 +622,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
             return `<a href="${escapeHtml(safeHref)}"${titleAttr} target="_blank" rel="noopener noreferrer">${label}</a>`;
           },
           image({ href, title, text }) {
-            const safeHref = safeReportUrl(href);
+            const safeHref = safeReportImageUrl(href);
             if (!safeHref) return escapeHtml(text || "");
             const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
             return `<img src="${escapeHtml(safeHref)}" alt="${escapeHtml(text || "")}"${titleAttr} />`;
@@ -571,6 +655,7 @@ export const ReportExportDialog = memo(function ReportExportDialog({
 <html lang="${escapeHtml(uiLocale())}">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ShadowLens — ${reportTitle}${taskName ? " — " + taskName : ""}</title>
   <style>
@@ -735,7 +820,10 @@ export const ReportExportDialog = memo(function ReportExportDialog({
           data = response.data;
           reportSources.current.set(sourceKey, data);
         }
-        const source = format === "json" ? serializeReportJson(data, exportOptions) : data;
+        const source =
+          format === "json"
+            ? serializeReportJson(enrichJsonReport(data, task, findings), exportOptions)
+            : data;
         if (typeof source !== "string") throw new Error("Invalid report content");
         let content = source;
         if (activeFormat !== "json") {

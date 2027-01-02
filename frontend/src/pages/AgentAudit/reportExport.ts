@@ -282,7 +282,7 @@ export function serializeReportJson(data: unknown, options: ExportOptions): stri
   }
   return JSON.stringify(report, (key, value) => {
     const field = key.replace(/_/g, "").toLowerCase();
-    if (!options.includeMetadata && (metadataFields.has(field) || field.endsWith("metadata"))) return undefined;
+    if (!options.includeMetadata && (metadataFields.has(field) || (key !== "report_metadata" && field.endsWith("metadata")))) return undefined;
     if (!options.includeRemediation && remediationFields.has(field)) return undefined;
     if (!options.includeCodeSnippets) {
       if (codeFields.has(field)) return undefined;
@@ -343,7 +343,25 @@ export function filteredReportMarkdown(
   const extraSuppressed = Array.isArray(parsed.suppressed_findings)
     ? parsed.suppressed_findings.filter(item => item && typeof item === "object")
     : [];
-  const suppressedFindings = [...inlineSuppressed, ...extraSuppressed];
+  const seenSuppressedKeys = new Set<string>();
+  const suppressedFindings: Partial<AgentFinding>[] = [];
+  for (const item of [...inlineSuppressed, ...extraSuppressed]) {
+    const dedupeKey =
+      typeof item.id === "string" && item.id
+        ? `id:${item.id}`
+        : `sig:${JSON.stringify([
+            item.severity ?? "",
+            item.title ?? "",
+            item.file_path ?? "",
+            item.line_start ?? null,
+            item.suppression_rule?.status ?? item.status ?? "",
+            item.suppression_rule?.reason ?? "",
+            item.suppression_rule?.expires_at ?? "",
+          ])}`;
+    if (seenSuppressedKeys.has(dedupeKey)) continue;
+    seenSuppressedKeys.add(dedupeKey);
+    suppressedFindings.push(item);
+  }
 
   const composedChains =
     options?.composedAttackChains?.length

@@ -15,7 +15,8 @@ export function OastProofCard({ proof }: { proof: ResolvedOastProof }) {
   const { t } = useTranslation();
   const protocols = proof.protocols.length > 0 ? proof.protocols : proof.protocol ? [proof.protocol] : [];
   const isLiveVerified =
-    proof.tier === "tier_a_live_verified" || proof.verified === true;
+    proof.verified === true ||
+    (proof.verified !== false && proof.tier === "tier_a_live_verified");
 
   return (
     <section

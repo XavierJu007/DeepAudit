@@ -577,6 +577,38 @@ export function computeClientFindingDrift(
 
 interface ExtendedTaskDiffResponse extends TaskDiffResponse {
   regressed_findings?: DiffFindingItem[];
+  baseline_diff?: {
+    regressed?: Array<Partial<DiffFindingItem> & Record<string, unknown>>;
+  } | null;
+}
+
+function normalizeRegressedFinding(
+  raw: Partial<DiffFindingItem> & Record<string, unknown>,
+  fallbackIndex: number,
+): DiffFindingItem {
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id : `regressed-${fallbackIndex}`;
+  const fp =
+    typeof raw.fingerprint === "string" && raw.fingerprint.trim() ? raw.fingerprint : id;
+  return {
+    id,
+    fingerprint: fp,
+    title: typeof raw.title === "string" ? raw.title : "",
+    severity: typeof raw.severity === "string" ? raw.severity : "medium",
+    category:
+      typeof raw.category === "string"
+        ? raw.category
+        : typeof raw.vulnerability_type === "string"
+          ? raw.vulnerability_type
+          : null,
+    cwe_id: typeof raw.cwe_id === "string" ? raw.cwe_id : null,
+    file_path: typeof raw.file_path === "string" ? raw.file_path : "",
+    line_start: typeof raw.line_start === "number" ? raw.line_start : null,
+    line_end: typeof raw.line_end === "number" ? raw.line_end : null,
+    status: typeof raw.status === "string" ? raw.status : "regressed",
+    grounding_status: typeof raw.grounding_status === "string" ? raw.grounding_status : null,
+    critic_verdict: typeof raw.critic_verdict === "string" ? raw.critic_verdict : null,
+    code_snippet: typeof raw.code_snippet === "string" ? raw.code_snippet : null,
+  };
 }
 
 export function AttackSurfaceDriftPanel({
@@ -717,10 +749,18 @@ export function AttackSurfaceDriftPanel({
 
   const findingDrift = useMemo(() => {
     if (apiDiff && apiDiff.baseline_task_id) {
-      const explicitRegressed = Array.isArray(apiDiff.regressed_findings)
-        ? apiDiff.regressed_findings
-        : [];
-      const explicitRegressedFps = new Set(explicitRegressed.map((f) => f.fingerprint));
+      const rawRegressed = Array.isArray(apiDiff.baseline_diff?.regressed)
+        ? apiDiff.baseline_diff.regressed.map((item, idx) => normalizeRegressedFinding(item, idx))
+        : Array.isArray(apiDiff.regressed_findings)
+          ? apiDiff.regressed_findings
+          : [];
+      const explicitRegressed: DiffFindingItem[] = [];
+      const explicitRegressedFps = new Set<string>();
+      for (const item of rawRegressed) {
+        if (explicitRegressedFps.has(item.fingerprint)) continue;
+        explicitRegressedFps.add(item.fingerprint);
+        explicitRegressed.push(item);
+      }
       const baseFixedFps = extractFixedFingerprints(selectedCandidate?.repo_stats);
 
       const newItems: DiffFindingItem[] = [];
