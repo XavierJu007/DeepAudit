@@ -20,8 +20,11 @@ from .impact_cone import _canonical_cwe_or_type, _clean_rel_path, _norm_symbol
 from .vuln_db.iac_secrets import redact_secret_text
 
 DEFAULT_CORE_VERSION = "v11"
-_SQLITE_TIMEOUT_SECONDS = 5.0
-_BUSY_TIMEOUT_MS = 5000
+_SQLITE_TIMEOUT_SECONDS = 15.0
+_BUSY_TIMEOUT_MS = 15000
+_REQUIRED_TABLES: frozenset[str] = frozenset(
+    {"project_security_memory", "slice_audit_memory", "triage_memories"}
+)
 _QUERY_BATCH_SIZE = 400
 _VALID_TRIAGE_VERDICTS: frozenset[str] = frozenset({"confirmed", "false_positive"})
 _WS_RE = re.compile(r"\s+")
@@ -221,10 +224,36 @@ class ProjectSecurityMemory:
             timeout=_SQLITE_TIMEOUT_SECONDS,
             isolation_level=None,
         )
-        conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        self._ensure_schema(conn)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+            needs_wal = not mode_row or str(mode_row[0]).lower() != "wal"
+            existing_tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            needs_schema = not _REQUIRED_TABLES.issubset(existing_tables)
+            if needs_wal or needs_schema:
+                for attempt in range(1, 6):
+                    try:
+                        if needs_wal:
+                            conn.execute("PRAGMA journal_mode=WAL")
+                            needs_wal = False
+                        if needs_schema:
+                            self._ensure_schema(conn)
+                            needs_schema = False
+                        break
+                    except sqlite3.OperationalError as exc:
+                        msg = str(exc).lower()
+                        if attempt == 5 or ("locked" not in msg and "busy" not in msg):
+                            raise
+                        time.sleep(0.02 * attempt)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def _connect_ro(self) -> sqlite3.Connection:
