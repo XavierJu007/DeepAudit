@@ -153,6 +153,20 @@ body {
 .sev-color-info { color: #57534e; }
 .finding-meta { font-size: 7.6pt; color: #4d4840; margin-bottom: 6px; }
 .metrics-line { font-size: 7.8pt; color: #181715; background: #f4f2ed; padding: 4px 8px; margin: 4px 0 6px 0; border-radius: 2px; }
+.metric-chip { display: inline-block; margin-right: 10px; }
+.domain-breakdown-tbl { width: 100%; border-collapse: collapse; margin: 6px 0 12px 0; background: #faf9f7; }
+.domain-breakdown-tbl td { width: 33.3%; padding: 8px 10px; border-top: 2.5px solid #c7c0b3; border-bottom: 1px solid #e4e0d8; vertical-align: top; }
+.domain-breakdown-tbl td.dom-security { border-top-color: #c2410c; }
+.domain-breakdown-tbl td.dom-quality { border-top-color: #1d4ed8; }
+.domain-breakdown-tbl td.dom-performance { border-top-color: #a16207; }
+.dom-card-lbl { display: block; font-size: 7.2pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #767067; }
+.dom-card-val { display: block; font-size: 14pt; font-weight: 700; color: #181715; margin-top: 2px; }
+.dom-card-sub { display: block; font-size: 7.4pt; color: #4d4840; margin-top: 1px; }
+.qp-box { background: #faf9f7; border: 1px solid #e4e0d8; border-top: 2px solid #1d4ed8; padding: 8px 10px; margin: 6px 0 10px 0; break-inside: avoid; }
+.qp-box.perf { border-top-color: #c2410c; }
+.qp-box-head { font-size: 8.5pt; font-weight: 700; color: #181715; margin-bottom: 4px; }
+.qp-metrics-strip { font-size: 7.6pt; color: #2d2924; margin-bottom: 6px; }
+.clean-link { color: inherit; text-decoration: none; }
 .finding-desc { font-size: 8.6pt; color: #2d2924; margin: 0 0 6px 0; line-height: 1.48; }
 .code-block, .pdf-diff-block {
     background: #f5f3ee;
@@ -225,6 +239,9 @@ body {
     <h2 class="section-h">{{ t('目录', 'Table of Contents') }}</h2>
     <ul class="toc-list">
         <li class="toc-item"><a href="#exec-summary">{{ t('执行摘要与分布图表', 'Executive Summary & Distribution Charts') }}</a></li>
+        {% if show_qp_summary %}
+        <li class="toc-item"><a href="#qp-section">{{ t('质量与性能维度分布及热点', 'Quality & Performance Breakdown & Hotspots') }}</a></li>
+        {% endif %}
         {% if sca_summary %}
         <li class="toc-item"><a href="#sca-section">{{ t('可达性 SCA 降噪分析', 'Reachable SCA Noise Reduction') }}</a></li>
         {% endif %}
@@ -258,6 +275,101 @@ body {
     <div class="note-line"><strong>{{ t('CWE Top 25 命中', 'CWE Top 25 Hits') }}:</strong> <span class="mono">{{ cwe_top25_line }}</span></div>
     {% endif %}
 </section>
+
+{% if show_qp_summary %}
+<section id="qp-section">
+    <h2 class="section-h">{{ t('质量与性能维度分布及热点', 'Quality & Performance Breakdown & Hotspots') }}</h2>
+    <table class="domain-breakdown-tbl">
+        <tr>
+            {% for d in domain_breakdown %}
+            <td class="dom-{{ d.domain }}">
+                <span class="dom-card-lbl">{{ d.label }}</span>
+                <span class="dom-card-val mono">{{ d.count }}</span>
+                <span class="dom-card-sub">{{ t('严重 / 高危', 'Critical / High') }}: <span class="mono">{{ d.crit_high }}</span></span>
+            </td>
+            {% endfor %}
+        </tr>
+    </table>
+    {% for block in [
+        (quality_summary, t('代码质量热点', 'Quality Hotspots'), 'qual'),
+        (performance_summary, t('性能瓶颈热点', 'Performance Hotspots'), 'perf')
+    ] %}
+    {% set summary = block[0] %}
+    {% set heading = block[1] %}
+    {% set box_cls = block[2] %}
+    {% if summary %}
+    <div class="qp-box {{ box_cls }}">
+        <div class="qp-box-head">{{ heading }} · <span class="mono">{{ t('发现', 'Findings') }}: {{ summary.finding_count }} · {{ t('热点文件', 'Hotspot Files') }}: {{ summary.hotspot_count }}</span></div>
+        {% if summary.metrics %}
+        <div class="qp-metrics-strip">
+            {% for m in summary.metrics %}
+            <span class="metric-chip" data-metric="{{ m.key }}"><strong>{{ m.label }}:</strong> <span class="mono">{{ m.value }}</span></span>
+            {% endfor %}
+        </div>
+        {% endif %}
+        {% if summary.top_hotspots %}
+        <table class="clean-tbl">
+            <thead>
+                <tr>
+                    <th>{{ t('热点文件', 'Hotspot File') }}</th>
+                    <th>{{ t('热点评分', 'Score') }}</th>
+                    <th>{{ t('发现数', 'Findings') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for hs in summary.top_hotspots %}
+                <tr>
+                    <td class="mono">{{ hs.file_path }}</td>
+                    <td class="mono">{{ hs.score }}</td>
+                    <td class="mono">{{ hs.count }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+    {% endif %}
+    {% endfor %}
+    {% if qp_hotspot_findings %}
+    <div class="sub-h">{{ t('重点质量与性能指标明细', 'Top Quality & Performance Metrics') }}</div>
+    <table class="clean-tbl">
+        <thead>
+            <tr>
+                <th>{{ t('发现项', 'Finding') }}</th>
+                <th>{{ t('位置', 'Location') }}</th>
+                <th>{{ t('瓶颈与复杂度', 'Bottleneck & Complexity') }}</th>
+                <th>{{ t('预期收益 / 指标', 'Expected Gain / Metrics') }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for h in qp_hotspot_findings %}
+            <tr>
+                <td>
+                    <a class="clean-link" href="#pdf-finding-{{ h.anchor_index }}"><strong>{{ h.title }}</strong></a>
+                    <div class="mono" style="font-size:7.2pt;color:#767067;">{{ h.domain_label }} · <span class="sev-color-{{ h.severity }}">{{ h.severity_label }}</span></div>
+                </td>
+                <td class="mono">{{ h.file_path }}</td>
+                <td>
+                    {% if h.bottleneck_kind %}<div><strong>{{ t('瓶颈类型', 'Bottleneck Kind') }}:</strong> <span class="mono">{{ h.bottleneck_kind }}</span></div>{% endif %}
+                    {% if h.complexity_before or h.complexity_after %}
+                    <div><strong>{{ t('复杂度变化', 'Complexity') }}:</strong> <span class="mono">{% if h.complexity_before and h.complexity_after %}{{ h.complexity_before }} → {{ h.complexity_after }}{% elif h.complexity_before %}{{ t('优化前', 'Before') }}: {{ h.complexity_before }}{% else %}{{ t('优化后', 'After') }}: {{ h.complexity_after }}{% endif %}</span></div>
+                    {% endif %}
+                    {% if h.cyclomatic %}<div><strong>{{ t('圈复杂度', 'Cyclomatic Complexity') }}:</strong> <span class="mono">{{ h.cyclomatic }}</span></div>{% endif %}
+                    {% if h.cognitive %}<div><strong>{{ t('认知复杂度', 'Cognitive Complexity') }}:</strong> <span class="mono">{{ h.cognitive }}</span></div>{% endif %}
+                    {% if not (h.bottleneck_kind or h.complexity_before or h.complexity_after or h.cyclomatic or h.cognitive) %}—{% endif %}
+                </td>
+                <td>
+                    {% if h.expected_gain %}<div><strong>{{ t('预期收益', 'Expected Gain') }}:</strong> {{ h.expected_gain }}</div>{% endif %}
+                    {% if h.other_metrics_text %}<div class="mono">{{ h.other_metrics_text }}</div>{% endif %}
+                    {% if not (h.expected_gain or h.other_metrics_text) %}—{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% endif %}
+</section>
+{% endif %}
 
 {% if sca_summary %}
 <section id="sca-section">
@@ -327,7 +439,14 @@ body {
             <div class="finding-meta mono">
                 {{ issue.domain_label }}{% if issue.file_path or issue.line_range %} · {{ issue.file_path }}{% if issue.line_range %}:{{ issue.line_range }}{% endif %}{% endif %}{% if issue.cwe_id and issue.issue_domain == 'security' %} · {{ issue.cwe_id }}{% endif %}{% if issue.verification_tier %} · {{ issue.verification_tier }}{% endif %}{% if issue.patch_status %} · <span class="patch-badge patch-{% if issue.patch_status == 'patch_verified' %}verified{% elif issue.patch_status in ['patch_failed', 'patch_apply_error', 'tests_failed', 'patch_tests_failed', 'still_vulnerable'] %}failed{% else %}inconclusive{% endif %}">{{ issue.patch_status }}</span>{% endif %}{% if issue.status %} · {{ issue.status }}{% endif %}
             </div>
-            {% if issue.domain_metrics_text %}
+            {% if issue.domain_metric_items %}
+            <div class="metrics-line">
+                <strong>{{ t('维度指标', 'Domain Metrics') }}:</strong>
+                {% for m in issue.domain_metric_items %}
+                <span class="metric-chip" data-metric="{{ m.key }}"><strong>{{ m.label }}:</strong> <span class="mono">{{ m.value }}</span></span>
+                {% endfor %}
+            </div>
+            {% elif issue.domain_metrics_text %}
             <div class="metrics-line mono"><strong>{{ t('维度指标', 'Domain Metrics') }}:</strong> {{ issue.domain_metrics_text }}</div>
             {% endif %}
             {% if issue.description %}
