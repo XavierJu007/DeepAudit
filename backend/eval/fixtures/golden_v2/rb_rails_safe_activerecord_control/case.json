@@ -1,0 +1,14 @@
+{
+  "case_id": "rb_rails_safe_activerecord_control",
+  "kind": "negative_control",
+  "language": "ruby",
+  "framework": "rails",
+  "category": "negative_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "config/routes.rb -> RecordsController#show",
+  "sink_hint": "RecordsController#show -> Record.where(id: ..., account_id: ...) and RecordPayloadParser.parse_metadata -> JSON.parse",
+  "description": "Hardened Rails controller enforcing before_action :authenticate_user!, CSRF protection, strong parameters, parameterized ActiveRecord hash conditions, and safe JSON.parse deserialization (negative control)."
+}

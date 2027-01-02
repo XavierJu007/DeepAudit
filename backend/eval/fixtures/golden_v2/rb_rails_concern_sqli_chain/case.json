@@ -1,0 +1,14 @@
+{
+  "case_id": "rb_rails_concern_sqli_chain",
+  "kind": "true_positive",
+  "language": "ruby",
+  "framework": "rails",
+  "category": "sql_injection",
+  "expected_cwes": ["CWE-89"],
+  "expected_rule_prefixes": ["ast-", "v34-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "config/routes.rb -> AuditReportsController#search",
+  "sink_hint": "ReportFilterable#load_department_reports -> AuditLog.search_by_department (where / find_by_sql)",
+  "description": "Rails route invokes AuditReportsController#search, which calls an included ActiveSupport::Concern method in ReportFilterable that interpolates request input into ActiveRecord where and AuditLog.find_by_sql (CWE-89)."
+}

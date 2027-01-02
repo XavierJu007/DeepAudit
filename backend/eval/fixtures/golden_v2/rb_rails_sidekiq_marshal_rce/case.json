@@ -1,0 +1,14 @@
+{
+  "case_id": "rb_rails_sidekiq_marshal_rce",
+  "kind": "true_positive",
+  "language": "ruby",
+  "framework": "rails",
+  "category": "deserialization",
+  "expected_cwes": ["CWE-502"],
+  "expected_rule_prefixes": ["ast-", "v34-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "config/routes.rb -> ImportsController#create",
+  "sink_hint": "SnapshotReplayWorker#perform -> Marshal.load",
+  "description": "Rails route dispatches to ImportsController#create, delegates to SnapshotImportService.enqueue_replay, enqueues Sidekiq SnapshotReplayWorker via perform_async, and passes untrusted decoded payload into Marshal.load (CWE-502)."
+}
