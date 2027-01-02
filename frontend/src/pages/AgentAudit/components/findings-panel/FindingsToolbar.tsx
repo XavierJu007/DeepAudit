@@ -1,5 +1,14 @@
+import {
+  Code2,
+  Download,
+  Gauge,
+  GitCompare,
+  GitPullRequest,
+  Languages,
+  Loader2,
+  Shield,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Download, GitCompare, GitPullRequest, Languages, Loader2 } from "lucide-react";
 import { BaselineDiffPanel, type BaselineTaskCandidate } from "@/components/audit/BaselineDiffPanel";
 import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
@@ -8,16 +17,45 @@ import type { AgentFinding, IssueDomain } from "@/shared/api/agentTasks";
 import { cn } from "@/shared/utils/utils";
 import { groupLabels, severityLabels, statusLabels } from "../../workbench";
 import { FilterSelect } from "../WorkbenchUI";
-import { triageActions, type FindingsFilters, type FindingsTabGroup } from "./helpers";
+import { type FindingsFilters, type FindingsTabGroup, triageActions } from "./helpers";
+
+export type DomainFilterValue = "all" | IssueDomain;
+
+export interface DomainCounts {
+  all: number;
+  security: number;
+  quality: number;
+  performance: number;
+}
+
+function domainPillActiveClass(key: DomainFilterValue): string {
+  switch (key) {
+    case "quality":
+      return "border-primary/50 bg-primary/15 text-primary";
+    case "performance":
+      return "border-warning/50 bg-warning/15 text-warning";
+    case "security":
+      return "border-border-strong bg-surface-selected text-foreground";
+    default:
+      return "border-primary/45 bg-primary/10 text-foreground";
+  }
+}
+
+function DomainPillIcon({ domain }: { domain: DomainFilterValue }) {
+  if (domain === "security") return <Shield aria-hidden="true" className="size-3 shrink-0" />;
+  if (domain === "quality") return <Code2 aria-hidden="true" className="size-3 shrink-0" />;
+  if (domain === "performance") return <Gauge aria-hidden="true" className="size-3 shrink-0" />;
+  return null;
+}
 
 export interface FindingsToolbarProps {
   focusId: string | null;
   focused: AgentFinding | undefined;
   refresh: () => void;
-  showDomainUI: boolean;
-  domainFilter: "all" | IssueDomain;
-  domainCounts: { all: number; security: number; quality: number; performance: number };
-  onChangeDomainFilter: (next: "all" | IssueDomain) => void;
+  showDomainUI?: boolean;
+  domainFilter?: DomainFilterValue;
+  domainCounts?: DomainCounts;
+  onChangeDomainFilter?: (next: DomainFilterValue) => void;
   available: FindingsTabGroup[];
   group: FindingsTabGroup;
   groups: Record<FindingsTabGroup, AgentFinding[]>;
@@ -47,8 +85,8 @@ export function FindingsToolbar({
   focusId,
   focused,
   refresh,
-  showDomainUI,
-  domainFilter,
+  showDomainUI = false,
+  domainFilter = "all",
   domainCounts,
   onChangeDomainFilter,
   available,
@@ -77,6 +115,7 @@ export function FindingsToolbar({
 }: FindingsToolbarProps) {
   const { t: translate } = useTranslation();
   const { search, severity, vulnerabilityType, status } = filters;
+  const canRenderDomainPills = Boolean(showDomainUI && domainCounts && onChangeDomainFilter);
 
   return (
     <>
@@ -88,49 +127,60 @@ export function FindingsToolbar({
           </button>
         </div>
       )}
-      {showDomainUI && (
+      {canRenderDomainPills && domainCounts && onChangeDomainFilter && (
         <div
           role="group"
-          aria-label={translate("agent:findingsDomainFilterLabel")}
+          aria-label={translate("agent:findingsDomainFilterLabel", {
+            defaultValue: "Filter findings by domain",
+          })}
           data-domain-filter-tabs=""
-          className="flex flex-wrap items-center gap-4 border-b border-border/70 text-xs"
+          className="flex flex-wrap items-center gap-1.5 text-xs"
         >
           {(
             [
-              { key: "all", label: translate("agent:findingsDomainAll"), count: domainCounts.all },
+              {
+                key: "all",
+                label: translate("agent:findingsDomainAll", { defaultValue: "All" }),
+                count: domainCounts.all,
+              },
               {
                 key: "security",
-                label: translate("agent:findingsDomainSecurity"),
+                label: translate("agent:findingsDomainSecurity", { defaultValue: "Security" }),
                 count: domainCounts.security,
               },
               {
                 key: "quality",
-                label: translate("agent:findingsDomainQuality"),
+                label: translate("agent:findingsDomainQuality", { defaultValue: "Code Quality" }),
                 count: domainCounts.quality,
               },
               {
                 key: "performance",
-                label: translate("agent:findingsDomainPerformance"),
+                label: translate("agent:findingsDomainPerformance", { defaultValue: "Performance" }),
                 count: domainCounts.performance,
               },
             ] as const
-          ).map((tab) => (
-            <button
-              key={tab.key}
-              type="button"
-              data-domain-tab={tab.key}
-              aria-pressed={domainFilter === tab.key}
-              onClick={() => onChangeDomainFilter(tab.key)}
-              className={cn(
-                "-mb-px border-b-2 border-transparent pb-2 transition-colors hover:text-foreground",
-                domainFilter === tab.key
-                  ? "border-primary font-semibold text-foreground"
-                  : "text-muted-foreground",
-              )}
-            >
-              {tab.label} <span className="ml-1 font-mono tabular-nums">{tab.count}</span>
-            </button>
-          ))}
+          ).map((tab) => {
+            const active = domainFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                data-domain-tab={tab.key}
+                aria-pressed={active}
+                onClick={() => onChangeDomainFilter(tab.key)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  active
+                    ? domainPillActiveClass(tab.key)
+                    : "border-border/70 bg-surface-sunken text-muted-foreground hover:border-border-strong hover:bg-surface-hover hover:text-foreground",
+                )}
+              >
+                <DomainPillIcon domain={tab.key} />
+                <span>{tab.label}</span>
+                <span className="font-mono text-[11px] tabular-nums opacity-85">{tab.count}</span>
+              </button>
+            );
+          })}
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">

@@ -1,12 +1,22 @@
+import {
+  ChevronDown,
+  Code2,
+  Gauge,
+  Globe,
+  Loader2,
+  RotateCcw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
 import { forwardRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
-import { ChevronDown, Globe, Loader2, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { AnchoredCodeBlock } from "@/components/audit/AnchoredCodeBlock";
 import { issueStatusLabel } from "@/components/audit/IssueStatusMenu";
 import { Button } from "@/components/ui/button";
 import { uiLocale } from "@/i18n";
-import type { AgentFinding } from "@/shared/api/agentTasks";
+import type { AgentFinding, IssueDomain } from "@/shared/api/agentTasks";
 import type { SourceLocationTarget } from "@/shared/api/interactiveWorkbench";
 import { cn } from "@/shared/utils/utils";
 import { formatTitle } from "../../utils";
@@ -28,8 +38,114 @@ import {
   GroundingPill,
   HistoricalFpBanner,
 } from "./EvidenceAndCriticSections";
-import { domainIndicatorMeta, formatSuppressionStatus, resolveIssueDomain } from "./helpers";
+import {
+  domainIndicatorMeta,
+  formatSuppressionStatus,
+  readMetricString,
+  resolveIssueDomain,
+} from "./helpers";
 import { VerificationCard } from "./VerificationCard";
+
+const DOMAIN_DEFAULT_LABELS: Record<IssueDomain, string> = {
+  security: "Security",
+  quality: "Code Quality",
+  performance: "Performance",
+};
+
+function domainBadgeClass(domain: IssueDomain): string {
+  switch (domain) {
+    case "quality":
+      return "border-primary/35 bg-primary/10 text-primary";
+    case "performance":
+      return "border-warning/35 bg-warning/10 text-warning";
+    default:
+      return "border-border/70 bg-surface-sunken text-muted-foreground";
+  }
+}
+
+function DomainIcon({ domain }: { domain: IssueDomain }) {
+  if (domain === "quality") return <Code2 aria-hidden="true" className="size-3 shrink-0" />;
+  if (domain === "performance") return <Gauge aria-hidden="true" className="size-3 shrink-0" />;
+  return <Shield aria-hidden="true" className="size-3 shrink-0" />;
+}
+
+interface DomainChipValues {
+  bottleneckKind: string | null;
+  complexityBefore: string | null;
+  complexityAfter: string | null;
+  expectedGain: string | null;
+}
+
+function readDomainChipValues(
+  metrics: Record<string, unknown> | null | undefined,
+): DomainChipValues | null {
+  if (!metrics || typeof metrics !== "object") return null;
+  const bottleneckKind = readMetricString(metrics, "bottleneck_kind");
+  const complexityBefore = readMetricString(metrics, "complexity_before");
+  const complexityAfter = readMetricString(metrics, "complexity_after");
+  const expectedGain = readMetricString(metrics, "expected_gain");
+  if (!bottleneckKind && !complexityBefore && !complexityAfter && !expectedGain) return null;
+  return { bottleneckKind, complexityBefore, complexityAfter, expectedGain };
+}
+
+function DomainMetadataChips({
+  domain,
+  values,
+  dataAttr,
+}: {
+  domain: Exclude<IssueDomain, "security">;
+  values: DomainChipValues;
+  dataAttr: "data-domain-metrics" | "data-domain-metric-chips";
+}) {
+  const { t: translate } = useTranslation();
+  const complexityText =
+    values.complexityBefore && values.complexityAfter
+      ? translate("agent:metricComplexityTransition", {
+          before: values.complexityBefore,
+          after: values.complexityAfter,
+          defaultValue: `${values.complexityBefore} → ${values.complexityAfter}`,
+        })
+      : (values.complexityBefore ?? values.complexityAfter);
+  const attrs =
+    dataAttr === "data-domain-metrics"
+      ? { "data-domain-metrics": domain }
+      : { "data-domain-metric-chips": domain };
+
+  return (
+    <div {...attrs} className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+      {values.bottleneckKind && (
+        <span
+          data-domain-metric-chip="bottleneck_kind"
+          className="inline-flex items-center rounded-[var(--radius-pill)] border border-warning/35 bg-warning/10 px-1.5 py-0.5 font-medium text-warning"
+        >
+          {translate("agent:metricBottleneckKind", {
+            kind: values.bottleneckKind,
+            defaultValue: `Bottleneck: ${values.bottleneckKind}`,
+          })}
+        </span>
+      )}
+      {complexityText && (
+        <span
+          data-domain-metric-chip="complexity"
+          className="inline-flex items-center rounded-[var(--radius-pill)] border border-border bg-surface-raised px-1.5 py-0.5 text-foreground"
+        >
+          {complexityText}
+        </span>
+      )}
+      {values.expectedGain && (
+        <span
+          data-domain-metric-chip="expected_gain"
+          className="inline-flex items-center rounded-[var(--radius-pill)] border border-success/35 bg-success/10 px-1.5 py-0.5 text-success"
+        >
+          {translate("agent:metricExpectedGain", {
+            gain: values.expectedGain,
+            defaultValue: `Gain: ${values.expectedGain}`,
+          })}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export interface FindingCardProps {
   item: AgentFinding;
@@ -75,6 +191,7 @@ export const FindingCard = forwardRef<HTMLElement, FindingCardProps>(function Fi
   const itemDomain = resolveIssueDomain(item);
   const isSecurityDomain = itemDomain === "security";
   const domainMeta = domainIndicatorMeta(itemDomain);
+  const domainChipValues = isSecurityDomain ? null : readDomainChipValues(item.domain_metrics);
   const confState = legacy ? "rejected_fp" : resolveConfirmationState(item);
   const patchSummary = isSecurityDomain ? extractPatchSummary(item) : null;
   const patchMeta = patchSummary ? patchStatusMeta(patchSummary.patch_status, translate) : null;
@@ -103,10 +220,13 @@ export const FindingCard = forwardRef<HTMLElement, FindingCardProps>(function Fi
             {showDomainUI && (
               <span
                 data-issue-domain={itemDomain}
-                className={cn("inline-flex items-center gap-1 text-[11px] font-medium", domainMeta.textClass)}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-[var(--radius-pill)] border px-1.5 py-0.5 text-[11px] font-medium leading-none",
+                  domainBadgeClass(itemDomain),
+                )}
               >
-                <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", domainMeta.dotClass)} />
-                {translate(domainMeta.labelKey)}
+                <DomainIcon domain={itemDomain} />
+                {translate(domainMeta.labelKey, { defaultValue: DOMAIN_DEFAULT_LABELS[itemDomain] })}
               </span>
             )}
             <strong className="break-words text-sm">
@@ -271,7 +391,22 @@ export const FindingCard = forwardRef<HTMLElement, FindingCardProps>(function Fi
               </span>
             )}
           </div>
-          {!isSecurityDomain && <DomainMetricsSummary domain={itemDomain} metrics={item.domain_metrics} />}
+          {!isSecurityDomain && (
+            <>
+              {itemDomain === "quality" && (
+                <DomainMetricsSummary domain={itemDomain} metrics={item.domain_metrics} />
+              )}
+              {domainChipValues && (
+                <DomainMetadataChips
+                  domain={itemDomain}
+                  values={domainChipValues}
+                  dataAttr={
+                    itemDomain === "performance" ? "data-domain-metrics" : "data-domain-metric-chips"
+                  }
+                />
+              )}
+            </>
+          )}
           {item.suppressed === true && item.suppression_rule && (
             <div
               data-suppression-meta={item.suppression_rule.id}
