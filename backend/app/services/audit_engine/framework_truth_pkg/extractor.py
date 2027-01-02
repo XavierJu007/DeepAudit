@@ -24,6 +24,16 @@ from .models import (
     _normalize_path,
     _read_text_safe,
 )
+from .modern_parsers import (
+    _is_appsettings_json,
+    _parse_appsettings_json,
+    _parse_cargo_toml,
+    _parse_csharp_file,
+    _parse_gemfile,
+    _parse_nextjs_graphql_file,
+    _parse_ruby_file,
+    _parse_rust_file,
+)
 from .python_parser import _parse_python_file
 
 if TYPE_CHECKING:
@@ -63,6 +73,13 @@ def extract_framework_truth(repo_root: Path | str) -> FrameworkTruthTable:
     parse_go = _ft_attr("_parse_go_file", _parse_go_file)
     parse_pkg = _ft_attr("_parse_package_json", _parse_package_json)
     parse_js_ts = _ft_attr("_parse_js_ts_file", _parse_js_ts_file)
+    parse_appsettings = _ft_attr("_parse_appsettings_json", _parse_appsettings_json)
+    parse_cs = _ft_attr("_parse_csharp_file", _parse_csharp_file)
+    parse_gemfile = _ft_attr("_parse_gemfile", _parse_gemfile)
+    parse_rb = _ft_attr("_parse_ruby_file", _parse_ruby_file)
+    parse_cargo = _ft_attr("_parse_cargo_toml", _parse_cargo_toml)
+    parse_rs = _ft_attr("_parse_rust_file", _parse_rust_file)
+    parse_next_gql = _ft_attr("_parse_nextjs_graphql_file", _parse_nextjs_graphql_file)
     norm_path = _ft_attr("_normalize_path", _normalize_path)
     cap_sql = _ft_attr("_cap_sql_sites", _cap_sql_sites)
 
@@ -72,7 +89,10 @@ def extract_framework_truth(repo_root: Path | str) -> FrameworkTruthTable:
         if suffix == ".vue":
             frameworks.add("vue")
             continue
-        if suffix not in (
+        is_gemfile = name_lower == "gemfile"
+        is_cargo_toml = name_lower == "cargo.toml"
+        is_appsettings = suffix == ".json" and _is_appsettings_json(name_lower)
+        if not (is_gemfile or is_cargo_toml or is_appsettings) and suffix not in (
             ".yml",
             ".yaml",
             ".properties",
@@ -87,9 +107,12 @@ def extract_framework_truth(repo_root: Path | str) -> FrameworkTruthTable:
             ".jsx",
             ".tsx",
             ".json",
+            ".cs",
+            ".rb",
+            ".rs",
         ):
             continue
-        if suffix == ".json" and name_lower != "package.json":
+        if suffix == ".json" and name_lower != "package.json" and not is_appsettings:
             continue
         text = read_safe(full_path, root_resolved)
         if text is None:
@@ -119,8 +142,21 @@ def extract_framework_truth(repo_root: Path | str) -> FrameworkTruthTable:
             parse_go(text, rel_path, table, frameworks)
         elif suffix == ".json" and name_lower == "package.json":
             parse_pkg(text, frameworks)
+        elif is_appsettings:
+            parse_appsettings(text, rel_path, table, frameworks)
+        elif suffix == ".cs":
+            parse_cs(text, rel_path, table, frameworks)
+        elif is_gemfile:
+            parse_gemfile(text, rel_path, table, frameworks)
+        elif suffix == ".rb":
+            parse_rb(text, rel_path, table, frameworks)
+        elif is_cargo_toml:
+            parse_cargo(text, rel_path, table, frameworks)
+        elif suffix == ".rs":
+            parse_rs(text, rel_path, table, frameworks)
         elif suffix in (".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"):
             parse_js_ts(text, rel_path, table, frameworks)
+            parse_next_gql(text, rel_path, table, frameworks)
 
     table.frameworks = sorted(frameworks)
     table.anonymous_paths = sorted({norm_path(p) for p in table.anonymous_paths if p})
