@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections import defaultdict, deque
 from pathlib import Path
@@ -11,7 +12,6 @@ from typing import Any, cast
 from . import _so_attr
 from .ast_detectors import (
     _build_model_index,
-    _extract_symbol_spans,
     _symbol_at_line,
 )
 from .models import (
@@ -21,9 +21,13 @@ from .models import (
     _INTERNAL_WRITER_RE,
     _MAX_CALL_HOPS,
     _MAX_CHAINS,
+    _MAX_FILE_BYTES,
+    _MAX_SCAN_FILES,
     _ROUTE_ANNOT_RE,
     _SENSITIVE_COL_RE,
     _SENSITIVE_KEY_RE,
+    _SKIP_DIRS,
+    _TEST_FILE_RE,
     SecondOrderChain,
     SecondOrderReport,
     ServerOnlyStorageFact,
@@ -37,7 +41,81 @@ from .models import (
     _split_top_level_args,
     _SymbolSpan,
 )
-from .storage_and_mq import _extract_writes_and_reads
+from .storage_and_mq import _extract_writes_and_reads, _spans_for_file
+
+_EXTRA_SOURCE_SUFFIXES = frozenset({".cs", ".cshtml", ".rb", ".erb"})
+
+_EXTRA_TEST_FILE_RE = re.compile(r"(?:Tests?\.cs|_test\.rb|_spec\.rb)$", re.IGNORECASE)
+
+_EXTRA_CONTROLLER_FILE_RE = re.compile(r"(?:Controller\.cs|_controller\.rb)$", re.IGNORECASE)
+
+
+def _iter_extra_source_files(
+    repo_root: Path, existing_rels: set[str], max_extra: int
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Safely enumerate C# and Ruby source files with strict symlink containment."""
+    notes: list[str] = []
+    if max_extra <= 0 or not repo_root.exists() or not repo_root.is_dir():
+        return [], notes
+    root = repo_root.resolve()
+    skip_dirs = _so_attr("_SKIP_DIRS", _SKIP_DIRS)
+    test_re = _so_attr("_TEST_FILE_RE", _TEST_FILE_RE)
+    max_bytes = _so_attr("_MAX_FILE_BYTES", _MAX_FILE_BYTES)
+    files: list[tuple[str, str]] = []
+    skipped_symlinks = 0
+    skipped_large = 0
+    capped = False
+
+    for dirpath, dirnames, filenames in _so_attr("os", os).walk(root, followlinks=False):
+        cur_dir = _so_attr("Path", Path)(dirpath)
+        dirnames[:] = [
+            d for d in sorted(dirnames) if d not in skip_dirs and not (cur_dir / d).is_symlink()
+        ]
+        for fname in sorted(filenames):
+            if len(files) >= max_extra:
+                capped = True
+                break
+            if test_re.match(fname) or _EXTRA_TEST_FILE_RE.search(fname):
+                continue
+            suffix = _so_attr("Path", Path)(fname).suffix.lower()
+            if suffix not in _EXTRA_SOURCE_SUFFIXES:
+                continue
+            path = cur_dir / fname
+            if path.is_symlink():
+                skipped_symlinks += 1
+                continue
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                skipped_symlinks += 1
+                continue
+            rel = resolved.relative_to(root).as_posix()
+            if rel in existing_rels:
+                continue
+            try:
+                with resolved.open("rb") as fh:
+                    raw = fh.read(max_bytes + 1)
+            except OSError:
+                continue
+            if len(raw) > max_bytes:
+                skipped_large += 1
+                continue
+            if b"\x00" in raw:
+                continue
+            files.append((rel, raw.decode("utf-8", errors="ignore")))
+        if capped:
+            break
+
+    if skipped_symlinks:
+        notes.append(f"Skipped {skipped_symlinks} extra symlink or out-of-root path(s).")
+    if skipped_large:
+        notes.append(f"Skipped {skipped_large} extra file(s) exceeding {max_bytes} bytes.")
+    if capped:
+        notes.append(f"Extra file scan capped at {max_extra} files.")
+    return files, notes
+
 
 _READ_LOOKUP_METHOD_RE = re.compile(r"^(?:select|find|load|query|fetch|read)\w*$", re.IGNORECASE)
 
@@ -79,6 +157,7 @@ _GO_DIRECT_READ_RE = re.compile(
     r"\b(?:db|tx|conn|gormDB|g|r\.db|s\.db)\s*\.\s*(?:First|Find|Take|Last)\s*\(\s*&\s*([a-z_][A-Za-z0-9_]*)\b"
 )
 
+
 def _build_route_index(route_matrix: Any) -> _RouteIndex:
     idx = _so_attr("_RouteIndex", _RouteIndex)()
     if route_matrix is None:
@@ -107,10 +186,14 @@ def _build_route_index(route_matrix: Any) -> _RouteIndex:
         idx.has_routes = True
         idx.routes_by_file[rel].append({"label": label, "handler": handler, "line": line})
         if handler:
-            for key_sym in {handler, _so_attr("_short_symbol", _short_symbol)(handler)}:
+            keys = {handler, _so_attr("_short_symbol", _short_symbol)(handler)}
+            if "#" in handler:
+                keys.add(handler.rsplit("#", 1)[-1])
+            for key_sym in keys:
                 if label not in idx.routes_by_file_handler[(rel, key_sym)]:
                     idx.routes_by_file_handler[(rel, key_sym)].append(label)
     return idx
+
 
 def _match_routes_direct(
     file_path: str, symbol: str, line_start: int, route_idx: _RouteIndex
@@ -132,6 +215,7 @@ def _match_routes_direct(
             if lbl not in matched:
                 matched.append(lbl)
     return sorted(matched)
+
 
 def _strip_comments_and_strings(line: str, suffix: str) -> str:
     out: list[str] = []
@@ -158,9 +242,9 @@ def _strip_comments_and_strings(line: str, suffix: str) -> str:
                 out.append(" ")
             i += 1
             continue
-        if suffix == ".py" and ch == "#":
+        if suffix in {".py", ".rb"} and ch == "#":
             break
-        if suffix != ".py" and ch == "/" and i + 1 < n and line[i + 1] == "/":
+        if suffix not in {".py", ".rb"} and ch == "/" and i + 1 < n and line[i + 1] == "/":
             break
         if ch in {"'", '"', "`"}:
             in_quote = ch
@@ -169,6 +253,7 @@ def _strip_comments_and_strings(line: str, suffix: str) -> str:
             out.append(ch)
         i += 1
     return "".join(out)
+
 
 def _extract_param_names(rel: str, lines: list[str], sp: _SymbolSpan) -> set[str]:
     suffix = _so_attr("Path", Path)(rel).suffix.lower()
@@ -208,6 +293,7 @@ def _extract_param_names(rel: str, lines: list[str], sp: _SymbolSpan) -> set[str
             params.add(m.group(1))
     return params
 
+
 def _is_constant_expr(rhs: str, known_vars: set[str]) -> bool:
     expr = rhs.strip()
     if _so_attr("_CONST_LITERAL_RE", _CONST_LITERAL_RE).match(expr):
@@ -216,6 +302,7 @@ def _is_constant_expr(rhs: str, known_vars: set[str]) -> bool:
         owner = expr.split(".", 1)[0]
         return owner not in known_vars
     return False
+
 
 def _is_db_lookup_rhs(rhs: str, suffix: str) -> bool:
     expr = rhs.strip()
@@ -236,11 +323,18 @@ def _is_db_lookup_rhs(rhs: str, suffix: str) -> bool:
         return False
     recv = cm.group(1) or ""
     method = cm.group(2)
-    if _so_attr("_UNSAFE_READ_METHOD_RE", _UNSAFE_READ_METHOD_RE).search(method) or (recv and _so_attr("_UNSAFE_READ_RECV_RE", _UNSAFE_READ_RECV_RE).search(recv)):
+    if _so_attr("_UNSAFE_READ_METHOD_RE", _UNSAFE_READ_METHOD_RE).search(method) or (
+        recv and _so_attr("_UNSAFE_READ_RECV_RE", _UNSAFE_READ_RECV_RE).search(recv)
+    ):
         return False
     if _so_attr("_READ_LOOKUP_METHOD_RE", _READ_LOOKUP_METHOD_RE).match(method):
         return True
-    return bool(recv and _so_attr("_SAFE_GET_METHOD_RE", _SAFE_GET_METHOD_RE).match(method) and _so_attr("_SAFE_GET_RECV_RE", _SAFE_GET_RECV_RE).search(recv))
+    return bool(
+        recv
+        and _so_attr("_SAFE_GET_METHOD_RE", _SAFE_GET_METHOD_RE).match(method)
+        and _so_attr("_SAFE_GET_RECV_RE", _SAFE_GET_RECV_RE).search(recv)
+    )
+
 
 def _call_args_from_paren(text: str, open_paren_idx: int) -> tuple[str, int] | None:
     if open_paren_idx >= len(text) or text[open_paren_idx] != "(":
@@ -270,6 +364,7 @@ def _call_args_from_paren(text: str, open_paren_idx: int) -> tuple[str, int] | N
                 return text[open_paren_idx + 1 : idx], idx
     return None
 
+
 def _is_constant_only_entity_save_call(
     rel: str,
     lines: list[str],
@@ -284,7 +379,9 @@ def _is_constant_only_entity_save_call(
     """
     if call_line < 1 or call_line > len(lines):
         return False
-    parsed = _so_attr("_call_args_from_paren", _call_args_from_paren)(lines[call_line - 1], open_paren_col)
+    parsed = _so_attr("_call_args_from_paren", _call_args_from_paren)(
+        lines[call_line - 1], open_paren_col
+    )
     if parsed is None:
         return False
     args_text, close_paren_col = parsed
@@ -303,16 +400,23 @@ def _is_constant_only_entity_save_call(
     body_lines = lines[sp.line_start - 1 : sp.line_end]
     known_vars = set(params)
     for raw_line in body_lines:
-        stripped_line = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(raw_line, suffix)
+        stripped_line = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
+            raw_line, suffix
+        )
         for lm in _so_attr("_LOCAL_VAR_DECL_RE", _LOCAL_VAR_DECL_RE).finditer(stripped_line):
             known_vars.add(lm.group(1))
-        if _so_attr("re", re).search(rf"\bfor\s*\([^;]*\b{_so_attr('re', re).escape(arg_var)}\s*[:;]", stripped_line):
-            return False
         if _so_attr("re", re).search(
-            rf"\bfor\b[^:\n]*\b{_so_attr('re', re).escape(arg_var)}\b[^:\n]*\b(?:in|range)\b", stripped_line
+            rf"\bfor\s*\([^;]*\b{_so_attr('re', re).escape(arg_var)}\s*[:;]", stripped_line
         ):
             return False
-        if _so_attr("re", re).search(rf"\bcatch\s*\([^)]*\b{_so_attr('re', re).escape(arg_var)}\b", stripped_line):
+        if _so_attr("re", re).search(
+            rf"\bfor\b[^:\n]*\b{_so_attr('re', re).escape(arg_var)}\b[^:\n]*\b(?:in|range)\b",
+            stripped_line,
+        ):
+            return False
+        if _so_attr("re", re).search(
+            rf"\bcatch\s*\([^)]*\b{_so_attr('re', re).escape(arg_var)}\b", stripped_line
+        ):
             return False
 
     # 1. Verify every assignment/initialization of arg_var comes strictly from a DB read lookup.
@@ -320,12 +424,16 @@ def _is_constant_only_entity_save_call(
         rf"(?:^|[;{{])\s*(?:(?:final|var|val|let|const)\s+)?(?:[A-Za-z_][\w<>\[\], ?]*\s+)?"
         rf"{_so_attr('re', re).escape(arg_var)}\s*(?::=|=)(?!=)\s*([^;]+)"
     )
-    go_var_decl_re = _so_attr("re", re).compile(rf"^\s*var\s+{_so_attr('re', re).escape(arg_var)}\s+\*?[A-Z][A-Za-z0-9_]*\s*$")
+    go_var_decl_re = _so_attr("re", re).compile(
+        rf"^\s*var\s+{_so_attr('re', re).escape(arg_var)}\s+\*?[A-Z][A-Za-z0-9_]*\s*$"
+    )
     init_spans: set[tuple[int, int, int]] = set()
     init_seen = False
     for offset, raw_line in enumerate(body_lines):
         abs_line = sp.line_start + offset
-        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(raw_line, suffix)
+        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
+            raw_line, suffix
+        )
         if suffix == ".go" and go_var_decl_re.match(masked):
             init_spans.add((abs_line, 0, len(raw_line)))
             continue
@@ -350,7 +458,9 @@ def _is_constant_only_entity_save_call(
     var_re = _so_attr("re", re).compile(rf"\b{_so_attr('re', re).escape(arg_var)}\b")
     for offset, raw_line in enumerate(body_lines):
         abs_line = sp.line_start + offset
-        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(raw_line, suffix)
+        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
+            raw_line, suffix
+        )
         for vm in var_re.finditer(masked):
             start, end = vm.start(), vm.end()
             # Skip the target save call's argument itself.
@@ -365,21 +475,29 @@ def _is_constant_only_entity_save_call(
             setter_m = _so_attr("re", re).match(r"\s*\.\s*set[A-Z]\w*\s*\(", tail)
             if setter_m:
                 paren_pos = end + setter_m.end() - 1
-                s_parsed = _so_attr("_call_args_from_paren", _call_args_from_paren)(raw_line, paren_pos)
+                s_parsed = _so_attr("_call_args_from_paren", _call_args_from_paren)(
+                    raw_line, paren_pos
+                )
                 if s_parsed is None:
                     return False
                 s_args = _so_attr("_split_top_level_args", _split_top_level_args)(s_parsed[0])
-                if len(s_args) != 1 or not _so_attr("_is_constant_expr", _is_constant_expr)(s_args[0], known_vars):
+                if len(s_args) != 1 or not _so_attr("_is_constant_expr", _is_constant_expr)(
+                    s_args[0], known_vars
+                ):
                     return False
                 continue
             # Case B: direct field assignment `entity.field = <const>`
             field_m = _so_attr("re", re).match(r"\s*\.\s*[A-Za-z_]\w*\s*=(?!=)\s*([^;]+)", raw_tail)
             if field_m:
-                if not _so_attr("_is_constant_expr", _is_constant_expr)(field_m.group(1), known_vars):
+                if not _so_attr("_is_constant_expr", _is_constant_expr)(
+                    field_m.group(1), known_vars
+                ):
                     return False
                 continue
             # Case C: simple read-only getter / property access (no chained mutation after `()`)
-            getter_m = _so_attr("re", re).match(r"\s*\.\s*(?:get[A-Z]\w*|is[A-Z]\w*|has[A-Z]\w*)\s*\(\s*\)", tail)
+            getter_m = _so_attr("re", re).match(
+                r"\s*\.\s*(?:get[A-Z]\w*|is[A-Z]\w*|has[A-Z]\w*)\s*\(\s*\)", tail
+            )
             if getter_m:
                 if _so_attr("re", re).match(r"\s*\.", tail[getter_m.end() :]):
                     return False
@@ -394,13 +512,16 @@ def _is_constant_only_entity_save_call(
                 r"(?:==|!=|\bnot\b)\s*$", before
             ):
                 continue
-            if _so_attr("re", re).search(r"\b(?:if|elif|while)\s*\(\s*!?\s*$", before) and _so_attr("re", re).match(r"\s*\)", tail):
+            if _so_attr("re", re).search(r"\b(?:if|elif|while)\s*\(\s*!?\s*$", before) and _so_attr(
+                "re", re
+            ).match(r"\s*\)", tail):
                 continue
             if _so_attr("_SAFE_UTIL_CALL_RE", _SAFE_UTIL_CALL_RE).search(before[-32:]):
                 continue
             # Any other usage (unknown helper call, BeanUtils.copyProperties, mutator method, etc.)
             return False
     return True
+
 
 def _is_constant_only_caller_edge(
     rel: str,
@@ -431,12 +552,17 @@ def _is_constant_only_caller_edge(
     call_pat = _so_attr("re", re).compile(rf"\b{_so_attr('re', re).escape(callee_short)}\s*\(")
     found = 0
     for abs_line in range(max(1, sp.line_start), min(len(lines), sp.line_end) + 1):
-        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(lines[abs_line - 1], _so_attr("Path", Path)(rel).suffix.lower())
+        masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
+            lines[abs_line - 1], _so_attr("Path", Path)(rel).suffix.lower()
+        )
         for cm in call_pat.finditer(masked):
             found += 1
-            if not _so_attr("_is_constant_only_entity_save_call", _is_constant_only_entity_save_call)(rel, lines, sp, abs_line, cm.end() - 1):
+            if not _so_attr(
+                "_is_constant_only_entity_save_call", _is_constant_only_entity_save_call
+            )(rel, lines, sp, abs_line, cm.end() - 1):
                 return False
     return found > 0
+
 
 def _is_constant_only_direct_write(
     rw: _RawWrite,
@@ -451,16 +577,21 @@ def _is_constant_only_direct_write(
     lines = text.splitlines()
     if rw.line_start < 1 or rw.line_start > len(lines):
         return False
-    sp = _so_attr("_symbol_at_line", _symbol_at_line)(spans_by_file.get(rw.file_path, []), rw.line_start)
+    sp = _so_attr("_symbol_at_line", _symbol_at_line)(
+        spans_by_file.get(rw.file_path, []), rw.line_start
+    )
     if sp is None:
         return False
     masked = _so_attr("_strip_comments_and_strings", _strip_comments_and_strings)(
         lines[rw.line_start - 1], _so_attr("Path", Path)(rw.file_path).suffix.lower()
     )
     for cm in _so_attr("re", re).finditer(r"\b[A-Za-z_]\w*\s*\(", masked):
-        if _so_attr("_is_constant_only_entity_save_call", _is_constant_only_entity_save_call)(rw.file_path, lines, sp, rw.line_start, cm.end() - 1):
+        if _so_attr("_is_constant_only_entity_save_call", _is_constant_only_entity_save_call)(
+            rw.file_path, lines, sp, rw.line_start, cm.end() - 1
+        ):
             return True
     return False
+
 
 def _bfs_supergraph_routes(
     start_ids: list[str],
@@ -485,19 +616,27 @@ def _bfs_supergraph_routes(
         cur_short = default_short
         if node is not None:
             n_kind = str(getattr(node, "kind", "") or "")
-            n_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(getattr(node, "file_path", ""))
+            n_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(
+                getattr(node, "file_path", "")
+            )
             n_name = str(getattr(node, "name", "") or "")
             n_qname = str(getattr(node, "qualified_name", "") or "")
             n_line = int(getattr(node, "line_start", 0) or 0)
             cur_short = _so_attr("_short_symbol", _short_symbol)(n_qname or n_name) or default_short
             if n_kind not in {"class", "interface", "struct", "module"}:
-                matched = _so_attr("_match_routes_direct", _match_routes_direct)(n_file, n_qname or n_name, n_line, route_idx)
+                matched = _so_attr("_match_routes_direct", _match_routes_direct)(
+                    n_file, n_qname or n_name, n_line, route_idx
+                )
                 if not matched and n_name and n_name != n_qname:
-                    matched = _so_attr("_match_routes_direct", _match_routes_direct)(n_file, n_name, n_line, route_idx)
+                    matched = _so_attr("_match_routes_direct", _match_routes_direct)(
+                        n_file, n_name, n_line, route_idx
+                    )
                 if matched:
                     found_routes.update(matched)
                 elif getattr(node, "is_entrypoint", False):
-                    if not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(n_file) and not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(
+                    if not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(
+                        n_file
+                    ) and not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(
                         n_qname or n_name
                     ):
                         found_routes.add(f"ENTRYPOINT {n_qname or n_name}")
@@ -509,8 +648,12 @@ def _bfs_supergraph_routes(
             if not isinstance(src_id, str) or src_id not in symbols:
                 continue
             src_node = symbols[src_id]
-            src_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(getattr(src_node, "file_path", ""))
-            if src_file in texts and _so_attr("_is_constant_only_caller_edge", _is_constant_only_caller_edge)(
+            src_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(
+                getattr(src_node, "file_path", "")
+            )
+            if src_file in texts and _so_attr(
+                "_is_constant_only_caller_edge", _is_constant_only_caller_edge
+            )(
                 src_file,
                 texts[src_file],
                 spans_map.get(src_file, []),
@@ -526,6 +669,7 @@ def _bfs_supergraph_routes(
                 queue.append((src_id, next_depth))
 
     return sorted(found_routes)
+
 
 def _trace_supergraph_routes(
     file_path: str,
@@ -553,7 +697,9 @@ def _trace_supergraph_routes(
             continue
         if str(getattr(node, "kind", "") or "") in {"class", "interface", "struct", "module"}:
             continue
-        node_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(getattr(node, "file_path", ""))
+        node_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(
+            getattr(node, "file_path", "")
+        )
         if node_file != file_path:
             continue
         node_name = str(getattr(node, "name", "") or "")
@@ -573,6 +719,7 @@ def _trace_supergraph_routes(
     return _so_attr("_bfs_supergraph_routes", _bfs_supergraph_routes)(
         start_ids, short, route_idx, symbols, in_edges, file_texts, spans_by_file
     )
+
 
 def _trace_supergraph_mapper_routes(
     ns_short: str,
@@ -600,7 +747,9 @@ def _trace_supergraph_mapper_routes(
     for sid, node in symbols.items():
         if node is None:
             continue
-        node_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(getattr(node, "file_path", ""))
+        node_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(
+            getattr(node, "file_path", "")
+        )
         node_name = str(getattr(node, "name", "") or "")
         node_qname = str(getattr(node, "qualified_name", "") or "")
         if (
@@ -623,6 +772,7 @@ def _trace_supergraph_mapper_routes(
         return True, []
     return False, []
 
+
 def _build_lightweight_callers(
     files: list[tuple[str, str]],
     spans_by_file: dict[str, list[_SymbolSpan]] | None = None,
@@ -631,7 +781,9 @@ def _build_lightweight_callers(
 
     Used only when ``call_supergraph`` is None to resolve controller -> service/mapper calls.
     """
-    callers: dict[str, list[tuple[str, str, int, bool]]] = _so_attr("defaultdict", defaultdict)(list)
+    callers: dict[str, list[tuple[str, str, int, bool]]] = _so_attr("defaultdict", defaultdict)(
+        list
+    )
     call_re = _so_attr("re", re).compile(r"\b([A-Za-z_]\w*)\s*\(")
     for rel, text in files:
         if _so_attr("Path", Path)(rel).suffix.lower() in {".xml", ".prisma"}:
@@ -639,7 +791,7 @@ def _build_lightweight_callers(
         spans = (
             spans_by_file[rel]
             if spans_by_file is not None and rel in spans_by_file
-            else _so_attr("_extract_symbol_spans", _extract_symbol_spans)(rel, text)
+            else _spans_for_file(rel, text)
         )
         file_is_internal = bool(_so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(rel))
         if file_is_internal:
@@ -657,14 +809,19 @@ def _build_lightweight_callers(
             has_annot = bool(_so_attr("_ROUTE_ANNOT_RE", _ROUTE_ANNOT_RE).search(sp.decorators))
             for cm in call_re.finditer(line):
                 callee = cm.group(1)
-                if len(callee) < 5 or callee.lower() in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES):
+                if len(callee) < 5 or callee.lower() in _so_attr(
+                    "_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES
+                ):
                     continue
                 if callee == sp.short_name:
                     continue
-                if _so_attr("_is_constant_only_entity_save_call", _is_constant_only_entity_save_call)(rel, lines, sp, ln_idx, cm.end() - 1):
+                if _so_attr(
+                    "_is_constant_only_entity_save_call", _is_constant_only_entity_save_call
+                )(rel, lines, sp, ln_idx, cm.end() - 1):
                     continue
                 callers[callee].append((rel, sp.name, ln_idx, has_annot))
     return callers
+
 
 def _classify_writes(
     raw_writes: list[_RawWrite],
@@ -673,11 +830,15 @@ def _classify_writes(
     call_supergraph: Any,
 ) -> list[StorageWriteSite]:
     file_texts = {
-        rel: text for rel, text in files if _so_attr("Path", Path)(rel).suffix.lower() not in {".xml", ".prisma"}
+        rel: text
+        for rel, text in files
+        if _so_attr("Path", Path)(rel).suffix.lower() not in {".xml", ".prisma"}
     }
-    spans_by_file = {rel: _so_attr("_extract_symbol_spans", _extract_symbol_spans)(rel, text) for rel, text in file_texts.items()}
+    spans_by_file = {rel: _spans_for_file(rel, text) for rel, text in file_texts.items()}
     lightweight_callers: dict[str, list[tuple[str, str, int, bool]]] | None = (
-        _so_attr("_build_lightweight_callers", _build_lightweight_callers)(files, spans_by_file) if call_supergraph is None else None
+        _so_attr("_build_lightweight_callers", _build_lightweight_callers)(files, spans_by_file)
+        if call_supergraph is None
+        else None
     )
 
     # First classify non-XML writes so XML mapper statements can inherit caller reachability.
@@ -685,10 +846,14 @@ def _classify_writes(
     xml_mapper_routes: dict[tuple[str, str], tuple[bool, list[str]]] = {}
 
     def _resolve_writer(rw: _RawWrite) -> tuple[bool, list[str]]:
-        if _so_attr("_is_constant_only_direct_write", _is_constant_only_direct_write)(rw, file_texts, spans_by_file):
+        if _so_attr("_is_constant_only_direct_write", _is_constant_only_direct_write)(
+            rw, file_texts, spans_by_file
+        ):
             return False, []
         # Explicit internal background/session/logging code stays internal unless a route directly invokes it.
-        direct_routes = _so_attr("_match_routes_direct", _match_routes_direct)(rw.file_path, rw.symbol, rw.line_start, route_idx)
+        direct_routes = _so_attr("_match_routes_direct", _match_routes_direct)(
+            rw.file_path, rw.symbol, rw.line_start, route_idx
+        )
         if direct_routes:
             return True, direct_routes
 
@@ -714,13 +879,21 @@ def _classify_writes(
         if rw.explicit_internal:
             return False, []
         if rw.has_route_annot or (
-            _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(rw.file_path) and not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(rw.symbol)
+            (
+                _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(rw.file_path)
+                or _EXTRA_CONTROLLER_FILE_RE.search(rw.file_path)
+            )
+            and not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(rw.symbol)
         ):
             return True, direct_routes
 
         # Check up to 2 hops via lightweight text callers (controller/route -> service/mapper)
         short = _so_attr("_short_symbol", _short_symbol)(rw.symbol)
-        if short and len(short) >= 5 and short.lower() not in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES):
+        if (
+            short
+            and len(short) >= 5
+            and short.lower() not in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES)
+        ):
             visited = {short}
             frontier = [(short, 0)]
             found_routes: set[str] = set()
@@ -731,16 +904,23 @@ def _classify_writes(
                     continue
                 if lightweight_callers is not None:
                     for c_file, c_sym, c_line, c_annot in lightweight_callers.get(cur_sym, ()):
-                        matched = _so_attr("_match_routes_direct", _match_routes_direct)(c_file, c_sym, c_line, route_idx)
+                        matched = _so_attr("_match_routes_direct", _match_routes_direct)(
+                            c_file, c_sym, c_line, route_idx
+                        )
                         if matched:
                             found_routes.update(matched)
-                        elif c_annot or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file):
+                        elif (
+                            c_annot
+                            or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file)
+                            or _EXTRA_CONTROLLER_FILE_RE.search(c_file)
+                        ):
                             heuristic_hit = True
                         c_short = _so_attr("_short_symbol", _short_symbol)(c_sym)
                         if (
                             c_short
                             and c_short not in visited
-                            and c_short.lower() not in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES)
+                            and c_short.lower()
+                            not in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES)
                         ):
                             visited.add(c_short)
                             frontier.append((c_short, depth + 1))
@@ -778,7 +958,9 @@ def _classify_writes(
                 xml_routes: set[str] = set()
                 sg_resolved = False
                 if call_supergraph is not None:
-                    sg_resolved, sg_routes = _so_attr("_trace_supergraph_mapper_routes", _trace_supergraph_mapper_routes)(
+                    sg_resolved, sg_routes = _so_attr(
+                        "_trace_supergraph_mapper_routes", _trace_supergraph_mapper_routes
+                    )(
                         ns_short,
                         stmt_id,
                         route_idx,
@@ -791,13 +973,21 @@ def _classify_writes(
                         xml_routes.update(sg_routes)
                 if not sg_resolved:
                     if lightweight_callers is None:
-                        lightweight_callers = _so_attr("_build_lightweight_callers", _build_lightweight_callers)(files, spans_by_file)
+                        lightweight_callers = _so_attr(
+                            "_build_lightweight_callers", _build_lightweight_callers
+                        )(files, spans_by_file)
                     for c_file, c_sym, c_line, c_annot in lightweight_callers.get(stmt_id, ()):
-                        matched = _so_attr("_match_routes_direct", _match_routes_direct)(c_file, c_sym, c_line, route_idx)
+                        matched = _so_attr("_match_routes_direct", _match_routes_direct)(
+                            c_file, c_sym, c_line, route_idx
+                        )
                         if matched:
                             ext = True
                             xml_routes.update(matched)
-                        elif c_annot or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file):
+                        elif (
+                            c_annot
+                            or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file)
+                            or _EXTRA_CONTROLLER_FILE_RE.search(c_file)
+                        ):
                             ext = True
                 xml_mapper_routes[rw.mapper_key] = (ext, sorted(xml_routes))
             ext, routes_list = xml_mapper_routes[rw.mapper_key]
@@ -838,6 +1028,7 @@ def _classify_writes(
     )
     return results
 
+
 def _chain_id(write: StorageWriteSite, read: StorageReadSink) -> str:
     payload = "|".join(
         [
@@ -852,12 +1043,17 @@ def _chain_id(write: StorageWriteSite, read: StorageReadSink) -> str:
     )
     return cast(str, _so_attr("hashlib", hashlib).sha256(payload.encode("utf-8")).hexdigest()[:12])
 
+
 def _link_chains_and_facts(
     writes: list[StorageWriteSite],
     read_sinks: list[StorageReadSink],
 ) -> tuple[list[SecondOrderChain], list[ServerOnlyStorageFact]]:
-    writes_by_target: dict[tuple[str, str], list[StorageWriteSite]] = _so_attr("defaultdict", defaultdict)(list)
-    reads_by_target: dict[tuple[str, str], list[StorageReadSink]] = _so_attr("defaultdict", defaultdict)(list)
+    writes_by_target: dict[tuple[str, str], list[StorageWriteSite]] = _so_attr(
+        "defaultdict", defaultdict
+    )(list)
+    reads_by_target: dict[tuple[str, str], list[StorageReadSink]] = _so_attr(
+        "defaultdict", defaultdict
+    )(list)
 
     for w in writes:
         writes_by_target[(w.storage_kind, w.target_name)].append(w)
@@ -888,6 +1084,9 @@ def _link_chains_and_facts(
                     w_cols = set(w.columns)
                     r_cols = set(r.columns)
                     col_overlap = bool(w_cols and r_cols and (w_cols & r_cols))
+                    # Disjoint explicit static hash fields on the same Redis key must not cross-match.
+                    if storage_kind == "redis" and w_cols and r_cols and not col_overlap:
+                        continue
                     high_sink = r.sink_kind in {
                         "sql_injection",
                         "deserialization",
@@ -904,13 +1103,15 @@ def _link_chains_and_facts(
                         and high_sink
                         and (
                             col_overlap
-                            or storage_kind in {"redis", "file"}
+                            or storage_kind in {"redis", "file", "mq", "s3"}
                             or not (w_cols and r_cols)
                         )
                     ):
                         confidence = "high"
                     elif (
-                        w.writer_routes or col_overlap or storage_kind in {"redis", "file"}
+                        w.writer_routes
+                        or col_overlap
+                        or storage_kind in {"redis", "file", "mq", "s3"}
                     ) and high_sink:
                         confidence = "medium"
                     else:
@@ -939,8 +1140,10 @@ def _link_chains_and_facts(
             all_cols = sorted(
                 {c for w in int_writes for c in w.columns} | {c for r in t_reads for c in r.columns}
             )
-            has_sensitive_col = any(_so_attr("_SENSITIVE_COL_RE", _SENSITIVE_COL_RE).search(c) for c in all_cols)
-            has_sensitive_key = storage_kind in {"redis", "file"} and bool(
+            has_sensitive_col = any(
+                _so_attr("_SENSITIVE_COL_RE", _SENSITIVE_COL_RE).search(c) for c in all_cols
+            )
+            has_sensitive_key = storage_kind in {"redis", "file", "mq", "s3"} and bool(
                 _so_attr("_SENSITIVE_KEY_RE", _SENSITIVE_KEY_RE).search(target_name)
             )
             if t_reads or has_sensitive_col or has_sensitive_key:
@@ -981,7 +1184,8 @@ def _link_chains_and_facts(
             c.read_sink.line_start,
         )
     )
-    return chains[:_so_attr("_MAX_CHAINS", _MAX_CHAINS)], facts
+    return chains[: _so_attr("_MAX_CHAINS", _MAX_CHAINS)], facts
+
 
 def build_second_order_bridges(
     repo_root: Path,
@@ -990,14 +1194,29 @@ def build_second_order_bridges(
 ) -> SecondOrderReport:
     """Analyze a repository for storage-mediated 2nd-order flows and server-only storage facts."""
     root = _so_attr("Path", Path)(repo_root)
-    files, notes = _so_attr("_iter_safe_files", _iter_safe_files)(root)
+    iter_fn = _so_attr("_iter_safe_files", _iter_safe_files)
+    files, notes = iter_fn(root)
+    if iter_fn is _iter_safe_files:
+        max_files = _so_attr("_MAX_SCAN_FILES", _MAX_SCAN_FILES)
+        if len(files) < max_files:
+            extra_files, extra_notes = _iter_extra_source_files(
+                root, {rel for rel, _ in files}, max_files - len(files)
+            )
+            if extra_files:
+                files = [*files, *extra_files]
+            if extra_notes:
+                notes = [*notes, *extra_notes]
     if not files:
         return _so_attr("SecondOrderReport", SecondOrderReport)(notes=notes)
 
     model_idx = _so_attr("_build_model_index", _build_model_index)(files)
-    raw_writes, read_sinks = _so_attr("_extract_writes_and_reads", _extract_writes_and_reads)(files, model_idx)
+    raw_writes, read_sinks = _so_attr("_extract_writes_and_reads", _extract_writes_and_reads)(
+        files, model_idx
+    )
     route_idx = _so_attr("_build_route_index", _build_route_index)(route_matrix)
-    writes = _so_attr("_classify_writes", _classify_writes)(raw_writes, files, route_idx, call_supergraph)
+    writes = _so_attr("_classify_writes", _classify_writes)(
+        raw_writes, files, route_idx, call_supergraph
+    )
     read_sinks.sort(
         key=lambda r: (r.storage_kind, r.target_name, r.file_path, r.line_start, r.sink_kind)
     )
