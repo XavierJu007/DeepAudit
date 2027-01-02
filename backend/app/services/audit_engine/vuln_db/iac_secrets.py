@@ -45,6 +45,10 @@ _SENSITIVE_PORTS: frozenset[int] = frozenset(
     {22, 23, 3389, 5432, 3306, 6379, 27017, 9200, 2375, 2376, 11211}
 )
 
+_DB_DSN_PASSWORD_RE = re.compile(
+    r"""(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:@/\s"'<>]{0,64}:([^@/\s"'<>]{6,128})@[A-Za-z0-9._\[\]-]+"""
+)
+
 _SECRET_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str], int], ...] = (
     (
         "secret-aws-access-key",
@@ -82,6 +86,20 @@ _SECRET_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str], int], ...] = (
         8,
     ),
     (
+        "secret-stripe-restricted-key",
+        "Stripe live restricted API key detected",
+        "critical",
+        re.compile(r"\b(rk_live_[0-9A-Za-z]{20,})\b"),
+        8,
+    ),
+    (
+        "secret-anthropic-api-key",
+        "Anthropic API secret key detected",
+        "critical",
+        re.compile(r"\b(sk-ant-(?:api\d{2}|admin\d{2})-[A-Za-z0-9_-]{20,})\b"),
+        7,
+    ),
+    (
         "secret-openai-api-key",
         "OpenAI API secret key detected",
         "critical",
@@ -89,10 +107,114 @@ _SECRET_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str], int], ...] = (
         3,
     ),
     (
+        "secret-groq-api-key",
+        "Groq API key detected",
+        "high",
+        re.compile(r"\b(gsk_[A-Za-z0-9]{20,})\b"),
+        4,
+    ),
+    (
+        "secret-huggingface-token",
+        "HuggingFace access token detected",
+        "high",
+        re.compile(r"\b(hf_[A-Za-z0-9]{24,})\b"),
+        3,
+    ),
+    (
+        "secret-replicate-api-token",
+        "Replicate API token detected",
+        "high",
+        re.compile(r"\b(r8_[A-Za-z0-9]{24,})\b"),
+        3,
+    ),
+    (
         "secret-google-api-key",
         "Google API key detected",
         "high",
         re.compile(r"\b(AIza[0-9A-Za-z_-]{35})\b"),
+        4,
+    ),
+    (
+        "secret-slack-webhook-url",
+        "Slack incoming webhook URL detected",
+        "high",
+        re.compile(
+            r"(https?://hooks\.slack\.com/services/(?-i:T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}))(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        19,
+    ),
+    (
+        "secret-discord-webhook-url",
+        "Discord webhook URL detected",
+        "high",
+        re.compile(
+            r"(https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/[0-9]{15,22}/[A-Za-z0-9_-]{32,})(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        ),
+        19,
+    ),
+    (
+        "secret-telegram-bot-token",
+        "Telegram bot token detected",
+        "high",
+        re.compile(r"\b([0-9]{8,12}:AA[A-Za-z0-9_-]{30,35})\b"),
+        0,
+    ),
+    (
+        "secret-db-dsn-password",
+        "Database connection URI contains hardcoded password",
+        "critical",
+        _DB_DSN_PASSWORD_RE,
+        0,
+    ),
+    (
+        "secret-azure-storage-key",
+        "Azure Storage connection string AccountKey detected",
+        "critical",
+        re.compile(r"(?i)\bAccountKey=([A-Za-z0-9+/]{40,88}={0,2})(?![A-Za-z0-9+/=])"),
+        4,
+    ),
+    (
+        "secret-npm-token",
+        "NPM access token detected",
+        "critical",
+        re.compile(r"\b(npm_[A-Za-z0-9]{30,})\b"),
+        4,
+    ),
+    (
+        "secret-pypi-token",
+        "PyPI API token detected",
+        "critical",
+        re.compile(r"\b(pypi-[A-Za-z0-9_-]{32,})\b"),
+        5,
+    ),
+    (
+        "secret-dockerhub-pat",
+        "Docker Hub personal access token detected",
+        "critical",
+        re.compile(r"\b(dckr_pat_[A-Za-z0-9_-]{24,})\b"),
+        5,
+    ),
+    (
+        "secret-nuget-api-key",
+        "NuGet API key detected",
+        "high",
+        re.compile(r"\b(oy2[a-z0-9]{43})\b"),
+        3,
+    ),
+    (
+        "secret-rubygems-api-key",
+        "RubyGems API key detected",
+        "high",
+        re.compile(r"\b(rubygems_[0-9a-fA-F]{32,64})\b"),
+        4,
+    ),
+    (
+        "secret-vault-token",
+        "HashiCorp Vault token detected",
+        "critical",
+        re.compile(r"\b(hv[sb]\.[A-Za-z0-9_-]{24,})\b"),
         4,
     ),
     (
@@ -120,6 +242,62 @@ _PLACEHOLDER_RE = re.compile(
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_NEW_SECRET_TOKEN_PREFIXES: dict[str, tuple[str, ...]] = {
+    "secret-stripe-restricted-key": ("rk_live_",),
+    "secret-anthropic-api-key": ("sk-ant-api", "sk-ant-admin"),
+    "secret-groq-api-key": ("gsk_",),
+    "secret-huggingface-token": ("hf_",),
+    "secret-replicate-api-token": ("r8_",),
+    "secret-npm-token": ("npm_",),
+    "secret-pypi-token": ("pypi-",),
+    "secret-dockerhub-pat": ("dckr_pat_",),
+    "secret-nuget-api-key": ("oy2",),
+    "secret-rubygems-api-key": ("rubygems_",),
+    "secret-vault-token": ("hvs.", "hvb."),
+}
+_WEAK_DSN_PASSWORDS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "secret",
+        "changeme",
+        "postgres",
+        "mysql",
+        "mariadb",
+        "mongodb",
+        "redis",
+        "admin",
+        "root",
+        "user",
+        "guest",
+        "test",
+        "testing",
+        "demo",
+        "dev",
+        "local",
+        "none",
+        "null",
+        "default",
+        "redacted",
+        "example",
+        "placeholder",
+        "dummy",
+        "sample",
+        "fake",
+        "todo",
+        "123456",
+        "12345678",
+        "123456789",
+        "qwerty",
+        "letmein",
+        "welcome",
+    }
+)
+_SIMPLE_WEAK_PW_RE = re.compile(
+    r"(?i)(?:password|passwd|secret|pass|test|admin|root|changeme)[0-9!@#$%^&*._-]{0,4}"
+)
 
 _DOCKER_CURL_PIPE_RE = re.compile(
     r"(?i)^\s*RUN\b.*\b(?:curl|wget)\b[^#\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"
@@ -140,6 +318,32 @@ _DOCKER_SECRET_PLACEHOLDER_RE = re.compile(
 _COMPOSE_PRIV_RE = re.compile(r"(?i)\bprivileged\s*:\s*true\b")
 _COMPOSE_SOCK_RE = re.compile(r"/var/run/docker\.sock")
 _COMPOSE_HOST_NET_RE = re.compile(r"""(?i)\bnetwork_mode\s*:\s*["']?host["']?\b""")
+_COMPOSE_EXPOSED_DB_PORT_RE = re.compile(
+    r"""(?:0\.0\.0\.0|\[::\]):\d{1,5}:(?:5432|3306|6379|27017)(?:/(?:tcp|udp))?(?=["'\s#]|$)"""
+)
+
+_DOTENV_ASSIGN_RE = re.compile(r"""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$""")
+_DOTENV_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CLIENT_?SECRET|AUTH_?KEY|DB_PASS|SIGNING_KEY|ENCRYPTION_KEY)"
+)
+_DOTENV_SKIP_KEY_RE = re.compile(
+    r"(?i)(?:_MIN_LENGTH|_MAX_LENGTH|_LENGTH|_TTL|_EXPIR\w*|_TIMEOUT|_HEADER|_NAME|_PATH|_FILE|_DIR|_ENABLED|_DISABLE\w*|_MODE|_TYPE|_PREFIX|_COUNT|_SIZE|_PORT|_HOST|_REGION|_ALGO\w*|_FORMAT|_ROUNDS|_VERSION|_POLICY|_SCHEME|_URL|_URI|_ENDPOINT|_ISSUER|_AUDIENCE|_SCOPE|_REALM|_DOMAIN|_CLASS|_KEY_ID|_ID)$"
+)
+_DOTENV_DSN_KEY_RE = re.compile(
+    r"(?i)(?:DATABASE_URL|POSTGRES_URL|MYSQL_URL|MONGO(?:DB)?_URL|REDIS_URL|DSN)$"
+)
+_DOTENV_EXTRA_PLACEHOLDER_RE = re.compile(r"(?i)(?:redacted|todo|fixme)")
+
+_HELM_SECRET_KEY_RE = re.compile(
+    r"""^\s*["']?([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret(?:_?key)?|api_?key|access_?key|private_?key|auth_?token|jwt_?secret|session_?secret|encryption_?key|signing_?key|client_?secret|master_?key|master_?password|token))["']?\s*:\s*(.+?)\s*$""",
+    re.IGNORECASE,
+)
+_HELM_SKIP_KEY_RE = re.compile(
+    r"(?i)(?:existing|secretname|secretref|keyref|secretkeyname|fromenv|envname|secretpath|secretfile|passwordfile|tokenfile|mountpath|headername|enabled|create|length|ttl|expiry|header|format|policy)"
+)
+_HELM_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:placeholder|example|dummy|sample|fake|your[_-]|replace[_-]|test[_-]?key|redacted|todo|fixme|xxxx|00000000|none|null|true|false)"
+)
 
 _K8S_RULES: tuple[tuple[str, str, str, str, re.Pattern[str], str], ...] = (
     (
@@ -296,27 +500,74 @@ def _redact_secret(raw: str, prefix_len: int) -> str:
     return f"{raw[:safe_prefix]}****"
 
 
+def _should_skip_secret_match(rule_id: str, raw: str) -> bool:
+    if rule_id == "secret-openai-api-key":
+        return bool(
+            _PLACEHOLDER_RE.search(raw) or raw.startswith(("sk_live_", "sk_test_", "sk-ant-"))
+        )
+    if rule_id == "secret-db-dsn-password":
+        return bool(
+            _PLACEHOLDER_RE.search(raw)
+            or raw.lower() in _WEAK_DSN_PASSWORDS
+            or raw.startswith(("$", "{", "%("))
+            or len(set(raw)) < 3
+            or _SIMPLE_WEAK_PW_RE.fullmatch(raw)
+        )
+    if rule_id == "secret-azure-storage-key":
+        return bool(_PLACEHOLDER_RE.search(raw) or len(set(raw.rstrip("="))) < 4)
+    if rule_id == "secret-slack-webhook-url":
+        secret_seg = raw.rsplit("/", 1)[-1]
+        return bool(_PLACEHOLDER_RE.search(raw) or len(set(secret_seg)) < 4)
+    if rule_id == "secret-discord-webhook-url":
+        parts = raw.rsplit("/", 2)
+        if len(parts) < 3:
+            return True
+        id_seg, tok_seg = parts[-2], parts[-1]
+        return bool(
+            _PLACEHOLDER_RE.search(tok_seg) or "00000000" in id_seg or len(set(tok_seg)) < 4
+        )
+    if rule_id == "secret-telegram-bot-token":
+        if ":" not in raw:
+            return True
+        bot_id, bot_secret = raw.split(":", 1)
+        body = bot_secret[2:] if bot_secret.startswith("AA") else bot_secret
+        return bool(_PLACEHOLDER_RE.search(body) or "00000000" in bot_id or len(set(body)) < 4)
+    prefixes = _NEW_SECRET_TOKEN_PREFIXES.get(rule_id)
+    if prefixes is not None:
+        if _PLACEHOLDER_RE.search(raw):
+            return True
+        body = raw
+        for prefix in prefixes:
+            if raw.startswith(prefix):
+                body = raw[len(prefix) :]
+                if rule_id == "secret-anthropic-api-key" and len(body) > 3 and body[2] == "-":
+                    body = body[3:]
+                break
+        return len(set(body)) < 4
+    return False
+
+
 def redact_secret_text(text: str) -> str:
     """Redact known credential literals and high-entropy secret assignments from a text snippet."""
     if not text:
         return text
     cleaned = text
     for rule_id, _, _, pattern, prefix_len in _SECRET_PATTERNS:
-        if rule_id == "secret-openai-api-key":
 
-            def _sub_openai(m: re.Match[str], pl: int = prefix_len) -> str:
-                raw = m.group(1)
-                if _PLACEHOLDER_RE.search(raw) or raw.startswith(("sk_live_", "sk_test_")):
-                    return raw
-                return _redact_secret(raw, pl)
+        def _sub_match(
+            m: re.Match[str],
+            rid: str = rule_id,
+            pl: int = prefix_len,
+        ) -> str:
+            raw = m.group(1)
+            if _should_skip_secret_match(rid, raw):
+                return m.group(0)
+            redacted = _redact_secret(raw, pl)
+            start_rel = m.start(1) - m.start(0)
+            end_rel = m.end(1) - m.start(0)
+            return f"{m.group(0)[:start_rel]}{redacted}{m.group(0)[end_rel:]}"
 
-            cleaned = pattern.sub(_sub_openai, cleaned)
-        else:
-
-            def _sub_generic(m: re.Match[str], pl: int = prefix_len) -> str:
-                return _redact_secret(m.group(1), pl)
-
-            cleaned = pattern.sub(_sub_generic, cleaned)
+        cleaned = pattern.sub(_sub_match, cleaned)
 
     def _sub_entropy(m: re.Match[str]) -> str:
         raw_val = m.group(2)
@@ -358,9 +609,8 @@ def _scan_secrets_in_text(
             if not match:
                 continue
             raw_val = match.group(1)
-            if rule_id == "secret-openai-api-key":
-                if _PLACEHOLDER_RE.search(raw_val) or raw_val.startswith(("sk_live_", "sk_test_")):
-                    continue
+            if _should_skip_secret_match(rule_id, raw_val):
+                continue
             dedup = (rel_posix, lineno, rule_id)
             if dedup in seen:
                 continue
@@ -574,12 +824,18 @@ def _scan_dockerfile(
         )
 
 
-def _scan_compose(rel_posix: str, lines: list[str], out: list[dict[str, Any]], seen: set) -> None:
+def _scan_compose(
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
     for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        uncommented = _strip_yaml_comment(line)
+        stripped = uncommented.strip()
+        if not stripped:
             continue
-        if _COMPOSE_PRIV_RE.search(line):
+        if _COMPOSE_PRIV_RE.search(uncommented):
             _add_iac(
                 out,
                 seen,
@@ -593,7 +849,7 @@ def _scan_compose(rel_posix: str, lines: list[str], out: list[dict[str, Any]], s
                 snippet=stripped,
                 remediation="Remove privileged: true and grant only minimal required Linux capabilities.",
             )
-        if _COMPOSE_SOCK_RE.search(line):
+        if _COMPOSE_SOCK_RE.search(uncommented):
             _add_iac(
                 out,
                 seen,
@@ -607,7 +863,7 @@ def _scan_compose(rel_posix: str, lines: list[str], out: list[dict[str, Any]], s
                 snippet=stripped,
                 remediation="Avoid mounting /var/run/docker.sock; use a restricted proxy or rootless API.",
             )
-        if _COMPOSE_HOST_NET_RE.search(line):
+        if _COMPOSE_HOST_NET_RE.search(uncommented):
             _add_iac(
                 out,
                 seen,
@@ -621,6 +877,127 @@ def _scan_compose(rel_posix: str, lines: list[str], out: list[dict[str, Any]], s
                 snippet=stripped,
                 remediation="Use bridge/overlay networks with explicit port bindings instead of network_mode: host.",
             )
+        if _COMPOSE_EXPOSED_DB_PORT_RE.search(uncommented):
+            _add_iac(
+                out,
+                seen,
+                rule_id="iac-compose-exposed-db-port",
+                title="Docker Compose exposes database port on all interfaces (0.0.0.0 / [::])",
+                cwe_id="CWE-284",
+                severity="high",
+                category="iac_compose",
+                file_path=rel_posix,
+                line=lineno,
+                snippet=stripped,
+                remediation="Bind database ports to 127.0.0.1 or remove host port publishing and use an internal Docker network.",
+            )
+
+
+def _strip_env_value(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] in {"'", '"'} and val[0] == val[-1]:
+        return val[1:-1].strip()
+    if val and val[0] in {"'", '"'}:
+        quote = val[0]
+        end_idx = val.find(quote, 1)
+        if end_idx != -1:
+            return val[1:end_idx].strip()
+    hash_idx = val.find(" #")
+    if hash_idx != -1:
+        val = val[:hash_idx].rstrip()
+    return val
+
+
+def _scan_dotenv(
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _DOTENV_ASSIGN_RE.match(line)
+        if not match:
+            continue
+        var_name = match.group(1)
+        val = _strip_env_value(match.group(2))
+        if not val:
+            continue
+        if _DOTENV_DSN_KEY_RE.search(var_name):
+            dsn_match = _DB_DSN_PASSWORD_RE.search(val)
+            if not dsn_match or _should_skip_secret_match(
+                "secret-db-dsn-password", dsn_match.group(1)
+            ):
+                continue
+        elif _DOTENV_SECRET_KEY_RE.search(var_name) and not _DOTENV_SKIP_KEY_RE.search(var_name):
+            if (
+                _DOCKER_SECRET_PLACEHOLDER_RE.match(val)
+                or _PLACEHOLDER_RE.search(val)
+                or _DOTENV_EXTRA_PLACEHOLDER_RE.search(val)
+            ):
+                continue
+        else:
+            continue
+        _add_iac(
+            out,
+            seen,
+            rule_id="iac-dotenv-committed-secret",
+            title=f"Committed .env file defines secret literal {var_name}",
+            cwe_id="CWE-798",
+            severity="high",
+            category="iac_dotenv",
+            file_path=rel_posix,
+            line=lineno,
+            snippet=f"{var_name}=<redacted>",
+            remediation="Remove committed .env files from version control, add them to .gitignore, rotate exposed credentials, and keep only placeholder .env.example templates.",
+        )
+
+
+def _scan_helm_values(
+    rel_posix: str,
+    lines: list[str],
+    out: list[dict[str, Any]],
+    seen: set[tuple[str, int, str]],
+) -> None:
+    for lineno, line in enumerate(lines, start=1):
+        uncommented = _strip_yaml_comment(line)
+        stripped = uncommented.strip()
+        if not stripped:
+            continue
+        match = _HELM_SECRET_KEY_RE.match(uncommented)
+        if not match:
+            continue
+        key_name = match.group(1)
+        if _HELM_SKIP_KEY_RE.search(key_name):
+            continue
+        raw_val = match.group(2).strip()
+        if raw_val in {"", "{}", "[]", "|", ">", "|-", ">-", "|+", ">+", "null", "~", "true", "false"}:
+            continue
+        if len(raw_val) >= 2 and raw_val[0] in {"'", '"'} and raw_val[0] == raw_val[-1]:
+            val = raw_val[1:-1].strip()
+        else:
+            val = raw_val
+        if len(val) < 3:
+            continue
+        if val.startswith(("{{", "${", "$", "<", "/", "http://", "https://", "arn:", "vault:", "ssm:", "ref+")):
+            continue
+        if _HELM_PLACEHOLDER_RE.search(val):
+            continue
+        _add_iac(
+            out,
+            seen,
+            rule_id="iac-helm-default-secret",
+            title=f"Helm values file hardcodes default credential literal for {key_name}",
+            cwe_id="CWE-798",
+            severity="high",
+            category="iac_helm",
+            file_path=rel_posix,
+            line=lineno,
+            snippet=f"{key_name}: <redacted>",
+            remediation="Leave credential values empty in values.yaml and reference an existingSecret or inject secrets at deploy time via Helm/Vault/External Secrets.",
+        )
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -1301,6 +1678,18 @@ def _classify_iac(rel_posix: str, text: str) -> str | None:
         return "gha"
     if name.endswith(".tf"):
         return "terraform"
+    if name == ".env" or name.startswith(".env.") or name.endswith(".env"):
+        if not any(
+            marker in name
+            for marker in (".example", ".sample", ".template", ".dist", ".defaults", ".schema")
+        ) and not name.startswith(("example.", "sample.", "template.")):
+            return "dotenv"
+        return None
+    if (
+        name in {"values.yaml", "values.yml"}
+        or (name.startswith(("values-", "values.")) and name.endswith((".yaml", ".yml")))
+    ) and not any(marker in name for marker in ("example", "sample", "template")):
+        return "helm_values"
     if name.endswith((".yml", ".yaml")) and "apiVersion:" in text and "kind:" in text:
         return "k8s"
     return None
@@ -1364,6 +1753,10 @@ def scan_iac_and_secrets(
                 _scan_gha(rel_posix, lines, iac_findings, iac_seen)
             elif iac_kind == "terraform":
                 _scan_terraform(rel_posix, lines, iac_findings, iac_seen)
+            elif iac_kind == "dotenv":
+                _scan_dotenv(rel_posix, lines, iac_findings, iac_seen)
+            elif iac_kind == "helm_values":
+                _scan_helm_values(rel_posix, lines, iac_findings, iac_seen)
 
         filename = PurePosixPath(rel_posix).name
         if filename not in _LOCKFILES:
