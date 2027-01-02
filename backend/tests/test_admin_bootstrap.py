@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import httpx
 import pytest
@@ -14,7 +14,11 @@ from app.models.user import User
 
 @pytest.fixture
 def db():
-    return create_autospec(AsyncSession, instance=True)
+    session = create_autospec(AsyncSession, instance=True)
+    execute_result = MagicMock()
+    execute_result.scalar_one_or_none.return_value = None
+    session.execute.return_value = execute_result
+    return session
 
 
 @pytest.fixture

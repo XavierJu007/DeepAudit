@@ -467,6 +467,7 @@ class TestDeleteProject:
         """Soft-deletes a project by setting is_active=False."""
         proj = _make_project(is_active=True)
         db = AsyncMock()
+        db.add = MagicMock()
         db.get.return_value = proj
         db.scalar.return_value = None
 
@@ -513,6 +514,7 @@ class TestRestoreProject:
         """Restores a soft-deleted project."""
         proj = _make_project(is_active=False)
         db = AsyncMock()
+        db.add = MagicMock()
         db.get.return_value = proj
         db.scalar.return_value = None
 
@@ -558,6 +560,7 @@ class TestPermanentlyDeleteProject:
         """Permanently deletes a repository project."""
         proj = _make_project()
         db = AsyncMock()
+        db.add = MagicMock()
         db.get.return_value = proj
         db.scalar.return_value = None
 
@@ -573,6 +576,7 @@ class TestPermanentlyDeleteProject:
         """ZIP projects have their zip files cleaned up on permanent delete."""
         proj = _make_project(source_type="zip")
         db = AsyncMock()
+        db.add = MagicMock()
         db.get.return_value = proj
         db.scalar.return_value = None
 

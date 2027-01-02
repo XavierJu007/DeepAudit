@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -1276,6 +1276,7 @@ async def test_p2_8_permanent_delete_cleans_zip_after_commit_even_when_repo_type
 
     # 1. If db.commit() fails, delete_project_zip MUST NOT be called.
     db_fail = AsyncMock()
+    db_fail.add = MagicMock()
     db_fail.get.return_value = proj
     db_fail.commit.side_effect = RuntimeError("db commit error")
     del_zip_fail = AsyncMock()
@@ -1286,6 +1287,7 @@ async def test_p2_8_permanent_delete_cleans_zip_after_commit_even_when_repo_type
 
     # 2. On commit success, delete_project_zip IS called even though source_type is "repository".
     db_ok = AsyncMock()
+    db_ok.add = MagicMock()
     db_ok.get.return_value = proj
     del_zip_ok = AsyncMock()
     monkeypatch.setattr(projects_ep, "delete_project_zip", del_zip_ok)

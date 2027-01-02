@@ -175,7 +175,22 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-v --tb=short"
+filterwarnings = [
+    # Third-party passlib imports stdlib crypt (deprecated in Python 3.12).
+    "ignore:'crypt' is deprecated and slated for removal in Python 3\\.13:DeprecationWarning:passlib\\.utils",
+    # SQLAlchemy SQLite inspector skips expression-based functional indexes (e.g. lower(username)).
+    "ignore:Skipped unsupported reflection of expression-based index:sqlalchemy.exc.SAWarning",
+    # Upstream litellm/pydantic serialization mismatch & deprecated instance field lookup on ModelResponse/Choices/Delta.
+    "ignore:(?s)Pydantic serializer warnings\\x3a.*PydanticSerializationUnexpectedValue:UserWarning:pydantic\\.main",
+    "ignore:Accessing the 'model_(computed_)?fields' attribute on the instance is deprecated:pydantic.warnings.PydanticDeprecatedSince211:litellm\\.litellm_core_utils\\.model_response_utils",
+    # Upstream litellm atexit async client cleanup coroutine.
+    "ignore:coroutine 'close_litellm_async_clients' was never awaited:RuntimeWarning",
+    # Upstream uvicorn importing websockets.legacy / WebSocketServerProtocol.
+    "ignore:websockets\\.legacy is deprecated:DeprecationWarning:websockets\\.legacy",
+    "ignore:websockets\\.server\\.WebSocketServerProtocol is deprecated:DeprecationWarning:uvicorn\\.protocols\\.websockets\\.websockets_impl",
+]
 
 [tool.coverage.run]
 source = ["app"]

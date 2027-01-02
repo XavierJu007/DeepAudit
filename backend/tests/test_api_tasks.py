@@ -295,6 +295,7 @@ class TestCancelTask:
         """Successfully cancel a pending task."""
         task = _make_task(status="pending")
         db = AsyncMock()
+        db.add = MagicMock()
         db.execute.return_value = _db_with_scalar_first(db, task)
 
         user = _make_user()
@@ -311,6 +312,7 @@ class TestCancelTask:
         """Successfully cancel a running task."""
         task = _make_task(status="running")
         db = AsyncMock()
+        db.add = MagicMock()
         db.execute.return_value = _db_with_scalar_first(db, task)
 
         user = _make_user()
@@ -568,6 +570,7 @@ class TestUpdateIssue:
         """Resolve an issue and set resolved_by/resolved_at."""
         issue = _make_issue(status="open")
         db = AsyncMock()
+        db.add = MagicMock()
 
         issue_result = MagicMock()
         issue_scalars = MagicMock()
@@ -617,6 +620,7 @@ class TestUpdateIssue:
         """Update issue status to false_positive (not resolved, so no resolved_by)."""
         issue = _make_issue(status="open")
         db = AsyncMock()
+        db.add = MagicMock()
 
         issue_result = MagicMock()
         issue_scalars = MagicMock()
