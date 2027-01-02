@@ -37,7 +37,7 @@ _S = {
         (
             "rust",
             "rust",
-            "function_item closure_expression;block;if_expression;;for_expression while_expression loop_expression;match_expression;match_arm;;;&& ||;impl_item trait_item;function_item;call_expression",
+            "function_item closure_expression;block;if_expression;;for_expression while_expression loop_expression;match_expression;match_arm;;;&& ||;impl_item trait_item;function_item function_signature_item;call_expression",
         ),
         (
             "php",
@@ -230,9 +230,11 @@ def _res_node(
     if nt in {"return_statement", "return"}:
         if lang == "ruby":
             for c in nc:
-                t = c.named_children[0] if c.type == "argument_list" and c.named_children else c
-                if t.type == "identifier":
-                    mgd.add(tf(t).strip())
+                for t in c.named_children if c.type == "argument_list" else (c,):
+                    if t.type == "identifier":
+                        mgd.add(tf(t).strip())
+                    elif t.type == "call":
+                        mids.add(int(t.id))
         elif nc and nc[0].type == ("identifier" if lang == "csharp" else "variable_name"):
             mgd.add(tf(nc[0]).strip())
         return
@@ -292,8 +294,12 @@ def _res_node(
             mn == "open"
             and rv.type in {"constant", "scope_resolution"}
             and (rn := _tail(rv, tf)) in {"File", "IO"}
+            and int(n.id) not in mids
             and not cb("block")
-            and (not p or p.type != "return")
+            and not (
+                (ar := cb("arguments"))
+                and any(c.type == "block_argument" for c in ar.named_children)
+            )
         ):
             lv = p.child_by_field_name("left") if p and p.type == "assignment" else None
             out.append(

@@ -337,6 +337,14 @@ class SafeRuby
     fh = File.open(path, "r")
     return fh
   end
+
+  def open_inline_return(path)
+    return File.open(path, "r")
+  end
+
+  def open_with_block_pass(path)
+    File.open(path, "r", &:read)
+  end
 end
 """
     state = _run("clean.rb", "ruby", code)
@@ -405,6 +413,19 @@ impl SplitGod {{
     assert gods[0]["domain_metrics"]["method_count"] >= _GOD_CLASS_METHOD_THRESHOLD
     params = _by_type(state, "long_parameter_list")
     assert params[0]["domain_metrics"]["param_count"] == _LONG_PARAM_THRESHOLD
+
+
+def test_rust_trait_god_type() -> None:
+    sigs = "\n".join(f"    fn m{i}(&self);" for i in range(_GOD_CLASS_METHOD_THRESHOLD))
+    state = _run("traits.rs", "rust", f"pub trait BigTrait {{\n{sigs}\n}}\n")
+    gods = _by_type(state, "god_class")
+    assert len(gods) == 1
+    assert gods[0]["symbol_name"] == "BigTrait"
+    assert gods[0]["domain_metrics"]["method_count"] == _GOD_CLASS_METHOD_THRESHOLD
+
+    sigs_14 = "\n".join(f"    fn m{i}(&self);" for i in range(_GOD_CLASS_METHOD_THRESHOLD - 1))
+    clean = _run("traits_ok.rs", "rust", f"pub trait SmallTrait {{\n{sigs_14}\n}}\n")
+    assert clean.findings == []
 
 
 def test_rust_negative_controls() -> None:
