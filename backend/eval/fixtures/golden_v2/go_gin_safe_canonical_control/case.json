@@ -1,0 +1,14 @@
+{
+  "case_id": "go_gin_safe_canonical_control",
+  "kind": "negative_control",
+  "language": "go",
+  "framework": "gin",
+  "category": "canonical_safe_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "GET /api/v1/exports/:name -> ExportHandler.DownloadExport",
+  "sink_hint": "none (filepath.Clean + separator prefix check + parameterized SQL + crypto/rand)",
+  "description": "Hardened Gin service enforcing canonical path containment via filepath.Clean and separator-bounded prefix checks, parameterized tenant-scoped SQL queries, constant-time bearer verification, and crypto/rand CSPRNG nonce generation."
+}

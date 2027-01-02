@@ -1,0 +1,21 @@
+{
+  "case_id": "go_echo_jwt_kid_traversal",
+  "kind": "true_positive",
+  "language": "go",
+  "framework": "echo",
+  "category": "path_traversal",
+  "expected_cwes": [
+    "CWE-22",
+    "CWE-347"
+  ],
+  "expected_rule_prefixes": [
+    "sem-jwt-",
+    "go-path-traversal-",
+    "go-jwt-"
+  ],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "GET /api/v1/documents/:id -> DocumentHandler.GetDocument",
+  "sink_hint": "internal/keystore/key_store.go:KeyStore.LoadKeyForToken -> os.ReadFile(filepath.Join(k.keyDir, kid))",
+  "description": "Echo HTTP handler authenticates requests via TokenService and jwt.Parse without algorithm allowlist (CWE-347), resolving the untrusted JWT kid header through KeyStore.LoadKeyForToken into filepath.Join and os.ReadFile path traversal (CWE-22)."
+}

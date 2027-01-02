@@ -1,0 +1,19 @@
+{
+  "case_id": "go_gin_goroutine_cmdi_chain",
+  "kind": "true_positive",
+  "language": "go",
+  "framework": "gin",
+  "category": "command_injection",
+  "expected_cwes": [
+    "CWE-78"
+  ],
+  "expected_rule_prefixes": [
+    "ast-go-cmdi-",
+    "go-cmdi-"
+  ],
+  "requires_call_chain": true,
+  "min_chain_hops": 3,
+  "entrypoint_hint": "POST /api/v1/diagnostics/probe -> DiagnosticHandler.TriggerProbe",
+  "sink_hint": "internal/runner/shell_runner.go:ShellRunner.invokeShell -> exec.Command(\"sh\", \"-c\", cmdLine)",
+  "description": "Gin HTTP handler reads user-supplied diagnostic host parameter, dispatches an asynchronous goroutine through DiagnosticService and ShellRunner, and reaches exec.Command(\"sh\", \"-c\", ...) causing OS command injection (CWE-78)."
+}
