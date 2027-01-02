@@ -166,7 +166,7 @@ class RemoteAuditSubmitRequest(BaseModel):
         metadata: dict[str, Any] = {
             "automatic_resume": config.automatic_resume,
             "auto_retry_backoff_seconds": config.auto_retry_backoff_seconds,
-            "audit_domain": config.audit_domain or "security",
+            "audit_domain": config.audit_domain,
         }
         if config.output_language is not None:
             metadata["output_language"] = config.output_language

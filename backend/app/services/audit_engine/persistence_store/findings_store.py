@@ -202,7 +202,7 @@ async def sync_pipeline_state(
                 if isinstance(cand.attack_preconditions, list)
                 else cand.attack_preconditions
             )
-            tier = cand.verification_tier or VerificationTier.UNVERIFIED
+            tier = cand.verification_tier
             if cand.critic_verdict == CriticVerdict.REJECTED_FP:
                 is_verified = False
                 confirmation_state: str | None = "rejected_fp" if gate_dict is not None else None
@@ -284,7 +284,7 @@ async def sync_pipeline_state(
             row.counter_evidence = _ps_attr('_clean_pg_value', _clean_pg_value)(list(cand.counter_evidence))
             row.attack_preconditions = _ps_attr('_clean_pg_value', _clean_pg_value)(preconditions) or None
             row.verification_tier = (
-                _ps_attr('_clamp', _clamp)(cand.verification_tier or VerificationTier.UNVERIFIED, 32)
+                _ps_attr('_clamp', _clamp)(cand.verification_tier, 32)
                 or VerificationTier.UNVERIFIED
             )
             row.is_verified = is_verified

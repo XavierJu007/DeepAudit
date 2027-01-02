@@ -527,7 +527,7 @@ def sanitize_agent_config(agent_config: dict[str, Any] | None) -> dict[str, Any]
 def _is_candidate_verified(cand: board_models.CandidateFinding) -> bool:
     if cand.critic_verdict == CriticVerdict.REJECTED_FP:
         return False
-    tier = cand.verification_tier or VerificationTier.UNVERIFIED
+    tier = cand.verification_tier
     v_status = cand.verification_status
     if tier == VerificationTier.UNREPRODUCIBLE or v_status in {
         "unreproducible",
@@ -763,7 +763,7 @@ def _should_auto_resume_partial(
     unfinished_slices = [
         s
         for s in pipeline_result.slices
-        if s.status in {"failed", "running", "pending"} and s.status != "skipped_scope"
+        if s.status in {"failed", "running", "pending"}
     ]
     unfinished_critics = [
         f

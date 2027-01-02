@@ -186,8 +186,6 @@ def _validate_task_role_models(value: dict[str, dict[str, Any]] | None) -> dict[
         role_key = str(role or '').strip()
         if role_key not in _at_attr('ROLE_MODEL_KEYS', ROLE_MODEL_KEYS):
             raise ValueError(f'不支持的角色模型路由键: {role_key}')
-        if raw_spec is None:
-            continue
         if not isinstance(raw_spec, dict):
             raise ValueError(f'角色 {role_key} 的模型配置必须是对象')
         entry: dict[str, Any] = {}
@@ -890,26 +888,26 @@ async def _stage_task_workspace(project: Project, task: AgentTask, current_user:
 
 
 def _serialize_finding(finding: AgentFinding, fp_annotation: dict[str, Any] | None=None, *, active_suppression_map: dict[str, dict[str, Any]] | None=None) -> AgentFindingResponse:
-    raw_steps = finding.poc_steps
+    raw_steps: Any = finding.poc_steps
     if isinstance(raw_steps, str):
         try:
             raw_steps = _at_attr('json', json).loads(raw_steps)
         except Exception:
             raw_steps = [raw_steps]
     steps = [str(s) for s in raw_steps] if isinstance(raw_steps, list) else None
-    raw_chain = finding.evidence_chain
+    raw_chain: Any = finding.evidence_chain
     if isinstance(raw_chain, str):
         try:
             raw_chain = _at_attr('json', json).loads(raw_chain)
         except Exception:
             raw_chain = None
-    raw_counter = finding.counter_evidence
+    raw_counter: Any = finding.counter_evidence
     if isinstance(raw_counter, str):
         try:
             raw_counter = _at_attr('json', json).loads(raw_counter)
         except Exception:
             raw_counter = None
-    raw_dataflow = finding.dataflow_path
+    raw_dataflow: Any = finding.dataflow_path
     if isinstance(raw_dataflow, str):
         try:
             raw_dataflow = _at_attr('json', json).loads(raw_dataflow)

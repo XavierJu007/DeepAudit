@@ -807,8 +807,6 @@ class AuditOrchestrator(
         while True:
             events = await self.on_steering_check(phase)
             for event in events or ():
-                if not isinstance(event, dict):
-                    continue
                 action = str(event.get("action") or "").strip().upper()
                 raw_payload = event.get("payload")
                 payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
