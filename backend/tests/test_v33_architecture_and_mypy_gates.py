@@ -38,12 +38,32 @@ _V33_W4_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
     (_AUDIT / "fullstack_analyzer.py", _AUDIT / "fullstack_pkg"),
 )
 
-_ALL_DECOMPOSITIONS = (*_V33_W3_DECOMPOSITIONS, *_V33_W4_DECOMPOSITIONS)
+_V33_W9_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
+    (_AUDIT / "live_authz" / "seed_extraction.py", _AUDIT / "live_authz" / "seed_pkg"),
+    (_SERVICES / "scanner.py", _SERVICES / "scanner_pkg"),
+    (_AUDIT / "recon_model.py", _AUDIT / "recon_pkg"),
+    (_AUDIT / "call_chain_bridges" / "node_php_bridges.py", _AUDIT / "call_chain_bridges" / "node_php_pkg"),
+    (_AUDIT / "sanitizer_bypass_prover.py", _AUDIT / "sanitizer_prover_pkg"),
+    (_AUDIT / "agents" / "stages" / "critic_stage.py", _AUDIT / "agents" / "stages" / "critic"),
+    (_SERVICES / "html_report" / "styles_and_scripts.py", _SERVICES / "html_report" / "assets_pkg"),
+    (_AUDIT / "agents" / "stages" / "phase0_recon.py", _AUDIT / "agents" / "stages" / "phase0"),
+    (_SERVICES / "llm" / "service.py", _SERVICES / "llm" / "service_pkg"),
+    (_AUDIT / "protocol_modeling.py", _AUDIT / "protocol_modeling_pkg"),
+    (_AUDIT / "call_chain" / "bridge_resolver.py", _AUDIT / "call_chain" / "bridge_resolver_pkg"),
+    (_SERVICES / "report_generator.py", _SERVICES / "report_generator_pkg"),
+)
+
+_ALL_DECOMPOSITIONS = (
+    *_V33_W3_DECOMPOSITIONS,
+    *_V33_W4_DECOMPOSITIONS,
+    *_V33_W9_DECOMPOSITIONS,
+)
 
 
 def test_v33_wave3_and_wave4_facades_and_subpackages_stay_within_loc_budgets() -> None:
     assert len(_V33_W3_DECOMPOSITIONS) == 10
     assert len(_V33_W4_DECOMPOSITIONS) == 10
+    assert len(_V33_W9_DECOMPOSITIONS) == 12
     for facade_path, subpkg_dir in _ALL_DECOMPOSITIONS:
         assert facade_path.is_file(), f"Missing facade: {facade_path}"
         assert subpkg_dir.is_dir(), f"Missing subpackage: {subpkg_dir}"
