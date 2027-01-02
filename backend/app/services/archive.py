@@ -80,6 +80,7 @@ def extract_zip(
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
+            max_ratio_bytes = max(entry.compress_size, 1) * settings.ZIP_MAX_COMPRESSION_RATIO
             written = 0
             with archive.open(entry) as source, target.open("xb") as output:
                 while chunk := source.read(64 * 1024):
@@ -92,6 +93,8 @@ def extract_zip(
                         or total > settings.ZIP_MAX_EXTRACTED_BYTES
                     ):
                         raise ArchiveError("ZIP extraction quota exceeded")
+                    if written > max_ratio_bytes:
+                        raise ArchiveError("ZIP compression ratio exceeds the quota")
                     output.write(chunk)
         for child in stage.iterdir():
             os.replace(child, root / child.name)

@@ -3,6 +3,7 @@ ZIP文件存储服务
 用于管理项目的ZIP文件持久化存储
 """
 
+import asyncio
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.core.config import settings
+from app.services.code_stats import _invalidate_cached_code_stats
 
 
 def get_zip_storage_path() -> Path:
@@ -78,19 +80,12 @@ def _atomic_file(path: Path, mode: str):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-async def save_project_zip(project_id: str, file_path: str, original_filename: str,
-                           owner_id: str | None = None) -> dict:
-    """
-    保存项目ZIP文件
-
-    Args:
-        project_id: 项目ID
-        file_path: 临时文件路径
-        original_filename: 原始文件名
-
-    Returns:
-        文件元数据
-    """
+def _save_project_zip_sync(
+    project_id: str,
+    file_path: str,
+    original_filename: str,
+    owner_id: str | None = None,
+) -> dict:
     target_path = get_project_zip_path(project_id)
     meta_path = get_project_zip_meta_path(project_id)
     if zip_id_aliases_existing_files(project_id):
@@ -113,9 +108,32 @@ async def save_project_zip(project_id: str, file_path: str, original_filename: s
     with _atomic_file(meta_path, "w") as f:
         json.dump(meta, f)
 
+    _invalidate_cached_code_stats(project_id)
     print(f"✓ ZIP文件已保存: {project_id} ({file_size / 1024 / 1024:.2f} MB)")
 
     return meta
+
+
+async def save_project_zip(
+    project_id: str,
+    file_path: str,
+    original_filename: str,
+    owner_id: str | None = None,
+) -> dict:
+    """
+    保存项目ZIP文件
+
+    Args:
+        project_id: 项目ID
+        file_path: 临时文件路径
+        original_filename: 原始文件名
+
+    Returns:
+        文件元数据
+    """
+    return await asyncio.to_thread(
+        _save_project_zip_sync, project_id, file_path, original_filename, owner_id
+    )
 
 
 async def load_project_zip(project_id: str, owner_id: str | None = None) -> str | None:
@@ -169,11 +187,13 @@ async def get_project_zip_meta(project_id: str, owner_id: str | None = None) -> 
 @contextmanager
 def stage_project_zip_deletions(project_ids: Iterable[str]):
     """Unlink attachments from their IDs under the DB row lock and restore on rollback."""
+    staged_project_ids: list[str] = []
     with ExitStack() as cleanup, ExitStack() as rollback:
         staging = None
         for project_id in project_ids:
             if not is_valid_project_id(project_id) or zip_id_aliases_existing_files(project_id):
                 continue
+            staged_project_ids.append(project_id)
             for path in (get_project_zip_meta_path(project_id), get_project_zip_path(project_id)):
                 if not path.is_symlink():
                     if not path.exists():
@@ -187,6 +207,8 @@ def stage_project_zip_deletions(project_ids: Iterable[str]):
                 rollback.callback(backup.replace, path)
         yield
         rollback.pop_all()
+    for project_id in staged_project_ids:
+        _invalidate_cached_code_stats(project_id)
 
 
 async def delete_project_zip(project_id: str) -> bool:
@@ -214,6 +236,7 @@ async def delete_project_zip(project_id: str) -> bool:
     if meta_path.is_symlink() or meta_path.exists():
         os.remove(meta_path)
 
+    _invalidate_cached_code_stats(project_id)
     return deleted
 
 

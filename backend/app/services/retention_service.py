@@ -1,6 +1,10 @@
 """Data retention preview and FK-safe execution service."""
 
+import asyncio
+import os
+import tempfile
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, delete, func, select
@@ -18,12 +22,16 @@ from app.models.agent_task import (
 )
 from app.models.audit import AuditIssue, AuditTask
 from app.models.audit_log import SecurityAuditLog
+from app.models.finding_review import FindingReview
 from app.models.project import Project, ProjectMember
 from app.models.task_control import TaskControlEvent
 from app.models.user import User
+from app.models.v31_intelligence import RepoIndexSnapshot
 from app.services.audit_engine.sandbox.analysis_cache import AnalysisCacheManager
 from app.services.audit_engine.semantic_cache import SemanticCache
 from app.services.audit_log_service import record_audit_event
+from app.services.code_stats import _invalidate_cached_code_stats
+from app.services.suppression_store import delete_project_suppressions
 from app.services.zip_storage import stage_project_zip_deletions
 
 TERMINAL_TASK_STATUSES = ("completed", "partial", "failed", "cancelled", "canceled")
@@ -73,6 +81,7 @@ def _audit_log_filter(now: datetime, audit_log_days: int):
 async def _delete_audit_tasks(db: AsyncSession, task_ids: list[str]) -> None:
     if not task_ids:
         return
+    await db.execute(delete(FindingReview).where(FindingReview.task_id.in_(task_ids)))
     await db.execute(delete(AuditIssue).where(AuditIssue.task_id.in_(task_ids)))
     await db.execute(delete(AuditTask).where(AuditTask.id.in_(task_ids)))
 
@@ -80,6 +89,7 @@ async def _delete_audit_tasks(db: AsyncSession, task_ids: list[str]) -> None:
 async def _delete_agent_tasks(db: AsyncSession, task_ids: list[str]) -> None:
     if not task_ids:
         return
+    await db.execute(delete(FindingReview).where(FindingReview.task_id.in_(task_ids)))
     for child_model in (
         AgentEvent,
         AgentFinding,
@@ -92,6 +102,71 @@ async def _delete_agent_tasks(db: AsyncSession, task_ids: list[str]) -> None:
     ):
         await db.execute(delete(child_model).where(child_model.task_id.in_(task_ids)))
     await db.execute(delete(AgentTask).where(AgentTask.id.in_(task_ids)))
+
+
+def _index_cache_dir() -> Path:
+    configured = os.environ.get("SHADOWLENS_INDEX_CACHE_DIR", "").strip()
+    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "shadowlens_index_cache"
+    return base.resolve(strict=False)
+
+
+def _unlink_index_db_if_confined(raw_path: str, cache_dir: Path) -> None:
+    candidate = Path(raw_path)
+    if candidate.is_symlink() or not candidate.is_file():
+        return
+    resolved = candidate.resolve(strict=False)
+    if not resolved.is_relative_to(cache_dir) or resolved.suffix not in {".sqlite", ".db"}:
+        return
+    for suffix in ("", "-wal", "-shm"):
+        target = Path(f"{resolved}{suffix}")
+        if not target.is_symlink() and target.is_file():
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _purge_caches_and_project_artifacts(
+    *,
+    project_ids: list[str],
+    index_db_paths: list[str],
+    semantic_max_age_days: int,
+) -> tuple[dict[str, int], dict[str, int]]:
+    analysis_mgr = AnalysisCacheManager()
+    semantic_cache = SemanticCache()
+
+    cache_deleted = 0
+    cache_freed = 0
+    semantic_deleted = 0
+    semantic_freed = 0
+
+    for project_id in project_ids:
+        _invalidate_cached_code_stats(project_id)
+        delete_project_suppressions(project_id)
+        proj_analysis = analysis_mgr.purge_project_cache(project_id)
+        cache_deleted += proj_analysis["deleted_entries"]
+        cache_freed += proj_analysis["freed_bytes"]
+        proj_semantic = semantic_cache.purge(project_key=project_id)
+        semantic_deleted += proj_semantic["deleted_entries"]
+        semantic_freed += proj_semantic["freed_bytes"]
+
+    if index_db_paths:
+        cache_dir = _index_cache_dir()
+        for raw_path in index_db_paths:
+            _unlink_index_db_if_confined(raw_path, cache_dir)
+
+    expired_analysis = analysis_mgr.purge_expired()
+    cache_deleted += expired_analysis["deleted_entries"]
+    cache_freed += expired_analysis["freed_bytes"]
+
+    expired_semantic = semantic_cache.purge(max_age_days=semantic_max_age_days)
+    semantic_deleted += expired_semantic["deleted_entries"]
+    semantic_freed += expired_semantic["freed_bytes"]
+
+    return (
+        {"deleted_entries": cache_deleted, "freed_bytes": cache_freed},
+        {"deleted_entries": semantic_deleted, "freed_bytes": semantic_freed},
+    )
 
 
 async def preview_retention(
@@ -188,6 +263,7 @@ async def execute_retention(
 
     # 3. Expired soft-deleted projects and any remaining dependent rows.
     project_ids: list[str] = []
+    index_db_paths: list[str] = []
     if recycle_bin_days is not None:
         project_ids = list(
             (
@@ -218,6 +294,38 @@ async def execute_retention(
             )
             await _delete_agent_tasks(db, remaining_agent_ids)
 
+            candidate_index_paths = list(
+                dict.fromkeys(
+                    p
+                    for p in (
+                        await db.scalars(
+                            select(RepoIndexSnapshot.index_db_path).where(
+                                RepoIndexSnapshot.project_id.in_(project_ids)
+                            )
+                        )
+                    ).all()
+                    if isinstance(p, str) and p.strip()
+                )
+            )
+            if candidate_index_paths:
+                still_used = set(
+                    (
+                        await db.scalars(
+                            select(RepoIndexSnapshot.index_db_path).where(
+                                RepoIndexSnapshot.index_db_path.in_(candidate_index_paths),
+                                RepoIndexSnapshot.project_id.notin_(project_ids),
+                            )
+                        )
+                    ).all()
+                )
+                index_db_paths = [p for p in candidate_index_paths if p not in still_used]
+
+            await db.execute(
+                delete(RepoIndexSnapshot).where(RepoIndexSnapshot.project_id.in_(project_ids))
+            )
+            await db.execute(
+                delete(FindingReview).where(FindingReview.project_id.in_(project_ids))
+            )
             await db.execute(delete(ProjectMember).where(ProjectMember.project_id.in_(project_ids)))
             await db.execute(delete(Project).where(Project.id.in_(project_ids)))
 
@@ -256,11 +364,15 @@ async def execute_retention(
     else:
         await db.commit()
 
-    cache_purge = AnalysisCacheManager().purge_expired()
     semantic_max_age_days = thresholds.get("task_days")
     if semantic_max_age_days is None:
         semantic_max_age_days = 90
-    semantic_purge = SemanticCache().purge(max_age_days=semantic_max_age_days)
+    cache_purge, semantic_purge = await asyncio.to_thread(
+        _purge_caches_and_project_artifacts,
+        project_ids=project_ids,
+        index_db_paths=index_db_paths,
+        semantic_max_age_days=semantic_max_age_days,
+    )
 
     return {
         "deleted": deleted,

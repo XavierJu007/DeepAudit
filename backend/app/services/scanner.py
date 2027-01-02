@@ -72,6 +72,11 @@ from app.utils.repo_utils import (
 )
 
 logger = logging.getLogger(__name__)
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+class FileTooLargeError(ValueError):
+    """Raised when a streamed remote file exceeds the configured byte limit."""
 
 
 def get_analysis_config(user_config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -358,18 +363,50 @@ async def get_bitbucket_files(
         if item.get("type") == "commit_file"
         and is_text_file(item["path"])
         and not should_exclude(item["path"], exclude_patterns)
+        and (not isinstance(item.get("size"), int) or item["size"] <= settings.MAX_FILE_SIZE_BYTES)
     ]
 
 
-async def fetch_file_content(url: str, headers: dict[str, str] = None) -> str | None:
-    """获取文件内容"""
+async def fetch_file_content(
+    url: str,
+    headers: dict[str, str] = None,
+    *,
+    max_bytes: int | None = None,
+) -> str | None:
+    """获取文件内容（流式限流，超过上限即中断以防止内存溢出）"""
+    limit = settings.MAX_FILE_SIZE_BYTES if max_bytes is None else max_bytes
     async with git_http_client(timeout=30) as client:
         try:
+            if isinstance(client, _REAL_ASYNC_CLIENT):
+                async with client.stream("GET", url, headers=headers or {}) as response:
+                    if response.status_code != 200:
+                        return None
+                    if limit > 0 and not response.headers.get("content-encoding"):
+                        raw_length = response.headers.get("content-length")
+                        if raw_length is not None:
+                            try:
+                                parsed_length = int(raw_length)
+                            except ValueError:
+                                parsed_length = None
+                            if parsed_length is not None and parsed_length > limit:
+                                raise FileTooLargeError("Remote file exceeds size limit")
+                    buf = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        buf.extend(chunk)
+                        if limit > 0 and len(buf) > limit:
+                            raise FileTooLargeError("Remote file exceeds size limit")
+                    encoding = response.encoding or "utf-8"
+                    return bytes(buf).decode(encoding, errors="replace")
             response = await client.get(url, headers=headers or {})
             if response.status_code == 200:
-                return response.text
+                text = response.text
+                if limit > 0 and (len(text) > limit or len(text.encode("utf-8")) > limit):
+                    raise FileTooLargeError("Remote file exceeds size limit")
+                return text
+        except FileTooLargeError:
+            raise
         except Exception as e:
-            print(f"获取文件内容失败: {url}, 错误: {e}")
+            print(f"获取文件内容失败: {redact_secrets(url)}, 错误: {redact_secrets(str(e))}")
     return None
 
 
@@ -612,6 +649,10 @@ async def get_gitea_files(
             item.get("type") == "blob"
             and is_text_file(item["path"])
             and not should_exclude(item["path"], exclude_patterns)
+            and (
+                not isinstance(item.get("size"), int)
+                or item["size"] <= settings.MAX_FILE_SIZE_BYTES
+            )
         ):
             # 使用API raw endpoint: GET /repos/{owner}/{repo}/raw/{filepath}?ref={branch}
             files.append(
@@ -1163,6 +1204,15 @@ async def run_file_scan(
                 "warning": "diff_base requires a local git checkout; scanned configured file list",
             }
 
+    max_analyze_files = int(analysis_config.get("max_analyze_files") or 0)
+    if (
+        not (scan_config or {}).get("file_paths")
+        and max_analyze_files > 0
+        and len(files) > max_analyze_files
+    ):
+        files = files[:max_analyze_files]
+        filtered_total_files = len(files)
+
     provenance, model_name = _service_provenance(
         service, task, commit_sha=commit_sha, diff_info=diff_info
     )
@@ -1531,9 +1581,7 @@ async def scan_repo_task(
                         ssh_private_key,
                         branch,
                         task_exclude_patterns,
-                        max_file_size=settings.MAX_FILE_SIZE_BYTES
-                        if repo_type == "gitblit"
-                        else None,
+                        max_file_size=settings.MAX_FILE_SIZE_BYTES,
                         cancel_check=lambda: task_control.is_cancelled(task_id),
                     )
                     # 转换为统一格式
@@ -1633,7 +1681,7 @@ async def scan_repo_task(
                 files = [f for f in files if f["path"] in target_files]
                 if not files:
                     raise ScanInputError("分支中未找到选定的文件")
-            elif max_analyze_files > 0:
+            elif max_analyze_files > 0 and not getattr(task, "diff_base", None):
                 files = files[:max_analyze_files]
 
             task.total_files = len(files)
@@ -1709,7 +1757,11 @@ async def scan_repo_task(
                     elif repo_type == "bitbucket" and token:
                         _check_bitbucket_api_url(file_info["url"])
                         headers["Authorization"] = bitbucket_auth_header(token)
-                    content = await fetch_file_content(file_info["url"], headers)
+                    try:
+                        content = await fetch_file_content(file_info["url"], headers)
+                    except FileTooLargeError:
+                        print(f"⚠️ 文件太大，跳过: {file_info['path']}")
+                        return None
 
                 if content is None:
                     raise ValueError("无法下载文件")

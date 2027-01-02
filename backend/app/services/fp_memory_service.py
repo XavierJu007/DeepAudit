@@ -77,8 +77,6 @@ async def annotate_findings_with_fp_memory(
         .where(
             FindingReview.project_id == project_id,
             FindingReview.finding_fingerprint.in_(unique_fps),
-            FindingReview.memory_enabled.is_(True),
-            FindingReview.to_status.in_(FP_MEMORY_STATUSES),
         )
         .order_by(FindingReview.created_at.desc(), FindingReview.id.desc())
     )
@@ -86,11 +84,17 @@ async def annotate_findings_with_fp_memory(
     if not reviews:
         return {}
 
-    now = datetime.now(UTC)
-    active_by_fp: dict[str, FindingReview] = {}
+    latest_by_fp: dict[str, FindingReview] = {}
     for review in reviews:
         fp = review.finding_fingerprint
-        if not fp or fp in active_by_fp:
+        if not fp or fp in latest_by_fp:
+            continue
+        latest_by_fp[fp] = review
+
+    now = datetime.now(UTC)
+    active_by_fp: dict[str, FindingReview] = {}
+    for fp, review in latest_by_fp.items():
+        if not review.memory_enabled or review.to_status not in FP_MEMORY_STATUSES:
             continue
         expires_at = _as_utc(review.memory_expires_at)
         if expires_at is not None and expires_at < now:

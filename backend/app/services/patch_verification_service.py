@@ -17,11 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import docker
 import docker.errors
 import requests.exceptions
 from docker.types import Ulimit
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.patch_verification import PatchVerificationRun, ProjectTestProfile
 from app.models.user import User
 from app.services.audit_engine.sandbox.analysis_cache import compute_source_tree_hash
@@ -150,18 +152,49 @@ _FORBIDDEN_SHELL_BASENAMES = frozenset(
         "dash",
         "ash",
         "ksh",
+        "csh",
+        "tcsh",
         "fish",
         "cmd",
         "cmd.exe",
         "powershell",
         "pwsh",
         "env",
+        "busybox",
+        "xargs",
+        "find",
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "perl",
+        "ruby",
     }
 )
 
-_FORBIDDEN_EVAL_FLAGS = frozenset({"-c", "/c", "-command", "-e", "--eval"})
-_FORBIDDEN_EVAL_PREFIXES = ("-command=", "--eval=")
+_FORBIDDEN_EVAL_FLAGS = frozenset({"-c", "/c", "-command", "-e", "--eval", "--print"})
+_FORBIDDEN_EVAL_PREFIXES = ("-c=", "/c=", "/c:", "-command=", "-e=", "--eval=", "--print=")
 _FORBIDDEN_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<")
+
+_PY_EXEC_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*)$")
+_NODE_EXEC_RE = re.compile(r"^(?:node|nodejs|deno|bun)$")
+_PY_SHORT_EVAL_RE = re.compile(r"^-[a-z]*c")
+_NODE_SHORT_EVAL_RE = re.compile(r"^-[a-z]*[ep]")
+
+_BUILTIN_ALLOWED_DOCKER_IMAGES: frozenset[str] = frozenset(
+    {
+        *(cfg["docker_image"] for cfg in BUILTIN_TEST_PRESETS.values()),
+        *(rt[0] for rt in _POC_RUNTIMES.values()),
+        "python:3.12-slim",
+    }
+)
+_ALLOWED_SANDBOX_IMAGE_RES = (
+    re.compile(r"^deepaudit/sandbox(?:-[a-z0-9-]+)?(?::[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"),
+    re.compile(
+        r"^ghcr\.io/lintsinghua/deepaudit-sandbox(?::[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"
+    ),
+    re.compile(r"^shadowlens/sandbox-builder(?::[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"),
+)
 
 _DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
@@ -203,8 +236,28 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def _is_allowed_docker_image(image: str) -> bool:
+    if image in _BUILTIN_ALLOWED_DOCKER_IMAGES:
+        return True
+    if any(pattern.fullmatch(image) for pattern in _ALLOWED_SANDBOX_IMAGE_RES):
+        return True
+    configured_sandbox = (getattr(settings, "SANDBOX_IMAGE", "") or "").strip()
+    if configured_sandbox and image == configured_sandbox:
+        return True
+    extra_raw = os.getenv("SHADOWLENS_PATCH_VERIFY_ALLOWED_IMAGES", "")
+    if extra_raw:
+        allowed_extra = {
+            item.strip()
+            for item in extra_raw.split(",")
+            if item.strip() and _DOCKER_IMAGE_RE.fullmatch(item.strip())
+        }
+        if image in allowed_extra:
+            return True
+    return False
+
+
 def validate_docker_image(image: str) -> str:
-    """Validate a Docker image reference without whitespace or control chars."""
+    """Validate a Docker image reference against syntax rules and the strict image allowlist."""
     if not isinstance(image, str):
         raise ValueError("Docker image must be a string")
     cleaned = image.strip()
@@ -212,6 +265,8 @@ def validate_docker_image(image: str) -> str:
         raise ValueError("Docker image contains invalid characters")
     if not _DOCKER_IMAGE_RE.fullmatch(cleaned):
         raise ValueError("Docker image format is invalid")
+    if not _is_allowed_docker_image(cleaned):
+        raise ValueError("Docker image is not in the allowed patch verification allowlist")
     return cleaned
 
 
@@ -223,6 +278,7 @@ def validate_command_argv(argv: Any) -> list[str]:
         raise ValueError(f"command_argv exceeds maximum length of {MAX_ARGV_LEN}")
 
     validated: list[str] = []
+    exec_basename = ""
     for index, token in enumerate(argv):
         if not isinstance(token, str) or not token:
             raise ValueError("command_argv entries must be non-empty strings")
@@ -237,12 +293,27 @@ def validate_command_argv(argv: Any) -> list[str]:
                     "command_argv executable must not start with '-' or contain spaces"
                 )
             basename = token.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
-            if not basename or basename in _FORBIDDEN_SHELL_BASENAMES:
+            normalized_base = basename[:-4] if basename.endswith(".exe") else basename
+            if (
+                not basename
+                or basename in _FORBIDDEN_SHELL_BASENAMES
+                or normalized_base in _FORBIDDEN_SHELL_BASENAMES
+            ):
                 raise ValueError("Shell wrapper executables are forbidden in command_argv")
+            exec_basename = normalized_base
 
         lowered = token.lower()
         if lowered in _FORBIDDEN_EVAL_FLAGS or lowered.startswith(_FORBIDDEN_EVAL_PREFIXES):
             raise ValueError("Inline evaluation flags are forbidden in command_argv")
+
+        if index > 0:
+            if _PY_EXEC_RE.fullmatch(exec_basename) and _PY_SHORT_EVAL_RE.match(lowered):
+                raise ValueError("Inline evaluation flags are forbidden in command_argv")
+            if _NODE_EXEC_RE.fullmatch(exec_basename) and (
+                _NODE_SHORT_EVAL_RE.match(lowered)
+                or (exec_basename == "deno" and lowered == "eval")
+            ):
+                raise ValueError("Inline evaluation flags are forbidden in command_argv")
 
         if any(bad in token for bad in _FORBIDDEN_SHELL_TOKENS):
             raise ValueError("Shell chaining or subshell tokens are forbidden in command_argv")
@@ -667,6 +738,7 @@ def _execute_in_temp_workspace(
             )
 
         assert docker_image is not None
+        docker_image = validate_docker_image(docker_image)
         copy_root = workspace_copy.resolve(strict=True)
         if working_subdir == ".":
             container_workdir = "/workspace"
@@ -700,8 +772,10 @@ def _execute_in_temp_workspace(
         client: Any = None
         container: Any = None
         container_name = f"shadowlens-patch-verify-{uuid.uuid4().hex[:16]}"
+        del network_disabled  # Networking is unconditionally disabled for verification containers.
         run_kwargs: dict[str, Any] = {
             "image": docker_image,
+            "entrypoint": [],
             "command": command_argv,
             "name": container_name,
             "detach": True,
@@ -710,6 +784,7 @@ def _execute_in_temp_workspace(
             "ipc_mode": "private",
             "privileged": False,
             "devices": [],
+            "network_mode": "none",
             "user": "65534:65534",
             "mem_limit": "1g",
             "memswap_limit": "1g",
@@ -732,13 +807,11 @@ def _execute_in_temp_workspace(
                 "shadowlens.project_id": project_id,
             },
         }
-        if network_disabled:
-            run_kwargs["network_mode"] = "none"
 
         try:
             try:
                 client = docker_client_factory()
-                container = client.containers.run(**run_kwargs)
+                container = _start_local_verification_container(client, run_kwargs)
             except (
                 docker.errors.ImageNotFound,
                 docker.errors.DockerException,
@@ -817,6 +890,25 @@ def _execute_in_temp_workspace(
                     pass
 
 
+def _start_local_verification_container(client: Any, run_kwargs: dict[str, Any]) -> Any:
+    """Verify the allowlisted image exists locally and start the container without auto-pull."""
+    image = run_kwargs["image"]
+    images_api = getattr(client, "images", None)
+    if images_api is not None and callable(getattr(images_api, "get", None)):
+        images_api.get(image)
+    if isinstance(client, docker.DockerClient):
+        container = client.containers.create(**run_kwargs)
+        try:
+            container.start()
+        except Exception:
+            _remove_verification_container(
+                container, str(run_kwargs.get("name") or ""), "patch verification"
+            )
+            raise
+        return container
+    return client.containers.run(**run_kwargs)
+
+
 def _remove_verification_container(container: Any, container_name: str, kind: str) -> None:
     try:
         try:
@@ -852,7 +944,8 @@ def _resolve_execution_spec(
             MIN_TIMEOUT_SECONDS,
             min(MAX_TIMEOUT_SECONDS, int(profile.timeout_seconds or DEFAULT_TIMEOUT_SECONDS)),
         )
-        network_disabled = bool(profile.network_disabled)
+        # Always enforce network_disabled=True regardless of persisted profile flags.
+        network_disabled = True
         if not raw_argv:
             return True, profile.name, None, None, subdir, timeout, network_disabled
         image = validate_docker_image(profile.docker_image)
@@ -1288,6 +1381,7 @@ def _run_isolated_container(
 ) -> tuple[str, int | None, int, str, str, str]:
     """Execute command_argv in a strictly isolated container with networking unconditionally off."""
     started = time.monotonic()
+    image = validate_docker_image(image)
     if workspace_mount_path not in {"/workspace", "/work"}:
         raise ValueError(f"Unsupported workspace_mount_path: {workspace_mount_path!r}")
     copy_root = workspace_copy.resolve(strict=True)
@@ -1353,6 +1447,7 @@ def _run_isolated_container(
     container_name = f"shadowlens-dual-proof-{uuid.uuid4().hex[:16]}"
     run_kwargs: dict[str, Any] = {
         "image": image,
+        "entrypoint": [],
         "command": command_argv,
         "name": container_name,
         "detach": True,
@@ -1382,7 +1477,7 @@ def _run_isolated_container(
     try:
         try:
             client = docker_client_factory()
-            container = client.containers.run(**run_kwargs)
+            container = _start_local_verification_container(client, run_kwargs)
         except (
             docker.errors.ImageNotFound,
             docker.errors.DockerException,
@@ -1558,7 +1653,10 @@ def run_dual_proof_verification(
             )
 
         before_combined = f"{b_stdout}\n{b_stderr}"
-        if b_exit != 0 and _VULN_CONFIRMED_MARKER not in before_combined:
+        before_reproduced = (_VULN_CONFIRMED_MARKER in before_combined) or (
+            b_exit == 0 and _BLOCKED_MARKER not in before_combined
+        )
+        if not before_reproduced:
             return DualProofResult(
                 outcome=OUTCOME_POC_NOT_REPRODUCED,
                 poc_before_outcome=OUTCOME_POC_NOT_REPRODUCED,

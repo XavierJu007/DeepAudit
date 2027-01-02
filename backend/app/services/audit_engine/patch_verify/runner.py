@@ -640,11 +640,34 @@ def _detect_loopback_port(script_body: str) -> int | None:
     return None
 
 
+_ENV_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_COMPOUND_RE = re.compile(r"(?:&&|\|\||[;|&<>()])")
+_LOOPBACK_BOOTSTRAP_FAILURE_MARKERS = (
+    "Loopback app exited early",
+    "Loopback app failed readiness check",
+)
+
+
+def _wrap_loopback_start_command(raw_command: str) -> str:
+    """Use exec for direct binary invocations; preserve shell syntax for env prefixes/compounds."""
+    stripped = str(raw_command or "").strip()
+    if not stripped:
+        return stripped
+    first_token = stripped.split(None, 1)[0]
+    if (
+        first_token in {"exec", "cd", "export", ".", "source"}
+        or _ENV_ASSIGN_TOKEN_RE.match(first_token)
+        or _SHELL_COMPOUND_RE.search(stripped)
+    ):
+        return stripped
+    return f"exec {stripped}"
+
+
 def _build_loopback_bootstrap_script(spec: Any, *, poc_exec_argv: Sequence[str]) -> str:
     """Build a POSIX sh wrapper that boots the detected app on loopback inside an isolated container."""
     port = int(spec.port)
     health_paths = tuple(getattr(spec, 'health_paths', None) or ('/openapi.json', '/health', '/'))
-    start_cmd = f'exec {spec.start_command}'
+    start_cmd = _wrap_loopback_start_command(spec.start_command)
     q_start = _pv_attr('shlex', shlex).quote(start_cmd)
     q_poc = ' '.join(_pv_attr('shlex', shlex).quote(tok) for tok in poc_exec_argv)
     lines = ['#!/bin/sh', 'export HOST=127.0.0.1', f'export PORT={port}', 'export PYTHONPATH=/workspace:/work', f"export PATH={_pv_attr('shlex', shlex).quote(_pv_attr('_RED_BLUE_PATH', _RED_BLUE_PATH))}", f'sh -c {q_start} >/tmp/sl_rb_app.log 2>&1 </dev/null &', 'APP_PID=$!', 'trap \'RC=$?; kill "$APP_PID" 2>/dev/null || true; wait "$APP_PID" 2>/dev/null || true; exit "$RC"\' EXIT INT TERM', 'READY=0', 'i=0', 'while [ "$i" -lt 20 ]; do', '  if ! kill -0 "$APP_PID" 2>/dev/null; then', '    echo "Loopback app exited early" >&2', '    tail -n 40 /tmp/sl_rb_app.log >&2 2>/dev/null || true', '    exit 125', '  fi']
@@ -827,6 +850,10 @@ def verify_finding_patch_script_red_blue(finding: Mapping[str, Any], project_roo
             if blue_status != 'ok':
                 msg = _pv_attr('redact_secrets', redact_secrets)(blue_stderr)[:320] or 'Blue phase execution error'
                 return (_pv_attr('PatchVerificationOutcome', PatchVerificationOutcome)(finding_id=finding_id, patch_status=_pv_attr('PATCH_INCONCLUSIVE', PATCH_INCONCLUSIVE), before_exploit_succeeded=True, after_exploit_blocked=None, duration_ms=int((_pv_attr('time', time).monotonic() - started) * 1000), summary_excerpt=msg, language=language, applied_diff_sha256=applied_diff_sha256, repaired=was_repaired), msg)
+            if blue_exit == 125 and any(marker in blue_stderr for marker in _LOOPBACK_BOOTSTRAP_FAILURE_MARKERS):
+                excerpt = _pv_attr('redact_secrets', redact_secrets)((blue_stderr or blue_stdout).strip())[:220]
+                msg = f'Patched loopback app failed to start during Blue phase: {excerpt}'
+                return (_pv_attr('PatchVerificationOutcome', PatchVerificationOutcome)(finding_id=finding_id, patch_status=_pv_attr('PATCH_FAILED', PATCH_FAILED), before_exploit_succeeded=True, after_exploit_blocked=None, tests_passed=False, duration_ms=int((_pv_attr('time', time).monotonic() - started) * 1000), summary_excerpt=f'{msg}{repair_suffix}'[:320], language=language, applied_diff_sha256=applied_diff_sha256, repaired=was_repaired), blue_combined)
             explicit_mitigated = 'VULN_MITIGATED' in blue_combined
             marker_cleared = red_had_confirmed and 'VULN_CONFIRMED' not in blue_combined
             if blue_exit != 0 or explicit_mitigated or marker_cleared:

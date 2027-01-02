@@ -9,9 +9,15 @@ import re
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from app.services.audit_engine.audit_domain import normalize_issue_domain
 from app.utils.redaction import redact_secrets
@@ -27,7 +33,7 @@ _SIMPLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SLUG_STRIP_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 _LOCKS_GUARD = threading.Lock()
-_PROJECT_LOCKS: dict[str, threading.Lock] = {}
+_PROJECT_LOCKS: dict[str, list[Any]] = {}
 
 
 def _get_suppression_dir() -> Path:
@@ -41,7 +47,7 @@ def _safe_project_slug(project_id: str) -> str:
     cleaned = project_id.strip()
     if not cleaned:
         raise ValueError("project_id is required")
-    if _SIMPLE_ID_RE.fullmatch(cleaned):
+    if _SIMPLE_ID_RE.fullmatch(cleaned) and cleaned == cleaned.lower():
         return cleaned
     slug = _SLUG_STRIP_RE.sub("_", cleaned).strip("_-")[:64] or "project"
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
@@ -57,14 +63,37 @@ def _store_path(project_id: str) -> Path:
     return target
 
 
-def _project_lock(path: Path) -> threading.Lock:
-    key = str(path)
+@contextmanager
+def _project_lock(path: Path, *, shared: bool = False):
+    key = str(path).casefold()
     with _LOCKS_GUARD:
-        lock = _PROJECT_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _PROJECT_LOCKS[key] = lock
-        return lock
+        entry = _PROJECT_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _PROJECT_LOCKS[key] = entry
+        entry[1] += 1
+        tlock: threading.Lock = entry[0]
+    try:
+        with tlock:
+            lock_path = path.with_suffix(".lock")
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            lock_fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+    finally:
+        with _LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0 and _PROJECT_LOCKS.get(key) is entry:
+                del _PROJECT_LOCKS[key]
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -155,8 +184,15 @@ def list_suppressions(
 ) -> list[dict[str, Any]]:
     """List suppression rules for a project, optionally excluding expired ones."""
     path = _store_path(project_id)
-    with _project_lock(path):
-        records = _load_records_unlocked(path)
+    clean_project_id = project_id.strip()
+    if not path.parent.is_dir():
+        return []
+    with _project_lock(path, shared=True):
+        records = [
+            r
+            for r in _load_records_unlocked(path)
+            if r.get("project_id") == clean_project_id
+        ]
     if active_only:
         records = [r for r in records if is_suppression_active(r, now=now)]
     records.sort(key=lambda r: (str(r.get("updated_at") or ""), str(r.get("id") or "")), reverse=True)
@@ -194,9 +230,17 @@ def upsert_suppression(
     now_iso = _format_utc(_utc_now())
 
     path = _store_path(project_id)
+    clean_project_id = project_id.strip()
     with _project_lock(path):
         records = _load_records_unlocked(path)
-        existing = next((r for r in records if r.get("fingerprint") == fp), None)
+        existing = next(
+            (
+                r
+                for r in records
+                if r.get("project_id") == clean_project_id and r.get("fingerprint") == fp
+            ),
+            None,
+        )
         if existing is not None:
             existing["status"] = norm_status
             existing["reason"] = clean_reason
@@ -215,7 +259,7 @@ def upsert_suppression(
         else:
             saved = {
                 "id": str(uuid.uuid4()),
-                "project_id": project_id.strip(),
+                "project_id": clean_project_id,
                 "fingerprint": fp,
                 "status": norm_status,
                 "reason": clean_reason,
@@ -239,13 +283,43 @@ def delete_suppression(project_id: str, rule_id: str) -> bool:
     if not target_id:
         return False
     path = _store_path(project_id)
+    clean_project_id = project_id.strip()
+    if not path.parent.is_dir():
+        return False
     with _project_lock(path):
         records = _load_records_unlocked(path)
-        remaining = [r for r in records if r.get("id") != target_id]
+        remaining = [
+            r
+            for r in records
+            if not (r.get("id") == target_id and r.get("project_id") == clean_project_id)
+        ]
         if len(remaining) == len(records):
             return False
         _write_records_atomic_unlocked(path, remaining)
     return True
+
+
+def delete_project_suppressions(project_id: str) -> bool:
+    """Remove all suppression rules and the JSON store file for a purged project."""
+    try:
+        path = _store_path(project_id)
+    except ValueError:
+        return False
+    if not path.parent.is_dir():
+        return False
+    clean_project_id = project_id.strip()
+    with _project_lock(path):
+        if not path.exists() and not path.is_symlink():
+            return False
+        if path.is_symlink():
+            return False
+        records = _load_records_unlocked(path)
+        remaining = [r for r in records if r.get("project_id") != clean_project_id]
+        if remaining:
+            _write_records_atomic_unlocked(path, remaining)
+            return len(remaining) < len(records)
+        path.unlink(missing_ok=True)
+        return True
 
 
 def get_active_suppression_map(
