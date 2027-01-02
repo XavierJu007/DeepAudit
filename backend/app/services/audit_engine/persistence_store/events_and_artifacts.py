@@ -77,8 +77,8 @@ from .helpers import (
 
 async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> None:
     # Both callers hold the task row lock through the journal and node updates.
-    agent_id = _ps_attr('_clamp', _clamp)(record["agent_id"], 50)
-    kind = _ps_attr('_clamp', _clamp)(record.get("checkpoint_type", "auto"), 30)
+    agent_id = _ps_attr("_clamp", _clamp)(record["agent_id"], 50)
+    kind = _ps_attr("_clamp", _clamp)(record.get("checkpoint_type", "auto"), 30)
     live_scope: tuple[Any, ...] = (
         AgentCheckpoint.task_id == task.id,
         AgentCheckpoint.agent_id == agent_id,
@@ -128,7 +128,7 @@ async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> No
             state = _compact_agent_checkpoint(state)
             await db.execute(delete(AgentCheckpoint).where(*live_scope))
     elif kind == "review":
-        review_name = _ps_attr('_clamp', _clamp)(record.get("checkpoint_name"), 255)
+        review_name = _ps_attr("_clamp", _clamp)(record.get("checkpoint_name"), 255)
         live_id = await db.scalar(
             select(AgentCheckpoint.id)
             .where(
@@ -143,15 +143,17 @@ async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> No
         )
     values = {
         "iteration": record.get("iteration", 0),
-        "status": _ps_attr('_clamp', _clamp)(record["status"], 30),
+        "status": _ps_attr("_clamp", _clamp)(record["status"], 30),
         "total_tokens": record.get("total_tokens", 0),
         "tool_calls": record.get("tool_calls", 0),
         "findings_count": record.get("findings_count", 0),
         "checkpoint_type": kind,
-        "checkpoint_name": _ps_attr('_clamp', _clamp)(record.get("checkpoint_name"), 255),
-        "state_data": json.dumps(_ps_attr('_clean_pg_value', _clean_pg_value)(state), ensure_ascii=False, allow_nan=False),
-        "checkpoint_metadata": _ps_attr('_clean_pg_value', _clean_pg_value)(metadata),
-        "created_at": _ps_attr('datetime', datetime).now(UTC),
+        "checkpoint_name": _ps_attr("_clamp", _clamp)(record.get("checkpoint_name"), 255),
+        "state_data": json.dumps(
+            _ps_attr("_clean_pg_value", _clean_pg_value)(state), ensure_ascii=False, allow_nan=False
+        ),
+        "checkpoint_metadata": _ps_attr("_clean_pg_value", _clean_pg_value)(metadata),
+        "created_at": _ps_attr("datetime", datetime).now(UTC),
     }
     if live_id is not None:
         await db.execute(
@@ -162,9 +164,9 @@ async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> No
             AgentCheckpoint(
                 task_id=task.id,
                 agent_id=agent_id,
-                agent_name=_ps_attr('_clamp', _clamp)(record["agent_name"], 255),
-                agent_type=_ps_attr('_clamp', _clamp)(record["agent_type"], 50),
-                parent_agent_id=_ps_attr('_clamp', _clamp)(record.get("parent_agent_id"), 50),
+                agent_name=_ps_attr("_clamp", _clamp)(record["agent_name"], 255),
+                agent_type=_ps_attr("_clamp", _clamp)(record["agent_type"], 50),
+                parent_agent_id=_ps_attr("_clamp", _clamp)(record.get("parent_agent_id"), 50),
                 **values,
             )
         )
@@ -189,28 +191,28 @@ async def _add_checkpoint(db: AsyncSession, task: AgentTask, record: dict) -> No
 def _write_slice(
     db: AsyncSession, task_id: str, s: board_models.AuditSlice, row: AuditSlice | None
 ) -> AuditSlice:
-    slice_key = _ps_attr('_clamp', _clamp)(s.slice_id, 255) or s.slice_id[:255]
+    slice_key = _ps_attr("_clamp", _clamp)(s.slice_id, 255) or s.slice_id[:255]
     if row is None:
         row = AuditSlice(
             id=str(uuid4()),
             task_id=task_id,
             slice_key=slice_key,
-            slice_type=_ps_attr('_clamp', _clamp)(s.slice_type, 32) or "module",
-            title=_ps_attr('_clamp', _clamp)(s.title, 500) or slice_key,
+            slice_type=_ps_attr("_clamp", _clamp)(s.slice_type, 32) or "module",
+            title=_ps_attr("_clamp", _clamp)(s.title, 500) or slice_key,
         )
         db.add(row)
-    row.slice_type = _ps_attr('_clamp', _clamp)(s.slice_type, 32) or "module"
-    row.title = _ps_attr('_clamp', _clamp)(s.title, 500) or slice_key
-    row.priority = _ps_attr('_clamp', _clamp)(s.priority, 2) or "P1"
-    row.target_files = _ps_attr('_clean_pg_value', _clean_pg_value)(list(s.target_files))
-    row.entry_points = _ps_attr('_clean_pg_value', _clean_pg_value)(list(s.entry_points))
-    row.signal_ids = _ps_attr('_clean_pg_value', _clean_pg_value)(list(s.signal_ids))
-    row.status = _ps_attr('_clamp', _clamp)(s.status, 32) or "pending"
-    row.assigned_agent_id = _ps_attr('_clamp', _clamp)(s.assigned_agent_id, 64)
+    row.slice_type = _ps_attr("_clamp", _clamp)(s.slice_type, 32) or "module"
+    row.title = _ps_attr("_clamp", _clamp)(s.title, 500) or slice_key
+    row.priority = _ps_attr("_clamp", _clamp)(s.priority, 2) or "P1"
+    row.target_files = _ps_attr("_clean_pg_value", _clean_pg_value)(list(s.target_files))
+    row.entry_points = _ps_attr("_clean_pg_value", _clean_pg_value)(list(s.entry_points))
+    row.signal_ids = _ps_attr("_clean_pg_value", _clean_pg_value)(list(s.signal_ids))
+    row.status = _ps_attr("_clamp", _clamp)(s.status, 32) or "pending"
+    row.assigned_agent_id = _ps_attr("_clamp", _clamp)(s.assigned_agent_id, 64)
     row.findings_count = int(s.findings_count or 0)
     row.duration_ms = int(s.duration_ms or 0)
     if s.status == "completed" and row.completed_at is None:
-        row.completed_at = _ps_attr('datetime', datetime).now(UTC)
+        row.completed_at = _ps_attr("datetime", datetime).now(UTC)
     return row
 
 
@@ -222,14 +224,14 @@ def _write_node(
     slice_id: str | None,
 ) -> None:
     if row is None:
-        row = AgentTreeNode(task_id=task_id, agent_id=_ps_attr('_clamp', _clamp)(node.agent_id, 50))
+        row = AgentTreeNode(task_id=task_id, agent_id=_ps_attr("_clamp", _clamp)(node.agent_id, 50))
         db.add(row)
-    row.agent_name = _ps_attr('_clamp', _clamp)(node.name, 255)
-    row.agent_type = row.role = _ps_attr('_clamp', _clamp)(node.role, 50)
-    row.parent_agent_id = _ps_attr('_clamp', _clamp)(node.parent_agent_id, 50)
+    row.agent_name = _ps_attr("_clamp", _clamp)(node.name, 255)
+    row.agent_type = row.role = _ps_attr("_clamp", _clamp)(node.role, 50)
+    row.parent_agent_id = _ps_attr("_clamp", _clamp)(node.parent_agent_id, 50)
     row.depth, row.slice_id = node.depth, slice_id
-    row.status = _ps_attr('_clamp', _clamp)(node.status, 30)
-    row.result_summary = _ps_attr('_clean_pg_value', _clean_pg_value)(node.result_summary)
+    row.status = _ps_attr("_clamp", _clamp)(node.status, 30)
+    row.result_summary = _ps_attr("_clean_pg_value", _clean_pg_value)(node.result_summary)
     row.findings_count, row.iterations = node.findings_count, node.iterations
     row.tool_calls, row.tokens_used, row.duration_ms = (
         node.tool_calls,
@@ -239,7 +241,7 @@ def _write_node(
     state = node.checkpoint_state
     if node.status == "completed" and node.agent_id != "orchestrator":
         state = _compact_agent_checkpoint(state)
-    row.checkpoint_state = _ps_attr('_clean_pg_value', _clean_pg_value)(state)
+    row.checkpoint_state = _ps_attr("_clean_pg_value", _clean_pg_value)(state)
 
 
 def _checkpoint_node(record: dict) -> AgentTreeNodeRecord:
@@ -272,24 +274,24 @@ async def persist_runtime_event(
     """Persist durable runtime events to agent_events (skipping high-volume token deltas)."""
     if event.event_type in _LIVE_ONLY_EVENTS:
         return
-    frame = _ps_attr('runtime_event_to_sse_dict', runtime_event_to_sse_dict)(event)
+    frame = _ps_attr("runtime_event_to_sse_dict", runtime_event_to_sse_dict)(event)
     try:
         async with session_factory() as db:
             values = {
                 "id": str(uuid4()),
                 "task_id": event.task_id,
-                "event_type": _ps_attr('_clamp', _clamp)(frame["event_type"], 50) or "info",
-                "phase": _ps_attr('_clamp', _clamp)(frame["phase"], 50),
-                "message": _ps_attr('_clean_pg_value', _clean_pg_value)(frame["message"]),
-                "agent_id": _ps_attr('_clamp', _clamp)(frame["agent_id"], 64),
-                "payload": _ps_attr('_clean_pg_value', _clean_pg_value)(frame["payload"]),
-                "tool_name": _ps_attr('_clamp', _clamp)(frame["tool_name"], 100),
-                "tool_input": _ps_attr('_clean_pg_value', _clean_pg_value)(frame["tool_input"]),
-                "tool_output": _ps_attr('_clean_pg_value', _clean_pg_value)(frame["tool_output"]),
+                "event_type": _ps_attr("_clamp", _clamp)(frame["event_type"], 50) or "info",
+                "phase": _ps_attr("_clamp", _clamp)(frame["phase"], 50),
+                "message": _ps_attr("_clean_pg_value", _clean_pg_value)(frame["message"]),
+                "agent_id": _ps_attr("_clamp", _clamp)(frame["agent_id"], 64),
+                "payload": _ps_attr("_clean_pg_value", _clean_pg_value)(frame["payload"]),
+                "tool_name": _ps_attr("_clamp", _clamp)(frame["tool_name"], 100),
+                "tool_input": _ps_attr("_clean_pg_value", _clean_pg_value)(frame["tool_input"]),
+                "tool_output": _ps_attr("_clean_pg_value", _clean_pg_value)(frame["tool_output"]),
                 "tool_duration_ms": frame["tool_duration_ms"],
-                "finding_id": _ps_attr('_clamp', _clamp)(frame["finding_id"], 36),
+                "finding_id": _ps_attr("_clamp", _clamp)(frame["finding_id"], 36),
                 "tokens_used": int(frame["tokens_used"] or 0),
-                "event_metadata": _ps_attr('_clean_pg_value', _clean_pg_value)(
+                "event_metadata": _ps_attr("_clean_pg_value", _clean_pg_value)(
                     {"agent_role": event.agent_role, **(frame["payload"] or {})}
                 ),
                 "sequence": event.sequence,
@@ -311,7 +313,7 @@ async def persist_runtime_event(
                 owned = (
                     select(*columns)
                     .select_from(AgentTask)
-                    .where(*_ps_attr('_run_match', _run_match)(event.task_id, run_id, statuses))
+                    .where(*_ps_attr("_run_match", _run_match)(event.task_id, run_id, statuses))
                     .with_for_update(read=True)
                 )
                 written = await db.scalar(
@@ -341,10 +343,12 @@ async def _sync_notes(
         if not keys:
             continue
         changed_keys = (
-            {_ps_attr('_clamp', _clamp)(str(key), 500) or fallback for key in keys} if delta is not None else None
+            {_ps_attr("_clamp", _clamp)(str(key), 500) or fallback for key in keys}
+            if delta is not None
+            else None
         )
         for key, payload in records.items():
-            note_key = _ps_attr('_clamp', _clamp)(str(key), 500) or fallback
+            note_key = _ps_attr("_clamp", _clamp)(str(key), 500) or fallback
             if changed_keys is not None and note_key not in changed_keys:
                 continue
             author = payload.get("author_agent_id") if isinstance(payload, dict) else None
@@ -364,7 +368,7 @@ async def _sync_notes(
         filters.append(AuditBlackboardNote.note_type == "custom_rule")
         for idx, note in enumerate(notes.get("custom_rules") or []):
             payload = note.get("payload", note) if isinstance(note, dict) else {"value": note}
-            key = _ps_attr('_clamp', _clamp)(str(payload.get("rule_name") or f"rule-{idx}"), 500)
+            key = _ps_attr("_clamp", _clamp)(str(payload.get("rule_name") or f"rule-{idx}"), 500)
             values.append(
                 (
                     "custom_rule",
@@ -390,11 +394,14 @@ async def _sync_notes(
             row = rows.popleft()
         else:
             row = AuditBlackboardNote(
-                task_id=task_id, note_type=kind, note_key=key, created_at=_ps_attr('datetime', datetime).now(UTC)
+                task_id=task_id,
+                note_type=kind,
+                note_key=key,
+                created_at=_ps_attr("datetime", datetime).now(UTC),
             )
             db.add(row)
-        row.payload = _ps_attr('_clean_pg_value', _clean_pg_value)(payload)
-        row.author_agent_id = _ps_attr('_clamp', _clamp)(author, 64)
+        row.payload = _ps_attr("_clean_pg_value", _clean_pg_value)(payload)
+        row.author_agent_id = _ps_attr("_clamp", _clamp)(author, 64)
     for rows in existing.values():
         for obsolete in rows:
             await db.delete(obsolete)
@@ -462,13 +469,13 @@ def _log_inline(value: Any) -> str:
     if value is None or value == "":
         return "—"
     text = " ".join(str(value).splitlines())
-    fence = _ps_attr('_backticks', _backticks)(text, 1)
+    fence = _ps_attr("_backticks", _backticks)(text, 1)
     pad = " " if text.startswith("`") or text.endswith("`") else ""
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def _markdown_log_event(event: dict[str, Any]) -> str:
-    agent = _ps_attr('_log_inline', _log_inline)(event["agent_name"] or event["agent_id"])
+    agent = _ps_attr("_log_inline", _log_inline)(event["agent_name"] or event["agent_id"])
     if event["agent_id"] and event["agent_name"] and event["agent_name"] != event["agent_id"]:
         agent += f" ({_ps_attr('_log_inline', _log_inline)(event['agent_id'])})"
     lines = [
@@ -493,7 +500,7 @@ def _markdown_log_event(event: dict[str, Any]) -> str:
         if value is not None:
             is_text = isinstance(value, str)
             content = value if is_text else json.dumps(value, ensure_ascii=False, indent=2)
-            fence = _ps_attr('_backticks', _backticks)(content, 3)
+            fence = _ps_attr("_backticks", _backticks)(content, 3)
             lines.extend(
                 ["", f"**{label}**", "", fence + ("text" if is_text else "json"), content, fence]
             )
@@ -506,9 +513,9 @@ async def stream_activity_log(
     format: Literal["json", "markdown"],
     agent_id: str | None,
 ) -> AsyncIterator[str]:
-    query = _ps_attr('_activity_log_query', _activity_log_query)(task.id, agent_id).execution_options(
-        yield_per=_ps_attr('_EVENT_EXPORT_BATCH_SIZE', _EVENT_EXPORT_BATCH_SIZE)
-    )
+    query = _ps_attr("_activity_log_query", _activity_log_query)(
+        task.id, agent_id
+    ).execution_options(yield_per=_ps_attr("_EVENT_EXPORT_BATCH_SIZE", _EVENT_EXPORT_BATCH_SIZE))
     rows = (await db.stream(query)).mappings()
     try:
         row = await anext(rows, None)
@@ -516,7 +523,7 @@ async def stream_activity_log(
             {
                 "task_id": task.id,
                 "task_status": task.status,
-                "exported_at": _ps_attr('datetime', datetime).now(UTC).isoformat(),
+                "exported_at": _ps_attr("datetime", datetime).now(UTC).isoformat(),
                 "filter_agent_id": agent_id,
                 "total_events": row["total_events"] if row else 0,
             }
@@ -546,7 +553,7 @@ async def stream_activity_log(
                 yield separator + json.dumps(event, ensure_ascii=False)
                 separator = ",\n"
             else:
-                yield _ps_attr('_markdown_log_event', _markdown_log_event)(event)
+                yield _ps_attr("_markdown_log_event", _markdown_log_event)(event)
             row = await anext(rows, None)
         if format == "json":
             yield "\n]}\n"
@@ -589,16 +596,21 @@ def _redact_report_text(value: Any) -> str | None:
 def _redact_evidence_step(step: Any) -> Any:
     if not isinstance(step, dict):
         return redact_secrets(step) if isinstance(step, str) else redact_log_value(step)
-    cleaned: dict[str, Any] = {}
+    # Keep multiline formatting on explanation/code_snippet (which may contain valid JSON),
+    # while redacting all other fields and credential keys through redact_log_value.
+    non_text = {k: v for k, v in step.items() if k not in {"explanation", "code_snippet"}}
+    cleaned_rest = redact_log_value(non_text)
+    cleaned: dict[Any, Any] = {}
     for key, val in step.items():
         if key in {"explanation", "code_snippet"}:
             cleaned[key] = None if val is None else redact_secrets(str(val))
-        elif isinstance(val, str):
-            cleaned[key] = redact_secrets(val)
-        elif isinstance(val, (dict, list)):
-            cleaned[key] = redact_log_value(val)
         else:
-            cleaned[key] = val
+            redacted_key = redact_secrets(key) if isinstance(key, str) else key
+            cleaned[redacted_key] = (
+                cleaned_rest[redacted_key]
+                if isinstance(cleaned_rest, dict) and redacted_key in cleaned_rest
+                else redact_log_value(val)
+            )
     return cleaned
 
 
@@ -624,7 +636,9 @@ def build_json_report(
     task: AgentTask, project_name: str, findings: list[AgentFinding]
 ) -> dict[str, Any]:
     """Build structured JSON audit report covering both v2 evidence chains and legacy v1 rows."""
-    active, suppressed, rejected, by_domain = _ps_attr('_partition_report_findings', _partition_report_findings)(task, findings)
+    active, suppressed, rejected, by_domain = _ps_attr(
+        "_partition_report_findings", _partition_report_findings
+    )(task, findings)
     duration = (
         int((task.completed_at - task.started_at).total_seconds())
         if task.completed_at and task.started_at
@@ -636,15 +650,27 @@ def build_json_report(
 
     raw_plan = getattr(task, "audit_plan", None)
     plan = raw_plan if isinstance(raw_plan, dict) else {}
-    audit_domain = _ps_attr('normalize_audit_domain', normalize_audit_domain)(plan.get("audit_domain"))
-    domain_hotspots = _ps_attr('extract_domain_hotspots', extract_domain_hotspots)(task)
-    verification_breakdown = _ps_attr('compute_verification_breakdown', compute_verification_breakdown)(active)
+    audit_domain = _ps_attr("normalize_audit_domain", normalize_audit_domain)(
+        plan.get("audit_domain")
+    )
+    raw_domain_hotspots = _ps_attr("extract_domain_hotspots", extract_domain_hotspots)(task)
+    domain_hotspots = (
+        redact_log_value(raw_domain_hotspots) if isinstance(raw_domain_hotspots, dict) else {}
+    )
+    verification_breakdown = _ps_attr(
+        "compute_verification_breakdown", compute_verification_breakdown
+    )(active)
     raw_agent_cfg = getattr(task, "agent_config", None)
     safe_live_cfg = (
         sanitize_live_verification_for_response(raw_agent_cfg.get("live_verification"))
         if isinstance(raw_agent_cfg, dict) and raw_agent_cfg.get("live_verification") is not None
         else None
     )
+    if isinstance(safe_live_cfg, dict) and isinstance(safe_live_cfg.get("staging_url"), str):
+        safe_live_cfg = {
+            **safe_live_cfg,
+            "staging_url": redact_secrets(safe_live_cfg["staging_url"]),
+        }
 
     def _finding_blind_repro(f: AgentFinding) -> dict[str, Any] | None:
         meta: dict[str, Any] = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
@@ -681,7 +707,7 @@ def build_json_report(
             "suppressed_count": len(suppressed),
             "active_findings_count": len(active),
             "by_domain": by_domain,
-            "generated_at": _ps_attr('datetime', datetime).now(UTC).isoformat(),
+            "generated_at": _ps_attr("datetime", datetime).now(UTC).isoformat(),
             "task_status": task.status,
             "duration_seconds": duration,
             **({"live_verification": safe_live_cfg} if safe_live_cfg is not None else {}),
@@ -726,7 +752,7 @@ def build_json_report(
                 "vulnerability_type": f.vulnerability_type,
                 "cwe_id": f.cwe_id,
                 "description": _redact_report_text(f.description),
-                "file_path": f.file_path,
+                "file_path": _redact_report_text(f.file_path),
                 "line_start": f.line_start,
                 "line_end": f.line_end,
                 "code_snippet": _redact_report_text(f.code_snippet),
@@ -743,7 +769,7 @@ def build_json_report(
                 "attack_preconditions": _redact_attack_preconditions(f.attack_preconditions),
                 "suggestion": _redact_report_text(f.suggestion),
                 "fix_code": _redact_report_text(f.fix_code),
-                "issue_domain": _ps_attr('normalize_issue_domain', normalize_issue_domain)(
+                "issue_domain": _ps_attr("normalize_issue_domain", normalize_issue_domain)(
                     (f.finding_metadata or {}).get("issue_domain")
                     if isinstance(f.finding_metadata, dict)
                     else None
@@ -770,9 +796,11 @@ def build_markdown_report(
         if task.target_files
         else t("全仓深扫", "Full Repository Scan")
     )
-    active, suppressed, rejected, by_domain = _ps_attr('_partition_report_findings', _partition_report_findings)(task, findings)
+    active, suppressed, rejected, by_domain = _ps_attr(
+        "_partition_report_findings", _partition_report_findings
+    )(task, findings)
     rejected_count = len(rejected)
-    vb = _ps_attr('compute_verification_breakdown', compute_verification_breakdown)(active)
+    vb = _ps_attr("compute_verification_breakdown", compute_verification_breakdown)(active)
     review = t(
         "（已验证 `{verified}`，Critic 拦截误报 `{rejected}`）",
         " (Verified `{verified}`, Rejected by Critic as false positives `{rejected}`)",
@@ -783,7 +811,9 @@ def build_markdown_report(
     )
     raw_plan = getattr(task, "audit_plan", None)
     plan = raw_plan if isinstance(raw_plan, dict) else {}
-    audit_domain = _ps_attr('normalize_audit_domain', normalize_audit_domain)(plan.get("audit_domain"))
+    audit_domain = _ps_attr("normalize_audit_domain", normalize_audit_domain)(
+        plan.get("audit_domain")
+    )
     zh_title, en_title = _DOMAIN_REPORT_TITLES.get(audit_domain, _DOMAIN_REPORT_TITLES["security"])
     safe_project_name = redact_secrets(str(project_name))
     lines = [
@@ -848,15 +878,16 @@ def build_markdown_report(
         return "\n".join(lines) + "\n"
 
     for idx, f in enumerate(active, start=1):
-        if f.file_path and f.line_start:
+        safe_file_path = _redact_report_text(f.file_path)
+        if safe_file_path and f.line_start:
             span = (
                 f"{f.line_start}-{f.line_end}"
                 if f.line_end and f.line_end != f.line_start
                 else f"{f.line_start}"
             )
-            loc = f"{f.file_path}:{span}"
+            loc = f"{safe_file_path}:{span}"
         else:
-            loc = f.file_path or "N/A"
+            loc = safe_file_path or "N/A"
         f_title = _redact_report_text(localized_finding_attr(f, "title", locale) or f.title) or ""
         f_description = _redact_report_text(localized_finding_attr(f, "description", locale))
         f_reasoning = _redact_report_text(localized_finding_attr(f, "critic_reasoning", locale))
@@ -874,7 +905,9 @@ def build_markdown_report(
             ]
         )
         f_meta: dict[str, Any] = f.finding_metadata if isinstance(f.finding_metadata, dict) else {}
-        f_domain = _ps_attr('normalize_issue_domain', normalize_issue_domain)(f_meta.get("issue_domain"))
+        f_domain = _ps_attr("normalize_issue_domain", normalize_issue_domain)(
+            f_meta.get("issue_domain")
+        )
         if f_domain != "security":
             lines.insert(-1, f"- **{t('问题维度', 'Issue Domain')}**: `{f_domain}`")
             f_metrics = f_meta.get("domain_metrics")
@@ -945,7 +978,7 @@ def build_markdown_report(
                     continue
                 step_num = step.get("step", "")
                 role = step.get("role", "propagator")
-                spath = step.get("file_path", "")
+                spath = _redact_report_text(step.get("file_path")) or ""
                 sline = step.get("line_start", "")
                 raw_sym = step.get("symbol")
                 sym = f" `{redact_secrets(str(raw_sym))}`" if raw_sym else ""

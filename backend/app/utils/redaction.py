@@ -16,7 +16,7 @@ _PRIVATE_KEY = re.compile(
     re.S,
 )
 _URL_CREDENTIAL = re.compile(
-    r"(\b[a-z][a-z0-9+.-]*://)"
+    r"(\b[a-z][a-z0-9+.-]{0,31}://)"
     r"(?:(?:gh[pousr]_|github_pat_|glpat-)[^/\s@?#\\]*|"
     r"(?:x-access-token|oauth2)(?::[^/\s@?#\\]*)?|"
     r"[^/\s@?#\\:]+:[^/\s@?#\\]*)@",
@@ -81,11 +81,16 @@ def _redact_cookie_header_match(match: re.Match[str]) -> str:
 def redact_secrets(text: str, *secrets: str | None) -> str:
     for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
         text = text.replace(secret, _REDACTED)
-    text = _PRIVATE_KEY.sub(_REDACTED, text)
-    text = _URL_CREDENTIAL.sub(r"\1[REDACTED]@", text)
-    text = _AUTH_HEADER.sub(r"\1[REDACTED]", text)
-    text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[REDACTED]", text)
-    text = _COOKIE_HEADER.sub(_redact_cookie_header_match, text)
+    if "-----BEGIN " in text:
+        text = _PRIVATE_KEY.sub(_REDACTED, text)
+    if "://" in text and "@" in text:
+        text = _URL_CREDENTIAL.sub(r"\1[REDACTED]@", text)
+    if ":" in text:
+        text = _AUTH_HEADER.sub(r"\1[REDACTED]", text)
+        text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[REDACTED]", text)
+        text = _COOKIE_HEADER.sub(_redact_cookie_header_match, text)
+    elif "=" in text:
+        text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[REDACTED]", text)
     return _CREDENTIAL_TOKEN.sub(_REDACTED, text)
 
 
@@ -111,6 +116,10 @@ def redact_log_value(value: Any) -> Any:
         if len(value) == 2 and isinstance(value[0], str) and _CREDENTIAL_KEY.search(value[0]):
             return [redact_secrets(value[0]), _REDACTED]
         return [redact_log_value(item) for item in value]
+    if isinstance(value, tuple):
+        if len(value) == 2 and isinstance(value[0], str) and _CREDENTIAL_KEY.search(value[0]):
+            return (redact_secrets(value[0]), _REDACTED)
+        return tuple(redact_log_value(item) for item in value)
     if isinstance(value, str):
         # Older tools stored their JSON arguments/results as strings.
         if value.lstrip().startswith(("{", "[")):
@@ -119,8 +128,8 @@ def redact_log_value(value: Any) -> Any:
             except ValueError:
                 pass
             else:
-                clean = redact_log_value(parsed)
-                if clean != parsed:
+                if isinstance(parsed, (dict, list)):
+                    clean = redact_log_value(parsed)
                     return json.dumps(clean, ensure_ascii=False)
         return redact_secrets(value)
     return value

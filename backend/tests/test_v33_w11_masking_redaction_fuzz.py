@@ -255,6 +255,35 @@ _ADVERSARIAL_REDOS_CORPUS: tuple[str, ...] = (
     "a*$a*!",
     "([a-z])+a+!",
     "(a)+b*!",
+    # (?x) verbose whitespace & '#' comment bypasses
+    "(?x)(a+) +!",
+    "(?x)#[\n(a+ ) + !#]",
+    "(?x)a* a* a* a* a* a* a*!",
+    "(?ix:(a+) +!)",
+    "(?x-i:(a+) +!)",
+    # (?#...) comments hiding '[' or quantifiers
+    "((?#[)a+)+!",
+    "(a+)(?#comment)+!",
+    "a(?#c)*a(?#c)*!",
+    r"((?#\))a+)+!",
+    "((?#[)(a?a?)+(?#]))!",
+    # Nullable / grouped atoms between unbounded quantifiers
+    "a*b?a*b?a*b?a*b?a*b?a*b?a*!",
+    "a*(?:)a*(?:)a*(?:)a*(?:)a*(?:)a*(?:)a*!",
+    "(?:a+)(?:a+)(?:a+)(?:a+)(?:a+)(?:a+)(?:a+)!",
+    "a*b{0,2}a*!",
+    "a*(?:b|)a*!",
+    "(?:a+b?)(?:c?a+)!",
+    "a*(?=b)a*!",
+    "a*(?i)a*!",
+    "(?:a+|b)(?:c|a+)!",
+    # Cox optional / alternation exponential chains
+    "a?" * 24 + "a" * 24,
+    "a{0,1}" * 24 + "a" * 24,
+    "(a|a)" * 23 + "!",
+    "(a|a|a)" * 10 + "!",
+    "a{0,2}" * 10 + "a" * 10 + "!",
+    "(?:a|)" * 20 + "!",
 )
 
 
@@ -371,11 +400,17 @@ class TestAdversarialReDoSGuards:
             (r"(?:foo|bar)?-\d{4}", "id=-1234", True),
             (r"(?:https?://)?[a-z0-9.-]+\.internal", "url=https://vault.internal/v1", True),
             (r"[A-Z]+_[0-9]+", "tag=SEC_42", True),
-            (r"([a-z]{1}[0-9]{1})+", "pair=a1b2c3", False),
-            (r"([a-z]{1,1}[0-9]{1,1})+", "pair=x9y8", False),
+            (r"([a-z]{1}[0-9]{1})+", "pair=a1b2c3", True),
+            (r"([a-z]{1,1}[0-9]{1,1})+", "pair=x9y8", True),
             (r"a{²}", "lit=a{²}", True),
             (r"\b(?:execute|raw)\s*\(", "db.execute(q)", True),
             (r"SELECT.*FROM.*WHERE", "SELECT id FROM users WHERE id=1", True),
+            (r"(?#valid comment)EMP-\d{6}", "owner=EMP-123456", True),
+            (r"(?i:foo|bar)-\d{4}", "id=FOO-9999", True),
+            (r"(?-x:EMP-\d{6})", "owner=EMP-123456", True),
+            (r"(?P<x>EMP-\d{6})", "owner=EMP-123456", True),
+            (r"[(?x)]-\d{4}", "lit=x-1234", True),
+            (r"TOK-[A-Za-z0-9]{8,32}-[A-Za-z0-9]{8,32}", "TOK-abcdefgh-12345678", True),
         ],
     )
     def test_safe_patterns_accepted_and_fast(
@@ -439,6 +474,9 @@ class TestMaskingPolicyAndVariantSweeperInvariants:
             "ftp://localhost/v1",
             "https://api.openai.com/v1",
             "javascript://localhost/%0aalert(1)",
+            "http://[::1",
+            "http://[invalid",
+            "https://[::1]:badport/v1",
             "",
         ]
         trusted_urls = [
@@ -751,6 +789,95 @@ class TestStreamRestorerAndMaskingEngineFuzz:
         empty_restorer = StreamRestorer(MaskingScope())
         assert empty_restorer.feed("plain {{unchanged}} 🚀") == "plain {{unchanged}} 🚀"
         assert empty_restorer.flush() == ""
+
+    def test_stream_restorer_long_shapes_unclosed_braces_and_overlap_regressions(self) -> None:
+        rng = random.Random(SEED + 35)
+
+        # 1. Shape stand-ins > 96 chars (127-char JWT, 108-char Anthropic, 164-char OpenAI)
+        long_jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3RVc2VyIn0." + _rand_str(rng, _URLSAFE, 38)
+        )
+        assert len(long_jwt) >= 127
+        long_anthropic = f"sk-ant-api03-{_rand_str(rng, _ALNUM, 95)}"
+        assert len(long_anthropic) == 108
+        long_openai = f"sk-proj-{_rand_str(rng, _ALNUM, 156)}"
+        assert len(long_openai) == 164
+
+        shape_policy = MaskingPolicy(shape=True)
+        long_scope = MaskingScope()
+        long_original = f"中文 jwt={long_jwt} 🚀 ant={long_anthropic} 🔑 openai={long_openai} end"
+        long_masked, long_hits = mask_text(long_original, shape_policy, long_scope)
+        assert len(long_hits) == 3
+        for raw_secret in (long_jwt, long_anthropic, long_openai):
+            assert raw_secret not in long_masked
+        raw_bytes = long_masked.encode("utf-8")
+        for sz in (1, 3, 7, 16, 64, 96, 128):
+            rebuilt = _stream_restore_utf8_bytes(long_scope, _utf8_byte_split(raw_bytes, sz))
+            assert rebuilt == long_original, f"long shape byte_chunk={sz} failed"
+        for _ in range(5):
+            rebuilt = _stream_restore_utf8_bytes(
+                long_scope, _random_byte_splits(rng, raw_bytes, max_chunk=31)
+            )
+            assert rebuilt == long_original
+
+        # 2. Unclosed '{{' 65..96+ chars before split '{' | '{KIND_...}}'
+        brace_scope = MaskingScope()
+        raw_sk = f"sk-proj-{_rand_str(rng, _ALNUM, 24)}"
+        masked_sk, _ = mask_text(raw_sk, MaskingPolicy(shape=False), brace_scope)
+        assert masked_sk.startswith("{{")
+        for pad_len in (55, 64, 75, 96, 120):
+            prefix = "{{not_a_placeholder_" + "x" * pad_len + " "
+            masked_doc = prefix + masked_sk + " tail"
+            expected_doc = prefix + raw_sk + " tail"
+            # Split right after the placeholder's first '{'
+            split_at = len(prefix) + 1
+            restorer = StreamRestorer(brace_scope)
+            out = (
+                restorer.feed(masked_doc[:split_at])
+                + restorer.feed(masked_doc[split_at:])
+                + restorer.flush()
+            )
+            assert out == expected_doc, f"unclosed '{{{{' pad_len={pad_len} split failed"
+            # 1-char streaming
+            restorer_1 = StreamRestorer(brace_scope)
+            out_1 = "".join(restorer_1.feed(ch) for ch in masked_doc) + restorer_1.flush()
+            assert out_1 == expected_doc
+
+        # 3. shape_hold_index must never slice inside a completed shape stand-in ending before len(data)
+        overlap_scope = MaskingScope()
+        stand_a = "15047D7BPA83"
+        stand_b = "3U9C834JXWPD"
+        raw_a = "sk-proj-AlphaSecret01"
+        raw_b = "sk-proj-BravoSecret02"
+        overlap_scope._record("OPENAI_KEY", raw_a, stand_a, is_shape=True)
+        overlap_scope._record("OPENAI_KEY", raw_b, stand_b, is_shape=True)
+
+        # Chunk ends right after A + 'U', where '3U' is a prefix of B starting inside A
+        data_au = f"prefix {stand_a}U"
+        assert overlap_scope.shape_hold_index(data_au) == len(data_au)
+        full_masked_au = f"prefix {stand_a}U9C834JXWPD suffix {stand_b}!"
+        expected_au = f"prefix {raw_a}U9C834JXWPD suffix {raw_b}!"
+        for split_idx in range(len(full_masked_au) + 1):
+            restorer = StreamRestorer(overlap_scope)
+            rebuilt = (
+                restorer.feed(full_masked_au[:split_idx])
+                + restorer.feed(full_masked_au[split_idx:])
+                + restorer.flush()
+            )
+            assert rebuilt == expected_au, f"overlap split_idx={split_idx} corrupted restoration"
+
+        # Adjacent A immediately followed by B (starts with A's last char '3')
+        adj_masked = f"pre {stand_a}{stand_b} post"
+        adj_expected = f"pre {raw_a}{raw_b} post"
+        for split_idx in range(len(adj_masked) + 1):
+            restorer = StreamRestorer(overlap_scope)
+            rebuilt = (
+                restorer.feed(adj_masked[:split_idx])
+                + restorer.feed(adj_masked[split_idx:])
+                + restorer.flush()
+            )
+            assert rebuilt == adj_expected, f"adjacent split_idx={split_idx} failed"
 
     def test_masking_scope_lru_known_threshold_and_json_roundtrip_fuzz(self) -> None:
         rng = random.Random(SEED + 40)
@@ -1071,9 +1198,29 @@ class TestRedactionFuzzInvariants:
             ):
                 assert needle not in dumped_clean
 
-            # Strict idempotency on structured dicts/lists/text values
-            struct_without_json_str = {k: v for k, v in cleaned.items() if k != "json_string_arg"}
-            assert redact_log_value(struct_without_json_str) == struct_without_json_str
+            # Strict idempotency on full structured value INCLUDING json_string_arg
+            assert redact_log_value(cleaned) == cleaned
+
+        # Tuple recursion & credential pair handling in redact_log_value
+        assert redact_log_value(("api_key", "secret123")) == ("api_key", "[REDACTED]")
+        assert redact_log_value(("Authorization", "Bearer tok_abc123")) == (
+            "Authorization",
+            "[REDACTED]",
+        )
+        tuple_out = redact_log_value(("safe", "sk-proj-TestTupleSecret123456", {"password": "pw"}))
+        assert isinstance(tuple_out, tuple)
+        assert tuple_out == ("safe", "[REDACTED]", {"password": "[REDACTED]"})
+
+        # JSON string idempotency & duplicate-key smuggling safety in redact_log_value
+        s1 = redact_log_value('{"password": "secret123"}')
+        assert s1 == '{"password": "[REDACTED]"}'
+        s2 = redact_log_value(s1)
+        assert s2 == s1
+        assert json.loads(s2) == {"password": "[REDACTED]"}
+        dup_out = redact_log_value('{"password": "leaked_first", "password": "[REDACTED]"}')
+        assert "leaked_first" not in dup_out
+        assert json.loads(dup_out) == {"password": "[REDACTED]"}
+        assert redact_log_value("[1, 2, 3]") == "[1, 2, 3]"
 
         # Negative controls: Set-Cookie attributes & URL parser-differential PoCs preserved
         sc = redact_secrets(
@@ -1089,8 +1236,12 @@ class TestRedactionFuzzInvariants:
         ):
             assert redact_secrets(poc) == poc
 
-        # Bounded runtime (< 50ms) on large non-URL-dash adversarial redaction payloads
+        # Bounded runtime (< 50ms) on large adversarial redaction payloads including O(n^2) URL probes
         large_redaction_inputs = [
+            "a-" * 16_000,
+            "a." * 16_000,
+            "a+" * 16_000,
+            "a-" * 16_000 + " https://example.com/@",
             "-----BEGIN RSA PRIVATE KEY-----\n" * 400,
             "Cookie: " + "a=1; " * 3000,
             'password="' + "x" * 30_000,
@@ -1117,7 +1268,7 @@ def _build_fuzz_task(
     if include_live_cfg:
         agent_cfg["live_verification"] = {
             "mode": "external_staging",
-            "staging_url": "https://staging.example.internal",
+            "staging_url": f"https://svc:{sec['url_pass']}@staging.example.internal?token={sec['github_classic']}",
             "allow_private_staging": False,
             "staging_credentials": {"Authorization": f"Bearer {sec['bearer']}"},
             "staging_credentials_encrypted": f"enc_{sec['api_key']}",
@@ -1134,7 +1285,18 @@ def _build_fuzz_task(
         engine_mode=rng.choice(["standard", "deep_joern"]),
         audit_profile="deep",
         audit_plan={"audit_domain": audit_domain},
-        repo_stats={},
+        repo_stats={
+            "quality_hotspots": {
+                "top_file": f"src/{sec['github_classic']}/hot.py",
+                "api_key": sec["api_key"],
+                "count": 3,
+            },
+            "performance_hotspots": {
+                "note": f"slow query using {sec['openai']}",
+                "password": sec["password"],
+                "total_tokens": 77,
+            },
+        },
         attack_surface_summary={},
         agent_config=agent_cfg,
         target_files=None,
@@ -1196,7 +1358,7 @@ def _build_fuzz_finding(
         cwe_id="CWE-798",
         title=f"Secret leak #{idx}: {sec['openai']} & {sec['aws']}",
         description=f"Exposed {sec['anthropic']}, {sec['url_cred']}, and {sec['slack_hook']}",
-        file_path=f"src/module_{idx}/config.py",
+        file_path=f"src/module_{idx}/{sec['github_classic']}/config.py",
         line_start=10 + idx,
         line_end=14 + idx,
         code_snippet=multiline_snippet,
@@ -1211,11 +1373,12 @@ def _build_fuzz_finding(
             {
                 "step": 1,
                 "role": "source",
-                "file_path": f"src/module_{idx}/env.py",
+                "file_path": f"src/module_{idx}/{sec['openai']}/env.py",
                 "line_start": 10 + idx,
                 "symbol": f"load_key({sec['aws']})",
                 "explanation": f"Loaded {sec['gitlab']} from config",
                 "code_snippet": f'TOKEN = "{sec["github_classic"]}"\nWEBHOOK = "{sec["wecom_hook"]}"',
+                "api_key": f"ev_step_plain_key_{sec['api_key']}",
                 "extra": {"secret": sec["password"]},
             },
             f"Raw string hop containing {sec['google']} and {sec['discord_hook']}",
@@ -1298,11 +1461,14 @@ class TestReportAndActivityLogRedactionFuzz:
             assert len(json_rep["findings"]) == num_active
             assert json_rep["summary"]["findings_rejected_fp"] == 1
 
-            # Verify live_verification credentials stripped when present
+            # Verify live_verification credentials stripped and staging_url redacted when present
             if trial % 2 == 0:
                 lv = json_rep["report_metadata"]["live_verification"]
                 assert lv["has_staging_credentials"] is True
                 assert lv["has_role_credentials"] is True
+                assert sec["url_pass"] not in lv["staging_url"]
+                assert sec["github_classic"] not in lv["staging_url"]
+                assert "[REDACTED]" in lv["staging_url"]
                 for forbidden_key in (
                     "staging_credentials",
                     "staging_credentials_encrypted",
@@ -1310,6 +1476,12 @@ class TestReportAndActivityLogRedactionFuzz:
                     "role_credentials_encrypted",
                 ):
                     assert forbidden_key not in lv
+
+            # Verify domain_hotspots redacted while preserving counters
+            assert json_rep["summary"]["quality_hotspots"]["count"] == 3
+            assert json_rep["summary"]["quality_hotspots"]["api_key"] == "[REDACTED]"
+            assert json_rep["summary"]["performance_hotspots"]["total_tokens"] == 77
+            assert json_rep["summary"]["performance_hotspots"]["password"] == "[REDACTED]"
 
             dumped_json = json.dumps(json_rep, ensure_ascii=False)
             # Re-parse round-trip check
@@ -1349,6 +1521,9 @@ class TestReportAndActivityLogRedactionFuzz:
                 assert "\n" in f0["code_snippet"]
                 assert "[REDACTED]" in f0["title"]
                 assert "[REDACTED]" in f0["fix_code"]
+                assert "[REDACTED]" in f0["file_path"]
+                assert f0["evidence_chain"][0]["api_key"] == "[REDACTED]"
+                assert "\n" in f0["evidence_chain"][0]["code_snippet"]
 
             for locale in ("en", "zh"):
                 md_rep = build_markdown_report(task, project_name, findings, locale=locale)

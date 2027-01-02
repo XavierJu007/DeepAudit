@@ -64,6 +64,7 @@ _SHAPE_PREFIXES = (
 _KNOWN_REGEX_THRESHOLD = 512
 _MAX_PLACEHOLDER_HOLD = 64
 _STREAM_MAX_HOLD = 96
+_STREAM_MAX_SHAPE_HOLD = 4096
 
 
 def _match_shape_prefix(raw: str) -> str:
@@ -315,30 +316,38 @@ class MaskingScope:
             return raw_json
         return json.dumps(restored, ensure_ascii=False)
 
-    def shape_hold_index(self, data: str, max_hold: int) -> int:
+    def shape_hold_index(self, data: str, max_hold: int | None = None) -> int:
         """Return earliest start index of a trailing suffix that may begin an active shape token."""
         with self._lock:
             if not self._shapes:
                 return len(data)
-            complete_start = min(
-                (len(data) - len(stand_in) for stand_in in self._shapes if data.endswith(stand_in)),
-                default=len(data),
+            cap = (
+                min(max(_STREAM_MAX_HOLD, self._max_shape_len), _STREAM_MAX_SHAPE_HOLD)
+                if max_hold is None
+                else max_hold
             )
-            limit = min(len(data), max_hold, max(self._max_shape_len - 1, 0))
+            limit = min(len(data), cap, max(self._max_shape_len - 1, 0))
             if limit <= 0:
                 return len(data)
-            start_min = len(data) - limit
-            best = len(data)
+            n = len(data)
+            start_min = n - limit
+            best = n
+            completed_spans: list[tuple[int, int]] | None = None
             for stand_in in self._shapes:
                 max_k = min(len(stand_in) - 1, limit)
                 for k in range(max_k, 0, -1):
-                    idx = len(data) - k
-                    # Never slice through a completed active shape token ending at len(data).
-                    if idx >= best or idx > complete_start:
+                    idx = n - k
+                    if idx >= best or idx < start_min:
                         continue
-                    if idx >= start_min and data.endswith(stand_in[:k]):
-                        best = idx
-                        break
+                    if not data.endswith(stand_in[:k]):
+                        continue
+                    if completed_spans is None:
+                        completed_spans = [m.span() for m in self._get_restore_re().finditer(data)]
+                    # Never slice inside an already-complete placeholder or shape stand-in.
+                    if any(s < idx < e for s, e in completed_spans):
+                        continue
+                    best = idx
+                    break
             return best
 
 
@@ -357,15 +366,14 @@ class StreamRestorer:
         data = self._buf + chunk
         cut = len(data)
 
-        search_start = max(0, len(data) - _STREAM_MAX_HOLD)
+        search_start = max(0, len(data) - _MAX_PLACEHOLDER_HOLD)
         open_idx = data.rfind("{{", search_start)
         if open_idx != -1 and "}}" not in data[open_idx + 2 :]:
-            if len(data) - open_idx <= _MAX_PLACEHOLDER_HOLD:
-                cut = min(cut, open_idx)
+            cut = min(cut, open_idx)
         elif data.endswith("{"):
             cut = min(cut, len(data) - 1)
 
-        shape_cut = self._scope.shape_hold_index(data, _STREAM_MAX_HOLD)
+        shape_cut = self._scope.shape_hold_index(data)
         if shape_cut < cut:
             cut = shape_cut
 
