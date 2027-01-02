@@ -35,6 +35,7 @@ from ..tools.submissions import (
     VerificationRecord,
     VerifierSubmission,
     authored_custom_signal_ids,
+    merge_preserved_verification_artifact,
 )
 
 _PYTEST_RAN = re.compile(r"\b[1-9]\d* (?:passed|failed)\b")
@@ -688,10 +689,13 @@ class _AssignedSubmission(SubmitArtifactTool):
                             else self.evidence.provenance_summary(self.ctx.sandbox)
                         )
                     )
-                    payload.verification_artifact = build_verification_artifact(
+                    built_artifact = build_verification_artifact(
                         preview,
                         not_executed=not_executed,
                         sandbox_provenance=provenance,
+                    )
+                    payload.verification_artifact = merge_preserved_verification_artifact(
+                        existing.verification_artifact, built_artifact
                     )
             result = await super().execute(args)
             if not result.is_error:

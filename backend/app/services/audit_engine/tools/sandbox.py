@@ -323,6 +323,18 @@ class SandboxHttpTool(AuditTool[SandboxHttpArgs]):
         nonce = generate_fence_nonce()
         if isinstance(parsed, dict):
             response: dict[str, Any] = dict(parsed)
+            headers = response.get("headers")
+            if isinstance(headers, dict) and headers:
+                response["headers"] = {
+                    str(k): (
+                        wrap_untrusted_code(
+                            v, label=f"sandbox_http_header:{k}", nonce=nonce
+                        )
+                        if isinstance(v, str) and v.strip()
+                        else v
+                    )
+                    for k, v in headers.items()
+                }
             body = response.get("body")
             if isinstance(body, str) and body.strip():
                 response["body"] = wrap_untrusted_code(body, label="sandbox_http_body", nonce=nonce)

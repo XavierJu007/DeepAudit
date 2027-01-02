@@ -393,6 +393,55 @@ def _remainder_is_comment_or_blank(rest: str, suffix: str) -> bool:
     return False
 
 
+def _opens_unclosed_block_comment(
+    text: str,
+    *,
+    is_python: bool,
+    is_sql_lua: bool,
+) -> bool:
+    """Return True if ``text`` opens a ``/*`` comment outside strings/line-comments left unclosed."""
+    if is_python or "/*" not in text:
+        return False
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if text.startswith("//", i) or (is_sql_lua and text.startswith("--", i)):
+            return False
+        if text.startswith("/*", i):
+            close_idx = text.find("*/", i + 2)
+            if close_idx == -1:
+                return True
+            i = close_idx + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        i += 1
+    return False
+
+
+def _opens_unclosed_html_comment(text: str) -> bool:
+    """Return True if ``text`` opens an ``<!--`` comment left unclosed on this line."""
+    i = 0
+    while True:
+        open_idx = text.find("<!--", i)
+        if open_idx == -1:
+            return False
+        close_idx = text.find("-->", open_idx + 4)
+        if close_idx == -1:
+            return True
+        i = close_idx + 3
+
+
 def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool]:
     """Return a list of booleans where True means line i is blank or pure comment/docstring."""
     is_python = suffix in _PYTHON_SUFFIXES
@@ -429,7 +478,9 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
                 flags.append(True)
             else:
                 after = s[close_idx + 2 :]
-                in_block_comment = False
+                in_block_comment = _opens_unclosed_block_comment(
+                    after, is_python=is_python, is_sql_lua=is_sql_lua
+                )
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
 
@@ -440,7 +491,7 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
                 flags.append(True)
             else:
                 after = s[close_idx + 3 :]
-                in_html_comment = False
+                in_html_comment = is_markup and _opens_unclosed_html_comment(after)
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
 
@@ -463,9 +514,16 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
                 flags.append(True)
             else:
                 after = s[close_idx + 2 :]
+                in_block_comment = _opens_unclosed_block_comment(
+                    after, is_python=is_python, is_sql_lua=is_sql_lua
+                )
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
         if s == "*" or s.startswith(("* ", "*\t", "*/")):
+            if s.startswith("*/"):
+                in_block_comment = _opens_unclosed_block_comment(
+                    s[2:], is_python=is_python, is_sql_lua=is_sql_lua
+                )
             flags.append(True)
             continue
 
@@ -477,10 +535,13 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
                 flags.append(True)
             else:
                 after = s[close_idx + 3 :]
+                in_html_comment = is_markup and _opens_unclosed_html_comment(after)
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
         if is_markup and s.startswith("-->"):
-            flags.append(_remainder_is_comment_or_blank(s[3:], suffix))
+            after = s[3:]
+            in_html_comment = _opens_unclosed_html_comment(after)
+            flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
 
         # Standalone Python triple-quoted docstring (not an assignment/return expression).
@@ -497,6 +558,10 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
 
+        if _opens_unclosed_block_comment(s, is_python=is_python, is_sql_lua=is_sql_lua):
+            in_block_comment = True
+        elif is_markup and _opens_unclosed_html_comment(s):
+            in_html_comment = True
         flags.append(False)
 
     return flags
@@ -537,7 +602,12 @@ def has_non_comment_code_evidence(
                 continue
             if b"\x00" in raw_bytes[:8192]:
                 continue
-            lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+            decoded = raw_bytes.decode("utf-8", errors="replace").removeprefix("\ufeff")
+            lines = (
+                [ln.removesuffix("\r") for ln in decoded.removesuffix("\n").split("\n")]
+                if decoded
+                else []
+            )
             flags = _classify_comment_or_blank_lines(lines, abs_path.suffix.lower())
             file_cache[abs_path] = (lines, flags)
 

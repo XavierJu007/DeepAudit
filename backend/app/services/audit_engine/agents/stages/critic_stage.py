@@ -942,6 +942,9 @@ class CriticStageMixin:
                 ):
                     break
                 fallback_src = post_snapshot["findings"].get(fid) or findings_by_id[fid]
+                checkpoints = getattr(self, "finding_checkpoints", None)
+                if isinstance(checkpoints, dict):
+                    checkpoints.pop(("critic", fid), None)
                 updated = await self._review_one(
                     fallback_src, verify=False, candidate_tests=candidate_tests
                 )

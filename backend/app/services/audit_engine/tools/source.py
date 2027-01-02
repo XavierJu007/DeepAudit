@@ -25,7 +25,7 @@ def _frame_source_item(item: Any, *, label: str, nonce: str) -> Any:
         val = data.get(key)
         if isinstance(val, str) and val:
             data[key] = wrap_untrusted_code(val, label=label, nonce=nonce, file_path=fp)
-    for list_key in ("context_before", "context_after"):
+    for list_key in ("context_before", "context_after", "decorators"):
         items = data.get(list_key)
         if isinstance(items, list) and items:
             data[list_key] = [
@@ -33,6 +33,12 @@ def _frame_source_item(item: Any, *, label: str, nonce: str) -> Any:
                 if isinstance(v, str) and v
                 else v
                 for v in items
+            ]
+    for branch_key in ("incoming", "outgoing"):
+        children = data.get(branch_key)
+        if isinstance(children, list) and children:
+            data[branch_key] = [
+                _frame_source_item(child, label=label, nonce=nonce) for child in children
             ]
     metavars = data.get("metavariables")
     if isinstance(metavars, dict) and metavars:
@@ -70,13 +76,33 @@ class RepoMapTool(AuditTool[RepoMapArgs]):
     async def execute(self, args: RepoMapArgs) -> ToolExecutionResult:
         service = self.ctx.intelligence
         summary = asdict(service.get_repo_map(args.directory, args.max_depth, args.top_risk_limit))
+        nonce = generate_fence_nonce()
         summary["entrypoints"] = [
             {
                 "file_path": s.file_path,
                 "name": s.qualified_name,
                 "line_start": s.line_start,
-                "signature": s.signature,
-                "decorators": s.decorators,
+                "signature": (
+                    wrap_untrusted_code(
+                        s.signature,
+                        label="repo_map_signature",
+                        nonce=nonce,
+                        file_path=s.file_path,
+                    )
+                    if isinstance(s.signature, str) and s.signature
+                    else s.signature
+                ),
+                "decorators": [
+                    wrap_untrusted_code(
+                        d,
+                        label="repo_map_decorator",
+                        nonce=nonce,
+                        file_path=s.file_path,
+                    )
+                    if isinstance(d, str) and d
+                    else d
+                    for d in (s.decorators or ())
+                ],
             }
             for s in service.index.list_entrypoints(limit=args.entrypoint_limit)
         ]
@@ -256,7 +282,24 @@ class SymbolNavTool(AuditTool[SymbolNavArgs]):
     args_model = SymbolNavArgs
 
     async def execute(self, args: SymbolNavArgs) -> ToolExecutionResult:
-        return await self.output(await self.ctx.intelligence.symbol_nav(**args.model_dump()))
+        nav = await self.ctx.intelligence.symbol_nav(**args.model_dump())
+        if isinstance(nav, dict) and nav.get("results"):
+            nonce = generate_fence_nonce()
+            results = nav["results"]
+            if isinstance(results, list):
+                nav = {
+                    **nav,
+                    "results": [
+                        _frame_source_item(item, label="symbol_nav", nonce=nonce)
+                        for item in results
+                    ],
+                }
+            elif isinstance(results, dict):
+                nav = {
+                    **nav,
+                    "results": _frame_source_item(results, label="symbol_nav", nonce=nonce),
+                }
+        return await self.output(nav)
 
 
 class TraceCallChainArgs(ToolArgs):

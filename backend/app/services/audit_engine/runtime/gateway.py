@@ -273,6 +273,8 @@ class LLMGateway:
         # A cancelled or broken connection can still have been billed by the provider.
         unmetered_output = limit if self.budget.hard_token_cap is not None else 0
         usage = TokenTotals(prompt_tokens=prompt, completion_tokens=unmetered_output)
+        streamed_content: list[str] = []
+        streamed_reasoning: list[str] = []
         try:
             self._check_cancelled()
             dispatched = True
@@ -295,6 +297,8 @@ class LLMGateway:
                             usage = TokenTotals.model_validate(
                                 {k: v for k, v in raw.items() if v is not None}
                             )
+                            self.budget.settle(call_id, usage)
+                            settled = True
                         elif chunk["type"] == "done":
                             message = {
                                 "content": chunk.get("content", ""),
@@ -305,8 +309,48 @@ class LLMGateway:
                                 [message], config.model
                             )
                             usage = TokenTotals(prompt_tokens=prompt, completion_tokens=completion)
-                        self.budget.settle(call_id, usage)
-                        settled = True
+                            self.budget.settle(call_id, usage)
+                            settled = True
+                        else:
+                            accumulated = str(chunk.get("accumulated") or "")
+                            if not accumulated and streamed_content:
+                                accumulated = "".join(streamed_content)
+                            reasoning_acc = str(chunk.get("reasoning_content") or "")
+                            if not reasoning_acc and streamed_reasoning:
+                                reasoning_acc = "".join(streamed_reasoning)
+                            has_partial_output = bool(accumulated or reasoning_acc)
+                            err_type = str(chunk.get("error_type") or "").strip().lower()
+                            pre_gen_rejection = err_type in {
+                                "rate_limit",
+                                "connection",
+                                "authentication",
+                                "permission_denied",
+                                "configuration",
+                                "quota_exceeded",
+                            } or chunk.get("status_code") in {401, 402, 403, 429}
+                            if not has_partial_output and pre_gen_rejection:
+                                self.budget.release(call_id)
+                                settled = True
+                            else:
+                                completion = (
+                                    TokenEstimator.estimate_messages_tokens(
+                                        [
+                                            {
+                                                "content": accumulated,
+                                                "reasoning_content": reasoning_acc or None,
+                                            }
+                                        ],
+                                        config.model,
+                                    )
+                                    if has_partial_output
+                                    else 0
+                                )
+                                usage = TokenTotals(
+                                    prompt_tokens=prompt,
+                                    completion_tokens=completion,
+                                )
+                                self.budget.settle(call_id, usage)
+                                settled = True
                         if chunk["type"] == "error":
                             # Older adapters supplied a category without the HTTP status.
                             status = chunk.get("status_code")
@@ -343,6 +387,10 @@ class LLMGateway:
                             )
                         yield chunk
                         return
+                    if chunk["type"] == "token" and chunk.get("content"):
+                        streamed_content.append(str(chunk["content"]))
+                    elif chunk["type"] == "reasoning" and chunk.get("content"):
+                        streamed_reasoning.append(str(chunk["content"]))
                     yield chunk
                 raise RuntimeError("Model stream ended without a terminal event")
         except Exception as exc:

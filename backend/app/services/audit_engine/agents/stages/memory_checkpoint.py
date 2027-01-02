@@ -30,6 +30,7 @@ from ...pipeline import (
 )
 from ...project_security_memory import ProjectSecurityMemory
 from . import (
+    _add_reused_finding,
     _append_reasoning_notes,
     _items_from_collection,
     _orch_attr,
@@ -664,11 +665,8 @@ class MemoryCheckpointMixin:
                 return False
         restored_count = 0
         for cand in restored:
-            try:
-                await self.board.add_finding(cand)
+            if await _add_reused_finding(self.board, cand, slice_.slice_id) is not None:
                 restored_count += 1
-            except ValueError:
-                continue
         reuse_summary = (
             str(cached.get("summary") or "").strip()
             or f"Reused verified slice findings from project security memory ({restored_count} findings)."

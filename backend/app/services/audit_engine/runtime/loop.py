@@ -430,18 +430,32 @@ class AgentRunner:
                 status, state.error = "failed", str(exc)
                 state.retryable = is_recoverable_error(exc)
             self._status = status
+            saved_ok = False
+            grace_timeout = (
+                min(5.0, max(0.5, float(self.config.timeout_seconds or 5.0)))
+                if deadline is not None
+                else None
+            )
+            save_deadline = (
+                max(deadline, asyncio.get_running_loop().time() + grace_timeout)
+                if deadline is not None and grace_timeout is not None
+                else None
+            )
             try:
-                async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(save_deadline):
                     await self._save()
+                    saved_ok = True
                     await self._emit(
                         "agent_error" if state.error else "agent_complete",
                         state.error or status,
                         status=status,
                     )
             except TimeoutError:
-                status, state.error = "failed", state.error or "Agent time limit exceeded"
+                if not saved_ok or status not in {"completed", "budget_exhausted"}:
+                    status, state.error = "failed", state.error or "Agent time limit exceeded"
             except Exception as exc:
-                status, state.error = "failed", state.error or str(exc)
+                if not saved_ok or status not in {"completed", "budget_exhausted"}:
+                    status, state.error = "failed", state.error or str(exc)
         except asyncio.CancelledError:
             self._status = "cancelled"
             raise

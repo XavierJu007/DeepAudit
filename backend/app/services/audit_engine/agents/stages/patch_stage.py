@@ -45,6 +45,7 @@ from ...rule_distiller import distill_repro_failure_lessons
 from ...runtime import ModelRole
 from ...sandbox import ManagedLiveStack, detect_stack_blueprint
 from ...sandbox.client import create_docker_client
+from ...tools.submissions import merge_preserved_verification_artifact
 from . import (
     _AUTO_PATCH_SEVERITIES,
     _LIVE_CONFIRMED_TIERS,
@@ -216,6 +217,8 @@ class PatchStageMixin:
                         caller_checked=cand.caller_checked,
                         defense_checked=cand.defense_checked,
                         issue_type=cand.issue_domain,
+                        vulnerability_type=cand.vulnerability_type,
+                        cwe_id=cand.cwe_id,
                         output_language=self.config.output_language,
                     )
                 if decision is not None and decision.verdict == "rejected_fp":
@@ -270,10 +273,14 @@ class PatchStageMixin:
                 cand.remediation_guide = remediation
                 cand.fix_diff = fix_diff
 
+                is_deterministic_artifact = (
+                    isinstance(cand.verification_artifact, Mapping)
+                    and cand.verification_artifact.get("deterministic_artifact_finding") is True
+                )
                 is_static_tier = cand.verification_tier in _STATIC_TIERS
                 has_poc = bool((cand.poc_script or "").strip())
                 has_steps = bool(cand.reproduction_steps)
-                if is_static_tier and not has_poc and not has_steps:
+                if not is_deterministic_artifact and is_static_tier and not has_poc and not has_steps:
                     poc_script, repro_steps, expected_obs, artifact = await asyncio.to_thread(
                         synthesize_static_verification_template,
                         cand,
@@ -288,9 +295,11 @@ class PatchStageMixin:
                         cand.reproduction_steps = repro_steps
                     if expected_obs and not (cand.expected_observation or "").strip():
                         cand.expected_observation = expected_obs
-                    cand.verification_artifact = artifact
+                    cand.verification_artifact = merge_preserved_verification_artifact(
+                        cand.verification_artifact, artifact
+                    )
                     cand.poc_output = None
-                elif (has_poc or has_steps) and cand.verification_artifact is None:
+                elif not is_deterministic_artifact and (has_poc or has_steps) and cand.verification_artifact is None:
                     cand.verification_artifact = build_verification_artifact(
                         cand,
                         not_executed=is_static_tier,

@@ -529,3 +529,25 @@ def _is_recoverable_poisoning_checkpoint(checkpoint: dict | None) -> bool:
     if int(checkpoint.get("auto_retry_count") or 0) >= _MAX_POISONING_TOTAL_RETRIES:
         return False
     return is_context_poisoning_error(state.get("error"))
+
+
+async def _add_reused_finding(
+    board: Any,
+    cand: Any,
+    slice_id: str,
+) -> Any | None:
+    """Persist a reused finding onto ``board``, disambiguating generic ``finding_id`` collisions."""
+    try:
+        return await board.add_finding(cand)
+    except ValueError:
+        base_id = str(getattr(cand, "finding_id", "") or "finding")
+        suffix = re.sub(r"[^A-Za-z0-9_-]", "", str(slice_id or ""))[:8] or "reused"
+        for idx in range(32):
+            tail = suffix if idx == 0 else f"{suffix}-{idx}"
+            candidate_id = f"{base_id}-{tail}"
+            rekeyed = cand.model_copy(update={"finding_id": candidate_id})
+            try:
+                return await board.add_finding(rekeyed)
+            except ValueError:
+                continue
+        return None

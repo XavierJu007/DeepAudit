@@ -227,6 +227,131 @@ def _safe_url_port(parsed: urllib.parse.SplitResult) -> int | None:
     return port if ok else None
 
 
+class _BrowserFindingMapping(dict):
+    """Mapping view of a CandidateFinding preserving attribute access for test stubs."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+_BROWSER_COPY_ARTIFACT_KEYS = (
+    "target_url",
+    "url",
+    "endpoint",
+    "path",
+    "param",
+    "parameter",
+    "payload",
+    "browser_mode",
+    "probe_mode",
+    "setup_requests",
+    "csrf_form",
+    "postmessage_payload",
+    "headers",
+    "cookies",
+    "timeout_ms",
+)
+_BROWSER_RAW_HTTP_LINE_RE = re.compile(
+    r"(?m)^\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/\S*|https?://\S+)\s+HTTP/(?:1\.[01]|2)\b"
+)
+_BROWSER_URL_RE = re.compile(r"https?://[^\s'\"`]+")
+_BROWSER_ROUTE_KEYS = ("target_url", "url", "endpoint", "path")
+
+
+def _extract_route_and_param_from_text(text: str | None) -> tuple[str | None, str | None]:
+    if not text or not text.strip():
+        return None, None
+    raw_target: str | None = None
+    m_http = _BROWSER_RAW_HTTP_LINE_RE.search(text)
+    if m_http:
+        raw_target = m_http.group(1)
+    else:
+        m_url = _BROWSER_URL_RE.search(text)
+        if m_url:
+            raw_target = m_url.group(0).rstrip(".,;)")
+    if not raw_target:
+        return None, None
+    if raw_target.startswith(("http://", "https://")):
+        m_path = re.match(r"^https?://[^/?#\s]+(.*)$", raw_target)
+        raw_target = (m_path.group(1) if m_path else "") or "/"
+    if "<PARAM_VALUE>" in raw_target:
+        raw_target = raw_target.replace("<PARAM_VALUE>", "__PAYLOAD__")
+    parsed = urllib.parse.urlsplit(raw_target)
+    param_name: str | None = None
+    for k, _v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", k):
+            param_name = k
+            break
+    return raw_target, param_name
+
+
+def _build_browser_finding_payload(
+    cand: Any,
+    *,
+    raw_route_matrix: Any = None,
+    recon_model: Any = None,
+) -> _BrowserFindingMapping:
+    data = cand.model_dump() if hasattr(cand, "model_dump") else dict(cand)
+    art = data.get("verification_artifact")
+    if isinstance(art, Mapping):
+        for key in _BROWSER_COPY_ARTIFACT_KEYS:
+            if not data.get(key) and art.get(key) not in (None, "", []):
+                data[key] = art[key]
+
+    if not any(data.get(k) for k in _BROWSER_ROUTE_KEYS):
+        candidates_text: list[str] = []
+        if isinstance(art, Mapping):
+            for k in ("http_raw", "curl_command"):
+                val = art.get(k)
+                if isinstance(val, str) and val.strip():
+                    candidates_text.append(val)
+        poc_script = data.get("poc_script")
+        if isinstance(poc_script, str) and poc_script.strip():
+            candidates_text.append(poc_script)
+        for text in candidates_text:
+            extracted_path, extracted_param = _extract_route_and_param_from_text(text)
+            if extracted_path:
+                data["path"] = extracted_path
+                if extracted_param and not (data.get("param") or data.get("parameter")):
+                    data["param"] = extracted_param
+                break
+
+    if not any(data.get(k) for k in _BROWSER_ROUTE_KEYS):
+        from ...poc_template_synthesizer import (
+            _extract_endpoint_from_evidence,
+            _extract_params_and_body_hint,
+            _match_route_matrix,
+        )
+
+        cand_obj = (
+            cand
+            if isinstance(cand, CandidateFinding)
+            else CandidateFinding.model_validate(data)
+        )
+        params, prefer_json = _extract_params_and_body_hint(cand_obj)
+        routes_list: list[dict[str, Any]] | None = None
+        if isinstance(raw_route_matrix, Mapping) and isinstance(
+            raw_route_matrix.get("routes"), list
+        ):
+            routes_list = raw_route_matrix["routes"]
+        elif isinstance(raw_route_matrix, list):
+            routes_list = raw_route_matrix
+        elif recon_model is not None:
+            routes_list = _orch_attr("_extract_recon_routes", _extract_recon_routes)(recon_model)
+        endpoint = _match_route_matrix(cand_obj, routes_list, params, prefer_json)
+        if endpoint is None:
+            endpoint = _extract_endpoint_from_evidence(cand_obj, params, prefer_json)
+        if endpoint is not None and endpoint.path:
+            data["path"] = endpoint.path
+            if endpoint.params and not (data.get("param") or data.get("parameter")):
+                data["param"] = endpoint.params[0]
+
+    return _BrowserFindingMapping(data)
+
+
 async def _run_modern_protocol_live_probes(
     project_root: Path,
     raw_route_matrix: Mapping[str, Any] | None,
@@ -1838,6 +1963,8 @@ class LiveVerifyStageMixin:
 
         async def _run_browser_live_verification_for_stack(
             stack: Any,
+            *,
+            route_matrix_hint: Any = None,
         ) -> bool:
             network_name = getattr(stack, "network_name", None)
             target_base_url = getattr(stack, "app_internal_url", None) or getattr(
@@ -1861,15 +1988,23 @@ class LiveVerifyStageMixin:
             if not available:
                 return False
 
+            active_route_matrix = (
+                route_matrix_hint
+                if route_matrix_hint is not None
+                else getattr(self, "_raw_route_matrix", None)
+            )
+            task_id_arg = str(getattr(self.config, "task_id", "") or "").strip() or "browser-verify"
+            run_id_arg = str(getattr(self.config, "run_id", None) or "").strip() or task_id_arg
             confirmed_any = False
             for cand in eligible:
                 if self.cancel.is_set() or cand.verification_tier == "tier_a_live_verified":
                     continue
-                try:
-                    verifiable = bool(is_browser_verifiable_finding(cand))
-                except Exception:
-                    continue
-                if not verifiable:
+                cand_payload = _build_browser_finding_payload(
+                    cand,
+                    raw_route_matrix=active_route_matrix,
+                    recon_model=getattr(self, "recon_model", None),
+                )
+                if not bool(is_browser_verifiable_finding(cand_payload)):
                     continue
                 await self._event(
                     "progress",
@@ -1880,11 +2015,11 @@ class LiveVerifyStageMixin:
                 try:
                     proof = await asyncio.to_thread(
                         run_browser_live_verification,
-                        cand,
+                        cand_payload,
                         network_name=str(network_name),
                         target_base_url=str(target_base_url),
-                        task_id=str(getattr(self.config, "task_id", "") or ""),
-                        run_id=str(getattr(self.config, "run_id", "") or ""),
+                        task_id=task_id_arg,
+                        run_id=run_id_arg,
                         timeout_seconds=30,
                     )
                 except Exception as exc:
@@ -2217,7 +2352,9 @@ class LiveVerifyStageMixin:
                     sessions=sessions,
                     direct_pass_by_id=direct_pass_by_id,
                 )
-                if await _run_browser_live_verification_for_stack(stack):
+                if await _run_browser_live_verification_for_stack(
+                    stack, route_matrix_hint=raw_route_matrix
+                ):
                     refreshed_findings = (await self.board.to_snapshot()).get("findings") or {}
                     self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
                 if await _run_oast_live_verification_for_stack(stack, transport):
@@ -2308,10 +2445,17 @@ class LiveVerifyStageMixin:
         self.repo_stats["blind_live_reproduction"] = summary
 
     async def _run_auto_dual_proof(self) -> None:
+        cancel_ev = getattr(self, "cancel", None)
+        if (
+            (cancel_ev is not None and cancel_ev.is_set())
+            or getattr(self, "status", None) in {"cancelled", "failed", "timed_out"}
+            or not hasattr(self, "board")
+        ):
+            return
         sandbox_available = self.sandbox is not None or bool(
             getattr(self, "_baseline_had_sandbox", False)
         )
-        if not self.config.auto_dual_proof or not sandbox_available or not hasattr(self, "board"):
+        if not self.config.auto_dual_proof or not sandbox_available:
             return
         cur_audit_domain = normalize_audit_domain(
             getattr(self, "audit_domain", None)

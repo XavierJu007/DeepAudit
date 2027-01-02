@@ -56,6 +56,7 @@ from . import (
     _MAX_POISONING_TOTAL_RETRIES,
     _VERIFIER_OUTPUT_LIMIT_GUARD,
     _VERIFIER_OUTPUT_LIMIT_GUARD_ZH,
+    _add_reused_finding,
     _candidate_test_files,
     _extract_recon_routes,
     _is_recoverable_ephemeral_sandbox_checkpoint,
@@ -1004,11 +1005,8 @@ class HunterStageMixin:
                 return False
         restored = 0
         for cand in validated:
-            try:
-                await self.board.add_finding(cand)
+            if await _add_reused_finding(self.board, cand, slice_.slice_id) is not None:
                 restored += 1
-            except ValueError:
-                continue
         slice_.status = "completed"
         slice_.assigned_agent_id = "slice-semantic-cache"
         slice_.findings_count = restored
@@ -1319,24 +1317,41 @@ class HunterStageMixin:
                 and not self.cancel.is_set()
                 and not self.budget_limited
             ):
+                prior_completed = slice_.status == "completed"
+                prior_findings_count = slice_.findings_count
+                prior_assigned_agent_id = slice_.assigned_agent_id
                 funnel_stats["escalated"] += 1
                 self.repo_stats["funnel_telemetry"] = dict(funnel_stats)
                 task["funnel_stage"] = "deep_audit"
                 if isinstance(tier_map, dict):
                     tier_map[slice_.slice_id] = "deep"
-                await self._agent(
-                    ModelRole.HUNTER,
-                    f"{slice_.title} (deep escalation)",
-                    self._localize_prompt(resolved.content),
-                    task,
-                    parent=parent,
-                    slice_=slice_,
-                    iterations=hunter_iters,
-                    max_extension_iterations=ext_iters,
-                    resume_checkpoint=None,
-                    is_external_prompt=resolved.is_external,
-                    gateway_override=default_hunter_gw,
-                )
+                try:
+                    await self._agent(
+                        ModelRole.HUNTER,
+                        f"{slice_.title} (deep escalation)",
+                        self._localize_prompt(resolved.content),
+                        task,
+                        parent=parent,
+                        slice_=slice_,
+                        iterations=hunter_iters,
+                        max_extension_iterations=ext_iters,
+                        resume_checkpoint=None,
+                        is_external_prompt=resolved.is_external,
+                        gateway_override=default_hunter_gw,
+                    )
+                finally:
+                    if prior_completed and slice_.status != "completed":
+                        esc_snapshot = await self.board.to_snapshot()
+                        board_count = sum(
+                            1
+                            for f in esc_snapshot["findings"].values()
+                            if f.get("slice_id") == slice_.slice_id
+                        )
+                        slice_.status = "completed"
+                        slice_.assigned_agent_id = prior_assigned_agent_id
+                        slice_.findings_count = max(prior_findings_count, board_count)
+                        await self.board.add_slice(slice_)
+                        await self._event("slice_update", slice_.title, **slice_.model_dump())
             if semantic_cache is not None and sem_key is not None:
                 await self._store_slice_to_semantic_cache(semantic_cache, sem_key, slice_)
             if slice_.status == "completed" and self.coverage_ledger is not None:
@@ -1446,11 +1461,8 @@ class HunterStageMixin:
                             continue
                         restored_count = 0
                         for cand in validated_cands:
-                            try:
-                                await self.board.add_finding(cand)
+                            if await _add_reused_finding(self.board, cand, r_slice.slice_id) is not None:
                                 restored_count += 1
-                            except ValueError:
-                                continue
                         r_slice.status = "completed"
                         r_slice.assigned_agent_id = "incremental-baseline"
                         r_slice.findings_count = restored_count

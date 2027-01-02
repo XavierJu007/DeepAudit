@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
@@ -227,6 +228,31 @@ _TIER_B_FRAMEWORK_CAVEAT_REASON = (
     "Isolated module/script execution bypassed full-stack framework middleware, "
     "filters, and live DB config."
 )
+_PRESERVED_VERIFICATION_ARTIFACT_KEYS = (
+    "artifact_audit",
+    "deterministic_artifact_finding",
+    "sanitizer_proof",
+    "symbolic_proof",
+)
+
+
+def merge_preserved_verification_artifact(
+    existing_artifact: Mapping[str, Any] | None,
+    new_artifact: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Preserve orthogonal proof/audit metadata across verification_artifact rebuilds."""
+    if not isinstance(existing_artifact, Mapping):
+        return new_artifact
+    preserved = {
+        key: existing_artifact[key]
+        for key in _PRESERVED_VERIFICATION_ARTIFACT_KEYS
+        if key in existing_artifact
+    }
+    if not preserved:
+        return new_artifact
+    if new_artifact is None:
+        return preserved
+    return {**preserved, **new_artifact}
 # CandidateFinding is also the persisted record. Only these fields originate
 # with the hunter. Gate, review, verification and author metadata have other owners.
 _CANDIDATE_FIELDS = {
@@ -301,13 +327,24 @@ class SubmitArtifactTool(AuditTool[Submission]):
                 )
             if isinstance(payload, CriticReview):
                 return await self._critic(finding, payload)
+            preserved_artifact: dict[str, Any] | None = None
             if finding.verification_tier != payload.verification_tier:
+                preserved_artifact = merge_preserved_verification_artifact(
+                    finding.verification_artifact, None
+                )
                 finding.poc_script = None
                 finding.poc_output = None
                 finding.reproduction_steps = []
                 finding.expected_observation = None
-                finding.verification_artifact = None
+                finding.verification_artifact = preserved_artifact
             update = payload.model_dump(exclude={"finding_id"}, exclude_unset=True)
+            if (
+                preserved_artifact
+                and isinstance(update.get("verification_artifact"), dict)
+            ):
+                update["verification_artifact"] = merge_preserved_verification_artifact(
+                    preserved_artifact, update["verification_artifact"]
+                )
             if payload.verification_tier == "tier_c_static":
                 update["poc_output"] = None
             if payload.verification_tier == "tier_b_script":
@@ -352,18 +389,23 @@ class SubmitArtifactTool(AuditTool[Submission]):
                     "that finding does not exist, matches this finding, or is already rejected_fp. "
                     "Evaluate this finding independently.",
                 )
-        if payload.verdict == "rejected_fp" and payload.counter_evidence:
-            has_code, reason = await asyncio.to_thread(
-                has_non_comment_code_evidence,
-                self.ctx.project_root,
-                payload.counter_evidence,
-            )
-            if not has_code:
-                return ToolExecutionResult.failure(
-                    "comment_only_counter_evidence",
-                    reason,
-                    finding_id=payload.finding_id,
+        if payload.verdict == "rejected_fp":
+            evidence_to_check = [
+                *payload.counter_evidence,
+                *([payload.reasoning] if payload.reasoning else []),
+            ]
+            if evidence_to_check:
+                has_code, reason = await asyncio.to_thread(
+                    has_non_comment_code_evidence,
+                    self.ctx.project_root,
+                    evidence_to_check,
                 )
+                if not has_code:
+                    return ToolExecutionResult.failure(
+                        "comment_only_counter_evidence",
+                        reason,
+                        finding_id=payload.finding_id,
+                    )
         finding.original_severity = finding.original_severity or finding.severity
         finding.critic_verdict = payload.verdict
         finding.critic_confidence = payload.confidence

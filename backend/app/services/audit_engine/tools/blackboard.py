@@ -1,11 +1,13 @@
 """Task memory, signal filtering and paginated artifact reads."""
 
+from collections.abc import Mapping
 from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
 from ..blackboard import CustomTaintSpec, DefensePrimitive, FunctionSummary, SastSignal
 from ..intelligence.search import workspace_path
+from ..prompt_defense import generate_fence_nonce, wrap_untrusted_code
 from ..runtime.tool_protocol import ToolExecutionResult
 from ._base import AuditTool, NonEmpty, ToolArgs
 
@@ -38,12 +40,30 @@ class QuerySignalsTool(AuditTool[QuerySignalsArgs]):
             (s for s in signals if all(s[key] == value for key, value in filters.items())),
             key=lambda s: (s["file_path"], s["line_start"], s["signal_id"]),
         )
+        page = matches[args.offset : args.offset + args.limit]
+        if page:
+            nonce = generate_fence_nonce()
+            framed_page: list[dict] = []
+            for sig in page:
+                if isinstance(sig, Mapping):
+                    item = dict(sig)
+                    fp = str(item.get("file_path") or "")
+                    for key in ("snippet", "message"):
+                        val = item.get(key)
+                        if isinstance(val, str) and val:
+                            item[key] = wrap_untrusted_code(
+                                val, label="sast_signal", nonce=nonce, file_path=fp
+                            )
+                    framed_page.append(item)
+                else:
+                    framed_page.append(sig)
+            page = framed_page
         return await self.output(
             {
                 "total": len(matches),
                 "offset": args.offset,
                 "limit": args.limit,
-                "signals": matches[args.offset : args.offset + args.limit],
+                "signals": page,
             }
         )
 

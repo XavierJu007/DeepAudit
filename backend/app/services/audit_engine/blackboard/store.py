@@ -329,15 +329,18 @@ class AuditBlackboard:
     async def add_finding(self, finding: CandidateFinding) -> CandidateFinding:
         """Return the stable finding ID and the richest intact chain for this root cause."""
         async with self._lock:
-            fingerprint = _fingerprint(finding)
+            cand_fp = _fingerprint(finding)
+            fingerprint = cand_fp
             findings = self._state.findings
             if (
                 finding.finding_id in findings
-                and findings[finding.finding_id].fingerprint != fingerprint
+                and findings[finding.finding_id].fingerprint != cand_fp
+                and self._fingerprints.get(cand_fp) != finding.finding_id
             ):
                 raise ValueError("Finding ID already belongs to another root cause")
-            stable_id = self._fingerprints.get(fingerprint, finding.finding_id)
+            stable_id = self._fingerprints.get(cand_fp, finding.finding_id)
             existing = findings.get(stable_id)
+            fuzzy_matched = False
             if existing is None:
                 # Merge duplicate findings on the same file/line-window/CWE even when
                 # free-text vulnerability_type labels differ across hunters.
@@ -381,8 +384,10 @@ class AuditBlackboard:
                         ):
                             stable_id = other_id
                             existing = other
-                            fingerprint = other.fingerprint
+                            fuzzy_matched = True
                             break
+            if fuzzy_matched:
+                self._fingerprints[cand_fp] = stable_id
             updating_verdict = (
                 existing is not None
                 and finding.finding_id == stable_id

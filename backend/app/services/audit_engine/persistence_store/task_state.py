@@ -1113,7 +1113,10 @@ async def run_v2_task_worker(
         )
         raise
     except Exception as exc:
-        logger.exception("v2 audit task %s failed: %s", task_id, exc)
+        safe_err = _ps_attr("_clean_pg_value", _clean_pg_value)(
+            redact_secrets(str(exc))
+        ) or type(exc).__name__
+        logger.exception("v2 audit task %s failed: %s", task_id, safe_err)
         state = await _ps_attr('load_resume_state', load_resume_state)(session_factory, task_id)
         failed_alert_info: tuple[str, dict[str, Any]] | None = None
         async with session_factory() as db:
@@ -1121,10 +1124,10 @@ async def run_v2_task_worker(
             if task is None:
                 return
             task.status = AgentTaskStatus.FAILED
-            task.error_message = _ps_attr('_clean_pg_value', _clean_pg_value)(str(exc)) or type(exc).__name__
+            task.error_message = safe_err
             task.completed_at = _ps_attr('datetime', datetime).now(UTC)
             if state is not None:
-                state.update(status="failed", error=str(exc) or type(exc).__name__)
+                state.update(status="failed", error=safe_err)
                 state["nodes"] = {
                     aid: AgentTreeNodeRecord.model_validate(n).orchestrator_checkpoint()
                     for aid, n in state.get("nodes", {}).items()
@@ -1191,7 +1194,7 @@ async def run_v2_task_worker(
                 agent_role="orchestrator",
                 phase="reporting",
                 event_type="error",
-                message=str(exc) or type(exc).__name__,
+                message=safe_err,
                 payload={"status": "failed"},
             )
         )

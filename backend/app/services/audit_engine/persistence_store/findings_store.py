@@ -592,7 +592,9 @@ async def sync_pipeline_state(
         else:
             task.security_score = None
         if snapshot.error:
-            task.error_message = _ps_attr('_clean_pg_value', _clean_pg_value)(snapshot.error)
+            task.error_message = _ps_attr("_clean_pg_value", _clean_pg_value)(
+                redact_secrets(str(snapshot.error))
+            )
         elif snapshot.status == "budget_exhausted":
             cost_used = snapshot.usage.cost_usd or 0.0
             if task.max_cost_usd is not None and cost_used >= task.max_cost_usd:

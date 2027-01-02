@@ -1,15 +1,18 @@
 """Static rule scans and queries against an active Layer B index."""
 
+import asyncio
 import sys
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import Field
 
 from ..blackboard import SastSignal
 from ..intelligence.search import workspace_path
+from ..prompt_defense import generate_fence_nonce, wrap_untrusted_code
 from ..runtime.tool_protocol import ToolExecutionResult
 from ..sast import deduplicate_signals
 from ..sast.normalizer import make_signal
@@ -39,6 +42,44 @@ class TaintQueryTool(AuditTool[TaintQueryArgs]):
             args.sanitizer_pattern,
             args.max_flows,
         )
+        if isinstance(flows, list) and flows:
+            nonce = generate_fence_nonce()
+            framed_flows: list[Any] = []
+            for flow in flows:
+                data = (
+                    flow.model_dump()
+                    if hasattr(flow, "model_dump")
+                    else (dict(flow) if isinstance(flow, Mapping) else None)
+                )
+                if data is None:
+                    framed_flows.append(flow)
+                    continue
+                flow_file = str(data.get("sink_file") or data.get("source_file") or "")
+                msg = data.get("message")
+                if isinstance(msg, str) and msg:
+                    data["message"] = wrap_untrusted_code(
+                        msg, label="taint_flow_message", nonce=nonce, file_path=flow_file
+                    )
+                steps = data.get("steps")
+                if isinstance(steps, list) and steps:
+                    framed_steps = []
+                    for step in steps:
+                        if isinstance(step, Mapping):
+                            step_d = dict(step)
+                            code = step_d.get("code")
+                            if isinstance(code, str) and code:
+                                step_d["code"] = wrap_untrusted_code(
+                                    code,
+                                    label="taint_flow_step",
+                                    nonce=nonce,
+                                    file_path=str(step_d.get("file_path") or flow_file),
+                                )
+                            framed_steps.append(step_d)
+                        else:
+                            framed_steps.append(step)
+                    data["steps"] = framed_steps
+                framed_flows.append(data)
+            flows = framed_flows
         return await self.output(flows)
 
 
@@ -134,13 +175,30 @@ class RunCustomRuleTool(AuditTool[CustomRuleArgs]):
             )
         try:
             path = PurePosixPath(workspace_path(args.path))
+            scan_timeout = min(
+                float(SCAN_TIMEOUT),
+                max(0.001, self.timeout_seconds - min(12.0, self.timeout_seconds * 0.2)),
+            )
             # The runner scans the workspace. Its sandbox already bounds report bytes.
             # Do not discard matches at its default row limit before filtering by path.
-            signals = await runner.run_custom_rule(
-                args.engine, **args.runner_options(), max_results=sys.maxsize
-            )
+            async with asyncio.timeout(scan_timeout):
+                signals = await runner.run_custom_rule(
+                    args.engine, **args.runner_options(), max_results=sys.maxsize
+                )
         except ValueError as exc:
             return ToolExecutionResult.failure("invalid_rule", str(exc), rule_name=args.rule_name)
+        except TimeoutError:
+            return ToolExecutionResult.failure(
+                "scan_timeout",
+                f"{self.name} scan exceeded its time limit.",
+                rule_name=args.rule_name,
+            )
+        except Exception as exc:
+            return ToolExecutionResult.failure(
+                "scan_error",
+                str(exc) or type(exc).__name__,
+                rule_name=args.rule_name,
+            )
         matches = deduplicate_signals(
             _classify(s, args.cwe_id)
             for s in signals
@@ -150,9 +208,20 @@ class RunCustomRuleTool(AuditTool[CustomRuleArgs]):
         ids, added = [], 0
         if args.record_to_blackboard:
             ids, added = await self._record_matches(matches)
+        nonce = generate_fence_nonce()
+        framed_matches: list[dict[str, Any]] = []
+        for s in matches:
+            d = s.model_dump()
+            for field_name in ("snippet", "message"):
+                val = d.get(field_name)
+                if isinstance(val, str) and val:
+                    d[field_name] = wrap_untrusted_code(
+                        val, label="custom_rule_signal", nonce=nonce, file_path=s.file_path
+                    )
+            framed_matches.append(d)
         result = await self.output(
             {
-                "matches": matches,
+                "matches": framed_matches,
                 "matched_count": len(matches),
                 "recorded_count": added,
                 "signal_ids": ids,

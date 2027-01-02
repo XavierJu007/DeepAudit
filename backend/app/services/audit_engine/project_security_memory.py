@@ -987,7 +987,7 @@ class ProjectSecurityMemory:
                 "files": 0,
                 "size_bytes": 0,
                 "latest_verified_at": None,
-                "db_path": str(self._db_path),
+                "db_path": self._db_path.name,
             }
 
         with self._lock:
@@ -1137,7 +1137,7 @@ class ProjectSecurityMemory:
                 "files": files,
                 "size_bytes": self._db_size_bytes(),
                 "latest_verified_at": latest_verified_at,
-                "db_path": str(self._db_path),
+                "db_path": self._db_path.name,
             }
 
     def get_stats(self, project_id: str | None = None) -> dict[str, Any]:
