@@ -14,7 +14,8 @@ from pygments.lexers.special import TextLexer
 from pygments.token import Comment, String
 from pygments.util import ClassNotFound
 
-from ..intelligence.languages import LANGUAGE_BY_SUFFIX, SourceExtractor, SymbolRecord
+from ..intelligence.languages import LANGUAGE_BY_SUFFIX, SourceExtractor
+from ..intelligence.models import SymbolRecord
 from .models import CandidateFinding
 
 _TOKEN = re.compile(r"[\w$]+|===|!==|==|!=|<=|>=|=>|->|::|&&|\|\||\.\.\.|[^\s]")
@@ -156,9 +157,7 @@ def _has_symbol(symbol: str, source: _Source, start: int, end: int) -> bool:
     )
 
 
-def _snippet_mismatch_hint(
-    submitted: str, source_lines: list[str], start: int, end: int
-) -> str:
+def _snippet_mismatch_hint(submitted: str, source_lines: list[str], start: int, end: int) -> str:
     """Locate the first mismatch strictly inside the submitted snippet without echoing disk text."""
     submitted_norm = submitted.strip()
     if not submitted_norm:
@@ -275,9 +274,7 @@ class HardGateValidator:
             return resolved
 
         effective_end = (
-            finding.line_start
-            if is_non_security and finding.line_end is None
-            else finding.line_end
+            finding.line_start if is_non_security and finding.line_end is None else finding.line_end
         )
         primary = None
         try:
@@ -286,12 +283,8 @@ class HardGateValidator:
             errors.append(f"Primary location: {exc}")
         if is_non_security:
             if not (finding.summary or "").strip():
-                errors.append(
-                    f"Summary/diagnosis is required for {finding.issue_domain} findings"
-                )
-            if not (
-                (finding.remediation_guide or "").strip() or (finding.fix_diff or "").strip()
-            ):
+                errors.append(f"Summary/diagnosis is required for {finding.issue_domain} findings")
+            if not ((finding.remediation_guide or "").strip() or (finding.fix_diff or "").strip()):
                 errors.append(
                     f"Concrete remediation_guide or fix_diff is required for {finding.issue_domain} findings"
                 )

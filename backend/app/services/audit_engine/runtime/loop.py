@@ -40,7 +40,7 @@ _REASONING_LOOP_MARKERS = (
 )
 
 
-def _is_reasoning_only_truncation(chunk: dict) -> bool:
+def _is_reasoning_only_truncation(chunk: dict[str, Any]) -> bool:
     return (
         chunk.get("finish_reason") == "length"
         and not (chunk.get("content") or "").strip()
@@ -99,7 +99,7 @@ class AgentRunResult(BaseModel):
     role: ModelRole
     status: RunStatus
     final_text: str
-    submitted_artifacts: list[dict]
+    submitted_artifacts: list[dict[str, Any]]
     iterations: int
     tool_calls: int
     tokens_prompt: int
@@ -108,17 +108,17 @@ class AgentRunResult(BaseModel):
     cost_usd: float
     duration_ms: int
     error: str | None
-    checkpoint: dict
+    checkpoint: dict[str, Any]
 
 
 class _RunState(BaseModel):
     iterations: int = 0
     tool_calls: int = 0
-    submitted_artifacts: list[dict] = Field(default_factory=list)
+    submitted_artifacts: list[dict[str, Any]] = Field(default_factory=list)
     final_text: str = ""
     error: str | None = None
     retryable: bool = True
-    pending: list[dict] = Field(default_factory=list)
+    pending: list[dict[str, Any]] = Field(default_factory=list)
     in_flight_write: str | None = None
     last_signature: str = ""
     repeats: int = 0
@@ -134,8 +134,10 @@ class _RunState(BaseModel):
     sandbox_timeouts: int = 0
 
 
-def _is_ephemeral_sandbox_timeout(result: ToolExecutionResult) -> tuple[bool, dict | None]:
-    parsed: dict | None = None
+def _is_ephemeral_sandbox_timeout(
+    result: ToolExecutionResult,
+) -> tuple[bool, dict[str, Any] | None]:
+    parsed: dict[str, Any] | None = None
     try:
         loaded = json.loads(result.content)
         if isinstance(loaded, dict):
@@ -183,7 +185,7 @@ def _extract_cross_file_paths(content: str) -> set[str]:
     return paths
 
 
-def blackboard_arguments(call: dict) -> dict:
+def blackboard_arguments(call: dict[str, Any]) -> dict[str, Any]:
     function = call["function"]
     if function["name"] != "blackboard_ops":
         return {}
@@ -229,12 +231,12 @@ class AgentRunner:
         config: AgentConfig,
         gateway: LLMGateway,
         event_bus: TaskEventBus,
-        tools: Iterable[BaseAuditTool] = (),
+        tools: Iterable[BaseAuditTool[Any]] = (),
         *,
         context: ContextManager | None = None,
         cancel_event: asyncio.Event | None = None,
         phase: str = "audit",
-        on_checkpoint: Callable[[dict], Awaitable[None]] | None = None,
+        on_checkpoint: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ):
         if event_bus.task_id != config.task_id:
             raise ValueError("The event bus must belong to this task")
@@ -245,8 +247,8 @@ class AgentRunner:
         self.cancel_event = cancel_event if cancel_event is not None else asyncio.Event()
         self.phase = phase
         self._on_checkpoint = on_checkpoint
-        self._tools: dict[str, BaseAuditTool] = {}
-        self._pending_tools: dict[tuple[str, str], BaseAuditTool] = {}
+        self._tools: dict[str, BaseAuditTool[Any]] = {}
+        self._pending_tools: dict[tuple[str, str], BaseAuditTool[Any]] = {}
         for tool in tools:
             if tool.name in self._tools:
                 raise ValueError(f"Duplicate tool name: {tool.name}")
@@ -257,7 +259,7 @@ class AgentRunner:
         self._started: float | None = None
 
     @property
-    def checkpoint(self) -> dict:
+    def checkpoint(self) -> dict[str, Any]:
         state = self._state.model_dump(mode="json")
         if self._started is not None:
             state["duration_ms"] += int((monotonic() - self._started) * 1000)
@@ -291,13 +293,13 @@ class AgentRunner:
 
     async def resume_from_checkpoint(
         self,
-        checkpoint: dict,
+        checkpoint: dict[str, Any],
         *,
         cancel_event: asyncio.Event | None = None,
         allow_cap_increase: bool = False,
         wrap_up: bool = False,
         skip_interrupted_write: bool = False,
-        pending_tools: Iterable[BaseAuditTool] = (),
+        pending_tools: Iterable[BaseAuditTool[Any]] = (),
     ) -> AgentRunResult:
         if self._started is not None:
             raise RuntimeError("Agent is already running")
@@ -518,7 +520,7 @@ class AgentRunner:
         assert self.context is not None, "AgentRunner context is installed by run()/restore()"
         return self.context
 
-    def _read_only(self, call: dict) -> bool:
+    def _read_only(self, call: dict[str, Any]) -> bool:
         name = call["function"]["name"]
         if name == "blackboard_ops":
             return blackboard_arguments(call).get("action") in (
@@ -534,7 +536,7 @@ class AgentRunner:
             "sandbox_http",
         } and (tool is None or tool.read_only)
 
-    def _requires_write_barrier(self, call: dict) -> bool:
+    def _requires_write_barrier(self, call: dict[str, Any]) -> bool:
         name = call["function"]["name"]
         if name in _EPHEMERAL_SANDBOX_TOOLS:
             return False
@@ -545,7 +547,7 @@ class AgentRunner:
             return tool.uses_write_barrier
         return not self._read_only(call)
 
-    def _canonical_call_key(self, call: dict) -> str:
+    def _canonical_call_key(self, call: dict[str, Any]) -> str:
         fn = call["function"]
         args = fn.get("arguments")
         if isinstance(args, str):
@@ -557,7 +559,7 @@ class AgentRunner:
             [fn["name"], args], sort_keys=True, ensure_ascii=False, separators=(",", ":")
         )
 
-    def _signature(self, calls: list[dict]) -> str:
+    def _signature(self, calls: list[dict[str, Any]]) -> str:
         batch = []
         for call in calls:
             fn = call["function"]
@@ -764,7 +766,7 @@ class AgentRunner:
                     return "cancelled"
             await self._save()
 
-    def _accept_turn(self, chunk: dict) -> None:
+    def _accept_turn(self, chunk: dict[str, Any]) -> None:
         state = self._state
         state.iterations += 1
         if chunk.get("finish_reason") in {"length", "content_filter"}:
@@ -821,7 +823,7 @@ class AgentRunner:
         state.final_text = text
         self._active_context.messages.append(message)
 
-    async def _execute(self, call: dict) -> tuple[ToolExecutionResult, int]:
+    async def _execute(self, call: dict[str, Any]) -> tuple[ToolExecutionResult, int]:
         fn = call["function"]
         fn_name = fn["name"]
         raw_args = fn.get("arguments", "{}")
@@ -882,7 +884,7 @@ class AgentRunner:
                 await self._record(call, result, duration_ms=duration_ms)
 
     async def _record(
-        self, call: dict, result: ToolExecutionResult, *, duration_ms: int = 0
+        self, call: dict[str, Any], result: ToolExecutionResult, *, duration_ms: int = 0
     ) -> None:
         state = self._state
         name = call["function"]["name"]
@@ -1015,5 +1017,7 @@ class AgentRunner:
     async def _skip_pending(self, reason: str) -> None:
         while self._state.pending:
             call = self._state.pending[0]
-            await self._active_context.append_tool_result(call["function"]["name"], call["id"], reason)
+            await self._active_context.append_tool_result(
+                call["function"]["name"], call["id"], reason
+            )
             self._state.pending.pop(0)

@@ -38,13 +38,13 @@ class _Snapshot(BaseModel):
 _RECORD_MAPS = {"defense_primitives", "function_summaries", "signals", "slices", "findings"}
 
 
-def blackboard_delta(previous: dict, current: dict) -> dict:
+def blackboard_delta(previous: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
     """Agent writes can add or replace records. The planner replaces slices at a full checkpoint."""
-    delta = {}
+    delta: dict[str, Any] = {}
     for key, value in current.items():
         if key in _RECORD_MAPS:
             prior = previous[key]
-            changed = {}
+            changed: dict[str, Any] = {}
             for record_id, record in value.items():
                 old = prior.get(record_id)
                 if old is None:
@@ -60,7 +60,7 @@ def blackboard_delta(previous: dict, current: dict) -> dict:
     return delta
 
 
-def apply_blackboard_delta(board: dict, delta: dict) -> None:
+def apply_blackboard_delta(board: dict[str, Any], delta: dict[str, Any]) -> None:
     for key, value in delta.items():
         if key in _RECORD_MAPS:
             records = board.setdefault(key, {})
@@ -135,6 +135,8 @@ _DISTINCT_CANONICAL_KINDS: frozenset[str] = frozenset(_VULN_ALIASES.values()) | 
 
 def _is_slug_vuln_type(raw: str | None) -> bool:
     return bool(_SLUG_VULN_TYPE_RE.match((raw or "").strip()))
+
+
 _PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)|（[^）]*）")
 _GENERIC_BARE_KINDS = frozenset(
     {
@@ -238,7 +240,9 @@ def _preserve_verified_state(target: CandidateFinding, existing: CandidateFindin
         target.ensemble_meta = dict(existing.ensemble_meta)
 
 
-def _snapshot_priority(finding: CandidateFinding) -> tuple:
+def _snapshot_priority(
+    finding: CandidateFinding,
+) -> tuple[int, bool, bool, tuple[int, bool, int, int]]:
     return (
         _VERIFICATION_TIER_RANK.get(finding.verification_tier, 0),
         finding.verification_status in _PRESERVED_VERIFICATION_STATUSES,
@@ -266,7 +270,7 @@ def _fingerprint(finding: CandidateFinding) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def _evidence_rank(finding: CandidateFinding) -> tuple:
+def _evidence_rank(finding: CandidateFinding) -> tuple[int, bool, int, int]:
     chain = finding.evidence_chain
     locations = {(s.role, _normalized_file(s.file_path), s.line_start, s.line_end) for s in chain}
     return (
@@ -277,7 +281,7 @@ def _evidence_rank(finding: CandidateFinding) -> tuple:
     )
 
 
-def _write_snapshot(path: Path, snapshot: dict) -> None:
+def _write_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)

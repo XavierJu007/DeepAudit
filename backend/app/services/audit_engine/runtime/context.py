@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -18,13 +19,18 @@ ReadArtifact = Callable[[str, int, int], Awaitable[str]]
 
 def _references(content: str) -> str:
     """Keep source locations, qualified symbols and structured identifiers in the summary."""
-    refs = dict.fromkeys(re.findall(
-        r"(?<![\w.@/-])/?(?:[\w.@-]+/)+[\w.@-]+(?::\d+(?:-\d+)?)?|\b[\w-]+\.[\w.-]+(?::\d+)?"
-        r"|\b\w+(?:::\w+)+|\b[A-Za-z]\w*_[A-Za-z]\w*|\b[A-Z][a-z][a-z0-9_]*[A-Z]\w*",
+    refs = dict.fromkeys(
+        re.findall(
+            r"(?<![\w.@/-])/?(?:[\w.@-]+/)+[\w.@-]+(?::\d+(?:-\d+)?)?|\b[\w-]+\.[\w.-]+(?::\d+)?"
+            r"|\b\w+(?:::\w+)+|\b[A-Za-z]\w*_[A-Za-z]\w*|\b[A-Z][a-z][a-z0-9_]*[A-Z]\w*",
+            content,
+        )
+    )
+    for match in re.finditer(
+        r"(?:\b(?:def|class|function|symbol|artifact(?:_id)?)\s*[:=]?\s+)"
+        r"([\w.:-]+)",
         content,
-    ))
-    for match in re.finditer(r"(?:\b(?:def|class|function|symbol|artifact(?:_id)?)\s*[:=]?\s+)"
-                             r"([\w.:-]+)", content):
+    ):
         refs[match[1]] = None
     try:
         data = json.loads(content)
@@ -39,7 +45,8 @@ def _references(content: str) -> str:
             for item in value:
                 visit(item, key)
         elif isinstance(value, str) and (
-            key in {"id", "file", "path", "symbol", "name", "function", "method", "class", "artifact"}
+            key
+            in {"id", "file", "path", "symbol", "name", "function", "method", "class", "artifact"}
             or key.endswith(("_id", "_path", "_name", "symbols", "paths"))
         ):
             refs[" ".join(value.splitlines())] = None
@@ -82,12 +89,24 @@ class _ReadArtifact(BaseAuditTool[ArtifactPage]):
 
 
 class ContextManager:
-    def __init__(self, system_prompt: str, initial_task_msg: str, *, max_context_tokens: int = 100_000,
-                 recent_turns: int = 4, max_inline_chars: int = 6000, max_inline_lines: int = 120,
-                 spill_artifact: SpillArtifact | None = None, read_artifact: ReadArtifact | None = None):
+    def __init__(
+        self,
+        system_prompt: str,
+        initial_task_msg: str,
+        *,
+        max_context_tokens: int = 100_000,
+        recent_turns: int = 4,
+        max_inline_chars: int = 6000,
+        max_inline_lines: int = 120,
+        spill_artifact: SpillArtifact | None = None,
+        read_artifact: ReadArtifact | None = None,
+    ):
         if min(max_context_tokens, max_inline_chars, max_inline_lines) < 1 or recent_turns < 0:
             raise ValueError("Invalid context limits")
-        self.messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": initial_task_msg}]
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": initial_task_msg},
+        ]
         self.max_context_tokens = max_context_tokens
         self.recent_turns = recent_turns
         self.max_inline_chars = max_inline_chars
@@ -101,7 +120,7 @@ class ContextManager:
 
     async def read_artifact(self, artifact_id: str, offset: int, limit: int) -> str:
         if artifact_id in self._local_artifacts:
-            return self._local_artifacts[artifact_id][offset:offset + limit]
+            return self._local_artifacts[artifact_id][offset : offset + limit]
         if self._read is not None:
             return await self._read(artifact_id, offset, limit)
         raise KeyError(f"Unknown artifact {artifact_id}")
@@ -120,7 +139,9 @@ class ContextManager:
             )
         if self._read is not None:
             content = await self._read(artifact_id, 0, self.max_inline_chars * 8)
-            return "".join(content.splitlines(keepends=True)[offset_lines : offset_lines + limit_lines])
+            return "".join(
+                content.splitlines(keepends=True)[offset_lines : offset_lines + limit_lines]
+            )
         raise KeyError(f"Unknown artifact {artifact_id}")
 
     async def _save(self, name: str, call_id: str, content: str) -> str:
@@ -135,7 +156,9 @@ class ContextManager:
             self._local_artifacts[handle] = content
         return handle
 
-    async def append_tool_result(self, name: str, call_id: str, content: str, *, preserve: bool = False) -> None:
+    async def append_tool_result(
+        self, name: str, call_id: str, content: str, *, preserve: bool = False
+    ) -> None:
         index = len(self.messages)
         size = len(content)
         lines = content.count("\n") + content.count("\r") - content.count("\r\n")
@@ -144,16 +167,29 @@ class ContextManager:
             handle = await self._save(name, call_id, content)
             stats = f"{size} chars, {lines} lines. read_artifact(artifact_id={json.dumps(handle)})"
             self._summaries[index] = f"{stats} {_references(content)}".rstrip()
-            preview = content[:min(self.max_inline_chars, 1000)].splitlines()[:min(self.max_inline_lines, 12)]
+            preview = content[: min(self.max_inline_chars, 1000)].splitlines()[
+                : min(self.max_inline_lines, 12)
+            ]
             content = "\n".join(preview) + "\n[" + stats + "]"
-        self.messages.append({"role": "tool", "name": name, "tool_call_id": call_id, "content": content})
+        self.messages.append(
+            {"role": "tool", "name": name, "tool_call_id": call_id, "content": content}
+        )
         if preserve or name in {
-            "submit_artifact", "submit_candidate_finding", "complete_slice", "record_note", "submit_finding",
+            "submit_artifact",
+            "submit_candidate_finding",
+            "complete_slice",
+            "record_note",
+            "submit_finding",
         }:
             self._protected.add(index)
 
-    async def compact(self, *, model: str = "gpt-4", tools: list[dict] | None = None) -> None:
-        if TokenEstimator.estimate_messages_tokens(self.messages, model, tools) <= self.max_context_tokens * 0.72:
+    async def compact(
+        self, *, model: str = "gpt-4", tools: list[dict[str, Any]] | None = None
+    ) -> None:
+        if (
+            TokenEstimator.estimate_messages_tokens(self.messages, model, tools)
+            <= self.max_context_tokens * 0.72
+        ):
             return
         turns = [i for i, m in enumerate(self.messages) if m["role"] == "assistant"]
         if len(turns) <= self.recent_turns:
@@ -176,11 +212,15 @@ class ContextManager:
             self._protected.add(index)
             self._summaries.pop(index, None)
 
-    def snapshot(self) -> dict:
-        return {"messages": deepcopy(self.messages), "artifacts": self._local_artifacts.copy(),
-                "protected": sorted(self._protected), "summaries": {str(k): v for k, v in self._summaries.items()}}
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "messages": deepcopy(self.messages),
+            "artifacts": self._local_artifacts.copy(),
+            "protected": sorted(self._protected),
+            "summaries": {str(k): v for k, v in self._summaries.items()},
+        }
 
-    def restore(self, state: dict) -> None:
+    def restore(self, state: dict[str, Any]) -> None:
         self.messages = deepcopy(state["messages"])
         self._local_artifacts = state["artifacts"].copy()
         self._protected = set(state["protected"])

@@ -201,7 +201,7 @@ class TokenBudget:
     def release(self, call_id: str) -> None:
         self._calls.pop(call_id, None)
 
-    def snapshot(self, agent_id: str | None = None) -> dict:
+    def snapshot(self, agent_id: str | None = None) -> dict[str, Any]:
         return {
             "hard_token_cap": self.hard_token_cap,
             "calls": {
@@ -211,7 +211,7 @@ class TokenBudget:
             },
         }
 
-    def restore(self, snapshot: dict, *, allow_cap_increase: bool = False) -> None:
+    def restore(self, snapshot: dict[str, Any], *, allow_cap_increase: bool = False) -> None:
         # An overlapping checkpoint may contain a sibling's in-flight reservation.
         # Keep that capacity reserved until a settled record for the same call arrives.
         cap = snapshot["hard_token_cap"]
@@ -249,10 +249,10 @@ class LLMGateway:
         self,
         role: ModelRole,
         agent_id: str,
-        messages: list[dict],
+        messages: list[dict[str, Any]],
         *,
-        tools: list[dict] | None = None,
-        tool_choice: str | dict | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,

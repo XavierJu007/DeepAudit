@@ -22,8 +22,8 @@ Args = TypeVar("Args", bound=BaseModel)
 class ToolExecutionResult(BaseModel):
     content: str
     is_error: bool = False
-    artifact: dict | None = None
-    note: str | dict | None = None
+    artifact: dict[str, Any] | None = None
+    note: str | dict[str, Any] | None = None
     terminal: bool = False
     outcome_unknown: bool = False
 
@@ -35,7 +35,7 @@ class ToolExecutionResult(BaseModel):
         )
 
 
-def _clean_schema(schema: dict) -> None:
+def _clean_schema(schema: dict[str, Any]) -> None:
     # Property/definition names (including a property named "title") are user data.
     schema.pop("title", None)
     if "const" in schema:
@@ -97,7 +97,7 @@ class ToolSpec(Generic[Args]):  # noqa: UP046
         else:
             self.timeout_seconds = min(seconds, ceiling)
 
-    def to_openai_schema(self) -> dict:
+    def to_openai_schema(self) -> dict[str, Any]:
         parameters = self.args_model.model_json_schema()
         _clean_schema(parameters)
         return {
@@ -115,7 +115,7 @@ class BaseAuditTool(ToolSpec[Args], ABC):
     async def execute(self, args: Args) -> ToolExecutionResult:
         """Execute a validated call using this task's injected dependencies."""
 
-    async def run(self, raw_args: dict | str) -> ToolExecutionResult:
+    async def run(self, raw_args: dict[str, Any] | str) -> ToolExecutionResult:
         try:
             if isinstance(raw_args, str):
                 args = self.args_model.model_validate_json(raw_args)
